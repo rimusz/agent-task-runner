@@ -3632,7 +3632,7 @@ fn watch_gap_reads_the_workers_own_repo_rows() {
 }
 
 #[test]
-fn atr_code_lands_on_rsmbp_and_its_task_is_found_under_the_workers_repo_name() {
+fn atr_code_lands_on_rhost_and_its_task_is_found_under_the_workers_repo_name() {
     let r = fleet_rig(FLEET_ALLOWED);
     r.gh.issue(ATR_REPO, 9, &["atr:code"]);
     assert_eq!(r.hub().intake_tick().unwrap(), 1);
@@ -3646,13 +3646,13 @@ fn atr_code_lands_on_rsmbp_and_its_task_is_found_under_the_workers_repo_name() {
 
     // rhost calls the repo `agent-task-runner`, the hub `atr`. The task is
     // still the lane's: it acks (no ack timeout) and then passes.
-    let on_rsmbp = |st: &str| {
+    let on_rhost = |st: &str| {
         json!({"key": "agent-task-runner-9", "issue": 9, "repo": "agent-task-runner",
                "role": "worker", "parent": null, "status": st, "last_outcome": "", "why": ""})
     };
     r.st.set(
         "rhost",
-        Some(fleet_status("rhost", vec![on_rsmbp("running")])),
+        Some(fleet_status("rhost", vec![on_rhost("running")])),
     );
     // Past the 3m ack timeout: without the name match this lane is released.
     backdate_in(&r, ATR_REPO, 9, "", 600);
@@ -3662,7 +3662,7 @@ fn atr_code_lands_on_rsmbp_and_its_task_is_found_under_the_workers_repo_name() {
         (lane.state.as_str(), lane.task_key.as_str()),
         ("assigned", "agent-task-runner-9")
     );
-    r.st.set("rhost", Some(fleet_status("rhost", vec![on_rsmbp("done")])));
+    r.st.set("rhost", Some(fleet_status("rhost", vec![on_rhost("done")])));
     r.hub().outcome_tick().unwrap();
     assert_eq!(r.db.hub_lanes_for(ATR_REPO, 9).unwrap()[0].state, "passed");
     assert!(r.db.hub_events_for(ATR_REPO, 9).unwrap().is_empty());
@@ -4594,16 +4594,16 @@ fn drain_cancel_moves_a_started_remote_lane_outside_the_retry_budget() {
             "mhost",
             Some(status(
                 &[],
-                vec![task("nixer-app-40-ios", 40, "waiting", "success")],
+                vec![task("app-repo-40-ios", 40, "waiting", "success")],
             )),
         );
         let m1 = |running: &[&str], st: &str, outcome: &str| {
             Some(status(
                 running,
-                vec![task("nixer-app-40-android", 40, st, outcome)],
+                vec![task("app-repo-40-android", 40, st, outcome)],
             ))
         };
-        r.st.set("m1", m1(&["nixer-app-40-android"], "running", ""));
+        r.st.set("m1", m1(&["app-repo-40-android"], "running", ""));
         r.hub().outcome_tick().unwrap();
         hold(&mut r, "m1");
         assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
@@ -4640,15 +4640,15 @@ fn drain_cancel_moves_local_lanes_started_or_not() {
             "m1",
             Some(status(
                 &[],
-                vec![task("nixer-app-41-android", 41, "waiting", "success")],
+                vec![task("app-repo-41-android", 41, "waiting", "success")],
             )),
         );
         if started {
             r.st.set(
                 "mhost",
                 Some(status(
-                    &["nixer-app-41-ios"],
-                    vec![task("nixer-app-41-ios", 41, "running", "")],
+                    &["app-repo-41-ios"],
+                    vec![task("app-repo-41-ios", 41, "running", "")],
                 )),
             );
         }
@@ -4680,8 +4680,8 @@ fn owner_reassign_waits_for_a_running_local_lane_that_was_not_cancelled() {
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-42-ios"],
-            vec![task("nixer-app-42-ios", 42, "running", "")],
+            &["app-repo-42-ios"],
+            vec![task("app-repo-42-ios", 42, "running", "")],
         )),
     );
     assert_eq!(r.db.hub_request_reassign(REPO, 42).unwrap(), 2);
@@ -4701,13 +4701,13 @@ fn a_drained_local_worker_still_retries_an_ordinary_failure_in_place() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-43-ios", 43, "failed", "failed")],
+            vec![task("app-repo-43-ios", 43, "failed", "failed")],
         )),
     );
     r.hub().outcome_tick().unwrap();
     assert_eq!(
         r.act.retries.lock().unwrap().as_slice(),
-        ["nixer-app-43-ios".to_string()]
+        ["app-repo-43-ios".to_string()]
     );
     let l = r.lanes(43).into_iter().find(|l| l.lane == "ios").unwrap();
     assert_eq!(
@@ -4729,14 +4729,14 @@ fn a_requested_move_waits_for_a_busy_peer_instead_of_failing() {
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-44"],
-            vec![task("nixer-app-44", 44, "running", "")],
+            &["app-repo-44"],
+            vec![task("app-repo-44", 44, "running", "")],
         )),
     );
     let busy = || {
         Some(status(
-            &["nixer-app-99"],
-            vec![task("nixer-app-99", 99, "running", "")],
+            &["app-repo-99"],
+            vec![task("app-repo-99", 99, "running", "")],
         ))
     };
     r.st.set("m1", busy());
@@ -4748,7 +4748,7 @@ fn a_requested_move_waits_for_a_busy_peer_instead_of_failing() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-44", 44, "failed", "cancelled")],
+            vec![task("app-repo-44", 44, "failed", "cancelled")],
         )),
     );
     for _ in 0..2 {
@@ -4782,8 +4782,8 @@ fn a_run_that_starts_on_a_drained_worker_while_the_move_waits_is_stopped() {
         let mut r = rig("");
         let busy = || {
             Some(status(
-                &["nixer-app-99"],
-                vec![task("nixer-app-99", 99, "running", "")],
+                &["app-repo-99"],
+                vec![task("app-repo-99", 99, "running", "")],
             ))
         };
         // The other worker is busy at intake, so the coding lane goes to `drained`.
@@ -4804,25 +4804,25 @@ fn a_run_that_starts_on_a_drained_worker_while_the_move_waits_is_stopped() {
         r.st.set(
             drained,
             Some(status(
-                &["nixer-app-45"],
-                vec![task("nixer-app-45", 45, "running", "")],
+                &["app-repo-45"],
+                vec![task("app-repo-45", 45, "running", "")],
             )),
         );
         r.hub().outcome_tick().unwrap();
         let l = lane(&r);
         assert_eq!(
             (l.worker.as_str(), l.state.as_str(), l.task_key.as_str()),
-            (drained, "assigned", "nixer-app-45")
+            (drained, "assigned", "app-repo-45")
         );
         if drained == "m1" {
             assert_eq!(
                 crate::hub_report::pending_worker_cancels(&r.db, "m1"),
-                vec!["nixer-app-45"]
+                vec!["app-repo-45"]
             );
         } else {
             assert_eq!(
                 r.act.cancels.lock().unwrap().as_slice(),
-                ["nixer-app-45".to_string()]
+                ["app-repo-45".to_string()]
             );
         }
         r.st.set(other, Some(status(&[], vec![])));
@@ -4848,7 +4848,7 @@ fn a_pass_that_read_the_lane_before_the_drain_cancel_keeps_the_mark() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-46-ios", 46, "waiting", "success")],
+            vec![task("app-repo-46-ios", 46, "waiting", "success")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -4901,14 +4901,14 @@ fn an_undrain_during_a_pass_keeps_the_lane_where_it_is() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-47-ios", 47, "waiting", "success")],
+            vec![task("app-repo-47-ios", 47, "waiting", "success")],
         )),
     );
     r.st.set(
         "m1",
         Some(status(
-            &["nixer-app-47-android"],
-            vec![task("nixer-app-47-android", 47, "running", "")],
+            &["app-repo-47-android"],
+            vec![task("app-repo-47-android", 47, "running", "")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -4956,14 +4956,14 @@ fn a_stale_pass_does_not_retry_a_lane_the_owner_just_cancelled() {
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-48-android", 48, "waiting", "success")],
+            vec![task("app-repo-48-android", 48, "waiting", "success")],
         )),
     );
     r.st.set(
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-48-ios", 48, "failed", "cancelled")],
+            vec![task("app-repo-48-ios", 48, "failed", "cancelled")],
         )),
     );
     let stale =
@@ -4972,7 +4972,7 @@ fn a_stale_pass_does_not_retry_a_lane_the_owner_just_cancelled() {
             .into_iter()
             .find(|l| l.issue == 48 && l.lane == "ios")
             .map(|mut l| {
-                l.task_key = "nixer-app-48-ios".into();
+                l.task_key = "app-repo-48-ios".into();
                 l
             })
             .unwrap();
@@ -5045,14 +5045,14 @@ fn plain_drain_and_owner_reassign_wait_for_a_running_local_lane() {
         "m1",
         Some(status(
             &[],
-            vec![task("nixer-app-50-android", 50, "waiting", "success")],
+            vec![task("app-repo-50-android", 50, "waiting", "success")],
         )),
     );
     r.st.set(
         "mhost",
         Some(status(
-            &["nixer-app-50-ios"],
-            vec![task("nixer-app-50-ios", 50, "running", "")],
+            &["app-repo-50-ios"],
+            vec![task("app-repo-50-ios", 50, "running", "")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -5072,7 +5072,7 @@ fn plain_drain_and_owner_reassign_wait_for_a_running_local_lane() {
         "mhost",
         Some(status(
             &[],
-            vec![task("nixer-app-50-ios", 50, "failed", "failed")],
+            vec![task("app-repo-50-ios", 50, "failed", "failed")],
         )),
     );
     r.hub().outcome_tick().unwrap();
@@ -5088,9 +5088,9 @@ fn an_undrain_after_the_read_stops_no_run() {
         let mut r = rig("");
         two_lane_issue(&r, 51);
         let (name, key) = if worker == "mhost" {
-            ("ios", "nixer-app-51-ios")
+            ("ios", "app-repo-51-ios")
         } else {
-            ("android", "nixer-app-51-android")
+            ("android", "app-repo-51-android")
         };
         r.st.set(
             worker,
