@@ -140,8 +140,8 @@ The last row is how long launchd lets a stopping service take before it kills it
 | `[hub_report] hub_url` (on a worker) | empty (off) | Base URL of the hub's listener. Set it and the worker pushes task reports and a heartbeat to `<hub_url>/hub/report`. |
 | `[hub_report] worker` (on a worker) | none | This host's `[[worker]]` name on the hub. Required with `hub_url`. |
 | `[hub_report] heartbeat_interval` (on a worker) | `30s` | Time between heartbeats, 5s to 10m. A task report goes out within about 2 seconds whatever this is. |
-| `[hub] command_token_file` (on the hub) | empty (off) | File with the key a worker's chat bot sends to `POST /hub/command` for `/drain`, `/undrain` and `/workers`. Empty: that route answers 503. See [Drain and undrain from chat on a split host](#drain-and-undrain-from-chat-on-a-split-host). |
-| `[hub_report] command_token_file` (on the worker that runs the bot) | empty (off) | File with the same key. Set it and the bot sends `/drain`, `/undrain` and `/workers` to `<hub_url>/hub/command` instead of answering that they run on the hub. |
+| `[hub] command_token_file` (on the hub) | empty (off) | File with the key a worker's chat bot sends to `POST /hub/command` for `/drain`, `/undrain`, `/workers`, `/hosts` and `/hub cycles`, `/hub reassign`, `/hub reset`. Empty: that route answers 503. See [Drain and undrain from chat on a split host](#drain-and-undrain-from-chat-on-a-split-host). |
+| `[hub_report] command_token_file` (on the worker that runs the bot) | empty (off) | File with the same key. Set it and the bot sends `/drain`, `/undrain`, `/workers`, `/hosts` and `/hub cycles`, `/hub reassign`, `/hub reset` to `<hub_url>/hub/command` instead of answering from its own process. |
 | `[telegram] enabled`, `[slack] enabled` (in `hub.toml`) | `false` | The hub service runs the chat bot. Turn it off in `config.toml` at the same time: one bot token has one receiver. See [The chat bot in the hub service](#the-chat-bot-in-the-hub-service). |
 | `[dashboard] worker_page` | `false` | `--role worker` only: keep this machine's full page at `/machine`, answered on the machine itself only. The worker's own small page at `/` needs no setting. |
 | `atr serve --role` / `ATR_ROLE` | `both` | `hub`, `worker` or `both`. |
@@ -404,8 +404,13 @@ The reply says what happened. It never claims a change that did not happen:
 | `hub not reachable at …` | nothing answers at `hub_url` (hub down); nothing changed |
 | `no answer from the hub … check /workers` | the hub took the request but did not answer in 20 seconds; look before trying again |
 | `… has no /hub/command (an older atr)` | the hub runs an older release: upgrade it, or run `ATR_CONFIG=~/.config/atr/hub.toml atr worker drain --name <worker>` there |
+| `the hub at … is an older atr that does not take … from chat` | the hub takes `/drain` from chat but not this command yet: upgrade it |
 
-Mixed versions: a newer bot with an older hub gets the last answer above and changes nothing. An older bot with a newer hub answers that drain and undrain run on the hub, as before. `/worker drain` and `/worker undrain` (the Confirm card) still edit the config of the process that runs the bot; on a split host use `/drain` and `/undrain`.
+`/hosts` (also `/hub` and `/swarm`, and its Refresh button) and `/hub cycles` go the same way, with the same key, and show the hub's view: `Hub: enabled`, each worker's state and version, the queue and the cycles as the hub sees them, under a line `from the hub at <hub_url>`. When the bot cannot get that view (no key, wrong key, hub down, an older hub) it shows its own process's card or cycles under one line `hub view not available (<why>); this process's own view`. Nothing changes either way. That local card says `Hub: in another process (this one reports to <hub_url>)`, never just "not a hub".
+
+`/hub reassign <owner/repo> <issue>` and `/hub reset <owner/repo> <issue>` keep their Confirm card (it names the hub they go to); the tap sends them to the hub, which applies them to its own state db exactly as its own bot does. The same replies as above apply, with `check /hub cycles` when the outcome is not known.
+
+Mixed versions: a newer bot with an older hub gets one of the two "older atr" answers above and changes nothing; `/hosts` and `/hub cycles` then show the bot's own view with that note. An older bot with a newer hub answers that drain and undrain run on the hub, as before. `/worker drain` and `/worker undrain` (the Confirm card) still edit the config of the process that runs the bot; on a split host use `/drain` and `/undrain`.
 
 #### The chat bot in the hub service
 

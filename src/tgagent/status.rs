@@ -181,7 +181,7 @@ fn swarm(cfg: &Config) -> Swarm {
     if !cfg.hub.enabled {
         return Swarm {
             hub: false,
-            note: "this host is not a hub".into(),
+            note: crate::hub_command::not_hub_here(cfg),
             workers: Vec::new(),
         };
     }
@@ -262,11 +262,16 @@ pub fn hosts_html(shared: &crate::app::Shared) -> String {
     let since = crate::period::DEFAULT.since(now).unwrap_or(now);
     let mut out = format!("<b>🖥 Hosts &amp; Hub · {}</b>\n", esc(&fmt_utc_dubai(now)));
     let hub = if cfg.hub.enabled {
-        "enabled"
+        "enabled".to_string()
+    } else if cfg.hub_report.hub_url.trim().is_empty() {
+        "off (this host is not a hub)".to_string()
     } else {
-        "off (this host is not a hub)"
+        format!(
+            "in another process (this one reports to {})",
+            cfg.hub_report.hub_url.trim()
+        )
     };
-    out.push_str(&format!("Hub: {hub}\n"));
+    out.push_str(&format!("Hub: {}\n", esc(&hub)));
     // #418: the same release summary as the hub dashboard and `atr status`.
     let summary = cfg
         .hub

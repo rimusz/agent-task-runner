@@ -37,41 +37,60 @@ fn text(chat: i64, t: String) -> Outgoing {
 pub(super) fn workers(shared: &Shared, chat: i64) -> Outgoing {
     if let Some(url) = crate::hub_command::forward_target(shared) {
         let cfg = shared.config.read().unwrap().clone();
-        let req = crate::hub_command::Request {
-            command: crate::hub_command::Command::Workers,
-            worker: String::new(),
-            cancel: false,
-        };
+        let req = crate::hub_command::Request::bare(crate::hub_command::Command::Workers);
         return text(chat, crate::hub_command::forward(&cfg, &url, &req));
     }
     text(chat, crate::hub_command::workers_text(shared))
 }
 
 /// `/hub cycles`: lanes the hub is following (not finished) with state and age.
+/// A bot whose hub runs in another process asks that hub; when it cannot,
+/// it shows this process's own record under a one-line note.
 pub(super) fn cycles(shared: &Shared, chat: i64) -> Outgoing {
-    match shared.db.hub_all_lanes() {
-        Err(e) => fail(chat, e),
-        Ok(lanes) if lanes.is_empty() => text(chat, "no hub cycles recorded".into()),
-        Ok(lanes) => {
-            let mut out = String::from("hub cycles (repo#issue lane → worker: state)\n");
-            for l in lanes.iter().rev().take(25) {
-                out.push_str(&format!(
-                    "{}#{} {} → {}: {}{}{}\n",
-                    l.repo,
-                    l.issue,
-                    if l.lane.is_empty() { "whole" } else { &l.lane },
-                    l.worker,
-                    l.state,
-                    if l.tries > 0 { " (moved/retried)" } else { "" },
-                    if l.detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — {}", l.detail)
-                    },
-                ));
-            }
-            text(chat, out)
-        }
+    use crate::hub_command::{cycles_text, send, Command, Request};
+    if let Some(url) = crate::hub_command::forward_target(shared) {
+        let cfg = shared.config.read().unwrap().clone();
+        return text(
+            chat,
+            match send(&cfg, &url, &Request::bare(Command::Cycles)) {
+                Ok(t) => t,
+                Err(why) => format!(
+                    "hub view not available ({why}); this process's own record:\n{}",
+                    cycles_text(shared)
+                ),
+            },
+        );
+    }
+    text(chat, cycles_text(shared))
+}
+
+/// The `/hosts` card (Telegram HTML body). A bot whose hub runs in another
+/// process shows the hub's card; when it cannot reach it (no key, hub down,
+/// an older hub), this process's own card with a one-line note.
+pub(super) fn hosts_html(shared: &Shared) -> String {
+    use crate::hub_command::{send, Command, Request};
+    let Some(url) = crate::hub_command::forward_target(shared) else {
+        return crate::tgagent::hosts_html(shared);
+    };
+    let cfg = shared.config.read().unwrap().clone();
+    let esc = super::markdown::html_escape;
+    match send(&cfg, &url, &Request::bare(Command::Hosts)) {
+        Ok(card) => after_title(&card, &format!("<i>from the hub at {}</i>", esc(&url))),
+        Err(why) => after_title(
+            &crate::tgagent::hosts_html(shared),
+            &format!(
+                "<i>hub view not available ({}); this process's own view:</i>",
+                esc(&why)
+            ),
+        ),
+    }
+}
+
+/// `card` with `line` after its first line (the title).
+fn after_title(card: &str, line: &str) -> String {
+    match card.split_once('\n') {
+        Some((title, rest)) => format!("{title}\n{line}\n{rest}"),
+        None => format!("{card}\n{line}\n"),
     }
 }
 
@@ -165,13 +184,16 @@ pub(super) fn handle_hub<'a>(
             let Some((repo, issue)) = repo_issue(parts) else {
                 return usage(chat, HUB_USAGE);
             };
+            let on_hub = crate::hub_command::forward_target(shared)
+                .map(|u| format!(" (sent to the hub at {u})"))
+                .unwrap_or_default();
             let (action, prompt) = if sub == "reassign" {
                 (
                     HubAction::Reassign {
                         repo: repo.clone(),
                         issue,
                     },
-                    format!("Reassign {repo}#{issue} lanes to other workers? The old worker's task keeps running until you cancel it there."),
+                    format!("Reassign {repo}#{issue} lanes to other workers{on_hub}? The old worker's task keeps running until you cancel it there."),
                 )
             } else {
                 (
@@ -179,7 +201,7 @@ pub(super) fn handle_hub<'a>(
                         repo: repo.clone(),
                         issue,
                     },
-                    format!("Reset the hub cycle for {repo}#{issue}? Hub rows are dropped; GitHub labels stay. Re-apply an intake label to start again."),
+                    format!("Reset the hub cycle for {repo}#{issue}{on_hub}? Hub rows are dropped; GitHub labels stay. Re-apply an intake label to start again."),
                 )
             };
             confirm(chat, Action::Hub(action), &prompt)
@@ -225,7 +247,7 @@ pub(super) fn drain_word<'a>(
     }
     let Some(url) = crate::hub_command::forward_target(shared) else {
         let msg = if shared.role().runs_hub() {
-            "drain and undrain run on the hub; this host is not a hub ([hub] enabled is off) and reports to none ([hub_report] hub_url)"
+            "drain and undrain run on the hub; this process does not run one ([hub] enabled is off) and reports to none ([hub_report] hub_url)"
         } else {
             "drain and undrain run on the hub; this worker reports to none ([hub_report] hub_url)"
         };
@@ -243,6 +265,7 @@ pub(super) fn drain_word<'a>(
         },
         worker: name,
         cancel,
+        ..crate::hub_command::Request::bare(crate::hub_command::Command::Workers)
     };
     text(chat, crate::hub_command::forward(&cfg, &url, &req))
 }
@@ -275,25 +298,32 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> String {
             msg + &crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, &n)
         }
         HubAction::Remove(n) => apply_edit(shared, || crate::worker_cmd::remove(path, &n)),
-        HubAction::Reassign { repo, issue } => match shared.db.hub_request_reassign(&repo, issue) {
-            Ok(0) => format!("{repo}#{issue}: no assigned lane to move"),
-            Ok(n) => format!("{repo}#{issue}: {n} lane(s) will move on the next hub poll"),
-            Err(e) => format!("failed: {e:#}"),
-        },
-        HubAction::Reset { repo, issue } => match shared.db.hub_reset_issue(&repo, issue) {
-            Ok(n) => {
-                if n > 0 {
-                    let _ = shared.db.hub_record_event(
-                        &repo,
-                        issue,
-                        "",
-                        "cycle_reset",
-                        "telegram /hub reset",
-                    );
-                }
-                format!("{repo}#{issue}: dropped {n} hub row(s)")
-            }
-            Err(e) => format!("failed: {e:#}"),
-        },
+        HubAction::Reassign { repo, issue } => {
+            hub_change(shared, crate::hub_command::Command::Reassign, &repo, issue)
+                .unwrap_or_else(|| crate::hub_command::reassign_text(shared, &repo, issue))
+        }
+        HubAction::Reset { repo, issue } => {
+            hub_change(shared, crate::hub_command::Command::Reset, &repo, issue).unwrap_or_else(
+                || crate::hub_command::reset_text(shared, &repo, issue, "telegram /hub reset"),
+            )
+        }
     }
+}
+
+/// A confirmed `/hub reassign` or `/hub reset` on a bot whose hub runs in
+/// another process: sent to that hub (`None` = apply here).
+fn hub_change(
+    shared: &Shared,
+    command: crate::hub_command::Command,
+    repo: &str,
+    issue: i64,
+) -> Option<String> {
+    let url = crate::hub_command::forward_target(shared)?;
+    let cfg = shared.config.read().unwrap().clone();
+    let req = crate::hub_command::Request {
+        repo: repo.to_string(),
+        issue,
+        ..crate::hub_command::Request::bare(command)
+    };
+    Some(crate::hub_command::forward(&cfg, &url, &req))
 }

@@ -726,14 +726,16 @@ fn ensure_typing_ticker(shared: Arc<Shared>) {
 /// `/doctor` and `/label` shell out (`atr doctor`, `gh`). `/pr` and `/diff` join
 /// this list when those commands exist. Callback `doctor` is the alert button.
 pub(crate) fn update_is_slow(update: &Value) -> bool {
-    if update
-        .pointer("/callback_query/data")
-        .and_then(|v| v.as_str())
-        == Some("doctor")
-    {
+    if matches!(
+        update
+            .pointer("/callback_query/data")
+            .and_then(|v| v.as_str()),
+        // `ho:refresh` may ask the hub over HTTP.
+        Some("doctor" | "ho:refresh")
+    ) {
         return true;
     }
-    if confirm_is_open_pr(update) {
+    if confirm_is_open_pr(update) || confirm_is_hub(update) {
         return true;
     }
     let Some(text) = update
@@ -750,14 +752,43 @@ pub(crate) fn update_is_slow(update: &Value) -> bool {
     let cmd = strip_bot_mention(text);
     matches!(
         cmd.split_whitespace().next().unwrap_or(""),
-        // `/drain`, `/undrain`, `/workers`: HTTP to the hub or the workers.
-        "/doctor" | "/label" | "/diag" | "/drain" | "/undrain" | "/workers"
+        // `/drain`, `/undrain`, `/workers`, `/hosts`, `/hub`: HTTP to the
+        // hub or the workers.
+        "/doctor"
+            | "/label"
+            | "/diag"
+            | "/drain"
+            | "/undrain"
+            | "/workers"
+            | "/hosts"
+            | "/hub"
+            | "/swarm"
     )
+}
+
+/// A `y:<id>` tap on a `/hub reassign` or `/hub reset` card: may be sent to
+/// the hub over HTTP.
+fn confirm_is_hub(update: &Value) -> bool {
+    confirm_tap_matches(update, |a| {
+        matches!(
+            a,
+            Action::Hub(hub_cmds::HubAction::Reassign { .. } | hub_cmds::HubAction::Reset { .. })
+        )
+    })
 }
 
 /// A `y:<id>` tap whose pending action pushes a branch and calls `gh`, or
 /// pulls and pushes the shared brain (#400 review): run off the poll thread.
 fn confirm_is_open_pr(update: &Value) -> bool {
+    confirm_tap_matches(update, |a| {
+        matches!(
+            a,
+            Action::OpenPr { .. } | Action::Agent(crate::tgagent::AgentAction::BrainNote { .. })
+        )
+    })
+}
+
+fn confirm_tap_matches(update: &Value, f: impl Fn(&Action) -> bool) -> bool {
     let Some(data) = update
         .pointer("/callback_query/data")
         .and_then(|v| v.as_str())
@@ -777,14 +808,7 @@ fn confirm_is_open_pr(update: &Value) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .is_some_and(|p| {
-            p.chat_id == chat
-                && matches!(
-                    p.action,
-                    Action::OpenPr { .. }
-                        | Action::Agent(crate::tgagent::AgentAction::BrainNote { .. })
-                )
-        })
+        .is_some_and(|p| p.chat_id == chat && f(&p.action))
 }
 
 pub(super) fn update_chat_id(update: &Value) -> Option<i64> {
@@ -891,6 +915,14 @@ pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bo
             {
                 let toast = if confirm_is_open_pr(update) {
                     "Opening PR"
+                } else if confirm_is_hub(update) {
+                    "Sending"
+                } else if update
+                    .pointer("/callback_query/data")
+                    .and_then(|v| v.as_str())
+                    == Some("ho:refresh")
+                {
+                    "Refreshing"
                 } else {
                     "Running doctor"
                 };

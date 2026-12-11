@@ -317,3 +317,254 @@ fn drain_commands_run_off_the_poll_thread() {
         "drain the queue first"
     )));
 }
+
+// /hosts and /hub cycles|reassign|reset from a bot whose hub runs in
+// another process (part of #447).
+
+fn lane(issue: i64, worker: &str) -> crate::db::HubLane {
+    crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue,
+        lane: String::new(),
+        intake: "atr:code".into(),
+        kind: "coding".into(),
+        worker: worker.into(),
+        label: format!("atr:{worker}"),
+        state: "assigned".into(),
+        ..crate::db::HubLane::default()
+    }
+}
+
+/// A port nothing listens on.
+fn dead_url() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", l.local_addr().unwrap())
+}
+
+#[test]
+fn hosts_shows_the_hub_view_not_the_bot_process_view() {
+    let (hub, url) = hub(Some(KEY));
+    hub.db.upsert_task("acme-9", "/repo", None).unwrap();
+    hub.db.set_status("acme-9", "queued").unwrap();
+    let bot = bot(&url, Some(KEY), "");
+    for cmd in ["/hosts", "/hub", "/swarm"] {
+        let out = say(&bot, cmd);
+        assert!(out.contains("Hub: enabled"), "{cmd}: {out}");
+        assert!(out.contains(&format!("from the hub at {url}")), "{out}");
+        assert!(out.contains("Workers"), "{out}");
+        // The queue as the hub sees it; the bot's own queue is empty.
+        assert!(out.contains("Queue: 1 queued"), "{out}");
+        assert!(!out.contains("not a hub"), "{out}");
+        assert!(!out.contains(KEY), "{out}");
+    }
+    // The Refresh button asks the hub again.
+    let out = tap(&bot, "ho:refresh").text;
+    assert!(out.contains("Hub: enabled"), "{out}");
+}
+
+#[test]
+fn hosts_falls_back_to_the_local_view_with_a_note() {
+    // No key on the bot's side: nothing is sent.
+    let (_hub, url) = hub(Some(KEY));
+    let out = say(&bot(&url, None, ""), "/hosts");
+    assert!(out.contains("hub view not available"), "{out}");
+    assert!(out.contains("[hub_report] command_token_file"), "{out}");
+    assert!(out.contains("this process's own view"), "{out}");
+    // The local card names the hub instead of saying there is none.
+    assert!(
+        out.contains(&format!(
+            "Hub: in another process (this one reports to {url})"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("not a hub"), "{out}");
+    assert!(out.contains("Queue: 0 queued"), "{out}");
+
+    // Wrong key.
+    let out = say(&bot(&url, Some("some-other-key"), ""), "/hosts");
+    assert!(out.contains("refused the key"), "{out}");
+    assert!(
+        !out.contains("some-other-key") && !out.contains(KEY),
+        "{out}"
+    );
+    assert!(out.contains("this process's own view"), "{out}");
+
+    // Hub down.
+    let down = dead_url();
+    let out = say(&bot(&down, Some(KEY), ""), "/hosts");
+    assert!(out.contains("hub not reachable"), "{out}");
+    assert!(out.contains("this process's own view"), "{out}");
+    assert!(!out.contains("Nothing changed"), "{out}");
+
+    // An older hub without /hub/command: a bare 404.
+    let older = serve(axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND }));
+    let out = say(&bot(&older, Some(KEY), ""), "/hosts");
+    assert!(out.contains("older atr"), "{out}");
+    assert!(out.contains("this process's own view"), "{out}");
+}
+
+/// A hub with /hub/command from before /hosts: serde refuses the command.
+fn hub_without_hosts() -> String {
+    serve(axum::Router::new().fallback(|| async {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "error": "bad request: unknown variant `hosts`, expected one of `drain`, `undrain`, `workers` at line 1 column 16"})),
+        )
+    }))
+}
+
+#[test]
+fn a_hub_that_only_takes_drain_is_called_older() {
+    let older = hub_without_hosts();
+    let bot = bot(&older, Some(KEY), "");
+    let out = say(&bot, "/hosts");
+    assert!(out.contains("an older atr"), "{out}");
+    assert!(out.contains("this process's own view"), "{out}");
+    let out = say(&bot, "/hub cycles");
+    assert!(out.contains("an older atr"), "{out}");
+    assert!(out.contains("no hub cycles recorded"), "{out}");
+    let o = handle_update(&bot, &tg_msg("/hub reset acme/app 5"))
+        .unwrap()
+        .remove(0);
+    let out = tap(&bot, &confirm_id(&o)).text;
+    assert!(out.contains("an older atr"), "{out}");
+    assert!(out.contains("Nothing changed"), "{out}");
+}
+
+#[test]
+fn hub_cycles_are_the_hub_cycles() {
+    let (hub, url) = hub(Some(KEY));
+    hub.db
+        .hub_replace_issue("acme/app", 12, &[lane(12, "m1")])
+        .unwrap();
+    let b = bot(&url, Some(KEY), "");
+    let out = say(&b, "/hub cycles");
+    assert!(out.contains("acme/app#12 whole → m1: assigned"), "{out}");
+    assert!(!out.contains("not available"), "{out}");
+
+    // Hub down: the bot's own (empty) record, under a note.
+    let out = say(&bot(&dead_url(), Some(KEY), ""), "/hub cycles");
+    assert!(out.contains("hub view not available"), "{out}");
+    assert!(out.contains("hub not reachable"), "{out}");
+    assert!(out.contains("no hub cycles recorded"), "{out}");
+}
+
+#[test]
+fn hub_reassign_and_reset_are_applied_on_the_hub_after_confirm() {
+    let (hub, url) = hub(Some(KEY));
+    hub.db
+        .hub_replace_issue("acme/app", 5, &[lane(5, "m1")])
+        .unwrap();
+    let bot = bot(&url, Some(KEY), "");
+
+    let o = handle_update(&bot, &tg_msg("/hub reassign acme/app 5"))
+        .unwrap()
+        .remove(0);
+    assert!(o.markup.is_some(), "reassign needs Confirm");
+    assert!(o.text.contains("sent to the hub at"), "{}", o.text);
+    // Nothing is sent before the tap.
+    let marked = |h: &Shared| {
+        h.db.hub_lanes_for("acme/app", 5).unwrap()[0].detail == crate::db::HUB_REASSIGN_MARK
+    };
+    assert!(!marked(&hub));
+    let out = tap(&bot, &confirm_id(&o)).text;
+    assert!(out.contains("1 lane(s) will move"), "{out}");
+    assert!(marked(&hub));
+
+    let o = handle_update(&bot, &tg_msg("/hub reset acme/app#5"))
+        .unwrap()
+        .remove(0);
+    let out = tap(&bot, &confirm_id(&o)).text;
+    assert!(out.contains("dropped 1"), "{out}");
+    assert!(hub.db.hub_lanes_for("acme/app", 5).unwrap().is_empty());
+    let events = hub.db.hub_events_for("acme/app", 5).unwrap();
+    assert!(events.iter().any(|e| e.kind == "cycle_reset"));
+    // The bot's own state db is untouched.
+    assert!(bot.db.hub_events_for("acme/app", 5).unwrap().is_empty());
+}
+
+#[test]
+fn hub_changes_with_a_bad_key_or_a_hub_error_say_what_is_known() {
+    let (hub, url) = hub(Some(KEY));
+    hub.db
+        .hub_replace_issue("acme/app", 5, &[lane(5, "m1")])
+        .unwrap();
+    let wrong = bot(&url, Some("some-other-key"), "");
+    let o = handle_update(&wrong, &tg_msg("/hub reset acme/app 5"))
+        .unwrap()
+        .remove(0);
+    let out = tap(&wrong, &confirm_id(&o)).text;
+    assert!(out.contains("refused the key"), "{out}");
+    assert!(out.contains("Nothing changed"), "{out}");
+    assert_eq!(hub.db.hub_lanes_for("acme/app", 5).unwrap().len(), 1);
+
+    // A 500 may come after the hub changed its state db.
+    let broken = serve(
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+    );
+    let bot = bot(&broken, Some(KEY), "");
+    let o = handle_update(&bot, &tg_msg("/hub reassign acme/app 5"))
+        .unwrap()
+        .remove(0);
+    let out = tap(&bot, &confirm_id(&o)).text;
+    assert!(out.contains("may or may not have applied it"), "{out}");
+    assert!(out.contains("/hub cycles"), "{out}");
+    assert!(!out.contains("Nothing changed"), "{out}");
+}
+
+#[test]
+fn the_hub_refuses_a_bad_repo_or_issue() {
+    let (shared, _url) = hub(Some(KEY));
+    let auth = format!("Bearer {KEY}");
+    for body in [
+        json!({"command": "reset", "repo": "acme", "issue": 5}),
+        json!({"command": "reset", "repo": "acme/app/x", "issue": 5}),
+        json!({"command": "reassign", "repo": "acme/app", "issue": 0}),
+        json!({"command": "reassign", "repo": "acme/a p", "issue": 5}),
+    ] {
+        let r = crate::hub_command::receive(&shared, Some(&auth), body.to_string().as_bytes());
+        assert_eq!(r.code, 400, "{body}: {:?}", r.body);
+    }
+}
+
+#[test]
+fn single_process_and_hubless_hosts_are_unchanged() {
+    // The bot in the hub process answers itself.
+    let (hub, _url) = hub(None);
+    let out = say(&hub, "/hosts");
+    assert!(out.contains("Hub: enabled"), "{out}");
+    assert!(!out.contains("from the hub at"), "{out}");
+    assert!(!out.contains("not available"), "{out}");
+
+    // A worker with no hub at all.
+    let alone = harness_shared_with("");
+    alone.role.set(Role::Worker).unwrap();
+    let out = say(&alone, "/hosts");
+    assert!(out.contains("Hub: off (this host is not a hub)"), "{out}");
+    assert!(!out.contains("not available"), "{out}");
+    let out = say(&alone, "/hub cycles");
+    assert_eq!(out.trim(), "no hub cycles recorded");
+}
+
+#[test]
+fn hosts_and_hub_commands_run_off_the_poll_thread() {
+    for text in ["/hosts", "/hub", "/swarm", "/hub cycles"] {
+        assert!(super::super::update_is_slow(&tg_msg(text)), "{text}");
+    }
+    let cb = json!({"callback_query":{"id":"1","from":{"id":42},"data":"ho:refresh","message":{"message_id":7,"chat":{"id":42,"type":"private"}}}});
+    assert!(super::super::update_is_slow(&cb));
+}
+
+#[test]
+fn a_hub_configured_elsewhere_is_named_not_denied() {
+    let cfg = harness_shared_with(
+        "[hub_report]\nhub_url = \"https://hub-a.example.net\"\nworker = \"mini\"\n",
+    )
+    .config
+    .read()
+    .unwrap()
+    .clone();
+    let s = crate::hub_command::not_hub_here(&cfg);
+    assert!(s.contains("https://hub-a.example.net"), "{s}");
+    assert!(!s.contains("not a hub"), "{s}");
+}

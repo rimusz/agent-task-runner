@@ -1873,7 +1873,7 @@ On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
 hub_url = ""                  # base URL of the hub's listener, e.g. "https://mhost.example.ts.net"; empty = off
 worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
 heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
-command_token_file = ""       # file with the key for the hub's POST /hub/command; empty = chat /drain, /undrain, /workers are not sent
+command_token_file = ""       # file with the key for the hub's POST /hub/command; empty = chat /drain, /undrain, /workers, /hosts, /hub cycles|reassign|reset are not sent
 ```
 
 `hub_url` must start with `http://` or `https://` and hold no user, query or
@@ -1942,8 +1942,10 @@ command_token_file = ""       # file with the key a worker's chat bot sends to P
 ```
 
 `command_token_file` (on the hub, and under `[hub_report]` on the worker that
-runs the chat bot) lets `/drain`, `/undrain` and `/workers` from Telegram or
-Slack work when the bot and the hub run in different services. Both files hold
+runs the chat bot) lets `/drain`, `/undrain`, `/workers`, `/hosts` (`/hub`,
+`/swarm`) and `/hub cycles`, `/hub reassign`, `/hub reset` from Telegram or
+Slack work when the bot and the hub run in different services: the bot shows
+the hub's view and the hub applies the change. Both files hold
 the same key (any long random string, for example
 `openssl rand -hex 32 > ~/.config/atr/hub-command.token && chmod 600 ~/.config/atr/hub-command.token`;
 on one host both settings can name the same file). atr never logs or shows the
