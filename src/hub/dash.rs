@@ -189,16 +189,17 @@ pub(crate) fn refresh_waiting(
     for w in due {
         let (shared, tx) = (shared.clone(), tx.clone());
         std::thread::spawn(move || {
-            // Ends the read even if `fetch_worker` panics.
-            struct End<'a>(&'a Shared, &'a str, Timestamp);
-            impl Drop for End<'_> {
-                fn drop(&mut self) {
-                    self.0.hub_view.end(self.1, self.2);
-                }
-            }
-            let _end = End(&shared, &w.name, now);
-            let _ = super::io::fetch_worker(&shared, &w, FETCH_TIMEOUT);
-            let _ = tx.send(());
+            read_then_signal(
+                &shared.hub_view,
+                &w.name,
+                now,
+                || {
+                    let _ = super::io::fetch_worker(&shared, &w, FETCH_TIMEOUT);
+                },
+                || {
+                    let _ = tx.send(());
+                },
+            );
         });
     }
     let deadline = std::time::Instant::now() + wait;
@@ -208,6 +209,30 @@ pub(crate) fn refresh_waiting(
             break;
         }
     }
+}
+
+/// Run one page-driven read that [`Cache::begin`] started at `at`, end it,
+/// and only then call `done`. A page that stops waiting on `done` must not
+/// still see the read running: the card would say "Checking" for a worker
+/// whose read already failed. The read ends even if `read` panics.
+fn read_then_signal(
+    cache: &Cache,
+    worker: &str,
+    at: Timestamp,
+    read: impl FnOnce(),
+    done: impl FnOnce(),
+) {
+    struct End<'a>(&'a Cache, &'a str, Timestamp);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.end(self.1, self.2);
+        }
+    }
+    {
+        let _end = End(cache, worker, at);
+        read();
+    }
+    done();
 }
 
 /// Failed reads in a row after which a worker shows as down: the same count

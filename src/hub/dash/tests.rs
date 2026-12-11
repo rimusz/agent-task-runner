@@ -3585,3 +3585,33 @@ fn attention_item_is_the_pull_request_else_the_issue() {
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[&("example/app-repo".to_string(), 1)], "merged");
 }
+
+/// A page that stops waiting when a read signals done must see that read
+/// as ended, or an unreachable worker shows "Checking" instead of "Down".
+#[test]
+fn a_read_is_ended_before_it_signals_done() {
+    let cache = Cache::default();
+    let at = Timestamp::now();
+    assert!(cache.begin("w", at));
+    let seen = std::cell::Cell::new(None);
+    read_then_signal(
+        &cache,
+        "w",
+        at,
+        || cache.note("w", Err("connection refused"), at),
+        || seen.set(Some(cache.snapshot()["w"].reading_since)),
+    );
+    assert_eq!(
+        seen.get(),
+        Some(None),
+        "still reading when done was signalled"
+    );
+    // A read that panics is ended too.
+    let at = Timestamp::now();
+    assert!(cache.begin("w", at));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        read_then_signal(&cache, "w", at, || panic!("read failed"), || {})
+    }));
+    assert!(r.is_err());
+    assert!(cache.snapshot()["w"].reading_since.is_none());
+}
