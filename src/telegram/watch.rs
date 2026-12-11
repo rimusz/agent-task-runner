@@ -770,6 +770,11 @@ fn post(shared: &Shared, cfg: &Config, target: &Target, text: String, markup: Op
         thread_id: None,
     };
     sent_for_test(target, &o);
+    // Unit tests read what was sent from `SENT`; they never reach the network
+    // (a test that sets the bot token would otherwise retry a dead endpoint).
+    if cfg!(test) {
+        return;
+    }
     match target {
         Target::Telegram(_) => send_one(&cfg.telegram, o.chat_id, &o.text, o.markup),
         Target::Slack { channel, thread } => {
