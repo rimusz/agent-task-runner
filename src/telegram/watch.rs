@@ -48,7 +48,9 @@ impl Kind {
                 "looks stuck ({} without finishing)",
                 crate::duration::format_duration(std::time::Duration::from_secs(*secs))
             ),
-            Kind::Limit => "hit a usage limit and failed over".into(),
+            Kind::Limit => {
+                "hit a usage limit; atr moves it to the next provider if one is left".into()
+            }
             Kind::ReadyToMerge { url, .. } => format!("is ready to merge: {url}"),
         }
     }
@@ -183,12 +185,14 @@ const INFRA_MARKERS: &[&str] = &[
     "could not resolve host",
     "network is unreachable",
     "temporary failure in name resolution",
-    "timed out",
+    "connection timed out",
+    "operation timed out",
     "502 bad gateway",
     "503 service unavailable",
     "service unavailable",
     "temporarily unavailable",
-    "runner",
+    "runner setup",
+    "lost communication with the server",
     "setup failed",
     "text file busy",
     "tls handshake",
@@ -306,7 +310,12 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
         if recently_told(shared, &task.key) {
             return Outcome::Quiet("told about this task within the hour");
         }
-        mark_told(shared, &task.key);
+        // A limit is told before failover settles: it does not use the
+        // hourly slot, so a failure that follows (no provider left) is
+        // still its own incident.
+        if kind != Kind::Limit {
+            mark_told(shared, &task.key);
+        }
     }
     let run = last_run(shared, &task.key);
     let text = format!(
@@ -609,7 +618,12 @@ pub fn on_tick(shared: &Shared) {
             Kind::Failed => t.status == "failed",
             Kind::NeedsAttention => t.status == "needs_attention",
             Kind::Stuck(_) => matches!(t.status.as_str(), "running" | "queued"),
-            Kind::Limit => true,
+            // Only while the task still needs someone: a limit whose
+            // failover finished the task is old news (and Retry would re-run it).
+            Kind::Limit => matches!(
+                t.status.as_str(),
+                "failed" | "queued" | "running" | "held" | "needs_attention"
+            ),
             Kind::ReadyToMerge { .. } => !matches!(t.status.as_str(), "cancelled" | "done"),
         };
         if still {
@@ -1185,6 +1199,49 @@ cli = "/bin/sh"
     }
 
     #[test]
+    fn a_limit_then_no_provider_left_still_alerts_the_failure() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", false);
+        let t = failed_task(&shared, "demo-l", "rate limit exceeded");
+        shared.db.set_status("demo-l", "running").unwrap();
+        let running = shared.db.get_task("demo-l").unwrap().unwrap();
+        let limit = on_event(
+            &shared,
+            &cfg(&shared),
+            Event::Fallback,
+            "fallback demo-l claude (limit)",
+            &running,
+        );
+        assert_eq!(limit, Outcome::Posted, "{limit:?}");
+        // Failover found no provider left: the failure is an incident too.
+        shared.db.set_status("demo-l", "failed").unwrap();
+        let failed = on_event(&shared, &cfg(&shared), Event::Failed, "failed demo-l", &t);
+        assert!(!matches!(failed, Outcome::Quiet(_)), "{failed:?}");
+        let sent = take_sent_for_test();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].1.contains("usage limit") && sent[1].1.contains("failed"));
+    }
+
+    #[test]
+    fn a_held_limit_is_dropped_once_the_task_finished() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", false);
+        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.db.upsert_task("demo-w", "/repo", None).unwrap();
+        shared.db.set_status("demo-w", "running").unwrap();
+        let t = shared.db.get_task("demo-w").unwrap().unwrap();
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &t, Kind::Limit),
+            Outcome::Held
+        );
+        // The next provider finished it during quiet hours.
+        shared.db.set_status("demo-w", "waiting").unwrap();
+        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        on_tick(&shared);
+        assert!(take_sent_for_test().is_empty(), "no stale limit card");
+    }
+
+    #[test]
     fn a_ready_line_does_not_use_the_tasks_hourly_slot() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
@@ -1377,6 +1434,16 @@ cli = "/bin/sh"
             Cause::Infra
         );
         assert_eq!(likely_cause("assertion failed", None), Cause::Code);
+        // Ordinary test output is not an infrastructure flake.
+        assert_eq!(likely_cause("test runner: 3 failed", None), Cause::Code);
+        assert_eq!(
+            likely_cause("test timed out waiting for render", None),
+            Cause::Code
+        );
+        assert_eq!(
+            likely_cause("ssh: connection timed out", None),
+            Cause::Infra
+        );
         // The required review is the hub's CLI review lane status.
         const REVIEW: &str = "atr/review-cli";
         let defaults = crate::config::parse_config_toml(
