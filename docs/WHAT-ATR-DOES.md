@@ -34,9 +34,9 @@ changed with `atr config set <key> <value>`; the full list is in
   **MCP** (a standard way for agents to call tools: `atr mcp` on the same
   machine, or `POST /mcp` with a token from another one), scripts can use the
   HTTP API (`POST /tasks`) or drop a file in an inbox folder, and you can use
-  Telegram or Slack. MCP on the same machine and the HTTP API are on; MCP over
-  the network needs a token; the inbox folder is off until you add an inbox
-  source.
+  Telegram or Slack. `atr mcp` is on and needs no token; `POST /mcp` and
+  `POST /tasks` are on and need the bearer token `atr init` writes; the inbox
+  folder is off until you add an inbox source.
 - **Chat in the terminal.** A bare `atr` opens a chat with your provider in
   the terminal, and `atr ask "<question>"` answers once and exits (for
   scripts). On; needs no background service.
@@ -61,8 +61,8 @@ changed with `atr config set <key> <value>`; the full list is in
   ([NEEDS.md](NEEDS.md)). On when you mark a provider with that capability.
 - **Run local models.** Through OpenCode, atr can use a model on your own
   machine (Ollama) or other model vendors; a model with no shell access is
-  kept to editing files and atr runs the checks itself. Off until you add such
-  a provider (`atr providers add`).
+  kept to editing files, and atr runs your checks for it when `[verify]` is
+  on. Off until you add such a provider (`atr providers add`).
 - **Save tokens with the prompt cache.** atr keeps each provider's session and
   resumes it, so the provider can reuse what it already read; `atr usage`
   shows the cache hit rate and tokens saved. On. Keeping a session warm
@@ -78,7 +78,9 @@ changed with `atr config set <key> <value>`; the full list is in
   when another one changes a file it read, and tasks can message each other
   (`atr message`). Off: `[swarm_awareness] enabled = true`.
 - **Compare two providers.** `atr add --compare grok,claude …` runs the same
-  task on both and keeps the better result (`atr compare show`). On, per task.
+  task on both and keeps the one that passed your checks with the smallest
+  change (`atr compare show`). Off until `[verify]` is on with commands for
+  that repo; then per task.
 - **Suggest labels for issues.** `atr triage run` asks a model for a label and
   comment suggestion; nothing is posted until you run `atr triage approve`. On,
   when you run it.
@@ -95,12 +97,12 @@ changed with `atr config set <key> <value>`; the full list is in
   so it cannot pass by weakening tests (`protect_tests`), unless the task is
   labelled `atr:tests-ok`. On when `[verify]` is on.
 - **Have a second model review the diff.** After the work is done, the
-  **driver** (the provider atr uses for planning and review, Grok Build by
-  default) reviews the diff and asks for fixes (`[review]`). Off:
+  **driver** (the provider atr uses for planning and review: Grok Build when it
+  is enabled, else your first enabled provider) reviews the diff and asks for fixes (`[review]`). Off:
   `[review] enabled = true`.
 - **Check without changing anything.** `--check-only` (or Telegram `/test`)
-  runs a proof: success with no file changes is `checked`, and any change is
-  held for you instead of pushed. On.
+  runs a proof: success with no file changes is `checked`, and a run that
+  changed files ends `needs_attention` and is not pushed. On.
 - **Prove app changes on devices.** A **proof** task runs your Maestro flows on
   an iOS simulator, an Android emulator or a phone against a pull request and
   reports PASS, FLAKY, NOT PROVEN or FAIL ([USE-CASES.md](USE-CASES.md#9-mobile-app-proofs)).
@@ -120,17 +122,21 @@ changed with `atr config set <key> <value>`; the full list is in
   **hub** is the one that picks up labelled GitHub issues and hands each part
   (a **lane**: coding, iOS proof, Android proof, research, review) to a worker
   with room for it ([hub-and-workers.md](hub-and-workers.md)). `atr service
-  install` sets up a hub beside the worker, but it starts paused and hands out
-  nothing until you add workers (`atr worker add`) and intake labels.
+  install` sets up a hub beside the worker with this machine already listed
+  as its worker and `atr:go` as the default intake label. A hub that never
+  ran before starts paused: `ATR_CONFIG=~/.config/atr/hub.toml atr resume`
+  starts it, and `atr worker add` adds other machines.
 - **Place work by load and fit.** The hub checks each worker's free slots,
-  load and memory, its capabilities (for example iOS), its working hours and
-  which repos it may take (`[hub.allowed_workers]`). On with the hub.
-- **Route by difficulty and quota.** The hub sends easy work to a cheap or
-  local model first, skips a provider close to its usage limit, and moves a
+  load and memory, its capabilities (for example iOS), working hours for a
+  daytime-only worker, and which repos it may take (`[hub.allowed_workers]`). On with the hub.
+- **Route by difficulty and quota.** The hub tries a cheap or local model
+  first for easy work when the task's provider list includes it, skips a provider close to its usage limit, and moves a
   failed task up a tier on retry (`[hub.router]`). On with the hub.
 - **Recover lost hand-overs.** A worker that does not pick up its lane in time
-  loses it to another worker once, and an issue open too long is closed out
-  (`ack_timeout`, `cycle_max_age`). On with the hub.
+  loses it to another worker once or has it released (`ack_timeout`, 3
+  minutes), and a hand-over still open after `cycle_max_age` (6 hours)
+  expires and its labels are cleaned up; the GitHub issue stays open. On with
+  the hub; `0` turns either limit off.
 - **Drain a machine.** `atr worker drain <name>` (or `/drain` in chat) stops new
   work for a worker while its running work finishes; `atr worker undrain`
   brings it back. On with the hub.
