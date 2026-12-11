@@ -3080,6 +3080,13 @@ owner = "app-bot"
                     "other",
                     json!({"attention_class": "no_op", "sent_back_to": "other-bot"}),
                 ),
+                // A shadow task is never sent anywhere: it stays stuck.
+                row(
+                    "example-app-3",
+                    3,
+                    "example-app",
+                    json!({"attention_class": "no_op", "shadow": true}),
+                ),
             ]),
             2,
         ),
@@ -3097,6 +3104,15 @@ owner = "app-bot"
         "{human}"
     );
     assert!(human.get("stuck").is_some(), "{human}");
+    let shadow = failed
+        .iter()
+        .find(|r| r["what"] == "example-app #3")
+        .unwrap();
+    assert!(
+        shadow["reason"].as_str().unwrap().starts_with("needs you"),
+        "{shadow}"
+    );
+    assert!(shadow.get("stuck").is_some(), "{shadow}");
 }
 
 /// #418: `/hub.json` says which release every host runs against the hub's,

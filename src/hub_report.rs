@@ -407,6 +407,14 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Cleared on every way out, a panic too.
+    struct Free;
+    impl Drop for Free {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::SeqCst);
+        }
+    }
+    let _free = Free;
     let now = Timestamp::now();
     let age = |at: &str| crate::rfc3339::parse(at).map(|t| now.duration_since(t).as_secs());
     for (id, at) in db.meta_with_prefix(SENT).unwrap_or_default() {
@@ -423,6 +431,11 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
         if crate::rfc3339::parse(&out.next).is_some_and(|t| t > now) {
             continue;
         }
+        // Sent already (its outbox row was not removed): do not send twice.
+        if db.meta_get(&format!("{SENT}{id}")).ok().flatten().is_some() {
+            let _ = db.meta_delete(&key);
+            continue;
+        }
         match crate::tincan::send_message(cfg, &out.owner, &out.message, cfg.notify.tincan.urgent) {
             Ok(()) => {
                 tracing::info!(owner = %out.owner, id = %id, "hub: needs_attention sent back to the repo owner");
@@ -436,7 +449,7 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
             Err(e) => {
                 out.tries += 1;
                 let wait = (300 * i64::from(out.tries)).min(3600);
-                out.next = (now + jiff::SignedDuration::from_secs(wait)).to_string();
+                out.next = crate::rfc3339::secs(now + jiff::SignedDuration::from_secs(wait));
                 tracing::warn!(owner = %out.owner, id = %id, tries = out.tries, "hub: needs_attention for the repo owner not sent yet: {e:#}");
                 if let Ok(text) = serde_json::to_string(&out) {
                     let _ = db.meta_set(&key, &text);
@@ -444,7 +457,6 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
             }
         }
     }
-    BUSY.store(false, Ordering::SeqCst);
 }
 
 // ------------------------------------------------- worker: what changed
