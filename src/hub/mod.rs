@@ -64,6 +64,11 @@ pub(super) const OBSERVED_FRESH_HOURS: i64 = 24;
 pub(super) const CLOSED_RECHECK_MINS: i64 = 10;
 /// `hub_notes` kind of that answer.
 const NOTE_GH_CLOSED: &str = "gh_closed";
+/// `hub_notes` kind: what GitHub last said (`open`, `merged`, `closed`)
+/// about the pull request, else the issue, of a worker task that ended
+/// needs_attention in the last day. The dashboard does not count a merged
+/// or closed one as stuck. Asked at most once per [`CLOSED_RECHECK_MINS`].
+pub(crate) const NOTE_ATTENTION_GH: &str = "attention_gh";
 
 /// What GitHub says about one issue or pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1730,6 +1735,9 @@ impl Hub<'_> {
             if let Err(e) = self.drop_closed_cycles() {
                 tracing::warn!("hub closed-issue pass failed: {e:#}");
             }
+            if let Err(e) = self.note_attention_items(&statuses) {
+                tracing::warn!("hub needs_attention GitHub check failed: {e:#}");
+            }
         }
         if let Err(e) = self.expire_stale_cycles() {
             tracing::warn!("hub expiry pass failed: {e:#}");
@@ -1761,6 +1769,66 @@ impl Hub<'_> {
             }
         }
         self.note_foreign_locks(&statuses);
+        Ok(())
+    }
+
+    /// Ask GitHub about the pull request (else the issue) of each worker
+    /// task that ended needs_attention in the last day, and keep the answer
+    /// in [`NOTE_ATTENTION_GH`]: one that was merged or closed since is
+    /// handled and no longer raises the dashboard's headline. Only items of
+    /// a repo this hub has a `[[repo]]` for are asked about, each at most
+    /// once per [`CLOSED_RECHECK_MINS`]. Nothing is edited or woken.
+    fn note_attention_items(&self, statuses: &Statuses) -> Result<()> {
+        let now = jiff::Timestamp::now();
+        let day = jiff::SignedDuration::from_hours(dash::RECENT_HOURS);
+        let recheck = jiff::SignedDuration::from_mins(CLOSED_RECHECK_MINS);
+        self.db
+            .hub_notes_prune(NOTE_ATTENTION_GH, &crate::rfc3339::millis(now - day - day))?;
+        let asked: HashMap<(String, i64), jiff::Timestamp> = self
+            .db
+            .hub_notes_kind(NOTE_ATTENTION_GH)?
+            .into_iter()
+            .filter_map(|(repo, n, _, at)| Some(((repo, n), crate::rfc3339::parse(&at)?)))
+            .collect();
+        let repos = self.cfg.effective_repos();
+        let mut done: HashSet<(String, i64)> = HashSet::new();
+        for t in statuses
+            .values()
+            .flatten()
+            .filter_map(|st| st.get("tasks").and_then(Value::as_array))
+            .flatten()
+        {
+            if t.get("status").and_then(Value::as_str) != Some("needs_attention") {
+                continue;
+            }
+            if !policy::task_time(t).is_some_and(|at| now.duration_since(at) <= day) {
+                continue;
+            }
+            let Some((slug, n, _)) = dash::attention_item(t) else {
+                continue;
+            };
+            let Some(repo) = repos
+                .iter()
+                .map(|r| r.github.trim())
+                .find(|g| !g.is_empty() && g.eq_ignore_ascii_case(&slug))
+            else {
+                continue;
+            };
+            let key = (repo.to_string(), n);
+            if !done.insert(key.clone()) {
+                continue;
+            }
+            if asked
+                .get(&key)
+                .is_some_and(|at| now.duration_since(*at) < recheck)
+            {
+                continue;
+            }
+            if let Some(state) = self.gh_state(repo, n) {
+                self.db.hub_notes_clear(repo, n, NOTE_ATTENTION_GH)?;
+                self.db.hub_note(repo, n, NOTE_ATTENTION_GH, state.word())?;
+            }
+        }
         Ok(())
     }
 
