@@ -707,15 +707,21 @@ fn spawn_off_socket(work: impl FnOnce() + Send + 'static) {
 
 pub async fn bot_loop(shared: Arc<Shared>) {
     let mut err_streak = 0u32;
+    // One Socket Mode receiver per app token on this host (#447): Slack
+    // hands each event to one of the open connections, so a second one
+    // would take events the first never sees. See `bot_lock`.
+    let mut lock = crate::bot_lock::Holder::new(crate::bot_lock::Kind::Slack);
     loop {
         let cfg = shared.config.read().unwrap().slack.clone();
         if !cfg.enabled {
             err_streak = 0;
+            lock.release();
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
         // Alerts-only mode (no allowed_user_ids) still ticks daily summary.
         if cfg.allowed_user_ids.is_empty() {
+            lock.release();
             // No socket here, so record whether this process can post at
             // all: `atr doctor` reads shadow.env, the service only has the
             // environment it was started with.
@@ -756,6 +762,14 @@ pub async fn bot_loop(shared: Arc<Shared>) {
                 Some(&health::missing_env_error(&cfg.bot_token_env)),
             );
             tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        }
+        if !lock.may_receive(&shared.config_path, &api_base(&cfg), &atoken) {
+            // Another process receives for this app token: post, never receive.
+            err_streak = 0;
+            let s2 = Arc::clone(&shared);
+            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         }
 

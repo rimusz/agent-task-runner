@@ -507,6 +507,17 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.
+- Bot silent, and `atr logs` shows `another atr process on this host already
+  receives for this bot token`: the same token is turned on in two configs
+  (on a host with a hub service, usually `config.toml` and `hub.toml`). Only
+  the first process to start polls. Set `[telegram] enabled = false` (or
+  `[slack] enabled = false`) in one of them and restart it. `getUpdates status
+  409` with `Another process polls this bot token` is the same on two hosts,
+  or a webhook on the token.
+- The bot answers `This bot runs in the hub service, which runs no tasks`:
+  the bot is on in `hub.toml`. Hub commands work there; for `/add`, `/code`,
+  `/test` and chat move it back to `config.toml`
+  ([hub-and-workers.md](hub-and-workers.md#the-chat-bot-in-the-hub-service)).
 - The chat answered only `success` (#400, before this fix): the CLI exited 0
   with no answer text, typically grok `--resume` of a session idle for days
   whose prompt prefix had changed. Now such a run is `empty_reply`: atr

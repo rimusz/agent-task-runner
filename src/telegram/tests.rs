@@ -4,6 +4,7 @@ use client::{draft_due, draft_payload, send_message_mode};
 use commands::update_thread_id;
 use std::sync::Arc;
 
+mod hub_bot;
 mod hub_forward;
 
 #[test]

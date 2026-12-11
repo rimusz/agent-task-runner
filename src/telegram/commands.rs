@@ -141,6 +141,9 @@ fn dispatch_message(
 ) -> Vec<Outgoing> {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let assistant_on = cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
+    if !shared.role().runs_tasks() && needs_task_runner(text, plain_drain(shared, text).is_some()) {
+        return vec![plain_outgoing(chat, HUB_RUNS_NO_TASKS)];
+    }
     if let Some(mid) = reply_to_message_id {
         if !text.starts_with('/') {
             if let Some(key) = lookup_task_message(shared, chat, mid) {
@@ -174,6 +177,47 @@ fn dispatch_message(
         vec![handle_assistant(shared, chat, text, None)]
     } else {
         vec![assistant_off_outgoing(chat)]
+    }
+}
+
+/// What a bot in the hub service (role `hub`, #447) answers to a message
+/// that needs a task runner: that process runs no tasks, so a queued task or
+/// a chat turn would wait there for ever.
+pub(super) const HUB_RUNS_NO_TASKS: &str =
+    "This bot runs in the hub service, which runs no tasks. \
+Hub commands work here: /workers, /hosts, /drain, /undrain, /hub cycles, /hub reset, /dashboard. \
+Tasks (/add, /code, /test and the other task commands), /watch, replies to task messages and chat with the \
+assistant need the bot in a worker's config for now.";
+
+/// True when `text` needs this process to run tasks: a Work command, a Chat
+/// command other than /help, /watch, a reply or `@provider` message, or chat with
+/// the assistant. Hub commands, watch commands and the agent's own commands
+/// do not; nor does plain text that runs a command (`plain_cmd`: a
+/// `drain <worker>` that [`plain_drain`] takes).
+pub(super) fn needs_task_runner(text: &str, plain_cmd: bool) -> bool {
+    let text = text.trim();
+    if text.starts_with('/') {
+        let cmd = strip_bot_mention(text);
+        let word = cmd.split_whitespace().next().unwrap_or("");
+        return super::command_table::lookup(word).is_some_and(|c| match c.group {
+            super::command_table::Group::Work => true,
+            super::command_table::Group::Chat => c.name != "help",
+            // Supervises the tasks of this process: none on a hub.
+            _ => c.name == "watch",
+        });
+    }
+    !plain_cmd
+}
+
+fn plain_outgoing(chat: i64, text: &str) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text: text.into(),
+        markup: None,
+        edit_message_id: None,
+        callback_toast: None,
+        task_key: None,
+        thread_id: None,
     }
 }
 

@@ -31,6 +31,8 @@ sequenceDiagram
 
 **Hub** (any `atr serve` with `[hub] enabled = true`, unless it runs as `--role worker`): watches the intake labels, reads each worker's `/status`, claims issues, follows outcomes, retries or moves failures, sends the end-wake. The hub's own host is also a worker (`local = true`, at most one; a hub-only service has none). Intake lists both issues and pull requests (`gh issue list` does not return labelled PRs) and claims a PR with the same `gh issue edit`.
 
+**Chat bot** (Telegram and Slack): runs in whichever process has it turned on. By default that is the worker service (`atr service install` turns it off in `hub.toml`); with `[telegram] enabled = true` / `[slack] enabled = true` in `hub.toml` and off in `config.toml` the hub service runs it. A bot in the hub service runs the hub commands in that process and answers task commands and chat with a plain "this process runs no tasks" (it queues nothing there). One bot token has one receiver: a lock file beside the config, keyed by a hash of the token, keeps a second process on the same host from polling or opening a socket, and Telegram's HTTP 409 for a second poller anywhere is logged as an error. See [hub-and-workers.md](hub-and-workers.md#the-chat-bot-in-the-hub-service).
+
 **Worker** (every `atr serve`, hub included): its own queue, its own GitHub token (never copied), its own poller (lists both issues and pull requests via `gh issue list` and `gh pr list`). It watches only its own labels: `atr:<name>`, `atr:<name>:ios`, `atr:<name>:android`. Never the intake label. With `[hub_report]` set it also tells the hub when a task is queued, starts, finishes or fails, and sends a heartbeat (see [Worker reports and heartbeats](#worker-reports-and-heartbeats)).
 
 ## Labels

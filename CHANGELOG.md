@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- The hub service can run the Telegram and Slack bot (part 1 of #447). Turn the bot on in `hub.toml` (`[telegram] enabled = true`, `[slack] enabled = true`) and off in `config.toml`; it stays off in `hub.toml` by default, so nothing changes until you move it, and a single process or a worker with its own bot and no hub works as before. A bot in the hub service runs `/workers`, `/drain`, `/undrain`, `/hosts` and `/hub cycles` / `/hub reset` in that process (no `command_token_file` needed). The hub runs no tasks, so it answers task commands (`/add`, `/code`, `/test`, …), `/watch`, replies to task messages and chat with the assistant with "This bot runs in the hub service, which runs no tasks…" and queues nothing; routing those through the hub is a later part. The `POST /hub/command` forwarding from #449 stays for a bot that runs in the worker service. One bot token has one receiver: before atr polls Telegram or opens a Slack socket it takes a lock file beside its config, named after a hash of the token (never the token). A second process on the same host with the same token on (for example the bot left on in both `config.toml` and `hub.toml`) does not receive, logs `another atr process on this host already receives for this bot token` as an error every 10 minutes, keeps sending its own alerts, and takes the bot over within about 30 seconds after the first one stops. Telegram's HTTP 409 for a second poller on another host (or a webhook) is now logged as an error with a one-minute wait between tries. LOCKSTEP: none (no wire change).
+
 ## v0.1.84 (2026-12-11)
 
 ### Changed
