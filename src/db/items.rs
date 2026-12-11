@@ -47,7 +47,8 @@ const ITEMS_TABLES: &str = r#"
 /// transaction: a crash part way leaves none of them, never `items` alone.
 /// Only the write paths call it.
 fn ensure_items_tables(conn: &Connection) -> Result<()> {
-    if items_tables_exist(conn)? {
+    // All three, so a set left partial by an older build is completed.
+    if items_table_count(conn)? == 3 {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
@@ -58,6 +59,23 @@ fn ensure_items_tables(conn: &Connection) -> Result<()> {
 
 /// True when the items tables exist (a read never creates them).
 fn items_tables_exist(conn: &Connection) -> Result<bool> {
+    Ok(items_table_count(conn)? == 3)
+}
+
+/// How many of the three items tables exist.
+fn items_table_count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+         AND name IN ('items', 'item_links', 'item_comments')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The `items` table itself exists (a write to an item may go on; a set
+/// left partial is completed first). Reads use [`items_tables_exist`]: a
+/// partial set reads as empty and is never an error.
+fn items_table_present(conn: &Connection) -> Result<bool> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'items'",
         [],
@@ -87,6 +105,40 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 }
 
 impl Db {
+    /// A new item, `in progress`, linked to `reference`, in one transaction:
+    /// no item without its link.
+    pub fn item_create_linked(
+        &self,
+        title: &str,
+        done_means: &str,
+        origin: &str,
+        kind: LinkKind,
+        reference: &str,
+    ) -> Result<i64> {
+        let reference = items::clean(reference, items::REF_MAX);
+        anyhow::ensure!(!reference.is_empty(), "a link needs a reference");
+        let title = items::clean(title, items::TITLE_MAX);
+        anyhow::ensure!(!title.is_empty(), "an item needs a title");
+        let done_means = items::clean(done_means, items::TEXT_MAX);
+        let origin = items::clean(origin, items::REF_MAX);
+        let now = now_rfc3339();
+        let conn = self.lock();
+        ensure_items_tables(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO items (title, done_means, status, origin, created, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![title, done_means, Status::InProgress.as_str(), origin, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO item_links (item_id, kind, ref, added) VALUES (?1, ?2, ?3, ?4)",
+            params![id, kind.as_str(), reference, now],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// A new item, `in progress`. The title must not be empty.
     pub fn item_create(&self, title: &str, done_means: &str, origin: &str) -> Result<i64> {
         let title = items::clean(title, items::TITLE_MAX);
@@ -139,15 +191,35 @@ impl Db {
         Ok(rows)
     }
 
+    /// The open items made from one chat or thread (`origin`), newest change
+    /// first, at most `limit`.
+    pub fn items_open_from(&self, origin: &str, limit: usize) -> Result<Vec<Item>> {
+        let conn = self.lock();
+        if !items_tables_exist(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items
+             WHERE origin = ?1 AND status NOT IN ('done', 'cancelled')
+             ORDER BY updated DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt
+            .query_map(params![origin, limit as i64], row_to_item)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Set the status. Leaving `needs you` clears the question and its
     /// options; done and cancelled stamp `closed_at`, any other status
     /// clears it. False when there is no such item.
     pub fn item_set_status(&self, id: i64, status: Status) -> Result<bool> {
         let now = now_rfc3339();
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(false);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let n = conn.execute(
             "UPDATE items SET
                 status = ?1,
@@ -171,9 +243,11 @@ impl Db {
         let options = serde_json::to_string(&items::clean_options(options))?;
         let now = now_rfc3339();
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(false);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let n = conn.execute(
             "UPDATE items SET status = 'needs_you', question = ?1, options = ?2,
                 closed_at = NULL, updated = ?3
@@ -190,9 +264,11 @@ impl Db {
         anyhow::ensure!(!reference.is_empty(), "a link needs a reference");
         let now = now_rfc3339();
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(false);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let exists: bool = conn
             .query_row("SELECT 1 FROM items WHERE id = ?1", params![id], |_| Ok(()))
             .optional()?
@@ -261,9 +337,11 @@ impl Db {
         let author = items::clean(author, 40);
         let now = now_rfc3339();
         let conn = self.lock();
-        if !items_tables_exist(&conn)? {
+        if !items_table_present(&conn)? {
             return Ok(None);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let exists: bool = conn
             .query_row("SELECT 1 FROM items WHERE id = ?1", params![id], |_| Ok(()))
             .optional()?
@@ -305,6 +383,51 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The owner's answer to a needs-you question, in one transaction: only
+    /// while the item still needs you with exactly `question` and `options`
+    /// (else nothing changes and the answer is `false`). The answer is kept
+    /// as a note (`answered: <choice>`) and the item goes to `then`.
+    pub fn item_answer(
+        &self,
+        id: i64,
+        question: &str,
+        options: &[String],
+        choice: &str,
+        then: Status,
+    ) -> Result<bool> {
+        let body = items::clean(&format!("answered: {choice}"), items::COMMENT_MAX);
+        let now = now_rfc3339();
+        let options = serde_json::to_string(options)?;
+        let conn = self.lock();
+        if !items_table_present(&conn)? {
+            return Ok(false);
+        }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        let n = tx.execute(
+            "UPDATE items SET
+                status = ?1,
+                question = '',
+                options = '[]',
+                closed_at = CASE
+                    WHEN ?1 IN ('done', 'cancelled') THEN COALESCE(closed_at, ?2)
+                    ELSE NULL END,
+                updated = ?2
+             WHERE id = ?3 AND status = 'needs_you' AND question = ?4 AND options = ?5",
+            params![then.as_str(), now, id, question, options],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO item_comments (item_id, at, author, body) VALUES (?1, ?2, 'owner', ?3)",
+            params![id, now, body],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// How many items are in each status (all zero before the first item).
@@ -383,6 +506,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn a_partial_table_set_is_completed_on_the_next_write() {
+        let (_d, db) = db();
+        db.execute_batch_for_test(
+            "CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                done_means TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'in_progress',
+                question TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '[]',
+                origin TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, updated TEXT NOT NULL,
+                closed_at TEXT)",
+        )
+        .unwrap();
+        // An item already in it: a link or a note completes the set too.
+        db.execute_batch_for_test(
+            "INSERT INTO items (title, created, updated) VALUES ('old', 'x', 'x')",
+        )
+        .unwrap();
+        assert!(db.item_link(1, LinkKind::Task, "t0").unwrap());
+        assert!(db.item_comment(1, "owner", "x").unwrap().is_some());
+        let id = db.item_create("a", "", "").unwrap();
+        assert!(db.item_link(id, LinkKind::Task, "t1").unwrap());
+    }
+
+    #[test]
+    fn an_item_made_with_its_link_has_both_or_neither() {
+        let (_d, db) = db();
+        let id = db
+            .item_create_linked("Fix it", "", "tg:1", LinkKind::Task, "k1")
+            .unwrap();
+        assert_eq!(db.items_linked_to(LinkKind::Task, "k1").unwrap(), vec![id]);
+        assert!(db
+            .item_create_linked("x", "", "", LinkKind::Task, " ")
+            .is_err());
+        assert!(db
+            .item_create_linked(" ", "", "", LinkKind::Task, "k2")
+            .is_err());
+        assert_eq!(db.items_list(false, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_the_question_asked_and_lands_once() {
+        let (_d, db) = db();
+        let id = db.item_create("a", "", "").unwrap();
+        let opts: Vec<String> = vec!["Done".into(), "Not yet".into()];
+        db.item_needs_you(id, "Is it done?", &opts).unwrap();
+        // Another question: nothing changes.
+        assert!(!db
+            .item_answer(id, "Other?", &opts, "Done", Status::Done)
+            .unwrap());
+        assert!(db
+            .item_answer(id, "Is it done?", &opts, "Done", Status::Done)
+            .unwrap());
+        let it = db.item_get(id).unwrap().unwrap();
+        assert_eq!(it.status, Status::Done);
+        assert!(it.closed_at.is_some() && it.question.is_empty());
+        // The same answer again: already answered.
+        assert!(!db
+            .item_answer(id, "Is it done?", &opts, "Done", Status::Done)
+            .unwrap());
+        let notes = db.item_comments(id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].body, "answered: Done");
     }
 
     #[test]

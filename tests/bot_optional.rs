@@ -86,7 +86,11 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
         cfg.telegram.items.enabled = true;
         // A broken items store: a table of that name with none of its columns.
         let conn = rusqlite::Connection::open(&cfg.state_db).unwrap();
-        conn.execute_batch("CREATE TABLE items (x TEXT)").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (x TEXT); CREATE TABLE item_links (y TEXT);
+             CREATE TABLE item_comments (z TEXT)",
+        )
+        .unwrap();
         let features = atr::telegram::features::list(&cfg);
         assert!(
             features.iter().filter(|(_, on, _)| *on).count() >= 7,
@@ -98,6 +102,20 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
     let (t_on, status_on, runs_on) = run_one(&on, "core-1").await;
     no_chat_tasks(&on);
 
+    // The items hook ran on the task's events, failed on the broken store,
+    // and only left its error for `atr doctor`.
+    assert!(
+        on.shared
+            .db
+            .meta_get(atr::items::LAST_ERROR_KEY)
+            .unwrap()
+            .is_some(),
+        "the items hook saw the task's events"
+    );
+    assert_eq!(
+        off.shared.db.meta_get(atr::items::LAST_ERROR_KEY).unwrap(),
+        None
+    );
     assert_eq!(status_on, status_off, "same end state");
     assert_eq!(runs_on, runs_off, "same runs and outcomes");
     assert!(

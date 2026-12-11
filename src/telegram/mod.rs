@@ -95,6 +95,21 @@ pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
 pub(crate) use task_card::deliver_task_reply;
+
+/// The item origin (`tg:<chat>`, `sl:<channel>[/<thread>]`) of a chat
+/// session key, so a turn sees only the items asked for in that chat.
+pub(crate) fn item_origin_of_session(key: &str) -> Option<String> {
+    if let Some(channel) = crate::slack::channel_from_assistant_key(key) {
+        let thread = crate::slack::thread_from_assistant_key(key);
+        return Some(watch::Target::Slack { channel, thread }.encode());
+    }
+    chat_from_assistant_key(key).map(|c| watch::Target::Telegram(c).encode())
+}
+
+/// Ask the owner about an item (#402), off the caller's thread.
+pub(crate) fn ask_owner_about_item(cfg: &Config, item: &crate::items::Item) {
+    items_cmds::ask_owner(cfg, item)
+}
 pub(crate) use task_card::{report_back, report_back_watched};
 
 pub(super) const MAX_TEXT: usize = 3500;

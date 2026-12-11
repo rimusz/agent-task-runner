@@ -7,6 +7,10 @@ use crate::app::Role;
 const KEY: &str = "hub-command-test-key";
 
 /// Serve `router` on a loopback port from a background runtime.
+/// A fake hub. Its handlers read the request body before they answer (the
+/// fallbacks take `Bytes`): a reply sent before the POST body is read can
+/// reach the client as a reset, which ureq reports as "Invalid argument"
+/// in the status line (seen on macOS CI).
 fn serve(router: axum::Router) -> String {
     let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std_l.set_nonblocking(true).unwrap();
@@ -218,7 +222,10 @@ fn a_hub_that_is_down_or_older_is_reported_not_claimed() {
     assert!(!out.contains("takes new lanes"), "{out}");
 
     // An older hub has no /hub/command: a bare 404.
-    let older = serve(axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND }));
+    let older = serve(
+        axum::Router::new()
+            .fallback(|_body: axum::body::Bytes| async { axum::http::StatusCode::NOT_FOUND }),
+    );
     let out = say(&bot(&older, Some(KEY), ""), "/drain m1");
     assert!(out.contains("older atr"), "{out}");
     assert!(out.contains("Nothing changed"), "{out}");
@@ -295,7 +302,9 @@ fn plain_drain_text_stays_chat_where_no_hub_is_reachable() {
 fn a_hub_error_after_the_request_is_not_called_unchanged() {
     // A 500 may come after the hub wrote its config: say it is unknown.
     let broken = serve(
-        axum::Router::new().fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        axum::Router::new().fallback(|_body: axum::body::Bytes| async {
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        }),
     );
     let out = say(&bot(&broken, Some(KEY), ""), "/drain m1");
     assert!(out.contains("may or may not have applied it"), "{out}");
@@ -397,7 +406,10 @@ fn hosts_falls_back_to_the_local_view_with_a_note() {
     assert!(!out.contains("Nothing changed"), "{out}");
 
     // An older hub without /hub/command: a bare 404.
-    let older = serve(axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND }));
+    let older = serve(
+        axum::Router::new()
+            .fallback(|_body: axum::body::Bytes| async { axum::http::StatusCode::NOT_FOUND }),
+    );
     let out = say(&bot(&older, Some(KEY), ""), "/hosts");
     assert!(out.contains("older atr"), "{out}");
     assert!(out.contains("this process's own view"), "{out}");
@@ -405,7 +417,7 @@ fn hosts_falls_back_to_the_local_view_with_a_note() {
 
 /// A hub with /hub/command from before /hosts: serde refuses the command.
 fn hub_without_hosts() -> String {
-    serve(axum::Router::new().fallback(|| async {
+    serve(axum::Router::new().fallback(|_body: axum::body::Bytes| async {
         (
             axum::http::StatusCode::BAD_REQUEST,
             axum::Json(json!({"ok": false, "error": "bad request: unknown variant `hosts`, expected one of `drain`, `undrain`, `workers` at line 1 column 16"})),
@@ -500,7 +512,9 @@ fn hub_changes_with_a_bad_key_or_a_hub_error_say_what_is_known() {
 
     // A 500 may come after the hub changed its state db.
     let broken = serve(
-        axum::Router::new().fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        axum::Router::new().fallback(|_body: axum::body::Bytes| async {
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        }),
     );
     let bot = bot(&broken, Some(KEY), "");
     let o = handle_update(&bot, &tg_msg("/hub reassign acme/app 5"))

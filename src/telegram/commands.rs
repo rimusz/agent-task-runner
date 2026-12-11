@@ -1274,7 +1274,13 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         None => chat.to_string(),
     };
     let source_name = source_kind.as_str();
-    match shared.submit_with_model(
+    // Items (#402): one item per task started from chat (off: nothing),
+    // made and linked before the task is queued, so its first event finds it.
+    let item_id = super::items_cmds::item_for_new_task(shared, chat, &key, &title);
+    let item = item_id
+        .map(|id| format!(" · item #{id}"))
+        .unwrap_or_default();
+    let submitted = shared.submit_with_model(
         &key,
         &prompt,
         source_name,
@@ -1287,7 +1293,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             output_kind: Some(if spec.pr { "pr" } else { "reply" }.into()),
             output_spec: Some(output_spec),
             source_kind: Some(source_name.into()),
-            title: Some(title),
+            title: Some(title.clone()),
             allow_empty_repo: allow_empty,
             provider_hint: provider_hint.clone(),
             needs: Vec::new(),
@@ -1299,7 +1305,12 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             ..Default::default()
         },
         model.as_deref(),
-    ) {
+    );
+    if submitted.is_err() {
+        // Not queued: its item is cancelled, never left open.
+        super::items_cmds::cancel_unqueued_item(shared, item_id, &key);
+    }
+    match submitted {
         Ok(SubmitOutcome::Accepted) => {
             // telegram agent: remember the key (no-op unless memory is on).
             crate::tgagent::note_queued(shared, &key);
@@ -1307,10 +1318,10 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 chat_id: chat,
                 text: if report_back {
                     format!(
-                        "queued {key} ({kind_label}){on}; I will report back here when it finishes, fails or needs attention"
+                        "queued {key} ({kind_label}){on}{item}; I will report back here when it finishes, fails or needs attention"
                     )
                 } else {
-                    format!("queued {key} ({kind_label}){on}")
+                    format!("queued {key} ({kind_label}){on}{item}")
                 },
                 markup: None,
                 edit_message_id: None,
@@ -1323,7 +1334,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             crate::tgagent::note_queued(shared, &key);
             Outgoing {
                 chat_id: chat,
-                text: format!("queued follow-up on {key} ({kind_label}){on}"),
+                text: format!("queued follow-up on {key} ({kind_label}){on}{item}"),
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,

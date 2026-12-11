@@ -238,3 +238,228 @@ fn slack_items_words_need_items_on_and_a_number() {
     assert_eq!(w(true, false, "done 3"), None);
     assert_eq!(w(false, true, "done 3"), None);
 }
+
+// --- part 3: the assistant and task events ---
+
+fn asked() -> Vec<(String, String, Option<Value>)> {
+    std::mem::take(&mut *items_cmds::ASKED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[test]
+fn a_task_started_from_chat_gets_an_item_and_its_events_update_it() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ITEMS_ON);
+    let body = add_and_confirm(&shared, "/add what is 2+2?");
+    assert!(body.contains("· item #1"), "{body}");
+    let key = shared.db.list_tasks().unwrap()[0].key.clone();
+    let it = shared.db.item_get(1).unwrap().unwrap();
+    assert_eq!(it.title, "what is 2+2?");
+    assert_eq!(it.origin, "tg:42");
+    assert_eq!(
+        shared
+            .db
+            .items_linked_to(crate::items::LinkKind::Task, &key)
+            .unwrap(),
+        vec![1]
+    );
+
+    // The task's events, as the scheduler sends them.
+    let cfg = shared.config.read().unwrap().clone();
+    let mut task = shared.db.get_task(&key).unwrap().unwrap();
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Start, "start", &task);
+    assert_eq!(
+        shared.db.item_get(1).unwrap().unwrap().status,
+        crate::items::Status::InProgress
+    );
+    task.status = "waiting".into();
+    let _ = asked();
+    crate::items::on_task_event(
+        &shared,
+        &cfg,
+        crate::notify::Event::Finished,
+        &format!("finished {key} provider=claude"),
+        &task,
+    );
+    let it = shared.db.item_get(1).unwrap().unwrap();
+    assert_eq!(it.status, crate::items::Status::NeedsYou);
+    assert_eq!(it.options, vec!["Done", "Not yet"]);
+    let sent: Vec<_> = asked()
+        .into_iter()
+        .filter(|(_, text, _)| text.contains(&key))
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let (target, text, markup) = &sent[0];
+    assert_eq!(target, "tg:42");
+    assert!(text.contains("Is this done?"), "{text}");
+    // The owner taps Done: the item is closed.
+    let done = markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // "Not yet" on a second finish puts it back to in progress.
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "", &task);
+    let again = asked().pop().unwrap();
+    let not_yet = again.2.as_ref().unwrap()["inline_keyboard"][0][1]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let o = tap(&shared, &not_yet);
+    assert!(
+        o.text
+            .contains("you answered: Not yet (back to in progress)"),
+        "{}",
+        o.text
+    );
+    assert_eq!(
+        shared.db.item_get(1).unwrap().unwrap().status,
+        crate::items::Status::InProgress
+    );
+    // The first question's button was answered already; a new finish asks
+    // again and Done closes it.
+    let o = tap(&shared, &done);
+    assert!(o.text.contains("already answered"), "{}", o.text);
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "", &task);
+    let done = asked().pop().unwrap().2.unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let o = tap(&shared, &done);
+    assert!(o.text.contains("you answered: Done (done)"), "{}", o.text);
+    assert_eq!(
+        shared.db.item_get(1).unwrap().unwrap().status,
+        crate::items::Status::Done
+    );
+}
+
+#[test]
+fn items_off_a_chat_task_gets_no_item_and_events_read_nothing() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let body = add_and_confirm(&shared, "/add what is 2+2?");
+    assert!(!body.contains("item #"), "{body}");
+    let cfg = shared.config.read().unwrap().clone();
+    let mut task = shared.db.list_tasks().unwrap().remove(0);
+    task.status = "waiting".into();
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "x", &task);
+    assert_eq!(items_tables(&shared), 0);
+    assert_eq!(
+        shared.db.meta_get(crate::items::LAST_ERROR_KEY).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_broken_items_store_never_stops_a_chat_task_or_an_event() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ITEMS_ON);
+    let path = shared.config.read().unwrap().state_db.clone();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE items (x TEXT); CREATE TABLE item_links (y TEXT); CREATE TABLE item_comments (z TEXT)")
+        .unwrap();
+    let body = add_and_confirm(&shared, "/add what is 2+2?");
+    assert!(
+        body.contains("queued") && !body.contains("item #"),
+        "{body}"
+    );
+    assert_eq!(shared.db.list_tasks().unwrap().len(), 1);
+    let cfg = shared.config.read().unwrap().clone();
+    let task = shared.db.list_tasks().unwrap().remove(0);
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Start, "start", &task);
+    let last = shared
+        .db
+        .meta_get(crate::items::LAST_ERROR_KEY)
+        .unwrap()
+        .expect("the error is kept for doctor");
+    assert!(!last.is_empty());
+}
+
+#[test]
+fn the_assistant_drives_items_commands_only_while_items_are_on() {
+    let reply = "Sure.\nATR: /item new Tidy the docs | page merged\nATR: /needs_you 2 Which first? | A | B\nATR: /done 2\nATR: /items\n```\nATR: /items all\n```\n";
+    assert_eq!(
+        items_cmds::extra_commands(reply),
+        vec![
+            "/item new Tidy the docs | page merged",
+            "/needs_you 2 Which first? | A | B",
+            "/items",
+        ]
+    );
+    // Not in the always-driveable list: off, an `ATR: /items` line does nothing.
+    assert!(parse_atr_commands(reply).is_empty());
+}
+
+#[test]
+fn the_prompt_prefix_is_unchanged_with_items_off_and_says_how_with_items_on() {
+    let shared = harness_shared();
+    let off_cfg = shared.config.read().unwrap().clone();
+    let mut off = String::new();
+    extend_assistant_prefix(&off_cfg, &mut off);
+    assert!(!off.contains("## Items"));
+    let mut on_cfg = off_cfg.clone();
+    on_cfg.telegram.items.enabled = true;
+    let mut on = String::new();
+    extend_assistant_prefix(&on_cfg, &mut on);
+    assert!(
+        on.starts_with(&off),
+        "items only add to the end of the prefix"
+    );
+    assert!(
+        on.contains("## Items") && on.contains("ATR: /needs_you"),
+        "{on}"
+    );
+}
+
+#[test]
+fn a_chat_turn_sees_only_the_items_asked_for_in_that_chat() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    // The owner in chat 42, a guest allowed in chat 43.
+    let shared = harness_shared_with(&format!(
+        "{ITEMS_ON}[telegram.agent]\nenabled = true\n[[telegram.agent.owner]]\nname = \"owner\"\ntelegram = 42\n"
+    ));
+    let owners = shared
+        .db
+        .item_create("Owner secret plan", "", "tg:42")
+        .unwrap();
+    shared
+        .db
+        .item_comment(owners, "owner", "private note")
+        .unwrap();
+    let guest_key = assistant_task_key(43);
+    let owner_key = assistant_task_key(42);
+    assert_eq!(item_origin_of_session(&owner_key).as_deref(), Some("tg:42"));
+    let guest_origin = item_origin_of_session(&guest_key).unwrap();
+    assert_eq!(guest_origin, "tg:43");
+    let guest_block = crate::items::prompt_block(&shared.db, &guest_origin);
+    assert!(!guest_block.contains("Owner secret plan"), "{guest_block}");
+    assert!(!guest_block.contains("private note"), "{guest_block}");
+    let owner_block = crate::items::prompt_block(&shared.db, "tg:42");
+    assert!(owner_block.contains("Owner secret plan"), "{owner_block}");
+    // A topic of the owner's chat is the same chat.
+    let topic = format!("{owner_key}_t9");
+    assert_eq!(item_origin_of_session(&topic).as_deref(), Some("tg:42"));
+    // A Slack thread session maps back to the origin its items were made with.
+    let slack = watch::Target::Slack {
+        channel: "C42".into(),
+        thread: Some("1700000000.000100".into()),
+    };
+    let key = crate::slack::assistant_task_key("C42", Some("1700000000.000100"));
+    assert_eq!(item_origin_of_session(&key), Some(slack.encode()));
+    let dm = crate::slack::assistant_task_key("D1", None);
+    assert_eq!(item_origin_of_session(&dm).as_deref(), Some("sl:D1"));
+}
+
+#[test]
+fn an_item_for_a_task_that_was_not_queued_is_cancelled() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ITEMS_ON);
+    let id = items_cmds::item_for_new_task(&shared, 42, "k-x", "Try it").unwrap();
+    items_cmds::cancel_unqueued_item(&shared, Some(id), "k-x");
+    let it = shared.db.item_get(id).unwrap().unwrap();
+    assert_eq!(it.status, crate::items::Status::Cancelled);
+    assert_eq!(
+        shared.db.item_comments(id).unwrap().pop().unwrap().body,
+        "task k-x was not queued"
+    );
+    items_cmds::cancel_unqueued_item(&shared, None, "k-y");
+}

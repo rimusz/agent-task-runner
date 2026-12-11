@@ -973,20 +973,53 @@ in the `/` menu and `/help` only while items are on):
 - `/needs_you <n> [question [| option | option …]]` (also `/needs-you`)
   marks it as needing you; up to four options become quick-reply buttons.
   A tap keeps the answer as a note (`answered: <option>`) and puts the item
-  back to in progress; a button from an older question changes nothing.
+  back to in progress (an answer of `Done` closes it); a button from an
+  older or already answered question changes nothing.
 
 With `[slack] word_commands` on, the plain words work in a Slack DM too:
 `items`, `items all`, and `item`, `done` or `needs-you` followed by an item
 number (`done 3`, `item 3 note …`, `item new …`). "done" alone, or followed
 by anything other than a number, stays chat. With owners listed
-(`[[telegram.agent.owner]]`) only an owner may use the items commands and
-buttons; otherwise the chat allow-list decides, as for every command. With
-items off, the commands answer `items are off; set [telegram.items] enabled
-= true` and read nothing, and the Slack words are chat as before. The
-commands work in the hub service too when the bot runs there: they read and
-write that process's own state db, and nothing is forwarded. The assistant
-creating and updating items from task events, and the dashboard, follow in
-the next parts of #402.
+(`[[telegram.agent.owner]]`, which needs `[telegram.agent] enabled`) only an
+owner may use the items commands and buttons; otherwise the chat allow-list
+decides, as for every command. With items off, the commands answer `items
+are off; set [telegram.items] enabled = true` and read nothing, and the
+Slack words are chat as before. The commands work in the hub service too
+when the bot runs there: they read and write that process's own state db,
+and nothing is forwarded.
+
+The assistant and task events (while items are on):
+
+- Every task started from a chat (`/add`, `/code`, `/test`, or the Confirm of
+  the assistant's proposal) gets an item with the task's title, linked to
+  the task before it is queued (a task that then cannot be queued cancels
+  its item), and the `queued …` line names it (`· item #3`).
+- The task's events update its items, each with a note by `atr`: a start
+  puts them in progress; a finish that rests (`waiting`) asks the owner in
+  the chat or thread the request came from, `Task <key> finished. Is this
+  done?`, with **Done** and **Not yet** buttons (Done closes the item); a
+  failure or needs attention marks them as needing you (the task's own
+  alert keeps its buttons); a cancel adds a note. The question is sent on
+  its own thread, and an error in the items store is logged and shown by
+  `atr doctor` (`last error (last 24 hours)`): the task runs on as before.
+- The assistant's prompt says how to use items (a stable block, only while
+  on) and each chat turn lists the open items asked for in that chat or
+  thread (up to 10, after the cached part; never another chat's items, so a
+  guest in another allowed chat does not see the owner's). The assistant may add `ATR: /item new <title> | <done means>`,
+  `ATR: /item <n> note <text>` and `ATR: /needs_you <n> <question> |
+  <option> | …` lines; it never closes an item (`/done` is not one it can
+  drive). Those lines see and change only the items made in that same chat
+  or thread, and their notes are by `assistant`. With owners listed they
+  run only in an owner's own chat: a Telegram chat whose id is an owner's,
+  or a Slack DM whose person is an owner (a Slack channel thread is shared,
+  so its replies drive no items then). A quick-reply answer is a note on
+  the item, which the assistant sees in its next turn.
+- In the hub service the bot starts no tasks, so its items get no task
+  events. A hub proof (`/test <repo> #<n>`) runs through GitHub labels and
+  gets no item. The done question goes to the Telegram chat, not to a
+  forum topic in it.
+
+The dashboard follows in the last part of #402.
 
 Session and answer rules for the chat (#400):
 

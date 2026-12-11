@@ -51,6 +51,10 @@ pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String)
         // context, cached with the session (only the turn log is per turn).
         prefix.push_str(&crate::tgagent::stable_context(cfg));
     }
+    // Items (#402): stable, config-derived; off, the prefix is unchanged.
+    if cfg.telegram.items.enabled {
+        prefix.push_str(crate::items::PROMPT_INSTRUCTIONS);
+    }
 }
 
 /// Stable prompt suffix: skill + no-shell contract. Same bytes every assistant turn.
@@ -714,11 +718,19 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             }
         }
     }
+    // Items (#402): /items, /item and /needs_you are driveable only while
+    // on, and run as the session's speaker (`items_cmds::handle_for_session`).
+    let mut item_cmds = if shared.config.read().unwrap().telegram.items.enabled {
+        super::items_cmds::extra_commands(&raw)
+    } else {
+        Vec::new()
+    };
     // A turn that holds an incident reads untrusted task output: it drives
     // no command at all (`ATR:` lines and agent extras alike, after both are
     // merged), also when a user message shares the turn.
     if !watch_msgs.is_empty() {
         cmds.clear();
+        item_cmds.clear();
     }
     // `/diag` requests run after delivery (`diag::after_turn`), never as chat commands.
     let diags = super::diag::requested(&cmds);
@@ -734,8 +746,10 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
                 })
                 .collect();
             format!("Checking: {}…", what.join(", "))
-        } else if cmds.is_empty() {
+        } else if cmds.is_empty() && item_cmds.is_empty() {
             "(no assistant text)".into()
+        } else if cmds.is_empty() {
+            "Items:".into()
         } else {
             "Proposed command — Confirm to apply.".into()
         };
@@ -760,6 +774,11 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         } else {
             outs.push(handle_command(shared, chat, &cmd));
         }
+    }
+    for cmd in item_cmds {
+        outs.push(super::items_cmds::handle_for_session(
+            shared, chat, key, &cmd,
+        ));
     }
     outs
 }

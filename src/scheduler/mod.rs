@@ -96,6 +96,8 @@ pub(crate) fn notify_run(
         snap.key = task.key.clone();
     }
     snap.shadow = task.shadow;
+    // #402 items: off, a no-op; on, never fails or delays this path.
+    crate::items::on_task_event(shared, cfg, event, body, &snap);
     if notify::is_attention(event, body) {
         // #424 (a cap park too): the views that read this task later name the same class.
         notify::record_class(&shared.db, &snap, body);

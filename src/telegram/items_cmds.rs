@@ -18,7 +18,11 @@ const OWNER_ONLY: &str = "only an owner ([[telegram.agent.owner]]) can use items
 const LIST_MAX: usize = 30;
 /// How many of the newest comments `/item <n>` shows.
 const COMMENTS_SHOWN: usize = 5;
-/// Callback prefix of a needs-you quick reply: `iy:<item>:<option>:<check>`.
+/// At most this many characters of each note shown, so the card stays one
+/// message.
+const NOTE_SHOWN: usize = 300;
+/// Callback prefix of a needs-you quick reply: `iy:<item>:<index>:<check>`
+/// (`<index>` is the option's place in the list).
 pub(super) const QUICK_REPLY_PREFIX: &str = "iy:";
 
 fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
@@ -42,11 +46,104 @@ pub(super) fn handle(shared: &Shared, chat: i64, name: &str, args: &[&str]) -> O
     if super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(chat, OWNER_ONLY);
     }
+    run(shared, chat, name, args, OWNER_SCOPE)
+}
+
+/// An items command from an `ATR:` line of the assistant's reply in the
+/// chat session `session_key`. It sees and changes only the items made in
+/// that same chat or thread (their origin), and notes are by `assistant`.
+/// With owners listed, it runs only in an owner's own chat: a Telegram chat
+/// whose id is an owner's, or a Slack DM whose person is an owner. A Slack
+/// channel thread is shared (anyone allowed may speak between a turn and
+/// its reply), so with owners listed its replies drive no items.
+pub(super) fn handle_for_session(
+    shared: &Shared,
+    chat: i64,
+    session_key: &str,
+    cmd: &str,
+) -> Outgoing {
+    let cfg = shared.config.read().unwrap().clone();
+    if !items::enabled(&cfg) {
+        return reply(chat, ITEMS_OFF);
+    }
+    let speaker = shared
+        .db
+        .meta_get(&crate::tgagent::speaker_key(session_key))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if !session_is_owners(&cfg, session_key, &speaker) {
+        return reply(chat, OWNER_ONLY);
+    }
+    let Some(origin) = super::item_origin_of_session(session_key) else {
+        return reply(chat, OWNER_ONLY);
+    };
+    let text = strip_bot_mention(cmd);
+    let mut parts = text.split_whitespace();
+    let name = parts
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .replace('-', "_");
+    let scope = Scope {
+        origin: Some(&origin),
+        author: "assistant",
+    };
+    run(shared, chat, &name, &parts.collect::<Vec<_>>(), scope)
+}
+
+/// With owners listed (and the agent on), whether a chat session belongs to
+/// an owner alone. Without owners everyone allowed passes, as for every
+/// command.
+fn session_is_owners(cfg: &Config, session_key: &str, speaker: &str) -> bool {
+    let owners = &cfg.telegram.agent.owners;
+    if !cfg.telegram.agent.enabled || owners.is_empty() {
+        return true;
+    }
+    if let Some(channel) = crate::slack::channel_from_assistant_key(session_key) {
+        // A DM has one person; a channel thread is shared.
+        let dm = channel.starts_with('D')
+            && crate::slack::thread_from_assistant_key(session_key).is_none();
+        let user = speaker.strip_prefix("slack:").unwrap_or("");
+        return dm && !user.is_empty() && owners.iter().any(|o| o.slack == user);
+    }
+    match chat_from_assistant_key(session_key) {
+        Some(c) => c != 0 && owners.iter().any(|o| o.telegram == c),
+        None => false,
+    }
+}
+
+/// Which items a command may see and who its notes are by: everything and
+/// the owner for a typed command, one chat's items and the assistant for
+/// an `ATR:` line.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    origin: Option<&'a str>,
+    author: &'a str,
+}
+
+const OWNER_SCOPE: Scope<'static> = Scope {
+    origin: None,
+    author: "owner",
+};
+
+impl Scope<'_> {
+    /// The item, when this scope may see it.
+    fn get(&self, shared: &Shared, id: i64) -> Result<Option<Item>> {
+        Ok(shared
+            .db
+            .item_get(id)?
+            .filter(|it| self.origin.is_none_or(|o| it.origin == o)))
+    }
+}
+
+fn run(shared: &Shared, chat: i64, name: &str, args: &[&str], scope: Scope<'_>) -> Outgoing {
     let out = match name {
-        "items" => list(shared, chat, args),
-        "item" => item(shared, chat, args),
-        "done" => done(shared, chat, args),
-        "needs_you" => needs_you(shared, chat, args),
+        "items" => list(shared, chat, args, scope),
+        "item" => item(shared, chat, args, scope),
+        // The owner closes items; never an `ATR:` line.
+        "done" if scope.origin.is_none() => done(shared, chat, args),
+        "needs_you" => needs_you(shared, chat, args, scope),
         _ => Ok(reply(chat, "usage: /items [all]")),
     };
     out.unwrap_or_else(|e| {
@@ -93,14 +190,27 @@ fn line(it: &Item) -> String {
     s
 }
 
-fn list(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
+fn list(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     let all = match args {
         [] => false,
         ["all"] => true,
         _ => return Ok(reply(chat, "usage: /items [all]")),
     };
-    let rows = shared.db.items_list(!all, LIST_MAX)?;
-    let counts = shared.db.item_counts()?;
+    let (rows, counts) = match scope.origin {
+        None => (
+            shared.db.items_list(!all, LIST_MAX)?,
+            shared.db.item_counts()?,
+        ),
+        // One chat's open items (an `ATR:` line).
+        Some(o) => {
+            let rows = shared.db.items_open_from(o, LIST_MAX)?;
+            let mut c = items::Counts::default();
+            for it in &rows {
+                c.add(it.status, 1);
+            }
+            (rows, c)
+        }
+    };
     if rows.is_empty() {
         return Ok(reply(
             chat,
@@ -131,7 +241,7 @@ fn item_usage() -> &'static str {
     "usage: /item <n> · /item <n> note <text> · /item new <title> [| what done means]"
 }
 
-fn item(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
+fn item(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     match args {
         ["new", rest @ ..] => {
             let text = rest.join(" ");
@@ -147,14 +257,18 @@ fn item(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
             detail(shared, chat, id, Some("Added."))
         }
         [n] => match item_number(n) {
-            Some(id) => detail(shared, chat, id, None),
+            Some(id) if scope.get(shared, id)?.is_some() => detail(shared, chat, id, None),
+            Some(id) => Ok(reply(chat, format!("no item #{id}"))),
             None => Ok(reply(chat, item_usage())),
         },
         [n, "note", rest @ ..] if !rest.is_empty() => {
             let Some(id) = item_number(n) else {
                 return Ok(reply(chat, item_usage()));
             };
-            match shared.db.item_comment(id, "owner", &rest.join(" "))? {
+            if scope.get(shared, id)?.is_none() {
+                return Ok(reply(chat, format!("no item #{id}")));
+            }
+            match shared.db.item_comment(id, scope.author, &rest.join(" "))? {
                 Some(_) => detail(shared, chat, id, Some("Noted.")),
                 None => Ok(reply(chat, format!("no item #{id}"))),
             }
@@ -182,13 +296,16 @@ fn done(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
     Ok(reply(chat, format!("✅ #{id} done: {title}")))
 }
 
-fn needs_you(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
+fn needs_you(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     let Some(id) = args.first().and_then(|n| item_number(n)) else {
         return Ok(reply(
             chat,
             "usage: /needs_you <n> [question [| option | option …]]",
         ));
     };
+    if scope.get(shared, id)?.is_none() {
+        return Ok(reply(chat, format!("no item #{id}")));
+    }
     let rest = args[1..].join(" ");
     let mut pieces = rest.split('|').map(str::trim);
     let question = pieces.next().unwrap_or("");
@@ -246,7 +363,7 @@ fn detail(shared: &Shared, chat: i64, id: i64, head: Option<&str>) -> Result<Out
                 "- {} {}: {}\n",
                 short_time(&c.at),
                 c.author,
-                c.body
+                crate::items::clean(&c.body, NOTE_SHOWN)
             ));
         }
     }
@@ -300,8 +417,18 @@ pub(super) fn quick_reply_markup(it: &Item) -> Option<Value> {
     Some(json!({ "inline_keyboard": [row] }))
 }
 
-/// A quick-reply button: the owner's answer is kept as a comment and the
-/// item goes back to in progress. A button of a question that was answered
+/// An answer of `Done` (any case) closes the item; any other answer puts it
+/// back to in progress.
+pub(crate) fn answer_status(choice: &str) -> Status {
+    if choice.trim().eq_ignore_ascii_case("done") {
+        Status::Done
+    } else {
+        Status::InProgress
+    }
+}
+
+/// A quick-reply button: the owner's answer is kept as a note and the item
+/// goes to [`answer_status`]. A button of a question that was answered
 /// or changed since changes nothing.
 pub(super) fn quick_reply(
     shared: &Shared,
@@ -338,7 +465,7 @@ pub(super) fn quick_reply(
     ) else {
         return settle("that button is not valid".into(), "Invalid");
     };
-    let answered = (|| -> Result<Option<(Item, String)>> {
+    let answered = (|| -> Result<Option<(Item, String, Status)>> {
         let Some(it) = shared.db.item_get(id)? else {
             return Ok(None);
         };
@@ -348,17 +475,27 @@ pub(super) fn quick_reply(
         let Some(choice) = it.options.get(idx).cloned() else {
             return Ok(None);
         };
-        shared
+        let then = answer_status(&choice);
+        if !shared
             .db
-            .item_comment(id, "owner", &format!("answered: {choice}"))?;
-        shared.db.item_set_status(id, Status::InProgress)?;
-        Ok(Some((it, choice)))
+            .item_answer(id, &it.question, &it.options, &choice, then)?
+        {
+            return Ok(None);
+        }
+        Ok(Some((it, choice, then)))
     })();
     match answered {
-        Ok(Some((it, choice))) => settle(
+        Ok(Some((it, choice, then))) => settle(
             format!(
-                "#{} {}\nneeds you: {}\nyou answered: {choice} (back to in progress)",
-                it.id, it.title, it.question
+                "#{} {}\nneeds you: {}\nyou answered: {choice} ({})",
+                it.id,
+                it.title,
+                it.question,
+                if then == Status::Done {
+                    "done"
+                } else {
+                    "back to in progress"
+                }
             ),
             "Answered",
         ),
@@ -371,6 +508,160 @@ pub(super) fn quick_reply(
             settle(format!("items: {e:#}"), "Failed")
         }
     }
+}
+
+/// A new item for a task just started from this chat (by the owner's
+/// `/add`, `/code`, `/test`, or a Confirm of the assistant's proposal),
+/// linked to the task. None while items are off, or when it could not be
+/// made: the task is queued either way, and an error is only logged.
+pub(super) fn item_for_new_task(shared: &Shared, chat: i64, key: &str, title: &str) -> Option<i64> {
+    if !items::enabled(&shared.config.read().unwrap()) {
+        return None;
+    }
+    let origin = super::watch::Target::here(chat).encode();
+    let title = if title.trim().is_empty() { key } else { title };
+    let made = shared
+        .db
+        .item_create_linked(title, "", &origin, items::LinkKind::Task, key);
+    match made {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!(task = %key, "items: no item for the new task: {e:#}");
+            let _ = shared.db.meta_set(
+                items::LAST_ERROR_KEY,
+                &format!(
+                    "{} {}",
+                    crate::db::now_rfc3339(),
+                    items::clean(&format!("{e:#}"), 300)
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// The item made for a task that then could not be queued: cancelled with
+/// a note, so it does not stay open. Errors are only logged.
+pub(super) fn cancel_unqueued_item(shared: &Shared, item: Option<i64>, key: &str) {
+    let Some(id) = item else {
+        return;
+    };
+    let done = shared
+        .db
+        .item_set_status(id, Status::Cancelled)
+        .and_then(|_| {
+            shared
+                .db
+                .item_comment(id, "atr", &format!("task {key} was not queued"))
+        });
+    if let Err(e) = done {
+        tracing::warn!(task = %key, "items: item #{id} not cancelled: {e:#}");
+    }
+}
+
+/// Ask the owner about an item where its request came from (its origin
+/// chat or Slack DM/thread): the item with its quick-reply buttons. Sent on
+/// its own thread, so a slow or broken Telegram/Slack never holds the
+/// caller (a task event on the scheduler's path). An item with no origin is
+/// not sent anywhere.
+pub(crate) fn ask_owner(cfg: &Config, it: &Item) {
+    let Some(target) = super::watch::Target::decode(&it.origin) else {
+        return;
+    };
+    let mut text = format!("❓ #{} {}\n{}", it.id, it.title, it.question);
+    if it.options.is_empty() {
+        text.push_str(&format!("\n/item {} · /done {}", it.id, it.id));
+    }
+    let markup = quick_reply_markup(it);
+    #[cfg(test)]
+    {
+        let _ = cfg;
+        ASKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((target.encode(), text, markup));
+    }
+    #[cfg(not(test))]
+    {
+        let cfg = cfg.clone();
+        let spawned = std::thread::Builder::new()
+            .name("atr-items-ask".into())
+            .spawn(move || send(&cfg, &target, text, markup));
+        if let Err(e) = spawned {
+            tracing::warn!("items: question not sent: {e}");
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn send(cfg: &Config, target: &super::watch::Target, text: String, markup: Option<Value>) {
+    use super::watch::Target;
+    match target {
+        Target::Telegram(chat) => {
+            if cfg.telegram.enabled {
+                send_one(&cfg.telegram, *chat, &text, markup);
+            }
+        }
+        Target::Slack { channel, thread } => {
+            if !cfg.slack.enabled {
+                return;
+            }
+            let Some(token) = crate::slack::bot_token(&cfg.slack) else {
+                return;
+            };
+            let o = Outgoing {
+                chat_id: crate::slack::slack_chat_id(channel),
+                text,
+                markup,
+                edit_message_id: None,
+                callback_toast: None,
+                task_key: None,
+                thread_id: None,
+            };
+            let secrets = crate::slack::secrets_for(&cfg.slack);
+            let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            let mut so = crate::slack::format::outgoing_to_slack(&o, channel, None, &refs);
+            so.thread_ts = thread.clone();
+            crate::slack::client::send_outgoing(&cfg.slack, &token, &so);
+        }
+    }
+}
+
+/// What [`ask_owner`] would have sent, in a unit test (target, text, markup).
+#[cfg(test)]
+pub(crate) static ASKED: std::sync::Mutex<Vec<(String, String, Option<Value>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// `ATR:` lines for items that the assistant may drive while items are on:
+/// `/items`, `/item` and `/needs_you` (never `/done`: the owner closes an
+/// item). Read like [`super::parse_atr_commands`], fenced code ignored.
+pub(super) fn extra_commands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let Some(rest) = line
+            .strip_prefix("ATR:")
+            .or_else(|| line.strip_prefix("atr:"))
+        else {
+            continue;
+        };
+        let cmd = rest.trim();
+        let name = cmd.split_whitespace().next().unwrap_or("");
+        if matches!(name, "/items" | "/item" | "/needs_you" | "/needs-you")
+            && !out.iter().any(|c| c == cmd)
+        {
+            out.push(cmd.to_string());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
