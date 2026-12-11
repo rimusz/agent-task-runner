@@ -695,6 +695,13 @@ fn ask_assistant(
     }
     let repo = ensure_assistant_repo(cfg)?;
     let body = incident_body(shared, task, kind, cause);
+    // The message is a `watch` message (its buttons and the no-command rule
+    // key on that), but the session is a chat session: Telegram or Slack,
+    // so the chat's deny rules and gh wrapper apply to this turn too.
+    let source_kind = match target {
+        Target::Telegram(_) => "telegram",
+        Target::Slack { .. } => "slack",
+    };
     shared.submit_with(
         &key,
         &body,
@@ -703,7 +710,10 @@ fn ask_assistant(
         None,
         false,
         true,
-        crate::app::SubmitOpts::default(),
+        crate::app::SubmitOpts {
+            source_kind: Some(source_kind.into()),
+            ..Default::default()
+        },
     )?;
     Ok(key)
 }
@@ -1806,6 +1816,24 @@ cli = "/bin/sh"
             failed[0].text
         );
         assert_eq!(buttons(&failed[0].markup).len(), 4);
+    }
+
+    #[test]
+    fn a_diagnosis_turn_runs_as_a_chat_session_with_the_chat_deny_rules() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", true);
+        let t = failed_task(&shared, "demo-d", "boom");
+        assert!(matches!(
+            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            Outcome::AskedAssistant(_)
+        ));
+        let session = shared.db.get_task("tg42").unwrap().unwrap();
+        assert_eq!(session.source_kind, "telegram");
+        assert!(crate::deny::applies(&cfg(&shared), &session));
+        assert_eq!(
+            shared.db.pending_messages("tg42").unwrap()[0].source,
+            WATCH_SOURCE
+        );
     }
 
     #[test]
