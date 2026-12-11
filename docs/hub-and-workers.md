@@ -223,10 +223,11 @@ Then check:
 atr doctor            # no `hub allowed_workers` or `hub repo …` warning
 atr worker list       # allowed: rimusz/agent-task-runner -> rhost
 atr status            # hub workers: …  /  hub waiting: owner/repo#N — <reason per worker>
+                      # hub versions: all hosts on 0.1.82  (or: 1 host not on 0.1.82: host-b atr 0.1.81 (behind the hub))
 atr hub cycles        # which worker each lane is on
 ```
 
-`atr status` reads the `hub workers:` and `hub waiting:` lines from the running hub (they exist only in its memory). If the hub service is stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` instead.
+`atr status` reads the `hub workers:`, `hub waiting:` and `hub versions:` lines from the running hub (they exist only in its memory). If the hub service is stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` and `hub versions: unknown (…)` instead; a running hub on an older atr that does not send the release summary gives `hub versions: unknown (the running hub does not send them; it runs an older atr)`.
 
 What the hub enforces (details in [HUB.md](HUB.md#which-worker-can-take-a-repo)):
 

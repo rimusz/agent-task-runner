@@ -4695,3 +4695,13 @@ local = true
     assert!(!marked(12).0);
     assert!(marked(14).0, "another worker keeps its mark");
 }
+
+/// #418: `/hosts` names this host's atr release (a hub adds the same summary
+/// as the dashboard and `atr status`).
+#[test]
+fn hosts_card_names_this_host_release() {
+    let shared = harness_shared();
+    let html = crate::tgagent::hosts_html(&shared);
+    let short = crate::versions::short(crate::VERSION);
+    assert!(html.contains(&format!("This host: atr {short}")), "{html}");
+}

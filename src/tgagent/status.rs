@@ -267,6 +267,20 @@ pub fn hosts_html(shared: &crate::app::Shared) -> String {
         "off (this host is not a hub)"
     };
     out.push_str(&format!("Hub: {hub}\n"));
+    // #418: the same release summary as the hub dashboard and `atr status`.
+    let summary = cfg
+        .hub
+        .enabled
+        .then(|| crate::hub::dash::host_versions(shared, &cfg));
+    let link_hub = shared
+        .status_json()
+        .pointer("/hub_report/hub_version")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    for line in crate::versions::hosts_lines(summary.as_ref(), crate::VERSION, &link_hub) {
+        out.push_str(&format!("{}\n", esc(&line)));
+    }
     let (mut queued, mut running, mut done, mut failed) = (0usize, 0usize, 0usize, 0usize);
     let mut run_lines = Vec::new();
     let opens = shared.db.open_runs().unwrap_or_default();
