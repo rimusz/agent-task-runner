@@ -622,33 +622,63 @@ pub(crate) fn assistant_reply_for_slack(
     )
 }
 
+/// The incident's own fact lines (from the body atr wrote, not the task
+/// output): `What: …` and `Likely cause …`, the first of each.
+fn watch_facts(body: &str) -> String {
+    let what = body.lines().find(|l| l.starts_with("What: "));
+    let cause = body.lines().find(|l| l.starts_with("Likely cause"));
+    [what, cause]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str) -> Vec<Outgoing> {
     let Some(chat) = chat_from_assistant_key(key).or_else(|| {
         crate::slack::channel_from_assistant_key(key).map(|ch| crate::slack::slack_chat_id(&ch))
     }) else {
         return Vec::new();
     };
-    // #402 watch: a turn that diagnosed an incident carries its buttons.
-    let watch = shared
-        .db
-        .messages_for_run(run_id)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|m| m.source == super::watch::WATCH_SOURCE);
+    // #402 watch: a turn that diagnosed one incident, and nothing else,
+    // carries its buttons. In a turn that also holds a user message (or
+    // more incidents), each incident gets its own plain card with buttons.
+    let run_msgs = shared.db.messages_for_run(run_id).unwrap_or_default();
+    let watch_msgs: Vec<_> = run_msgs
+        .iter()
+        .filter(|m| m.source == super::watch::WATCH_SOURCE)
+        .cloned()
+        .collect();
+    let only_watch = watch_msgs.len() == 1 && run_msgs.len() == 1;
+    let watch = only_watch.then(|| watch_msgs[0].clone());
     let watch_task = watch
         .as_ref()
         .and_then(|m| super::watch::incident_task(&m.body));
+    let extra_cards: Vec<Outgoing> = if only_watch {
+        Vec::new()
+    } else {
+        watch_msgs
+            .iter()
+            .filter_map(|m| {
+                let task = super::watch::incident_task(&m.body)?;
+                Some(Outgoing {
+                    chat_id: chat,
+                    text: sanitize(&format!("⚠️ {}", watch_facts(&m.body)), &[]),
+                    markup: super::watch::incident_markup(shared, &task, true),
+                    edit_message_id: None,
+                    callback_toast: None,
+                    task_key: None,
+                    thread_id: None,
+                })
+            })
+            .collect()
+    };
     if outcome != "success" {
         if let (Some(m), Some(task)) = (&watch, &watch_task) {
             // The assistant could not answer: the facts and the buttons still go out.
-            let facts: Vec<&str> = m
-                .body
-                .lines()
-                .filter(|l| l.starts_with("What: ") || l.starts_with("Likely cause"))
-                .collect();
             return vec![Outgoing {
                 chat_id: chat,
-                text: sanitize(&format!("⚠️ {}", facts.join("\n")), &[]),
+                text: sanitize(&format!("⚠️ {}", watch_facts(&m.body)), &[]),
                 markup: super::watch::incident_markup(shared, task, true),
                 edit_message_id: None,
                 callback_toast: None,
@@ -657,7 +687,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             }];
         }
         let text = super::turn::not_answered_text(outcome);
-        return vec![Outgoing {
+        let mut outs = vec![Outgoing {
             chat_id: chat,
             text: sanitize(&text, &[]),
             markup: None,
@@ -666,6 +696,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             task_key: None,
             thread_id: None,
         }];
+        outs.extend(extra_cards);
+        return outs;
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
     // Never the run's outcome word: that once put a bare "success" in the
@@ -674,6 +706,10 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     let raw = crate::handoff::last_assistant_text(&events)
         .unwrap_or_else(|| super::turn::not_answered_text(super::turn::EMPTY_REPLY_OUTCOME));
     let mut cmds = parse_atr_commands(&raw);
+    // A watch turn reads untrusted task output: it never proposes commands.
+    if watch.is_some() {
+        cmds.clear();
+    }
     // telegram agent: /remember and /label are driveable only while the agent is on.
     if shared.config.read().unwrap().telegram.agent.enabled {
         for extra in crate::tgagent::extra_commands(&raw) {
@@ -713,6 +749,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         task_key: None,
         thread_id: None,
     }];
+    outs.extend(extra_cards);
     for cmd in cmds {
         if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
             outs.extend(pages);

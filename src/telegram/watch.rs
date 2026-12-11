@@ -400,6 +400,72 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     Outcome::Posted
 }
 
+/// Automatic retries that waited for their run's in-flight slot. Every
+/// guard is checked again now (watch on, `retry_flake` still listed,
+/// intake not paused, the task still allowed); a retry that may not run
+/// becomes the plain card, and with watch off atr's own alert goes out, so
+/// a failure is never left unreported. Quiet hours keep it waiting.
+fn drain_pending_retries(shared: &Shared, cfg: &Config) {
+    for t in shared.db.list_tasks().unwrap_or_default() {
+        if meta(shared, &retry_pending_key(&t.key)).is_none() || in_flight(shared, &t.key) {
+            continue;
+        }
+        let on = enabled(shared, cfg);
+        if on && quiet_now(cfg) {
+            continue;
+        }
+        let _ = shared.db.meta_set(&retry_pending_key(&t.key), "");
+        if t.status != "failed" {
+            continue;
+        }
+        let body = format!("failed {}", t.key);
+        let target = target(shared, cfg).filter(|_| on);
+        let Some(target) = target else {
+            // Watch is off now (or has no chat): atr's own alert.
+            let card = super::alert::build_task_alert(
+                shared,
+                cfg,
+                crate::notify::Event::Failed,
+                &body,
+                &t,
+            );
+            crate::notify::emit_alert(
+                cfg,
+                crate::notify::Event::Failed,
+                &body,
+                &card,
+                t.shadow,
+                Some(&t),
+            );
+            continue;
+        };
+        let output = task_text(shared, &t);
+        let still_allowed = cfg
+            .telegram
+            .watch
+            .auto_actions
+            .iter()
+            .any(|a| a == "retry_flake")
+            && !shared
+                .intake_paused
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && meta(shared, &format!("watch.autoretry.{}", t.key)).is_none()
+            && auto_retry_allowed(cfg, &t);
+        if still_allowed && auto_retry(shared, cfg, &target, &t, &output) {
+            continue;
+        }
+        let outcome = last_run(shared, &t.key).and_then(|r| r.outcome);
+        let cause = likely_cause(&output, outcome.as_deref());
+        post(
+            shared,
+            cfg,
+            &target,
+            fallback_text(shared, &t, &Kind::Failed, cause),
+            incident_markup(shared, &t.key, true),
+        );
+    }
+}
+
 fn retry_pending_key(key: &str) -> String {
     format!("watch.retry_pending.{key}")
 }
@@ -531,8 +597,14 @@ fn ask_assistant(
     kind: &Kind,
     cause: Cause,
 ) -> Result<String> {
-    let repo = ensure_assistant_repo(cfg)?;
     let key = target.assistant_key();
+    // One incident per diagnosis turn: while the watch chat has a turn
+    // queued or running, this incident gets its own plain card instead of
+    // being merged into that turn.
+    if in_flight(shared, &key) || !shared.db.pending_messages(&key)?.is_empty() {
+        anyhow::bail!("the watch chat already has a turn queued or running");
+    }
+    let repo = ensure_assistant_repo(cfg)?;
     let body = incident_body(shared, task, kind, cause);
     shared.submit_with(
         &key,
@@ -646,35 +718,9 @@ fn sent_for_test(_target: &Target, _o: &Outgoing) {
 /// The cheap tick: stuck tasks, held incidents after quiet hours, ready PRs.
 pub fn on_tick(shared: &Shared) {
     let cfg = shared.config.read().unwrap().clone();
+    drain_pending_retries(shared, &cfg);
     if !enabled(shared, &cfg) || quiet_now(&cfg) {
         return;
-    }
-    // Automatic retries that waited for their run's in-flight slot.
-    for t in shared.db.list_tasks().unwrap_or_default() {
-        if meta(shared, &retry_pending_key(&t.key)).is_none() || in_flight(shared, &t.key) {
-            continue;
-        }
-        let _ = shared.db.meta_set(&retry_pending_key(&t.key), "");
-        let Some(target) = target(shared, &cfg) else {
-            continue;
-        };
-        if t.status != "failed" {
-            continue;
-        }
-        let output = task_text(shared, &t);
-        if auto_retry(shared, &cfg, &target, &t, &output) {
-            continue;
-        }
-        // Refused (state changed): the owner gets the plain card instead.
-        let outcome = last_run(shared, &t.key).and_then(|r| r.outcome);
-        let cause = likely_cause(&output, outcome.as_deref());
-        post(
-            shared,
-            &cfg,
-            &target,
-            fallback_text(shared, &t, &Kind::Failed, cause),
-            incident_markup(shared, &t.key, true),
-        );
     }
     // Held incidents, one per task, if the task is still in that state.
     for t in shared.db.list_tasks().unwrap_or_default() {
@@ -1516,6 +1562,111 @@ cli = "/bin/sh"
             failed[0].text
         );
         assert_eq!(buttons(&failed[0].markup).len(), 4);
+    }
+
+    #[test]
+    fn a_burst_of_incidents_is_never_merged_into_one_turn() {
+        // The second incident while the first diagnosis is queued gets its
+        // own plain card with buttons.
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", true);
+        let a = failed_task(&shared, "demo-b1", "boom");
+        let b = failed_task(&shared, "demo-b2", "bang");
+        assert!(matches!(
+            incident(&shared, &cfg(&shared), &a, Kind::Failed),
+            Outcome::AskedAssistant(_)
+        ));
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &b, Kind::Failed),
+            Outcome::Posted
+        );
+        assert_eq!(shared.db.pending_messages("tg42").unwrap().len(), 1);
+        let sent = take_sent_for_test();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].1.contains("demo-b2"), "{}", sent[0].1);
+        assert_eq!(buttons(&sent[0].2)[0], "rt:demo-b2");
+    }
+
+    #[test]
+    fn a_turn_mixing_a_user_message_and_an_incident_gives_the_incident_its_own_card() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", true);
+        let t = failed_task(&shared, "demo-m", "boom");
+        incident(&shared, &cfg(&shared), &t, Kind::Failed);
+        shared
+            .submit_with(
+                "tg42",
+                "how is the hub?",
+                "telegram",
+                None,
+                None,
+                false,
+                true,
+                Default::default(),
+            )
+            .unwrap();
+        let run = shared.db.start_run("tg42", "grok", "").unwrap();
+        let ids: Vec<i64> = shared
+            .db
+            .pending_messages("tg42")
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        shared.db.mark_consumed(&ids, run).unwrap();
+        shared
+            .db
+            .insert_event(
+                run,
+                "text",
+                r#"{"type":"text","data":"The hub is fine.\nATR: /cancel demo-m"}"#,
+            )
+            .unwrap();
+        let out = super::super::assistant_reply(&shared, "tg42", run, "success");
+        assert!(
+            out[0].markup.is_none(),
+            "the user's answer has no incident buttons"
+        );
+        let card = out
+            .iter()
+            .find(|o| buttons(&o.markup).first().map(String::as_str) == Some("rt:demo-m"))
+            .expect("the incident's own card");
+        assert!(card.text.contains("demo-m"), "{}", card.text);
+    }
+
+    #[test]
+    fn a_pending_retry_checks_its_guards_again_when_it_runs() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
+        let t = failed_task(&shared, "demo-g", "Could not resolve host: github.com");
+        shared.inflight.lock().unwrap().insert(
+            "demo-g".into(),
+            crate::app::InFlight {
+                provider: "claude".into(),
+                pid: 0,
+                run_id: 0,
+                kill: Arc::new(std::sync::Mutex::new(None)),
+                shadow: false,
+            },
+        );
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            Outcome::RetryPending
+        );
+        shared.inflight.lock().unwrap().remove("demo-g");
+        // Intake was paused in the meantime: no retry, the plain card.
+        shared.set_intake_paused(true);
+        on_tick(&shared);
+        assert_eq!(
+            shared.db.get_task("demo-g").unwrap().unwrap().status,
+            "failed"
+        );
+        let sent = take_sent_for_test();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(!sent[0].1.contains("retried"), "{}", sent[0].1);
+        assert!(meta(&shared, &retry_pending_key("demo-g")).is_none());
+        shared.set_intake_paused(false);
     }
 
     #[test]
