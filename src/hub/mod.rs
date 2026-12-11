@@ -229,6 +229,26 @@ fn short_sha(sha: &str) -> &str {
 type WakeRecord = (String, String, i64);
 type Statuses = HashMap<String, Option<Value>>;
 
+/// Track one worker's foreign runner lock state in hub meta and return the
+/// alert text when that state is new. `status` is `None` when the poll
+/// failed: nothing changes then (#431).
+fn foreign_lock_update(db: &Db, worker: &str, status: Option<&Value>) -> Option<String> {
+    let status = status?;
+    let key = format!("runner_lock_foreign:{worker}");
+    let prev = db.meta_get(&key).ok().flatten().filter(|s| !s.is_empty());
+    match crate::runnerlock::foreign_sig(status) {
+        Some(sig) if prev.as_deref() != Some(sig.as_str()) => {
+            let _ = db.meta_set(&key, &sig);
+            Some(crate::runnerlock::foreign_alert(worker, &sig))
+        }
+        None if prev.is_some() => {
+            let _ = db.meta_set(&key, "");
+            None
+        }
+        _ => None,
+    }
+}
+
 impl Hub<'_> {
     fn workers(&self) -> Vec<&WorkerEntry> {
         self.cfg.workers.iter().filter(|w| w.enabled).collect()
@@ -1726,7 +1746,30 @@ impl Hub<'_> {
                 tracing::warn!(%repo, issue, "hub wake failed: {e:#}");
             }
         }
+        self.note_foreign_locks(&statuses);
         Ok(())
+    }
+
+    /// One Telegram line per worker lock state (`owner|since`). Cleared when
+    /// `/status` answers and no longer says `runner_lock.foreign`; a failed
+    /// poll keeps the stored state, so the next good poll of the same lock
+    /// does not alert again. Goes to `[notify.tincan] default_agent` when
+    /// that is set, never to a task's `notify_agent`. The worker does not
+    /// send this.
+    fn note_foreign_locks(&self, statuses: &Statuses) {
+        for (name, st) in statuses {
+            let Some(msg) = foreign_lock_update(self.db, name, st.as_ref()) else {
+                continue;
+            };
+            tracing::warn!(worker = %name, "{msg}");
+            crate::notify::notify(&self.cfg.telegram, &msg);
+            let agent = self.cfg.notify.tincan.default_agent.trim();
+            if self.cfg.notify.tincan.enabled && !agent.is_empty() {
+                if let Err(e) = crate::tincan::send_message(self.cfg, agent, &msg, false) {
+                    tracing::warn!("runner lock alert: {e:#}");
+                }
+            }
+        }
     }
 
     /// Record proof lanes that are on a worker but were not claimed here.
