@@ -281,20 +281,10 @@ pub(super) fn take_alerts(
 }
 
 /// Hand what the hub's outbox holds to its chat bot (Telegram's alert queue,
-/// Slack's sender). Called when a report stored cards and on every hub pass.
+/// Slack's sender). The hub loop calls it on every pass (a report that
+/// stored cards wakes it); nothing else does, so two never run at once.
 /// A handed card leaves the outbox and is remembered for a day.
 pub fn flush_chat_alerts(cfg: &Config, db: &crate::db::Db) {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    struct Free;
-    impl Drop for Free {
-        fn drop(&mut self) {
-            BUSY.store(false, Ordering::SeqCst);
-        }
-    }
-    let _free = Free;
     let now = Timestamp::now();
     for (id, at) in db.meta_with_prefix(SENT).unwrap_or_default() {
         let old =
