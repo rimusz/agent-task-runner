@@ -218,16 +218,49 @@ pub fn likely_cause(text: &str, last_outcome: Option<&str>) -> Cause {
     Cause::Code
 }
 
-/// The failed run's own output: the latest run's text from its events (a
-/// failure is notified before `result_text` is written), else
-/// `result_text`.
+/// The failed run's own output, read from its events (a failure is
+/// notified before `result_text` is written): the CLI's error result first
+/// (`"is_error": true`, a failed turn), so an earlier assistant line never
+/// hides it, then the last assistant text. Only with neither, `result_text`.
 fn task_text(shared: &Shared, task: &Task) -> String {
-    let latest = crate::output::last_text(shared, &task.key);
-    if latest.trim().is_empty() {
+    let mut parts = Vec::new();
+    if let Some(run) = last_run(shared, &task.key) {
+        let events = shared.db.events_for_run(run.id).unwrap_or_default();
+        if let Some(err) = last_error_text(&events) {
+            parts.push(err);
+        }
+        if let Some(t) = crate::handoff::last_assistant_text(&events) {
+            if !parts.iter().any(|p| p == &t) {
+                parts.push(t);
+            }
+        }
+    }
+    if parts.iter().all(|p| p.trim().is_empty()) {
         task.result_text.clone()
     } else {
-        latest
+        parts.join("\n")
     }
+}
+
+/// The text of the run's last error event: a `result` with `is_error`
+/// (Claude, Grok) or a failed turn (`turn.failed`, Codex).
+fn last_error_text(events: &[crate::db::EventRow]) -> Option<String> {
+    events.iter().rev().find_map(|ev| {
+        let v: Value = serde_json::from_str(&ev.raw).ok()?;
+        let t = v.get("type").and_then(|t| t.as_str())?;
+        let text = match t {
+            "result" if v.get("is_error").and_then(|b| b.as_bool()) == Some(true) => {
+                v.get("result").and_then(|r| r.as_str())?.to_string()
+            }
+            "turn.failed" | "error" => v
+                .pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .and_then(|m| m.as_str())?
+                .to_string(),
+            _ => return None,
+        };
+        (!text.trim().is_empty()).then_some(text)
+    })
 }
 
 fn last_run(shared: &Shared, key: &str) -> Option<crate::db::RunRow> {
@@ -466,12 +499,16 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
     }
 }
 
-/// A turn that only diagnosed one incident (its one message is from watch).
-/// It reads untrusted task output, so it never drives commands: no `ATR:`
-/// line, no agent extra, no `/diag` follow-up.
-pub fn is_watch_only_run(shared: &Shared, run_id: i64) -> bool {
-    let msgs = shared.db.messages_for_run(run_id).unwrap_or_default();
-    msgs.len() == 1 && msgs[0].source == WATCH_SOURCE
+/// A turn that holds any incident (a watch message, alone or with a user
+/// message). Its prompt carries untrusted task output, so it never drives
+/// commands: no `ATR:` line, no agent extra, no `/diag` follow-up.
+pub fn run_has_watch(shared: &Shared, run_id: i64) -> bool {
+    shared
+        .db
+        .messages_for_run(run_id)
+        .unwrap_or_default()
+        .iter()
+        .any(|m| m.source == WATCH_SOURCE)
 }
 
 /// One incident per diagnosis turn: while the watch chat has a turn queued
@@ -1445,6 +1482,51 @@ cli = "/bin/sh"
     }
 
     #[test]
+    fn the_cli_error_result_is_read_before_an_earlier_assistant_line() {
+        // Claude/Codex store the failure as an error result. An assistant
+        // line earlier in the run and a stale result_text must not hide it.
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
+        let t = failed_task(&shared, "demo-e", "assertion failed (an older run)");
+        let run = shared
+            .db
+            .list_runs(Some("demo-e"))
+            .unwrap()
+            .last()
+            .unwrap()
+            .id;
+        shared
+            .db
+            .insert_event(
+                run,
+                "assistant",
+                &json!({"type":"assistant","message":{"content":[{"type":"text","text":"Running the build now."}]}})
+                    .to_string(),
+            )
+            .unwrap();
+        shared
+            .db
+            .insert_event(
+                run,
+                "result",
+                &json!({"type":"result","subtype":"error","is_error":true,"result":"fatal: unable to access: Could not resolve host: github.com"})
+                    .to_string(),
+            )
+            .unwrap();
+        assert!(task_text(&shared, &t).contains("Could not resolve host"));
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            Outcome::AutoRetried
+        );
+        let sent = take_sent_for_test();
+        assert!(
+            sent[0].1.contains("Could not resolve host"),
+            "{}",
+            sent[0].1
+        );
+    }
+
+    #[test]
     fn a_ready_line_does_not_use_the_tasks_hourly_slot() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
@@ -1645,6 +1727,15 @@ cli = "/bin/sh"
             out[0].markup.is_none(),
             "the user's answer has no incident buttons"
         );
+        // The turn held untrusted task output: no command, no /diag.
+        assert_eq!(
+            out.len(),
+            2,
+            "{:?}",
+            out.iter().map(|o| &o.text).collect::<Vec<_>>()
+        );
+        let (line, queued) = super::super::run_diag_followup(&shared, "tg42", run, "success");
+        assert!(line.is_none() && !queued);
         let card = out
             .iter()
             .find(|o| buttons(&o.markup).first().map(String::as_str) == Some("rt:demo-m"))
@@ -1702,7 +1793,7 @@ cli = "/bin/sh"
             .map(|m| m.id)
             .collect();
         shared.db.mark_consumed(&ids, run).unwrap();
-        assert!(is_watch_only_run(&shared, run));
+        assert!(run_has_watch(&shared, run));
         shared
             .db
             .insert_event(

@@ -714,9 +714,10 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             }
         }
     }
-    // A watch turn reads untrusted task output: it drives no command at all
-    // (`ATR:` lines and agent extras alike, after both are merged).
-    if watch.is_some() {
+    // A turn that holds an incident reads untrusted task output: it drives
+    // no command at all (`ATR:` lines and agent extras alike, after both are
+    // merged), also when a user message shares the turn.
+    if !watch_msgs.is_empty() {
         cmds.clear();
     }
     // `/diag` requests run after delivery (`diag::after_turn`), never as chat commands.
@@ -844,7 +845,7 @@ pub fn run_diag_followup(
     run_id: i64,
     outcome: &str,
 ) -> (Option<String>, bool) {
-    if outcome != "success" || super::watch::is_watch_only_run(shared, run_id) {
+    if outcome != "success" || super::watch::run_has_watch(shared, run_id) {
         return (None, false);
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
