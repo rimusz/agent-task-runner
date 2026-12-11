@@ -102,6 +102,8 @@ pub(super) fn notify_run(
     }
     // #424: left to the hub: no card, no Slack thread report either.
     if notify::left_to_hub(cfg, event, body, Some(&snap)) {
+        // Held in the state db until the hub has it (or sent from here).
+        crate::hub_report::hold_for_hub(&shared.db, &snap.key, event, body);
         return;
     }
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
