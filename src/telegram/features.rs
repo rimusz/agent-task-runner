@@ -35,6 +35,13 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
         ("report back", t.report_back, None),
         ("model commands", t.model_commands, None),
         ("watch", t.watch.enabled, None),
+        (
+            "items",
+            t.items.enabled,
+            (t.items.enabled && !t.enabled && !cfg.slack.enabled).then(|| {
+                "[telegram.items] is on but neither [telegram] nor [slack] is on".to_string()
+            }),
+        ),
         ("slack", cfg.slack.enabled, None),
         (
             "slack word commands",
@@ -51,6 +58,20 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
 /// chat's use in the last 24 hours (runs and tokens) when the assistant is on.
 pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
     let mut c = doctor_check_without_usage(cfg);
+    match crate::items::doctor_detail(cfg) {
+        Some(Ok(items)) => {
+            c.detail.push_str("; ");
+            c.detail.push_str(&items);
+        }
+        Some(Err(e)) => {
+            c.status = crate::doctor::Status::Warn;
+            c.hint = Some(match c.hint.take() {
+                Some(h) => format!("{h}; {e}"),
+                None => e,
+            });
+        }
+        None => {}
+    }
     if cfg.telegram.assistant.enabled && cfg.state_db.exists() {
         if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
             let since = window_since(jiff::Timestamp::now());
@@ -176,5 +197,65 @@ mod tests {
             "{}",
             c.detail
         );
+    }
+
+    #[test]
+    fn items_are_off_unless_switched_on_and_doctor_counts_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = base();
+        cfg.state_db = dir.path().join("s.db");
+        assert!(!cfg.telegram.items.enabled);
+        let c = doctor_check(&cfg);
+        assert!(c.detail.contains("items off"), "{}", c.detail);
+        assert!(!c.detail.contains("open"), "{}", c.detail);
+        assert!(!cfg.state_db.exists(), "items off opens no db");
+
+        let mut cfg = crate::config::parse_config_toml(&format!(
+            "repo_path = \"/tmp/x\"\nstate_db = {:?}\n[telegram]\nenabled = true\n[telegram.items]\nenabled = true\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+            cfg.state_db.display().to_string()
+        ))
+        .unwrap();
+        assert!(cfg.telegram.items.enabled);
+        // No state db yet: on, nothing to count, nothing created.
+        let c = doctor_check(&cfg);
+        assert_eq!(c.status, crate::doctor::Status::Ok, "{c:?}");
+        assert!(c.detail.contains("items on"), "{}", c.detail);
+        assert!(!cfg.state_db.exists());
+        assert!(prompt_line(&cfg).contains("items"));
+
+        let db = crate::db::Db::open(&cfg.state_db).unwrap();
+        let a = db.item_create("a", "", "").unwrap();
+        db.item_create("b", "", "").unwrap();
+        db.item_needs_you(a, "ok?", &[]).unwrap();
+        drop(db);
+        let c = doctor_check(&cfg);
+        assert!(
+            c.detail.contains("items: 2 open, 1 need you"),
+            "{}",
+            c.detail
+        );
+
+        // No chat front end on: a warning, the feature has no effect.
+        cfg.telegram.enabled = false;
+        let c = doctor_check(&cfg);
+        assert_eq!(c.status, crate::doctor::Status::Warn);
+        assert!(c.hint.unwrap().contains("[telegram.items]"));
+    }
+
+    #[test]
+    fn unreadable_items_are_a_doctor_warning_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = base();
+        cfg.state_db = dir.path().join("s.db");
+        cfg.telegram.enabled = true;
+        cfg.telegram.items.enabled = true;
+        let db = crate::db::Db::open(&cfg.state_db).unwrap();
+        db.execute_batch_for_test("CREATE TABLE items (x TEXT)")
+            .unwrap();
+        drop(db);
+        let c = doctor_check(&cfg);
+        assert_eq!(c.status, crate::doctor::Status::Warn, "{c:?}");
+        assert!(c.hint.unwrap().contains("items cannot be read"));
+        assert!(c.detail.contains("items on"));
     }
 }

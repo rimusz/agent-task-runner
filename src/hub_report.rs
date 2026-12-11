@@ -11,8 +11,10 @@
 //! the worker's `/status`. So a forged report can make the hub poll early,
 //! show a wrong heartbeat age and, for a needs_attention left to the hub
 //! (#424), send one line of its text to an agent the hub's own config already
-//! names as a `[[repo]] owner`, and nothing else; no token crosses hosts and
-//! the hub gains no write path to a worker.
+//! names as a `[[repo]] owner`, and, on a hub whose chat bot is on, post a
+//! task alert card's text to the hub's own chats (#447, [`alerts`]), and
+//! nothing else; no token crosses hosts and the hub gains no write path to a
+//! worker.
 //!
 //! A single process that is both hub and worker (`local = true`) delivers the
 //! same report in process, with no HTTP.
@@ -29,8 +31,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod alerts;
 #[cfg(test)]
 mod tests;
+
+pub use alerts::{
+    emit_task_alert, flush_chat_alerts, hub_sends_alerts, hub_takes_alerts, leave_alert_to_hub,
+    ChatAlert,
+};
 
 /// `hub_notes` kind of a task a chat `/drain <worker> --cancel` asked that
 /// worker to stop. The row is `(worker, 0, CANCEL_NOTE, task key)`, so the
@@ -319,6 +327,12 @@ pub struct Report {
     /// an older hub ignores it, an older worker never sends it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upgrade_to: String,
+    /// Task alert cards this worker leaves to the hub's chat bot (#447),
+    /// until the hub answers `alerts_stored` / `alerts_refused` for them.
+    /// Optional on the wire: an older hub ignores it (and never says
+    /// `chat_alerts`, so it gets none), an older worker never sends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerts: Vec<ChatAlert>,
 }
 
 /// What the worker says about itself in every report.
@@ -850,6 +864,8 @@ pub struct Reporter {
     /// `(task, at)` of the held needs_attention events the report in flight
     /// carries (#424).
     held_in_flight: Vec<(String, String)>,
+    /// Ids of the task alert cards the report in flight carries (#447).
+    alerts_in_flight: Vec<String>,
 }
 
 /// The one warning of an outage, written at the first failed report. It
@@ -930,7 +946,7 @@ impl Reporter {
             (Some(_), Some(ok)) => {
                 !self.queue.is_empty()
                     || ok.elapsed() >= interval
-                    || (ok.elapsed() >= HELD_GAP && has_held(shared))
+                    || (ok.elapsed() >= HELD_GAP && (has_held(shared) || alerts::has_held(shared)))
             }
             (Some(at), None) => at.elapsed() >= retry,
         };
@@ -952,6 +968,13 @@ impl Reporter {
             .collect();
         let mut events = self.queue.clone();
         events.extend(held);
+        // #447: task alert cards left to the hub's chat bot, the same way.
+        let alerts = if matches!(target, Target::Http { .. }) {
+            alerts::held_alerts(shared, cfg)
+        } else {
+            Vec::new()
+        };
+        self.alerts_in_flight = alerts.iter().map(|a| a.id.clone()).collect();
         Some(Report {
             worker: target.worker().to_string(),
             version: crate::VERSION.to_string(),
@@ -961,6 +984,7 @@ impl Reporter {
             events,
             cancelled: self.cancel_acks.clone(),
             upgrade_to,
+            alerts,
         })
     }
 
@@ -974,6 +998,7 @@ impl Reporter {
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);
+                alerts::settle_alerts(shared, &std::mem::take(&mut self.alerts_in_flight), reply);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
                 // The acks went out with this report; the hub forgot them
                 // before it answered, so new ones only come from this reply.
@@ -1467,7 +1492,20 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             return refuse(500, "the hub could not store the report");
         }
     };
-    let poll = !events.is_empty() || report.boot;
+    // #447: task alert cards for this hub's chat bot, stored before the
+    // answer like the needs_attention above, then handed to the bot.
+    let takes_alerts = alerts::hub_takes_alerts(shared, &cfg);
+    let (alerts_stored, alerts_refused) =
+        match alerts::take_alerts(takes_alerts, &shared.db, worker, &report.alerts) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(worker = %worker.name, "hub: task alert outbox not stored: {e:#}");
+                return refuse(500, "the hub could not store the report");
+            }
+        };
+    // The hub loop hands stored cards to the bot on its next pass; the push
+    // makes that pass now. Not here: a send must not hold up the answer.
+    let poll = !events.is_empty() || report.boot || !alerts_stored.is_empty();
     if poll {
         shared.hub_link.push();
     } else {
@@ -1514,6 +1552,12 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             // those itself.
             "sent_back_stored": sent_back_stored,
             "sent_back_refused": sent_back_refused,
+            // #447: whether this hub's chat bot sends the workers' task
+            // alerts, and what it did with the cards of this report (the
+            // worker sends refused ones itself).
+            "chat_alerts": takes_alerts,
+            "alerts_stored": alerts_stored,
+            "alerts_refused": alerts_refused,
             // #418: whether this worker may upgrade now, and the hub's hold.
             "upgrade_slot": slot,
             "upgrade_hold": hold,
@@ -1635,6 +1679,8 @@ pub fn worker_status_json(cfg: &Config, db: &crate::db::Db) -> Option<Value> {
         // #418: the upgrade slot the hub last gave, and its hold.
         "upgrade_slot": link.upgrade_slot,
         "upgrade_hold": link.upgrade_hold,
+        // #447: task alert cards go out through the hub's chat bot.
+        "chat_alerts_by_hub": hub_sends_alerts(cfg, db),
     }))
 }
 
@@ -1658,8 +1704,13 @@ pub fn status_lines(v: &Value) -> Vec<String> {
                 hub.push_str(&format!(" (this atr is {})", s("version_skew")));
             }
         }
+        let chat = if r.get("chat_alerts_by_hub").and_then(Value::as_bool) == Some(true) {
+            "; task alerts: sent by the hub's chat bot"
+        } else {
+            ""
+        };
         out.push(format!(
-            "hub report: as {} to {} — {state}{hub}",
+            "hub report: as {} to {} — {state}{hub}{chat}",
             s("worker"),
             s("target")
         ));

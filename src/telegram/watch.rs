@@ -95,7 +95,18 @@ pub enum Target {
 }
 
 impl Target {
-    fn encode(&self) -> String {
+    /// Where the current message came from: its Slack channel and thread,
+    /// else the Telegram chat.
+    pub(super) fn here(chat: i64) -> Self {
+        match current_slack_channel() {
+            Some(channel) => Target::Slack {
+                channel,
+                thread: current_slack_thread(),
+            },
+            None => Target::Telegram(chat),
+        }
+    }
+    pub(super) fn encode(&self) -> String {
         match self {
             Target::Telegram(c) => format!("tg:{c}"),
             Target::Slack { channel, thread } => match thread {
@@ -104,7 +115,7 @@ impl Target {
             },
         }
     }
-    fn decode(s: &str) -> Option<Self> {
+    pub(super) fn decode(s: &str) -> Option<Self> {
         if let Some(c) = s.strip_prefix("tg:") {
             return c.parse().ok().map(Target::Telegram);
         }
@@ -467,13 +478,13 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
                 &body,
                 &t,
             );
-            crate::notify::emit_alert(
+            crate::hub_report::emit_task_alert(
+                shared,
                 cfg,
                 crate::notify::Event::Failed,
                 &body,
                 &card,
-                t.shadow,
-                Some(&t),
+                &t,
             );
             continue;
         };
@@ -552,7 +563,7 @@ fn release_held_to_atr(shared: &Shared, cfg: &Config) {
             _ => continue,
         };
         let card = super::alert::build_task_alert(shared, cfg, event, &body, &t);
-        crate::notify::emit_alert(cfg, event, &body, &card, t.shadow, Some(&t));
+        crate::hub_report::emit_task_alert(shared, cfg, event, &body, &card, &t);
     }
 }
 
@@ -1056,13 +1067,7 @@ pub(super) fn handle_watch(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
             }
             let _ = shared.db.meta_set(META_ON, if on { "on" } else { "off" });
             if on {
-                let here = match current_slack_channel() {
-                    Some(channel) => Target::Slack {
-                        channel,
-                        thread: current_slack_thread(),
-                    },
-                    None => Target::Telegram(chat),
-                };
+                let here = Target::here(chat);
                 let _ = shared.db.meta_set(META_TARGET, &here.encode());
             }
             reply(status_text(shared, &cfg))

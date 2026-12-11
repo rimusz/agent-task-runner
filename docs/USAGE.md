@@ -696,6 +696,10 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/soul [add <line>\|set <text>]` | Show or change the persona | Agent (with [telegram.agent] on) |
 | `/brain [pull\|note <file.md> <text>]` | Shared brain | Agent (with [telegram.agent] on) |
 | `/label <repo> <issue> <label>` | Hub intake label (Confirm) | Agent (with [telegram.agent] on) |
+| `/items [all]` | What the assistant took on | Items (with [telegram.items] on) |
+| `/item <n> [note <text>]\|new <title>` | Show, note or add an item | Items (with [telegram.items] on) |
+| `/done <n>` | Mark an item done | Items (with [telegram.items] on) |
+| `/needs_you <n> [question [\| option …]]` | Mark an item as needing you | Items (with [telegram.items] on) |
 <!-- chat-commands:end -->
 
 Details (allowed private chats only):

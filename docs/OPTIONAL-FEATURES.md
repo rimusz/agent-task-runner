@@ -22,6 +22,7 @@ the environment or `shadow.env`: they are never stored in the database, and
 | Slack | `[slack] enabled` (false) | Slack DMs and the alerts channel |
 | Slack channel mentions | `[slack] mention_channels` (empty) | @mention thread sessions, only in the channels listed (team channels are opt-in, one by one) |
 | Watch | `[telegram.watch] enabled` (false), `auto_actions` (empty) | Exception-only task supervision: one message per incident (failed, needs attention, stuck, limit failover, PR ready to merge) with buttons; read-only unless `auto_actions` lists a single infra-flake retry |
+| Items | `[telegram.items] enabled` (false) | A small durable list of what the assistant took on: title, what "done" means, status (in progress, waiting, needs you, done, cancelled), linked tasks, pull requests and issues, comments. Kept in the state db of the process that runs the chat bot. `/items`, `/item <n>`, `/done <n>`, `/needs_you <n>` with quick-reply buttons (Telegram and Slack, owner only; Slack words with `[slack] word_commands`), and the `atr doctor` count; the assistant's use and the dashboard come in the next parts of #402 |
 | Model commands | `[telegram] model_commands` (false) | `/model` and `/task_model`: pick the chat's provider/model and a soft default for tasks the chat starts |
 | Slack word commands | `[slack] word_commands` (false) | A single command word in a DM or mention ("dashboard") runs that command instead of going to the chat; `drain <worker>` and `undrain <worker>` take their argument |
 
@@ -35,7 +36,20 @@ brain that cannot be cloned) is logged and never delays a task;
 `tests/bot_optional.rs` runs the same task with every feature off and with all
 of them on but broken, and expects the same result.
 
-No feature adds a database table or migration: settings live in the existing
-`meta` table and only when a feature is used, so `atr rollback` is unaffected.
+No feature adds a schema migration: settings live in the existing `meta`
+table and only when a feature is used, so `atr rollback` is unaffected. Items
+are the one feature with tables of their own (`items`, `item_links`,
+`item_comments`), and they are not a schema step either: they are created on
+the first item while `[telegram.items]` is on and never otherwise, and the
+schema version (`PRAGMA user_version`) does not change. A host with items off
+has the database it had before; an older atr opens a database that has the
+items tables and never reads them.
+
+Which process owns the items: the one that runs the chat bot. In a default
+install that is the worker service (`config.toml`, its `state_db`); when the
+bot was moved to the hub service (`[telegram]` / `[slack]` on in `hub.toml`)
+it is the hub's state db. Switch items on in the same file as the bot. The
+commands are served by that process from its own database, so nothing is
+forwarded between the hub and the worker for them.
 
 Settings for each: [CONFIG.md](CONFIG.md#telegram).

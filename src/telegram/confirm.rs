@@ -482,6 +482,9 @@ pub(super) fn handle_callback(
     if data.starts_with("as:") {
         return super::assistant::handle_assistant_callback(shared, chat, data, message_id);
     }
+    if data.starts_with(super::items_cmds::QUICK_REPLY_PREFIX) {
+        return super::items_cmds::quick_reply(shared, chat, data, message_id);
+    }
     if let Some(o) = super::task_card::task_callback(shared, chat, data, message_id) {
         return o;
     }

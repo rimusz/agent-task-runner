@@ -40,7 +40,9 @@ atr worker drain --name <n> | undrain --name <n>
 # /hub cycles|reassign|reset) to the hub;
 # needs the same key file in [hub] command_token_file and [hub_report] command_token_file
 # Or the bot in the hub service: [telegram]/[slack] enabled = true in hub.toml, false in
-# config.toml (never both: the second one does not poll). Task commands then answer "runs no tasks"
+# config.toml (never both: the second one does not poll). Task commands then answer "runs no tasks";
+# workers with no bot of their own leave their task alert cards to the hub's bot (atr status:
+# "task alerts: sent by the hub's chat bot"), and send them themselves if the hub is down 10 min
 atr worker remove --name <n>
 atr hub cycles [--all] [--json]
 atr hub reset <repo>#<n>

@@ -730,7 +730,13 @@ host gets HTTP 409 from Telegram, which atr logs as an error. A bot in the hub
 service (`--role hub`) runs the hub commands there and answers task commands
 and chat with "this bot runs in the hub service, which runs no tasks". With
 `enabled = false` and `bot_token_env` plus `allowed_chat_ids` still set, a
-process sends its alerts without polling. Details:
+process sends its alerts without polling. A hub with its bot on also sends
+the task alert cards of the workers that report to it and have no bot of
+their own (`[telegram]` and `[slack] enabled = false`); a worker sends a card
+itself only when the hub refuses it, has not taken it in 10 minutes, or is
+older. No setting: it follows from where the bot is on. A Slack DM or thread
+reply for a task started from Slack needs only `[slack] bot_token_env` and the
+token, not `enabled`. Details:
 [hub-and-workers.md](hub-and-workers.md#the-chat-bot-in-the-hub-service).
 
 ### Telegram agent (`[telegram.agent]`)
@@ -933,6 +939,54 @@ Chat sessions, the TUI and shadow runs are never supervised, so a watch turn
 cannot set off another. While watch is on its message replaces atr's own
 Telegram/Slack alert for the same event (Tincan pings are unchanged). Watch
 never changes host config, services, or repos atr does not have.
+
+The assistant's items (`[telegram.items]`, #402). Off by default: with
+`enabled = false` atr never creates, reads or writes the items tables.
+
+```toml
+[telegram.items]
+enabled = false                # a durable list of what the assistant took on
+```
+
+An item has a title, what "done" means, a status (`in progress`, `waiting`,
+`needs you`, `done`, `cancelled`), links to tasks, pull requests and issues,
+comments, a question with up to four quick-reply options while it needs you,
+and when it was created, changed and closed. Items live in the state db of
+the process that runs the chat bot (the worker's `config.toml` in a default
+install, `hub.toml` when the bot runs in the hub service): set the switch in
+that file. The tables are made on the first item and are not a schema step,
+so `atr rollback` and an older atr are unaffected. Text is stored with
+token-shaped strings replaced. `atr doctor` shows `items on` with the number
+of open items and how many need you, and warns when items are on but neither
+`[telegram]` nor `[slack]` is, or when the items cannot be read (a warning
+only: tasks are never affected).
+
+Commands (Telegram, and Slack as `/atr <command>` or `/<command>` in a DM;
+in the `/` menu and `/help` only while items are on):
+
+- `/items` lists the open items, newest change first (`/items all` adds the
+  closed ones), with how many need you.
+- `/item <n>` shows one: status, what done means, the open question, links
+  and the newest notes. `/item <n> note <text>` adds a note; `/item new
+  <title> [| what done means]` adds an item by hand.
+- `/done <n>` marks it done.
+- `/needs_you <n> [question [| option | option …]]` (also `/needs-you`)
+  marks it as needing you; up to four options become quick-reply buttons.
+  A tap keeps the answer as a note (`answered: <option>`) and puts the item
+  back to in progress; a button from an older question changes nothing.
+
+With `[slack] word_commands` on, the plain words work in a Slack DM too:
+`items`, `items all`, and `item`, `done` or `needs-you` followed by an item
+number (`done 3`, `item 3 note …`, `item new …`). "done" alone, or followed
+by anything other than a number, stays chat. With owners listed
+(`[[telegram.agent.owner]]`) only an owner may use the items commands and
+buttons; otherwise the chat allow-list decides, as for every command. With
+items off, the commands answer `items are off; set [telegram.items] enabled
+= true` and read nothing, and the Slack words are chat as before. The
+commands work in the hub service too when the bot runs there: they read and
+write that process's own state db, and nothing is forwarded. The assistant
+creating and updating items from task events, and the dashboard, follow in
+the next parts of #402.
 
 Session and answer rules for the chat (#400):
 
