@@ -290,3 +290,30 @@ fn plain_drain_text_stays_chat_where_no_hub_is_reachable() {
     shared.role.set(Role::Worker).unwrap();
     assert!(super::super::commands::plain_drain(&shared, "drain m1").is_none());
 }
+
+#[test]
+fn a_hub_error_after_the_request_is_not_called_unchanged() {
+    // A 500 may come after the hub wrote its config: say it is unknown.
+    let broken = serve(
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+    );
+    let out = say(&bot(&broken, Some(KEY), ""), "/drain m1");
+    assert!(out.contains("may or may not have applied it"), "{out}");
+    assert!(!out.contains("Nothing changed"), "{out}");
+}
+
+#[test]
+fn drain_commands_run_off_the_poll_thread() {
+    for text in [
+        "/drain m1",
+        "/undrain m1",
+        "/workers",
+        "drain m1",
+        "undrain m1",
+    ] {
+        assert!(super::super::update_is_slow(&tg_msg(text)), "{text}");
+    }
+    assert!(!super::super::update_is_slow(&tg_msg(
+        "drain the queue first"
+    )));
+}

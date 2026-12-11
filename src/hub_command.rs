@@ -105,11 +105,14 @@ pub fn forward(cfg: &crate::config::Config, hub_url: &str, req: &Request) -> Str
             let body: Value = r.into_json().unwrap_or(Value::Null);
             let why = body.get("error").and_then(Value::as_str).unwrap_or("");
             match code {
+                // Refused before anything was applied.
+                400 => format!("the hub refused it ({why}).{unchanged}"),
                 401 => format!("the hub refused the key: [hub_report] command_token_file here must hold the same key as [hub] command_token_file on the hub.{unchanged}"),
                 404 => format!("the hub at {hub_url} has no {ROUTE} (an older atr). Upgrade the hub, or run `atr worker drain` / `atr worker undrain` on it.{unchanged}"),
                 503 => format!("the hub does not take chat commands: {why}.{unchanged}"),
                 409 => format!("{hub_url} is not a hub: {why}.{unchanged}"),
-                _ => format!("the hub refused it (HTTP {code} {why}).{unchanged}"),
+                // A 500 may come after the config was written.
+                _ => format!("the hub answered HTTP {code} {why}; it may or may not have applied it, check /workers"),
             }
         }
         Err(ureq::Error::Transport(t)) => match t.kind() {
