@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Docs: a plain-language overview of everything atr does, grouped by what you want to get done, with what is on by default and what you turn on ([docs/WHAT-ATR-DOES.md](docs/WHAT-ATR-DOES.md), linked from the README). The atr skill now opens with the same short overview for "what can atr do", and the hub skill and the chat assistant's knowledge map point to it.
+
 ### Added
 
 - Items for the assistant, part 3 of 4 (part of #402), only while `[telegram.items]` is on: every task started from a chat (`/add`, `/code`, `/test`, or the Confirm of the assistant's proposal) gets an item linked to it, named on the `queued` line. The task's events update it with a note by `atr`: a start puts it in progress, a finish asks the owner where the request came from "Task <key> finished. Is this done?" with **Done** / **Not yet** buttons (Done closes it), a failure or needs attention marks it as needing you, a cancel adds a note. The assistant's prompt says how to use items and each chat turn lists the open ones; the assistant may add `ATR: /item new …`, `/item <n> note …` and `/needs_you …` lines, never `/done`. The hook never fails or delays the scheduler: errors are logged and shown by `atr doctor` (`last error (last 24 hours)`), and the question is sent on its own thread. Also: a quick-reply answer is one transaction, an answer of `Done` closes the item, a partial items table set is completed, `task-model` is no longer read as `task_model`, and `/item <n>` shows at most 300 characters of each note. LOCKSTEP: none (no wire change).
