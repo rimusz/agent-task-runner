@@ -2409,4 +2409,53 @@ slack = "U_OWNER"
         "{outs:?}"
     );
     assert_eq!(shared.db.items_list(false, 10).unwrap().len(), 1);
+
+    // A shared channel thread: the owner may have spoken last, but a guest
+    // may speak between a turn and its reply, so its replies drive no items.
+    let thread_key = crate::slack::assistant_task_key("C42", Some("1700000000.000100"));
+    shared.db.upsert_task(&thread_key, "/r", None).unwrap();
+    crate::tgagent::record_speaker(&shared, &thread_key, "slack:U_OWNER");
+    let outs = reply("C42", &thread_key, "Sure.\nATR: /items");
+    assert!(
+        outs.iter().any(|o| o.text.contains("only an owner")),
+        "{outs:?}"
+    );
+    assert!(
+        outs.iter().all(|o| !o.text.contains("Ship the release")),
+        "{outs:?}"
+    );
+
+    // The owner's DM sees and changes only the items made in that DM.
+    let elsewhere = shared
+        .db
+        .item_create("Made in Telegram", "", "tg:7")
+        .unwrap();
+    let outs = reply(
+        "D_OWNER",
+        &owner_key,
+        &format!("Ok.\nATR: /items\nATR: /item {elsewhere}\nATR: /needs_you {elsewhere} ok? | Yes\nATR: /item 1 note tag is pushed"),
+    );
+    let all: String = outs
+        .iter()
+        .map(|o| o.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!all.contains("Made in Telegram"), "{all}");
+    assert!(all.contains(&format!("no item #{elsewhere}")), "{all}");
+    assert_eq!(
+        shared.db.item_get(elsewhere).unwrap().unwrap().status,
+        crate::items::Status::InProgress
+    );
+    let note = shared.db.item_comments(1).unwrap().pop().unwrap();
+    assert_eq!(
+        (note.author.as_str(), note.body.as_str()),
+        ("assistant", "tag is pushed")
+    );
+    // `/done` is never driven by a reply.
+    let outs = reply("D_OWNER", &owner_key, "Closing.\nATR: /done 1");
+    assert_eq!(outs.len(), 1, "{outs:?}");
+    assert_eq!(
+        shared.db.item_get(1).unwrap().unwrap().status,
+        crate::items::Status::InProgress
+    );
 }

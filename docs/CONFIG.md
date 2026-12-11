@@ -992,7 +992,8 @@ The assistant and task events (while items are on):
 
 - Every task started from a chat (`/add`, `/code`, `/test`, or the Confirm of
   the assistant's proposal) gets an item with the task's title, linked to
-  the task, and the `queued …` line names it (`· item #3`).
+  the task before it is queued (a task that then cannot be queued cancels
+  its item), and the `queued …` line names it (`· item #3`).
 - The task's events update its items, each with a note by `atr`: a start
   puts them in progress; a finish that rests (`waiting`) asks the owner in
   the chat or thread the request came from, `Task <key> finished. Is this
@@ -1007,10 +1008,12 @@ The assistant and task events (while items are on):
   guest in another allowed chat does not see the owner's). The assistant may add `ATR: /item new <title> | <done means>`,
   `ATR: /item <n> note <text>` and `ATR: /needs_you <n> <question> |
   <option> | …` lines; it never closes an item (`/done` is not one it can
-  drive). Those lines run as the person who wrote the session's latest
-  message: with owners listed, a guest's chat cannot drive them. A
-  quick-reply answer is a note on the item, which the assistant sees in its
-  next turn.
+  drive). Those lines see and change only the items made in that same chat
+  or thread, and their notes are by `assistant`. With owners listed they
+  run only in an owner's own chat: a Telegram chat whose id is an owner's,
+  or a Slack DM whose person is an owner (a Slack channel thread is shared,
+  so its replies drive no items then). A quick-reply answer is a note on
+  the item, which the assistant sees in its next turn.
 - In the hub service the bot starts no tasks, so its items get no task
   events. A hub proof (`/test <repo> #<n>`) runs through GitHub labels and
   gets no item. The done question goes to the Telegram chat, not to a

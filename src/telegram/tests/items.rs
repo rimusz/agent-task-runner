@@ -296,6 +296,33 @@ fn a_task_started_from_chat_gets_an_item_and_its_events_update_it() {
         .as_str()
         .unwrap()
         .to_string();
+    // "Not yet" on a second finish puts it back to in progress.
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "", &task);
+    let again = asked().pop().unwrap();
+    let not_yet = again.2.as_ref().unwrap()["inline_keyboard"][0][1]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let o = tap(&shared, &not_yet);
+    assert!(
+        o.text
+            .contains("you answered: Not yet (back to in progress)"),
+        "{}",
+        o.text
+    );
+    assert_eq!(
+        shared.db.item_get(1).unwrap().unwrap().status,
+        crate::items::Status::InProgress
+    );
+    // The first question's button was answered already; a new finish asks
+    // again and Done closes it.
+    let o = tap(&shared, &done);
+    assert!(o.text.contains("already answered"), "{}", o.text);
+    crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "", &task);
+    let done = asked().pop().unwrap().2.unwrap()["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let o = tap(&shared, &done);
     assert!(o.text.contains("you answered: Done (done)"), "{}", o.text);
     assert_eq!(
@@ -420,4 +447,19 @@ fn a_chat_turn_sees_only_the_items_asked_for_in_that_chat() {
     assert_eq!(item_origin_of_session(&key), Some(slack.encode()));
     let dm = crate::slack::assistant_task_key("D1", None);
     assert_eq!(item_origin_of_session(&dm).as_deref(), Some("sl:D1"));
+}
+
+#[test]
+fn an_item_for_a_task_that_was_not_queued_is_cancelled() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ITEMS_ON);
+    let id = items_cmds::item_for_new_task(&shared, 42, "k-x", "Try it").unwrap();
+    items_cmds::cancel_unqueued_item(&shared, Some(id), "k-x");
+    let it = shared.db.item_get(id).unwrap().unwrap();
+    assert_eq!(it.status, crate::items::Status::Cancelled);
+    assert_eq!(
+        shared.db.item_comments(id).unwrap().pop().unwrap().body,
+        "task k-x was not queued"
+    );
+    items_cmds::cancel_unqueued_item(&shared, None, "k-y");
 }

@@ -46,14 +46,16 @@ pub(super) fn handle(shared: &Shared, chat: i64, name: &str, args: &[&str]) -> O
     if super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(chat, OWNER_ONLY);
     }
-    run(shared, chat, name, args)
+    run(shared, chat, name, args, OWNER_SCOPE)
 }
 
 /// An items command from an `ATR:` line of the assistant's reply in the
-/// chat session `session_key`. The reply is delivered later, with no Slack
-/// user on the transport, so with owners listed the owner check uses who
-/// wrote the session's latest message (`assistant.speaker.<key>`): an
-/// owner's own chat drives its items, a guest's chat does not.
+/// chat session `session_key`. It sees and changes only the items made in
+/// that same chat or thread (their origin), and notes are by `assistant`.
+/// With owners listed, it runs only in an owner's own chat: a Telegram chat
+/// whose id is an owner's, or a Slack DM whose person is an owner. A Slack
+/// channel thread is shared (anyone allowed may speak between a turn and
+/// its reply), so with owners listed its replies drive no items.
 pub(super) fn handle_for_session(
     shared: &Shared,
     chat: i64,
@@ -70,9 +72,12 @@ pub(super) fn handle_for_session(
         .ok()
         .flatten()
         .unwrap_or_default();
-    if !speaker_is_owner(&cfg, &speaker) {
+    if !session_is_owners(&cfg, session_key, &speaker) {
         return reply(chat, OWNER_ONLY);
     }
+    let Some(origin) = super::item_origin_of_session(session_key) else {
+        return reply(chat, OWNER_ONLY);
+    };
     let text = strip_bot_mention(cmd);
     let mut parts = text.split_whitespace();
     let name = parts
@@ -80,33 +85,65 @@ pub(super) fn handle_for_session(
         .unwrap_or("")
         .trim_start_matches('/')
         .replace('-', "_");
-    run(shared, chat, &name, &parts.collect::<Vec<_>>())
+    let scope = Scope {
+        origin: Some(&origin),
+        author: "assistant",
+    };
+    run(shared, chat, &name, &parts.collect::<Vec<_>>(), scope)
 }
 
-/// The owner rule of [`super::commands::owner_refusal`] for a recorded
-/// speaker (`telegram:<chat>` or `slack:<user>`): everyone passes unless
-/// the agent is on with owners listed.
-fn speaker_is_owner(cfg: &Config, speaker: &str) -> bool {
+/// With owners listed (and the agent on), whether a chat session belongs to
+/// an owner alone. Without owners everyone allowed passes, as for every
+/// command.
+fn session_is_owners(cfg: &Config, session_key: &str, speaker: &str) -> bool {
     let owners = &cfg.telegram.agent.owners;
     if !cfg.telegram.agent.enabled || owners.is_empty() {
         return true;
     }
-    if let Some(u) = speaker.strip_prefix("slack:") {
-        return !u.is_empty() && owners.iter().any(|o| o.slack == u);
+    if let Some(channel) = crate::slack::channel_from_assistant_key(session_key) {
+        // A DM has one person; a channel thread is shared.
+        let dm = channel.starts_with('D')
+            && crate::slack::thread_from_assistant_key(session_key).is_none();
+        let user = speaker.strip_prefix("slack:").unwrap_or("");
+        return dm && !user.is_empty() && owners.iter().any(|o| o.slack == user);
     }
-    if let Some(c) = speaker.strip_prefix("telegram:") {
-        let c: i64 = c.parse().unwrap_or(0);
-        return c != 0 && owners.iter().any(|o| o.telegram == c);
+    match chat_from_assistant_key(session_key) {
+        Some(c) => c != 0 && owners.iter().any(|o| o.telegram == c),
+        None => false,
     }
-    false
 }
 
-fn run(shared: &Shared, chat: i64, name: &str, args: &[&str]) -> Outgoing {
+/// Which items a command may see and who its notes are by: everything and
+/// the owner for a typed command, one chat's items and the assistant for
+/// an `ATR:` line.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    origin: Option<&'a str>,
+    author: &'a str,
+}
+
+const OWNER_SCOPE: Scope<'static> = Scope {
+    origin: None,
+    author: "owner",
+};
+
+impl Scope<'_> {
+    /// The item, when this scope may see it.
+    fn get(&self, shared: &Shared, id: i64) -> Result<Option<Item>> {
+        Ok(shared
+            .db
+            .item_get(id)?
+            .filter(|it| self.origin.is_none_or(|o| it.origin == o)))
+    }
+}
+
+fn run(shared: &Shared, chat: i64, name: &str, args: &[&str], scope: Scope<'_>) -> Outgoing {
     let out = match name {
-        "items" => list(shared, chat, args),
-        "item" => item(shared, chat, args),
-        "done" => done(shared, chat, args),
-        "needs_you" => needs_you(shared, chat, args),
+        "items" => list(shared, chat, args, scope),
+        "item" => item(shared, chat, args, scope),
+        // The owner closes items; never an `ATR:` line.
+        "done" if scope.origin.is_none() => done(shared, chat, args),
+        "needs_you" => needs_you(shared, chat, args, scope),
         _ => Ok(reply(chat, "usage: /items [all]")),
     };
     out.unwrap_or_else(|e| {
@@ -153,14 +190,27 @@ fn line(it: &Item) -> String {
     s
 }
 
-fn list(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
+fn list(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     let all = match args {
         [] => false,
         ["all"] => true,
         _ => return Ok(reply(chat, "usage: /items [all]")),
     };
-    let rows = shared.db.items_list(!all, LIST_MAX)?;
-    let counts = shared.db.item_counts()?;
+    let (rows, counts) = match scope.origin {
+        None => (
+            shared.db.items_list(!all, LIST_MAX)?,
+            shared.db.item_counts()?,
+        ),
+        // One chat's open items (an `ATR:` line).
+        Some(o) => {
+            let rows = shared.db.items_open_from(o, LIST_MAX)?;
+            let mut c = items::Counts::default();
+            for it in &rows {
+                c.add(it.status, 1);
+            }
+            (rows, c)
+        }
+    };
     if rows.is_empty() {
         return Ok(reply(
             chat,
@@ -191,7 +241,7 @@ fn item_usage() -> &'static str {
     "usage: /item <n> · /item <n> note <text> · /item new <title> [| what done means]"
 }
 
-fn item(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
+fn item(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     match args {
         ["new", rest @ ..] => {
             let text = rest.join(" ");
@@ -207,14 +257,18 @@ fn item(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
             detail(shared, chat, id, Some("Added."))
         }
         [n] => match item_number(n) {
-            Some(id) => detail(shared, chat, id, None),
+            Some(id) if scope.get(shared, id)?.is_some() => detail(shared, chat, id, None),
+            Some(id) => Ok(reply(chat, format!("no item #{id}"))),
             None => Ok(reply(chat, item_usage())),
         },
         [n, "note", rest @ ..] if !rest.is_empty() => {
             let Some(id) = item_number(n) else {
                 return Ok(reply(chat, item_usage()));
             };
-            match shared.db.item_comment(id, "owner", &rest.join(" "))? {
+            if scope.get(shared, id)?.is_none() {
+                return Ok(reply(chat, format!("no item #{id}")));
+            }
+            match shared.db.item_comment(id, scope.author, &rest.join(" "))? {
                 Some(_) => detail(shared, chat, id, Some("Noted.")),
                 None => Ok(reply(chat, format!("no item #{id}"))),
             }
@@ -242,13 +296,16 @@ fn done(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
     Ok(reply(chat, format!("✅ #{id} done: {title}")))
 }
 
-fn needs_you(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
+fn needs_you(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     let Some(id) = args.first().and_then(|n| item_number(n)) else {
         return Ok(reply(
             chat,
             "usage: /needs_you <n> [question [| option | option …]]",
         ));
     };
+    if scope.get(shared, id)?.is_none() {
+        return Ok(reply(chat, format!("no item #{id}")));
+    }
     let rest = args[1..].join(" ");
     let mut pieces = rest.split('|').map(str::trim);
     let question = pieces.next().unwrap_or("");
@@ -480,6 +537,25 @@ pub(super) fn item_for_new_task(shared: &Shared, chat: i64, key: &str, title: &s
             );
             None
         }
+    }
+}
+
+/// The item made for a task that then could not be queued: cancelled with
+/// a note, so it does not stay open. Errors are only logged.
+pub(super) fn cancel_unqueued_item(shared: &Shared, item: Option<i64>, key: &str) {
+    let Some(id) = item else {
+        return;
+    };
+    let done = shared
+        .db
+        .item_set_status(id, Status::Cancelled)
+        .and_then(|_| {
+            shared
+                .db
+                .item_comment(id, "atr", &format!("task {key} was not queued"))
+        });
+    if let Err(e) = done {
+        tracing::warn!(task = %key, "items: item #{id} not cancelled: {e:#}");
     }
 }
 
