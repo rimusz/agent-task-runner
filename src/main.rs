@@ -1648,7 +1648,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     print!("{}", atr::worker_cmd::set_drain(&path, &name, true)?)
                 }
                 WorkerCmd::Undrain { name } => {
-                    print!("{}", atr::worker_cmd::set_drain(&path, &name, false)?)
+                    print!("{}", atr::worker_cmd::set_drain(&path, &name, false)?);
+                    // On the hub: also drop what a `/drain --cancel` left.
+                    let cfg = load_config(&path)?;
+                    if cfg.hub.enabled {
+                        let db = atr::db::Db::open(&cfg.state_db)?;
+                        print!("{}", atr::worker_cmd::undrain_cleanup(&cfg, &db, &name));
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)

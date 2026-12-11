@@ -3724,6 +3724,124 @@ fn worker_drain_needs_confirm_then_edits_config_and_undrain_reverts() {
 }
 
 #[test]
+fn slash_drain_holds_the_worker_and_names_in_flight_lanes() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let extra = r#"
+[hub]
+enabled = true
+[[worker]]
+name = "m1"
+aliases = ["macbook"]
+status_url = "https://m1.example.ts.net/status"
+[[worker]]
+name = "mini"
+local = true
+"#;
+    let shared = harness_shared_with(extra);
+    shared
+        .db
+        .hub_replace_issue(
+            "acme/app",
+            12,
+            &[crate::db::HubLane {
+                repo: "acme/app".into(),
+                issue: 12,
+                lane: String::new(),
+                intake: "atr:code".into(),
+                kind: "coding".into(),
+                worker: "m1".into(),
+                label: "atr:m1".into(),
+                state: "assigned".into(),
+                task_key: "atr-12".into(),
+                ..crate::db::HubLane::default()
+            }],
+        )
+        .unwrap();
+    let o = handle_update(&shared, &tg_msg("/drain macbook"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("draining m1"), "{}", o.text);
+    assert!(o.text.contains("acme/app#12"), "{}", o.text);
+    assert!(o.text.contains("atr-12"), "{}", o.text);
+    assert!(o.markup.is_none(), "no confirm card");
+    let w = shared
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .find(|w| w.name == "m1")
+        .unwrap()
+        .clone();
+    assert!(w.hold && w.drain);
+    let o = handle_update(&shared, &tg_msg("/undrain macbook"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("takes new lanes"), "{}", o.text);
+    assert!(!shared
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .any(|w| w.hold || w.drain));
+    shared.role.set(crate::app::Role::Worker).unwrap();
+    let o = handle_update(&shared, &tg_msg("/drain m1"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("run on the hub"), "{}", o.text);
+}
+
+#[test]
+fn slack_word_command_matches_any_case_and_only_drain_takes_args() {
+    use super::commands::slack_word_command as w;
+    assert_eq!(
+        w(true, "Drain macbook --cancel").as_deref(),
+        Some("/drain macbook --cancel")
+    );
+    assert_eq!(w(true, "UNDRAIN Mini").as_deref(), Some("/undrain Mini"));
+    assert_eq!(w(true, "Workers").as_deref(), Some("/workers"));
+    assert_eq!(w(true, "dashboard").as_deref(), Some("/dashboard"));
+    // Any other command word followed by text stays chat.
+    assert_eq!(w(true, "status of the build"), None);
+    assert_eq!(w(true, "drainage is slow"), None);
+    assert_eq!(w(true, "/drain m1"), None);
+    assert_eq!(w(false, "drain m1"), None);
+}
+
+#[test]
+fn slack_word_drain_is_the_slash_command_when_enabled() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let extra = r#"
+[slack]
+word_commands = true
+[hub]
+enabled = true
+[[worker]]
+name = "mini"
+local = true
+aliases = ["mini-box"]
+"#;
+    let shared = harness_shared_with(extra);
+    let outs = handle_slack_message(&shared, "D123", None, "U1", "Drain mini-box").unwrap();
+    assert!(outs[0].text.contains("draining mini"), "{}", outs[0].text);
+    let ignored = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+[[worker]]
+name = "mini"
+local = true
+"#,
+    );
+    let outs = handle_slack_message(&ignored, "D123", None, "U1", "drain mini").unwrap();
+    assert!(
+        outs.is_empty() || !outs[0].text.contains("draining"),
+        "word commands stay off unless [slack] word_commands is set: {outs:?}"
+    );
+}
+
+#[test]
 fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(HUB_EXTRA);
@@ -4495,6 +4613,112 @@ fn tasks_7_and_30_are_the_day_windows() {
         let kb = out[0].markup.as_ref().unwrap().to_string();
         assert!(kb.contains(&format!("{label} ●")), "/tasks {arg}: {kb}");
     }
+}
+
+/// `/drain <worker> --cancel` from the chat: every hub lane on that worker is
+/// marked for a move; a remote worker's task keys wait for its next report,
+/// the hub's own worker stops its task at once.
+#[test]
+fn slash_drain_cancel_marks_lanes_and_stops_the_runs() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let extra = r#"
+[hub]
+enabled = true
+[[worker]]
+name = "m1"
+status_url = "https://m1.example.ts.net/status"
+[[worker]]
+name = "mini"
+local = true
+"#;
+    let shared = harness_shared_with(extra);
+    let lane = |issue: i64, worker: &str, key: &str| crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue,
+        lane: String::new(),
+        intake: "atr:code".into(),
+        kind: "coding".into(),
+        worker: worker.into(),
+        label: format!("atr:{worker}"),
+        state: "assigned".into(),
+        tries: 1,
+        task_key: key.into(),
+        ..crate::db::HubLane::default()
+    };
+    for (issue, worker, key) in [(12, "m1", "atr-12"), (13, "m1", ""), (14, "mini", "atr-14")] {
+        shared
+            .db
+            .hub_replace_issue("acme/app", issue, &[lane(issue, worker, key)])
+            .unwrap();
+    }
+    shared.db.upsert_task("atr-14", "app", Some(14)).unwrap();
+
+    let o = handle_update(&shared, &tg_msg("/drain m1 --cancel"))
+        .unwrap()
+        .remove(0);
+    assert!(o.text.contains("cancel requested"), "{}", o.text);
+    let marked = |issue: i64| {
+        let l = shared
+            .db
+            .hub_lanes_for("acme/app", issue)
+            .unwrap()
+            .remove(0);
+        (l.detail == crate::db::HUB_DRAIN_CANCEL_MARK, l.tries)
+    };
+    assert_eq!(marked(12), (true, 0), "a started lane is marked too");
+    assert_eq!(marked(13), (true, 0));
+    assert_eq!(marked(14), (false, 1), "another worker's lane is not");
+    assert_eq!(
+        crate::hub_report::pending_worker_cancels(&shared.db, "m1"),
+        vec!["atr-12"]
+    );
+
+    let o = handle_update(&shared, &tg_msg("/drain mini --cancel"))
+        .unwrap()
+        .remove(0);
+    assert!(!o.text.contains("cancel atr-14"), "{}", o.text);
+    assert_eq!(marked(14), (true, 0));
+    assert_eq!(
+        shared.db.get_task("atr-14").unwrap().unwrap().status,
+        "failed"
+    );
+    assert!(crate::hub_report::pending_worker_cancels(&shared.db, "mini").is_empty());
+    // Undrain: the lane waiting to move stays on m1 with the usual retry.
+    let o = handle_update(&shared, &tg_msg("/undrain m1"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text.contains("2 lane(s) no longer waiting to move"),
+        "{}",
+        o.text
+    );
+    assert!(!marked(12).0);
+    assert!(marked(14).0, "another worker keeps its mark");
+    // The queued cancel for m1 is dropped, so m1 is not told to stop it.
+    assert!(o.text.contains("1 queued cancel(s) dropped"), "{}", o.text);
+    assert!(crate::hub_report::pending_worker_cancels(&shared.db, "m1").is_empty());
+
+    // The confirmed `/worker undrain` does the same cleanup.
+    let o = handle_update(&shared, &tg_msg("/drain m1 --cancel"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text.contains("in-flight lanes are cancelled and moved"),
+        "{}",
+        o.text
+    );
+    assert!(marked(12).0);
+    assert_eq!(
+        crate::hub_report::pending_worker_cancels(&shared.db, "m1"),
+        vec!["atr-12"]
+    );
+    let o = handle_update(&shared, &tg_msg("/worker undrain m1"))
+        .unwrap()
+        .remove(0);
+    let o = tap(&shared, &confirm_id(&o));
+    assert!(o.text.contains("no longer waiting to move"), "{}", o.text);
+    assert!(!marked(12).0 && !marked(13).0);
+    assert!(crate::hub_report::pending_worker_cancels(&shared.db, "m1").is_empty());
 }
 
 /// #418: `/hosts` names this host's atr release (a hub adds the same summary

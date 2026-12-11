@@ -1156,6 +1156,7 @@ label = "atr:go"
                 head_sha: String::new(),
                 labels_sig: String::new(),
                 route_reason: String::new(),
+                seen_detail: String::new(),
             }],
         )
         .unwrap();

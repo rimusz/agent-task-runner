@@ -7,7 +7,8 @@
 //! heartbeat" on a card is the last time that worker's `/status` answered.
 
 use super::placement::compute_from_status;
-use super::policy::{view_for, Avail};
+use super::policy::Avail;
+use super::view_for_at;
 use crate::app::Shared;
 use crate::config::Config;
 use crate::db::{HubEvent, HubHeartbeat, HubLane, HubWorkerSample, QuotaSample};
@@ -1012,9 +1013,9 @@ fn worker_card(
     lists_version: Option<&str>,
     problems: &mut Vec<Problem>,
 ) -> Value {
-    let hm = when.tz.hm(when.now);
+    let hm = w.zone_hm(when.now, when.tz);
     let st = snap.status.as_ref();
-    let view = view_for(w, st, active, hm);
+    let view = view_for_at(w, st, active, hm, Some(when.now));
     let push_at = hb.and_then(|h| crate::rfc3339::parse(&h.at));
     let pull_at = snap.ok_at;
     let hb_stale = hb.zip(push_at).is_some_and(|(h, t)| {
@@ -1027,19 +1028,23 @@ fn worker_card(
             w.window_raw.clone()
         }
     });
+    let off_hours = || -> Option<String> {
+        if w.weekend_off(when.now) {
+            Some("weekend off (Saturday and Sunday, UTC)".into())
+        } else if !w.in_window(hm) {
+            Some(format!(
+                "outside its working hours ({})",
+                window_str.as_deref().unwrap_or("08:00-20:00")
+            ))
+        } else {
+            None
+        }
+    };
     // (state, word, level, note)
     let (state, word, level, note): (&str, &str, &str, String) = if !w.enabled {
         ("off", "Off", "muted", "turned off in the hub's list".into())
-    } else if !w.in_window(hm) {
-        (
-            "resting",
-            "Off hours",
-            "muted",
-            format!(
-                "outside its working hours ({})",
-                window_str.as_deref().unwrap_or("08:00-20:00")
-            ),
-        )
+    } else if let Some(note) = off_hours().filter(|_| st.is_none()) {
+        ("resting", "Off hours", "muted", note)
     } else if st.is_none() {
         let (note, prob) = if let Some(t) = pull_at {
             let a = when.ago(t);
@@ -1065,13 +1070,15 @@ fn worker_card(
             text: prob,
         });
         ("down", "Down", "fail", note)
-    } else if w.drain {
+    } else if w.held() {
         (
             "draining",
             "Draining",
             "info",
             "finishing its work; gets nothing new".into(),
         )
+    } else if let Some(note) = off_hours() {
+        ("resting", "Off hours", "muted", note)
     } else {
         match &view.avail {
             Avail::Free => ("up", "Up", "ok", "idle".into()),
@@ -1257,7 +1264,7 @@ fn worker_card(
         "version_behind": behind,
         "version_ahead": skew == Some(Skew::Ahead),
         "window": window_str,
-        "drain": w.drain,
+        "drain": w.held(),
         "error": error,
         "compute": compute,
         "slots": slots,
@@ -2196,7 +2203,7 @@ fn lane_rows(i: &Input<'_>, when: &When<'_>, out: &mut Groups, seen: &HashSet<(S
         };
         let since = created.map(|c| when.ago(c)).unwrap_or_default();
         match l.state.as_str() {
-            "assigned" if l.detail == crate::db::HUB_REASSIGN_MARK => out.waiting.push(row(
+            "assigned" if crate::db::reassign_mark(&l.detail).is_some() => out.waiting.push(row(
                 "a move was asked for; the hub moves it at its next check".into(),
                 since,
             )),

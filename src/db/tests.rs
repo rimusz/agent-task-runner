@@ -2774,3 +2774,90 @@ fn assistant_usage_counts_only_chat_runs_since() {
         (0, 0)
     );
 }
+
+/// A lane write from a read older than an owner's reassign mark keeps the
+/// mark; a write that saw it, sets it, or moves the lane goes through.
+#[test]
+fn a_stale_lane_write_does_not_clear_a_reassign_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 7,
+        lane: "ios".into(),
+        intake: "atr:go".into(),
+        kind: "proof".into(),
+        worker: "m1".into(),
+        label: "atr:m1:ios".into(),
+        state: "assigned".into(),
+        tries: 1,
+        ..crate::db::HubLane::default()
+    };
+    db.hub_replace_issue("acme/app", 7, std::slice::from_ref(&lane))
+        .unwrap();
+    let read = || db.hub_lanes_for("acme/app", 7).unwrap().remove(0);
+    let mut stale = read();
+    assert_eq!(db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    stale.state = "failed".into();
+    stale.detail = "boom".into();
+    db.hub_update_lane(&stale).unwrap();
+    let now = read();
+    assert_eq!(
+        (now.state.as_str(), now.detail.as_str(), now.tries),
+        ("assigned", HUB_DRAIN_CANCEL_MARK, 0)
+    );
+    // A write that read the mark may end it.
+    let mut seen = read();
+    seen.misses = 1;
+    seen.detail = "waiting".into();
+    db.hub_update_lane(&seen).unwrap();
+    assert_eq!(read().detail, "waiting");
+    // A stale move to another worker goes through.
+    db.hub_mark_reassign_worker("m1").unwrap();
+    stale.worker = "m2".into();
+    stale.state = "assigned".into();
+    db.hub_update_lane(&stale).unwrap();
+    assert_eq!(read().worker, "m2");
+}
+
+/// A lane read with the reassign mark, which `/undrain` then clears: a write
+/// from that read neither restores the mark nor moves the lane.
+#[test]
+fn a_write_from_a_read_with_a_cleared_mark_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let lane = crate::db::HubLane {
+        repo: "acme/app".into(),
+        issue: 8,
+        lane: "ios".into(),
+        intake: "atr:go".into(),
+        kind: "proof".into(),
+        worker: "m1".into(),
+        label: "atr:m1:ios".into(),
+        state: "assigned".into(),
+        ..crate::db::HubLane::default()
+    };
+    db.hub_replace_issue("acme/app", 8, std::slice::from_ref(&lane))
+        .unwrap();
+    db.hub_mark_reassign_worker("m1").unwrap();
+    let read = || db.hub_lanes_for("acme/app", 8).unwrap().remove(0);
+    let stale = read();
+    assert_eq!(stale.seen_detail, HUB_DRAIN_CANCEL_MARK);
+    assert_eq!(db.hub_clear_reassign_worker("m1").unwrap(), 1);
+    // A pending write keeps the mark it read: not written back.
+    let mut pending = stale.clone();
+    pending.misses = 1;
+    assert!(!db.hub_update_lane_checked(&pending).unwrap());
+    assert_eq!((read().detail.as_str(), read().misses), ("", 0));
+    // A move from that read does not go through either.
+    let mut moved = stale;
+    moved.worker = "m2".into();
+    moved.detail = "moved from m1".into();
+    db.hub_update_lane(&moved).unwrap();
+    assert_eq!(read().worker, "m1");
+    // A fresh read writes as usual.
+    let mut fresh = read();
+    fresh.misses = 2;
+    db.hub_update_lane(&fresh).unwrap();
+    assert_eq!(read().misses, 2);
+}

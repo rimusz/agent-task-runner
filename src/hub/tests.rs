@@ -797,6 +797,7 @@ impl StatusApi for MockStatus {
 #[derive(Default)]
 struct MockAct {
     retries: Mutex<Vec<String>>,
+    cancels: Mutex<Vec<String>>,
     wakes: Mutex<Vec<(String, String, bool)>>,
     fail_wake: Mutex<bool>,
 }
@@ -820,6 +821,16 @@ impl Actions for MockAct {
 
     fn now_hm(&self) -> (u32, u32) {
         (12, 0)
+    }
+
+    fn cancel_local(&self, key: &str) -> bool {
+        self.cancels.lock().unwrap().push(key.into());
+        true
+    }
+
+    /// Thursday noon UTC: a weekday, like `now_hm`.
+    fn now(&self) -> jiff::Timestamp {
+        "2026-12-10T12:00:00Z".parse().unwrap()
     }
 }
 
@@ -2430,6 +2441,39 @@ fn hub_restart_keeps_lanes_and_resumes_with_live_worker_runs() {
         .iter()
         .all(|l| l.state == "passed"));
     assert_eq!(r.act.wakes.lock().unwrap().len(), 1, "one wake, no replay");
+}
+
+#[test]
+fn hold_blocks_inside_the_window_and_the_weekend_uses_utc() {
+    let held = worker(
+        "laptop",
+        "hold = true\ndaytime_only = true\nwindow = \"11:00-19:00\"\ntimezone = \"Europe/Vilnius\"\nweekends = false",
+    );
+    let tz = crate::tz::DisplayTz::parse("UTC").unwrap();
+    let sat: jiff::Timestamp = "2026-12-12T10:00:00Z".parse().unwrap();
+    let hm = held.zone_hm(sat, &tz);
+    assert!(
+        matches!(view_for_at(&held, Some(&status(&[], vec![])), &[], hm, Some(sat)).avail, Avail::Blocked(ref s) if s == "draining"),
+        "a hold stays even inside the window"
+    );
+    let mut open = held.clone();
+    open.hold = false;
+    open.drain = false;
+    assert!(
+        matches!(view_for_at(&open, Some(&status(&[], vec![])), &[], hm, Some(sat)).avail, Avail::Blocked(ref s) if s == "weekend off")
+    );
+    let early: jiff::Timestamp = "2026-12-10T08:00:00Z".parse().unwrap();
+    let hm = open.zone_hm(early, &tz);
+    assert_eq!(hm, (10, 0), "10:00 in Europe/Vilnius (UTC+2 in December)");
+    assert!(
+        matches!(view_for_at(&open, Some(&status(&[], vec![])), &[], hm, Some(early)).avail, Avail::Blocked(ref s) if s == "outside its daytime window")
+    );
+    let noon: jiff::Timestamp = "2026-12-10T10:00:00Z".parse().unwrap();
+    let hm = open.zone_hm(noon, &tz);
+    assert_eq!(
+        view_for_at(&open, Some(&status(&[], vec![])), &[], hm, Some(noon)).avail,
+        Avail::Free
+    );
 }
 
 #[test]
@@ -4521,4 +4565,595 @@ fn a_status_description_is_scrubbed_before_its_140_character_cut() {
     let d = args.iter().find(|a| a.starts_with("description=")).unwrap();
     assert!(!d.contains(&tail), "{d}");
     assert!(d.chars().count() <= "description=".len() + 140, "{d}");
+}
+
+fn hold(r: &mut Rig, worker: &str) {
+    let w = r.cfg.workers.iter_mut().find(|w| w.name == worker).unwrap();
+    w.hold = true;
+    w.drain = true;
+}
+
+/// `/drain m1 --cancel` with automatic retries off: the started remote lane
+/// moves on the next pass whether the hub still sees it running or already
+/// sees the cancelled run, and whatever retry budget it had used.
+#[test]
+fn drain_cancel_moves_a_started_remote_lane_outside_the_retry_budget() {
+    for (st, outcome) in [("running", ""), ("failed", "cancelled")] {
+        let mut r = rig("retry_once = false");
+        two_lane_issue(&r, 40);
+        let mut a = r
+            .lanes(40)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap();
+        assert_eq!(a.worker, "m1");
+        // The lane already used its one automatic move.
+        a.tries = 1;
+        r.db.hub_update_lane(&a).unwrap();
+        r.st.set(
+            "mhost",
+            Some(status(
+                &[],
+                vec![task("nixer-app-40-ios", 40, "waiting", "success")],
+            )),
+        );
+        let m1 = |running: &[&str], st: &str, outcome: &str| {
+            Some(status(
+                running,
+                vec![task("nixer-app-40-android", 40, st, outcome)],
+            ))
+        };
+        r.st.set("m1", m1(&["nixer-app-40-android"], "running", ""));
+        r.hub().outcome_tick().unwrap();
+        hold(&mut r, "m1");
+        assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+        // The worker may already show the cancelled run on the next pass.
+        if st == "failed" {
+            r.st.set("m1", m1(&[], st, outcome));
+        }
+        r.hub().outcome_tick().unwrap();
+        let a = r
+            .lanes(40)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap();
+        assert_eq!(
+            (a.worker.as_str(), a.state.as_str()),
+            ("mhost", "assigned"),
+            "{st}: {}",
+            a.detail
+        );
+        assert!(r.gh.labels(40).contains(&"atr:mhost:android".to_string()));
+    }
+}
+
+/// `/drain mhost --cancel` on the hub's own (local) worker: a lane it has not
+/// started and one it is running both move at once, not after `ack_timeout`.
+#[test]
+fn drain_cancel_moves_local_lanes_started_or_not() {
+    for started in [false, true] {
+        let mut r = rig("retry_once = false");
+        two_lane_issue(&r, 41);
+        let ios = |r: &Rig| r.lanes(41).into_iter().find(|l| l.lane == "ios").unwrap();
+        assert_eq!(ios(&r).worker, "mhost");
+        r.st.set(
+            "m1",
+            Some(status(
+                &[],
+                vec![task("nixer-app-41-android", 41, "waiting", "success")],
+            )),
+        );
+        if started {
+            r.st.set(
+                "mhost",
+                Some(status(
+                    &["nixer-app-41-ios"],
+                    vec![task("nixer-app-41-ios", 41, "running", "")],
+                )),
+            );
+        }
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(ios(&r).task_key.is_empty(), !started);
+        hold(&mut r, "mhost");
+        assert_eq!(r.db.hub_mark_reassign_worker("mhost").unwrap(), 1);
+        r.hub().outcome_tick().unwrap();
+        let l = ios(&r);
+        assert_eq!(
+            (l.worker.as_str(), l.state.as_str()),
+            ("m1", "assigned"),
+            "started={started}: {}",
+            l.detail
+        );
+        assert!(
+            r.act.retries.lock().unwrap().is_empty(),
+            "never retried in place"
+        );
+    }
+}
+
+/// `/hub reassign` alone does not move a local lane that is still running:
+/// nothing stopped that run.
+#[test]
+fn owner_reassign_waits_for_a_running_local_lane_that_was_not_cancelled() {
+    let r = rig("");
+    two_lane_issue(&r, 42);
+    r.st.set(
+        "mhost",
+        Some(status(
+            &["nixer-app-42-ios"],
+            vec![task("nixer-app-42-ios", 42, "running", "")],
+        )),
+    );
+    assert_eq!(r.db.hub_request_reassign(REPO, 42).unwrap(), 2);
+    r.hub().outcome_tick().unwrap();
+    let l = r.lanes(42).into_iter().find(|l| l.lane == "ios").unwrap();
+    assert_eq!((l.worker.as_str(), l.state.as_str()), ("mhost", "assigned"));
+}
+
+/// A plain drain or hold of the hub's own worker is not a cancel: an
+/// in-flight lane that fails there gets the usual retry in place, not a move.
+#[test]
+fn a_drained_local_worker_still_retries_an_ordinary_failure_in_place() {
+    let mut r = rig("");
+    two_lane_issue(&r, 43);
+    hold(&mut r, "mhost");
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-43-ios", 43, "failed", "failed")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        r.act.retries.lock().unwrap().as_slice(),
+        ["nixer-app-43-ios".to_string()]
+    );
+    let l = r.lanes(43).into_iter().find(|l| l.lane == "ios").unwrap();
+    assert_eq!(
+        (l.worker.as_str(), l.state.as_str(), l.tries),
+        ("mhost", "assigned", 1)
+    );
+}
+
+/// `/drain mhost --cancel` while the only other worker is busy with coding:
+/// the lane waits, assigned and marked, with no end-wake, and moves once that
+/// worker is free.
+#[test]
+fn a_requested_move_waits_for_a_busy_peer_instead_of_failing() {
+    let mut r = rig("");
+    r.gh.issue(REPO, 44, &["atr:code"]);
+    r.hub().intake_tick().unwrap();
+    let lane = |r: &Rig| r.lanes(44).remove(0);
+    assert_eq!(lane(&r).worker, "mhost");
+    r.st.set(
+        "mhost",
+        Some(status(
+            &["nixer-app-44"],
+            vec![task("nixer-app-44", 44, "running", "")],
+        )),
+    );
+    let busy = || {
+        Some(status(
+            &["nixer-app-99"],
+            vec![task("nixer-app-99", 99, "running", "")],
+        ))
+    };
+    r.st.set("m1", busy());
+    r.hub().outcome_tick().unwrap();
+    hold(&mut r, "mhost");
+    assert_eq!(r.db.hub_mark_reassign_worker("mhost").unwrap(), 1);
+    // The cancelled run shows; m1 is busy for two passes.
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-44", 44, "failed", "cancelled")],
+        )),
+    );
+    for _ in 0..2 {
+        r.hub().outcome_tick().unwrap();
+        let l = lane(&r);
+        assert_eq!(
+            (l.worker.as_str(), l.state.as_str(), l.detail.as_str()),
+            ("mhost", "assigned", crate::db::HUB_DRAIN_CANCEL_MARK)
+        );
+        assert!(r.act.wakes.lock().unwrap().is_empty(), "nothing ended");
+    }
+    r.st.set("m1", Some(status(&[], vec![])));
+    r.hub().outcome_tick().unwrap();
+    let l = lane(&r);
+    assert_eq!(
+        (l.worker.as_str(), l.state.as_str()),
+        ("m1", "assigned"),
+        "{}",
+        l.detail
+    );
+}
+
+/// `/drain m1 --cancel` before m1 started the lane, while the only other
+/// worker is busy: the move waits, and when m1 then shows the run, the hub
+/// asks m1 to stop it (on its report replies) and still moves the lane once
+/// a worker is free. The hub's own worker cancels such a run in place.
+#[test]
+fn a_run_that_starts_on_a_drained_worker_while_the_move_waits_is_stopped() {
+    for drained in ["m1", "mhost"] {
+        let other = if drained == "m1" { "mhost" } else { "m1" };
+        let mut r = rig("");
+        let busy = || {
+            Some(status(
+                &["nixer-app-99"],
+                vec![task("nixer-app-99", 99, "running", "")],
+            ))
+        };
+        // The other worker is busy at intake, so the coding lane goes to `drained`.
+        r.st.set(other, busy());
+        r.gh.issue(REPO, 45, &["atr:code"]);
+        r.hub().intake_tick().unwrap();
+        let lane = |r: &Rig| r.lanes(45).remove(0);
+        assert_eq!(lane(&r).worker, drained);
+        assert!(lane(&r).task_key.is_empty());
+        hold(&mut r, drained);
+        assert_eq!(r.db.hub_mark_reassign_worker(drained).unwrap(), 1);
+        r.hub().outcome_tick().unwrap();
+        assert_eq!(
+            (lane(&r).worker.as_str(), lane(&r).state.as_str()),
+            (drained, "assigned")
+        );
+        // The drained worker picked up its hand-over label meanwhile.
+        r.st.set(
+            drained,
+            Some(status(
+                &["nixer-app-45"],
+                vec![task("nixer-app-45", 45, "running", "")],
+            )),
+        );
+        r.hub().outcome_tick().unwrap();
+        let l = lane(&r);
+        assert_eq!(
+            (l.worker.as_str(), l.state.as_str(), l.task_key.as_str()),
+            (drained, "assigned", "nixer-app-45")
+        );
+        if drained == "m1" {
+            assert_eq!(
+                crate::hub_report::pending_worker_cancels(&r.db, "m1"),
+                vec!["nixer-app-45"]
+            );
+        } else {
+            assert_eq!(
+                r.act.cancels.lock().unwrap().as_slice(),
+                ["nixer-app-45".to_string()]
+            );
+        }
+        r.st.set(other, Some(status(&[], vec![])));
+        r.hub().outcome_tick().unwrap();
+        let l = lane(&r);
+        assert_eq!(
+            (l.worker.as_str(), l.state.as_str()),
+            (other, "assigned"),
+            "{}",
+            l.detail
+        );
+    }
+}
+
+/// `/drain m1 --cancel` lands while a hub pass holds m1's lane from before
+/// the command: that pass's final write (here a failure with automatic
+/// retries off) does not clear the mark, and the next pass moves the lane.
+#[test]
+fn a_pass_that_read_the_lane_before_the_drain_cancel_keeps_the_mark() {
+    let mut r = rig("retry_once = false");
+    two_lane_issue(&r, 46);
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-46-ios", 46, "waiting", "success")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    let stale =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 46 && l.lane == "android")
+            .unwrap();
+    assert_eq!(stale.worker, "m1");
+    // The command commits between that read and the pass's write.
+    hold(&mut r, "m1");
+    assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    let statuses = r.hub().fetch_all();
+    r.hub()
+        .on_failure(
+            stale,
+            "worker m1 unreachable",
+            FailKind::TaskOrWorker,
+            &statuses,
+        )
+        .unwrap();
+    let a = |r: &Rig| {
+        r.lanes(46)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap()
+    };
+    assert_eq!(
+        (a(&r).state.as_str(), a(&r).detail.as_str(), a(&r).tries),
+        ("assigned", crate::db::HUB_DRAIN_CANCEL_MARK, 0)
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        (a(&r).worker.as_str(), a(&r).state.as_str()),
+        ("mhost", "assigned"),
+        "{}",
+        a(&r).detail
+    );
+}
+
+/// `/undrain m1` lands while a hub pass holds m1's lane read with the
+/// `--cancel` mark: that pass neither moves the lane (no label edit) nor
+/// writes the mark back, and the next pass leaves it on m1.
+#[test]
+fn an_undrain_during_a_pass_keeps_the_lane_where_it_is() {
+    let r = rig("");
+    two_lane_issue(&r, 47);
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-47-ios", 47, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "m1",
+        Some(status(
+            &["nixer-app-47-android"],
+            vec![task("nixer-app-47-android", 47, "running", "")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    let stale =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 47 && l.lane == "android")
+            .unwrap();
+    assert_eq!(stale.seen_detail, crate::db::HUB_DRAIN_CANCEL_MARK);
+    assert_eq!(r.db.hub_clear_reassign_worker("m1").unwrap(), 1);
+    let statuses = r.hub().fetch_all();
+    r.hub()
+        .on_failure(
+            stale,
+            "reassign requested by the owner",
+            FailKind::ReassignRequested,
+            &statuses,
+        )
+        .unwrap();
+    let a = |r: &Rig| {
+        r.lanes(47)
+            .into_iter()
+            .find(|l| l.lane == "android")
+            .unwrap()
+    };
+    assert_eq!((a(&r).worker.as_str(), a(&r).detail.as_str()), ("m1", ""));
+    assert!(!r.gh.labels(47).contains(&"atr:mhost:android".to_string()));
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        (a(&r).worker.as_str(), a(&r).state.as_str()),
+        ("m1", "assigned")
+    );
+}
+
+/// `/drain mhost --cancel` lands while a hub pass holds mhost's failed lane
+/// from before the command, with the default retry budget: that pass does
+/// not retry it in place; the next pass moves it.
+#[test]
+fn a_stale_pass_does_not_retry_a_lane_the_owner_just_cancelled() {
+    let mut r = rig("");
+    two_lane_issue(&r, 48);
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-48-android", 48, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-48-ios", 48, "failed", "cancelled")],
+        )),
+    );
+    let stale =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 48 && l.lane == "ios")
+            .map(|mut l| {
+                l.task_key = "nixer-app-48-ios".into();
+                l
+            })
+            .unwrap();
+    hold(&mut r, "mhost");
+    assert_eq!(r.db.hub_mark_reassign_worker("mhost").unwrap(), 1);
+    let statuses = r.hub().fetch_all();
+    r.hub()
+        .on_failure(stale, "failed", FailKind::TaskOrWorker, &statuses)
+        .unwrap();
+    assert!(
+        r.act.retries.lock().unwrap().is_empty(),
+        "no retry in place"
+    );
+    let ios = |r: &Rig| r.lanes(48).into_iter().find(|l| l.lane == "ios").unwrap();
+    assert_eq!(ios(&r).detail, crate::db::HUB_DRAIN_CANCEL_MARK);
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        (ios(&r).worker.as_str(), ios(&r).state.as_str()),
+        ("m1", "assigned"),
+        "{}",
+        ios(&r).detail
+    );
+    assert!(r.act.retries.lock().unwrap().is_empty());
+}
+
+/// The same race on an ack timeout with no free worker: the stale pass does
+/// not take the hand-over label off or record a release.
+#[test]
+fn a_stale_ack_timeout_pass_keeps_the_label_of_a_marked_lane() {
+    let r = rig("");
+    two_lane_issue(&r, 49);
+    let stale =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 49 && l.lane == "android")
+            .unwrap();
+    assert_eq!(stale.worker, "m1");
+    assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    let statuses = r.hub().fetch_all();
+    r.hub()
+        .on_failure(stale, "no ack", FailKind::AckTimeout, &statuses)
+        .unwrap();
+    assert!(r.gh.labels(49).contains(&"atr:m1:android".to_string()));
+    let a = r
+        .lanes(49)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!(
+        (a.worker.as_str(), a.state.as_str(), a.detail.as_str()),
+        ("m1", "assigned", crate::db::HUB_DRAIN_CANCEL_MARK)
+    );
+    assert!(!r
+        .db
+        .hub_events_for(REPO, 49)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind.starts_with("ack_timeout")));
+}
+
+/// A plain drain plus `/hub reassign` (either order) is not a cancel: a
+/// running local lane is not stopped and stays until its run ends; then it
+/// moves.
+#[test]
+fn plain_drain_and_owner_reassign_wait_for_a_running_local_lane() {
+    let mut r = rig("");
+    two_lane_issue(&r, 50);
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-50-android", 50, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "mhost",
+        Some(status(
+            &["nixer-app-50-ios"],
+            vec![task("nixer-app-50-ios", 50, "running", "")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    hold(&mut r, "mhost");
+    assert!(r.db.hub_request_reassign(REPO, 50).unwrap() >= 1);
+    let ios = |r: &Rig| r.lanes(50).into_iter().find(|l| l.lane == "ios").unwrap();
+    for _ in 0..2 {
+        r.hub().outcome_tick().unwrap();
+        assert!(r.act.cancels.lock().unwrap().is_empty(), "never cancelled");
+        assert_eq!(
+            (ios(&r).worker.as_str(), ios(&r).state.as_str()),
+            ("mhost", "assigned")
+        );
+    }
+    // The run ends on its own: now the owner's move happens.
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-50-ios", 50, "failed", "failed")],
+        )),
+    );
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(ios(&r).worker, "m1", "{}", ios(&r).detail);
+    assert!(r.act.retries.lock().unwrap().is_empty());
+}
+
+/// `/undrain` lands after a hub pass read a `--cancel` lane that is still
+/// running: that pass stops nothing (no local cancel, no queued cancel).
+#[test]
+fn an_undrain_after_the_read_stops_no_run() {
+    for worker in ["mhost", "m1"] {
+        let mut r = rig("");
+        two_lane_issue(&r, 51);
+        let (name, key) = if worker == "mhost" {
+            ("ios", "nixer-app-51-ios")
+        } else {
+            ("android", "nixer-app-51-android")
+        };
+        r.st.set(
+            worker,
+            Some(status(&[key], vec![task(key, 51, "running", "")])),
+        );
+        hold(&mut r, worker);
+        assert_eq!(r.db.hub_mark_reassign_worker(worker).unwrap(), 1);
+        let stale =
+            r.db.hub_active_lanes()
+                .unwrap()
+                .into_iter()
+                .find(|l| l.issue == 51 && l.lane == name)
+                .unwrap();
+        assert_eq!(stale.seen_detail, crate::db::HUB_DRAIN_CANCEL_MARK);
+        // The undrain commits.
+        assert_eq!(r.db.hub_clear_reassign_worker(worker).unwrap(), 1);
+        let statuses = r.hub().fetch_all();
+        let _ = r.hub().advance(stale, &statuses, true).unwrap();
+        assert!(r.act.cancels.lock().unwrap().is_empty(), "{worker}");
+        assert!(
+            crate::hub_report::pending_worker_cancels(&r.db, worker).is_empty(),
+            "{worker}"
+        );
+    }
+}
+
+/// A move whose row write the db skips (the `--cancel` mark was cleared by
+/// an undrain after the read) puts the labels back and is not a move.
+#[test]
+fn a_move_whose_write_is_skipped_puts_the_labels_back() {
+    let r = rig("");
+    two_lane_issue(&r, 52);
+    assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    let mut lane =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 52 && l.lane == "android")
+            .unwrap();
+    let prev = lane.label.clone();
+    // The undrain lands while the hub edits the labels.
+    let to = "atr:mhost:android".to_string();
+    r.hub()
+        .edit_labels_if_any(
+            REPO,
+            52,
+            std::slice::from_ref(&to),
+            std::slice::from_ref(&prev),
+        )
+        .unwrap();
+    assert_eq!(r.db.hub_clear_reassign_worker("m1").unwrap(), 1);
+    lane.worker = "mhost".into();
+    lane.label = to.clone();
+    assert!(!r.hub().commit_move(&lane, &prev).unwrap());
+    let labels = r.gh.labels(52);
+    assert!(
+        labels.contains(&prev) && !labels.contains(&to),
+        "{labels:?}"
+    );
+    let a = r
+        .lanes(52)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!((a.worker.as_str(), a.detail.as_str()), ("m1", ""));
 }

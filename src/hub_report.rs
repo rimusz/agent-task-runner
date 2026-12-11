@@ -30,6 +30,93 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
+/// `hub_notes` kind of a task a chat `/drain <worker> --cancel` asked that
+/// worker to stop. The row is `(worker, 0, CANCEL_NOTE, task key)`, so the
+/// request survives a hub restart and needs no schema change.
+const CANCEL_NOTE: &str = "worker_cancel";
+
+/// Remember task keys to cancel on `worker`. Every report reply to that
+/// worker lists them until the worker acks the cancel (`Report::cancelled`)
+/// or reports the task over (a `finish` or `fail` event).
+pub(crate) fn queue_worker_cancels(db: &crate::db::Db, worker: &str, keys: &[String]) {
+    for key in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+        if let Err(e) = db.hub_note(worker, 0, CANCEL_NOTE, key) {
+            tracing::warn!(worker, task = key, "hub: cancel not queued: {e:#}");
+        }
+    }
+}
+
+/// Drop every cancel still waiting for `worker` (an undrain). Returns how
+/// many were dropped. A cancel the worker already applied is not undone.
+pub(crate) fn clear_worker_cancels(db: &crate::db::Db, worker: &str) -> usize {
+    let n = pending_worker_cancels(db, worker).len();
+    if let Err(e) = db.hub_notes_clear(worker, 0, CANCEL_NOTE) {
+        tracing::warn!(worker, "hub: cancels not cleared: {e:#}");
+        return 0;
+    }
+    n
+}
+
+/// Keys still waiting for `worker` to stop them, oldest first.
+pub(crate) fn pending_worker_cancels(db: &crate::db::Db, worker: &str) -> Vec<String> {
+    let mut keys = db.hub_notes_of(worker, 0, CANCEL_NOTE).unwrap_or_default();
+    keys.reverse();
+    keys
+}
+
+/// Forget the cancels this report settles: the keys the worker acked, and
+/// tasks it reports over. Then list what is still to cancel.
+fn cancels_for_reply(db: &crate::db::Db, worker: &str, report: &Report) -> Vec<String> {
+    let done = report.cancelled.iter().map(String::as_str).chain(
+        report
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind.as_str(), "finish" | "fail"))
+            .map(|e| e.task.as_str()),
+    );
+    for key in done.map(str::trim).filter(|k| !k.is_empty()) {
+        let _ = db.hub_note_forget(worker, 0, CANCEL_NOTE, key);
+    }
+    pending_worker_cancels(db, worker)
+}
+
+/// Stop one task the hub asked this host to cancel. True when nothing is
+/// left to do: the task was stopped, is not known here, or already rests (a
+/// task that finished meanwhile keeps its result). False on an error, so
+/// the cancel is not acked and the hub asks again.
+pub(crate) fn cancel_for_hub(shared: &Shared, key: &str) -> bool {
+    match shared.db.get_task(key) {
+        Ok(None) => true,
+        Ok(Some(t)) if crate::db::is_resting_status(&t.status) => true,
+        Ok(Some(_)) => match shared.cancel(key, true) {
+            Ok(()) => {
+                tracing::info!(task = key, "hub asked this worker to cancel the task");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(task = key, "hub cancel: {e:#}");
+                false
+            }
+        },
+        Err(e) => {
+            tracing::warn!(task = key, "hub cancel: {e:#}");
+            false
+        }
+    }
+}
+
+/// Apply the `cancel` list of a hub reply. Returns the keys to ack.
+fn apply_hub_cancel(shared: &Shared, reply: &Value) -> Vec<String> {
+    let Some(keys) = reply.get("cancel").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    keys.iter()
+        .filter_map(|k| k.as_str().map(str::trim).filter(|k| !k.is_empty()))
+        .filter(|k| cancel_for_hub(shared, k))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The hub route workers POST to.
 pub const ROUTE: &str = "/hub/report";
 /// Largest report body the hub accepts. A full report (every queued event
@@ -203,6 +290,10 @@ pub struct Report {
     pub heartbeat: Beat,
     #[serde(default)]
     pub events: Vec<TaskEvent>,
+    /// Task keys from the hub's `cancel` list this worker has dealt with
+    /// (stopped, unknown or already over). The hub stops asking for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancelled: Vec<String>,
     /// The atr version this worker wants to upgrade to now, asking the hub
     /// for the one upgrade slot (#418, `[upgrade] follow_hub`). Empty = it
     /// does not ask (and gives back a slot it held). Optional on the wire:
@@ -388,6 +479,9 @@ pub struct Reporter {
     drain: Option<bool>,
     /// The atr version the hub last answered with (#418); empty = none yet.
     hub_version: String,
+    /// Hub cancels dealt with and not yet acked (`Report::cancelled`). They
+    /// stay until a report carrying them is delivered.
+    cancel_acks: Vec<String>,
     /// `upgrade_to` of the report in flight (#418).
     asked: String,
     /// The version the hub's last answer gave this worker the upgrade slot
@@ -488,6 +582,7 @@ impl Reporter {
             boot: !self.booted,
             heartbeat: beat(shared, cfg, &rows),
             events: self.queue.clone(),
+            cancelled: self.cancel_acks.clone(),
             upgrade_to,
         })
     }
@@ -502,6 +597,9 @@ impl Reporter {
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
+                // The acks went out with this report; the hub forgot them
+                // before it answered, so new ones only come from this reply.
+                self.cancel_acks = apply_hub_cancel(shared, reply);
                 self.hub_version = hub_version_of(reply);
                 self.upgrade_hold = reply.get("upgrade_hold").and_then(Value::as_bool);
                 self.upgrade_slot =
@@ -1022,7 +1120,9 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             "poll": poll,
             "open_lanes": open_lanes,
             // So the worker's own page can say it is draining (#242).
-            "drain": worker.drain,
+            // `hold` is the operator hold; a window does not clear it.
+            "drain": worker.held(),
+            "cancel": cancels_for_reply(&shared.db, &worker.name, &report),
             // #418: whether this worker may upgrade now, and the hub's hold.
             "upgrade_slot": slot,
             "upgrade_hold": hold,
@@ -1281,7 +1381,6 @@ pub fn doctor_findings(cfg: &Config, db: &crate::db::Db, now: Timestamp) -> Vec<
     }
     if cfg.hub.enabled {
         let beats = db.hub_heartbeats().unwrap_or_default();
-        let hm = cfg.display_timezone.now_local_hm();
         for w in cfg.workers.iter().filter(|w| w.enabled) {
             let Some(h) = beats.iter().find(|h| h.worker == w.name) else {
                 continue;
@@ -1295,7 +1394,9 @@ pub fn doctor_findings(cfg: &Config, db: &crate::db::Db, now: Timestamp) -> Vec<
             // purpose; a worker silent for a day has had reporting turned off.
             let (ok, detail) = if !late {
                 (true, text)
-            } else if !w.in_window(hm) {
+            } else if w.weekend_off(now) {
+                (true, format!("{text} (weekend off)"))
+            } else if !w.in_window(w.zone_hm(now, &cfg.display_timezone)) {
                 (true, format!("{text} (outside its daytime window)"))
             } else if age > QUIET_AFTER_SECS {
                 (true, format!("{text} (no longer reporting)"))

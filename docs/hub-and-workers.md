@@ -133,7 +133,10 @@ The last row is how long launchd lets a stopping service take before it kills it
 | `[hub.router] spark_provider` | `"spark"` | Free Spark DeepSeek provider promoted first for `easy` / monitoring tasks. |
 | `[hub.router] quota_threshold` | `0.90` | Fallback per-window quota skip threshold (`0..=1`) when a provider does not set `skip_at`. |
 | `[hub.router.tiers]` | `easy = ["spark"]` | Optional `easy` / `normal` / `hard` preferred provider lists (reorders only within the class list). |
-| `[[worker]] drain` | `false` | No new lanes; in-flight lanes still finish. |
+| `[[worker]] drain` / `hold` | `false` | No new lanes; in-flight lanes still finish. `hold` is the operator hold from `atr worker drain` or `/drain`. A `daytime_only` window and `weekends = false` do not clear it. |
+| `[[worker]] aliases` | empty | Extra names for drain and undrain (`macbook`). |
+| `[[worker]] timezone` | empty | IANA zone for `window`. Empty uses `display_timezone`. |
+| `[[worker]] weekends` | `true` | `false`: no new lanes on Saturday and Sunday (UTC). |
 | `[hub_report] hub_url` (on a worker) | empty (off) | Base URL of the hub's listener. Set it and the worker pushes task reports and a heartbeat to `<hub_url>/hub/report`. |
 | `[hub_report] worker` (on a worker) | none | This host's `[[worker]]` name on the hub. Required with `hub_url`. |
 | `[hub_report] heartbeat_interval` (on a worker) | `30s` | Time between heartbeats, 5s to 10m. A task report goes out within about 2 seconds whatever this is. |
@@ -351,9 +354,11 @@ A worker's task that stays `queued` with `waiting for a worktree slot: held by <
 
 | Command | Does | Confirm |
 |---|---|---|
-| `/workers` | `atr worker list` view | no |
+| `/workers` | `atr worker list` view, including a drained or held worker | no |
+| `/drain <worker> [--cancel]` | hold that worker (name or `aliases`). In-flight lanes finish. `--cancel` stops them and the hub moves a lane when another worker may take the repo | no |
+| `/undrain <worker>` | clear the hold | no |
 | `/worker add <name> <status_url>` | check `/status`, then add | yes |
-| `/worker drain <name>` / `undrain <name>` | drain or resume | yes |
+| `/worker drain <name>` / `undrain <name>` | same hold, after Confirm | yes |
 | `/worker remove <name>` | delete the entry | yes |
 | `/hub` (or `/hosts`) | hub and worker overview | no |
 | `/status` | today's local tasks plus **Other hosts** (remote workers' running/waiting/held/needs-you tasks with links, or `unreachable`) | no |
@@ -365,6 +370,8 @@ A worker's task that stays `queued` with `waiting for a worktree slot: held by <
 | `/config class set <label> <providers> [strict\|loose]` / `class remove <label>` | edit a shared class list on the hub | yes |
 | `/config repo add <owner/repo> <path> [name]` / `repo remove <name>` / `repo notify <name> <agent\|none>` | edit the shared repo list on the hub | yes |
 | `/config pull` | on a worker: pull the hub's lists now | no |
+
+Only the hub runs `/drain` and `/undrain`; a worker process says those run on the hub. Slack uses the same commands (a slash command, or with `[slack] word_commands = true` a direct message or an @mention in a `mention_channels` channel that starts with `drain`, `undrain` or `workers`, in any case). The sender must be on the owner allow-list. The hub reloads its config as part of the reply. `--cancel` marks every lane the hub gave that worker, started or not, and the next hub pass moves each one when another worker may take the repo, whatever its automatic-retry budget (`retry_once`); while no other worker can take it (busy, off hours, not allowed) the lane stays assigned and the hub tries again on each pass. A run of such a lane that the held worker starts meanwhile (it still sees its hand-over label) is stopped the same way when the hub sees it. A plain `/drain` without `--cancel` changes nothing for in-flight lanes: they finish, with the usual retry. Only `--cancel` stops a run: `/hub reassign`, with or without a plain drain, waits for a running lane on the hub's own worker to end before it moves it. Every undrain (`/undrain`, the confirmed `/worker undrain`, `atr worker undrain` on the hub) drops the `--cancel` move mark from lanes still waiting on that worker (they stay there with the usual retry) and the cancels not yet sent to it; a run already stopped stays stopped, and a `/hub reassign` mark stays. The hub's own worker stops those runs at once; a remote worker gets the task keys in every report reply until it acks the cancel or reports the task over. The request is kept in the hub's state db, so a hub restart does not lose it. A task that already finished keeps its result.
 
 ### Upgrade order
 
