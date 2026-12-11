@@ -36,7 +36,8 @@ mod alerts;
 mod tests;
 
 pub use alerts::{
-    flush_chat_alerts, hub_sends_alerts, hub_takes_alerts, leave_alert_to_hub, ChatAlert,
+    emit_task_alert, flush_chat_alerts, hub_sends_alerts, hub_takes_alerts, leave_alert_to_hub,
+    ChatAlert,
 };
 
 /// `hub_notes` kind of a task a chat `/drain <worker> --cancel` asked that

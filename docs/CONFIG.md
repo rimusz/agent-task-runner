@@ -734,7 +734,9 @@ process sends its alerts without polling. A hub with its bot on also sends
 the task alert cards of the workers that report to it and have no bot of
 their own (`[telegram]` and `[slack] enabled = false`); a worker sends a card
 itself only when the hub refuses it, has not taken it in 10 minutes, or is
-older. No setting: it follows from where the bot is on. Details:
+older. No setting: it follows from where the bot is on. A Slack DM or thread
+reply for a task started from Slack needs only `[slack] bot_token_env` and the
+token, not `enabled`. Details:
 [hub-and-workers.md](hub-and-workers.md#the-chat-bot-in-the-hub-service).
 
 ### Telegram agent (`[telegram.agent]`)

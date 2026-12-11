@@ -7,6 +7,7 @@ use crate::app::Role;
 use std::sync::Mutex;
 
 const TOKEN_ENV: &str = "ATR_TEST_HUB_ALERTS_TG_TOKEN";
+const SLACK_ENV: &str = "ATR_TEST_HUB_ALERTS_SLACK_TOKEN";
 
 fn shared_with(dir: &std::path::Path, extra: &str) -> Arc<Shared> {
     let cfg = crate::config::parse_config_toml(&format!(
@@ -76,11 +77,14 @@ struct Mesh {
     worker: Arc<Shared>,
     target: Target,
     sent_here: Arc<Mutex<Vec<String>>>,
+    /// What the worker posted to Slack itself.
+    slack_here: Arc<Mutex<Vec<String>>>,
 }
 
 /// A hub with its bot on and worker `m1` with its bot off, reporting to it.
 fn mesh() -> Mesh {
     std::env::set_var(TOKEN_ENV, "tok-hub-alerts");
+    std::env::set_var(SLACK_ENV, "xoxb-hub-alerts-test");
     let (hd, wd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let hub = shared_with(
         hd.path(),
@@ -93,10 +97,13 @@ fn mesh() -> Mesh {
     hub.role.set(Role::Hub).unwrap();
     let url = serve(crate::http::router(hub.clone()));
     let (tg, sent_here) = fake_telegram();
+    let (slack, slack_here) = fake_telegram();
     let worker = shared_with(
         wd.path(),
         &format!(
-            "{}\n[hub_report]\nhub_url = \"{url}\"\nworker = \"m1\"\n",
+            "{}report_back = true\n[slack]\nenabled = false\n\
+             bot_token_env = \"{SLACK_ENV}\"\napi_base = \"{slack}\"\n\
+             [hub_report]\nhub_url = \"{url}\"\nworker = \"m1\"\n",
             telegram(false, &tg)
         ),
     );
@@ -110,6 +117,7 @@ fn mesh() -> Mesh {
         worker,
         target,
         sent_here,
+        slack_here,
     }
 }
 
@@ -377,4 +385,56 @@ fn a_failed_task_on_the_worker_leaves_its_card_to_the_hub() {
     assert!(crate::telegram::pending_notify_lines()
         .iter()
         .any(|l| l.contains("hubalert-5")));
+}
+
+/// A task started from a Slack thread on a worker whose bot moved to the
+/// hub: the card goes to the hub, and the thread that started the task
+/// still gets its line from the worker (`[telegram] report_back`), with
+/// `[slack] enabled = false` and only the bot token kept.
+#[test]
+fn a_slack_started_task_still_answers_its_thread_from_the_worker() {
+    let m = mesh();
+    let mut rep = Reporter::default();
+    report_once(&m, &mut rep);
+    let wcfg = m.worker.config.read().unwrap().clone();
+    assert!(!wcfg.slack.enabled && wcfg.telegram.report_back);
+    let mut t = task("hubalert-6");
+    t.source_kind = "slack".into();
+    t.output_spec = "C0STAGE1/1700000000.000600".into();
+    crate::scheduler::notify_run(
+        &m.worker,
+        &wcfg,
+        crate::notify::Event::Failed,
+        "hubalert-6 failed: MARK-HA6 tests failed",
+        &t,
+    );
+    // The card is left to the hub.
+    assert_eq!(held(&m), 1);
+    // The thread reply goes out from here, to the starting thread.
+    let start = std::time::Instant::now();
+    let posted = loop {
+        let got = m.slack_here.lock().unwrap().clone();
+        if let Some(p) = got.into_iter().find(|b| b.contains("hubalert-6")) {
+            break p;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "no Slack thread reply from the worker"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let v: Value = serde_json::from_str(&posted).unwrap();
+    assert_eq!(v["channel"], json!("C0STAGE1"), "{v}");
+    assert_eq!(v["thread_ts"], json!("1700000000.000600"), "{v}");
+    assert!(!posted.contains("xoxb-hub-alerts-test"));
+    // Only the thread line: the alert card itself was not posted here.
+    assert_eq!(
+        m.slack_here
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.contains("hubalert-6"))
+            .count(),
+        1
+    );
 }

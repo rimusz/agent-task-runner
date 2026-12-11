@@ -2863,21 +2863,25 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                     router_memo: router::global(),
                     gh_seen: GhSeen::default(),
                 };
-                if outcome {
-                    hub.outcome_tick()?;
-                } else if pushed {
-                    hub.outcome_tick_pushed()?;
-                }
-                if intake {
-                    hub.intake_tick()?;
-                }
-                // Usage history: 5 min cache per worker, so a call is cheap.
-                history::refresh(&s.db, &s.hub_view.history, &c);
-                // #424: needs_attention a worker left to the hub.
-                crate::hub_report::flush_sent_back(&c, &s.db);
-                // #447: worker task alerts for this hub's chat bot.
+                let ticked = (|| {
+                    if outcome {
+                        hub.outcome_tick()?;
+                    } else if pushed {
+                        hub.outcome_tick_pushed()?;
+                    }
+                    if intake {
+                        hub.intake_tick()?;
+                    }
+                    // Usage history: 5 min cache per worker, so a call is cheap.
+                    history::refresh(&s.db, &s.hub_view.history, &c);
+                    // #424: needs_attention a worker left to the hub.
+                    crate::hub_report::flush_sent_back(&c, &s.db);
+                    anyhow::Ok(())
+                })();
+                // #447: worker task alerts for this hub's chat bot, also
+                // after a failed tick: the worker already dropped its copy.
                 crate::hub_report::flush_chat_alerts(&c, &s.db);
-                anyhow::Ok(())
+                ticked
             })
             .await;
             match res {

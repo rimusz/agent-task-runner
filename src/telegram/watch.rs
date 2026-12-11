@@ -467,13 +467,13 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
                 &body,
                 &t,
             );
-            crate::notify::emit_alert(
+            crate::hub_report::emit_task_alert(
+                shared,
                 cfg,
                 crate::notify::Event::Failed,
                 &body,
                 &card,
-                t.shadow,
-                Some(&t),
+                &t,
             );
             continue;
         };
@@ -552,7 +552,7 @@ fn release_held_to_atr(shared: &Shared, cfg: &Config) {
             _ => continue,
         };
         let card = super::alert::build_task_alert(shared, cfg, event, &body, &t);
-        crate::notify::emit_alert(cfg, event, &body, &card, t.shadow, Some(&t));
+        crate::hub_report::emit_task_alert(shared, cfg, event, &body, &card, &t);
     }
 }
 
