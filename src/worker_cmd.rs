@@ -286,6 +286,7 @@ pub fn row(w: &WorkerEntry, status: Option<&Value>, err: Option<&str>) -> Value 
         "aliases": w.aliases,
         "status_url": w.status_url,
         "capabilities": w.capabilities,
+        "proof": w.proof,
         "daytime_only": w.daytime_only,
         "window": w.window_raw,
         "runner_lock": w.runner_lock,
@@ -520,16 +521,20 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
         } else {
             "not checked".to_string()
         };
-        let caps = r
-            .get("capabilities")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|c| c.as_str())
-                    .collect::<Vec<_>>()
-                    .join("+")
-            })
-            .unwrap_or_default();
+        // #466: a worker with `proof = false` takes no proof lane.
+        let caps = if r.get("proof").and_then(|v| v.as_bool()) == Some(false) {
+            "coding-only".to_string()
+        } else {
+            r.get("capabilities")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join("+")
+                })
+                .unwrap_or_default()
+        };
         let day = if b("daytime_only") {
             format!(
                 ", daytime {}",
@@ -700,6 +705,29 @@ mod tests {
             "{text}"
         );
         assert!(!line("c").contains("draining"), "{text}");
+    }
+
+    /// #466: `atr worker list` says a `proof = false` worker is coding-only,
+    /// in its text and in `--json` (`proof`, empty `capabilities`).
+    #[test]
+    fn list_shows_a_coding_only_worker() {
+        let cfg = crate::config::parse_config_toml(&format!(
+            "{BASE}\n[[worker]]\nname = \"host-a\"\nstatus_url = \"https://host-a.example/status\"\n[[worker]]\nname = \"host-b\"\nstatus_url = \"https://host-b.example/status\"\nproof = false\n"
+        ))
+        .unwrap();
+        let rows = list(&cfg, &|_| anyhow::bail!("not asked"), false);
+        // BASE has `mhost` first.
+        assert_eq!(rows[1]["proof"], true);
+        assert_eq!(
+            rows[1]["capabilities"],
+            serde_json::json!(["ios", "android"])
+        );
+        assert_eq!(rows[2]["proof"], false);
+        assert_eq!(rows[2]["capabilities"], serde_json::json!([]));
+        let text = list_text(&cfg, &rows);
+        let line = |n: &str| text.lines().find(|l| l.starts_with(n)).unwrap_or_default();
+        assert!(line("host-a ").contains("ios+android"), "{text}");
+        assert!(line("host-b ").contains("coding-only"), "{text}");
     }
 
     #[test]

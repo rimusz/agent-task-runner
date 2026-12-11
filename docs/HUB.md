@@ -186,6 +186,27 @@ operator hold (`hold`, set by `atr worker drain` and by `/drain`). Only
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
 
+A coding-only worker sets `proof = false` on its `[[worker]]` (#466). It
+takes no `ios` or `android` lane: not at the claim, even when it is the only
+free worker, and not as the target of a failed lane's move. It still takes
+coding, research and review as before. An omitted `capabilities` and
+`capabilities = []` keep meaning both platforms; `proof = false` with a
+capability, or an unknown capability, is a config error. Such a worker needs
+no `atr:<name>:ios` or `atr:<name>:android` label, in its `[[repo]] label`
+or on GitHub: the hub does not look for them and `atr doctor` does not ask
+for them. `atr worker list`
+shows it as `coding-only`, the hub's `/status` (`hub_placement.workers[]`
+`proof`, `capabilities`) and `atr status` (`hub workers: … coding-only`) say
+the same, and its dashboard card reads "Can test: nothing, coding only".
+
+A failed lane moves only to a worker that may take its platform: the
+configured capability, `proof`, the live `/status` flag and the lane label
+its repo watches, as at the claim. A lane that ended `NOT PROVEN` (its own
+verdict) on a worker is final for its cycle: it is not retried, not moved
+and not marked by `/hub reassign`, so the hub never places it on that worker
+again until a new cycle (a new head commit, a new intake label or
+`atr hub reset`).
+
 ### What a waiting reason says per worker
 
 Each worker in the line has one reason: the condition that keeps it out of
@@ -202,6 +223,7 @@ altogether says its state; a worker that is up says what it lacks.
 | `no free slot (0 of 2 free in total)` | The type cap has room, `[host] max_total` has none. Research does not use the total. |
 | `needs android, this worker has none` (or `ios`) | A proof needs an iOS lane and an Android lane. This worker's `/status` says `capabilities.android = false`: it finds no `adb` (for `ios`: `xcrun simctl help` fails there). The worker may be idle with every slot free and still be no help when no other worker has that platform either. |
 | `needs android, which is not in this worker's capabilities` | The hub's own `[[worker]] capabilities` leaves the platform out. |
+| `coding only (proof = false), takes no proof lane` | The worker is set coding-only (`[[worker]] proof = false`). It takes coding, research and review. |
 | `needs ios and android, this worker has neither` | It reports neither platform. |
 | `does not watch atr:<name>:android on owner/repo` | It has the platform; its `[[repo]] label` list lacks that lane label ([below](#which-worker-can-take-a-repo)). |
 | `needs android, this worker has none, and no free testing slot (0 of 1 free)` | It could take the other lane, and has no room for that one either. |
@@ -530,7 +552,8 @@ notify_agent = "app-team"
 name = "mhost"
 label = "atr:mhost"                # default atr:<name>
 local = true                      # at most one: this process. A hub-only service (`atr serve --role hub`) has none
-capabilities = ["ios", "android"] # default both
+capabilities = ["ios", "android"] # default both (omitted or [] too)
+# proof = false                   # coding-only: never an ios/android proof lane
 
 [[worker]]
 name = "m1"

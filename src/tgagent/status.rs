@@ -53,7 +53,7 @@ pub fn note_worker_poll(cfg: &Config, statuses: &HashMap<String, Option<Value>>)
             healthy,
             running: running_of(st),
             runner_lock: lock_line(w.runner_lock, st),
-            capabilities: caps_line(&w.capabilities, st),
+            capabilities: worker_caps(w, st),
             why,
         });
     }
@@ -114,6 +114,16 @@ fn lock_line(honour: bool, st: Option<&Value>) -> String {
         Some(true) => "held".into(),
         Some(false) => "free".into(),
         None => "unknown".into(),
+    }
+}
+
+/// The capability cell of a worker in `/hosts`: `coding-only` for
+/// `[[worker]] proof = false` (#466), else [`caps_line`].
+fn worker_caps(w: &crate::hub_config::WorkerEntry, st: Option<&Value>) -> String {
+    if w.proof {
+        caps_line(&w.capabilities, st)
+    } else {
+        "coding-only".into()
     }
 }
 
@@ -531,4 +541,25 @@ fn swarm_section(cfg: &Config) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod caps_tests {
+    #[test]
+    fn hosts_says_coding_only_for_proof_false() {
+        let cfg = crate::config::parse_config_toml(
+            "[[provider]]\nname=\"c\"\nkind=\"claude\"\ncli=\"/bin/true\"\n\
+             [[worker]]\nname=\"host-a\"\n[[worker]]\nname=\"host-b\"\nproof=false\n",
+        )
+        .unwrap();
+        let st = serde_json::json!({"capabilities": {"ios": true, "android": false}});
+        assert_eq!(
+            super::worker_caps(&cfg.workers[0], Some(&st)),
+            "ios,android:no"
+        );
+        assert_eq!(
+            super::worker_caps(&cfg.workers[1], Some(&st)),
+            "coding-only"
+        );
+    }
 }

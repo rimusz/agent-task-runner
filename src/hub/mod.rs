@@ -364,6 +364,11 @@ impl Hub<'_> {
                 }
                 continue;
             }
+            if !w.proof {
+                // A coding-only worker (#466) has no lane labels to watch or
+                // create; its view already says `proof = false`.
+                continue;
+            }
             let gaps = [gap(&w.lane_label("ios")), gap(&w.lane_label("android"))];
             if matches!(v.avail, Avail::Blocked(_)) {
                 // Already out: only "watches neither lane" is said as well
@@ -525,7 +530,7 @@ impl Hub<'_> {
             self.memo.note_workers(
                 ws.iter()
                     .zip(&views)
-                    .map(|(w, v)| placement::worker_json(&w.name, v, &self.cfg.hub))
+                    .map(|(w, v)| placement::worker_json(w, v, &self.cfg.hub))
                     .collect(),
             );
         }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Hub: a coding-only worker (#466). `proof = false` on a `[[worker]]` keeps every `ios` and `android` proof lane off it: at the claim, even when it is the only free worker, and as the target of a failed lane's move. It still takes coding, research and review. An omitted `capabilities` and `capabilities = []` still mean both platforms, an unknown capability is still an error, and `proof = false` with a capability is one too. `atr worker list` shows `coding-only` (`--json` `"proof": false`), the hub's `/status` `hub_placement.workers[]` gains `proof` and `capabilities`, `atr status` and the chat `/hosts` list say `coding-only`, the dashboard card reads "Can test: nothing, coding only", and a proof waiting on it says `coding only (proof = false), takes no proof lane`; it needs no `atr:<name>:ios` / `:android` labels. A lane that ended `NOT PROVEN` on a worker stays final for its cycle (no retry, no move, not marked by `/hub reassign`), so it is never placed on that worker again until a new cycle; now covered by a test and documented in [HUB.md](docs/HUB.md). LOCKSTEP: none (hub-side config; the `/status` keys are additive).
+
 ### Changed
 
 - Docs: a plain-language overview of everything atr does, grouped by what you want to get done, with what is on by default and what you turn on ([docs/WHAT-ATR-DOES.md](docs/WHAT-ATR-DOES.md), linked from the README). The atr skill now opens with the same short overview for "what can atr do", and the hub skill and the chat assistant's knowledge map point to it.

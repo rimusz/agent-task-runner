@@ -1378,9 +1378,20 @@ fn worker_card(
     let recent = st
         .map(|v| worker_recent_rows(i, when, v))
         .unwrap_or_default();
-    let caps = w.capabilities.join(", ");
-    let cap_text = capabilities_text(&w.capabilities, st);
+    // #466: a coding-only worker says so instead of an empty "Can test".
+    let (caps, cap_text) = if w.proof {
+        (
+            w.capabilities.join(", "),
+            capabilities_text(&w.capabilities, st),
+        )
+    } else {
+        (
+            "nothing: coding only (proof = false)".to_string(),
+            CODING_ONLY.to_string(),
+        )
+    };
     let live_caps = st
+        .filter(|_| w.proof)
         .and_then(|v| v.get("capabilities"))
         .and_then(Value::as_object)
         .map(|o| {
@@ -1620,6 +1631,9 @@ fn hardware_text(st: &Value) -> Option<String> {
     }
     Some(parts.join(" · "))
 }
+
+/// The "Can test" line of a worker card for `[[worker]] proof = false`.
+const CODING_ONLY: &str = "nothing, coding only";
 
 fn capabilities_text(configured: &[String], st: Option<&Value>) -> String {
     if configured.is_empty() {

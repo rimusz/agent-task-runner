@@ -310,7 +310,8 @@ bind = "127.0.0.1"
 # worker service on loopback. No token.
 # status_url = "http://127.0.0.1:7420/status"
 # local = false                   # true only when hub and worker are one process (--role both)
-# capabilities = ["ios", "android"]
+# capabilities = ["ios", "android"]  # omitted or [] = both
+# proof = true                    # false: coding-only, never an ios/android proof lane (leave capabilities out)
 # daytime_only = false            # true: gets work only inside `window`
 # window = ""                     # "HH:MM-HH:MM"; default 08:00-20:00. Zone is `timezone`, or the display timezone
 # timezone = ""                   # IANA zone for `window` (empty = display_timezone)

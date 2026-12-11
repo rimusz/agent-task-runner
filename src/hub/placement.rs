@@ -403,10 +403,15 @@ fn slot_why(v: &WorkerView, need: SlotNeed, n: u32) -> Option<String> {
     None
 }
 
+/// How a coding-only worker (`[[worker]] proof = false`, #466) reads in a
+/// proof's wait reason.
+pub const PROOF_OFF: &str = "coding only (proof = false), takes no proof lane";
+
 /// Why this worker takes no lane of one platform: `needs android, this
 /// worker has none`.
 fn lane_why(lane: &str, gap: Option<&LaneGap>) -> String {
     match gap {
+        Some(LaneGap::ProofOff) => PROOF_OFF.to_string(),
         Some(LaneGap::NotReported) => format!("needs {lane}, this worker has none"),
         Some(LaneGap::NotConfigured) => {
             format!("needs {lane}, which is not in this worker's capabilities")
@@ -453,6 +458,7 @@ fn proof_why(v: &WorkerView) -> String {
             }
         }
         _ => match (gap(0), gap(1)) {
+            (Some(LaneGap::ProofOff), _) | (_, Some(LaneGap::ProofOff)) => PROOF_OFF.to_string(),
             (Some(LaneGap::NotReported), Some(LaneGap::NotReported)) => {
                 "needs ios and android, this worker has neither".to_string()
             }
@@ -546,7 +552,7 @@ pub fn wait_reason(views: &[WorkerView], names: &[&str], kind: &IntakeKind) -> S
 }
 
 /// One worker's placement facts for `/status` and the dashboard.
-pub fn worker_json(name: &str, v: &WorkerView, hub: &HubConfig) -> Value {
+pub fn worker_json(w: &crate::hub_config::WorkerEntry, v: &WorkerView, hub: &HubConfig) -> Value {
     let (state, reason) = match &v.avail {
         Avail::Free => ("free", None),
         Avail::CodingBusy => ("coding_busy", None),
@@ -573,11 +579,14 @@ pub fn worker_json(name: &str, v: &WorkerView, hub: &HubConfig) -> Value {
         })
     });
     json!({
-        "name": name,
+        "name": w.name,
         "state": state,
         "reason": reason,
         "running": v.load,
         "compute": compute,
+        // #466: `false` for a coding-only worker; `capabilities` is then empty.
+        "proof": w.proof,
+        "capabilities": w.capabilities,
     })
 }
 
@@ -666,6 +675,9 @@ pub fn status_lines(v: &Value) -> Vec<String> {
                     let name = w.get("name").and_then(|x| x.as_str()).unwrap_or("?");
                     let state = w.get("state").and_then(|x| x.as_str()).unwrap_or("?");
                     let mut s = format!("{name} {state}");
+                    if w.get("proof").and_then(Value::as_bool) == Some(false) {
+                        s.push_str(" coding-only");
+                    }
                     if let Some(c) = w.get("compute").filter(|c| !c.is_null()) {
                         let lpc = c
                             .get("load_per_core")
