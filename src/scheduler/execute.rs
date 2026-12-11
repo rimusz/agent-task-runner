@@ -808,7 +808,8 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
     // Items (#402): the open items, after VARIABLE_MARKER, only while on.
     if assistant && cfg.telegram.items.enabled {
-        let block = crate::items::prompt_block(&shared.db);
+        let origin = crate::telegram::item_origin_of_session(&key).unwrap_or_default();
+        let block = crate::items::prompt_block(&shared.db, &origin);
         if !block.is_empty() {
             if resume_delta {
                 if !rendered.ends_with('\n') {

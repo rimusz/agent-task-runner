@@ -124,7 +124,7 @@ and notes. The owner reads and changes them with `/items`, `/item <n>`,
 quick-reply buttons (an answer of `Done` closes the item). atr makes an
 item for each task started from the chat and updates it from the task's
 events; when a task finishes it asks the owner "Is this done?". Your turn
-lists the open items under `## Your items (open)`. You may add
+lists the open items asked for in this chat under `## Your items (open)`. You may add
 `ATR: /item new <title> | <what done means>`, `ATR: /item <n> note <text>`
 and `ATR: /needs_you <n> <question> | <option> | <option>`; never close an
 item yourself. When items are off, say they can be switched on with

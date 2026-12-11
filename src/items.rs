@@ -345,9 +345,14 @@ pub(crate) fn apply_task_event(
         };
         match event {
             Event::Start => {
+                let note = format!("task {key} started");
+                let noted = db.item_comments(id)?.iter().any(|c| c.body == note);
                 if it.status != Status::InProgress {
                     db.item_set_status(id, Status::InProgress)?;
-                    db.item_comment(id, "atr", &format!("task {key} started"))?;
+                    db.item_comment(id, "atr", &note)?;
+                } else if !noted {
+                    // The first start of a task the item was made for.
+                    db.item_comment(id, "atr", &note)?;
                 }
             }
             Event::Finished if task.status == "waiting" => {
@@ -378,11 +383,21 @@ pub(crate) fn apply_task_event(
 }
 
 /// Open items for the assistant's turn, after `VARIABLE_MARKER` (only while
-/// items are on): one line each, newest change first, at most 10. Empty
-/// when there is none.
-pub fn prompt_block(db: &crate::db::Db) -> String {
-    let rows = match db.items_list(true, 10) {
-        Ok(r) => r,
+/// items are on): the open items whose request came from this chat or
+/// thread (`origin`, as stored on the item), one line each, newest change
+/// first, at most 10. Never another chat's items: with owners listed a
+/// guest may talk to the assistant in another allowed chat, and the items
+/// are the owner's. Empty when there is none, or `origin` is empty.
+pub fn prompt_block(db: &crate::db::Db, origin: &str) -> String {
+    if origin.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<Item> = match db.items_list(true, 500) {
+        Ok(r) => r
+            .into_iter()
+            .filter(|it| it.origin == origin)
+            .take(10)
+            .collect(),
         Err(e) => {
             tracing::warn!("items: open items not read for the chat: {e:#}");
             return String::new();
@@ -410,7 +425,13 @@ pub fn prompt_block(db: &crate::db::Db) -> String {
                 out.push_str(&format!(" [task {}]", tasks.join(", ")));
             }
         }
-        if let Some(last) = db.item_comments(it.id).ok().and_then(|c| c.last().cloned()) {
+        // The newest note by the owner or the assistant (atr's own notes are
+        // the status changes shown above, and carry task output).
+        if let Some(last) = db
+            .item_comments(it.id)
+            .ok()
+            .and_then(|c| c.into_iter().rev().find(|c| c.author != "atr"))
+        {
             out.push_str(&format!(
                 " — last note ({}): {}",
                 last.author,
@@ -509,6 +530,14 @@ mod tests {
         db.item_link(a, LinkKind::Task, "k1").unwrap();
         db.item_set_status(a, Status::Waiting).unwrap();
 
+        // A new item (in progress) gets its first start noted, once.
+        let fresh = db.item_create("New", "", "").unwrap();
+        db.item_link(fresh, LinkKind::Task, "k3").unwrap();
+        apply_task_event(&db, Event::Start, "", &task("k3", "running")).unwrap();
+        assert_eq!(db.item_comments(fresh).unwrap()[0].body, "task k3 started");
+        apply_task_event(&db, Event::Start, "", &task("k3", "running")).unwrap();
+        assert_eq!(db.item_comments(fresh).unwrap().len(), 1);
+
         apply_task_event(&db, Event::Start, "start k1", &task("k1", "running")).unwrap();
         assert_eq!(db.item_get(a).unwrap().unwrap().status, Status::InProgress);
         // A second start (a resumed turn) adds no second note.
@@ -548,6 +577,17 @@ mod tests {
             "task k1 failed: failed k1 provider=claude (exit 1)"
         );
 
+        apply_task_event(
+            &db,
+            Event::NeedsAttention,
+            "needs_attention k1 (verify failed)",
+            &task("k1", "needs_attention"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.item_get(a).unwrap().unwrap().question,
+            "Task k1 needs attention; see /task k1"
+        );
         apply_task_event(&db, Event::Cancelled, "", &task("k1", "cancelled")).unwrap();
         assert_eq!(
             db.item_comments(a).unwrap().pop().unwrap().body,
@@ -570,15 +610,19 @@ mod tests {
     fn the_prompt_block_lists_open_items_with_their_question_task_and_last_note() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
-        assert_eq!(prompt_block(&db), "");
-        let a = db.item_create("Fix login", "PR merged", "").unwrap();
+        assert_eq!(prompt_block(&db, "tg:1"), "");
+        let a = db.item_create("Fix login", "PR merged", "tg:1").unwrap();
         db.item_link(a, LinkKind::Task, "k1").unwrap();
         db.item_needs_you(a, "Merge?", &["Yes".to_string()])
             .unwrap();
         db.item_comment(a, "owner", "looks fine").unwrap();
-        let closed = db.item_create("Old", "", "").unwrap();
+        db.item_comment(a, "atr", "task k1 failed: output text")
+            .unwrap();
+        let closed = db.item_create("Old", "", "tg:1").unwrap();
         db.item_set_status(closed, Status::Done).unwrap();
-        let block = prompt_block(&db);
+        db.item_create("Guest chat item", "", "tg:2").unwrap();
+        db.item_create("No origin", "", "").unwrap();
+        let block = prompt_block(&db, "tg:1");
         assert!(block.starts_with("## Your items (open)\n"), "{block}");
         assert!(
             block.contains(
@@ -587,6 +631,16 @@ mod tests {
             "{block}"
         );
         assert!(!block.contains("Old"), "{block}");
+        assert!(
+            !block.contains("Guest chat item") && !block.contains("No origin"),
+            "{block}"
+        );
+        assert!(
+            !block.contains("output text"),
+            "atr notes stay out: {block}"
+        );
+        assert!(prompt_block(&db, "tg:2").contains("Guest chat item"));
+        assert_eq!(prompt_block(&db, ""), "");
     }
 
     #[test]

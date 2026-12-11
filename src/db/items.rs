@@ -94,6 +94,40 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 }
 
 impl Db {
+    /// A new item, `in progress`, linked to `reference`, in one transaction:
+    /// no item without its link.
+    pub fn item_create_linked(
+        &self,
+        title: &str,
+        done_means: &str,
+        origin: &str,
+        kind: LinkKind,
+        reference: &str,
+    ) -> Result<i64> {
+        let reference = items::clean(reference, items::REF_MAX);
+        anyhow::ensure!(!reference.is_empty(), "a link needs a reference");
+        let title = items::clean(title, items::TITLE_MAX);
+        anyhow::ensure!(!title.is_empty(), "an item needs a title");
+        let done_means = items::clean(done_means, items::TEXT_MAX);
+        let origin = items::clean(origin, items::REF_MAX);
+        let now = now_rfc3339();
+        let conn = self.lock();
+        ensure_items_tables(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO items (title, done_means, status, origin, created, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![title, done_means, Status::InProgress.as_str(), origin, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO item_links (item_id, kind, ref, added) VALUES (?1, ?2, ?3, ?4)",
+            params![id, kind.as_str(), reference, now],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// A new item, `in progress`. The title must not be empty.
     pub fn item_create(&self, title: &str, done_means: &str, origin: &str) -> Result<i64> {
         let title = items::clean(title, items::TITLE_MAX);
@@ -155,6 +189,8 @@ impl Db {
         if !items_tables_exist(&conn)? {
             return Ok(false);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let n = conn.execute(
             "UPDATE items SET
                 status = ?1,
@@ -181,6 +217,8 @@ impl Db {
         if !items_tables_exist(&conn)? {
             return Ok(false);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let n = conn.execute(
             "UPDATE items SET status = 'needs_you', question = ?1, options = ?2,
                 closed_at = NULL, updated = ?3
@@ -200,6 +238,8 @@ impl Db {
         if !items_tables_exist(&conn)? {
             return Ok(false);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let exists: bool = conn
             .query_row("SELECT 1 FROM items WHERE id = ?1", params![id], |_| Ok(()))
             .optional()?
@@ -271,6 +311,8 @@ impl Db {
         if !items_tables_exist(&conn)? {
             return Ok(None);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let exists: bool = conn
             .query_row("SELECT 1 FROM items WHERE id = ?1", params![id], |_| Ok(()))
             .optional()?
@@ -333,6 +375,8 @@ impl Db {
         if !items_tables_exist(&conn)? {
             return Ok(false);
         }
+        // A set left partial by an older build is completed first.
+        ensure_items_tables(&conn)?;
         let tx = conn.unchecked_transaction()?;
         let n = tx.execute(
             "UPDATE items SET
@@ -447,9 +491,31 @@ mod tests {
                 closed_at TEXT)",
         )
         .unwrap();
+        // An item already in it: a link or a note completes the set too.
+        db.execute_batch_for_test(
+            "INSERT INTO items (title, created, updated) VALUES ('old', 'x', 'x')",
+        )
+        .unwrap();
+        assert!(db.item_link(1, LinkKind::Task, "t0").unwrap());
+        assert!(db.item_comment(1, "owner", "x").unwrap().is_some());
         let id = db.item_create("a", "", "").unwrap();
         assert!(db.item_link(id, LinkKind::Task, "t1").unwrap());
-        assert!(db.item_comment(id, "owner", "x").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_item_made_with_its_link_has_both_or_neither() {
+        let (_d, db) = db();
+        let id = db
+            .item_create_linked("Fix it", "", "tg:1", LinkKind::Task, "k1")
+            .unwrap();
+        assert_eq!(db.items_linked_to(LinkKind::Task, "k1").unwrap(), vec![id]);
+        assert!(db
+            .item_create_linked("x", "", "", LinkKind::Task, " ")
+            .is_err());
+        assert!(db
+            .item_create_linked(" ", "", "", LinkKind::Task, "k2")
+            .is_err());
+        assert_eq!(db.items_list(false, 10).unwrap().len(), 1);
     }
 
     #[test]

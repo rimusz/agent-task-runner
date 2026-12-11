@@ -1002,14 +1002,17 @@ The assistant and task events (while items are on):
   its own thread, and an error in the items store is logged and shown by
   `atr doctor` (`last error (last 24 hours)`): the task runs on as before.
 - The assistant's prompt says how to use items (a stable block, only while
-  on) and each chat turn lists the open items (up to 10, after the cached
-  part). The assistant may add `ATR: /item new <title> | <done means>`,
+  on) and each chat turn lists the open items asked for in that chat or
+  thread (up to 10, after the cached part; never another chat's items, so a
+  guest in another allowed chat does not see the owner's). The assistant may add `ATR: /item new <title> | <done means>`,
   `ATR: /item <n> note <text>` and `ATR: /needs_you <n> <question> |
   <option> | …` lines; it never closes an item (`/done` is not one it can
   drive). A quick-reply answer is a note on the item, which the assistant
   sees in its next turn.
 - In the hub service the bot starts no tasks, so its items get no task
-  events.
+  events. A hub proof (`/test <repo> #<n>`) runs through GitHub labels and
+  gets no item. The done question goes to the Telegram chat, not to a
+  forum topic in it.
 
 The dashboard follows in the last part of #402.
 

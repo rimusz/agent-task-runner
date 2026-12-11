@@ -382,3 +382,42 @@ fn the_prompt_prefix_is_unchanged_with_items_off_and_says_how_with_items_on() {
         "{on}"
     );
 }
+
+#[test]
+fn a_chat_turn_sees_only_the_items_asked_for_in_that_chat() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    // The owner in chat 42, a guest allowed in chat 43.
+    let shared = harness_shared_with(&format!(
+        "{ITEMS_ON}[telegram.agent]\nenabled = true\n[[telegram.agent.owner]]\nname = \"owner\"\ntelegram = 42\n"
+    ));
+    let owners = shared
+        .db
+        .item_create("Owner secret plan", "", "tg:42")
+        .unwrap();
+    shared
+        .db
+        .item_comment(owners, "owner", "private note")
+        .unwrap();
+    let guest_key = assistant_task_key(43);
+    let owner_key = assistant_task_key(42);
+    assert_eq!(item_origin_of_session(&owner_key).as_deref(), Some("tg:42"));
+    let guest_origin = item_origin_of_session(&guest_key).unwrap();
+    assert_eq!(guest_origin, "tg:43");
+    let guest_block = crate::items::prompt_block(&shared.db, &guest_origin);
+    assert!(!guest_block.contains("Owner secret plan"), "{guest_block}");
+    assert!(!guest_block.contains("private note"), "{guest_block}");
+    let owner_block = crate::items::prompt_block(&shared.db, "tg:42");
+    assert!(owner_block.contains("Owner secret plan"), "{owner_block}");
+    // A topic of the owner's chat is the same chat.
+    let topic = format!("{owner_key}_t9");
+    assert_eq!(item_origin_of_session(&topic).as_deref(), Some("tg:42"));
+    // A Slack thread session maps back to the origin its items were made with.
+    let slack = watch::Target::Slack {
+        channel: "C42".into(),
+        thread: Some("1700000000.000100".into()),
+    };
+    let key = crate::slack::assistant_task_key("C42", Some("1700000000.000100"));
+    assert_eq!(item_origin_of_session(&key), Some(slack.encode()));
+    let dm = crate::slack::assistant_task_key("D1", None);
+    assert_eq!(item_origin_of_session(&dm).as_deref(), Some("sl:D1"));
+}

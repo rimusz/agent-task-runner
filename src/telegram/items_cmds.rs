@@ -406,12 +406,10 @@ pub(super) fn item_for_new_task(shared: &Shared, chat: i64, key: &str, title: &s
         return None;
     }
     let origin = super::watch::Target::here(chat).encode();
-    let made = (|| -> Result<i64> {
-        let title = if title.trim().is_empty() { key } else { title };
-        let id = shared.db.item_create(title, "", &origin)?;
-        shared.db.item_link(id, items::LinkKind::Task, key)?;
-        Ok(id)
-    })();
+    let title = if title.trim().is_empty() { key } else { title };
+    let made = shared
+        .db
+        .item_create_linked(title, "", &origin, items::LinkKind::Task, key);
     match made {
         Ok(id) => Some(id),
         Err(e) => {

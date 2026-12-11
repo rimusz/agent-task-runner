@@ -493,7 +493,9 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   question on its own thread (`items_cmds::ask_owner`). `handle_add` makes
   the item of a chat-started task after the task is queued; the assistant's
   stable prefix gets `items::PROMPT_INSTRUCTIONS` and each chat turn
-  `items::prompt_block` after `VARIABLE_MARKER`, both only while on.
+  `items::prompt_block` after `VARIABLE_MARKER`, both only while on. The
+  block holds only the items whose origin is the turn's own chat or thread
+  (`telegram::item_origin_of_session`), never another chat's.
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"
