@@ -289,17 +289,22 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     let Some(target) = target(shared, cfg) else {
         return Outcome::NotWatched;
     };
-    if let Kind::ReadyToMerge { .. } = kind {
-        // Once per pull request head (the caller checks); quiet hours hold it.
-    } else if recently_told(shared, &task.key) {
-        return Outcome::Quiet("told about this task within the hour");
-    }
+    // Quiet hours keep the newest incident per task (a later failure
+    // replaces a held needs-attention); nothing is told yet, so the hourly
+    // limit is not spent.
     if quiet_now(cfg) {
         hold(shared, &task.key, &kind);
-        mark_told(shared, &task.key);
         return Outcome::Held;
     }
-    mark_told(shared, &task.key);
+    let ready = matches!(kind, Kind::ReadyToMerge { .. });
+    // A ready line is once per pull request head (`watch.ready.<url>`) and
+    // does not use the task's hourly slot, so a later failure still alerts.
+    if !ready {
+        if recently_told(shared, &task.key) {
+            return Outcome::Quiet("told about this task within the hour");
+        }
+        mark_told(shared, &task.key);
+    }
     let run = last_run(shared, &task.key);
     let text = format!(
         "{}\n{}",
@@ -621,8 +626,12 @@ pub fn on_tick(shared: &Shared) {
         let age = now - since.as_second();
         let once = format!("watch.stuck.{}.{}", t.key, since.as_second());
         if age > stuck_after && meta(shared, &once).is_none() {
-            let _ = shared.db.meta_set(&once, "1");
-            incident(shared, &cfg, &t, Kind::Stuck(age as u64));
+            // Recorded once raised or held; a stuck task inside the hourly
+            // limit is checked again on a later tick.
+            let out = incident(shared, &cfg, &t, Kind::Stuck(age as u64));
+            if !matches!(out, Outcome::Quiet(_)) {
+                let _ = shared.db.meta_set(&once, "1");
+            }
         }
     }
     ready_to_merge_tick(shared, &cfg);
@@ -1082,6 +1091,61 @@ cli = "/bin/sh"
         assert!(sent[0].1.contains("demo-8"));
         on_tick(&shared);
         assert!(take_sent_for_test().is_empty(), "held only once");
+    }
+
+    #[test]
+    fn a_later_incident_during_quiet_hours_replaces_the_held_one() {
+        // needs attention, then failed, both in quiet hours: the failure is
+        // what is sent afterwards, and the hold did not spend the hour.
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", false);
+        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.db.upsert_task("demo-q", "/repo", None).unwrap();
+        shared.db.set_status("demo-q", "needs_attention").unwrap();
+        let t = shared.db.get_task("demo-q").unwrap().unwrap();
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &t, Kind::NeedsAttention),
+            Outcome::Held
+        );
+        let t = failed_task(&shared, "demo-q", "boom");
+        assert_eq!(
+            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            Outcome::Held,
+            "not Quiet: the held one is replaced"
+        );
+        assert!(take_sent_for_test().is_empty());
+        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        on_tick(&shared);
+        let sent = take_sent_for_test();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].1.contains("demo-q") && sent[0].1.contains("failed"),
+            "{}",
+            sent[0].1
+        );
+    }
+
+    #[test]
+    fn a_ready_line_does_not_use_the_tasks_hourly_slot() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", false);
+        shared.db.upsert_task("demo-p", "/repo", None).unwrap();
+        shared.db.set_status("demo-p", "waiting").unwrap();
+        let t = shared.db.get_task("demo-p").unwrap().unwrap();
+        let ready = Kind::ReadyToMerge {
+            url: "https://github.com/o/r/pull/9".into(),
+            sha: "def5678".into(),
+            summary: "head def5678 · 2 checks passed · atr/review-cli success".into(),
+        };
+        assert_eq!(incident(&shared, &cfg(&shared), &t, ready), Outcome::Posted);
+        let t = failed_task(&shared, "demo-p", "boom");
+        let out = incident(&shared, &cfg(&shared), &t, Kind::Failed);
+        assert!(
+            !matches!(out, Outcome::Quiet(_)),
+            "a failure after a ready line still alerts: {out:?}"
+        );
+        let sent = take_sent_for_test();
+        assert_eq!(sent.len(), 2, "{sent:?}");
     }
 
     #[test]
