@@ -635,12 +635,40 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
 /// gets this line; a Telegram chat gets it only when the `[telegram] events`
 /// / `alerts` filters kept the normal alert from it (no duplicate).
 pub(crate) fn report_back(
-    _shared: &Shared,
+    shared: &Shared,
     cfg: &Config,
     event: crate::notify::Event,
     card: &AlertCard,
     task: &Task,
 ) {
+    report_back_to(shared, cfg, event, card, task, None);
+}
+
+/// [`report_back`] when watch spoke for this event instead of atr's alert
+/// (#402): the starting chat or thread still gets its line, unless it is
+/// the watch chat itself, which already has the watch message.
+pub(crate) fn report_back_watched(
+    shared: &Shared,
+    cfg: &Config,
+    event: crate::notify::Event,
+    card: &AlertCard,
+    task: &Task,
+    watch: Option<&super::watch::Target>,
+) {
+    report_back_to(shared, cfg, event, card, task, Some(watch));
+}
+
+/// `watched`: `None` = atr sent its own alert; `Some(target)` = watch took
+/// the alert's place, sending to `target` (if any).
+fn report_back_to(
+    _shared: &Shared,
+    cfg: &Config,
+    event: crate::notify::Event,
+    card: &AlertCard,
+    task: &Task,
+    watched: Option<Option<&super::watch::Target>>,
+) {
+    use super::watch::Target;
     use crate::notify::Event;
     // Opt-in (#400): off, atr alerts exactly as before.
     if !cfg.telegram.report_back {
@@ -655,13 +683,20 @@ pub(crate) fn report_back(
     match task.source_kind.as_str() {
         "slack" => {
             let spec = task.output_spec.trim();
-            if !spec.is_empty() {
+            let is_watch_thread = matches!(
+                watched,
+                Some(Some(Target::Slack { channel, thread }))
+                    if crate::slack::output_spec(channel, thread.as_deref()) == spec
+            );
+            if !spec.is_empty() && !is_watch_thread {
                 let text = crate::slack::format::telegram_html_to_slack_mrkdwn(&card.text);
                 crate::slack::deliver_task_reply(cfg, spec, &text);
             }
         }
         "telegram" => {
-            let alerted = cfg.telegram.enabled
+            // With watch on, atr's own Telegram alert was not sent.
+            let alerted = watched.is_none()
+                && cfg.telegram.enabled
                 && crate::notify::allows_event(&cfg.telegram, event)
                 && crate::notify::alerts_allow(
                     cfg.telegram.alerts,
@@ -672,6 +707,9 @@ pub(crate) fn report_back(
                 return;
             }
             if let Some(chat) = reply_chat(&cfg.telegram, task) {
+                if matches!(watched, Some(Some(Target::Telegram(w))) if *w == chat) {
+                    return;
+                }
                 send_one(&cfg.telegram, chat, &card.text, None);
             }
         }

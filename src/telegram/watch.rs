@@ -293,8 +293,11 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     // replaces a held needs-attention); nothing is told yet, so the hourly
     // limit is not spent.
     if quiet_now(cfg) {
-        hold(shared, &task.key, &kind);
-        return Outcome::Held;
+        if hold(shared, &task.key, &kind) {
+            return Outcome::Held;
+        }
+        // Not stored: let atr's own alert go out instead of losing it.
+        return Outcome::NotWatched;
     }
     let ready = matches!(kind, Kind::ReadyToMerge { .. });
     // A ready line is once per pull request head (`watch.ready.<url>`) and
@@ -405,15 +408,17 @@ fn take_turn(shared: &Shared, cfg: &Config) -> bool {
 
 /// Keep an incident for after quiet hours, whole (a stuck age, a ready
 /// pull request's link and head), so it is replayed as itself.
-fn hold(shared: &Shared, key: &str, kind: &Kind) {
-    let mut held: Vec<(String, Kind)> = meta(shared, META_HELD)
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    held.retain(|(k, _)| k != key);
-    held.push((key.to_string(), kind.clone()));
-    let _ = shared
-        .db
-        .meta_set(META_HELD, &serde_json::to_string(&held).unwrap_or_default());
+/// One key per task (`watch.held.<key>`), so two incidents held at once by
+/// different runs never overwrite each other. Returns whether it was stored.
+fn hold(shared: &Shared, key: &str, kind: &Kind) -> bool {
+    let Ok(json) = serde_json::to_string(kind) else {
+        return false;
+    };
+    shared.db.meta_set(&held_key(key), &json).is_ok()
+}
+
+fn held_key(key: &str) -> String {
+    format!("{META_HELD}.{key}")
 }
 
 /// The incident context the assistant diagnoses (fenced as data).
@@ -591,24 +596,25 @@ pub fn on_tick(shared: &Shared) {
     if !enabled(shared, &cfg) || quiet_now(&cfg) {
         return;
     }
-    // Held incidents, newest per task, if the task is still in that state.
-    if let Some(held) = meta(shared, META_HELD) {
-        let _ = shared.db.meta_set(META_HELD, "");
-        let held: Vec<(String, Kind)> = serde_json::from_str(&held).unwrap_or_default();
-        for (key, kind) in held {
-            if let Ok(Some(t)) = shared.db.get_task(&key) {
-                let still = match &kind {
-                    Kind::Failed => t.status == "failed",
-                    Kind::NeedsAttention => t.status == "needs_attention",
-                    Kind::Stuck(_) => matches!(t.status.as_str(), "running" | "queued"),
-                    Kind::Limit => true,
-                    Kind::ReadyToMerge { .. } => !matches!(t.status.as_str(), "cancelled" | "done"),
-                };
-                if still {
-                    let _ = shared.db.meta_set(&format!("watch.last.{key}"), "");
-                    incident(shared, &cfg, &t, kind);
-                }
-            }
+    // Held incidents, one per task, if the task is still in that state.
+    for t in shared.db.list_tasks().unwrap_or_default() {
+        let Some(json) = meta(shared, &held_key(&t.key)) else {
+            continue;
+        };
+        let _ = shared.db.meta_set(&held_key(&t.key), "");
+        let Ok(kind) = serde_json::from_str::<Kind>(&json) else {
+            continue;
+        };
+        let still = match &kind {
+            Kind::Failed => t.status == "failed",
+            Kind::NeedsAttention => t.status == "needs_attention",
+            Kind::Stuck(_) => matches!(t.status.as_str(), "running" | "queued"),
+            Kind::Limit => true,
+            Kind::ReadyToMerge { .. } => !matches!(t.status.as_str(), "cancelled" | "done"),
+        };
+        if still {
+            let _ = shared.db.meta_set(&format!("watch.last.{}", t.key), "");
+            incident(shared, &cfg, &t, kind);
         }
     }
     let now = jiff::Timestamp::now().as_second();
@@ -617,10 +623,16 @@ pub fn on_tick(shared: &Shared) {
         if !watched(&t) || !matches!(t.status.as_str(), "running" | "queued") {
             continue;
         }
-        let since = if t.status == "running" {
-            last_run(shared, &t.key).and_then(|r| crate::rfc3339::parse(&r.started))
-        } else {
-            crate::rfc3339::parse(&t.updated)
+        // A running task is measured from its open run; a claimed task whose
+        // run has not opened yet (worktree prep, fetch) and a queued one from
+        // the last status change. A finished earlier run never counts.
+        let open = (t.status == "running")
+            .then(|| last_run(shared, &t.key))
+            .flatten()
+            .filter(|r| r.ended.as_deref().unwrap_or("").is_empty());
+        let since = match open {
+            Some(r) => crate::rfc3339::parse(&r.started),
+            None => crate::rfc3339::parse(&t.updated),
         };
         let Some(since) = since else { continue };
         let age = now - since.as_second();
@@ -1123,6 +1135,53 @@ cli = "/bin/sh"
             "{}",
             sent[0].1
         );
+    }
+
+    #[test]
+    fn a_retried_task_is_measured_from_its_open_run_not_the_last_finished_one() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("stuck_after = \"2h\"", false);
+        let ago = |h: i64| {
+            crate::rfc3339::secs(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(h))
+        };
+        shared.db.upsert_task("demo-c", "/repo", None).unwrap();
+        let old = shared.db.start_run("demo-c", "claude", "m").unwrap();
+        shared.db.finish_run(old, "failed", Some(1)).unwrap();
+        shared.db.set_run_times(old, &ago(3), &ago(3)).unwrap();
+        // Claimed again just now; its new run has not opened yet.
+        shared.db.set_status("demo-c", "running").unwrap();
+        on_tick(&shared);
+        assert!(
+            take_sent_for_test().is_empty(),
+            "not stuck: it just started"
+        );
+        // An open run that started three hours ago is stuck.
+        let open = shared.db.start_run("demo-c", "claude", "m").unwrap();
+        shared.db.set_run_times(open, &ago(3), "").unwrap();
+        on_tick(&shared);
+        let sent = take_sent_for_test();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].1.contains("stuck"), "{}", sent[0].1);
+    }
+
+    #[test]
+    fn incidents_held_for_two_tasks_are_both_replayed() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", false);
+        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        for key in ["demo-h1", "demo-h2"] {
+            let t = failed_task(&shared, key, "boom");
+            assert_eq!(
+                incident(&shared, &cfg(&shared), &t, Kind::Failed),
+                Outcome::Held
+            );
+        }
+        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        on_tick(&shared);
+        let sent = take_sent_for_test();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().any(|s| s.1.contains("demo-h1")));
+        assert!(sent.iter().any(|s| s.1.contains("demo-h2")));
     }
 
     #[test]

@@ -94,7 +94,7 @@ pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
 pub(crate) use task_card::deliver_task_reply;
-pub(crate) use task_card::report_back;
+pub(crate) use task_card::{report_back, report_back_watched};
 
 pub(super) const MAX_TEXT: usize = 3500;
 /// Full `/help` guide, generated from [`command_table::TABLE`].
