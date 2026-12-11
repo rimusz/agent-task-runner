@@ -455,7 +455,9 @@ async fn shared_config(State(shared): State<Arc<Shared>>) -> Response {
 /// the worker). No token, like `/status`: the report stores a heartbeat,
 /// makes the hub read that worker's `/status` now and, for a needs_attention
 /// left to the hub (#424), queues one line for an agent the hub's own config
-/// names as a `[[repo]] owner`; it never decides a lane. A browser page
+/// names as a `[[repo]] owner` and, on a hub whose chat bot is on, queues the
+/// task alert cards it carries for that bot (#447); it never decides a lane.
+/// A browser page
 /// cannot post here (foreign `Origin` is refused).
 async fn hub_report(
     State(shared): State<Arc<Shared>>,
