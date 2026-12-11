@@ -168,6 +168,11 @@ pub struct RawHubReport {
     /// Time between heartbeats. Default `30s` (5s to 10m).
     #[serde(default)]
     pub heartbeat_interval: String,
+    /// File with the key for the hub's `POST /hub/command` (the same key as
+    /// the hub's `[hub] command_token_file`). Empty = chat `/drain`,
+    /// `/undrain` and `/workers` are not sent to the hub.
+    #[serde(default)]
+    pub command_token_file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +181,8 @@ pub struct Settings {
     pub hub_url: String,
     pub worker: String,
     pub heartbeat_interval: Duration,
+    /// `[hub_report] command_token_file`. `None` = not set.
+    pub command_token_file: Option<std::path::PathBuf>,
 }
 
 impl Default for Settings {
@@ -184,8 +191,15 @@ impl Default for Settings {
             hub_url: String::new(),
             worker: String::new(),
             heartbeat_interval: DEFAULT_INTERVAL,
+            command_token_file: None,
         }
     }
+}
+
+/// A key file setting: empty = `None`, `~` expanded.
+pub fn token_path(raw: &str) -> Option<std::path::PathBuf> {
+    let t = raw.trim();
+    (!t.is_empty()).then(|| crate::config::expand_path(t))
 }
 
 pub fn parse_settings(raw: RawHubReport) -> Result<Settings> {
@@ -201,11 +215,13 @@ pub fn parse_settings(raw: RawHubReport) -> Result<Settings> {
     };
     let written = raw.hub_url.trim();
     let worker = raw.worker.trim().to_string();
+    let command_token_file = token_path(&raw.command_token_file);
     if written.is_empty() {
         return Ok(Settings {
             hub_url: String::new(),
             worker,
             heartbeat_interval,
+            command_token_file,
         });
     }
     let (scheme, rest) = if let Some(r) = written.strip_prefix("https://") {
@@ -238,6 +254,7 @@ pub fn parse_settings(raw: RawHubReport) -> Result<Settings> {
         hub_url: url,
         worker,
         heartbeat_interval,
+        command_token_file,
     })
 }
 

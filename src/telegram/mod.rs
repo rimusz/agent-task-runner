@@ -702,12 +702,14 @@ pub(crate) fn update_is_slow(update: &Value) -> bool {
         return false;
     };
     if !text.starts_with('/') {
-        return false;
+        // Plain `drain <worker>`: may wait on the hub over HTTP.
+        return commands::plain_drain_text(text).is_some();
     }
     let cmd = strip_bot_mention(text);
     matches!(
         cmd.split_whitespace().next().unwrap_or(""),
-        "/doctor" | "/label" | "/diag"
+        // `/drain`, `/undrain`, `/workers`: HTTP to the hub or the workers.
+        "/doctor" | "/label" | "/diag" | "/drain" | "/undrain" | "/workers"
     )
 }
 

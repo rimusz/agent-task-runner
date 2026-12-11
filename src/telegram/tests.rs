@@ -4,6 +4,8 @@ use client::{draft_due, draft_payload, send_message_mode};
 use commands::update_thread_id;
 use std::sync::Arc;
 
+mod hub_forward;
+
 #[test]
 fn human_reset_date_uses_the_offset_local_date() {
     assert_eq!(

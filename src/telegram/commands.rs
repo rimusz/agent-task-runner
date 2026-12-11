@@ -41,6 +41,35 @@ pub(super) fn slack_word_command(words_on: bool, text: &str) -> Option<String> {
     Some(format!("/{}{}", first.to_ascii_lowercase(), rest))
 }
 
+/// Telegram: a message that is exactly `drain <worker>`, `drain <worker>
+/// --cancel` or `undrain <worker>` (command word in any case) is that slash
+/// command, so the assistant does not answer it with a guess. Only when this
+/// process runs the hub or reports to one. Slack has `[slack] word_commands`.
+pub(super) fn plain_drain(shared: &Shared, text: &str) -> Option<String> {
+    if is_slack_transport() {
+        return None;
+    }
+    let cmd = plain_drain_text(text)?;
+    (crate::hub_command::hub_here(shared) || crate::hub_command::forward_target(shared).is_some())
+        .then_some(cmd)
+}
+
+pub(super) fn plain_drain_text(text: &str) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let (cmd, name, rest) = match words.as_slice() {
+        [c, n] => (*c, *n, ""),
+        [c, n, "--cancel"] => (*c, *n, " --cancel"),
+        _ => return None,
+    };
+    let cmd = cmd.to_ascii_lowercase();
+    let ok = match cmd.as_str() {
+        "drain" => true,
+        "undrain" => rest.is_empty(),
+        _ => false,
+    };
+    (ok && crate::config::valid_repo_name(name)).then(|| format!("/{cmd} {name}{rest}"))
+}
+
 /// Handle one Slack DM message through the shared Telegram/agent core.
 pub(crate) fn handle_slack_message(
     shared: &Shared,
@@ -130,6 +159,8 @@ fn dispatch_message(
         } else {
             vec![handle_command(shared, chat, text)]
         }
+    } else if let Some(cmd) = plain_drain(shared, text) {
+        vec![handle_command(shared, chat, &cmd)]
     } else if let Some((name, rest)) = parse_at_provider(text) {
         let known = shared.config.read().unwrap().provider(name).is_some();
         if known {

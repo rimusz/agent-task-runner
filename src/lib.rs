@@ -29,6 +29,7 @@ pub mod hostcaps;
 pub mod http;
 pub mod hub;
 pub mod hub_cmd;
+pub mod hub_command;
 pub mod hub_config;
 pub mod hub_report;
 pub mod idle;
