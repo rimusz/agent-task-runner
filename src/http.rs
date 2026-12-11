@@ -1491,7 +1491,8 @@ token_file = "{token}"
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let done = loop {
             let s = s.hub_view.snapshot()["slow"].clone();
-            if s.ok_at.is_some() || std::time::Instant::now() > deadline {
+            let ended = s.ok_at.is_some() && s.reading_since.is_none();
+            if ended || std::time::Instant::now() > deadline {
                 break s;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
