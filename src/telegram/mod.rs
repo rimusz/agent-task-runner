@@ -15,6 +15,7 @@ mod notify_batch;
 mod shared_cmds;
 mod task_card;
 pub mod turn;
+pub mod watch;
 
 #[cfg(test)]
 mod tests;
@@ -93,7 +94,7 @@ pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
 pub(crate) use task_card::deliver_task_reply;
-pub(crate) use task_card::report_back;
+pub(crate) use task_card::{report_back, report_back_watched};
 
 pub(super) const MAX_TEXT: usize = 3500;
 /// Full `/help` guide, generated from [`command_table::TABLE`].
@@ -225,6 +226,11 @@ pub(super) enum Action {
     },
     Retry {
         key: String,
+    },
+    /// Retry on another provider (watch's Switch provider, #402).
+    RetryOn {
+        key: String,
+        provider: String,
     },
     Approve {
         key: String,

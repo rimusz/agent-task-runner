@@ -527,6 +527,11 @@ owner's env var, ok/warn/fail and days left without printing values.
   check that this host can `git clone` the source without a prompt (SSH key
   or credential helper). `/brain note` says `not saved`: the push was
   refused (no write access, branch protected); the local copy was reset.
+- Watch is on but says nothing: `/watch` shows where messages go and the
+  quiet hours; one message per task per hour; chat sessions and shadow runs
+  are never supervised. Too much: `/watch off`, or set `quiet_hours`. A
+  task retried by itself once: `auto_actions` has `retry_flake` and the
+  failure looked like an infrastructure flake; set `auto_actions = []` to stop.
 - The assistant does not know a newer setting: the docs it reads are the
   ones built into this atr binary (`knowledge/` in its worktree); upgrade
   atr to refresh them.

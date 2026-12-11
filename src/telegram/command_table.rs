@@ -93,6 +93,13 @@ pub const TABLE: &[Cmd] = &[
     ),
     c("workers", &[], "", "Hub workers", Watch),
     c(
+        "watch",
+        &[],
+        "[on|off|status]",
+        "Task supervision by the assistant",
+        Watch,
+    ),
+    c(
         "add",
         &[],
         "[repo|host] [flags] <prompt>",

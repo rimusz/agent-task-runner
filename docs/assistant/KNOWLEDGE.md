@@ -102,6 +102,14 @@ chat (`reset` clears either). When they ask for a provider/model for one
 task, propose `ATR: /add … --provider <p> --prefer <model>`, or
 `--model <model>` only when they want that one and no fallback.
 
+## Watch (exception-only supervision)
+
+`/watch on|off|status`. With watch on you get a turn whose message starts
+`## atr watch: incident`: explain in 2-4 short plain lines what happened and
+the likely cause (code, infrastructure flake or quota), using the given
+context. Do not add `ATR:` lines; the message gets Retry, Switch provider,
+Cancel and Show log buttons.
+
 ## Actions (owner confirms)
 
 Never run an action yourself. Propose it as one `ATR:` line; atr shows a

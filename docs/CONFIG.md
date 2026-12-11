@@ -874,6 +874,47 @@ Every chat turn also gets, with the agent on or off (#400):
   `/pause`, `/resume`, `/enable`, `/disable`, `/config set`) stay Confirm
   cards.
 
+Exception-only task supervision (`[telegram.watch]`, #402). Off by default:
+with `enabled = false` watch reads and writes nothing. With it on, `/watch on`
+sends the messages to the chat (Telegram chat, Slack DM or thread) where it is
+typed (default: the first owner's Telegram chat, else the first allowed chat),
+`/watch off` pauses it, `/watch` shows the state.
+
+```toml
+[telegram.watch]
+enabled = false
+stuck_after = "2h"             # running (or queued) longer than this is "stuck"
+quiet_hours = ""               # e.g. "23:00-07:00" in the display time zone: held until it ends
+auto_actions = []              # default none; ["retry_flake"] = one automatic retry per task on an infra flake
+pr_check_interval = "10m"      # how often open pull requests are checked for ready-to-merge
+max_turns_per_day = 20         # assistant turns for incidents per UTC day; past it, plain cards
+```
+
+While watch is on, the assistant speaks only on an exception, with ONE
+message per incident and at most one per task per hour: a task failed, needs
+attention, is stuck past `stuck_after`, hit a usage limit and failed over, or
+its pull request is ready to merge (open, every check passed and the hub's
+CLI review status `<[hub] review_status_prefix>/review-cli`, default
+`atr/review-cli`, a success; the link plus the head commit, the number of passed
+checks and every commit status with its state, once per head commit). For
+the other incidents atr asks the assistant for a short diagnosis with the
+task's context (repo, provider/model, status, last outcome, output tail as
+data, issue/PR, and atr's guess: code, infrastructure flake or quota); its
+reply carries **Retry**, **Switch provider** (the next enabled provider, after
+Confirm), **Cancel** and **Show log**. With the assistant off, or when its
+turn fails, a plain card with the same buttons goes out. No LLM runs between
+events. Actions need the owner's tap (the existing Confirm cards); the only
+automatic one, `retry_flake`, is off unless listed: one retry per task when
+the failure text looks like an infrastructure flake (network, runner setup,
+service unavailable), never while intake is paused, never on a proof/test
+lane and never on an issue-driven task. Watch never labels, merges or
+comments on GitHub. Past `max_turns_per_day` an incident gets a plain card
+with the same buttons and no LLM turn. A limit hit already fails over by itself.
+Chat sessions, the TUI and shadow runs are never supervised, so a watch turn
+cannot set off another. While watch is on its message replaces atr's own
+Telegram/Slack alert for the same event (Tincan pings are unchanged). Watch
+never changes host config, services, or repos atr does not have.
+
 Session and answer rules for the chat (#400):
 
 ```toml

@@ -509,6 +509,9 @@ pub struct RawTelegram {
     pub model_commands: bool,
     #[serde(default)]
     pub assistant: RawTelegramAssistant,
+    /// Exception-only supervision of tasks by the assistant (#402).
+    #[serde(default)]
+    pub watch: RawWatch,
     /// Plain-dir ops workspace for `/add host` (created if missing).
     #[serde(default)]
     pub host_dir: String,
@@ -585,6 +588,28 @@ impl Default for RawSlack {
             alerts: RawSlackAlerts::default(),
         }
     }
+}
+
+/// `[telegram.watch]` (#402): exception-only task supervision.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawWatch {
+    #[serde(default)]
+    pub enabled: bool,
+    /// A task running (or queued) longer than this is "stuck". Empty = 2h.
+    #[serde(default)]
+    pub stuck_after: String,
+    /// `"23:00-07:00"` in the display time zone: hold messages until it ends.
+    #[serde(default)]
+    pub quiet_hours: String,
+    /// Automatic safe actions. Missing or `[]` = none; `["retry_flake"]`.
+    #[serde(default)]
+    pub auto_actions: Option<Vec<String>>,
+    /// How often open pull requests are checked for ready-to-merge. Empty = 10m.
+    #[serde(default)]
+    pub pr_check_interval: String,
+    /// Assistant turns watch may use per UTC day; past it, plain cards. 0 = 20.
+    #[serde(default)]
+    pub max_turns_per_day: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

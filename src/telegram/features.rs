@@ -34,6 +34,7 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
         ),
         ("report back", t.report_back, None),
         ("model commands", t.model_commands, None),
+        ("watch", t.watch.enabled, None),
         ("slack", cfg.slack.enabled, None),
         (
             "slack word commands",

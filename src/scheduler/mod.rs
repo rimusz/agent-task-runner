@@ -112,6 +112,16 @@ pub(super) fn notify_run(
             ),
         }
     }
+    // #402 watch: while the assistant supervises, it speaks for this event
+    // (one message per incident) instead of atr's own chat alert.
+    if crate::telegram::watch::on_event(shared, cfg, event, body, &snap).handled() {
+        crate::tincan::notify(cfg, event, body, snap.shadow, Some(&snap));
+        // The chat or thread that started the task still gets its line.
+        let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
+        let watch_to = crate::telegram::watch::target(shared, cfg);
+        crate::telegram::report_back_watched(shared, cfg, event, &card, &snap, watch_to.as_ref());
+        return;
+    }
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
     notify::emit_alert(cfg, event, body, &card, snap.shadow, Some(&snap));
     crate::telegram::report_back(shared, cfg, event, &card, &snap);

@@ -360,6 +360,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             }
         }
         "/model" => super::model_cmd::handle_model(shared, chat, &parts.collect::<Vec<_>>()),
+        "/watch" => super::watch::handle_watch(shared, chat, &parts.collect::<Vec<_>>()),
         "/task_model" => {
             super::model_cmd::handle_task_model(shared, chat, &parts.collect::<Vec<_>>())
         }

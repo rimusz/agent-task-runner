@@ -466,6 +466,15 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   the alert card to the starting Slack DM or thread (Slack alerts go to the
   alerts channel) and to the starting Telegram chat when the `[telegram]
   events` / `alerts` filters kept the normal alert away from it.
+- **Watch** (`src/telegram/watch.rs`, `[telegram.watch]`): the scheduler's
+  `notify_run` hands `failed`, `needs_attention` and limit `fallback` events to
+  `watch::on_event`; the notify tick (`watch::on_tick`) finds stuck tasks,
+  releases incidents held for quiet hours, and checks open pull requests for
+  ready-to-merge (`gh pr view --json state,headRefOid,statusCheckRollup`).
+  Each incident is rate-limited per task (one hour), may run one allow-listed
+  automatic action, and otherwise queues one assistant turn with source
+  `watch` in the watch chat; the reply gets the incident's buttons. A handled
+  event skips atr's own chat alert.
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"

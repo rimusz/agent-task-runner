@@ -173,6 +173,32 @@ pub struct TelegramAssistant {
     pub session_max_idle: Duration,
 }
 
+/// `[telegram.watch]` (#402): the assistant watches tasks and speaks only on
+/// an exception (failed, needs attention, stuck, limit failover, ready PR).
+#[derive(Debug, Clone)]
+pub struct WatchConfig {
+    pub enabled: bool,
+    pub stuck_after: Duration,
+    pub quiet_hours: String,
+    pub auto_actions: Vec<String>,
+    pub pr_check_interval: Duration,
+    /// Assistant turns per UTC day for incidents (the bot token budget).
+    pub max_turns_per_day: u32,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stuck_after: Duration::from_secs(2 * 3600),
+            quiet_hours: String::new(),
+            auto_actions: Vec::new(),
+            pr_check_interval: Duration::from_secs(600),
+            max_turns_per_day: 20,
+        }
+    }
+}
+
 impl Default for TelegramAssistant {
     fn default() -> Self {
         Self {
@@ -377,6 +403,8 @@ pub struct TelegramConfig {
     /// `[telegram] model_commands` (#402, default off): `/model`, `/task_model`.
     pub model_commands: bool,
     pub assistant: TelegramAssistant,
+    /// `[telegram.watch]`: exception-only supervision (#402).
+    pub watch: WatchConfig,
     pub host_dir: String,
     pub deny: TelegramDeny,
     /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
@@ -402,6 +430,7 @@ impl Default for TelegramConfig {
             report_back: false,
             model_commands: false,
             assistant: TelegramAssistant::default(),
+            watch: WatchConfig::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
             agent: TelegramAgent::default(),
@@ -1600,6 +1629,23 @@ impl Config {
                     stream_drafts: t.stream_drafts,
                     report_back: t.report_back,
                     model_commands: t.model_commands,
+                    watch: WatchConfig {
+                        enabled: t.watch.enabled,
+                        stuck_after: parse_duration(t.watch.stuck_after.trim())
+                            .unwrap_or(Duration::from_secs(2 * 3600)),
+                        quiet_hours: t.watch.quiet_hours.trim().to_string(),
+                        auto_actions: t
+                            .watch
+                            .auto_actions
+                            .clone()
+                            .unwrap_or_default(),
+                        pr_check_interval: parse_duration(t.watch.pr_check_interval.trim())
+                            .unwrap_or(Duration::from_secs(600)),
+                        max_turns_per_day: match t.watch.max_turns_per_day {
+                            0 => 20,
+                            n => n,
+                        },
+                    },
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,
                         provider: t.assistant.provider,

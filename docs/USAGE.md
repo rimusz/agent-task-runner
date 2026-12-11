@@ -663,6 +663,7 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/diag <command>` | Read-only atr command output | Watch |
 | `/hosts` (also `/hub`, `/swarm`) | Workers, hub queue & host load | Watch |
 | `/workers` | Hub workers | Watch |
+| `/watch [on\|off\|status]` | Task supervision by the assistant | Watch |
 | `/add [repo\|host] [flags] <prompt>` | Queue a task (Confirm) | Work |
 | `/code <repo> [--pr] <prompt>` | Code on a repo (diff & PR) | Work |
 | `/test <repo> #<n>\|<prompt>` | Run or trigger a proof | Work |
