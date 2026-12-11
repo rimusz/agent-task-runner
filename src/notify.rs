@@ -244,9 +244,6 @@ pub fn notify_event(cfg: &TelegramConfig, event: Event, body: &str, shadow: bool
 /// Telegram plus Slack plus `[notify.tincan]`. One call site so a task event
 /// cannot reach Telegram and skip Slack or Tincan.
 pub fn emit(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&Task>) {
-    if left_to_hub(cfg, event, body, task) {
-        return;
-    }
     notify_event(&cfg.telegram, event, body, shadow);
     crate::slack::notify_event(cfg, event, body, shadow);
     crate::tincan::notify(cfg, event, body, shadow, task);
@@ -254,23 +251,6 @@ pub fn emit(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&
 
 /// Telegram plain-words card plus Slack alert plus `[notify.tincan]` short one-line ping.
 pub fn emit_alert(
-    cfg: &Config,
-    event: Event,
-    body: &str,
-    card: &crate::telegram::AlertCard,
-    shadow: bool,
-    task: Option<&Task>,
-) {
-    if left_to_hub(cfg, event, body, task) {
-        return;
-    }
-    emit_alert_here(cfg, event, body, card, shadow, task);
-}
-
-/// [`emit_alert`] without the hub check: what a worker sends itself. Also
-/// the way a needs_attention held for the hub goes out when the hub does not
-/// take it (#424).
-pub fn emit_alert_here(
     cfg: &Config,
     event: Event,
     body: &str,

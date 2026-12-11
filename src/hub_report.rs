@@ -309,18 +309,19 @@ pub struct Held {
 
 /// Hold a needs_attention this worker leaves to its hub (#424): it rides on
 /// every report until the hub says it stored it. One per task (the latest).
-pub fn hold_for_hub(db: &crate::db::Db, task_key: &str, event: crate::notify::Event, body: &str) {
+/// An error means nothing is held: the caller sends it the usual way.
+pub fn hold_for_hub(
+    db: &crate::db::Db,
+    task_key: &str,
+    event: crate::notify::Event,
+    body: &str,
+) -> Result<()> {
     let held = Held {
         at: crate::db::now_rfc3339(),
         event: event.as_str().to_string(),
         body: crate::util::truncate_utf8(body, 4000).to_string(),
     };
-    let stored = serde_json::to_string(&held)
-        .map_err(anyhow::Error::from)
-        .and_then(|text| db.meta_set(&format!("{HELD}{task_key}"), &text));
-    if let Err(e) = stored {
-        tracing::warn!(task = %task_key, "needs_attention for the hub not held: {e:#}");
-    }
+    db.meta_set(&format!("{HELD}{task_key}"), &serde_json::to_string(&held)?)
 }
 
 fn has_held(shared: &Shared) -> bool {
@@ -406,18 +407,23 @@ fn settle_held(shared: &Shared, sent: &[(String, String)], reply: &Value) {
     for (task, at) in sent {
         let id = format!("{task}|{at}");
         let meta = format!("{HELD}{task}");
+        let held = shared
+            .db
+            .meta_get(&meta)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Held>(&raw).ok());
+        // A newer hold of the same task, written while the report was on its
+        // way, is not the one the hub answered about: it stays.
+        let Some(held) = held.filter(|h| &h.at == at) else {
+            continue;
+        };
         if stored.contains(&id) {
             let _ = shared.db.meta_delete(&meta);
         } else if refused.contains(&id) {
-            tracing::warn!(task = %task, "the hub names no owner for this needs_attention; sending it from this worker");
-            let held = shared
-                .db
-                .meta_get(&meta)
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<Held>(&raw).ok());
-            if let (Some(t), Some(h)) = (shared.db.get_task(task).ok().flatten(), held) {
-                notify_here(shared, &cfg, &t, &h);
+            tracing::warn!(task = %task, "the hub will not send this needs_attention; sending it from this worker");
+            if let Some(t) = shared.db.get_task(task).ok().flatten() {
+                notify_here(shared, &cfg, &t, &held);
             }
             let _ = shared.db.meta_delete(&meta);
         }
@@ -430,7 +436,7 @@ fn notify_here(shared: &Shared, cfg: &Config, task: &crate::db::Task, held: &Hel
     let event = crate::notify::Event::parse_in(&held.event, "held event")
         .unwrap_or(crate::notify::Event::NeedsAttention);
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, &held.body, task);
-    crate::notify::emit_alert_here(cfg, event, &held.body, &card, task.shadow, Some(task));
+    crate::notify::emit_alert(cfg, event, &held.body, &card, task.shadow, Some(task));
     crate::telegram::report_back(shared, cfg, event, &card, task);
 }
 
@@ -495,6 +501,18 @@ fn send_back(
         let task = clean(&e.task);
         // What the worker matches the answer on: its own key and time.
         let answer = format!("{}|{}", e.task, e.at);
+        // A hub that cannot send (Tincan off) does not take it: the worker
+        // sends it the usual way instead.
+        if !cfg.notify.tincan.enabled {
+            tracing::warn!(
+                worker = %worker.name,
+                task = %task,
+                "hub: needs_attention left to the hub, but [notify.tincan] is off here; \
+                 the worker sends it itself"
+            );
+            refused.push(answer);
+            continue;
+        }
         let Some(owner) = hub_owner(cfg, &clean(&e.repo), &task, &clean(&e.owner)) else {
             tracing::warn!(
                 worker = %worker.name,
