@@ -258,6 +258,19 @@ pub fn emit_alert(
     shadow: bool,
     task: Option<&Task>,
 ) {
+    emit_chat_alert(cfg, event, card, shadow);
+    crate::tincan::notify(cfg, event, body, shadow, task);
+}
+
+/// The chat half of [`emit_alert`]: the Telegram card and the Slack alert,
+/// each filtered by its own `events` and `alerts` settings. The hub sends a
+/// worker's card through this (#447); Tincan stays with the worker.
+pub fn emit_chat_alert(
+    cfg: &Config,
+    event: Event,
+    card: &crate::telegram::AlertCard,
+    shadow: bool,
+) {
     if !shadow
         && allows_event(&cfg.telegram, event)
         && alerts_allow(cfg.telegram.alerts, event, card.is_terminal_failure)
@@ -273,7 +286,6 @@ pub fn emit_alert(
         tracing::debug!(event = event.as_str(), "telegram event filtered");
     }
     crate::slack::notify_alert(cfg, event, card, shadow);
-    crate::tincan::notify(cfg, event, body, shadow, task);
 }
 
 pub fn notify_unless_shadow(cfg: &TelegramConfig, body: &str, shadow: bool) {
