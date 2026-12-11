@@ -39,6 +39,8 @@ pub(super) const RECENT_HOURS: i64 = 24;
 /// The Failed tab reaches back this many days: the page picks the window by
 /// its range (#366: Last 24 hours 1, Last 7 days 7, anything longer 30).
 const FAILED_DAYS: [i64; 3] = [1, 7, 30];
+/// The longest Failed window, in days.
+pub(super) const FAILED_KEEP_DAYS: i64 = FAILED_DAYS[2];
 /// Rows shown per group; the rest is a count.
 const GROUP_CAP: usize = 40;
 /// Rows the Done tab sends at most (#345): enough for the filters to work
@@ -1349,7 +1351,7 @@ fn worker_card(
         .map(|v| worker_running_rows(i, &w.name, v))
         .unwrap_or_default();
     let recent = st
-        .map(|v| worker_recent_rows(i.cfg, when, v))
+        .map(|v| worker_recent_rows(i, when, v))
         .unwrap_or_default();
     let caps = w.capabilities.join(", ");
     let cap_text = capabilities_text(&w.capabilities, st);
@@ -1887,7 +1889,8 @@ fn worker_running_rows(i: &Input<'_>, machine: &str, st: &Value) -> (Vec<Value>,
     (out, total)
 }
 
-fn worker_recent_rows(cfg: &Config, when: &When<'_>, st: &Value) -> Vec<Value> {
+fn worker_recent_rows(i: &Input<'_>, when: &When<'_>, st: &Value) -> Vec<Value> {
+    let cfg = i.cfg;
     let updated: HashMap<&str, Timestamp> = st
         .get("tasks")
         .and_then(Value::as_array)
@@ -1932,21 +1935,26 @@ fn worker_recent_rows(cfg: &Config, when: &When<'_>, st: &Value) -> Vec<Value> {
             };
             let why = if is_fail {
                 let w = clip(s(t, "why"), 160);
-                if w.is_empty() {
-                    if status == "needs_attention" {
-                        match sent_back_owner(cfg, t) {
-                            Some(o) => format!("sent back to {o}"),
-                            None => "needs you".to_string(),
-                        }
-                    } else {
-                        "failed".to_string()
+                if status == "needs_attention" {
+                    // #424: say who has it; a merged or closed item waits on nobody.
+                    let ended = ended_since(i, t);
+                    let lead = match (sent_back_owner(cfg, t), &ended) {
+                        (Some(o), _) => Some(format!("sent back to {o}")),
+                        (None, Some(_)) => Some("needed you".to_string()),
+                        (None, None) if w.is_empty() => Some("needs you".to_string()),
+                        (None, None) => None,
+                    };
+                    let lead = match (lead, ended) {
+                        (Some(l), Some(e)) => Some(format!("{l}, {e}")),
+                        (l, _) => l,
+                    };
+                    match (lead, w.is_empty()) {
+                        (Some(l), true) => l,
+                        (Some(l), false) => format!("{l}: {w}"),
+                        (None, _) => w,
                     }
-                } else if status == "needs_attention" {
-                    // #424: say who has it.
-                    match sent_back_owner(cfg, t) {
-                        Some(o) => format!("sent back to {o}: {w}"),
-                        None => w,
-                    }
+                } else if w.is_empty() {
+                    "failed".to_string()
                 } else {
                     w
                 }

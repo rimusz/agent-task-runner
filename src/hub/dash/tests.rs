@@ -3518,6 +3518,25 @@ status_url = "http://127.0.0.1:3/status"
         "{}",
         reason("example-app #4")
     );
+    // The machine card's recent list says the same.
+    let recent = card(&v, "host-a")["recent"].as_array().unwrap().clone();
+    let why = |title: &str| {
+        recent
+            .iter()
+            .find(|r| r["title"].as_str().unwrap().contains(title))
+            .unwrap()["why"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        why("#1").starts_with("needed you, pull request merged since: "),
+        "{recent:?}"
+    );
+    assert!(
+        why("#3").starts_with("sent back to app-bot, pull request merged since: "),
+        "{recent:?}"
+    );
 }
 
 /// The same task while its pull request is open and no owner has it still

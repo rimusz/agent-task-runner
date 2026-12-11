@@ -606,9 +606,12 @@ fn the_hub_keeps_whether_a_needs_attention_pull_request_is_merged() {
     let mut e = fresh(task("app-repo-80", 80, "failed", ""));
     e["pr_url"] = json!(format!("https://github.com/{REPO}/pull/81"));
     r.st.set("m1", Some(status(&[], vec![a, b, c, d, e])));
+    // A pushed report never asks GitHub, also before any scheduled poll.
+    r.hub().outcome_tick_pushed().unwrap();
+    assert_eq!(r.gh.state_calls(41), 0);
+    assert!(attention_notes(&r).is_empty());
     for _ in 0..2 {
         r.hub().outcome_tick().unwrap();
-        // A pushed report never asks GitHub.
         r.hub().outcome_tick_pushed().unwrap();
     }
     let merged: HashMap<(String, i64), String> =
