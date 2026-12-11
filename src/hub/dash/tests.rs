@@ -3537,6 +3537,19 @@ status_url = "http://127.0.0.1:3/status"
         why("#3").starts_with("sent back to app-bot, pull request merged since: "),
         "{recent:?}"
     );
+    assert_eq!(
+        why("#2"),
+        "needed you, issue closed since: passed with nothing delivered: 1 unpushed commit"
+    );
+    // Still open and routed: no "since" suffix.
+    assert_eq!(
+        why("#4"),
+        "sent back to app-bot: passed with nothing delivered: 1 unpushed commit"
+    );
+    assert_eq!(
+        reason("example-app #4"),
+        "sent back to app-bot: passed with nothing delivered: 1 unpushed commit"
+    );
 }
 
 /// The same task while its pull request is open and no owner has it still
