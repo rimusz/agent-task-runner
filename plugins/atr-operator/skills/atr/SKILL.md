@@ -1,6 +1,6 @@
 ---
 name: atr
-description: Set up and operate atr (agent task runner) — init, providers, OpenCode/Chinese CLIs, Ollama/spark, Telegram, doctor, upgrade, troubleshooting.
+description: Say what atr (agent task runner) can do, and set up and operate it — init, providers, OpenCode/Chinese CLIs, Ollama/spark, Telegram, doctor, upgrade, troubleshooting.
 ---
 
 # atr
@@ -12,6 +12,18 @@ Kinds: `claude`, `grok`, `cursor`, `codex`, `agy`, `gemini` (legacy), `opencode`
 OpenCode covers Ollama and the Chinese providers (Kimi, Qwen, GLM, MiniMax, DeepSeek, MiMo) plus local spark. **Any model OpenCode supports works with atr by its `provider/model` id.** Presets are shortcuts only.
 
 Secrets live in `~/.config/atr/shadow.env` (mode 0600), never in config.
+
+## What atr can do (answer this first)
+
+When someone asks "what can atr do for me", start with this, in these plain words, then point to the details. Full list with every default: `docs/WHAT-ATR-DOES.md` in the atr repo.
+
+- **Run tasks:** queue work from the terminal (`atr add`), GitHub issues labelled `for:atr` (GitHub poller off until `github.enabled = true`), other agents over MCP (`atr mcp`, no token; `POST /mcp` with the token), HTTP (token), chat (off until set up) or an inbox folder (off); get back a reply, a pull request, a comment, a branch or a patch. It splits big issues, falls back to the next provider when one hits its limit, retries hiccups, waits on `--after` tasks, and reuses the prompt cache. A bare `atr` is a terminal chat.
+- **Review and prove changes:** run your checks after each change and protect tests (`[verify]`, off), have the driver review the diff (`[review]`, off), check-only proof runs, Maestro proofs on iOS and Android, and two-tool pull request reviews with `atr:review` (hub, off).
+- **Spread work across machines:** a hub hands issue parts (lanes: coding, proof, research, review) to workers by free slots, load, capability and quota; drain and undrain a worker (`atr worker drain|undrain` on the hub); workers can follow the hub's version (`[upgrade] follow_hub`, off). `atr service install` sets up the hub with this machine as its worker and `atr:go` as the default intake label (a proof label unless listed in `[hub] coding_labels`); a hub that never ran starts paused until `ATR_CONFIG=~/.config/atr/hub.toml atr resume`.
+- **Stay informed:** a read-only dashboard (`atr ui`), `atr status`, `atr usage` (tokens, cost, cache, plan limits), alerts to Telegram, Slack, a shell hook or Agent Tincan (all off until set up), and `/watch` for one message per problem (off).
+- **Control from chat:** Telegram and Slack commands (`/add`, `/code`, `/test`, `/status`, `/retry`, …) with Confirm before any change, off until the bot is set up. Hub commands from chat (`/hosts`, `/workers`, `/drain`, `/undrain`, `/hub cycles`) are off after `atr service install` (bot in the worker service, hub in another): they need one shared key file named in both `[hub] command_token_file` and `[hub_report] command_token_file`; without it `/hosts` shows only the bot's own machine with a note and `/drain` / `/undrain` change nothing (CLI `atr worker drain` on the hub works). A bot moved into the hub service needs no key but runs no tasks, and then sends the alerts of workers that have no bot. Also off by default: the chat assistant, persona and memory, and items (`[telegram.items]`: `/items`, `/item`, `/done`, `/needs_you`).
+- **Keep it healthy:** `atr doctor`, self-heal and self-check (on), daily disk cleanup (on), `atr pause` / `atr resume`, `atr upgrade` / `atr rollback`, `atr reset`.
+- Optional, off by default: repo lessons, swarm awareness, shadow mode, keep-warm, shared config, local models, `--compare` (needs `[verify]` with commands); on demand: `atr triage`.
 
 ## Driver and models
 

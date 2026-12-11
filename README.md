@@ -9,6 +9,8 @@
 - Shows what is running on a local [dashboard](#dashboard), in the terminal or in Telegram.
 - Keeps each provider's session and reuses that CLI's prompt cache. Cache hit % shows in `atr usage`, `atr status`, the [dashboard](#dashboard) and the TUI; the dashboard also shows tokens saved. [More](#prompt-caching-and-token-savings).
 
+Everything atr can do, in plain words, with what is on by default and what you turn on: [docs/WHAT-ATR-DOES.md](docs/WHAT-ATR-DOES.md).
+
 You sign in to each CLI yourself. atr does not store API keys. `atr usage --plan` and the MCP tool `plan_usage` are the exception: read-only GETs to the usage endpoints those CLIs already call (allow-list in the source). Session tokens are not logged, returned, or written to atr's database. A provider with no proven meter is `unknown`.
 
 ## Install
@@ -250,6 +252,7 @@ Setup, config and safety details: [docs/USAGE.md](docs/USAGE.md#providers-and-op
 
 | Page | What it covers |
 |---|---|
+| [docs/WHAT-ATR-DOES.md](docs/WHAT-ATR-DOES.md) | Every feature in one sentence each, grouped by what you want to do, with what is on by default |
 | [docs/INSTALL.md](docs/INSTALL.md) | Manual install, Arch/Asahi, full agent deploy prompt |
 | [docs/USE-CASES.md](docs/USE-CASES.md) | Each use case with examples |
 | [docs/USAGE.md](docs/USAGE.md) | Adding work, watching repos, Telegram (and the CLI equivalent of every Telegram command), dashboard, providers, upkeep, troubleshooting |
