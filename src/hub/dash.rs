@@ -35,7 +35,7 @@ pub const PAGE_WAIT: Duration = Duration::from_secs(4);
 /// not down.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Failed tasks and hub events older than this leave the main view.
-const RECENT_HOURS: i64 = 24;
+pub(super) const RECENT_HOURS: i64 = 24;
 /// The Failed tab reaches back this many days: the page picks the window by
 /// its range (#366: Last 24 hours 1, Last 7 days 7, anything longer 30).
 const FAILED_DAYS: [i64; 3] = [1, 7, 30];
@@ -326,6 +326,12 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
     {
         worker_samples.entry(x.worker.clone()).or_default().push(x);
     }
+    let gh_ended = gh_ended_of(
+        &shared
+            .db
+            .hub_notes_kind(super::NOTE_ATTENTION_GH)
+            .unwrap_or_default(),
+    );
     let placement = super::placement::status_json();
     let waiting: Vec<(String, String)> = placement
         .get("waiting")
@@ -350,6 +356,7 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         heartbeats: &heartbeats,
         worker_samples: &worker_samples,
         range,
+        gh_ended: &gh_ended,
         hub_version: crate::VERSION,
         intake_paused: shared
             .intake_paused
@@ -385,6 +392,10 @@ pub struct Input<'a> {
     /// The range the page picked (`?period=`): the Done tab lists what
     /// finished in it (#345).
     pub range: &'a super::history::Range,
+    /// Pull requests and issues of tasks that ended needs_attention which
+    /// GitHub has merged or closed since: (`owner/repo` in lower case,
+    /// number) to `merged` or `closed` (see [`super::NOTE_ATTENTION_GH`]).
+    pub gh_ended: &'a HashMap<(String, i64), String>,
 }
 
 /// How long `hub_worker_samples` rows are kept.
@@ -2076,6 +2087,11 @@ fn worker_rows(
             let missed = (bucket == Bucket::Done)
                 .then(|| proof_miss.get(key))
                 .flatten();
+            // A needs_attention task whose pull request (or issue) GitHub has
+            // merged or closed since waits on nobody: listed, never stuck.
+            let ended = (bucket == Bucket::Failing && status == "needs_attention")
+                .then(|| ended_since(i, t))
+                .flatten();
             let (group, reason, since): (&mut Vec<Value>, String, String) = match bucket {
                 // A proof lane that did not pass is listed with the failures.
                 Bucket::Done if missed.is_some() => {
@@ -2126,9 +2142,14 @@ fn worker_rows(
                     }
                     recent_failure = at.is_none_or(|a| when.recent(a));
                     let lead = if status == "needs_attention" {
-                        match sent_back_owner(i.cfg, t) {
+                        let lead = match sent_back_owner(i.cfg, t) {
                             Some(o) => format!("sent back to {o}"),
+                            None if ended.is_some() => "needed you".to_string(),
                             None => "needs you".to_string(),
+                        };
+                        match &ended {
+                            Some(e) => format!("{lead}, {e}"),
+                            None => lead,
                         }
                     } else {
                         "failed".to_string()
@@ -2262,7 +2283,10 @@ fn worker_rows(
             if let Some(o) = &owner {
                 row["sent_back_to"] = json!(o);
             }
-            if recent_failure {
+            if let Some(e) = &ended {
+                row["ended"] = json!(e);
+            }
+            if recent_failure && ended.is_none() {
                 if let Some(o) = owner {
                     row["sent_back"] = json!(o);
                     out.sent_back.push(row.clone());
@@ -2870,4 +2894,44 @@ fn sent_back_line(rows: &[Value]) -> Option<String> {
 /// [`crate::notify::row_sent_back_to`].
 fn sent_back_owner(cfg: &Config, t: &Value) -> Option<String> {
     crate::notify::row_sent_back_to(Some(cfg), t)
+}
+
+/// The GitHub item a task that ended needs_attention is about: its pull
+/// request, else its issue, as (`owner/repo`, number, is a pull request).
+/// Read from the `pr_url` / `issue_url` of its `/status` row.
+pub(crate) fn attention_item(t: &Value) -> Option<(String, i64, bool)> {
+    let parse = |url: &str, part: &str| {
+        let rest = url.trim().strip_prefix("https://github.com/")?;
+        let (slug, tail) = rest.split_once(part)?;
+        let (owner, name) = slug.split_once('/')?;
+        if owner.is_empty() || name.is_empty() || name.contains('/') {
+            return None;
+        }
+        let n = tail.split(['/', '?', '#']).next()?.parse::<i64>().ok()?;
+        (n > 0).then(|| (slug.to_string(), n))
+    };
+    parse(s(t, "pr_url"), "/pull/")
+        .map(|(r, n)| (r, n, true))
+        .or_else(|| parse(s(t, "issue_url"), "/issues/").map(|(r, n)| (r, n, false)))
+}
+
+/// [`Input::gh_ended`] from the hub's [`super::NOTE_ATTENTION_GH`] notes
+/// (repo, number, GitHub's word, when): the merged and closed ones.
+pub(crate) fn gh_ended_of(
+    notes: &[(String, i64, String, String)],
+) -> HashMap<(String, i64), String> {
+    notes
+        .iter()
+        .filter(|(_, _, word, _)| word == "merged" || word == "closed")
+        .map(|(repo, n, word, _)| ((repo.to_ascii_lowercase(), *n), word.clone()))
+        .collect()
+}
+
+/// `pull request merged since` when GitHub has merged or closed the item of
+/// a needs_attention row: it no longer waits on anyone, so it is not stuck.
+fn ended_since(i: &Input<'_>, t: &Value) -> Option<String> {
+    let (repo, n, pr) = attention_item(t)?;
+    let word = i.gh_ended.get(&(repo.to_ascii_lowercase(), n))?;
+    let thing = if pr { "pull request" } else { "issue" };
+    Some(format!("{thing} {word} since"))
 }

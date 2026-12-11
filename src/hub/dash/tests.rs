@@ -113,6 +113,7 @@ struct Fix {
     paused: bool,
     worker_samples: HashMap<String, Vec<HubWorkerSample>>,
     range: super::super::history::Range,
+    gh_ended: HashMap<(String, i64), String>,
 }
 
 impl Fix {
@@ -129,7 +130,15 @@ impl Fix {
             paused: false,
             worker_samples: HashMap::new(),
             range: super::super::history::Range::from_query(Some("period=30d"), now()).unwrap(),
+            gh_ended: HashMap::new(),
         }
+    }
+    /// GitHub has merged or closed this pull request or issue (the hub's
+    /// `attention_gh` note).
+    fn gh_said(mut self, repo: &str, n: i64, word: &str) -> Self {
+        self.gh_ended
+            .extend(gh_ended_of(&[(repo.into(), n, word.into(), String::new())]));
+        self
     }
     /// The range the page asked for (`?period=…`).
     fn period(mut self, query: &str) -> Self {
@@ -154,6 +163,7 @@ impl Fix {
             intake_paused: self.paused,
             worker_samples: &self.worker_samples,
             range: &self.range,
+            gh_ended: &self.gh_ended,
         })
     }
 }
@@ -3379,4 +3389,180 @@ fn begin_lets_one_read_of_a_worker_run_at_a_time() {
     assert!(c.snapshot()["m1"].reading_since.is_none());
     assert!(c.begin("m1", now()));
     assert!(c.begin("m2", now()));
+}
+
+/// A task that ended needs_attention is a problem only while it is not
+/// handled: no owner has it and its pull request (or issue) is still open.
+/// One GitHub has merged or closed since stays in the Failed list, with no
+/// stuck badge, no "asked for you" line and no sent-back count. A cancelled
+/// task is not counted either.
+#[test]
+fn needs_attention_of_a_merged_or_closed_item_does_not_raise_the_headline() {
+    let row = |key: &str, issue: i64, extra: Value| {
+        let mut t = task(key, issue, "needs_attention", "2026-12-03T10:00:00Z");
+        t["repo"] = json!("example-app");
+        t["why"] = json!("passed with nothing delivered: 1 unpushed commit");
+        t["issue_url"] = json!(format!(
+            "https://github.com/example/app-repo/issues/{issue}"
+        ));
+        for (k, x) in extra.as_object().unwrap() {
+            t[k.as_str()] = x.clone();
+        }
+        t
+    };
+    let routed = json!({"attention_class": "nothing_delivered"});
+    let f = Fix::new(
+        r#"
+[[repo]]
+name = "example-app"
+path = "/tmp"
+github = "example/app-repo"
+owner = "app-bot"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+"#,
+    )
+    .snap(
+        "host-a",
+        up(
+            status(vec![
+                // No notify went out: not routed. Its pull request is merged.
+                row(
+                    "example-app-1",
+                    1,
+                    json!({"pr_url": "https://github.com/example/app-repo/pull/11"}),
+                ),
+                // Not routed, and its issue was closed.
+                row("example-app-2", 2, json!({})),
+                // Routed to the owner, and its pull request is merged.
+                row(
+                    "example-app-3",
+                    3,
+                    json!({"attention_class": "nothing_delivered",
+                           "pr_url": "https://github.com/Example/App-Repo/pull/13"}),
+                ),
+                // Routed and still open: counted as sent back.
+                row("example-app-4", 4, routed.clone()),
+                // Cancelled by the operator: neither listed nor counted.
+                task("example-app-5", 5, "cancelled", "2026-12-03T10:00:00Z"),
+            ]),
+            2,
+        ),
+    )
+    .snap("mhost", up(status(vec![]), 2))
+    .snap("m1", up(status(vec![]), 2))
+    .gh_said("example/app-repo", 11, "merged")
+    .gh_said("example/app-repo", 2, "closed")
+    .gh_said("example/app-repo", 13, "merged")
+    // An open answer is not an end.
+    .gh_said("example/app-repo", 4, "open");
+    let v = f.build();
+    let overall = &v["overall"];
+    assert_eq!(overall["level"], "ok", "{overall}");
+    assert_eq!(overall["problems"], json!([]), "{overall}");
+    assert!(!overall.to_string().contains("asked for you"), "{overall}");
+    assert_eq!(overall["sent_back"], "sent back to app-bot (1)");
+    assert!(
+        overall["summary"].as_str().unwrap().contains("0 stuck"),
+        "{overall}"
+    );
+    // History stays: every needs_attention row is still in the Failed tab.
+    let failed = rows(&v, "failed_1d");
+    assert_eq!(v["tasks"]["failed_1d"]["total"], 4, "{failed:?}");
+    assert!(
+        failed.iter().all(|r| r.get("stuck").is_none()),
+        "{failed:?}"
+    );
+    let reason = |what: &str| {
+        failed.iter().find(|r| r["what"] == what).unwrap()["reason"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        reason("example-app #1"),
+        "needed you, pull request merged since: passed with nothing delivered: 1 unpushed commit"
+    );
+    assert!(
+        reason("example-app #2").starts_with("needed you, issue closed since: "),
+        "{}",
+        reason("example-app #2")
+    );
+    assert!(
+        reason("example-app #3").starts_with("sent back to app-bot, pull request merged since: "),
+        "{}",
+        reason("example-app #3")
+    );
+    assert!(
+        reason("example-app #4").starts_with("sent back to app-bot: "),
+        "{}",
+        reason("example-app #4")
+    );
+}
+
+/// The same task while its pull request is open and no owner has it still
+/// asks for the operator, and only then says "asked for you".
+#[test]
+fn an_unrouted_open_needs_attention_still_asks_for_you() {
+    let mut t = task(
+        "example-app-7",
+        7,
+        "needs_attention",
+        "2026-12-03T10:00:00Z",
+    );
+    t["repo"] = json!("example-app");
+    t["pr_url"] = json!("https://github.com/example/app-repo/pull/17");
+    let f = Fix::new(
+        r#"
+[[repo]]
+name = "example-app"
+path = "/tmp"
+github = "example/app-repo"
+"#,
+    )
+    .snap("mhost", up(status(vec![t]), 2))
+    .snap("m1", up(status(vec![]), 2))
+    // Another item's end does not touch this one.
+    .gh_said("example/app-repo", 7, "merged");
+    let v = f.build();
+    assert_eq!(v["overall"]["level"], "attention");
+    let texts: Vec<&str> = v["overall"]["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["1 task asked for you in the last 24 hours"]);
+}
+
+#[test]
+fn attention_item_is_the_pull_request_else_the_issue() {
+    let t = json!({
+        "pr_url": "https://github.com/example/app-repo/pull/12?x=1",
+        "issue_url": "https://github.com/example/app-repo/issues/3",
+    });
+    assert_eq!(
+        attention_item(&t),
+        Some(("example/app-repo".into(), 12, true))
+    );
+    let t = json!({"pr_url": "", "issue_url": "https://github.com/example/app-repo/issues/3"});
+    assert_eq!(
+        attention_item(&t),
+        Some(("example/app-repo".into(), 3, false))
+    );
+    for bad in [
+        "https://example.com/example/app-repo/pull/1",
+        "https://github.com/example/pull/1",
+        "https://github.com/example/app-repo/pull/0",
+        "https://github.com/example/app-repo/pull/x",
+    ] {
+        assert_eq!(attention_item(&json!({"pr_url": bad})), None, "{bad}");
+    }
+    let ended = gh_ended_of(&[
+        ("Example/App-Repo".into(), 1, "merged".into(), String::new()),
+        ("example/app-repo".into(), 2, "open".into(), String::new()),
+    ]);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[&("example/app-repo".to_string(), 1)], "merged");
 }

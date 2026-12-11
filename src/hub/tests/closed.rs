@@ -562,3 +562,73 @@ fn a_closed_issue_with_only_a_passed_lane_loses_its_cycle() {
         assert_eq!(event_kinds(&r, 295), vec!["issue_closed"], "{state:?}");
     }
 }
+
+/// What GitHub says about the item of each needs_attention task, as the
+/// dashboard reads it.
+fn attention_notes(r: &Rig) -> HashMap<(String, i64), String> {
+    super::dash::gh_ended_of(&r.db.hub_notes_kind(NOTE_ATTENTION_GH).unwrap())
+}
+
+/// Make every needs_attention answer `mins` old.
+fn age_attention_notes(r: &Rig, mins: i64) {
+    let at = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_mins(mins))
+        .unwrap();
+    let conn = rusqlite::Connection::open(r._dir.path().join("s.db")).unwrap();
+    conn.execute(
+        "UPDATE hub_notes SET at = ?1 WHERE kind = ?2",
+        rusqlite::params![crate::rfc3339::millis(at), NOTE_ATTENTION_GH],
+    )
+    .unwrap();
+}
+
+/// A task that ended needs_attention in the last day: the hub asks GitHub
+/// about its pull request (else its issue), once per recheck window, only
+/// for a repo it has a `[[repo]]` for, and keeps the answer so the dashboard
+/// does not count a merged or closed one as stuck. A reopened one counts
+/// again after the window. Nothing is edited or woken.
+#[test]
+fn the_hub_keeps_whether_a_needs_attention_pull_request_is_merged() {
+    let r = rig("");
+    r.gh.close(41, GhState::Merged);
+    let mut a = fresh(task("app-repo-40", 40, "needs_attention", ""));
+    a["pr_url"] = json!(format!("https://github.com/{REPO}/pull/41"));
+    let mut b = fresh(task("app-repo-50", 50, "needs_attention", ""));
+    b["issue_url"] = json!(format!("https://github.com/{REPO}/issues/50"));
+    // A repo this hub has no [[repo]] for.
+    let mut c = fresh(task("other-60", 60, "needs_attention", ""));
+    c["pr_url"] = json!("https://github.com/example/other-repo/pull/61");
+    // Older than a day: history.
+    let mut d = task("app-repo-70", 70, "needs_attention", "");
+    d["updated"] = json!("2026-01-01T00:00:00Z");
+    d["pr_url"] = json!(format!("https://github.com/{REPO}/pull/71"));
+    // Not needs_attention.
+    let mut e = fresh(task("app-repo-80", 80, "failed", ""));
+    e["pr_url"] = json!(format!("https://github.com/{REPO}/pull/81"));
+    r.st.set("m1", Some(status(&[], vec![a, b, c, d, e])));
+    for _ in 0..2 {
+        r.hub().outcome_tick().unwrap();
+        // A pushed report never asks GitHub.
+        r.hub().outcome_tick_pushed().unwrap();
+    }
+    let merged: HashMap<(String, i64), String> =
+        [((REPO.to_string(), 41), "merged".to_string())].into();
+    assert_eq!(attention_notes(&r), merged);
+    assert_eq!(r.gh.state_calls(41), 1, "asked once in the window");
+    assert_eq!(r.gh.state_calls(50), 1);
+    for n in [61, 71, 81] {
+        assert_eq!(r.gh.state_calls(n), 0, "#{n} asked");
+    }
+    assert!(r.act.wakes.lock().unwrap().is_empty());
+    assert!(r.gh.edits.lock().unwrap().is_empty());
+
+    // Reopened: after the window the next answer replaces the old one.
+    r.gh.reopen(41);
+    r.gh.close(50, GhState::Closed);
+    age_attention_notes(&r, CLOSED_RECHECK_MINS + 1);
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(r.gh.state_calls(41), 2);
+    let closed: HashMap<(String, i64), String> =
+        [((REPO.to_string(), 50), "closed".to_string())].into();
+    assert_eq!(attention_notes(&r), closed);
+}
