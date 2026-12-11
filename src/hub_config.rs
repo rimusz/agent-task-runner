@@ -145,6 +145,11 @@ pub struct RawHub {
     /// that must be rolled out by hand.
     #[serde(default)]
     pub upgrade_hold: bool,
+    /// File with the key a worker's chat bot sends to `POST /hub/command`
+    /// (`/drain`, `/undrain`, `/workers` from a bot in another process).
+    /// Empty = that route is off.
+    #[serde(default)]
+    pub command_token_file: String,
 }
 
 /// `[hub.router]`.
@@ -355,6 +360,7 @@ impl Default for RawHub {
             cost: BTreeMap::new(),
             router: RawHubRouter::default(),
             upgrade_hold: false,
+            command_token_file: String::new(),
         }
     }
 }
@@ -461,6 +467,8 @@ pub struct HubConfig {
     pub router: HubRouterConfig,
     /// `[hub] upgrade_hold`: no upgrade slot for following workers (#418).
     pub upgrade_hold: bool,
+    /// `[hub] command_token_file`: key for `POST /hub/command`. `None` = off.
+    pub command_token_file: Option<std::path::PathBuf>,
 }
 
 impl Default for HubConfig {
@@ -493,6 +501,7 @@ impl Default for HubConfig {
             costs: TaskCosts::default(),
             router: HubRouterConfig::default(),
             upgrade_hold: false,
+            command_token_file: None,
         }
     }
 }
@@ -1082,6 +1091,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         costs,
         router,
         upgrade_hold: raw.upgrade_hold,
+        command_token_file: crate::hub_report::token_path(&raw.command_token_file),
     })
 }
 

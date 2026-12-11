@@ -140,6 +140,8 @@ The last row is how long launchd lets a stopping service take before it kills it
 | `[hub_report] hub_url` (on a worker) | empty (off) | Base URL of the hub's listener. Set it and the worker pushes task reports and a heartbeat to `<hub_url>/hub/report`. |
 | `[hub_report] worker` (on a worker) | none | This host's `[[worker]]` name on the hub. Required with `hub_url`. |
 | `[hub_report] heartbeat_interval` (on a worker) | `30s` | Time between heartbeats, 5s to 10m. A task report goes out within about 2 seconds whatever this is. |
+| `[hub] command_token_file` (on the hub) | empty (off) | File with the key a worker's chat bot sends to `POST /hub/command` for `/drain`, `/undrain` and `/workers`. Empty: that route answers 503. See [Drain and undrain from chat on a split host](#drain-and-undrain-from-chat-on-a-split-host). |
+| `[hub_report] command_token_file` (on the worker that runs the bot) | empty (off) | File with the same key. Set it and the bot sends `/drain`, `/undrain` and `/workers` to `<hub_url>/hub/command` instead of answering that they run on the hub. |
 | `[dashboard] worker_page` | `false` | `--role worker` only: keep this machine's full page at `/machine`, answered on the machine itself only. The worker's own small page at `/` needs no setting. |
 | `atr serve --role` / `ATR_ROLE` | `both` | `hub`, `worker` or `both`. |
 | `atr serve --import-history` | off | Hub, one start only: adopt the tasks the workers already show, and wake for them, instead of recording them as history. See [HUB.md](HUB.md#first-start-on-a-new-state-db). |
@@ -371,7 +373,38 @@ A worker's task that stays `queued` with `waiting for a worktree slot: held by <
 | `/config repo add <owner/repo> <path> [name]` / `repo remove <name>` / `repo notify <name> <agent\|none>` | edit the shared repo list on the hub | yes |
 | `/config pull` | on a worker: pull the hub's lists now | no |
 
-Only the hub runs `/drain` and `/undrain`; a worker process says those run on the hub. Slack uses the same commands (a slash command, or with `[slack] word_commands = true` a direct message or an @mention in a `mention_channels` channel that starts with `drain`, `undrain` or `workers`, in any case). The sender must be on the owner allow-list. The hub reloads its config as part of the reply. `--cancel` marks every lane the hub gave that worker, started or not, and the next hub pass moves each one when another worker may take the repo, whatever its automatic-retry budget (`retry_once`); while no other worker can take it (busy, off hours, not allowed) the lane stays assigned and the hub tries again on each pass. A run of such a lane that the held worker starts meanwhile (it still sees its hand-over label) is stopped the same way when the hub sees it. A plain `/drain` without `--cancel` changes nothing for in-flight lanes: they finish, with the usual retry. Only `--cancel` stops a run: `/hub reassign`, with or without a plain drain, waits for a running lane on the hub's own worker to end before it moves it. Every undrain (`/undrain`, the confirmed `/worker undrain`, `atr worker undrain` on the hub) drops the `--cancel` move mark from lanes still waiting on that worker (they stay there with the usual retry) and the cancels not yet sent to it; a run already stopped stays stopped, and a `/hub reassign` mark stays. The hub's own worker stops those runs at once; a remote worker gets the task keys in every report reply until it acks the cancel or reports the task over. The request is kept in the hub's state db, so a hub restart does not lose it. A task that already finished keeps its result.
+`/drain` and `/undrain` are applied by the hub. When the bot runs in another process (the split layout: the bot in the worker service, the hub in its own), the bot sends them to its hub; see [Drain and undrain from chat on a split host](#drain-and-undrain-from-chat-on-a-split-host). Slack uses the same commands (a slash command, or with `[slack] word_commands = true` a direct message or an @mention in a `mention_channels` channel that starts with `drain`, `undrain` or `workers`, in any case). The sender must be on the owner allow-list. The hub reloads its config as part of the reply. `--cancel` marks every lane the hub gave that worker, started or not, and the next hub pass moves each one when another worker may take the repo, whatever its automatic-retry budget (`retry_once`); while no other worker can take it (busy, off hours, not allowed) the lane stays assigned and the hub tries again on each pass. A run of such a lane that the held worker starts meanwhile (it still sees its hand-over label) is stopped the same way when the hub sees it. A plain `/drain` without `--cancel` changes nothing for in-flight lanes: they finish, with the usual retry. Only `--cancel` stops a run: `/hub reassign`, with or without a plain drain, waits for a running lane on the hub's own worker to end before it moves it. Every undrain (`/undrain`, the confirmed `/worker undrain`, `atr worker undrain` on the hub) drops the `--cancel` move mark from lanes still waiting on that worker (they stay there with the usual retry) and the cancels not yet sent to it; a run already stopped stays stopped, and a `/hub reassign` mark stays. The hub's own worker stops those runs at once; a remote worker gets the task keys in every report reply until it acks the cancel or reports the task over. The request is kept in the hub's state db, so a hub restart does not lose it. A task that already finished keeps its result.
+
+#### Drain and undrain from chat on a split host
+
+`atr service install` puts the Telegram and Slack bot in the worker service and the hub in its own service, which has no bot. The bot then sends `/drain <worker> [--cancel]`, `/undrain <worker>` and `/workers` to the hub it reports to (`[hub_report] hub_url`), at `POST <hub_url>/hub/command`, and shows the hub's reply. The hub applies them exactly as its own `/drain` does (the same `--cancel` handling, the same undrain cleanup) and reloads its config. In a Telegram chat a message that is exactly `drain <worker>`, `drain <worker> --cancel` or `undrain <worker>` is that command, so the assistant does not answer it with a guess (Slack: with `[slack] word_commands = true`).
+
+It needs one key, the same on both sides (off until set):
+
+```sh
+openssl rand -hex 32 > ~/.config/atr/hub-command.token
+chmod 600 ~/.config/atr/hub-command.token
+```
+
+| Where | Setting |
+|---|---|
+| hub (`hub.toml`) | `[hub] command_token_file = "~/.config/atr/hub-command.token"` |
+| worker that runs the bot (`config.toml`) | `[hub_report] command_token_file = "~/.config/atr/hub-command.token"` |
+
+On one host both name the same file. For a hub on another host, copy the key to a file on the worker host. Then SIGHUP or restart both services. The bot sends the key only over `https://` or to a hub on loopback (`http://127.0.0.1:…`); atr never logs or shows it. The owner allow-list is still checked by the bot, before anything is sent.
+
+The reply says what happened. It never claims a change that did not happen:
+
+| Reply | Meaning |
+|---|---|
+| `… set [hub_report] command_token_file here and [hub] command_token_file on the hub …` | no key on the bot's side; nothing was sent |
+| `the hub refused the key …` | the two files hold different keys |
+| `the hub does not take chat commands: …` | the hub has no `command_token_file`, or cannot read it |
+| `hub not reachable at …` | nothing answers at `hub_url` (hub down); nothing changed |
+| `no answer from the hub … check /workers` | the hub took the request but did not answer in 20 seconds; look before trying again |
+| `… has no /hub/command (an older atr)` | the hub runs an older release: upgrade it, or run `ATR_CONFIG=~/.config/atr/hub.toml atr worker drain --name <worker>` there |
+
+Mixed versions: a newer bot with an older hub gets the last answer above and changes nothing. An older bot with a newer hub answers that drain and undrain run on the hub, as before. `/worker drain` and `/worker undrain` (the Confirm card) still edit the config of the process that runs the bot; on a split host use `/drain` and `/undrain`.
 
 ### Upgrade order
 

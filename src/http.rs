@@ -29,6 +29,12 @@ pub fn router(shared: Arc<Shared>) -> Router {
                 4 * crate::hub_report::MAX_BODY,
             )),
         )
+        .route(
+            crate::hub_command::ROUTE,
+            post(hub_command).layer(axum::extract::DefaultBodyLimit::max(
+                crate::hub_command::MAX_BODY,
+            )),
+        )
         .route("/tasks/:key", get(get_task))
         .route("/tasks/:key/result", get(get_result))
         .route("/mcp", post(mcp_post).get(mcp_get))
@@ -489,6 +495,46 @@ async fn hub_report(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": format!("hub report: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Hub only: `/drain`, `/undrain` and `/workers` from a chat bot that runs
+/// in another process (`[hub_report] command_token_file` on its side). Needs
+/// the key in `[hub] command_token_file`; off while that is empty. A browser
+/// page cannot post here (foreign `Origin` is refused).
+async fn hub_command(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let listen = crate::util::read_or_recover(&shared.config).listen.clone();
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    if !crate::mcp::origin_allowed(origin, &listen) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "origin denied"})),
+        )
+            .into_response();
+    }
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    match tokio::task::spawn_blocking(move || {
+        crate::hub_command::receive(&shared, auth.as_deref(), &body)
+    })
+    .await
+    {
+        Ok(reply) => (
+            StatusCode::from_u16(reply.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(reply.body),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("hub command: {e}")})),
         )
             .into_response(),
     }

@@ -1854,12 +1854,14 @@ On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
 hub_url = ""                  # base URL of the hub's listener, e.g. "https://mhost.example.ts.net"; empty = off
 worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
 heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
+command_token_file = ""       # file with the key for the hub's POST /hub/command; empty = chat /drain, /undrain, /workers are not sent
 ```
 
 `hub_url` must start with `http://` or `https://` and hold no user, query or
 fragment. A trailing `/hub/report` is accepted. A process that is both the hub
 and its `local = true` worker reports in process and needs none of this. The
-hub needs no key: it accepts reports from any `[[worker]]` it lists.
+hub needs no key for reports: it accepts them from any `[[worker]]` it lists.
+Chat commands sent to the hub need one (`command_token_file`, below).
 
 Compute-aware placement (all optional; see [HUB.md](HUB.md#compute-aware-placement)):
 
@@ -1917,7 +1919,17 @@ On the hub:
 ```toml
 [hub]
 upgrade_hold = false          # true: hand out no upgrade slot (a release you roll out by hand)
+command_token_file = ""       # file with the key a worker's chat bot sends to POST /hub/command; empty = that route is off
 ```
+
+`command_token_file` (on the hub, and under `[hub_report]` on the worker that
+runs the chat bot) lets `/drain`, `/undrain` and `/workers` from Telegram or
+Slack work when the bot and the hub run in different services. Both files hold
+the same key (any long random string, for example
+`openssl rand -hex 32 > ~/.config/atr/hub-command.token && chmod 600 ~/.config/atr/hub-command.token`;
+on one host both settings can name the same file). atr never logs or shows the
+key. The bot sends it only over `https://` or to a hub on loopback. Details:
+[hub-and-workers.md](hub-and-workers.md#drain-and-undrain-from-chat-on-a-split-host).
 
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue
 of that repo is only ever assigned or moved to a worker in its list, and it

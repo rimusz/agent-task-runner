@@ -65,6 +65,7 @@ fn settings_are_off_by_default_and_validate_the_url_and_worker() {
         hub_url: url.into(),
         worker: worker.into(),
         heartbeat_interval: every.into(),
+        command_token_file: String::new(),
     };
     // A trailing slash or the full route is accepted and normalised.
     for url in [

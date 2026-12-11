@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `/drain`, `/undrain` and `/workers` from Telegram and Slack work when the chat bot and the hub run in different services (the layout `atr service install` sets up). Before, the bot in the worker service answered "drain and undrain run on the hub" and changed nothing. Now the bot sends the command to the hub it reports to (`[hub_report] hub_url`) at a new route, `POST /hub/command`, and shows the hub's reply; the hub applies it as its own `/drain` does (including `--cancel` and the undrain cleanup) and reloads its config. The route needs a key: `[hub] command_token_file` on the hub and `[hub_report] command_token_file` on the worker that runs the bot, two files with the same key (on one host, one file). Both are off until set. The key is sent only over `https://` or to a hub on loopback, and never logged or shown. The owner allow-list is still checked by the bot first. Every failure says what went wrong and that nothing changed (no key here, key refused, hub not set up, hub not reachable, older hub); a hub that took the request but did not answer in 20 seconds is reported as unknown, with a pointer to `/workers`. In Telegram, a message that is exactly `drain <worker>`, `drain <worker> --cancel` or `undrain <worker>` now runs that command instead of going to the assistant (Slack keeps `[slack] word_commands`). LOCKSTEP: none. A newer bot with an older hub gets "an older atr" and changes nothing; an older bot with a newer hub answers as before. Stop-gap for #447.
+
 ## v0.1.83 (2026-12-11)
 
 ### Upgrade note
