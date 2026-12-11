@@ -550,6 +550,7 @@ fn a_closed_issue_with_only_a_passed_lane_loses_its_cycle() {
             head_sha: "abc1234".into(),
             labels_sig: String::new(),
             route_reason: String::new(),
+            seen_detail: String::new(),
         };
         r.db.hub_insert_lane_if_absent(&lane).unwrap();
         // Open: the cycle stays.

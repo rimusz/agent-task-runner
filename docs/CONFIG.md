@@ -912,7 +912,7 @@ allowed_user_ids = []                   # Slack user IDs allowed to DM atr assis
 events = []                             # empty = all standard task events except opt-in cache_miss; same names & filter as [telegram] events
 prefix = "atr:"                         # prefix on Slack alerts
 daily_summary = ""                      # optional "HH:MM [TZ]" daily summary to [slack.alerts] channel (unfiltered)
-word_commands = false                   # true: a single command word in a DM or mention ("dashboard") runs that command
+word_commands = false                   # true: a command word in a DM or mention ("dashboard", "drain macbook") runs that command
 
 [slack.alerts]
 channel = ""                            # Slack channel ID (e.g. "C01234567") for atr alerts
@@ -1727,19 +1727,27 @@ is present, then removes the directory (renamed aside first, so a crash cannot
 leave a pid-less directory that still counts as held). atr also remembers dev
 servers it saw during the run, including a `setsid` process later reparented to
 pid 1, and stops those even when the lock directory is already gone. `/status`
-reports `runner_lock` (`{configured, held, stale, since, owner}`). `held` is
-true when the directory exists, its pid is alive, and its owner task is still
-`running` or `queued`. A dead pid, or an owner whose task is terminal or
-missing, is `stale` (free): that pass logs the reason, stops leftover pids from
+reports `runner_lock` (`{configured, held, stale, since, owner, foreign}`).
+`held` is true when the directory exists, its pid is alive, and its owner task
+is still `running` or `queued` (or the owner is not a task and the lock is
+under two hours old, below). A dead pid, an owner whose task is terminal, or
+an owner that is missing or not a task once the lock is two hours old, is
+`stale` (free): that pass logs the reason, stops leftover pids from
 the lock, and removes the directory. The same cleanup runs from the self-heal
 and gc ticks. A directory with no readable pid and a live owner counts as held.
-The `owner` string alone never decides a kill: when any pid in the lock is a
-live atr run's CLI or one of its descendants, the lock counts as held and is
-not reaped, whatever the owner says. atr logs that at warn and sends one
-Telegram / `[notify] command` alert (`runner_lock_live_block`,
-`ATR_ALERT_SOURCE=runner_lock`) per lock state. Every reap is logged as
-`runner lock reap` with its owner, reason, and pids. The CLI gets
-`ATR_TASK_KEY`; host lock scripts should write it as `owner`.
+atr writes `owner` as the task key when a listed pid is that run's CLI or
+one of its descendants (checked while the run is live and again when it
+ends), so a host script's fixed name or old key does not stick. An owner that
+is a different running or queued task is never rewritten. The `owner` string alone never decides a kill: a listed pid of a live
+run is never reaped. A lock whose owner is not a live or queued task, and
+whose pids are not a live run, stays while its pid is alive and `started` is
+under two hours (`runner_lock.foreign` on `/status`), then is reaped (reason
+`owner-ttl`). The
+worker logs that once per owner and time. The hub sends one Telegram message
+for that state, and a `[notify.tincan]` ping to `default_agent` when that is
+set; a worker `/status` poll that fails does not count as a new state. It is an infra alert, not a task alert, and it does not go to a task's
+`notify_agent`. Every reap is logged as `runner lock reap` with its owner,
+reason, and pids. The CLI still gets `ATR_TASK_KEY`.
 `/status` also reports `capabilities` (`ios`: `xcrun simctl help` works on
 macOS; `android`: `adb` on `PATH` or under `platform-tools` of an Android SDK,
 see [Android SDK](#android-sdk-android_home); cached for ten minutes). The
@@ -1782,10 +1790,14 @@ label = "atr:mhost"            # default atr:<name>; starts with atr:, no lane s
 local = true                  # this process; at most one local worker (a hub-only service has none)
 capabilities = ["ios", "android"]   # default both
 daytime_only = false
-window = ""                   # HH:MM-HH:MM in the display timezone; default 08:00-20:00 when daytime_only
+window = ""                   # HH:MM-HH:MM; default 08:00-20:00 when daytime_only. Zone is `timezone`, else the display timezone
+timezone = ""                 # IANA zone for `window`; empty = display_timezone
+weekends = true               # false = no new lanes on Saturday and Sunday (UTC)
+aliases = []                  # extra names for /drain, /undrain and `atr worker drain --name`
 runner_lock = false           # treat the worker's /status runner_lock.held as busy
 enabled = true
-drain = false                 # true = no new lanes, in-flight lanes finish (atr worker drain)
+drain = false                 # true = no new lanes, in-flight lanes finish
+hold = false                  # operator hold from drain; a window or weekend rule does not clear it
 
 [[worker]]
 name = "m1"

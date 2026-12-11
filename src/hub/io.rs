@@ -393,4 +393,8 @@ impl Actions for RealActions {
     fn now_hm(&self) -> (u32, u32) {
         self.cfg.display_timezone.now_local_hm()
     }
+
+    fn cancel_local(&self, key: &str) -> bool {
+        crate::hub_report::cancel_for_hub(&self.shared, key)
+    }
 }

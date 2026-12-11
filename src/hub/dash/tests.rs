@@ -182,6 +182,7 @@ fn lane(issue: i64, name: &str, worker: &str, state: &str, created: &str) -> Hub
         head_sha: String::new(),
         labels_sig: String::new(),
         route_reason: String::new(),
+        seen_detail: String::new(),
     }
 }
 

@@ -176,7 +176,11 @@ The worker re-checks at start: its own host gate, slot caps, and
 `max_heavy` keep a handed-over task `queued` (with a visible `waiting: …`)
 if the host got busy between assignment and start, instead of overloading it.
 `daytime_only` + `window` is the per-worker active time window (for example a
-laptop that only works 09:00-18:00).
+laptop that only works 11:00-19:00). `timezone` is the IANA zone that window
+is read in; empty uses the hub's `display_timezone`. `weekends = false`
+takes no new lanes on Saturday or Sunday in UTC. Neither rule clears an
+operator hold (`hold`, set by `atr worker drain` and by `/drain`). Only
+`atr worker undrain` or `/undrain` clears that hold.
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
 
@@ -188,7 +192,7 @@ altogether says its state; a worker that is up says what it lacks.
 
 | Reason | What it means |
 |---|---|
-| `disabled`, `draining`, `outside its daytime window`, `unreachable`, `GitHub auth failing`, `GitHub intake off`, `intake paused`, `runner lock held`, `host gate (load or memory)` | The worker's state. It takes nothing for now. |
+| `disabled`, `draining`, `outside its daytime window`, `weekend off`, `unreachable`, `GitHub auth failing`, `GitHub intake off`, `intake paused`, `runner lock held`, `host gate (load or memory)` | The worker's state. It takes nothing for now. `draining` is also an operator hold. `weekend off` is Saturday and Sunday in UTC. |
 | `projected load 1.10/core > 0.85`, `projected memory … MiB < … MiB`, `heavy runs full (2/2)` | Adding this task would put it over a limit ([Compute-aware placement](#compute-aware-placement)). |
 | `busy (coding)` | It runs or holds a coding task. Said for a coding issue only: a proof lane and research still go to a worker that codes. |
 | `busy (proof lane)` | It runs or holds a proof lane. Said for coding and proof issues; research runs beside it. |
@@ -535,7 +539,7 @@ On the hub the `[[repo]] label` must list only that host's own worker labels (`a
 
 Read-only, no secrets (also shown to anyone who can already read `/status`):
 
-- `runner_lock`: `{configured, held, stale, since, owner}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued`. A dead pid, or an owner task that is terminal or missing, is `stale` (free). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
+- `runner_lock`: `{configured, held, stale, since, owner, foreign}` from `[host] runner_lock_path` (a mkdir lock dir with `owner`, `pid`, `started`, and optional `task_pid`, `metro_pids`, `metro_port` files). `held` = the dir exists, its pid is alive, and its owner task is still `running` or `queued` (or the owner is not a task yet and `started` is under two hours). A dead pid, an owner task that is terminal, or a non-task owner older than two hours is `stale` (free). The worker writes `owner` as the task key when a listed pid is that run. `foreign` is true while a live pid is held by an owner that is not a live task; the hub sends one Telegram message per such state (and pings `[notify.tincan] default_agent` when set). Reading `/status` (and the self-heal / gc ticks) stops leftover pids from a stale lock and removes the directory. A lock dir with no readable pid and a live owner counts as held. An empty path stays unconfigured.
 - `host.compute`, `host.heavy`, `host.limits`: live compute for placement (above).
 - `groups.failing[].why`: for a `failed`, `needs_attention` or `cancelled` task, the first line of its result (else its last run's outcome). Not new, but the hub now reads it: `tasks[]` rows carry no reason, so a failed lane and its end-wake said only `needs_attention` (#299). - `tasks[].undelivered`: on a `waiting` or `done` task that is not a `pr` or `branch` task, what its last turn left in its worktree (`3 uncommitted files`, `1 unpushed commit`, or both). Recorded once when the turn ends, so reading `/status` runs no git; absent when the tree is clean or the task has none. With `tasks[].pr_url` and `tasks[].check_only` it is what the coding-lane rule in [Outcomes](#outcomes) reads (#299).
 - `tasks[].verdict`, `tasks[].verdict_line` (#362): on a `waiting` or `done` proof/test lane only, the word of the last `VERDICT:` line of its result (`PASS`, `FAIL`, `FLAKY`, `NOT PROVEN`) and that line without markdown (at most 200 characters); both null when it wrote none. A task's `finish` report carries the same word as `verdict` (`none` for no line), and the hub's `hub: worker report` log line shows it; the lane's outcome still comes from `/status`.

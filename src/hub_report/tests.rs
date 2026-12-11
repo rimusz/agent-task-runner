@@ -1434,6 +1434,144 @@ github = "example/other-repo"
     assert!(held().is_empty(), "{:?}", held());
 }
 
+/// `/drain m1 --cancel`: the hub keeps asking until the worker acks or
+/// reports the task over. The request is in the state db, so a restarted
+/// hub (another `Shared` on the same db) still asks.
+#[test]
+fn the_hub_repeats_a_cancel_until_the_worker_acks_it_or_the_task_ends() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let report = |cancelled: &[&str], events: Vec<TaskEvent>| Report {
+        worker: "m1".into(),
+        interval_secs: 30,
+        cancelled: cancelled.iter().map(|s| s.to_string()).collect(),
+        events,
+        ..Report::default()
+    };
+    // Nothing asked: an empty list.
+    assert_eq!(receive(&hub, report(&[], vec![])).body["cancel"], json!([]));
+    queue_worker_cancels(
+        &hub.db,
+        "m1",
+        &["app-1".into(), "app-2".into(), " ".into(), "app-1".into()],
+    );
+    // A queued key is not in `running`; it is listed anyway, every time.
+    for _ in 0..2 {
+        assert_eq!(
+            receive(&hub, report(&[], vec![])).body["cancel"],
+            json!(["app-1", "app-2"])
+        );
+    }
+    // Only for that worker.
+    let other = Report {
+        worker: "mhost".into(),
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, other).body["cancel"], json!([]));
+    // The hub restarts: the request is still there.
+    let cfg = hub.config.read().unwrap().clone();
+    let restarted = Shared::from_config(hub.config_path.clone(), cfg).unwrap();
+    assert_eq!(
+        pending_worker_cancels(&restarted.db, "m1"),
+        vec!["app-1", "app-2"]
+    );
+    // An ack drops app-1 before the reply is built; a fail event drops app-2.
+    let fail = TaskEvent {
+        kind: "fail".into(),
+        task: "app-2".into(),
+        ..TaskEvent::default()
+    };
+    assert_eq!(
+        receive(&restarted, report(&["app-1"], vec![fail])).body["cancel"],
+        json!([])
+    );
+    assert!(pending_worker_cancels(&hub.db, "m1").is_empty());
+}
+
+/// The worker side: a queued task is cancelled and acked, an unknown or
+/// finished task is acked without a change, and the acks ride the next
+/// report until one is delivered.
+#[test]
+fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    s.db.upsert_task("app-q", "nixer-app", Some(7)).unwrap();
+    s.db.upsert_task("app-done", "nixer-app", Some(8)).unwrap();
+    s.db.set_status("app-done", "done").unwrap();
+    assert_eq!(s.db.get_task("app-q").unwrap().unwrap().status, "queued");
+
+    let acked = apply_hub_cancel(&s, &json!({"cancel": ["app-q", "app-done", "nope", ""]}));
+    assert_eq!(acked, vec!["app-q", "app-done", "nope"]);
+    assert_eq!(s.db.get_task("app-q").unwrap().unwrap().status, "failed");
+    assert_eq!(
+        s.db.get_task("app-done").unwrap().unwrap().status,
+        "done",
+        "a task that ended meanwhile keeps its result"
+    );
+    assert!(apply_hub_cancel(&s, &json!({"ok": true})).is_empty());
+
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    let first = rep.step(&s, &cfg, &tgt).unwrap();
+    assert!(first.cancelled.is_empty());
+    rep.settle(&s, 0, &Ok(json!({"ok": true, "cancel": ["app-q"]})));
+    // The ack is on the next report; a failed delivery keeps it.
+    rep.last_ok = Some(Instant::now() - Duration::from_secs(31));
+    let r = rep.step(&s, &cfg, &tgt).unwrap();
+    assert_eq!(r.cancelled, vec!["app-q"]);
+    rep.settle(&s, 0, &Err(anyhow::anyhow!("connection refused")));
+    rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
+    let r = rep.step(&s, &cfg, &tgt).unwrap();
+    assert_eq!(r.cancelled, vec!["app-q"]);
+    rep.settle(&s, 0, &Ok(json!({"ok": true, "cancel": []})));
+    rep.last_ok = Some(Instant::now() - Duration::from_secs(31));
+    assert!(rep.step(&s, &cfg, &tgt).unwrap().cancelled.is_empty());
+    // The serialized report leaves the field out when there is nothing to ack.
+    assert!(serde_json::to_value(&first)
+        .unwrap()
+        .get("cancelled")
+        .is_none());
+}
+
+/// A late heartbeat is no fault on a worker's weekend off or outside its
+/// window, read in the worker's own `timezone`.
+#[test]
+fn a_late_heartbeat_follows_the_workers_weekend_and_timezone() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(
+        d.path(),
+        "[hub]\nenabled = true\n[[worker]]\nname = \"laptop\"\nstatus_url = \"http://127.0.0.1:1/status\"\ndaytime_only = true\nwindow = \"11:00-19:00\"\ntimezone = \"Europe/Vilnius\"\nweekends = false\n",
+    );
+    let cfg = hub.config.read().unwrap().clone();
+    let at = |at: &str| {
+        hub.db
+            .hub_record_heartbeat(&HubHeartbeat {
+                worker: "laptop".into(),
+                at: at.into(),
+                interval_secs: 30,
+                ..HubHeartbeat::default()
+            })
+            .unwrap();
+    };
+    let ts = |s: &str| -> Timestamp { s.parse().unwrap() };
+    // Saturday 14:20 in Vilnius: inside the window, but a weekend off.
+    at("2026-12-12T12:00:00Z");
+    let f = doctor_findings(&cfg, &hub.db, ts("2026-12-12T12:20:00Z"));
+    assert!(f[0].1 && f[0].2.contains("weekend off"), "{f:?}");
+    // Thursday 10:20 in Vilnius (08:20 UTC): before the window.
+    at("2026-12-10T08:00:00Z");
+    let f = doctor_findings(&cfg, &hub.db, ts("2026-12-10T08:20:00Z"));
+    assert!(
+        f[0].1 && f[0].2.contains("outside its daytime window"),
+        "{f:?}"
+    );
+    // Thursday 12:20 in Vilnius: inside the window, so late is a fault.
+    at("2026-12-10T10:00:00Z");
+    let f = doctor_findings(&cfg, &hub.db, ts("2026-12-10T10:20:00Z"));
+    assert!(!f[0].1 && f[0].2.contains("LATE"), "{f:?}");
+}
+
 /// #418: one worker at a time holds the upgrade slot; it is given back when
 /// the worker stops asking or reports the version it asked for, and ends by
 /// itself when the worker goes quiet.
