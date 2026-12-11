@@ -3202,7 +3202,7 @@ fn hub_check(
             Some("fix [hub.allowed_workers]: keys are a [[repo]] name, its GitHub slug, or coding/proof/research/review; values are [[worker]] names".into()),
         );
     }
-    let hm = cfg.display_timezone.now_local_hm();
+    let now = jiff::Timestamp::now();
     for w in cfg.workers.iter().filter(|w| w.enabled) {
         let name = format!("hub worker {}", w.name);
         if w.local {
@@ -3261,13 +3261,22 @@ fn hub_check(
                 hub_worker_slots_check(checks, &w.name, &st);
                 hub_worker_version_check(checks, &w.name, &st, crate::VERSION);
             }
-            Err(e) if w.daytime_only && !w.in_window(hm) => push(
-                checks,
-                &name,
-                Status::Warn,
-                format!("unreachable outside its daytime window ({e:#})"),
-                None,
-            ),
+            Err(e)
+                if w.weekend_off(now)
+                    || (w.daytime_only && !w.in_window(w.zone_hm(now, &cfg.display_timezone))) =>
+            {
+                push(
+                    checks,
+                    &name,
+                    Status::Warn,
+                    if w.weekend_off(now) {
+                        format!("unreachable on its weekend off ({e:#})")
+                    } else {
+                        format!("unreachable outside its daytime window ({e:#})")
+                    },
+                    None,
+                )
+            }
             Err(e) => push(
                 checks,
                 &name,

@@ -150,7 +150,7 @@ pub(super) fn fetch_remote_workers(cfg: &Config) -> Vec<RemoteHostStatus> {
             .iter()
             .map(|w| {
                 let name = w.name.clone();
-                let draining = w.drain;
+                let draining = w.held();
                 let url = w.status_url.clone();
                 scope.spawn(move || RemoteHostStatus {
                     name,

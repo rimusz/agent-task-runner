@@ -24,8 +24,8 @@ pub(crate) use policy::is_proof_key;
 pub use policy::{
     cycle_age, decide, is_fail_outcome, lane_outcome, lane_outcome_any, lane_outcome_kind,
     lane_outcome_since, parse_proof_lane_key, pick_other, proof_lane_sha_token, verdict, view_for,
-    wake_message, watch_gap, Avail, Decision, LaneGap, LaneOutcome, Pick, ProofLaneKey, WorkerView,
-    NOTHING_DELIVERED,
+    view_for_at, wake_message, watch_gap, Avail, Decision, LaneGap, LaneOutcome, Pick,
+    ProofLaneKey, WorkerView, NOTHING_DELIVERED,
 };
 use policy::{
     issue_should_seed, lane_name, observed_terminal_fail, repo_names_match, status_repo_names,
@@ -159,6 +159,13 @@ pub trait Actions {
     fn wake(&self, agent: &str, message: &str, urgent: bool) -> Result<()>;
     /// (hour, minute) now in the display timezone.
     fn now_hm(&self) -> (u32, u32);
+    /// The time now, for a worker's own `timezone` and `weekends = false`.
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
+    /// Stop a task on this (the hub's own) worker for `/drain --cancel`.
+    /// True when nothing is left to do.
+    fn cancel_local(&self, key: &str) -> bool;
 }
 
 pub struct Env<'a> {
@@ -229,6 +236,26 @@ fn short_sha(sha: &str) -> &str {
 type WakeRecord = (String, String, i64);
 type Statuses = HashMap<String, Option<Value>>;
 
+/// Track one worker's foreign runner lock state in hub meta and return the
+/// alert text when that state is new. `status` is `None` when the poll
+/// failed: nothing changes then (#431).
+fn foreign_lock_update(db: &Db, worker: &str, status: Option<&Value>) -> Option<String> {
+    let status = status?;
+    let key = format!("runner_lock_foreign:{worker}");
+    let prev = db.meta_get(&key).ok().flatten().filter(|s| !s.is_empty());
+    match crate::runnerlock::foreign_sig(status) {
+        Some(sig) if prev.as_deref() != Some(sig.as_str()) => {
+            let _ = db.meta_set(&key, &sig);
+            Some(crate::runnerlock::foreign_alert(worker, &sig))
+        }
+        None if prev.is_some() => {
+            let _ = db.meta_set(&key, "");
+            None
+        }
+        _ => None,
+    }
+}
+
 impl Hub<'_> {
     fn workers(&self) -> Vec<&WorkerEntry> {
         self.cfg.workers.iter().filter(|w| w.enabled).collect()
@@ -253,16 +280,23 @@ impl Hub<'_> {
 
     fn views(&self, statuses: &Statuses) -> Result<(Vec<&WorkerEntry>, Vec<WorkerView>)> {
         let active = self.db.hub_active_lanes()?;
-        let hm = self.env.act.now_hm();
+        let now = self.env.act.now();
+        let display_hm = self.env.act.now_hm();
+        let tz = &self.cfg.display_timezone;
         let ws = self.workers();
         let views = ws
             .iter()
             .map(|w| {
-                view_for(
+                view_for_at(
                     w,
                     statuses.get(&w.name).and_then(|s| s.as_ref()),
                     &active,
-                    hm,
+                    if w.timezone.is_empty() {
+                        display_hm
+                    } else {
+                        w.zone_hm(now, tz)
+                    },
+                    Some(now),
                 )
             })
             .collect();
@@ -1726,7 +1760,30 @@ impl Hub<'_> {
                 tracing::warn!(%repo, issue, "hub wake failed: {e:#}");
             }
         }
+        self.note_foreign_locks(&statuses);
         Ok(())
+    }
+
+    /// One Telegram line per worker lock state (`owner|since`). Cleared when
+    /// `/status` answers and no longer says `runner_lock.foreign`; a failed
+    /// poll keeps the stored state, so the next good poll of the same lock
+    /// does not alert again. Goes to `[notify.tincan] default_agent` when
+    /// that is set, never to a task's `notify_agent`. The worker does not
+    /// send this.
+    fn note_foreign_locks(&self, statuses: &Statuses) {
+        for (name, st) in statuses {
+            let Some(msg) = foreign_lock_update(self.db, name, st.as_ref()) else {
+                continue;
+            };
+            tracing::warn!(worker = %name, "{msg}");
+            crate::notify::notify(&self.cfg.telegram, &msg);
+            let agent = self.cfg.notify.tincan.default_agent.trim();
+            if self.cfg.notify.tincan.enabled && !agent.is_empty() {
+                if let Err(e) = crate::tincan::send_message(self.cfg, agent, &msg, false) {
+                    tracing::warn!("runner lock alert: {e:#}");
+                }
+            }
+        }
     }
 
     /// Record proof lanes that are on a worker but were not claimed here.
@@ -2042,6 +2099,7 @@ impl Hub<'_> {
                 if let Some(k) = key {
                     lane.task_key = k;
                 }
+                self.stop_drained_run(&lane, &o);
                 match self.ack_deadline(&lane, &o) {
                     Some((FailKind::AckTimeout, why)) => {
                         // Before a move: the worker may already hold this
@@ -2167,6 +2225,78 @@ impl Hub<'_> {
         Ok(())
     }
 
+    /// Store a lane moved to `lane.worker` after its labels were edited. A
+    /// write the db skips (an owner's mark changed since the read) puts the
+    /// labels back, and the caller records no move.
+    fn commit_move(&self, lane: &HubLane, prev_label: &str) -> Result<bool> {
+        if self.db.hub_update_lane_checked(lane)? {
+            return Ok(true);
+        }
+        tracing::info!(
+            repo = %lane.repo,
+            issue = lane.issue,
+            lane = %lane_name(lane),
+            "hub: move not stored (its reassign mark changed meanwhile); labels put back"
+        );
+        if let Err(e) = self.edit_labels_if_any(
+            &lane.repo,
+            lane.issue,
+            &[prev_label.to_string()],
+            std::slice::from_ref(&lane.label),
+        ) {
+            tracing::warn!(repo = %lane.repo, issue = lane.issue, "hub: labels not put back: {e:#}");
+        }
+        Ok(false)
+    }
+
+    /// The owner reassign mark the stored row of this lane carries now.
+    fn stored_mark(&self, lane: &HubLane) -> Result<Option<&'static str>> {
+        Ok(self
+            .db
+            .hub_lanes_for(&lane.repo, lane.issue)?
+            .iter()
+            .find(|l| l.lane == lane.lane)
+            .and_then(|l| crate::db::reassign_mark(&l.detail)))
+    }
+
+    /// `/drain <worker> --cancel` marked this lane for a move. A run of it on
+    /// that held worker, also one that started after the command (the move
+    /// may wait for a free worker), is stopped: the hub's own worker cancels
+    /// it now, a remote one gets it on its report replies until it acks.
+    /// Only that mark stops a run (not `/hub reassign`, not a plain drain),
+    /// and only while a fresh read still shows it (an `/undrain` clears it).
+    fn stop_drained_run(&self, lane: &HubLane, o: &LaneOutcome) {
+        if lane.detail != crate::db::HUB_DRAIN_CANCEL_MARK
+            || lane.task_key.is_empty()
+            || !matches!(o, LaneOutcome::Pending)
+        {
+            return;
+        }
+        match self.stored_mark(lane) {
+            Ok(Some(m)) if m == crate::db::HUB_DRAIN_CANCEL_MARK => {}
+            _ => return,
+        }
+        let Some(w) = self
+            .cfg
+            .workers
+            .iter()
+            .find(|w| w.name == lane.worker && w.held())
+        else {
+            return;
+        };
+        if w.local {
+            if !self.env.act.cancel_local(&lane.task_key) {
+                tracing::warn!(task = %lane.task_key, "hub: drained run not stopped; it may keep running there");
+            }
+        } else {
+            crate::hub_report::queue_worker_cancels(
+                self.db,
+                &w.name,
+                std::slice::from_ref(&lane.task_key),
+            );
+        }
+    }
+
     /// A hub-claimed lane must show a task (the ack) within `[hub] ack_timeout`;
     /// otherwise it times out so it is reassigned or released. `created` is the
     /// claim time (reset on a move).
@@ -2174,13 +2304,18 @@ impl Hub<'_> {
         if !matches!(o, LaneOutcome::Pending) || lane.intake.is_empty() {
             return None;
         }
-        let remote = self
-            .cfg
-            .workers
-            .iter()
-            .find(|w| w.name == lane.worker)
-            .is_some_and(|w| !w.local);
-        if lane.detail == crate::db::HUB_REASSIGN_MARK && remote {
+        // A local worker's run is only left behind by a move when the owner
+        // also stopped it: `/drain <worker> --cancel` cancels its runs.
+        // `/hub reassign` alone (or with a plain drain) waits for the fail.
+        let mark = crate::db::reassign_mark(&lane.detail);
+        let movable = mark == Some(crate::db::HUB_DRAIN_CANCEL_MARK)
+            || self
+                .cfg
+                .workers
+                .iter()
+                .find(|w| w.name == lane.worker)
+                .is_some_and(|w| !w.local);
+        if mark.is_some() && movable {
             return Some((
                 FailKind::ReassignRequested,
                 "reassign requested by the owner".into(),
@@ -2223,6 +2358,18 @@ impl Hub<'_> {
         if self.drop_if_closed(&lane.repo, lane.issue)? {
             return Ok(());
         }
+        // An owner's reassign mark came (`/drain --cancel`, `/hub reassign`)
+        // or went (`/undrain`) after this pass read the lane: leave it to the
+        // next pass, before any retry, label edit or event.
+        if crate::db::reassign_mark(&lane.seen_detail) != self.stored_mark(&lane)? {
+            tracing::info!(
+                repo = %lane.repo,
+                issue = lane.issue,
+                lane = %lane_name(&lane),
+                "hub: reassign mark changed during this pass; left for the next one"
+            );
+            return Ok(());
+        }
         let observed = lane.intake.is_empty();
         if fail_kind == FailKind::AckTimeout {
             let prev_worker = lane.worker.clone();
@@ -2252,7 +2399,9 @@ impl Hub<'_> {
                             if !route_reason.is_empty() {
                                 lane.route_reason = route_reason;
                             }
-                            self.db.hub_update_lane(&lane)?;
+                            if !self.commit_move(&lane, &prev_label)? {
+                                return Ok(());
+                            }
                             self.update_sig_after_move(
                                 &lane.repo,
                                 lane.issue,
@@ -2296,6 +2445,17 @@ impl Hub<'_> {
                     }
                 }
             }
+            lane.state = "failed".into();
+            lane.detail = if lane.tries > 0 {
+                format!("released after move: {why}")
+            } else {
+                format!("released: {why}")
+            };
+            // The row first: a write skipped because an owner's mark changed
+            // meanwhile leaves the label where it is.
+            if !self.db.hub_update_lane_checked(&lane)? {
+                return Ok(());
+            }
             if !observed && !prev_label.is_empty() {
                 if let Err(e) = self.edit_labels_if_any(
                     &lane.repo,
@@ -2311,13 +2471,6 @@ impl Hub<'_> {
                 }
                 let _ = self.update_sig_after_move(&lane.repo, lane.issue, &prev_label, "");
             }
-            lane.state = "failed".into();
-            lane.detail = if lane.tries > 0 {
-                format!("released after move: {why}")
-            } else {
-                format!("released: {why}")
-            };
-            self.db.hub_update_lane(&lane)?;
             let _ = self.db.hub_record_event(
                 &lane.repo,
                 lane.issue,
@@ -2334,8 +2487,16 @@ impl Hub<'_> {
             .iter()
             .find(|w| w.name == lane.worker)
             .is_some_and(|w| w.local);
-        if !observed && self.cfg.hub.retry_once && lane.tries == 0 {
-            if local && !lane.task_key.is_empty() {
+        // The owner asked to move this lane (`/hub reassign`, `/drain --cancel`):
+        // move it whatever the automatic-retry budget says, never retry it here.
+        // A plain drain or hold is not such a request: in-flight lanes finish
+        // there, with the usual retry (#429).
+        let requested = !observed
+            && (fail_kind == FailKind::ReassignRequested
+                || crate::db::reassign_mark(&lane.detail).is_some());
+        let budget = self.cfg.hub.retry_once && lane.tries == 0;
+        if !observed && (budget || requested) {
+            if local && !requested && !lane.task_key.is_empty() {
                 match self.env.act.retry_local(&lane.task_key) {
                     Ok(()) => {
                         lane.tries = 1;
@@ -2345,7 +2506,7 @@ impl Hub<'_> {
                     }
                     Err(e) => tracing::warn!(task = %lane.task_key, "hub retry failed: {e:#}"),
                 }
-            } else if !local {
+            } else if !local || requested {
                 if let Some((to, to_label, route_reason)) = self.move_target(&lane, statuses)? {
                     let prev_worker = lane.worker.clone();
                     let prev_label = lane.label.clone();
@@ -2364,14 +2525,16 @@ impl Hub<'_> {
                             if !route_reason.is_empty() {
                                 lane.route_reason = route_reason;
                             }
-                            self.db.hub_update_lane(&lane)?;
+                            if !self.commit_move(&lane, &prev_label)? {
+                                return Ok(());
+                            }
                             self.update_sig_after_move(
                                 &lane.repo,
                                 lane.issue,
                                 &prev_label,
                                 &lane.label,
                             )?;
-                            let kind = if fail_kind == FailKind::ReassignRequested {
+                            let kind = if requested {
                                 "lane_reassigned"
                             } else {
                                 "lane_moved"
@@ -2389,6 +2552,23 @@ impl Hub<'_> {
                     }
                 }
             }
+        }
+        if requested {
+            // No worker may take it now (busy, off hours, not allowed). The
+            // owner's move stands: keep the lane assigned with its mark and
+            // try again on the next pass. No end-wake: nothing has ended.
+            tracing::info!(
+                repo = %lane.repo,
+                issue = lane.issue,
+                lane = %lane_name(&lane),
+                worker = %lane.worker,
+                "hub: reassign requested, no other worker can take the lane yet; trying again next pass"
+            );
+            lane.state = "assigned".into();
+            if crate::db::reassign_mark(&lane.detail).is_none() {
+                lane.detail = crate::db::HUB_REASSIGN_MARK.into();
+            }
+            return self.db.hub_update_lane(&lane);
         }
         lane.state = "failed".into();
         lane.detail = if observed {

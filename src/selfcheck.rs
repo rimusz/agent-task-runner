@@ -455,7 +455,10 @@ fn check_assignment(cx: &mut Ctx) -> Result<()> {
         return Ok(());
     }
     for mut lane in cx.shared.db.hub_active_lanes()? {
-        if lane.intake.is_empty() || !lane.task_key.is_empty() || lane.detail == HUB_REASSIGN_MARK {
+        if lane.intake.is_empty()
+            || !lane.task_key.is_empty()
+            || crate::db::reassign_mark(&lane.detail).is_some()
+        {
             continue;
         }
         if !older_than(&lane.created, cx.cfg.selfcheck.assign_after) {

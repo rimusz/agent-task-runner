@@ -85,14 +85,11 @@ pub(super) fn cycles(shared: &Shared, chat: i64) -> Outgoing {
     }
 }
 
-fn known_worker(shared: &Shared, name: &str) -> bool {
-    shared
-        .config
-        .read()
-        .unwrap()
-        .workers
-        .iter()
-        .any(|w| w.name == name)
+fn known_worker(shared: &Shared, name: &str) -> Option<String> {
+    let cfg = shared.config.read().unwrap();
+    crate::hub_config::find_worker(&cfg.workers, name)
+        .ok()
+        .map(|w| w.name.clone())
 }
 
 pub(super) fn handle_worker<'a>(
@@ -131,9 +128,9 @@ pub(super) fn handle_worker<'a>(
             )
         }
         "drain" | "undrain" | "remove" => {
-            if !known_worker(shared, &name) {
+            let Some(name) = known_worker(shared, &name) else {
                 return text(chat, format!("unknown worker {name}"));
-            }
+            };
             match sub {
                 "drain" => (
                     HubAction::Drain(name.clone()),
@@ -201,6 +198,145 @@ pub(super) fn handle_hub<'a>(
     }
 }
 
+fn require_hub(shared: &Shared, chat: i64) -> Option<Outgoing> {
+    if !shared.role().runs_hub() {
+        return Some(text(chat, "drain and undrain run on the hub".into()));
+    }
+    if !shared.config.read().unwrap().hub.enabled {
+        return Some(text(
+            chat,
+            "this host is not a hub ([hub] enabled is off)".into(),
+        ));
+    }
+    None
+}
+
+/// `/drain <worker> [--cancel]` and `/undrain <worker]`. No Confirm card:
+/// the reply is the result. Owner chats only (the caller already checked).
+pub(super) fn drain_word<'a>(
+    shared: &Shared,
+    chat: i64,
+    drain: bool,
+    parts: &mut impl Iterator<Item = &'a str>,
+) -> Outgoing {
+    if let Some(out) = require_hub(shared, chat) {
+        return out;
+    }
+    let name = parts.next().unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return text(
+            chat,
+            if drain {
+                "usage: /drain <worker> [--cancel]".into()
+            } else {
+                "usage: /undrain <worker>".into()
+            },
+        );
+    }
+    let mut cancel = false;
+    for p in parts.by_ref() {
+        if drain && p == "--cancel" {
+            cancel = true;
+        } else {
+            return text(chat, format!("unexpected {p:?}"));
+        }
+    }
+    text(chat, apply_drain(shared, &name, drain, cancel))
+}
+
+fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {
+    let msg = match crate::worker_cmd::set_drain(&shared.config_path, name, drain) {
+        Ok(m) if cancel => m.replace(
+            "in-flight lanes finish",
+            "in-flight lanes are cancelled and moved",
+        ),
+        Ok(m) => m,
+        Err(e) => return format!("failed: {e:#}"),
+    };
+    let msg = match shared.reload() {
+        Ok(_) => msg,
+        Err(e) => format!("{msg}(reload: {e:#})"),
+    };
+    let wname = {
+        let cfg = shared.config.read().unwrap();
+        match crate::hub_config::find_worker(&cfg.workers, name) {
+            Ok(w) => w.name.clone(),
+            Err(_) => return msg,
+        }
+    };
+    let mine: Vec<crate::db::HubLane> = shared
+        .db
+        .hub_active_lanes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.worker == wname && l.state == "assigned")
+        .collect();
+    let mut out = msg;
+    if mine.is_empty() {
+        out.push_str("in flight: none\n");
+    } else {
+        out.push_str("in flight:\n");
+        for l in &mine {
+            let lane = if l.lane.is_empty() {
+                "whole"
+            } else {
+                l.lane.as_str()
+            };
+            let task = if l.task_key.is_empty() {
+                "not started"
+            } else {
+                l.task_key.as_str()
+            };
+            out.push_str(&format!("- {}#{} {lane} {task}\n", l.repo, l.issue));
+        }
+    }
+    if !drain {
+        // Back in service: lanes a `--cancel` left waiting for a free worker
+        // stay here and follow the usual retry.
+        let cfg = shared.config.read().unwrap().clone();
+        out.push_str(&crate::worker_cmd::undrain_cleanup(
+            &cfg, &shared.db, &wname,
+        ));
+        return out;
+    }
+    if !cancel {
+        out.push_str("those finish unless you pass --cancel\n");
+        return out;
+    }
+    let keys: Vec<String> = mine
+        .iter()
+        .filter(|l| !l.task_key.is_empty())
+        .map(|l| l.task_key.clone())
+        .collect();
+    let local = shared
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .find(|w| w.name == wname)
+        .is_some_and(|w| w.local);
+    // Mark first: the next outcome pass then moves each lane, started or
+    // not, whatever its retry budget, when the cancelled run shows up.
+    if let Err(e) = shared.db.hub_mark_reassign_worker(&wname) {
+        out.push_str(&format!("reassign: {e:#}\n"));
+    }
+    if local {
+        for k in &keys {
+            if !crate::hub_report::cancel_for_hub(shared, k) {
+                out.push_str(&format!("cancel {k}: failed (see the log)\n"));
+            }
+        }
+    } else if !keys.is_empty() {
+        crate::hub_report::queue_worker_cancels(&shared.db, &wname, &keys);
+    }
+    shared.hub_link.push();
+    out.push_str(
+        "cancel requested. The hub moves a lane when another worker may take that repo.\n",
+    );
+    out
+}
+
 /// Run a confirmed action. Returns the reply text.
 pub(super) fn apply(shared: &Shared, action: HubAction) -> String {
     let path = &shared.config_path;
@@ -224,7 +360,9 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> String {
         }),
         HubAction::Drain(n) => apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, true)),
         HubAction::Undrain(n) => {
-            apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, false))
+            let msg = apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, false));
+            let cfg = shared.config.read().unwrap().clone();
+            msg + &crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, &n)
         }
         HubAction::Remove(n) => apply_edit(shared, || crate::worker_cmd::remove(path, &n)),
         HubAction::Reassign { repo, issue } => match shared.db.hub_request_reassign(&repo, issue) {

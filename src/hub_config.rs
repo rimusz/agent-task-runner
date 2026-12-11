@@ -388,6 +388,20 @@ pub struct RawWorker {
     /// Take no new lanes, but keep polling `/status` so in-flight lanes finish.
     #[serde(default)]
     pub drain: bool,
+    /// Operator hold. Same as `drain` for placement, and a daytime window or
+    /// weekend rule does not clear it. Only `atr worker undrain` (or the chat
+    /// command) does.
+    #[serde(default)]
+    pub hold: bool,
+    /// Other names for this worker (`macbook` for the laptop). Unique.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// IANA zone for `window`. Empty = the hub's `display_timezone`.
+    #[serde(default)]
+    pub timezone: String,
+    /// When false, Saturday and Sunday in UTC take no new lanes.
+    #[serde(default = "default_true")]
+    pub weekends: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -658,6 +672,13 @@ pub struct WorkerEntry {
     pub enabled: bool,
     /// Drained: no new lanes; in-flight lanes are still followed.
     pub drain: bool,
+    /// Operator hold. Not cleared by the daytime window or the weekend rule.
+    pub hold: bool,
+    pub aliases: Vec<String>,
+    /// IANA name. Empty = the hub display timezone.
+    pub timezone: String,
+    /// False: no new lanes on Saturday or Sunday (UTC).
+    pub weekends: bool,
 }
 
 impl WorkerEntry {
@@ -676,8 +697,39 @@ impl WorkerEntry {
         self.capabilities.iter().any(|c| c == lane)
     }
 
+    /// True when `drain` or the operator `hold` is set. A window does not
+    /// clear a hold.
+    pub fn held(&self) -> bool {
+        self.drain || self.hold
+    }
+
+    /// Hour and minute of `now` in this worker's zone, or the hub display
+    /// zone when `timezone` is empty.
+    pub fn zone_hm(&self, now: jiff::Timestamp, display: &crate::tz::DisplayTz) -> (u32, u32) {
+        if self.timezone.is_empty() {
+            return display.hm(now);
+        }
+        match crate::tz::DisplayTz::parse(&self.timezone) {
+            Ok(tz) => tz.hm(now),
+            Err(_) => display.hm(now),
+        }
+    }
+
+    /// Saturday and Sunday in UTC, when `weekends` is false.
+    pub fn weekend_off(&self, now: jiff::Timestamp) -> bool {
+        if self.weekends {
+            return false;
+        }
+        let day = now.to_zoned_datetime(jiff::tz::TimeZone::UTC).weekday();
+        matches!(
+            day,
+            jiff::civil::Weekday::Saturday | jiff::civil::Weekday::Sunday
+        )
+    }
+
     /// False outside the window of a `daytime_only` worker. `hm` is the
-    /// current (hour, minute) in the display timezone.
+    /// current (hour, minute) in the worker's zone (the display timezone
+    /// when `timezone` is empty).
     pub fn in_window(&self, hm: (u32, u32)) -> bool {
         if !self.daytime_only {
             return true;
@@ -691,6 +743,25 @@ impl WorkerEntry {
         } else {
             now >= start || now < end
         }
+    }
+}
+
+/// The worker `name` names, by its `name` or one alias. Case does not matter.
+pub fn find_worker<'a>(workers: &'a [WorkerEntry], name: &str) -> Result<&'a WorkerEntry> {
+    let n = name.trim();
+    if n.is_empty() {
+        bail!("worker name is empty");
+    }
+    let hits: Vec<_> = workers
+        .iter()
+        .filter(|w| {
+            w.name.eq_ignore_ascii_case(n) || w.aliases.iter().any(|a| a.eq_ignore_ascii_case(n))
+        })
+        .collect();
+    match hits.as_slice() {
+        [w] => Ok(*w),
+        [] => bail!("unknown worker {n}"),
+        _ => bail!("{n} matches more than one worker"),
     }
 }
 
@@ -1120,6 +1191,50 @@ pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerE
         if caps.is_empty() {
             caps = LANES.iter().map(|s| s.to_string()).collect();
         }
+        let mut aliases = Vec::new();
+        for a in &w.aliases {
+            let a = a.trim().to_string();
+            if a.is_empty() {
+                continue;
+            }
+            if !crate::config::valid_repo_name(&a) {
+                bail!("[[worker]] {name}: alias {a:?} must be letters, digits, '-' or '_'");
+            }
+            if a.eq_ignore_ascii_case(&name) {
+                bail!("[[worker]] {name}: alias {a:?} is the worker's own name");
+            }
+            if aliases.iter().any(|e: &String| e.eq_ignore_ascii_case(&a)) {
+                bail!("[[worker]] {name}: duplicate alias {a}");
+            }
+            if let Some(o) = out.iter().find(|o| {
+                o.name.eq_ignore_ascii_case(&a)
+                    || o.aliases.iter().any(|e| e.eq_ignore_ascii_case(&a))
+            }) {
+                bail!(
+                    "[[worker]] {name}: alias {a} is already used by worker {}",
+                    o.name
+                );
+            }
+            aliases.push(a);
+        }
+        for o in &out {
+            if aliases.iter().any(|a| a.eq_ignore_ascii_case(&o.name)) {
+                bail!(
+                    "[[worker]] {name}: alias {} is the name of worker {}",
+                    aliases
+                        .iter()
+                        .find(|a| a.eq_ignore_ascii_case(&o.name))
+                        .map(|s| s.as_str())
+                        .unwrap_or(""),
+                    o.name
+                );
+            }
+        }
+        let timezone = w.timezone.trim().to_string();
+        if !timezone.is_empty() {
+            crate::tz::DisplayTz::parse(&timezone)
+                .with_context(|| format!("[[worker]] {name} timezone"))?;
+        }
         let window_raw = w.window.trim().to_string();
         let window = if window_raw.is_empty() {
             if w.daytime_only {
@@ -1148,7 +1263,35 @@ pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerE
             runner_lock: w.runner_lock,
             enabled: w.enabled,
             drain: w.drain,
+            hold: w.hold,
+            aliases,
+            timezone,
+            weekends: w.weekends,
         });
+    }
+    for w in &out {
+        for a in &w.aliases {
+            if let Some(o) = out
+                .iter()
+                .find(|o| o.name != w.name && o.name.eq_ignore_ascii_case(a))
+            {
+                bail!(
+                    "[[worker]] {}: alias {a} is the name of worker {}",
+                    w.name,
+                    o.name
+                );
+            }
+            if let Some(o) = out
+                .iter()
+                .find(|o| o.name != w.name && o.aliases.iter().any(|e| e.eq_ignore_ascii_case(a)))
+            {
+                bail!(
+                    "[[worker]] {}: alias {a} is already used by worker {}",
+                    w.name,
+                    o.name
+                );
+            }
+        }
     }
     if hub.enabled {
         let active: Vec<&WorkerEntry> = out.iter().filter(|w| w.enabled).collect();
@@ -1353,6 +1496,11 @@ daytime_only = true
         assert!(
             bad("[[worker]]\nname = \"a\"\ndaytime_only = true\nwindow = \"9-5\"\n")
                 .contains("window")
+        );
+        assert!(bad("[[worker]]\nname = \"a\"\ntimezone = \"Not/AZone\"\n").contains("timezone"));
+        assert!(
+            bad("[[worker]]\nname = \"a\"\naliases = [\"b\"]\n[[worker]]\nname = \"b\"\n")
+                .contains("alias")
         );
         assert!(bad("[hub]\nintake_labels = [\"go\"]\n").contains("atr:"));
         assert!(bad("[hub]\ncoding_labels = [\"atr:x\"]\n").contains("intake_labels"));
