@@ -1,7 +1,8 @@
 //! Chat ("bot") features are optional (#400): with all of them off atr runs a
 //! task exactly as before, and with them on but broken (Telegram and Slack
 //! unreachable, a shared brain that cannot be cloned) the same task is not
-//! delayed or changed.
+//! delayed or changed. Items (#402) off never create their tables; on, with
+//! a broken items table, the task is the same.
 #[allow(dead_code)]
 mod common;
 
@@ -29,6 +30,19 @@ async fn run_one(h: &Harness, key: &str) -> (Duration, String, Vec<String>) {
     (start.elapsed(), status, outcomes)
 }
 
+fn items_tables(h: &Harness) -> i64 {
+    let path = h.shared.config.read().unwrap().state_db.clone();
+    let conn =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('items', 'item_links', 'item_comments')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
 fn no_chat_tasks(h: &Harness) {
     let tasks = h.shared.db.list_tasks().unwrap();
     assert!(
@@ -51,6 +65,7 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
     }
     let (t_off, status_off, runs_off) = run_one(&off, "core-1").await;
     no_chat_tasks(&off);
+    assert_eq!(items_tables(&off), 0, "items off: no items tables");
 
     // All on, every outside service broken.
     let on = Harness::with_providers(&[("claude", true, "success")], "127.0.0.1:0").await;
@@ -68,9 +83,13 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
         cfg.slack.enabled = true;
         cfg.slack.api_base = "http://127.0.0.1:9".into();
         cfg.slack.allowed_user_ids = vec!["U1".into()];
+        cfg.telegram.items.enabled = true;
+        // A broken items store: a table of that name with none of its columns.
+        let conn = rusqlite::Connection::open(&cfg.state_db).unwrap();
+        conn.execute_batch("CREATE TABLE items (x TEXT)").unwrap();
         let features = atr::telegram::features::list(&cfg);
         assert!(
-            features.iter().filter(|(_, on, _)| *on).count() >= 6,
+            features.iter().filter(|(_, on, _)| *on).count() >= 7,
             "{features:?}"
         );
     }

@@ -1,4 +1,5 @@
 mod hub;
+mod items;
 mod lessons;
 mod migrate;
 mod owners;

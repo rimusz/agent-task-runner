@@ -186,6 +186,15 @@ pub struct WatchConfig {
     pub max_turns_per_day: u32,
 }
 
+/// `[telegram.items]` (#402): a small durable list of what the assistant
+/// took on (title, what "done" means, status, links, comments), kept in the
+/// state db of the process that runs the chat bot. Off: nothing reads or
+/// writes the items tables, and they are never created.
+#[derive(Debug, Clone, Default)]
+pub struct ItemsConfig {
+    pub enabled: bool,
+}
+
 impl Default for WatchConfig {
     fn default() -> Self {
         Self {
@@ -405,6 +414,8 @@ pub struct TelegramConfig {
     pub assistant: TelegramAssistant,
     /// `[telegram.watch]`: exception-only supervision (#402).
     pub watch: WatchConfig,
+    /// `[telegram.items]`: the items list (#402).
+    pub items: ItemsConfig,
     pub host_dir: String,
     pub deny: TelegramDeny,
     /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
@@ -431,6 +442,7 @@ impl Default for TelegramConfig {
             model_commands: false,
             assistant: TelegramAssistant::default(),
             watch: WatchConfig::default(),
+            items: ItemsConfig::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
             agent: TelegramAgent::default(),
@@ -1645,6 +1657,9 @@ impl Config {
                             0 => 20,
                             n => n,
                         },
+                    },
+                    items: ItemsConfig {
+                        enabled: t.items.enabled,
                     },
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,

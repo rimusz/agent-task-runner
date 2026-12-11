@@ -934,6 +934,29 @@ cannot set off another. While watch is on its message replaces atr's own
 Telegram/Slack alert for the same event (Tincan pings are unchanged). Watch
 never changes host config, services, or repos atr does not have.
 
+The assistant's items (`[telegram.items]`, #402). Off by default: with
+`enabled = false` atr never creates, reads or writes the items tables.
+
+```toml
+[telegram.items]
+enabled = false                # a durable list of what the assistant took on
+```
+
+An item has a title, what "done" means, a status (`in progress`, `waiting`,
+`needs you`, `done`, `cancelled`), links to tasks, pull requests and issues,
+comments, a question with up to four quick-reply options while it needs you,
+and when it was created, changed and closed. Items live in the state db of
+the process that runs the chat bot (the worker's `config.toml` in a default
+install, `hub.toml` when the bot runs in the hub service): set the switch in
+that file. The tables are made on the first item and are not a schema step,
+so `atr rollback` and an older atr are unaffected. Text is stored with
+token-shaped strings replaced. `atr doctor` shows `items on` with the number
+of open items and how many need you, and warns when items are on but neither
+`[telegram]` nor `[slack]` is, or when the items cannot be read (a warning
+only: tasks are never affected). This release adds the store; the `/items`,
+`/item`, `/done` and `/needs-you` commands, the assistant creating and
+updating items from task events, and the dashboard follow in the next parts.
+
 Session and answer rules for the chat (#400):
 
 ```toml
