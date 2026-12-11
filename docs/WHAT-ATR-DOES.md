@@ -123,23 +123,27 @@ changed with `atr config set <key> <value>`; the full list is in
   (a **lane**: coding, iOS proof, Android proof, research, review) to a worker
   with room for it ([hub-and-workers.md](hub-and-workers.md)). `atr service
   install` sets up a hub beside the worker with this machine already listed
-  as its worker and `atr:go` as the default intake label. A hub that never
+  as its worker and `atr:go` as the default intake label (a label that is in
+  none of `[hub] coding_labels`, `research_labels` or `review_labels` means a
+  proof, split into an iOS and an Android run). A hub that never
   ran before starts paused: `ATR_CONFIG=~/.config/atr/hub.toml atr resume`
   starts it, and `atr worker add` adds other machines.
 - **Place work by load and fit.** The hub checks each worker's free slots,
   load and memory, its capabilities (for example iOS), working hours for a
   daytime-only worker, and which repos it may take (`[hub.allowed_workers]`). On with the hub.
-- **Route by difficulty and quota.** The hub tries a cheap or local model
-  first for easy work when the task's provider list includes it, skips a provider close to its usage limit, and moves a
-  failed task up a tier on retry (`[hub.router]`). On with the hub.
+- **Route by difficulty and quota.** For easy work the hub moves the
+  provider named in `[hub.router] spark_provider` (default `spark`, a local
+  model) to the front when the task's provider list already has it, skips a
+  provider close to its usage limit, and moves a failed task up a tier on
+  retry (`[hub.router]`). On with the hub.
 - **Recover lost hand-overs.** A worker that does not pick up its lane in time
   loses it to another worker once or has it released (`ack_timeout`, 3
   minutes), and a hand-over still open after `cycle_max_age` (6 hours)
   expires and its labels are cleaned up; the GitHub issue stays open. On with
   the hub; `0` turns either limit off.
-- **Drain a machine.** `atr worker drain <name>` (or `/drain` in chat) stops new
-  work for a worker while its running work finishes; `atr worker undrain`
-  brings it back. On with the hub.
+- **Drain a machine.** `atr worker drain <name>` stops new work for a worker
+  while its running work finishes, and `atr worker undrain` brings it back.
+  On with the hub, run on the hub's machine. Doing it from chat is below.
 - **One list of classes and repos.** The hub can publish the provider lists
   and repo list so every worker uses the same ones (`[shared_config]`). Off.
 - **Upgrade the whole set safely.** `atr upgrade` updates one machine (and
@@ -188,9 +192,24 @@ changed with `atr config set <key> <value>`; the full list is in
   result in the same chat or thread (`[telegram] report_back`). Off.
 - **Pick models from chat.** `/model` and `/task_model` set the chat's own
   provider and a default for tasks it starts (`[telegram] model_commands`). Off.
-- **Run hub commands from chat.** `/hosts`, `/workers`, `/drain` and `/undrain`
-  work in chat, also when the bot and the hub run as separate services
-  (`command_token_file`). On with the hub and the bot.
+- **Run hub commands from chat.** `/hosts`, `/workers`, `/drain`, `/undrain`
+  and `/hub cycles` show and change the hub from chat. After `atr service
+  install` the bot runs in the worker service and the hub in another one, so
+  this needs a shared command key: one key file named in both
+  `[hub] command_token_file` (in `hub.toml`) and `[hub_report]
+  command_token_file` (in the worker's `config.toml`). Off until set: without
+  it `/hosts` and `/hub cycles` show only the bot's own machine with a note,
+  and `/drain` and `/undrain` say they changed nothing. A bot you move into
+  the hub service (`[telegram] enabled = true` in `hub.toml`, off in
+  `config.toml`) needs no key, but it runs no tasks, so task commands there
+  say so.
+- **Alerts from the hub's bot.** When the bot runs in the hub service, a
+  worker with no bot of its own sends its task alerts through the hub. Off
+  until you move the bot to the hub.
+- **Items.** The assistant keeps a short list of what it took on for you:
+  `/items`, `/item <n>`, `/done <n>` and `/needs_you <n>` (a question with
+  quick-reply buttons), owner only, in Telegram and Slack. Off:
+  `[telegram.items] enabled = true`, in the same file as the bot.
 
 What each chat feature needs: [OPTIONAL-FEATURES.md](OPTIONAL-FEATURES.md).
 

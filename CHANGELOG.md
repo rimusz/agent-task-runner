@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- Docs: a plain-language overview of everything atr does, grouped by what you want to get done, with what is on by default and what you turn on ([docs/WHAT-ATR-DOES.md](docs/WHAT-ATR-DOES.md), linked from the README). The atr skill now opens with the same short overview for "what can atr do", and the hub skill and the chat assistant's knowledge map point to it.
+
 ## v0.1.85 (2026-12-11)
 
 ### Changed
 
-- Docs: a plain-language overview of everything atr does, grouped by what you want to get done, with what is on by default and what you turn on ([docs/WHAT-ATR-DOES.md](docs/WHAT-ATR-DOES.md), linked from the README). The atr skill now opens with the same short overview for "what can atr do", and the hub skill and the chat assistant's knowledge map point to it.
 - `/hosts` (`/hub`, `/swarm`) and `/hub cycles`, `/hub reassign`, `/hub reset` from Telegram and Slack work when the chat bot and the hub run in different services (part of #447). Before, the bot in the worker service answered `/hosts` from its own process (`Hub: off (this host is not a hub)` and its local queue) although a hub was running. With `[hub_report] command_token_file` set (the same key as for `/drain`), the bot asks the hub over `POST /hub/command` and shows the hub's view: hub on, each worker's state and version, the queue and cycles as the hub sees them. `/hub reassign` and `/hub reset` keep their Confirm card and are applied on the hub. With no key, a wrong key, the hub down or an older hub, `/hosts` and `/hub cycles` show the bot's own view under a one-line note, and a change says it changed nothing. A local reply on a host that reports to a hub names that hub instead of saying "this host is not a hub". Single-process and hub-less setups are unchanged.
 
 - Hub dashboard: the Work box sizes to its content. An empty tab is a compact box with the tab row and one line; with more rows it grows up to 60% of the window (80% on a phone), then the rows scroll inside it with the tabs and filters kept at the top.
