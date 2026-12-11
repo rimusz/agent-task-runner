@@ -551,9 +551,16 @@ pub fn refresh_held_in_background(shared: std::sync::Arc<Shared>) {
         return;
     }
     rt.spawn_blocking(move || {
+        // Cleared even if the read panics, so later refreshes still start.
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _done = Done(&shared.held_slots.busy);
         let print = shared.db.pool_hold_fingerprint().ok();
         let _ = read_holders(&shared, print);
-        shared.held_slots.busy.store(false, Ordering::SeqCst);
     });
 }
 

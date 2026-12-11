@@ -355,13 +355,16 @@ impl Db {
         use std::hash::{Hash, Hasher};
         let conn = self.lock();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for r in load_pool_slots(&conn)? {
+        let mut slots = load_pool_slots(&conn)?;
+        slots.sort_by(|a, b| a.path.cmp(&b.path));
+        for r in slots {
             (r.path, r.task_key, r.slot, r.acquired).hash(&mut h);
         }
         let mut stmt = conn.prepare(&format!(
             "SELECT t.key, t.status, IFNULL(t.worktree, ''), IFNULL(t.check_only, 0),
                     (SELECT MAX(r.id) FROM runs r WHERE r.task_key = t.key),
                     (SELECT COUNT(*) FROM runs r WHERE r.task_key = t.key AND r.ended IS NULL),
+                    (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1),
                     {RELEASED}
              FROM tasks t
              WHERE t.status IN ('waiting', 'needs_attention', 'running', 'queued')
@@ -376,7 +379,8 @@ impl Db {
                 r.get::<_, i64>(3)?,
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, bool>(6)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, bool>(7)?,
             ))
         })?;
         for row in rows {

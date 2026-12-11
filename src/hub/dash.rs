@@ -99,7 +99,6 @@ impl Cache {
         let mut m = crate::util::lock_or_recover(&self.snaps);
         let s = m.entry(worker.to_string()).or_default();
         s.tried_at = Some(at);
-        s.reading_since = None;
         match res {
             Ok(v) => {
                 if let Some(slots) = v.pointer("/host/slots").filter(|x| x.is_object()) {
@@ -133,6 +132,16 @@ impl Cache {
         }
         s.reading_since = Some(at);
         true
+    }
+
+    /// The read [`Cache::begin`] started has ended (after its
+    /// [`Cache::record`]). Only that read clears the mark: a hub poll that
+    /// ends meanwhile does not.
+    pub fn end(&self, worker: &str) {
+        let mut m = crate::util::lock_or_recover(&self.snaps);
+        if let Some(s) = m.get_mut(worker) {
+            s.reading_since = None;
+        }
     }
 
     pub fn snapshot(&self) -> HashMap<String, Snap> {
@@ -180,6 +189,7 @@ pub(crate) fn refresh_waiting(
         let (shared, tx) = (shared.clone(), tx.clone());
         std::thread::spawn(move || {
             let _ = super::io::fetch_worker(&shared, &w, FETCH_TIMEOUT);
+            shared.hub_view.end(&w.name);
             let _ = tx.send(());
         });
     }
@@ -897,7 +907,8 @@ pub fn build(i: &Input<'_>) -> Value {
         );
         match card.get("state").and_then(Value::as_str) {
             Some("off") | Some("resting") => {}
-            Some("down") => expected += 1,
+            // Not known to be up until its first read answers.
+            Some("down") | Some("checking") => expected += 1,
             _ => {
                 expected += 1;
                 up += 1;
