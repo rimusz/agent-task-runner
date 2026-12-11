@@ -706,10 +706,6 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     let raw = crate::handoff::last_assistant_text(&events)
         .unwrap_or_else(|| super::turn::not_answered_text(super::turn::EMPTY_REPLY_OUTCOME));
     let mut cmds = parse_atr_commands(&raw);
-    // A watch turn reads untrusted task output: it never proposes commands.
-    if watch.is_some() {
-        cmds.clear();
-    }
     // telegram agent: /remember and /label are driveable only while the agent is on.
     if shared.config.read().unwrap().telegram.agent.enabled {
         for extra in crate::tgagent::extra_commands(&raw) {
@@ -717,6 +713,11 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
                 cmds.push(extra);
             }
         }
+    }
+    // A watch turn reads untrusted task output: it drives no command at all
+    // (`ATR:` lines and agent extras alike, after both are merged).
+    if watch.is_some() {
+        cmds.clear();
     }
     // `/diag` requests run after delivery (`diag::after_turn`), never as chat commands.
     let diags = super::diag::requested(&cmds);
@@ -843,7 +844,7 @@ pub fn run_diag_followup(
     run_id: i64,
     outcome: &str,
 ) -> (Option<String>, bool) {
-    if outcome != "success" {
+    if outcome != "success" || super::watch::is_watch_only_run(shared, run_id) {
         return (None, false);
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();

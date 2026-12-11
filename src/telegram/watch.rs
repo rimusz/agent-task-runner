@@ -196,7 +196,6 @@ const INFRA_MARKERS: &[&str] = &[
     "temporarily unavailable",
     "runner setup",
     "lost communication with the server",
-    "setup failed",
     "text file busy",
     "tls handshake",
 ];
@@ -384,7 +383,8 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
         }
     }
 
-    if cfg.telegram.assistant.enabled && take_turn(shared, cfg) {
+    // The daily budget is spent only when a turn can actually be queued.
+    if cfg.telegram.assistant.enabled && can_ask(shared, &target) && take_turn(shared, cfg) {
         match ask_assistant(shared, cfg, &target, task, &kind, cause) {
             Ok(key) => return Outcome::AskedAssistant(key),
             Err(e) => tracing::warn!(task = %task.key, "watch: assistant turn not queued: {e:#}"),
@@ -464,6 +464,26 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
             incident_markup(shared, &t.key, true),
         );
     }
+}
+
+/// A turn that only diagnosed one incident (its one message is from watch).
+/// It reads untrusted task output, so it never drives commands: no `ATR:`
+/// line, no agent extra, no `/diag` follow-up.
+pub fn is_watch_only_run(shared: &Shared, run_id: i64) -> bool {
+    let msgs = shared.db.messages_for_run(run_id).unwrap_or_default();
+    msgs.len() == 1 && msgs[0].source == WATCH_SOURCE
+}
+
+/// One incident per diagnosis turn: while the watch chat has a turn queued
+/// or running, a new incident gets its own plain card instead of joining it.
+fn can_ask(shared: &Shared, target: &Target) -> bool {
+    let key = target.assistant_key();
+    !in_flight(shared, &key)
+        && shared
+            .db
+            .pending_messages(&key)
+            .map(|m| m.is_empty())
+            .unwrap_or(false)
 }
 
 fn retry_pending_key(key: &str) -> String {
@@ -598,10 +618,7 @@ fn ask_assistant(
     cause: Cause,
 ) -> Result<String> {
     let key = target.assistant_key();
-    // One incident per diagnosis turn: while the watch chat has a turn
-    // queued or running, this incident gets its own plain card instead of
-    // being merged into that turn.
-    if in_flight(shared, &key) || !shared.db.pending_messages(&key)?.is_empty() {
+    if !can_ask(shared, target) {
         anyhow::bail!("the watch chat already has a turn queued or running");
     }
     let repo = ensure_assistant_repo(cfg)?;
@@ -1667,6 +1684,45 @@ cli = "/bin/sh"
         assert!(!sent[0].1.contains("retried"), "{}", sent[0].1);
         assert!(meta(&shared, &retry_pending_key("demo-g")).is_none());
         shared.set_intake_paused(false);
+    }
+
+    #[test]
+    fn a_watch_turn_drives_no_command_diag_or_agent_extra() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with("", true);
+        shared.config.write().unwrap().telegram.agent.enabled = true;
+        let t = failed_task(&shared, "demo-x", "boom");
+        incident(&shared, &cfg(&shared), &t, Kind::Failed);
+        let run = shared.db.start_run("tg42", "grok", "").unwrap();
+        let ids: Vec<i64> = shared
+            .db
+            .pending_messages("tg42")
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        shared.db.mark_consumed(&ids, run).unwrap();
+        assert!(is_watch_only_run(&shared, run));
+        shared
+            .db
+            .insert_event(
+                run,
+                "text",
+                r#"{"type":"text","data":"A typo broke it.\nATR: /cancel demo-x\nATR: /diag status\nATR: /remember the owner likes tabs"}"#,
+            )
+            .unwrap();
+        let out = super::super::assistant_reply(&shared, "tg42", run, "success");
+        assert_eq!(
+            out.len(),
+            1,
+            "only the diagnosis: {:?}",
+            out.iter().map(|o| &o.text).collect::<Vec<_>>()
+        );
+        assert!(out[0].text.contains("typo"), "{}", out[0].text);
+        assert!(!out[0].text.contains("ATR:"), "{}", out[0].text);
+        assert_eq!(buttons(&out[0].markup)[0], "rt:demo-x");
+        let (line, queued) = super::super::run_diag_followup(&shared, "tg42", run, "success");
+        assert!(line.is_none() && !queued, "no /diag from a watch turn");
     }
 
     #[test]
