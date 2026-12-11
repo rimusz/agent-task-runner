@@ -134,7 +134,7 @@ fn telegram_409_is_a_second_poller_and_waits_longer() {
             .unwrap()
             .block_on(async move {
                 let l = tokio::net::TcpListener::from_std(std_l).unwrap();
-                let app = axum::Router::new().fallback(|| async {
+                let app = axum::Router::new().fallback(|_body: axum::body::Bytes| async {
                     (
                         axum::http::StatusCode::CONFLICT,
                         axum::Json(json!({
