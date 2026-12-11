@@ -423,6 +423,9 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <h2>Work</h2>
   <section class="card work" id="tasks"></section>
 
+  <h2 id="items-h" hidden>Items<span class="count" id="items-count"></span></h2>
+  <section class="card work" id="items" hidden></section>
+
   <h2>Machines<span class="count" id="machines-count"></span></h2>
   <div class="machines" id="machines"></div>
 
@@ -832,6 +835,48 @@ function tasks(t) {
       : '<div class="empty">' + esc(none) + "</div>") +
     (hidden > 0 ? '<div class="more">and ' + hidden + (work.tab === "done" ? " more that finished earlier in this range" : " more") + "</div>" : "");
 }
+
+// BEGIN items helpers (pure; tested under node by src/hub/dash/tests.rs)
+// The assistant's items (#402): only in `hub.json` while `[telegram.items]`
+// is on. The box uses the Work box's styles: compact when short, scrolling
+// inside when long, one block per row on a phone.
+function itemsSummary(it) {
+  const n = it.open || 0, y = it.needs_you || 0;
+  if (!n) return "Nothing open";
+  return n + " open" + (y ? ", " + y + (y === 1 ? " needs" : " need") + " you" : "");
+}
+function itemNext(r) {
+  if (r.status === "needs_you") {
+    const opts = (r.options || []).length ? " (" + r.options.join(" / ") + ")" : "";
+    return r.question ? "Needs you: " + r.question + opts : "Needs you";
+  }
+  if (r.closed) return (r.status === "done" ? "Done " : "Cancelled ") + r.closed;
+  return r.done_means ? "Done means: " + r.done_means : "";
+}
+function itemLinks(r) {
+  const part = (n, one, many) => n ? n + " " + (n === 1 ? one : many) : "";
+  return [part(r.tasks, "task", "tasks"), part(r.prs, "pull request", "pull requests"),
+    part(r.issues, "issue", "issues")].filter(Boolean).join(", ");
+}
+function itemRow(r) {
+  const cell = (label, v, cls) => '<td data-label="' + label + '"' + (cls ? ' class="' + cls + '"' : "") + ">" + esc(v) + "</td>";
+  return "<tr>" + '<td class="title" data-label="Item">#' + esc(r.id) + " " + esc(r.title) + "</td>" +
+    cell("Status", r.status_label) + cell("Next", itemNext(r)) + cell("Linked", itemLinks(r)) +
+    cell("Changed", r.changed, "nowrap") + "</tr>";
+}
+function itemsBox(it) {
+  if (it.error) return '<div class="empty">' + esc(it.error) + "</div>";
+  const rows = (it.rows || []).concat(it.closed || []);
+  const head = '<div class="bar"><span>' + esc(itemsSummary(it)) + "</span>" +
+    '<span class="filters muted small">/items in chat · closed ones for ' + esc(it.closed_days || 7) + " days</span></div>";
+  if (!rows.length) {
+    return head + '<div class="empty">No items. The assistant adds one for each task started from chat.</div>';
+  }
+  return head + '<div class="scroll"><table><thead><tr><th>Item</th><th>Status</th><th>Next</th><th>Linked</th><th>Changed</th></tr></thead><tbody>' +
+    rows.map(itemRow).join("") + "</tbody></table></div>" +
+    (it.more_open ? '<div class="more">and ' + esc(it.more_open) + " more open</div>" : "");
+}
+// END items helpers
 
 // BEGIN usage helpers (pure; tested under node by src/hub/dash/tests.rs)
 const PALETTE = ["#2a78d6", "#e08a1e", "#1aa37a", "#9a5bd1", "#d03b6e", "#5f6b7a", "#b0a21b", "#2aa5b8"];
@@ -1267,6 +1312,14 @@ function paint(d) {
   lastData = d;
   lastTasks = d.tasks || {};
   paintWork();
+  // Items (#402): the key is absent while `[telegram.items]` is off.
+  const it = d.items;
+  $("items-h").hidden = !it;
+  $("items").hidden = !it;
+  if (it) {
+    $("items-count").textContent = it.open ? String(it.open) : "";
+    setHtml($("items"), itemsBox(it));
+  }
   paintRange();
   setHtml($("behind"), behind(d));
   $("foot").textContent = "atr " + (d.version || "") + " · read-only · refreshes every " + (d.refresh_s || 10) +

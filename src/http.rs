@@ -1552,6 +1552,31 @@ token_file = "{token}"
         assert_eq!(card["word"], "Up", "{card}");
     }
 
+    #[test]
+    fn hub_json_has_items_only_while_they_are_on() {
+        // Port 1: nothing listens; the snapshot reads only the cache.
+        const HUB: &str = "[hub]\nenabled = true\n[[worker]]\nname = \"w1\"\nstatus_url = \"http://127.0.0.1:1/status\"\n";
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), HUB);
+        let range = crate::hub::history::Range::from_query(None, jiff::Timestamp::now()).unwrap();
+        let cfg = s.config.read().unwrap().clone();
+        let v = crate::hub::dash::snapshot(&s, &cfg, &range);
+        assert!(v.get("items").is_none(), "items off: no key");
+        let dir2 = tempfile::tempdir().unwrap();
+        let s = shared(
+            dir2.path(),
+            &format!("{HUB}[telegram.items]\nenabled = true\n"),
+        );
+        s.db.item_create("Cut the release", "tag pushed", "tg:1")
+            .unwrap();
+        let cfg = s.config.read().unwrap().clone();
+        let v = crate::hub::dash::snapshot(&s, &cfg, &range);
+        assert_eq!(v["items"]["open"], 1, "{}", v["items"]);
+        let row = &v["items"]["rows"][0];
+        assert_eq!(row["title"], "Cut the release");
+        assert!(row["changed"].as_str().unwrap().contains("UTC"), "{row}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn hub_json_falls_back_to_hub_heartbeats_for_unreachable_worker() {
         let dir = tempfile::tempdir().unwrap();
