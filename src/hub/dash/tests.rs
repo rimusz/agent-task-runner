@@ -2995,6 +2995,8 @@ fn needs_attention_sent_back_to_the_repo_owner_is_counted_per_owner() {
         let mut t = task(key, issue, "needs_attention", "2026-12-03T10:00:00Z");
         t["repo"] = json!("example-app");
         t["why"] = json!(why);
+        // The worker's notify went out for it (#424).
+        t["attention_class"] = json!(crate::notify::needs_attention_class(why));
         t
     };
     let f = Fix::new(

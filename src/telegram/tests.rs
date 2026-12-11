@@ -4536,10 +4536,16 @@ owner = "app-bot"
         name: "m1".into(),
         draining: false,
         status: Ok(json!({"groups": {"failing": [
-            na("app-1", "app", json!({})),
-            na("other-2", "other", json!({"sent_back_to": "Other-Bot"})),
+            na("app-1", "app", json!({"attention_class": "nothing_delivered"})),
+            na(
+                "other-2",
+                "other",
+                json!({"attention_class": "nothing_delivered", "sent_back_to": "Other-Bot"}),
+            ),
             na("app-3", "app", json!({"attention_class": "tests_modified"})),
-            na("misc-4", "misc", json!({})),
+            na("misc-4", "misc", json!({"attention_class": "nothing_delivered"})),
+            // No class: no notify went out for it (a self-heal park).
+            na("app-5", "app", json!({})),
         ]}})),
     }];
     let txt = super::format::format_other_hosts(
@@ -4556,6 +4562,7 @@ owner = "app-bot"
     assert!(txt.contains("other-2 — sent back to other-bot,"), "{txt}");
     assert!(txt.contains("app-3 — needs you,"), "{txt}");
     assert!(txt.contains("misc-4 — needs you,"), "{txt}");
+    assert!(txt.contains("app-5 — needs you,"), "{txt}");
     // Without a config here, the worker's word.
     let bare =
         super::format::format_other_hosts(None, &workers, status::GroupFilter::all(), None, false);

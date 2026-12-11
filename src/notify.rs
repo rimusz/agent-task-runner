@@ -453,21 +453,28 @@ pub fn class_meta_key(task_key: &str) -> String {
 }
 
 /// Keep the class of a needs_attention notify for the views that read the
-/// task later ([`task_class`]).
-pub fn record_class(db: &crate::db::Db, task_key: &str, body: &str) {
-    if let Err(e) = db.meta_set(&class_meta_key(task_key), needs_attention_class(body)) {
-        tracing::warn!(task = %task_key, "needs_attention class not kept: {e:#}");
+/// task later ([`task_class`]), stamped with the task's `finished_at`: it
+/// counts only for this rest in needs_attention, not a later one that sent
+/// nothing (a self-heal park, say).
+pub fn record_class(db: &crate::db::Db, task: &Task, body: &str) {
+    let value = format!("{}|{}", needs_attention_class(body), task.finished_at);
+    if let Err(e) = db.meta_set(&class_meta_key(&task.key), &value) {
+        tracing::warn!(task = %task.key, "needs_attention class not kept: {e:#}");
     }
+}
+
+/// The class the notify of this rest in needs_attention named; `None` when
+/// no notify ran for it.
+pub fn notified_class(db: &crate::db::Db, task: &Task) -> Option<String> {
+    let value = db.meta_get(&class_meta_key(&task.key)).ok().flatten()?;
+    let (class, stamp) = value.split_once('|')?;
+    (!class.is_empty() && stamp == task.finished_at).then(|| class.to_string())
 }
 
 /// The needs_attention class of a stored task: the one its notify named,
 /// else read from its result text.
 pub fn task_class(db: &crate::db::Db, task: &Task) -> String {
-    db.meta_get(&class_meta_key(&task.key))
-        .ok()
-        .flatten()
-        .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| needs_attention_class(&task.result_text).to_string())
+    notified_class(db, task).unwrap_or_else(|| needs_attention_class(&task.result_text).to_string())
 }
 
 /// Owner a task resting in `needs_attention` was sent back to (#424). `None`
@@ -478,7 +485,10 @@ pub fn task_sent_back_to(cfg: &Config, db: &crate::db::Db, task: &Task) -> Optio
     if task.status != "needs_attention" || task.shadow {
         return None;
     }
-    if is_human_class_name(cfg, &task_class(db, task)) {
+    // Only one a notify went out for (or was held for the hub): a park that
+    // told nobody (self-heal) is not "sent back"; it stays a person's.
+    let class = notified_class(db, task)?;
+    if is_human_class_name(cfg, &class) {
         return None;
     }
     cfg.task_owner(task)
@@ -487,7 +497,7 @@ pub fn task_sent_back_to(cfg: &Config, db: &crate::db::Db, task: &Task) -> Optio
 /// Owner a needs_attention row of a worker's `/status` went back to, as this
 /// host sees it (#424). This host's `[notify] human_classes` and `[[repo]]
 /// owner` decide (the hub decides); the worker's `attention_class` names the
-/// class (else its `why`), and the worker's own `sent_back_to` is used when
+/// class (no class: no notify went out, so not sent back), and the worker's own `sent_back_to` is used when
 /// this host has no owner for the repo. `cfg = None`: the worker's word.
 pub fn row_sent_back_to(cfg: Option<&Config>, row: &serde_json::Value) -> Option<String> {
     let s = |k: &str| row.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
@@ -498,11 +508,13 @@ pub fn row_sent_back_to(cfg: Option<&Config>, row: &serde_json::Value) -> Option
     if row.get("shadow").and_then(serde_json::Value::as_bool) == Some(true) {
         return None;
     }
+    // `attention_class` is there only when a notify went out for this rest
+    // in needs_attention; without it the row is not sent back.
+    let class = s("attention_class");
+    if class.is_empty() {
+        return None;
+    }
     if let Some(cfg) = cfg {
-        let class = match s("attention_class") {
-            "" => needs_attention_class(s("why")),
-            c => c,
-        };
         if is_human_class_name(cfg, class) {
             return None;
         }
