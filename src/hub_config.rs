@@ -381,6 +381,11 @@ pub struct RawWorker {
     /// Subset of `["ios", "android"]`. Empty = both.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// False: a coding-only worker. It takes no `ios` or `android` proof
+    /// lane, not even as a move target; coding, research and review are as
+    /// before. `capabilities` must then be empty (#466).
+    #[serde(default = "default_true")]
+    pub proof: bool,
     #[serde(default)]
     pub daytime_only: bool,
     /// `HH:MM-HH:MM` in the display timezone. Empty = 08:00-20:00.
@@ -671,8 +676,10 @@ pub struct WorkerEntry {
     pub label: String,
     pub status_url: String,
     pub local: bool,
-    /// Normalised, never empty (`ios`, `android`).
+    /// Normalised (`ios`, `android`). Empty only when `proof` is false.
     pub capabilities: Vec<String>,
+    /// False: takes no proof lane (`[[worker]] proof = false`, #466).
+    pub proof: bool,
     pub daytime_only: bool,
     /// Minutes since local midnight, `[start, end)`. Wraps past midnight when start > end.
     pub window: Option<(u32, u32)>,
@@ -1198,7 +1205,14 @@ pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerE
                 caps.push(c);
             }
         }
-        if caps.is_empty() {
+        if !w.proof {
+            if !caps.is_empty() {
+                bail!(
+                    "[[worker]] {name}: proof = false takes no proof lanes, so leave capabilities out (it has {})",
+                    caps.join(", ")
+                );
+            }
+        } else if caps.is_empty() {
             caps = LANES.iter().map(|s| s.to_string()).collect();
         }
         let mut aliases = Vec::new();
@@ -1267,6 +1281,7 @@ pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerE
             status_url,
             local: w.local,
             capabilities: caps,
+            proof: w.proof,
             daytime_only: w.daytime_only,
             window,
             window_raw,
@@ -1473,6 +1488,52 @@ window = "22:00-06:00"
             "always in window unless daytime_only"
         );
         assert_eq!(c.host.runner_lock_path.to_str(), Some("/tmp/x.lock"));
+    }
+
+    /// #466: omitted and explicit empty `capabilities` both mean ios and
+    /// android (unchanged); `proof = false` is the only coding-only switch.
+    #[test]
+    fn proof_lanes_per_worker_capabilities_and_opt_out() {
+        let c = cfg(&format!(
+            r#"{BASE}
+[[worker]]
+name = "omitted"
+[[worker]]
+name = "empty"
+capabilities = []
+[[worker]]
+name = "ios-only"
+capabilities = ["iOS"]
+[[worker]]
+name = "both"
+capabilities = ["android", "ios", "android"]
+[[worker]]
+name = "coder"
+proof = false
+"#
+        ))
+        .unwrap();
+        let caps = |i: usize| {
+            let w = &c.workers[i];
+            (w.proof, w.can("ios"), w.can("android"))
+        };
+        assert_eq!(caps(0), (true, true, true), "omitted = both");
+        assert_eq!(caps(1), (true, true, true), "explicit empty = both");
+        assert_eq!(caps(2), (true, true, false));
+        assert_eq!(caps(3), (true, true, true));
+        assert_eq!(c.workers[3].capabilities, vec!["android", "ios"]);
+        assert_eq!(caps(4), (false, false, false), "proof = false");
+        assert!(c.workers[4].capabilities.is_empty());
+
+        let bad = |extra: &str| cfg(&format!("{BASE}\n{extra}")).unwrap_err().to_string();
+        let e = bad("[[worker]]\nname = \"a\"\nproof = false\ncapabilities = [\"ios\"]\n");
+        assert!(e.contains("proof = false") && e.contains("ios"), "{e}");
+        assert!(bad("[[worker]]\nname = \"a\"\ncapabilities = [\"code\"]\n").contains("capability"));
+        assert!(
+            bad("[[worker]]\nname = \"a\"\nproof = false\ncapabilities = [\"code\"]\n")
+                .contains("capability"),
+            "an unknown value is still rejected first"
+        );
     }
 
     #[test]

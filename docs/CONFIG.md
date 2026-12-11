@@ -1932,7 +1932,8 @@ cycle_max_age = "6h"          # open cycle closes as expired after this age (0 =
 name = "mhost"                 # letters, digits, - or _; unique
 label = "atr:mhost"            # default atr:<name>; starts with atr:, no lane suffix; unique
 local = true                  # this process; at most one local worker (a hub-only service has none)
-capabilities = ["ios", "android"]   # default both
+capabilities = ["ios", "android"]   # default both; omitted or [] = both
+proof = true                  # false = coding-only: never an ios/android proof lane; capabilities must then be left out
 daytime_only = false
 window = ""                   # HH:MM-HH:MM; default 08:00-20:00 when daytime_only. Zone is `timezone`, else the display timezone
 timezone = ""                 # IANA zone for `window`; empty = display_timezone
@@ -1946,6 +1947,24 @@ hold = false                  # operator hold from drain; a window or weekend ru
 [[worker]]
 name = "m1"
 status_url = "https://m1.example.ts.net/status"   # required for a remote worker; http(s), no token
+```
+
+A coding-only worker (a host with no mobile tooling or fixtures) sets
+`proof = false`. The hub then never gives it an `ios` or `android` proof
+lane, not even when it is the only free worker and not as the target of a
+failed lane's move; coding, research and review placement are unchanged. An
+omitted `capabilities` and an explicit `capabilities = []` both still mean
+both platforms; a value other than `ios` or `android` is still an error, and
+so is `proof = false` together with a capability. `atr worker list` shows
+such a worker as `coding-only` (`--json`: `"proof": false`, empty
+`capabilities`), the hub's `/status` `hub_placement.workers[]` carries the
+same `proof` and `capabilities`, and its dashboard card says it tests nothing.
+
+```toml
+[[worker]]
+name = "host-c"
+status_url = "https://host-c.example/status"
+proof = false
 ```
 
 On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub

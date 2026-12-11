@@ -20,6 +20,8 @@ pub enum Avail {
 /// Why a worker takes no lane of one platform (#306).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneGap {
+    /// `[[worker]] proof = false`: a coding-only worker (#466).
+    ProofOff,
     /// The hub's `[[worker]] capabilities` leaves the platform out.
     NotConfigured,
     /// The worker's own `/status` says `capabilities.<lane> = false`.
@@ -568,6 +570,9 @@ pub fn view_for_at(
     // Live capabilities veto the config; an older worker without the field
     // is trusted as configured.
     let gap = |lane: &str| {
+        if !w.proof {
+            return Some(LaneGap::ProofOff);
+        }
         if !w.can(lane) {
             return Some(LaneGap::NotConfigured);
         }
