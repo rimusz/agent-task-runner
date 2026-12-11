@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.85 (2026-12-11)
+
 ### Changed
 
 - `/hosts` (`/hub`, `/swarm`) and `/hub cycles`, `/hub reassign`, `/hub reset` from Telegram and Slack work when the chat bot and the hub run in different services (part of #447). Before, the bot in the worker service answered `/hosts` from its own process (`Hub: off (this host is not a hub)` and its local queue) although a hub was running. With `[hub_report] command_token_file` set (the same key as for `/drain`), the bot asks the hub over `POST /hub/command` and shows the hub's view: hub on, each worker's state and version, the queue and cycles as the hub sees them. `/hub reassign` and `/hub reset` keep their Confirm card and are applied on the hub. With no key, a wrong key, the hub down or an older hub, `/hosts` and `/hub cycles` show the bot's own view under a one-line note, and a change says it changed nothing. A local reply on a host that reports to a hub names that hub instead of saying "this host is not a hub". Single-process and hub-less setups are unchanged.
