@@ -393,7 +393,7 @@ impl Db {
                 repo = %l.repo,
                 issue = l.issue,
                 lane = %l.lane,
-                "hub: lane write skipped: a reassign mark arrived after it was read"
+                "hub: lane write skipped: its reassign mark changed after it was read, or the row is gone"
             );
         }
         Ok(())

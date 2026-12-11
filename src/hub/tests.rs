@@ -4944,3 +4944,92 @@ fn an_undrain_during_a_pass_keeps_the_lane_where_it_is() {
         ("m1", "assigned")
     );
 }
+
+/// `/drain mhost --cancel` lands while a hub pass holds mhost's failed lane
+/// from before the command, with the default retry budget: that pass does
+/// not retry it in place; the next pass moves it.
+#[test]
+fn a_stale_pass_does_not_retry_a_lane_the_owner_just_cancelled() {
+    let mut r = rig("");
+    two_lane_issue(&r, 48);
+    r.st.set(
+        "m1",
+        Some(status(
+            &[],
+            vec![task("nixer-app-48-android", 48, "waiting", "success")],
+        )),
+    );
+    r.st.set(
+        "mhost",
+        Some(status(
+            &[],
+            vec![task("nixer-app-48-ios", 48, "failed", "cancelled")],
+        )),
+    );
+    let stale =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 48 && l.lane == "ios")
+            .map(|mut l| {
+                l.task_key = "nixer-app-48-ios".into();
+                l
+            })
+            .unwrap();
+    hold(&mut r, "mhost");
+    assert_eq!(r.db.hub_mark_reassign_worker("mhost").unwrap(), 1);
+    let statuses = r.hub().fetch_all();
+    r.hub()
+        .on_failure(stale, "failed", FailKind::TaskOrWorker, &statuses)
+        .unwrap();
+    assert!(
+        r.act.retries.lock().unwrap().is_empty(),
+        "no retry in place"
+    );
+    let ios = |r: &Rig| r.lanes(48).into_iter().find(|l| l.lane == "ios").unwrap();
+    assert_eq!(ios(&r).detail, crate::db::HUB_REASSIGN_MARK);
+    r.hub().outcome_tick().unwrap();
+    assert_eq!(
+        (ios(&r).worker.as_str(), ios(&r).state.as_str()),
+        ("m1", "assigned"),
+        "{}",
+        ios(&r).detail
+    );
+    assert!(r.act.retries.lock().unwrap().is_empty());
+}
+
+/// The same race on an ack timeout with no free worker: the stale pass does
+/// not take the hand-over label off or record a release.
+#[test]
+fn a_stale_ack_timeout_pass_keeps_the_label_of_a_marked_lane() {
+    let r = rig("");
+    two_lane_issue(&r, 49);
+    let stale =
+        r.db.hub_active_lanes()
+            .unwrap()
+            .into_iter()
+            .find(|l| l.issue == 49 && l.lane == "android")
+            .unwrap();
+    assert_eq!(stale.worker, "m1");
+    assert_eq!(r.db.hub_mark_reassign_worker("m1").unwrap(), 1);
+    let statuses = r.hub().fetch_all();
+    r.hub()
+        .on_failure(stale, "no ack", FailKind::AckTimeout, &statuses)
+        .unwrap();
+    assert!(r.gh.labels(49).contains(&"atr:m1:android".to_string()));
+    let a = r
+        .lanes(49)
+        .into_iter()
+        .find(|l| l.lane == "android")
+        .unwrap();
+    assert_eq!(
+        (a.worker.as_str(), a.state.as_str(), a.detail.as_str()),
+        ("m1", "assigned", crate::db::HUB_REASSIGN_MARK)
+    );
+    assert!(!r
+        .db
+        .hub_events_for(REPO, 49)
+        .unwrap()
+        .iter()
+        .any(|e| e.kind.starts_with("ack_timeout")));
+}

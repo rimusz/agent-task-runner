@@ -2325,14 +2325,16 @@ impl Hub<'_> {
         if self.drop_if_closed(&lane.repo, lane.issue)? {
             return Ok(());
         }
-        // Read with an owner's reassign mark that is gone now (`/undrain`
-        // cleared it): leave the lane to the next pass, before any label edit.
-        if lane.seen_detail == crate::db::HUB_REASSIGN_MARK && !self.mark_still_set(&lane)? {
+        // An owner's reassign mark came (`/drain --cancel`, `/hub reassign`)
+        // or went (`/undrain`) after this pass read the lane: leave it to the
+        // next pass, before any retry, label edit or event.
+        let seen_mark = lane.seen_detail == crate::db::HUB_REASSIGN_MARK;
+        if seen_mark != self.mark_still_set(&lane)? {
             tracing::info!(
                 repo = %lane.repo,
                 issue = lane.issue,
                 lane = %lane_name(&lane),
-                "hub: reassign mark cleared during this pass; nothing moved"
+                "hub: reassign mark changed during this pass; left for the next one"
             );
             return Ok(());
         }
