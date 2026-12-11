@@ -2281,3 +2281,61 @@ fn plain_command_words_are_off_by_default() {
     let outs = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", "/dashboard"));
     assert!(outs[0].text.contains("https://dash.example.com/"));
 }
+
+/// Items (#402) from a Slack DM: the slash form, the word form with
+/// `[slack] word_commands`, and a quick-reply button; with items off the
+/// same words are chat as before.
+#[test]
+fn slack_items_commands_words_and_quick_replies() {
+    let extra = r#"
+[telegram.items]
+enabled = true
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SLACK_ITEMS_BOT"
+allowed_user_ids = ["U_OWNER"]
+word_commands = true
+"#;
+    let (shared, _dir) = shared_with(extra);
+    let say = |text: &str| {
+        let outs = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", text));
+        assert_eq!(outs.len(), 1, "{text}: {outs:?}");
+        outs.into_iter().next().unwrap()
+    };
+    assert!(say("/items").text.contains("No open items"));
+    let added = say("item new Ship the release | tag pushed");
+    assert!(added.text.contains("#1 Ship the release"), "{}", added.text);
+    assert_eq!(shared.db.item_get(1).unwrap().unwrap().origin, "sl:D1");
+    let asked = say("needs-you 1 Cut it today? | Yes | Tomorrow");
+    assert!(asked.text.contains("Cut it today?"), "{}", asked.text);
+    let value = find_button_value(&asked, "iy:").expect("quick-reply button");
+    let answered = handle_envelope(
+        &shared,
+        &slack_action_envelope("U_OWNER", "D1", Some(true), &value),
+    );
+    assert!(
+        answered[0].text.contains("you answered: Yes"),
+        "{}",
+        answered[0].text
+    );
+    assert!(say("done 1").text.contains("#1 done"));
+    // "done" alone is chat, not a command.
+    assert!(!say("done").text.contains("usage: /done"));
+
+    let (off, _dir2) = shared_with(
+        r#"
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SLACK_ITEMS_BOT"
+allowed_user_ids = ["U_OWNER"]
+word_commands = true
+"#,
+    );
+    let outs = handle_envelope(&off, &slack_dm_envelope("U_OWNER", "D1", "done 1"));
+    assert!(
+        outs.iter().all(|o| !o.text.contains("items are off")),
+        "with items off a word stays chat: {outs:?}"
+    );
+    let outs = handle_envelope(&off, &slack_dm_envelope("U_OWNER", "D1", "/items"));
+    assert!(outs[0].text.contains("items are off"), "{outs:?}");
+}

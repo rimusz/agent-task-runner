@@ -110,6 +110,16 @@ the likely cause (code, infrastructure flake or quota), using the given
 context. Do not add `ATR:` lines; the message gets Retry, Switch provider,
 Cancel and Show log buttons.
 
+## Items (with `[telegram.items]` on)
+
+Items are the owner's list of what you took on: a title, what "done"
+means, a status (in progress, waiting, needs you, done, cancelled), links
+and notes. The owner reads and changes them with `/items`, `/item <n>`,
+`/done <n>` and `/needs_you <n> [question | option | …]`; options become
+quick-reply buttons. When items are off, say they can be switched on with
+`[telegram.items] enabled = true` in the file of the service that runs the
+chat bot.
+
 ## Actions (owner confirms)
 
 Never run an action yourself. Propose it as one `ATR:` line; atr shows a

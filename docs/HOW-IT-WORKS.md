@@ -480,7 +480,12 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   runs the chat bot. The tables (`items`, `item_links`, `item_comments`) are
   made by the first write with `CREATE TABLE IF NOT EXISTS` and are not a
   schema step (`user_version` is unchanged); a read before then answers
-  empty and makes nothing. Nothing calls the store while items are off.
+  empty and makes nothing; the three tables are made in one transaction.
+  Nothing calls the store while items are off. The commands are
+  `src/telegram/items_cmds.rs` (`Group::Items` in the command table, shown
+  only while on); a quick-reply button carries `iy:<item>:<option>:<check>`,
+  where the check is a hash of the question and its options, so a button
+  from an older question changes nothing.
 - **Requeued turns.** A turn that fails over, retries, or waits for a
   provider (limit, empty answer, unavailable) is queued again: the chat gets
   one line such as `grok hit a usage limit; trying again…`, the "thinking"
