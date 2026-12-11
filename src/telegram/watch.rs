@@ -366,9 +366,14 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     }
     let run = last_run(shared, &task.key);
     let output = task_text(shared, task);
+    // The cause comes from the CLI's error when there is one: an infra word
+    // the assistant merely quoted must not make a code failure a "flake".
+    let error = run
+        .as_ref()
+        .and_then(|r| last_error_text(&shared.db.events_for_run(r.id).unwrap_or_default()));
     let text = format!(
         "{}\n{}",
-        output,
+        error.as_deref().unwrap_or(&output),
         run.as_ref()
             .and_then(|r| r.outcome.clone())
             .unwrap_or_default()
@@ -1626,6 +1631,41 @@ cli = "/bin/sh"
         // Retry and Cancel are the existing Confirm cards.
         assert!(press("rt:demo-9")[0].text.contains("Retry demo-9?"));
         assert!(press("cn:demo-9")[0].text.contains("Cancel demo-9?"));
+    }
+
+    #[test]
+    fn switch_provider_on_a_running_task_changes_nothing() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+        let shared = shared_with("", false);
+        shared.db.upsert_task("demo-s2", "/repo", None).unwrap();
+        shared.db.set_provider_hint("demo-s2", "claude").unwrap();
+        shared
+            .db
+            .set_model_override("demo-s2", "claude-opus-5-5")
+            .unwrap();
+        shared.db.set_status("demo-s2", "running").unwrap();
+        let press = |data: &str| {
+            let cb = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"message_id":3,"chat":{"id":42,"type":"private"}}}});
+            super::super::handle_update(&shared, &cb).unwrap()
+        };
+        let card = press("sp:demo-s2");
+        let y = card[0].markup.as_ref().unwrap()["inline_keyboard"][0][0]["callback_data"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let done = press(&y);
+        assert!(done[0].text.contains("is running"), "{}", done[0].text);
+        let t = shared.db.get_task("demo-s2").unwrap().unwrap();
+        assert_eq!(
+            (
+                t.status.as_str(),
+                t.provider_hint.as_str(),
+                t.model_override.as_str()
+            ),
+            ("running", "claude", "claude-opus-5-5"),
+            "nothing written"
+        );
     }
 
     #[test]

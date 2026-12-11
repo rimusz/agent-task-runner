@@ -303,6 +303,32 @@ pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
 
 /// Edit the Confirm card in place and clear its buttons. `take_pending` already
 /// removed the id, so a second tap cannot run the action again.
+/// Switch provider (#402): refuse a running task before anything is
+/// written, then set the hint and retry; if the retry is still refused, the
+/// previous hint and model are put back, so a failed switch changes nothing.
+fn retry_on(shared: &Shared, key: &str, provider: &str) -> String {
+    let before = match shared.db.get_task(key) {
+        Ok(Some(t)) => t,
+        Ok(None) => return format!("retry failed: unknown task {key}"),
+        Err(e) => return format!("retry failed: {e:#}"),
+    };
+    let in_flight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
+    if before.status == "running" || in_flight {
+        return format!("retry failed: task {key} is running; cancel it first");
+    }
+    if let Err(e) = shared.db.set_provider_hint(key, provider) {
+        return format!("retry failed: {e:#}");
+    }
+    match retry_task(shared, key) {
+        Ok(()) => format!("retried {key} on {provider}"),
+        Err(e) => {
+            let _ = shared.db.set_provider_hint(key, &before.provider_hint);
+            let _ = shared.db.set_model_override(key, &before.model_override);
+            format!("retry failed: {e:#}")
+        }
+    }
+}
+
 fn settled(chat: i64, message_id: Option<i64>, text: String, toast: &str) -> Outgoing {
     Outgoing {
         chat_id: chat,
@@ -530,16 +556,7 @@ pub(super) fn handle_callback(
             Ok(()) => format!("cancelled {key}"),
             Err(e) => format!("cancel failed: {e:#}"),
         },
-        Action::RetryOn { key, provider } => {
-            match shared
-                .db
-                .set_provider_hint(&key, &provider)
-                .and_then(|_| retry_task(shared, &key))
-            {
-                Ok(()) => format!("retried {key} on {provider}"),
-                Err(e) => format!("retry failed: {e:#}"),
-            }
-        }
+        Action::RetryOn { key, provider } => retry_on(shared, &key, &provider),
         Action::Retry { key } => match retry_task(shared, &key) {
             Ok(()) => format!("retried {key}"),
             Err(e) => format!("retry failed: {e:#}"),
