@@ -259,3 +259,66 @@ fn a_pass_now_moves_the_planned_pass_a_full_interval() {
         .contains("Looking around"));
     assert!((next_at(&shared).unwrap() - jiff::Timestamp::now()).as_secs() > 23 * 3600);
 }
+
+#[test]
+fn a_bot_in_the_hub_service_queues_no_pass() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    assert!(commands::needs_task_runner("/suggestions now", false));
+    assert!(!commands::needs_task_runner("/suggestions", false));
+    assert!(!commands::needs_task_runner("/suggestions off", false));
+    let shared = harness_shared_with(ON);
+    shared.role.set(crate::app::Role::Hub).unwrap();
+    let o = say(&shared, "/suggestions now");
+    assert!(o.text.contains("runs no tasks"), "{}", o.text);
+    make_due(&shared);
+    crate::telegram::suggestions::on_tick(&shared);
+    assert!(shared
+        .db
+        .pending_messages(&assistant_task_key(42))
+        .unwrap()
+        .is_empty());
+    assert!(shared
+        .db
+        .get_task(&assistant_task_key(42))
+        .unwrap()
+        .is_none());
+    let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+    assert_eq!(
+        shared
+            .db
+            .meta_get(&format!("suggestions.turns.{day}"))
+            .unwrap(),
+        None,
+        "no budget spent"
+    );
+    assert!(say(&shared, "/suggestions")
+        .text
+        .starts_with("suggestions: on"));
+}
+
+#[test]
+fn a_second_tick_that_read_the_same_due_time_does_not_run_the_pass() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    make_due(&shared);
+    let seen = shared.db.meta_get("suggestions.next_at").unwrap();
+    // The winner moves the planned pass from the time both ticks read.
+    let later =
+        crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24));
+    assert!(crate::telegram::suggestions::claim_pass(&shared, seen.as_deref(), &later).unwrap());
+    // The second tick still holds the old time: it loses and changes nothing.
+    let other =
+        crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(48));
+    assert!(!crate::telegram::suggestions::claim_pass(&shared, seen.as_deref(), &other).unwrap());
+    assert_eq!(
+        shared.db.meta_get("suggestions.next_at").unwrap(),
+        Some(later)
+    );
+    // And a real tick after the winner sees a future time: nothing is queued.
+    crate::telegram::suggestions::on_tick(&shared);
+    assert!(shared
+        .db
+        .pending_messages(&assistant_task_key(42))
+        .unwrap()
+        .is_empty());
+}

@@ -117,6 +117,8 @@ fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Skip {
     AssistantOff,
+    /// This process runs no tasks (the hub service): no chat turn here.
+    NoTaskRunner,
     NoChat,
     /// The chat has a turn queued or running: try again next tick.
     Busy,
@@ -132,6 +134,7 @@ impl Skip {
     fn words(&self) -> String {
         match self {
             Skip::AssistantOff => "the assistant is off ([telegram.assistant])".into(),
+            Skip::NoTaskRunner => "this process runs no tasks (the hub service)".into(),
             Skip::NoChat => "no chat to send to".into(),
             Skip::Busy => "that chat has a turn queued or running".into(),
             Skip::Taken => "another pass was just started".into(),
@@ -168,11 +171,36 @@ pub(super) fn claim_turn(
     })
 }
 
+/// Move the planned pass from `seen` (the time this tick read) to `later`,
+/// in one transaction. False when another tick or process moved it first:
+/// that one runs the pass, this one does nothing.
+pub(super) fn claim_pass(shared: &Shared, seen: Option<&str>, later: &str) -> Result<bool> {
+    let mut won = false;
+    shared.db.meta_update(META_NEXT, |old| {
+        (old == seen).then(|| {
+            won = true;
+            later.to_string()
+        })
+    })?;
+    Ok(won)
+}
+
+/// Give a turn back when its pass could not be queued.
+fn refund_turn(shared: &Shared, now: jiff::Timestamp) {
+    let _ = shared.db.meta_update(&turns_key(now), |old| {
+        let used: u32 = old.and_then(|s| s.parse().ok()).unwrap_or(0);
+        (used > 0).then(|| (used - 1).to_string())
+    });
+}
+
 /// The checks before a pass: the assistant is on, there is a chat, and it
 /// is free.
 fn ready(shared: &Shared, cfg: &Config) -> std::result::Result<Target, Skip> {
     if !cfg.telegram.assistant.enabled {
         return Err(Skip::AssistantOff);
+    }
+    if !shared.role().runs_tasks() {
+        return Err(Skip::NoTaskRunner);
     }
     let target = target(shared, cfg).ok_or(Skip::NoChat)?;
     if !super::watch::can_ask(shared, &target) {
@@ -192,7 +220,10 @@ fn pass_now(shared: &Shared, cfg: &Config) -> Result<std::result::Result<(), Ski
     if let Err(why) = claim_turn(shared, cfg, now)? {
         return Ok(Err(why));
     }
-    queue(shared, cfg, &target)?;
+    if let Err(e) = queue(shared, cfg, &target) {
+        refund_turn(shared, now);
+        return Err(e);
+    }
     shared
         .db
         .meta_set(META_NEXT, &crate::rfc3339::millis(now + every(cfg)))?;
@@ -214,7 +245,8 @@ pub fn on_tick(shared: &Shared) {
         return;
     }
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-        if !active(shared, &cfg) {
+        // The hub service runs no tasks, so no chat turn: nothing to plan.
+        if !active(shared, &cfg) || !shared.role().runs_tasks() {
             return Ok(());
         }
         let now = jiff::Timestamp::now();
@@ -242,18 +274,17 @@ pub fn on_tick(shared: &Shared) {
         // Move the next time from the one this tick read, in one
         // transaction: only one tick (one process) takes this pass.
         let later = crate::rfc3339::millis(now + every(&cfg));
-        let mut won = false;
-        shared.db.meta_update(META_NEXT, |old| {
-            (old == seen.as_deref()).then(|| {
-                won = true;
-                later.clone()
-            })
-        })?;
+        let won = claim_pass(shared, seen.as_deref(), &later)?;
         let Some(target) = target.filter(|_| won) else {
             return Ok(());
         };
         match claim_turn(shared, &cfg, now)? {
-            Ok(()) => queue(shared, &cfg, &target)?,
+            Ok(()) => {
+                if let Err(e) = queue(shared, &cfg, &target) {
+                    refund_turn(shared, now);
+                    return Err(e);
+                }
+            }
             Err(why) => tracing::info!("suggestions: pass skipped: {}", why.words()),
         }
         Ok(())

@@ -1169,7 +1169,9 @@ The day's budget and the next time are each taken in one transaction, so
 two ticks or two processes on one state db never both run a pass.
 
 - It needs the assistant on (`[telegram.assistant] enabled`); `atr doctor`
-  warns otherwise.
+  warns otherwise. A bot in the hub service runs no tasks, so it plans and
+  queues no pass there (`/suggestions now` gets the hub's "runs no tasks"
+  reply; status, `on` and `off` still answer).
 - It is a normal chat turn: it takes no worktree slot, does not count
   toward a provider's `max_parallel`, and waits when real work fills the
   provider.

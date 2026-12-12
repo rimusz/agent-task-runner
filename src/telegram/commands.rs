@@ -262,10 +262,14 @@ pub(super) fn needs_task_runner(text: &str, plain_cmd: bool) -> bool {
     let text = text.trim();
     if text.starts_with('/') {
         let cmd = strip_bot_mention(text);
-        let word = cmd.split_whitespace().next().unwrap_or("");
+        let mut words = cmd.split_whitespace();
+        let word = words.next().unwrap_or("");
+        let arg = words.next().unwrap_or("");
         return super::command_table::lookup(word).is_some_and(|c| match c.group {
             super::command_table::Group::Work => true,
             super::command_table::Group::Chat => c.name != "help",
+            // A suggestions pass is a chat turn: none on a hub.
+            super::command_table::Group::Suggestions => arg == "now",
             // Supervises the tasks of this process: none on a hub.
             _ => c.name == "watch",
         });
