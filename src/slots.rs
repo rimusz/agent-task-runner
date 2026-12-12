@@ -103,7 +103,7 @@ fn pair(inflight: u32, max: u32) -> String {
 }
 
 pub fn classify(cfg: &Config, task: &Task) -> TaskSlot {
-    if exempt(task) {
+    if exempt(cfg, task) {
         return TaskSlot::Exempt;
     }
     // A review lane is a read-only answer (#356), whatever class label the
@@ -123,17 +123,29 @@ pub fn classify(cfg: &Config, task: &Task) -> TaskSlot {
     TaskSlot::Coding
 }
 
-fn exempt(task: &Task) -> bool {
+fn exempt(cfg: &Config, task: &Task) -> bool {
     crate::tui::is_tui_key(&task.key)
         || crate::telegram::is_assistant_key(&task.key)
         || task.role == "reflect"
-        || task.role == "plan"
+        // A proof or review lane left in the planning role by an older atr
+        // runs as one task (#480), inside its slot cap.
+        || (task.role == "plan" && !never_plans(cfg, task))
 }
 
 pub(crate) fn is_proof_lane(cfg: &Config, task: &Task) -> bool {
-    !exempt(task)
+    !exempt(cfg, task)
         && !is_review_lane(task)
         && (proof_label(cfg, task) || crate::hub::is_proof_key(&task.key))
+}
+
+/// A proof lane or review lane never takes a planning turn (#480). A
+/// planning run was not a proof lane (`exempt`), so it skipped the GitHub
+/// lookup and its pool tree started at the base branch; the kept tree then
+/// carried that base into the real run. Does not look at `role`. A plain
+/// check-only task still plans: it has no pull request head to start at,
+/// and its subtasks inherit the flag.
+pub(crate) fn never_plans(cfg: &Config, task: &Task) -> bool {
+    is_review_lane(task) || proof_label(cfg, task) || crate::hub::is_proof_key(&task.key)
 }
 
 /// A hub review lane task (`<key>-review-cli` / `-review-agy`, #356).
@@ -604,6 +616,44 @@ mod tests {
         };
         assert!(!is_review_lane(&plain));
         assert_eq!(classify(&cfg, &plain), TaskSlot::Testing);
+    }
+
+    #[test]
+    fn proof_and_review_lanes_never_plan() {
+        let cfg = cfg();
+        let task = |key: &str, labels: &str| Task {
+            key: key.into(),
+            labels: labels.into(),
+            ..Task::default()
+        };
+        assert!(never_plans(&cfg, &task("app-repo-5", "atr:test")));
+        assert!(never_plans(&cfg, &task("app-repo-5-android", "")));
+        assert!(never_plans(
+            &cfg,
+            &task("app-repo-5-review-agy", "atr:review-agy")
+        ));
+        assert!(!never_plans(
+            &cfg,
+            &Task {
+                check_only: true,
+                ..task("app-repo-5", "")
+            }
+        ));
+        assert!(!never_plans(&cfg, &task("app-repo-5", "bug")));
+        // The planning role itself does not hide a proof lane (#480): it
+        // stays in the testing cap, not slot-exempt.
+        let leftover = Task {
+            role: "plan".into(),
+            ..task("app-repo-5", "atr:test")
+        };
+        assert!(never_plans(&cfg, &leftover));
+        assert!(is_proof_lane(&cfg, &leftover));
+        assert_eq!(classify(&cfg, &leftover), TaskSlot::Testing);
+        let coding_plan = Task {
+            role: "plan".into(),
+            ..task("app-repo-5", "bug")
+        };
+        assert_eq!(classify(&cfg, &coding_plan), TaskSlot::Exempt);
     }
 
     fn host(total: u32, testing: u32, coding: u32, research: u32) -> HostConfig {

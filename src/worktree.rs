@@ -95,8 +95,13 @@ pub enum KeptStart {
     /// pull request moved on since the tree was made: the note is then the
     /// older head the tree holds.
     Recorded { sha: String, at_head: bool },
-    /// No note, and none can be worked out: `protect_tests` compares with
-    /// the base branch. The text says why.
+    /// The tree holds none of the pull request (no HEAD, no shared history,
+    /// or it started at the base branch): the caller resets it to the head
+    /// (#480). The text says why.
+    OffPr(String),
+    /// The tree holds the pull request but the note could not be written:
+    /// the tree is left as it is and `protect_tests` compares with the base
+    /// branch. The text says why.
     Base(String),
 }
 
@@ -109,7 +114,8 @@ pub enum KeptStart {
 /// The note is the commit the tree started at: the newest commit the tree
 /// shares with `pr_head`. That is `pr_head` itself while the pull request has
 /// not moved, else the older head the tree was made at. A tree that holds
-/// none of the pull request (it started at the base branch) gets no note.
+/// none of the pull request (it started at the base branch) gets no note:
+/// [`KeptStart::OffPr`].
 pub fn proof_start_on_kept_tree(
     repo: &Path,
     wt: &Path,
@@ -121,11 +127,11 @@ pub fn proof_start_on_kept_tree(
         return KeptStart::Noted(sha);
     }
     let Some(head) = resolve_commit(wt, "HEAD") else {
-        return KeptStart::Base("the kept tree has no HEAD commit".into());
+        return KeptStart::OffPr("the kept tree has no HEAD commit".into());
     };
     let short = |s: &str| s.chars().take(12).collect::<String>();
     let Some(shared) = merge_base(wt, &head, pr_head) else {
-        return KeptStart::Base(format!(
+        return KeptStart::OffPr(format!(
             "the kept tree at {} shares no history with the pull request head {}",
             short(&head),
             short(pr_head)
@@ -140,7 +146,7 @@ pub fn proof_start_on_kept_tree(
             .iter()
             .any(|b| resolve_commit(repo, b).is_some() && is_merged_into(repo, &shared, b));
         if on_base {
-            return KeptStart::Base(format!(
+            return KeptStart::OffPr(format!(
                 "the kept tree at {} holds none of the pull request (head {}): it started at the base branch",
                 short(&head),
                 short(pr_head)
@@ -175,6 +181,37 @@ fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
 pub fn reset_read_only_tree(wt: &Path, head: &str) -> Result<()> {
     git_ok(wt, &["reset", "-q", "--hard", head])?;
     git_ok(wt, &["clean", "-fdq"])
+}
+
+/// Put a kept proof lane tree that holds none of the pull request
+/// ([`KeptStart::OffPr`]) back at `head` on `branch`, exactly as a pool slot
+/// is reset for a new task (#480). Uncommitted leftovers are saved under
+/// `refs/atr/leftover/...` first, and so is a HEAD with commits that are on
+/// neither `head` nor the base branch. Returns that HEAD ref, if any.
+pub fn reset_kept_tree(
+    repo: &Path,
+    wt: &Path,
+    key: &str,
+    branch: &str,
+    head: &str,
+    base: &str,
+) -> Result<Option<String>> {
+    let saved_head = resolve_commit(wt, "HEAD")
+        .filter(|h| {
+            !is_merged_into(wt, h, head)
+                && ![base.to_string(), format!("origin/{base}")]
+                    .iter()
+                    .any(|b| resolve_commit(wt, b).is_some() && is_merged_into(wt, h, b))
+        })
+        .map(|h| -> Result<String> {
+            let name = format!("{}-head", leftover_ref_name(wt));
+            git_ok(wt, &["update-ref", &name, &h])?;
+            Ok(name)
+        })
+        .transpose()?;
+    detach_branch_elsewhere(repo, wt, branch);
+    reset_pool_slot(wt, key, branch, head)?;
+    Ok(saved_head)
 }
 
 /// Forget [`record_proof_start`]: the tree was reset to something else.
