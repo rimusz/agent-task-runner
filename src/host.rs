@@ -63,6 +63,8 @@ pub struct HostSnapshot {
     pub memory_free_pct: Option<u8>,
     /// Swap used, MiB. `None` when swap could not be read.
     pub swap_used_mb: Option<u64>,
+    /// Installed RAM in MiB. `None` when it could not be read.
+    pub total_memory_mb: Option<u64>,
 }
 
 impl HostSnapshot {
@@ -74,6 +76,7 @@ impl HostSnapshot {
             memory_pressure: MemoryPressure::Unknown,
             memory_free_pct: None,
             swap_used_mb: None,
+            total_memory_mb: None,
         }
     }
 }
@@ -278,6 +281,7 @@ fn read_sysinfo() -> Option<HostSnapshot> {
         memory_pressure,
         memory_free_pct,
         swap_used_mb,
+        total_memory_mb: crate::compute::total_memory_mb(),
     })
 }
 
@@ -457,6 +461,17 @@ pub fn sample_with(take: impl FnOnce() -> Option<HostSnapshot>) -> HostSnapshot 
     take().unwrap_or_else(|| HostSnapshot::unknown_rest(0.0, 1, MEMORY_UNKNOWN))
 }
 
+/// Available memory as people read it (#484): `13.1 of 48 GB free` when the
+/// installed RAM is known, else `13.1 GB free` (an older worker that does not
+/// report it). "Free" is available memory: free plus easily reclaimable.
+pub fn memory_free_text(available_mb: u64, total_mb: Option<u64>) -> String {
+    let avail = available_mb as f64 / 1024.0;
+    match total_mb.filter(|t| *t > 0) {
+        Some(total) => format!("{avail:.1} of {:.0} GB free", total as f64 / 1024.0),
+        None => format!("{avail:.1} GB free"),
+    }
+}
+
 pub fn format_line(cfg: &HostConfig, snap: &HostSnapshot) -> String {
     format_line_at(cfg, snap, None, Instant::now())
 }
@@ -471,7 +486,7 @@ pub fn format_line_at(
     let mem = if snap.available_memory_mb == MEMORY_UNKNOWN {
         "memory unknown".to_string()
     } else {
-        format!("{} MiB free", snap.available_memory_mb)
+        memory_free_text(snap.available_memory_mb, snap.total_memory_mb)
     };
     let mut s = format!("host: load {:.2} on {} cores, {mem}", snap.load, snap.cores);
     s.push_str(&format!(", pressure {}", snap.memory_pressure.as_str()));
@@ -502,6 +517,7 @@ pub fn status_value(
         "load": snap.load,
         "cores": snap.cores,
         "available_memory_mb": snap.available_memory_mb,
+        "total_memory_mb": snap.total_memory_mb,
         "memory_pressure": snap.memory_pressure.as_str(),
         "memory_free_pct": snap.memory_free_pct,
         "swap_used_mb": snap.swap_used_mb,
@@ -815,6 +831,29 @@ SwapFree:       1048576 kB
         let waiting = held["waiting"].as_str().unwrap();
         assert!(waiting.contains("memory pressure warn"), "{waiting}");
         assert!(held["line"].as_str().unwrap().contains(waiting));
+    }
+
+    /// #484: the line and `/status` carry the installed RAM next to the
+    /// available amount; without it the line keeps the short form.
+    #[test]
+    fn line_shows_free_of_total_and_the_short_form_without_a_total() {
+        assert_eq!(memory_free_text(13_414, Some(49_152)), "13.1 of 48 GB free");
+        assert_eq!(memory_free_text(13_414, None), "13.1 GB free");
+        assert_eq!(memory_free_text(13_414, Some(0)), "13.1 GB free");
+        let known = HostSnapshot {
+            total_memory_mb: Some(49_152),
+            ..snap(0.2, 8, 13_414)
+        };
+        let line = format_line(&cfg(), &known);
+        assert!(line.contains(", 13.1 of 48 GB free,"), "{line}");
+        let v = status_value(&cfg(), &known, None, Instant::now());
+        assert_eq!(v["total_memory_mb"], 49_152);
+        assert_eq!(v["available_memory_mb"], 13_414);
+        let old = snap(0.2, 8, 13_414);
+        let line = format_line(&cfg(), &old);
+        assert!(line.contains(", 13.1 GB free,"), "{line}");
+        assert!(!line.contains(" of "), "{line}");
+        assert!(status_value(&cfg(), &old, None, Instant::now())["total_memory_mb"].is_null());
     }
 
     #[cfg(target_os = "macos")]
