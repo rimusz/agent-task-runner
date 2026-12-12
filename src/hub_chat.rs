@@ -95,6 +95,40 @@ pub struct Out {
     pub callback_toast: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_key: Option<String>,
+    /// A file to send instead of `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<Doc>,
+}
+
+/// Longest file a worker returns (a diff or a task's full output).
+const MAX_DOC_BYTES: usize = 512 * 1024;
+/// How a file stands in a message the worker's chat code returned.
+pub const DOC_MARK: &str = "\u{2063}atr-doc\u{2063}";
+
+/// A file the worker's bot would have sent (a long `/diff` or Full Log):
+/// the hub sends it with its own token (#447 part 2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Doc {
+    pub name: String,
+    #[serde(default)]
+    pub caption: String,
+    /// The file's text (diffs and logs are text).
+    pub text: String,
+}
+
+impl Doc {
+    pub fn new(name: &str, caption: &str, bytes: &[u8]) -> Self {
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        if text.len() > MAX_DOC_BYTES {
+            text = crate::util::truncate_utf8(&text, MAX_DOC_BYTES).to_string();
+            text.push_str("\n\n(cut at 512 KiB)\n");
+        }
+        Doc {
+            name: name.to_string(),
+            caption: caption.to_string(),
+            text,
+        }
+    }
 }
 
 impl Out {
@@ -105,6 +139,7 @@ impl Out {
             edit_message_id: o.edit_message_id,
             callback_toast: o.callback_toast.clone(),
             task_key: o.task_key.clone(),
+            document: None,
         }
     }
 }
@@ -163,11 +198,15 @@ pub struct View {
     pub status: Option<Value>,
     /// Why the last read failed; empty when it answered.
     pub error: String,
+    /// Failed reads in a row.
+    pub misses: u32,
 }
 
 impl View {
+    /// Answered, or missed one read since a good one (a slow `/status`
+    /// does not make a worker down; sending tells for sure).
     fn up(&self) -> bool {
-        self.error.is_empty() && self.status.is_some()
+        self.status.is_some() && (self.error.is_empty() || self.misses <= 1)
     }
 
     /// The `[[repo]]` names this worker can run a chat task on (enabled,
@@ -264,6 +303,7 @@ pub fn views(shared: &Shared) -> Vec<View> {
             View {
                 status: snap.and_then(|s| s.status.clone()),
                 error: snap.map(|s| s.error.clone()).unwrap_or_default(),
+                misses: snap.map_or(0, |s| s.misses),
                 worker: w,
             }
         })
@@ -755,9 +795,13 @@ pub fn forward(shared: &Shared, w: &WorkerEntry, req: Request) -> Vec<Outgoing> 
                     note_task(&shared.db, &w.name, k);
                     format!("{}/{k}", w.name)
                 });
+                let text = match &o.document {
+                    Some(d) => send_doc(shared, &req, &w.name, d),
+                    None => o.text,
+                };
                 Outgoing {
                     chat_id: chat,
-                    text: o.text,
+                    text,
                     markup,
                     edit_message_id: o.edit_message_id,
                     callback_toast: o.callback_toast,
@@ -773,6 +817,32 @@ pub fn forward(shared: &Shared, w: &WorkerEntry, req: Request) -> Vec<Outgoing> 
             }
             vec![o]
         }
+    }
+}
+
+/// Send a worker's file with the hub's own bot (Telegram), or, in Slack, as
+/// shortened text; the line to show next to it.
+fn send_doc(shared: &Shared, req: &Request, worker: &str, d: &Doc) -> String {
+    if req.slack.is_some() {
+        let head = clip(&d.text, 2800);
+        return format!(
+            "{}\n\n{head}\n\n(shortened: {} is {} KiB; the whole file is on worker {worker})",
+            d.caption,
+            d.name,
+            d.text.len().div_ceil(1024)
+        );
+    }
+    let cfg = shared.config.read().unwrap().clone();
+    if crate::telegram::send_document_to(
+        &cfg.telegram,
+        req.chat,
+        &d.name,
+        d.text.as_bytes(),
+        &d.caption,
+    ) {
+        format!("📎 {} attached", d.name)
+    } else {
+        format!("could not attach {}", d.name)
     }
 }
 
@@ -917,10 +987,30 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     }
     tracing::info!(kind = ?req.kind, slack = req.slack.is_some(), "worker chat: command from the hub's chat bot");
     match crate::telegram::run_forwarded(shared, &req) {
-        Ok(outs) => Reply {
-            code: 200,
-            body: json!({"ok": true, "outgoing": outs.iter().map(Out::of).collect::<Vec<_>>()}),
-        },
+        Ok((outs, docs)) => {
+            let outs: Vec<Out> = outs
+                .iter()
+                .map(|o| {
+                    let doc = o
+                        .text
+                        .strip_prefix(DOC_MARK)
+                        .and_then(|i| i.parse::<usize>().ok())
+                        .and_then(|i| docs.get(i).cloned());
+                    match doc {
+                        Some(d) => Out {
+                            text: String::new(),
+                            document: Some(d),
+                            ..Out::of(o)
+                        },
+                        None => Out::of(o),
+                    }
+                })
+                .collect();
+            Reply {
+                code: 200,
+                body: json!({"ok": true, "outgoing": outs}),
+            }
+        }
         Err((code, why)) => err(code, &why),
     }
 }

@@ -486,7 +486,55 @@ pub(super) fn diff_outgoing(shared: &Shared, chat: i64, key: &str) -> Outgoing {
     }
 }
 
+/// Send a file with this process's bot to an allowed chat (the hub's bot
+/// sends a worker's file, #447 part 2). False when it was not sent.
+pub(crate) fn send_document_to(
+    cfg: &TelegramConfig,
+    chat: i64,
+    name: &str,
+    bytes: &[u8],
+    caption: &str,
+) -> bool {
+    match bot_token(cfg) {
+        Some(token) if allowed_chats(cfg).contains(&chat) => {
+            super::client::send_document(cfg, &token, chat, name, bytes, caption).is_ok()
+        }
+        _ => false,
+    }
+}
+
+thread_local! {
+    /// Set while a command the hub's bot handed over runs (#447 part 2):
+    /// a file is returned to the hub, which sends it with its own token.
+    static FORWARD_DOCS: std::cell::RefCell<Option<Vec<crate::hub_chat::Doc>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` keeping every file it would send for the hub; the files come
+/// back with what `f` returned. In the returned messages a file stands as
+/// [`crate::hub_chat::DOC_MARK`] followed by its index.
+pub(crate) fn capturing_docs<T>(f: impl FnOnce() -> T) -> (T, Vec<crate::hub_chat::Doc>) {
+    let prev = FORWARD_DOCS.with(|d| d.replace(Some(Vec::new())));
+    let out = f();
+    let docs = FORWARD_DOCS.with(|d| d.replace(prev)).unwrap_or_default();
+    (out, docs)
+}
+
 fn send_doc_note(shared: &Shared, chat: i64, name: &str, bytes: &[u8], caption: &str) -> Outgoing {
+    let kept = FORWARD_DOCS.with(|d| {
+        d.borrow_mut().as_mut().map(|docs| {
+            docs.push(crate::hub_chat::Doc::new(name, caption, bytes));
+            docs.len() - 1
+        })
+    });
+    if let Some(i) = kept {
+        return outgoing(
+            chat,
+            format!("{}{i}", crate::hub_chat::DOC_MARK),
+            None,
+            None,
+        );
+    }
     let cfg = shared.config.read().unwrap().telegram.clone();
     let sent = match bot_token(&cfg) {
         Some(token) if allowed_chats(&cfg).contains(&chat) => {
@@ -671,6 +719,47 @@ pub(crate) fn send_task_reply(
     } else if let Some(spec) = to.strip_prefix("sl:") {
         crate::slack::deliver_task_reply(cfg, spec, text);
     }
+}
+
+/// A held task reply sent by this worker after all (#447 part 2): no
+/// buttons and no task binding (the hub's bot receives taps and replies).
+/// True only when it went out (Slack: queued with a bot token).
+pub(crate) fn send_task_reply_here(cfg: &Config, to: &str, text: &str) -> bool {
+    if let Some(chat) = to.strip_prefix("tg:").and_then(|c| c.parse::<i64>().ok()) {
+        let tg = &cfg.telegram;
+        let Some(token) = bot_token(tg) else {
+            return false;
+        };
+        if !allowed_chats(tg).contains(&chat) {
+            return false;
+        }
+        let sent = match text.strip_prefix(HTML_MARK) {
+            Some(html) => {
+                let body = sanitize_full(html, &[&token]);
+                match super::client::send_message_mode(tg, &token, chat, &body, None, Some("HTML"))
+                {
+                    Err(e) if e.starts_with("HTTP 400") => {
+                        let plain = body.replace(['<', '>'], " ");
+                        super::client::send_message_mode(tg, &token, chat, &plain, None, None)
+                    }
+                    other => other,
+                }
+            }
+            None => {
+                let body = sanitize(text, &[&token]);
+                super::client::send_message_mode(tg, &token, chat, &body, None, None)
+            }
+        };
+        return sent.is_ok();
+    }
+    if let Some(spec) = to.strip_prefix("sl:") {
+        if crate::slack::bot_token(&cfg.slack).is_none() {
+            return false;
+        }
+        crate::slack::deliver_task_reply(cfg, spec, text);
+        return true;
+    }
+    false
 }
 
 /// Slack's task reply, or left to the hub's bot (#447 part 2).

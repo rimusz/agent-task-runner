@@ -101,7 +101,8 @@ pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
 pub(crate) use task_card::{
-    deliver_slack_task_reply, deliver_task_reply, send_task_reply, task_button_ok,
+    deliver_slack_task_reply, deliver_task_reply, send_document_to, send_task_reply,
+    send_task_reply_here, task_button_ok,
 };
 
 /// The item origin (`tg:<chat>`, `sl:<channel>[/<thread>]`) of a chat

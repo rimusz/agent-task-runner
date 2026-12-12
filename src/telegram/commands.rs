@@ -344,7 +344,7 @@ pub(super) fn remote_task_message(
 pub(crate) fn run_forwarded(
     shared: &Shared,
     req: &crate::hub_chat::Request,
-) -> std::result::Result<Vec<Outgoing>, (u16, String)> {
+) -> std::result::Result<(Vec<Outgoing>, Vec<crate::hub_chat::Doc>), (u16, String)> {
     use crate::hub_chat::Kind;
     let transport = match &req.slack {
         Some(s) => {
@@ -376,14 +376,18 @@ pub(crate) fn run_forwarded(
             Transport::Telegram
         }
     };
-    Ok(with_transport(transport, || match req.kind {
-        Kind::Message => vec![handle_command(
-            shared,
-            req.chat,
-            &strip_bot_mention(&req.text),
-        )],
-        Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
-        Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
+    // A file (a long diff or log) goes back to the hub, never out with a
+    // token this worker may not have.
+    Ok(super::task_card::capturing_docs(|| {
+        with_transport(transport, || match req.kind {
+            Kind::Message => vec![handle_command(
+                shared,
+                req.chat,
+                &strip_bot_mention(&req.text),
+            )],
+            Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
+            Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
+        })
     }))
 }
 

@@ -12,7 +12,10 @@
 //! whole mesh. A hub that never says `chat_alerts` (one older than this, or
 //! one without a bot) gets nothing to send, and a card the hub has not taken
 //! after [`FALLBACK_SECS`] is sent from the worker after all. `[notify.tincan]`
-//! pings and the line to the chat that started a task stay with the worker.
+//! pings stay with the worker. The reply to the chat that started a task
+//! (#447 part 2) goes the same way when the hub says `chat_replies` for that
+//! front end; one the worker must send itself keeps its row until it went
+//! out (a worker without a bot token waits for the hub), for a day at most.
 
 use super::*;
 
@@ -277,21 +280,34 @@ pub(super) fn has_held(shared: &Shared) -> bool {
 /// Send a held card from this worker after all: its own Telegram and Slack
 /// settings decide where it goes (Telegram can send without its bot on).
 /// A held reply goes to its chat the way this worker sends replies.
-fn send_here(shared: &Shared, cfg: &Config, held: &HeldAlert) {
+/// A held reply goes without its buttons: the hub's bot receives the taps,
+/// and it knows nothing of a button this worker made. False: it could not
+/// be sent from here (no bot token, a send that failed); keep it.
+fn send_here(cfg: &Config, held: &HeldAlert) -> bool {
     if !held.alert.reply_to.is_empty() {
-        crate::telegram::send_task_reply(
-            shared,
-            cfg,
-            &held.alert.reply_to,
-            &held.alert.text,
-            held.alert.markup.clone(),
-            &held.alert.task,
-        );
-        return;
+        return crate::telegram::send_task_reply_here(cfg, &held.alert.reply_to, &held.alert.text);
     }
     let event = crate::notify::Event::parse_in(&held.alert.event, "held alert")
         .unwrap_or(crate::notify::Event::Failed);
     crate::notify::emit_chat_alert(cfg, event, &card_of(&held.alert, ""), false);
+    true
+}
+
+/// After a send from here was tried: drop the row when it went out, or when
+/// it is older than a day (nobody could send it); else keep it.
+fn settle_here(shared: &Shared, meta: &str, held: &HeldAlert, sent: bool, now: Timestamp) -> bool {
+    let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
+    if sent {
+        let _ = shared.db.meta_delete(meta);
+        return true;
+    }
+    if age.is_none_or(|a| a > KEEP_SECS) {
+        tracing::warn!(task = %held.alert.task, "a task reply could not be sent for a day (no hub took it and this worker has no bot token); dropping it");
+        let _ = shared.db.meta_delete(meta);
+        return true;
+    }
+    tracing::debug!(task = %held.alert.task, "task reply not sent from this worker; kept for the hub");
+    false
 }
 
 /// The held cards for the next report, oldest first. One the hub has not
@@ -309,14 +325,16 @@ pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
         };
         let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
         if !hub_sends || age.is_none_or(|a| a > FALLBACK_SECS) {
-            if hub_sends {
-                tracing::warn!(id = %id, "the hub did not take a task alert in time; sending it from this worker");
-            } else {
-                tracing::info!(id = %id, "the hub no longer sends chat alerts; sending a held task alert from this worker");
+            let sent = send_here(cfg, &held);
+            if sent && hub_sends {
+                tracing::warn!(id = %id, "the hub did not take a task alert in time; sent it from this worker");
+            } else if sent {
+                tracing::info!(id = %id, "the hub no longer sends chat alerts; sent a held task alert from this worker");
             }
-            send_here(shared, cfg, &held);
-            let _ = shared.db.meta_delete(&meta);
-            continue;
+            if settle_here(shared, &meta, &held, sent, now) || !hub_sends {
+                continue;
+            }
+            // Not sent from here: the hub may still take it.
         }
         rows.push(held);
     }
@@ -380,11 +398,18 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
                 .ok()
                 .flatten()
                 .and_then(|raw| serde_json::from_str::<HeldAlert>(&raw).ok());
-            if let Some(held) = held {
-                tracing::warn!(id = %id, "the hub will not send this task alert; sending it from this worker");
-                send_here(shared, &cfg, &held);
+            match held {
+                Some(held) => {
+                    let sent = send_here(&cfg, &held);
+                    if sent {
+                        tracing::warn!(id = %id, "the hub will not send this task alert; sent it from this worker");
+                    }
+                    settle_here(shared, &meta, &held, sent, Timestamp::now());
+                }
+                None => {
+                    let _ = shared.db.meta_delete(&meta);
+                }
             }
-            let _ = shared.db.meta_delete(&meta);
         }
     }
 }

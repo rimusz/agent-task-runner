@@ -558,6 +558,7 @@ fn routing_pieces() {
         worker: w(name, hold),
         status: Some(st(repos, running)),
         error: String::new(),
+        misses: 0,
     };
     // The lighter of two workers with the repo; by GitHub slug too.
     let views = vec![
@@ -803,4 +804,97 @@ fn a_workers_status_wins_over_a_note_for_a_task_key() {
     // A key no /status lists: the note (from a worker's own answer) decides.
     note_task(&m.hub.db, "m2", "gone-1");
     assert_eq!(resolve_key(&m.hub, "gone-1").unwrap().0.name, "m2");
+}
+
+fn held_replies(m: &Mesh) -> usize {
+    m.worker.db.meta_with_prefix("hub_alert:").unwrap().len()
+}
+
+#[test]
+fn a_long_log_from_a_worker_is_sent_by_the_hubs_bot() {
+    let m = mesh();
+    m.worker.db.upsert_task("app-31", "/repo", None).unwrap();
+    let long = format!("MARK-LOG-START\n{}", "line of output\n".repeat(400));
+    m.worker
+        .db
+        .set_task_result("app-31", &long, "", None)
+        .unwrap();
+    let data = keep_callback(&m.hub.db, "m1", "dl:app-31");
+    let outs = say(&m.hub, &tg_tap(&data));
+    assert_eq!(outs[0].text, "📎 app-31.md attached", "{outs:?}");
+    let hub = m.hub_tg.lock().unwrap().clone();
+    assert!(
+        hub.iter().any(|b| b.contains("MARK-LOG-START")),
+        "the hub's bot sent the file"
+    );
+    assert!(
+        !m.worker_tg
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains("MARK-LOG-START")),
+        "the worker sends nothing itself"
+    );
+    // Slack gets the start of it, and says it is shortened.
+    let outs =
+        crate::telegram::handle_slack_callback(&m.hub, "D123", None, "U1", &data, true).unwrap();
+    assert!(outs[0].text.contains("MARK-LOG-START"), "{outs:?}");
+    assert!(outs[0].text.contains("shortened"), "{outs:?}");
+}
+
+#[test]
+fn a_reply_the_worker_cannot_send_is_kept_and_one_it_sends_has_no_buttons() {
+    let m = mesh();
+    report_once(&m);
+    let wcfg = m.worker.config.read().unwrap().clone();
+    let markup = json!({"inline_keyboard": [[{"text": "Retry", "callback_data": "rt:app-41"}]]});
+    assert!(crate::hub_report::leave_reply_to_hub(
+        &m.worker,
+        &wcfg,
+        &task("app-41"),
+        "tg:42",
+        "MARK-KEPT app-41 finished",
+        Some(&markup),
+    ));
+    // The hub goes down past the fallback, and this worker has no bot token.
+    crate::hub_report::age_held_for_test(&m.worker, 3600);
+    {
+        let mut cfg = m.worker.config.write().unwrap();
+        cfg.hub_report.hub_url = "http://127.0.0.1:1".into();
+        cfg.telegram.bot_token_env = "ATR_TEST_HUB_CHAT_NO_SUCH_TOKEN".into();
+    }
+    let cfg = m.worker.config.read().unwrap().clone();
+    assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());
+    assert_eq!(held_replies(&m), 1, "kept: nobody sent it");
+    assert!(!m
+        .worker_tg
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|b| b.contains("MARK-KEPT")));
+    // With a token it goes out from here, without the hub's buttons.
+    m.worker.config.write().unwrap().telegram.bot_token_env = TOKEN_ENV.into();
+    let cfg = m.worker.config.read().unwrap().clone();
+    assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());
+    let sent = m.worker_tg.lock().unwrap().clone();
+    let msg = sent
+        .iter()
+        .find(|b| b.contains("MARK-KEPT"))
+        .unwrap_or_else(|| panic!("sent from the worker: {sent:?}"));
+    assert!(
+        !msg.contains("rt:app-41") && !msg.contains("reply_markup"),
+        "{msg}"
+    );
+    assert_eq!(held_replies(&m), 0);
+}
+
+#[test]
+fn the_key_goes_only_to_a_plain_base_url() {
+    use crate::hub_command::safe_url;
+    assert!(safe_url("https://m1.example.com"));
+    assert!(safe_url("http://127.0.0.1:7421"));
+    assert!(!safe_url("http://127.0.0.1:7421@other.example.com"));
+    assert!(!safe_url("https://user@m1.example.com"));
+    assert!(!safe_url("http://other.example.com"));
+    assert!(!safe_url("https://m1.example.com?x=1"));
 }
