@@ -176,9 +176,10 @@ pub struct RawHubReport {
     /// Time between heartbeats. Default `30s` (5s to 10m).
     #[serde(default)]
     pub heartbeat_interval: String,
-    /// File with the key for the hub's `POST /hub/command` (the same key as
-    /// the hub's `[hub] command_token_file`). Empty = chat `/drain`,
-    /// `/undrain` and `/workers` are not sent to the hub.
+    /// File with the hub's key (the same key as the hub's `[hub]
+    /// command_token_file`): a bot here sends it to the hub's `POST
+    /// /hub/command`, `POST /worker/chat` checks it, and reports carry it.
+    /// Empty = all three are off.
     #[serde(default)]
     pub command_token_file: String,
 }

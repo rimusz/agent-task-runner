@@ -378,6 +378,17 @@ fn slack_alerts_only_is_moved_without_waiting_for_a_receiver() {
     assert!(!out.contains("warning"), "{out}");
     assert!(cfg(&pair.hub_cfg).slack.enabled);
     assert!(!cfg(&pair.worker_cfg).slack.enabled);
+    // #447 part 5: the move says the hub has no key for the workers yet
+    // (a note, not a warning: hub commands and alerts work without it).
+    assert!(
+        out.contains(
+            "note: the bot runs in the hub service, but hub.toml has no [hub] command_token_file"
+        ),
+        "{out}"
+    );
+    // Moving back says nothing about it.
+    let out = run(&pair, Kind::Worker, fast()).unwrap();
+    assert!(!out.contains("command_token_file"), "{out}");
 }
 
 #[test]
@@ -514,4 +525,88 @@ fn the_plan_is_said_before_the_files_are_written() {
             .any(|l| l.starts_with("saved both files in ")),
         "{seen:?}"
     );
+}
+
+/// #447 part 5: a bot in the hub service hands task commands, the assistant
+/// and `/watch` to the workers with one key. The doctor warns, without
+/// showing a key, until the hub and the worker on this host name the same
+/// one; nothing is said while the bot is in the worker service.
+#[test]
+fn doctor_warns_a_hub_bot_without_the_workers_key() {
+    let report = |key: &str| {
+        format!("[hub_report]\nhub_url = \"http://127.0.0.1:7421\"\nworker = \"host-a\"\ncommand_token_file = \"{key}\"\n")
+    };
+    let set_hub_key = |pair: &Pair, key: &Path| {
+        let text = fs::read_to_string(&pair.hub_cfg).unwrap().replace(
+            "[hub]\nenabled = true\n",
+            &format!(
+                "[hub]\nenabled = true\ncommand_token_file = \"{}\"\n",
+                key.display()
+            ),
+        );
+        fs::write(&pair.hub_cfg, text).unwrap();
+    };
+
+    // The bot in the worker service: the worker's bot forwards (the
+    // fallback), nothing to say here.
+    let (_h, pair) = host(TG_ON, "");
+    assert!(key_line(&pair).is_none());
+
+    // The bot in the hub service, no key in hub.toml.
+    let (h, pair) = host(TG_OFF, TG_ON);
+    let (detail, hint) = key_line(&pair).unwrap();
+    assert!(
+        detail.contains("hub.toml has no [hub] command_token_file"),
+        "{detail}"
+    );
+    assert!(hint.contains("[hub_report] command_token_file"), "{hint}");
+
+    // A key file that is not there yet.
+    let dir = h.path().join(".config/atr");
+    let key = dir.join("hub-command.token");
+    set_hub_key(&pair, &key);
+    assert!(key_line(&pair).unwrap().0.contains("missing or empty"));
+
+    // The hub's key, and a worker that reports with none.
+    fs::write(&key, "key-one-0123456789\n").unwrap();
+    let wtext = fs::read_to_string(&pair.worker_cfg).unwrap();
+    fs::write(
+        &pair.worker_cfg,
+        format!(
+            "{wtext}\n[hub_report]\nhub_url = \"http://127.0.0.1:7421\"\nworker = \"host-a\"\n"
+        ),
+    )
+    .unwrap();
+    let detail = key_line(&pair).unwrap().0;
+    assert!(
+        detail.contains("config.toml) has no [hub_report] command_token_file"),
+        "{detail}"
+    );
+
+    // Another key on the worker: refused there, and the line never shows
+    // either key.
+    let (h, pair) = host(&format!("{TG_OFF}{}", report("OTHER")), TG_ON);
+    let dir = h.path().join(".config/atr");
+    let (hk, wk) = (dir.join("hub.key"), dir.join("worker.key"));
+    fs::write(&hk, "key-one-0123456789\n").unwrap();
+    fs::write(&wk, "key-two-0123456789\n").unwrap();
+    let wtext = fs::read_to_string(&pair.worker_cfg)
+        .unwrap()
+        .replace("OTHER", &wk.display().to_string());
+    fs::write(&pair.worker_cfg, wtext).unwrap();
+    set_hub_key(&pair, &hk);
+    let (detail, hint) = key_line(&pair).unwrap();
+    assert!(detail.contains("hold different keys"), "{detail}");
+    assert!(!format!("{detail}{hint}").contains("key-"), "{detail}");
+
+    // The same key: nothing to say.
+    fs::write(&wk, "key-one-0123456789").unwrap();
+    assert!(key_line(&pair).is_none());
+
+    // A worker that does not report to the hub is not checked from here.
+    let (h, pair) = host(TG_OFF, TG_ON);
+    let k = h.path().join(".config/atr/hub.key");
+    fs::write(&k, "key-one-0123456789\n").unwrap();
+    set_hub_key(&pair, &k);
+    assert!(key_line(&pair).is_none());
 }

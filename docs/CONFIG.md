@@ -2187,7 +2187,7 @@ On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub
 hub_url = ""                  # base URL of the hub's listener, e.g. "https://mhost.example.ts.net"; empty = off
 worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
 heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
-command_token_file = ""       # file with the key for the hub's POST /hub/command; empty = chat /drain, /undrain, /workers, /hosts, /hub cycles|reassign|reset are not sent
+command_token_file = ""       # file with the hub's key: this bot sends it to POST /hub/command, the worker checks it on POST /worker/chat, and reports carry it; empty = all three off
 ```
 
 `hub_url` must start with `http://` or `https://` and hold no user, query or
@@ -2264,7 +2264,9 @@ the hub's view and the hub applies the change. Both files hold
 the same key (any long random string, for example
 `openssl rand -hex 32 > ~/.config/atr/hub-command.token && chmod 600 ~/.config/atr/hub-command.token`;
 on one host both settings can name the same file). atr never logs or shows the
-key. The bot sends it only over `https://` or to a hub on loopback. Details:
+key. The bot sends it only over `https://` or to a hub on loopback. This
+forwarding is the fallback for a bot that stays in the worker service; a bot
+in the hub service runs these commands itself. Details:
 [hub-and-workers.md](hub-and-workers.md#drain-and-undrain-from-chat-on-a-split-host).
 
 The same key works the other way when the bot runs in the hub service: the
@@ -2276,7 +2278,10 @@ worker; `https://` or loopback `status_url` only). A worker with
 `[hub_report] hub_url` and `command_token_file` set takes Telegram and Slack
 tasks from the hub even with its own bot off (an explicit `[[source]]` entry
 still decides). Keep `[telegram] allowed_chat_ids` on the worker: it answers
-only those chats. Details:
+only those chats. `atr service move-bot hub` does not write the key; `atr
+doctor` warns with a `chat bot key` line while the bot is on in `hub.toml`
+and the hub, or the worker on the same host, lacks it or holds another one.
+Details:
 [hub-and-workers.md](hub-and-workers.md#task-commands-through-the-hub).
 
 `assistant_worker` (#447 part 3): with the bot in the hub service, chat with
@@ -2289,7 +2294,11 @@ skills and suggestions settings, and its `<worktree_root>/_src/assistant`
 workspace. Turn the assistant on there. Empty: the hub picks the worker on its
 own host when it is up, else the first that is up, keeps it, and moves only
 when it does not answer (saying so in the chat). `hub-host`: the worker with a
-loopback `status_url`. The answers say which worker ran them. Details:
+loopback `status_url`. The answers say which worker ran them. The answers
+ride on the worker's reports, which carry its `[hub_report]
+command_token_file` key as a bearer token (to an `https://` or loopback
+`hub_url` only): with the key the hub keeps their buttons (Confirm, Retry,
+an item's replies), without it only their links. Details:
 [hub-and-workers.md](hub-and-workers.md#the-assistant-through-the-hub).
 
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue
