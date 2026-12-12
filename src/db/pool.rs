@@ -192,24 +192,42 @@ impl Db {
         if candidates.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let conn = self.lock();
-        let rows = load_pool_slots(&conn)?;
-        let mut out: Vec<Option<SlotHolder>> = Vec::with_capacity(candidates.len());
-        for (slot, path) in candidates {
-            let mut found = None;
-            for r in &rows {
-                if r.task_key == task_key || !crate::config::paths_eq(Path::new(&r.path), path) {
-                    continue;
+        // Every row first, under the db lock; `git` and process checks
+        // only after it is released (#479).
+        let (per_candidate, live, parked) = {
+            let conn = self.lock();
+            let rows = load_pool_slots(&conn)?;
+            let mut per_candidate = Vec::with_capacity(candidates.len());
+            for (_, path) in candidates {
+                let mut owners = Vec::new();
+                for r in &rows {
+                    if r.task_key == task_key || !crate::config::paths_eq(Path::new(&r.path), path)
+                    {
+                        continue;
+                    }
+                    let facts = hold_facts(&conn, &r.task_key, path, inflight)?;
+                    owners.push((r.task_key.clone(), r.acquired.clone(), facts));
                 }
-                let (hold, status) = pool_slot_hold(&conn, &r.task_key, path, inflight)?;
+                per_candidate.push(owners);
+            }
+            let live = live_worktree_rows(&conn, inflight)?;
+            let parked = parked_rows(&conn)?;
+            (per_candidate, live, parked)
+        };
+        let undelivered = &crate::worktree::undelivered_work;
+        let mut out: Vec<Option<SlotHolder>> = Vec::with_capacity(candidates.len());
+        for ((slot, path), owners) in candidates.iter().zip(per_candidate) {
+            let mut found = None;
+            for (task, acquired, facts) in owners {
+                let (hold, status) = facts.resolve(&task, path, undelivered);
                 if hold != Hold::No {
                     found = Some(SlotHolder {
                         slot: *slot,
                         path: path.to_string_lossy().into_owned(),
-                        task: r.task_key.clone(),
+                        task,
                         status,
                         parked: hold == Hold::Parked,
-                        acquired: r.acquired.clone(),
+                        acquired,
                     });
                     break;
                 }
@@ -225,8 +243,13 @@ impl Db {
             .map(|((_, p), _)| *p)
             .collect();
         if !open.is_empty() {
-            let live = live_worktrees(&conn, inflight)?;
-            let parked = undelivered_holders(&conn, &open)?;
+            let live_status = live.statuses();
+            let live = live.resolve();
+            let parked_status: HashMap<String, String> = parked
+                .iter()
+                .map(|r| (r.key.clone(), r.status.clone()))
+                .collect();
+            let parked = undelivered_holders_from(&parked, &open, undelivered);
             for ((slot, path), holder) in candidates.iter().zip(out.iter_mut()) {
                 if holder.is_some() {
                     continue;
@@ -245,10 +268,15 @@ impl Db {
                         None => return Ok(None),
                     },
                 };
+                let status = if is_parked {
+                    parked_status.get(&task)
+                } else {
+                    live_status.get(&task)
+                };
                 *holder = Some(SlotHolder {
                     slot: *slot,
                     path: path.to_string_lossy().into_owned(),
-                    status: task_status(&conn, &task)?,
+                    status: status.cloned().unwrap_or_default(),
                     task,
                     parked: is_parked,
                     acquired: String::new(),
@@ -260,48 +288,62 @@ impl Db {
 
     /// Every pool slot that is owned right now: live tasks, and parked tasks
     /// whose tree still has undelivered work (`atr slots`).
+    ///
+    /// The db rows are read under the db lock and every `git` call (and
+    /// process check) runs after it is released, so a stalled git cannot
+    /// hold up `/status`, `list_tasks` or self-heal (#479). Branch lookups
+    /// are bounded by [`crate::worktree::INSPECT_GIT_TIMEOUT`].
     pub fn held_pool_slots(&self) -> Result<Vec<SlotHolder>> {
-        let conn = self.lock();
+        self.held_pool_slots_with(
+            &crate::worktree::current_branch_bounded,
+            &crate::worktree::undelivered_work,
+        )
+    }
+
+    /// [`Db::held_pool_slots`] with the `git` side given: `branch_of` names
+    /// the branch checked out in a tree, `undelivered` says whether a tree
+    /// holds work a task has not delivered. A test passes slow ones.
+    pub(crate) fn held_pool_slots_with(
+        &self,
+        branch_of: &dyn Fn(&Path) -> Option<String>,
+        undelivered: &dyn Fn(&Path, &str) -> bool,
+    ) -> Result<Vec<SlotHolder>> {
+        let (slots, parked) = {
+            let conn = self.lock();
+            let mut slots = Vec::new();
+            for r in load_pool_slots(&conn)? {
+                let facts = hold_facts(&conn, &r.task_key, Path::new(&r.path), &[])?;
+                slots.push((r, facts));
+            }
+            (slots, parked_rows(&conn)?)
+        };
         let mut out: Vec<SlotHolder> = Vec::new();
-        for r in load_pool_slots(&conn)? {
-            let path = Path::new(&r.path);
-            let (hold, status) = pool_slot_hold(&conn, &r.task_key, path, &[])?;
+        for (r, facts) in slots {
+            let (hold, status) = facts.resolve(&r.task_key, Path::new(&r.path), undelivered);
             if hold == Hold::No {
                 continue;
             }
             out.push(SlotHolder {
                 slot: r.slot,
-                path: r.path.clone(),
-                task: r.task_key.clone(),
+                path: r.path,
+                task: r.task_key,
                 status,
                 parked: hold == Hold::Parked,
-                acquired: r.acquired.clone(),
+                acquired: r.acquired,
             });
         }
         // Parked tasks on a pool path that has no row yet.
-        let mut stmt = conn.prepare(&format!(
-            "SELECT t.key, t.status, t.worktree, t.check_only,
-                    (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
-             FROM tasks t
-             WHERE t.status IN ('waiting', 'needs_attention')
-               AND t.worktree IS NOT NULL AND t.worktree != ''
-               AND NOT {RELEASED}"
-        ))?;
-        let parked = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         // One `git` call per tree, not per finished task that once used it:
         // a tree on another task's branch is not held for this one.
         let mut branches: HashMap<String, Option<String>> = HashMap::new();
-        for (key, status, wt, check_only, last_outcome) in parked {
+        for ParkedRow {
+            key,
+            status,
+            worktree: wt,
+            check_only,
+            last_outcome,
+        } in parked
+        {
             let path = Path::new(&wt);
             if !crate::worktree::is_pool_worktree(path)
                 || out
@@ -312,17 +354,18 @@ impl Db {
             }
             let branch = branches
                 .entry(wt.clone())
-                .or_insert_with(|| crate::worktree::current_branch(path));
+                .or_insert_with(|| branch_of(path));
             if branch
                 .as_deref()
                 .is_some_and(|b| b != key && !b.ends_with(&format!("/{key}")))
-                || !holds_undelivered(
+                || !holds_undelivered_with(
                     &status,
                     Some(&wt),
                     check_only,
                     last_outcome.as_deref(),
                     &key,
                     path,
+                    undelivered,
                 )
             {
                 continue;
@@ -535,6 +578,79 @@ fn pool_slot_hold(
     path: &Path,
     inflight: &[String],
 ) -> Result<(Hold, String)> {
+    Ok(hold_facts(conn, task_key, path, inflight)?.resolve(
+        task_key,
+        path,
+        &crate::worktree::undelivered_work,
+    ))
+}
+
+/// What the db says about how a task holds a path. The rest (is an open
+/// run's process alive, does the tree hold undelivered work) needs a
+/// process check or `git`, so [`HoldFacts::resolve`] answers it, after the
+/// db lock is released where the caller can (#479).
+enum HoldFacts {
+    /// The task is gone.
+    Gone,
+    /// Running, in flight, or queued to continue on this path.
+    Live(String),
+    /// Anything else: live only through a live open run, parked only with
+    /// undelivered work in the tree.
+    Maybe {
+        status: String,
+        worktree: Option<String>,
+        check_only: bool,
+        last_outcome: Option<String>,
+        open_runs: Vec<OpenRunOwner>,
+    },
+}
+
+impl HoldFacts {
+    fn resolve(
+        self,
+        task_key: &str,
+        path: &Path,
+        undelivered: &dyn Fn(&Path, &str) -> bool,
+    ) -> (Hold, String) {
+        match self {
+            HoldFacts::Gone => (Hold::No, String::new()),
+            HoldFacts::Live(status) => (Hold::Live, status),
+            HoldFacts::Maybe {
+                status,
+                worktree,
+                check_only,
+                last_outcome,
+                open_runs,
+            } => {
+                if open_runs.iter().any(OpenRunOwner::live) {
+                    return (Hold::Live, status);
+                }
+                let hold = if holds_undelivered_with(
+                    &status,
+                    worktree.as_deref(),
+                    check_only,
+                    last_outcome.as_deref(),
+                    task_key,
+                    path,
+                    undelivered,
+                ) {
+                    Hold::Parked
+                } else {
+                    Hold::No
+                };
+                (hold, status)
+            }
+        }
+    }
+}
+
+/// The db side of [`pool_slot_hold`]: no `git`, no process check.
+fn hold_facts(
+    conn: &Connection,
+    task_key: &str,
+    path: &Path,
+    inflight: &[String],
+) -> Result<HoldFacts> {
     let row = conn
         .query_row(
             &format!(
@@ -554,45 +670,25 @@ fn pool_slot_hold(
         )
         .optional()?;
     let Some((status, worktree, check_only, last_outcome)) = row else {
-        return Ok((Hold::No, String::new()));
+        return Ok(HoldFacts::Gone);
     };
     if status == "running" || inflight.iter().any(|k| k == task_key) {
-        return Ok((Hold::Live, status));
-    }
-    if task_open_run_live(conn, task_key)? {
-        return Ok((Hold::Live, status));
+        return Ok(HoldFacts::Live(status));
     }
     if status == "queued" {
         if let Some(wt) = worktree.as_deref().filter(|w| !w.is_empty()) {
             if crate::config::paths_eq(Path::new(wt), path) {
-                return Ok((Hold::Live, status));
+                return Ok(HoldFacts::Live(status));
             }
         }
     }
-    let hold = if holds_undelivered(
-        &status,
-        worktree.as_deref(),
+    Ok(HoldFacts::Maybe {
+        open_runs: open_run_owners(conn, task_key)?,
+        status,
+        worktree,
         check_only,
-        last_outcome.as_deref(),
-        task_key,
-        path,
-    ) {
-        Hold::Parked
-    } else {
-        Hold::No
-    };
-    Ok((hold, status))
-}
-
-fn task_status(conn: &Connection, task_key: &str) -> Result<String> {
-    Ok(conn
-        .query_row(
-            "SELECT status FROM tasks WHERE key = ?1",
-            params![task_key],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .unwrap_or_default())
+        last_outcome,
+    })
 }
 
 /// Statuses whose tree may still hold work atr has not delivered.
@@ -628,6 +724,27 @@ fn holds_undelivered(
     task_key: &str,
     path: &Path,
 ) -> bool {
+    holds_undelivered_with(
+        status,
+        worktree,
+        check_only,
+        last_outcome,
+        task_key,
+        path,
+        &crate::worktree::undelivered_work,
+    )
+}
+
+/// [`holds_undelivered`] with the tree check given.
+fn holds_undelivered_with(
+    status: &str,
+    worktree: Option<&str>,
+    check_only: bool,
+    last_outcome: Option<&str>,
+    task_key: &str,
+    path: &Path,
+    undelivered: &dyn Fn(&Path, &str) -> bool,
+) -> bool {
     if check_only && status == "waiting" && last_outcome == Some("checked") {
         return false;
     }
@@ -635,11 +752,21 @@ fn holds_undelivered(
         && worktree
             .filter(|w| !w.is_empty())
             .is_some_and(|w| crate::config::paths_eq(Path::new(w), path))
-        && crate::worktree::undelivered_work(path, task_key)
+        && undelivered(path, task_key)
 }
 
-/// Tasks parked on one of `paths` with undelivered work there (#183).
-fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String, String)>> {
+/// A task resting (`waiting` / `needs_attention`) on a tree it has not
+/// released: what [`holds_undelivered`] needs, read from the db alone.
+struct ParkedRow {
+    key: String,
+    status: String,
+    worktree: String,
+    check_only: bool,
+    last_outcome: Option<String>,
+}
+
+/// Every [`ParkedRow`]. No `git`.
+fn parked_rows(conn: &Connection) -> Result<Vec<ParkedRow>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT t.key, t.status, t.worktree, t.check_only,
                 (SELECT r.outcome FROM runs r WHERE r.task_key = t.key ORDER BY r.id DESC LIMIT 1)
@@ -650,39 +777,73 @@ fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String
     ))?;
     let rows = stmt
         .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
-                r.get::<_, Option<String>>(4)?,
-            ))
+            Ok(ParkedRow {
+                key: r.get(0)?,
+                status: r.get(1)?,
+                worktree: r.get(2)?,
+                check_only: r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
+                last_outcome: r.get(4)?,
+            })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Tasks parked on one of `paths` with undelivered work there (#183).
+fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String, String)>> {
+    Ok(undelivered_holders_from(
+        &parked_rows(conn)?,
+        paths,
+        &crate::worktree::undelivered_work,
+    ))
+}
+
+/// [`undelivered_holders`] over rows read earlier: `git` only, no db.
+fn undelivered_holders_from(
+    rows: &[ParkedRow],
+    paths: &[&Path],
+    undelivered: &dyn Fn(&Path, &str) -> bool,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for (key, status, wt, check_only, last_outcome) in rows {
+    for r in rows {
         let Some(path) = paths
             .iter()
-            .find(|p| crate::config::paths_eq(Path::new(&wt), p))
+            .find(|p| crate::config::paths_eq(Path::new(&r.worktree), p))
         else {
             continue;
         };
-        if holds_undelivered(
-            &status,
-            Some(&wt),
-            check_only,
-            last_outcome.as_deref(),
-            &key,
+        if holds_undelivered_with(
+            &r.status,
+            Some(&r.worktree),
+            r.check_only,
+            r.last_outcome.as_deref(),
+            &r.key,
             path,
+            undelivered,
         ) {
-            out.push((key, wt));
+            out.push((r.key.clone(), r.worktree.clone()));
         }
     }
-    Ok(out)
+    out
 }
 
 /// Tasks that are running, in `inflight`, or have a live open run, with a worktree.
 fn live_worktrees(conn: &Connection, inflight: &[String]) -> Result<Vec<(String, String)>> {
+    Ok(live_worktree_rows(conn, inflight)?.resolve())
+}
+
+/// The db side of [`live_worktrees`]; [`LiveRows::resolve`] does the
+/// process checks, after the db lock is released where the caller can.
+struct LiveRows {
+    /// Tasks with a worktree that are running or have an open run:
+    /// `(key, status, worktree, open run owner)`, one row per open run.
+    rows: Vec<(String, String, String, OpenRunOwner)>,
+    /// In-flight tasks with a worktree and no such row: `(key, status, worktree)`.
+    inflight_only: Vec<(String, String, String)>,
+    inflight: Vec<String>,
+}
+
+fn live_worktree_rows(conn: &Connection, inflight: &[String]) -> Result<LiveRows> {
     let mut stmt = conn.prepare(
         r#"SELECT t.key, t.status, t.worktree, r.owner_pid, r.owner_started, r.pid
            FROM tasks t
@@ -696,48 +857,111 @@ fn live_worktrees(conn: &Connection, inflight: &[String]) -> Result<Vec<(String,
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
+                OpenRunOwner {
+                    owner_pid: r.get(3)?,
+                    owner_started: r.get(4)?,
+                    pid: r.get(5)?,
+                },
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
-
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for (key, status, wt, owner_pid, owner_started, pid) in rows {
-        if seen.contains(&key) {
-            continue;
-        }
-        let open_live = owner_pid.is_some()
-            && crate::owner::owner_alive(
-                owner_pid.unwrap_or(0),
-                owner_started.as_deref().unwrap_or(""),
-            )
-            || pid.is_some_and(pid_alive);
-        if status == "running" || inflight.iter().any(|k| k == &key) || open_live {
-            seen.insert(key.clone());
-            out.push((key, wt));
-        }
-    }
+    let mut inflight_only = Vec::new();
     for key in inflight {
-        if seen.contains(key) {
+        // An in-flight task with a row above is live through it.
+        if rows.iter().any(|(k, ..)| k == key) {
             continue;
         }
-        if let Some(wt) = conn
+        if let Some((status, wt)) = conn
             .query_row(
-                "SELECT worktree FROM tasks WHERE key = ?1 AND worktree IS NOT NULL AND worktree != ''",
+                "SELECT status, worktree FROM tasks WHERE key = ?1 AND worktree IS NOT NULL AND worktree != ''",
                 params![key],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
         {
-            seen.insert(key.clone());
-            out.push((key.clone(), wt));
+            inflight_only.push((key.clone(), status, wt));
         }
     }
-    Ok(out)
+    Ok(LiveRows {
+        rows,
+        inflight_only,
+        inflight: inflight.to_vec(),
+    })
+}
+
+impl LiveRows {
+    /// `(key, worktree)` of each live task. Checks open run processes.
+    fn resolve(&self) -> Vec<(String, String)> {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (key, status, wt, run) in &self.rows {
+            if seen.contains(key.as_str()) {
+                continue;
+            }
+            if status == "running" || self.inflight.iter().any(|k| k == key) || run.live() {
+                seen.insert(key);
+                out.push((key.clone(), wt.clone()));
+            }
+        }
+        for (key, _, wt) in &self.inflight_only {
+            if seen.insert(key) {
+                out.push((key.clone(), wt.clone()));
+            }
+        }
+        out
+    }
+
+    /// Each task's status, as read with the rows.
+    fn statuses(&self) -> HashMap<String, String> {
+        self.rows
+            .iter()
+            .map(|(k, s, ..)| (k.clone(), s.clone()))
+            .chain(
+                self.inflight_only
+                    .iter()
+                    .map(|(k, s, _)| (k.clone(), s.clone())),
+            )
+            .collect()
+    }
+}
+
+/// Who owns one open run, as the `runs` row says.
+struct OpenRunOwner {
+    owner_pid: Option<i64>,
+    owner_started: Option<String>,
+    pid: Option<i64>,
+}
+
+impl OpenRunOwner {
+    /// The run's owner process (or the run's own process) is alive. On
+    /// macOS this runs `ps`, so it is called with the db lock released
+    /// where the caller can (#479).
+    fn live(&self) -> bool {
+        self.owner_pid.is_some()
+            && crate::owner::owner_alive(
+                self.owner_pid.unwrap_or(0),
+                self.owner_started.as_deref().unwrap_or(""),
+            )
+            || self.pid.is_some_and(pid_alive)
+    }
+}
+
+/// The owners of `task_key`'s open runs. No process check.
+fn open_run_owners(conn: &Connection, task_key: &str) -> Result<Vec<OpenRunOwner>> {
+    let mut stmt = conn.prepare(
+        "SELECT owner_pid, owner_started, pid FROM runs WHERE task_key = ?1 AND ended IS NULL",
+    )?;
+    let rows = stmt
+        .query_map(params![task_key], |r| {
+            Ok(OpenRunOwner {
+                owner_pid: r.get(0)?,
+                owner_started: r.get(1)?,
+                pid: r.get(2)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn claim_pool_slot(conn: &Connection, task_key: &str, slot: u32, path: &Path) -> Result<()> {
