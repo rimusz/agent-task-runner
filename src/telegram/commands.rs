@@ -304,6 +304,17 @@ fn route_to_worker(
                 return Some(vec![plain_outgoing(chat, &why)]);
             }
         }
+        // `/test <repo> #N` for a repo the hub knows: the hub puts the proof
+        // intake label on itself (a Confirm card here), nothing goes to a
+        // worker.
+        if word == "/test" {
+            let rest = cmd
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, r)| r.trim());
+            if crate::hub_chat::test_on_hub(shared, rest) {
+                return Some(vec![handle_command(shared, chat, &cmd)]);
+            }
+        }
         return crate::hub_chat::route_command(shared, chat, &cmd);
     }
     None
@@ -336,11 +347,21 @@ pub(crate) fn run_forwarded(
 ) -> std::result::Result<Vec<Outgoing>, (u16, String)> {
     use crate::hub_chat::Kind;
     let transport = match &req.slack {
-        Some(s) => Transport::Slack {
-            channel: s.channel.clone(),
-            thread: s.thread.clone(),
-            user: s.user.clone(),
-        },
+        Some(s) => {
+            // The hub checked its own allow-list; one set here holds too.
+            let allowed = shared.config.read().unwrap().slack.allowed_user_ids.clone();
+            if !allowed.is_empty() && !allowed.iter().any(|u| u == &s.user) {
+                return Err((
+                    403,
+                    "that Slack user is not in [slack] allowed_user_ids on this worker".into(),
+                ));
+            }
+            Transport::Slack {
+                channel: s.channel.clone(),
+                thread: s.thread.clone(),
+                user: s.user.clone(),
+            }
+        }
         None => {
             let cfg = shared.config.read().unwrap().telegram.clone();
             if !allowed_chats(&cfg).contains(&req.chat) {

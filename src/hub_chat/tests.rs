@@ -640,3 +640,167 @@ fn the_hubs_owner_list_holds_for_what_it_hands_over() {
     let out = say(&m.hub, &tg_msg("/task nosuch-1")).remove(0);
     assert!(out.text.contains("unknown task"), "{}", out.text);
 }
+
+#[test]
+fn test_with_an_issue_for_a_hub_repo_is_labelled_on_the_hub() {
+    let m = mesh();
+    {
+        let dir = m._dirs.0.path().to_path_buf();
+        let mut cfg = m.hub.config.write().unwrap();
+        let extra = crate::config::parse_config_toml(&format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/x.db"
+worktree_root = "{d}/work"
+[telegram.agent]
+enabled = true
+allow_issue_labels = true
+[telegram.agent.memory]
+enabled = false
+[hub]
+enabled = true
+intake_labels = ["atr:go", "atr:test"]
+proof_labels = ["atr:test"]
+proof_class_label = "atr:test"
+[[worker]]
+name = "m1"
+status_url = "http://127.0.0.1:1/status"
+[[repo]]
+name = "app"
+path = "{d}"
+github = "example/app-repo"
+enabled = true
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+            d = dir.display()
+        ))
+        .unwrap();
+        cfg.telegram.agent = extra.telegram.agent.clone();
+        cfg.hub.intake_labels = extra.hub.intake_labels.clone();
+        cfg.hub.proof_labels = extra.hub.proof_labels.clone();
+        cfg.hub.proof_class_label = extra.hub.proof_class_label.clone();
+        cfg.repos = extra.repos.clone();
+    }
+    for t in [
+        "/test app #12",
+        "/test https://github.com/example/app-repo/issues/12",
+    ] {
+        let out = say(&m.hub, &tg_msg(t)).remove(0);
+        assert!(out.text.contains("Trigger hub proof?"), "{t}: {}", out.text);
+        assert!(out.text.contains("example/app-repo#12"), "{}", out.text);
+        // The hub's own Confirm card: not a worker's button.
+        assert!(buttons(&out)
+            .iter()
+            .all(|d| d.starts_with("y:") || d.starts_with("n:")));
+    }
+    assert!(m.worker.db.list_tasks().unwrap().is_empty());
+    assert!(m.hub.db.list_tasks().unwrap().is_empty());
+    // A repo the hub does not know still goes to the worker.
+    let out = say(&m.hub, &tg_msg("/test web #3")).remove(0);
+    assert!(!out.text.contains("Trigger hub proof?"), "{}", out.text);
+}
+
+#[test]
+fn two_replies_of_one_task_held_at_once_both_reach_the_chat() {
+    let m = mesh();
+    report_once(&m);
+    let wcfg = m.worker.config.read().unwrap().clone();
+    // The answer, then the report-back line, in the same millisecond.
+    for text in ["MARK-TWO-A answer", "MARK-TWO-B failed"] {
+        assert!(crate::hub_report::leave_reply_to_hub(
+            &m.worker,
+            &wcfg,
+            &task("app-11"),
+            "tg:42",
+            text,
+            None,
+        ));
+    }
+    let reply = report_once(&m);
+    assert_eq!(
+        reply["alerts_stored"].as_array().unwrap().len(),
+        2,
+        "{reply}"
+    );
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let sent = m.hub_tg.lock().unwrap().clone();
+    for mark in ["MARK-TWO-A", "MARK-TWO-B"] {
+        assert!(sent.iter().any(|b| b.contains(mark)), "{mark}: {sent:?}");
+    }
+}
+
+#[test]
+fn a_report_keeps_only_the_task_cards_own_buttons_for_that_task() {
+    let m = mesh();
+    report_once(&m);
+    let wcfg = m.worker.config.read().unwrap().clone();
+    let markup = json!({"inline_keyboard": [
+        [{"text": "Retry", "callback_data": "rt:app-12"},
+         {"text": "Confirm", "callback_data": "y:3"}],
+        [{"text": "Stop", "callback_data": "ix:app-12"},
+         {"text": "Other", "callback_data": "cn:app-99"}],
+        [{"text": "PR", "url": "https://github.com/example/app-repo/pull/3"}],
+    ]});
+    assert!(crate::hub_report::leave_reply_to_hub(
+        &m.worker,
+        &wcfg,
+        &task("app-12"),
+        "tg:42",
+        "MARK-BUTTONS",
+        Some(&markup),
+    ));
+    report_once(&m);
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let kept: Vec<String> = m
+        .hub
+        .db
+        .meta_with_prefix(META_CB)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .filter_map(|v| v["d"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(kept, vec!["rt:app-12".to_string()]);
+    let sent = m.hub_tg.lock().unwrap().clone();
+    let msg = sent.iter().find(|b| b.contains("MARK-BUTTONS")).unwrap();
+    assert!(msg.contains("app-repo/pull/3"), "the link stays: {msg}");
+    // A report never tells the hub which worker has a task.
+    assert!(m
+        .hub
+        .db
+        .meta_get(&format!("{META_TASK}app-12"))
+        .unwrap()
+        .is_none());
+
+    // The filter itself: long keys use the task card's token form.
+    let key = "a".repeat(80);
+    let long = crate::hub_report::task_buttons_only_for_test(
+        &json!({"inline_keyboard": [[{"text": "T", "callback_data": "tk:#0000000000000000"}]]}),
+        &key,
+    );
+    assert!(long.is_none(), "a token for another key is dropped");
+}
+
+#[test]
+fn a_workers_status_wins_over_a_note_for_a_task_key() {
+    let m = mesh();
+    // m1 lists the task; a stale note names another worker.
+    m.worker.db.upsert_task("app-21", "/repo", None).unwrap();
+    let m2 = WorkerEntry {
+        name: "m2".into(),
+        status_url: "http://127.0.0.1:1/status".into(),
+        ..m.hub.config.read().unwrap().workers[0].clone()
+    };
+    m.hub.config.write().unwrap().workers.push(m2);
+    note_task(&m.hub.db, "m2", "app-21");
+    let (w, key) = resolve_key(&m.hub, "app-21").unwrap();
+    assert_eq!((w.name.as_str(), key.as_str()), ("m1", "app-21"));
+    // A key no /status lists: the note (from a worker's own answer) decides.
+    note_task(&m.hub.db, "m2", "gone-1");
+    assert_eq!(resolve_key(&m.hub, "gone-1").unwrap().0.name, "m2");
+}

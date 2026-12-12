@@ -100,7 +100,9 @@ pub(crate) use notify_batch::pending_notify_lines;
 pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
-pub(crate) use task_card::{deliver_slack_task_reply, deliver_task_reply, send_task_reply};
+pub(crate) use task_card::{
+    deliver_slack_task_reply, deliver_task_reply, send_task_reply, task_button_ok,
+};
 
 /// The item origin (`tg:<chat>`, `sl:<channel>[/<thread>]`) of a chat
 /// session key, so a turn sees only the items asked for in that chat.

@@ -434,8 +434,10 @@ fn html(s: &str) -> String {
 
 // ------------------------------------------------------------- task keys
 
-/// Remember that task `key` runs on `worker` (a card or answer the hub sent
-/// for it), so `/retry <key>` and a reply find it.
+/// Remember that task `key` runs on `worker` (the worker's own answer on
+/// `/worker/chat` named it), so `/retry <key>` finds it when no worker's
+/// `/status` lists it. Never called for what a report says: `POST
+/// /hub/report` takes no key.
 pub fn note_task(db: &crate::db::Db, worker: &str, key: &str) {
     let key = key.trim();
     if worker.is_empty() || key.is_empty() || key.len() > 200 || key.contains('|') {
@@ -470,15 +472,8 @@ pub fn resolve_key(
             return Ok((w, k.to_string()));
         }
     }
-    let noted = shared
-        .db
-        .meta_get(&format!("{META_TASK}{tok}"))
-        .ok()
-        .flatten()
-        .and_then(|v| v.split('|').next().map(str::to_string));
-    if let Some(w) = noted.as_deref().and_then(by_name) {
-        return Ok((w, tok.to_string()));
-    }
+    // What the workers' `/status` shows wins over a note: a worker that
+    // lists the key right now has it.
     let found: Vec<WorkerEntry> = views(shared)
         .into_iter()
         .filter(|v| v.has_task(tok))
@@ -486,6 +481,21 @@ pub fn resolve_key(
         .collect();
     if found.len() == 1 {
         return Ok((found[0].clone(), tok.to_string()));
+    }
+    // A note comes only from a worker's own answer on `/worker/chat` (the
+    // key was checked both ways), never from an unauthenticated report.
+    let noted = shared
+        .db
+        .meta_get(&format!("{META_TASK}{tok}"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.split('|').next().map(str::to_string));
+    if let Some(w) = noted
+        .as_deref()
+        .and_then(by_name)
+        .filter(|_| found.is_empty())
+    {
+        return Ok((w, tok.to_string()));
     }
     if found.is_empty() && remote.len() == 1 {
         return Ok((remote[0].clone(), tok.to_string()));
@@ -614,9 +624,10 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
     }
 }
 
-/// `/test <repo> #N` (or an issue URL) the hub labels itself: it is a hub
-/// with a proof intake label and knows that repo.
-fn test_on_hub(shared: &Shared, rest: &str) -> bool {
+/// `/test <repo> #N` (or an issue URL) the hub labels itself: it knows that
+/// repo. The hub's own `/test` then builds the label Confirm card (or says
+/// why it cannot, such as issue labels off).
+pub fn test_on_hub(shared: &Shared, rest: &str) -> bool {
     let toks: Vec<&str> = rest.split_whitespace().collect();
     let cfg = shared.config.read().unwrap().clone();
     let is_ref = |t: &str| t.starts_with('#') || t.contains("github.com/");

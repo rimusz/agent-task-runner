@@ -1880,3 +1880,9 @@ pub(crate) fn report_now_for_test(shared: &Shared, cfg: &Config) -> Result<Value
 pub(crate) fn age_held_for_test(shared: &Shared, secs: i64) {
     alerts::age_held_for_test(shared, secs)
 }
+
+/// [`alerts::task_buttons_only`] for tests of other modules.
+#[cfg(test)]
+pub(crate) fn task_buttons_only_for_test(markup: &Value, task: &str) -> Option<Value> {
+    alerts::task_buttons_only(markup, task)
+}

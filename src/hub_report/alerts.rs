@@ -51,6 +51,9 @@ pub struct ChatAlert {
 pub(super) const MAX_TEXT_BYTES: usize = 1500;
 /// Longest reply text (a task's answer to its chat) a report carries.
 pub(super) const MAX_REPLY_BYTES: usize = 3500;
+/// Most bytes of cards and replies one report carries (the hub reads at most
+/// 64 KiB; the heartbeat and task events need the rest).
+pub(super) const MAX_ALERT_BYTES: usize = 32 * 1024;
 /// Largest reply `markup` (serialized) a report carries.
 pub(super) const MAX_MARKUP_BYTES: usize = 2000;
 /// `meta` key: the front ends (`telegram`, `slack`, comma-separated) whose
@@ -211,7 +214,9 @@ pub fn leave_reply_to_hub(
     let at = crate::db::now_rfc3339();
     let task_key = clip(&task.key);
     let alert = ChatAlert {
-        id: format!("{task_key}|{at}|reply"),
+        // Two replies of one task can be held in the same millisecond (the
+        // answer, then the report-back line): each gets its own id.
+        id: format!("{task_key}|{at}|reply-{}", reply_suffix(to, text)),
         task: task_key,
         event: crate::notify::Event::Finished.as_str().to_string(),
         text: crate::util::truncate_utf8(text, MAX_REPLY_BYTES).to_string(),
@@ -233,6 +238,15 @@ pub fn leave_reply_to_hub(
             false
         }
     }
+}
+
+/// What makes a held reply's id its own: a hash of where it goes and what it
+/// says, and a counter for two identical ones.
+fn reply_suffix(to: &str, text: &str) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let h = crate::util::sha256_hex(format!("{to}\n{text}").as_bytes());
+    format!("{}{n}", &h[..8])
 }
 
 /// A task's alert card the usual way, or left to the hub's chat bot when it
@@ -307,9 +321,16 @@ pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
         rows.push(held);
     }
     rows.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.alert.id.cmp(&b.alert.id)));
+    // A report stays well under the hub's limit: the rest go with the next.
+    let mut bytes = 0usize;
     rows.into_iter()
         .take(MAX_PER_REPORT)
         .map(|h| h.alert)
+        .take_while(|a| {
+            let first = bytes == 0;
+            bytes += serde_json::to_string(a).map_or(MAX_ALERT_BYTES, |t| t.len());
+            first || bytes <= MAX_ALERT_BYTES
+        })
         .collect()
 }
 
@@ -425,14 +446,58 @@ pub(super) fn take_alerts(
             reply_to: a.reply_to.clone(),
             markup: a
                 .markup
-                .clone()
-                .filter(|m| m.get("inline_keyboard").is_some_and(Value::is_array))
-                .filter(|m| serde_json::to_string(m).is_ok_and(|t| t.len() <= MAX_MARKUP_BYTES)),
+                .as_ref()
+                .filter(|_| !a.reply_to.is_empty())
+                .filter(|m| serde_json::to_string(m).is_ok_and(|t| t.len() <= MAX_MARKUP_BYTES))
+                .and_then(|m| task_buttons_only(m, &clean(&a.task))),
         };
         db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
         stored.push(answer);
     }
     Ok((stored, refused))
+}
+
+/// The buttons of a reply's `markup` a report may carry (#447 part 2): the
+/// task card's own actions on that task (`tk`, `df`, `dl`, `rt`, `cn`, `pr`,
+/// `sp`) and https links. A report takes no key, so anything else (a
+/// Confirm `y:<n>`, an interrupt `ix:`, another task) is dropped: a tap on
+/// a kept button is sent to the worker with the hub's key. `None` when no
+/// button is left.
+pub(super) fn task_buttons_only(markup: &Value, task: &str) -> Option<Value> {
+    let rows = markup.get("inline_keyboard")?.as_array()?;
+    let keep: Vec<Value> = rows
+        .iter()
+        .filter_map(Value::as_array)
+        .map(|row| {
+            row.iter()
+                .filter(|b| {
+                    let text_ok = b.get("text").and_then(Value::as_str).is_some();
+                    let cb = b.get("callback_data").and_then(Value::as_str);
+                    let url = b.get("url").and_then(Value::as_str);
+                    let ok = match (cb, url) {
+                        (Some(d), None) => crate::telegram::task_button_ok(d, task),
+                        (None, Some(u)) => {
+                            u.starts_with("https://") && !u.contains(['"', '<', '>', ' '])
+                        }
+                        _ => false,
+                    };
+                    text_ok && ok
+                })
+                .map(|b| {
+                    let mut o = serde_json::Map::new();
+                    for k in ["text", "callback_data", "url"] {
+                        if let Some(v) = b.get(k) {
+                            o.insert(k.into(), v.clone());
+                        }
+                    }
+                    Value::Object(o)
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|r: &Vec<Value>| !r.is_empty())
+        .map(Value::Array)
+        .collect();
+    (!keep.is_empty()).then(|| json!({ "inline_keyboard": keep }))
 }
 
 /// Where a worker's task reply may go on this hub (#447 part 2): one of its
@@ -485,7 +550,6 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
         });
         if let (false, Some((a, event))) = (sent, parsed) {
             let worker = id.split('|').next().unwrap_or("");
-            crate::hub_chat::note_task(db, worker, &a.task);
             if a.reply_to.is_empty() {
                 crate::notify::emit_chat_alert(cfg, event, &card_of(&a, worker), false);
                 tracing::info!(worker = %worker, task = %a.task, event = %a.event, "hub: worker task alert sent to chat");

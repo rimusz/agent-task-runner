@@ -55,6 +55,17 @@ pub(super) fn cb_data(shared: &Shared, prefix: &str, key: &str) -> Option<String
     Some(data)
 }
 
+/// `data` is one of the task card's own buttons (#447 part 2: `tk`, `df`,
+/// `dl`, `rt`, `cn`, `pr`, `sp`) for task `key`, as [`cb_data`] makes it.
+pub(crate) fn task_button_ok(data: &str, key: &str) -> bool {
+    let Some((prefix, rest)) = data.split_once(':') else {
+        return false;
+    };
+    matches!(prefix, "tk" | "df" | "dl" | "rt" | "cn" | "pr" | "sp")
+        && !key.is_empty()
+        && (rest == key || rest.strip_prefix('#') == Some(short_token(key).as_str()))
+}
+
 /// Inverse of [`cb_data`] for the part after `prefix:`.
 pub(super) fn resolve_cb_key(shared: &Shared, rest: &str) -> Option<String> {
     if let Some(token) = rest.strip_prefix('#') {

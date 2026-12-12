@@ -444,7 +444,7 @@ With the bot in the hub service, task commands work from chat without the bot sh
 | a tap on a worker's button | that worker |
 | `/status` | answered by the hub: the workers' tasks under **Other hosts** |
 
-The task's own replies come back the same way: a worker that leaves its cards to the hub (above) also leaves the reply to the chat that started a task (the task's answer, its pull request link, and with `[telegram] report_back` the failure line) to the hub's bot, when the hub says it sends replies for that front end (`chat_replies` in its answer to a report). The hub sends it only to one of its own `allowed_chat_ids`, or a Slack DM or a `mention_channels` thread; anything else it refuses, and the worker sends it itself, as it does when the hub has not taken it after 10 minutes (hub down).
+The task's own replies come back the same way: a worker that leaves its cards to the hub (above) also leaves the reply to the chat that started a task (the task's answer, its pull request link, and with `[telegram] report_back` the failure line) to the hub's bot, when the hub says it sends replies for that front end (`chat_replies` in its answer to a report). The hub sends it only to one of its own `allowed_chat_ids`, or a Slack DM or a `mention_channels` thread; anything else it refuses, and the worker sends it itself, as it does when the hub has not taken it after 10 minutes (hub down). A Telegram reply keeps the task card's own buttons (Task, Diff, Full Log, Retry, Cancel, Open PR, Switch provider) and links; a Slack reply is text only, as a worker's own Slack task reply is.
 
 It needs the same key as for `/drain` from a worker's bot, the other way round, and one more setting on each worker:
 
