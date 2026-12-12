@@ -466,9 +466,9 @@ impl Shared {
         // A named model is one run on one provider: the planning turn would pin
         // the task to the driver and its subtasks would lose the override.
         // A task on a named branch is one change on that branch: subtasks
-        // would each get a branch of their own. A proof, review or check-only
-        // lane checks one tree and must start at the pull request head (#480).
-        // Decided after labels and check_only are on the row.
+        // would each get a branch of their own. A proof or review lane checks
+        // one tree and must start at the pull request head (#480).
+        // Decided after the labels are on the row.
         if existing.is_none()
             && model.is_none()
             && opts.target_branch.is_none()

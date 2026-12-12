@@ -40,7 +40,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         .get_task(&key)?
         .ok_or_else(|| anyhow::anyhow!("task {key} vanished"))?;
     // A row queued for planning before #480 (or labelled a proof lane later):
-    // a proof, review or check-only lane runs as one task, never a planner.
+    // a proof or review lane runs as one task, never a planner.
     if task.role == "plan" && crate::slots::never_plans(&cfg, &task) {
         tracing::info!(task = %key, "proof or review lane: no planning turn; running as one task");
         shared.db.set_task_role(&key, "worker")?;

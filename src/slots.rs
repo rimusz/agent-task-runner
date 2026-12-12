@@ -136,15 +136,14 @@ pub(crate) fn is_proof_lane(cfg: &Config, task: &Task) -> bool {
         && (proof_label(cfg, task) || crate::hub::is_proof_key(&task.key))
 }
 
-/// A proof lane, review lane or check-only task never takes a planning turn
-/// (#480). The planning run is not a proof lane (`exempt`), so it skips the
-/// GitHub lookup and its pool tree starts at the base branch; the kept tree
-/// then carried that base into the real run. Does not look at `role`.
+/// A proof lane or review lane never takes a planning turn (#480). The
+/// planning run is not a proof lane (`exempt`), so it skips the GitHub
+/// lookup and its pool tree starts at the base branch; the kept tree then
+/// carried that base into the real run. Does not look at `role`. A plain
+/// check-only task still plans: it has no pull request head to start at,
+/// and its subtasks inherit the flag.
 pub(crate) fn never_plans(cfg: &Config, task: &Task) -> bool {
-    task.check_only
-        || is_review_lane(task)
-        || proof_label(cfg, task)
-        || crate::hub::is_proof_key(&task.key)
+    is_review_lane(task) || proof_label(cfg, task) || crate::hub::is_proof_key(&task.key)
 }
 
 /// A hub review lane task (`<key>-review-cli` / `-review-agy`, #356).
@@ -618,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn proof_review_and_check_only_lanes_never_plan() {
+    fn proof_and_review_lanes_never_plan() {
         let cfg = cfg();
         let task = |key: &str, labels: &str| Task {
             key: key.into(),
@@ -631,7 +630,7 @@ mod tests {
             &cfg,
             &task("app-repo-5-review-agy", "atr:review-agy")
         ));
-        assert!(never_plans(
+        assert!(!never_plans(
             &cfg,
             &Task {
                 check_only: true,
