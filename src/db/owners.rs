@@ -77,18 +77,20 @@ impl Db {
 
     /// True when any registered `kind` owner is still the same live process.
     pub fn live_owner_kind(&self, kind: &str) -> Result<bool> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare("SELECT pid, started FROM owners WHERE kind = ?1")?;
-        let rows = stmt.query_map(params![kind], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (pid, started) = row?;
-            if crate::owner::owner_alive(pid, &started) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let rows = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare("SELECT pid, started FROM owners WHERE kind = ?1")?;
+            let rows = stmt
+                .query_map(params![kind], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        // The process check runs `ps` on macOS: not under the db lock (#479).
+        Ok(rows
+            .iter()
+            .any(|(pid, started)| crate::owner::owner_alive(*pid, started)))
     }
 
     /// Open runs whose owner process is still alive (any provider, or `provider`).
