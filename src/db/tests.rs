@@ -2912,3 +2912,80 @@ fn items_tables_come_on_first_use_and_leave_the_schema_alone() {
     db.item_create("second", "", "").unwrap();
     assert_eq!(db.item_counts().unwrap().open(), 2);
 }
+
+/// #479: `held_pool_slots` reads its rows, releases the db lock, and only
+/// then looks up branches. While a lookup stalls (a hung `git`), other db
+/// readers (`/status`, self-heal) go on at once.
+#[test]
+fn held_pool_slots_does_not_hold_the_db_lock_across_a_branch_lookup() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let db = std::sync::Arc::new(Db::open(&dir.path().join("s.db")).unwrap());
+    let wt = "/home/user/repo/.atr/wt/host-a-1";
+    db.upsert_task("park-1", "/home/user/repo", None).unwrap();
+    db.set_worktree("park-1", wt).unwrap();
+    db.set_status("park-1", "waiting").unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let inspect = {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            // A stand-in for a stalled `git`: it waits to be let go. If the
+            // test fails first, the sender drops and it returns at once.
+            let branch_of = |_: &Path| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                Some("atr/park-1".to_string())
+            };
+            db.held_pool_slots_with(&branch_of, &|_: &Path, _: &str| true)
+        })
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the branch lookup ran");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let tasks = db.list_tasks().unwrap().len();
+            db.open_runs().unwrap();
+            db.pool_hold_fingerprint().unwrap();
+            let _ = done_tx.send(tasks);
+        });
+    }
+    let tasks = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("db readers were blocked behind the branch lookup");
+    assert_eq!(tasks, 1);
+
+    release_tx.send(()).unwrap();
+    let held = inspect.join().unwrap().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].task, "park-1");
+    assert_eq!(held[0].path, wt);
+    assert_eq!(held[0].slot, 1);
+    assert!(held[0].parked);
+}
+
+/// #479: a tree on another task's branch is not held for this one, with
+/// the lookup given; a lookup that gave up (unknown) keeps the tree.
+#[test]
+fn held_pool_slots_unknown_branch_is_treated_like_a_detached_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("park-2", "/home/user/repo", None).unwrap();
+    db.set_worktree("park-2", "/home/user/repo/.atr/wt/host-a-0")
+        .unwrap();
+    db.set_status("park-2", "needs_attention").unwrap();
+    let work = |_: &Path, _: &str| true;
+    let other = db
+        .held_pool_slots_with(&|_: &Path| Some("atr/other".into()), &work)
+        .unwrap();
+    assert!(other.is_empty(), "{other:?}");
+    let unknown = db.held_pool_slots_with(&|_: &Path| None, &work).unwrap();
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].task, "park-2");
+}
