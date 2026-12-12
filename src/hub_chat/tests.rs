@@ -992,3 +992,28 @@ fn a_task_queued_through_the_hub_is_found_at_once_with_two_workers() {
     assert!(!outs[0].text.contains("which worker"), "{outs:?}");
     assert!(outs[0].text.contains(&key), "{outs:?}");
 }
+
+#[test]
+fn a_reply_to_the_edited_confirm_card_is_a_follow_up_on_the_worker() {
+    let m = mesh();
+    let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
+    let yes = button(&m.hub, &outs[0], "y:");
+    let mut outs = say(&m.hub, &tg_tap(&yes));
+    let key = m.worker.db.list_tasks().unwrap()[0].key.clone();
+    let card = outs.remove(0);
+    assert_eq!(card.edit_message_id, Some(77));
+    // Sent as the poll loop sends it: the edit binds the card to the task.
+    crate::telegram::send_outgoing_for_test(&m.hub, card);
+    assert!(m
+        .hub_tg
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|b| b.contains("editMessageText") || b.contains("\"message_id\":77")));
+    assert_eq!(
+        m.hub.db.meta_get("tg_msg_task:42:77").unwrap().as_deref(),
+        Some(format!("m1/{key}").as_str())
+    );
+    let outs = say(&m.hub, &tg_reply("also update the docs", 77));
+    assert!(outs[0].text.contains("Follow-up queued"), "{outs:?}");
+}

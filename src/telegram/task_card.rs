@@ -514,8 +514,19 @@ thread_local! {
 /// back with what `f` returned. In the returned messages a file stands as
 /// [`crate::hub_chat::DOC_MARK`] followed by its index.
 pub(crate) fn capturing_docs<T>(f: impl FnOnce() -> T) -> (T, Vec<crate::hub_chat::Doc>) {
-    let prev = FORWARD_DOCS.with(|d| d.replace(Some(Vec::new())));
+    /// Puts the previous capture back also when `f` panics, so a later
+    /// send on this thread is not kept for the hub.
+    struct Restore(Option<Option<Vec<crate::hub_chat::Doc>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                FORWARD_DOCS.with(|d| d.replace(prev));
+            }
+        }
+    }
+    let mut restore = Restore(Some(FORWARD_DOCS.with(|d| d.replace(Some(Vec::new())))));
     let out = f();
+    let prev = restore.0.take().unwrap_or_default();
     let docs = FORWARD_DOCS.with(|d| d.replace(prev)).unwrap_or_default();
     (out, docs)
 }

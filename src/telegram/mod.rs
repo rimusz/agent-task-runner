@@ -66,6 +66,13 @@ use client::{
     send_outgoing, with_thread,
 };
 pub use commands::handle_update;
+
+/// Send `o` with `shared`'s Telegram settings, as the poll loop does.
+#[cfg(test)]
+pub(crate) fn send_outgoing_for_test(shared: &Shared, o: Outgoing) {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    send_outgoing(shared, &cfg, o);
+}
 use commands::{
     assistant_off_outgoing, bind_task_message, handle_add, handle_command, help_outgoing,
     propose_add,

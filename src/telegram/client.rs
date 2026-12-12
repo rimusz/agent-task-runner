@@ -461,9 +461,9 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
         text = interim_working_text(Some(&configured_agent_name(shared)));
     }
     if let Some(mid) = o.edit_message_id {
-        if let Some(html) = text.strip_prefix(HTML_MARK) {
+        let edited = if let Some(html) = text.strip_prefix(HTML_MARK) {
             let body = sanitize_full(html, &[&token]);
-            if !edit_message(
+            edit_message(
                 cfg,
                 &token,
                 o.chat_id,
@@ -471,13 +471,18 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
                 &body,
                 o.markup.clone(),
                 Some("HTML"),
-            ) {
+            ) || {
                 let plain = body.replace(['<', '>'], " ");
-                edit_message(cfg, &token, o.chat_id, mid, &plain, o.markup, None);
+                edit_message(cfg, &token, o.chat_id, mid, &plain, o.markup, None)
             }
         } else {
             let body = sanitize(&text, &[&token]);
-            edit_message(cfg, &token, o.chat_id, mid, &body, o.markup, None);
+            edit_message(cfg, &token, o.chat_id, mid, &body, o.markup, None)
+        };
+        // A Confirm card edited to "queued <key>": a reply to it is a
+        // follow-up on that task, as for a new message.
+        if let (true, Some(key)) = (edited, o.task_key.as_deref()) {
+            bind_task_message(shared, o.chat_id, mid, key);
         }
         return;
     }

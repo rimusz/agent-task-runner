@@ -477,7 +477,8 @@ pub(super) fn task_msg_meta(chat: i64, message_id: i64) -> String {
 }
 
 pub(super) fn bind_task_message(shared: &Shared, chat: i64, message_id: i64, key: &str) {
-    if message_id <= 0 || key.is_empty() || key.len() > 200 || key.chars().any(|c| c.is_control()) {
+    // Room for a `<worker>/<key>` binding on a hub.
+    if message_id <= 0 || key.is_empty() || key.len() > 320 || key.chars().any(|c| c.is_control()) {
         return;
     }
     if !allowed_chats(&shared.config.read().unwrap().telegram).contains(&chat) {
