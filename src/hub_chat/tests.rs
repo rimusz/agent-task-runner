@@ -970,3 +970,25 @@ fn only_the_repo_word_is_rewritten() {
     );
     assert_eq!(go("/add other/repo fix"), "/add other/repo fix");
 }
+
+#[test]
+fn a_task_queued_through_the_hub_is_found_at_once_with_two_workers() {
+    let m = mesh();
+    let m2 = WorkerEntry {
+        name: "m2".into(),
+        status_url: "http://127.0.0.1:1/status".into(),
+        ..m.hub.config.read().unwrap().workers[0].clone()
+    };
+    m.hub.config.write().unwrap().workers.push(m2);
+    let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
+    let yes = button(&m.hub, &outs[0], "y:");
+    let outs = say(&m.hub, &tg_tap(&yes));
+    let key = m.worker.db.list_tasks().unwrap()[0].key.clone();
+    assert!(outs[0].text.contains(&key), "{outs:?}");
+    // The worker's /status was read before the task existed and is still
+    // fresh: the hub knows the key from the queued answer.
+    assert_eq!(resolve_key(&m.hub, &key).unwrap().0.name, "m1");
+    let outs = say(&m.hub, &tg_msg(&format!("/task {key}")));
+    assert!(!outs[0].text.contains("which worker"), "{outs:?}");
+    assert!(outs[0].text.contains(&key), "{outs:?}");
+}

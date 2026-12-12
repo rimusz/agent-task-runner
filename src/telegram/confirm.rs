@@ -559,6 +559,7 @@ pub(super) fn handle_callback(
     if let Action::OpenPr { key } = &p.action {
         return open_pr_settled(shared, chat, key, message_id);
     }
+    let mut queued = None;
     let text = match p.action {
         Action::OpenPr { .. } => unreachable!("handled above"),
         Action::Cancel { key, force } => match shared.cancel(&key, force) {
@@ -632,7 +633,11 @@ pub(super) fn handle_callback(
             crate::providers_edit::set_model(&shared.config_path, &name, &model)
                 .map(|()| format!("set provider.{name}.model → {model}"))
         }),
-        Action::Add { raw } => handle_add(shared, chat, &raw).text,
+        Action::Add { raw } => {
+            let out = handle_add(shared, chat, &raw);
+            queued = out.task_key;
+            out.text
+        }
         Action::ResetAssistant => {
             match super::assistant::reset_assistant_session(shared, chat, true) {
                 Ok(text) => text,
@@ -645,12 +650,15 @@ pub(super) fn handle_callback(
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
     let body = sanitize(&text, &secrets);
-    settled(
+    let mut out = settled(
         chat,
         message_id,
         format!("✅ Confirmed — {body}"),
         "Confirmed",
-    )
+    );
+    // A queued task: the hub notes which worker has it.
+    out.task_key = queued;
+    out
 }
 
 /// Run the confirmed `/pr`: edit the card in place; on success it carries a

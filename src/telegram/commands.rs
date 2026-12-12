@@ -1537,7 +1537,9 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,
-                task_key: None,
+                // The hub notes `<worker>/<key>` from this, and binds the
+                // message for a reply.
+                task_key: Some(key.clone()),
                 thread_id: None,
             }
         }
@@ -1549,7 +1551,9 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 markup: None,
                 edit_message_id: None,
                 callback_toast: None,
-                task_key: None,
+                // The hub notes `<worker>/<key>` from this, and binds the
+                // message for a reply.
+                task_key: Some(key.clone()),
                 thread_id: None,
             }
         }
