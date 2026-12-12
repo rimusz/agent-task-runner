@@ -511,6 +511,9 @@ atr service upgrade --dry-run   # which installed service files this atr would w
 atr service upgrade             # write them again and reload: worker first (only when idle), hub last
 atr service uninstall           # stop and remove both services and the .bak copy of each file
 atr service unsplit             # undo the move to two services, from its backup
+atr service move-bot hub --dry-run   # split host: the chat bot off in config.toml, on in hub.toml; changes nothing
+atr service move-bot hub        # do it: never on in both files, restarts nothing; saves both under move-bot-backup/<time>/
+atr service move-bot worker     # move it back (the rollback)
 atr reset --dry-run
 atr tasks rm my-task --dry-run
 atr gc --dry-run                # what gc would remove, and what it keeps and why

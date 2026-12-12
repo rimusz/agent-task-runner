@@ -261,7 +261,7 @@ pub fn plan(pair: &Pair, port_free: impl Fn(&str) -> bool) -> Result<Plan> {
     }
     if cfg.telegram.enabled {
         set(&mut hub, "telegram", "enabled", false);
-        notes.push("hub: [telegram] enabled = false (one bot token has one poller; it stays on the worker, where tasks and their cards are)".into());
+        notes.push("hub: [telegram] enabled = false (one bot token has one poller; it stays on the worker, where tasks and their cards are; `atr service move-bot hub` moves it later)".into());
     }
     if cfg.slack.enabled {
         set(&mut hub, "slack", "enabled", false);

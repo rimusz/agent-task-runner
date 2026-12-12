@@ -721,7 +721,9 @@ Chat turns themselves still use `[telegram.assistant] providers`.
 enabled`) on in one config per token. On a host with a hub service that is
 either `config.toml` (the worker service; the default after
 `atr service install`) or `hub.toml` (the hub service runs the bot), never
-both. A second atr on the same host with the same token turned on does not
+both. `atr service move-bot hub` moves it from `config.toml` to `hub.toml` in
+one step (`move-bot worker` moves it back), and `atr doctor` fails its
+`chat bot` line when one token is on in both files. A second atr on the same host with the same token turned on does not
 poll or open a socket: a lock file beside its config
 (`.atr-telegram-bot-<hash>.lock`, `.atr-slack-bot-<hash>.lock`; a hash, never
 the token) is taken, and it logs an error every 10 minutes until the first one
