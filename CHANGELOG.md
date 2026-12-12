@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix: a chat assistant turn could run twice at once (#486). A turn frees its chat for the next message before its in-flight slot is dropped; when the next question was claimed in between, the old slot removed the new turn's in-flight entry. Self-heal then saw a running task with no in-flight entry and no run yet, queued it again, and a second CLI started next to the first on the same session (two runs, an extra empty answer before the failover, or one question answered twice). A run now removes only its own in-flight entry. LOCKSTEP: none (no wire change).
+
 ## v0.1.87 (2026-12-12)
 
 - A proof lane (`atr:test`, a hub proof key) whose brief was at least `[planner] auto_chars` long (default 4000) was tested on the base branch, not the pull request head (#480). It took a planning turn first; that turn was not a proof lane, so it skipped the GitHub lookup and made its pool tree at the base branch, and the real run kept that tree. Proof lanes and review lanes now never take a planning turn (a plain check-only task still plans) (a row already queued for planning runs as one task), and a proof lane that gets back a kept tree holding none of the pull request resets it to the pull request head like a fresh tree instead of only warning (uncommitted leftovers and commits on that tree are saved under `refs/atr/leftover/...` first). A kept tree that holds the pull request but whose start note cannot be written is left as it is, with the warning as before. A proof lane left in the planning role by an older atr counts in the testing cap, not as slot-exempt, and does not resume the planner's session. LOCKSTEP: none (no wire change).

@@ -150,18 +150,18 @@ pub(super) fn notify_run_key(
 
 /// Held for the whole `run_claimed` (including verify). Dropped on every
 /// exit so a follow-up cannot start a second CLI while this one is live.
+/// It removes only its own entry (`kill` is that entry's cell): a chat turn
+/// frees its key before the slot drops, and the next turn may hold it by
+/// then (#486).
 pub(super) struct InflightSlot {
-    shared: Arc<Shared>,
-    key: String,
+    pub(super) shared: Arc<Shared>,
+    pub(super) key: String,
+    pub(super) kill: Arc<Mutex<Option<u32>>>,
 }
 
 impl Drop for InflightSlot {
     fn drop(&mut self) {
-        self.shared
-            .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        self.shared.release_inflight(&self.key, &self.kill);
         self.shared
             .swarm
             .prune_if_settled(&self.shared.db, &self.key);
