@@ -494,6 +494,9 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   (`check_prs`: `gh pr view --json state,headRefOid,statusCheckRollup`,
   `pr_outcome_from_json`), at most 3 a tick, and rescheduled by
   `pr_check_interval` until green, failed, merged, closed or 14 days old.
+  Repeating ones (`every`, `spec` = `Schedule::spec`) are sent by
+  `fire_every`, which stores the next time from `Schedule::next_after(now)`
+  in the same `automation_fired` update, so downtime gives one message.
 - **Items** (`src/items.rs`, `src/db/items.rs`, `[telegram.items]`, #402):
   the store for the assistant's items in the state db of the process that
   runs the chat bot. The tables (`items`, `item_links`, `item_comments`) are

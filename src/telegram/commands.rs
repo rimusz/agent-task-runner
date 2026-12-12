@@ -57,6 +57,7 @@ pub(super) fn slack_word_command(
         let words: Vec<&str> = rest.split_whitespace().collect();
         let ok = match cmd.name {
             "remind" => crate::automations::looks_like_when(rest),
+            "every" => crate::automations::looks_like_schedule(rest),
             // `when task <key>` (a key has a dash) or `when pr <ref>` (a
             // `#N` or a GitHub URL); "when task runner restarts" stays chat.
             "when" => match words.as_slice() {
@@ -772,7 +773,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             super::hub_cmds::handle_hub(shared, chat, &mut parts)
         }
         "/hosts" | "/hub" | "/swarm" => hosts_outgoing(shared, chat, None),
-        "/remind" | "/when" | "/automations" | "/automation" => {
+        "/remind" | "/every" | "/when" | "/automations" | "/automation" => {
             let name = cmd.trim_start_matches('/');
             let rest = text
                 .trim()

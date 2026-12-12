@@ -275,6 +275,13 @@ pub const TABLE: &[Cmd] = &[
         Automations,
     ),
     c(
+        "every",
+        &[],
+        "<day 09:00|weekday 09:00|monday 10:00|2h> <text>",
+        "Repeat a reminder",
+        Automations,
+    ),
+    c(
         "when",
         &[],
         "task <key>|pr <ref> [note]",
