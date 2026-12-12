@@ -1,0 +1,918 @@
+//! Task commands from a chat bot that runs in the hub service (#447 part 2).
+//!
+//! The hub service runs no tasks. When its Telegram or Slack bot gets a task
+//! command (`/add`, `/code`, `/test`, `/task`, `/diff`, `/steer`, `/cancel`,
+//! `/retry`, `/approve`, `/pr`), a reply to a task message, or a tap on a
+//! button a worker made, the hub picks the worker and POSTs the command to
+//! that worker's `POST /worker/chat` with the key from
+//! `[hub] command_token_file` (the worker checks it against its own
+//! `[hub_report] command_token_file`: the same key as for chat `/drain`).
+//! The worker runs it through its own chat code, as if its bot had received
+//! it, and answers with the messages its bot would have sent; the hub's bot
+//! sends them. Buttons in those messages are kept on the hub (`hub_cb:` rows
+//! in its `meta` table) so a tap goes back to the same worker. Nothing here
+//! needs the bot and the task on one machine.
+//!
+//! Which worker: a repo command goes to a worker whose `/status` lists that
+//! repo (lightest first, never a drained or held one); a key command goes to
+//! the worker the key came from (`<worker>/<key>`, a card or reply the hub
+//! sent for it, or the workers' `/status`). The key is never logged or shown.
+
+use crate::app::Shared;
+use crate::hub_config::WorkerEntry;
+use crate::telegram::Outgoing;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+/// The worker route the hub POSTs to.
+pub const ROUTE: &str = "/worker/chat";
+/// Largest request body the worker reads (a prompt fits easily).
+pub const MAX_BODY: usize = 16 * 1024;
+/// HTTP budget for one command: a Confirm tap may push a branch and open a
+/// pull request on the worker.
+const TIMEOUT: Duration = Duration::from_secs(60);
+/// How old a worker's last `/status` read may be before a command reads it
+/// again.
+const FRESH_SECS: i64 = 60;
+/// Callback data prefix of a button the hub keeps for a worker.
+pub const CB_PREFIX: &str = "hw:";
+/// `meta` prefix: `hub_cb:<id>` = `{"w": worker, "d": data, "at": time}`.
+const META_CB: &str = "hub_cb:";
+/// `meta` prefix: `hub_task_worker:<key>` = `<worker>|<time>`.
+const META_TASK: &str = "hub_task_worker:";
+const KEEP_CB_SECS: i64 = 7 * 86_400;
+const KEEP_TASK_SECS: i64 = 30 * 86_400;
+/// Longest text a request carries.
+const MAX_TEXT: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// A slash command (`text`).
+    Message,
+    /// A button tap (`text` is the worker's own callback data).
+    Callback,
+    /// A reply to a task message: `text` goes to task `key`.
+    Reply,
+}
+
+/// Where a Slack message came from, so the worker answers in Slack's form
+/// and a task it queues replies to that DM or thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlackFrom {
+    pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default)]
+    pub user: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub kind: Kind,
+    /// The Telegram chat id, or the Slack channel's chat id.
+    pub chat: i64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// The message a button sits on (edited in place).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slack: Option<SlackFrom>,
+}
+
+/// One message of the worker's answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Out {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markup: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_toast: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_key: Option<String>,
+}
+
+impl Out {
+    pub fn of(o: &Outgoing) -> Self {
+        Out {
+            text: o.text.clone(),
+            markup: o.markup.clone(),
+            edit_message_id: o.edit_message_id,
+            callback_toast: o.callback_toast.clone(),
+            task_key: o.task_key.clone(),
+        }
+    }
+}
+
+/// How a task command finds its worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// `/add`, `/code`, `/test`: by the repo it names.
+    Repo,
+    /// `/task`, `/diff`, `/steer`, `/cancel`, `/retry`, `/approve`, `/pr`:
+    /// by the task key.
+    Key,
+}
+
+/// The route of a command word (with its slash), or `None` when the hub
+/// answers it itself.
+pub fn route_of(word: &str) -> Option<Route> {
+    match word {
+        "/add" | "/code" | "/test" => Some(Route::Repo),
+        "/task" | "/diff" | "/steer" | "/cancel" | "/retry" | "/approve" | "/pr" => {
+            Some(Route::Key)
+        }
+        _ => None,
+    }
+}
+
+/// This process's bot hands task commands to the workers: it runs the hub
+/// and no tasks (the hub service, role `hub`).
+pub fn routes_here(shared: &Shared) -> bool {
+    !shared.role().runs_tasks() && crate::hub_command::hub_here(shared)
+}
+
+fn plain(chat: i64, text: String) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text,
+        markup: None,
+        edit_message_id: None,
+        callback_toast: None,
+        task_key: None,
+        thread_id: None,
+    }
+}
+
+fn now() -> jiff::Timestamp {
+    jiff::Timestamp::now()
+}
+
+// ------------------------------------------------------------- the workers
+
+/// A worker as the hub last read it.
+#[derive(Debug, Clone)]
+pub struct View {
+    pub worker: WorkerEntry,
+    /// The last good `/status` (kept after a failed read, for its repos).
+    pub status: Option<Value>,
+    /// Why the last read failed; empty when it answered.
+    pub error: String,
+}
+
+impl View {
+    fn up(&self) -> bool {
+        self.error.is_empty() && self.status.is_some()
+    }
+
+    /// The `[[repo]]` names this worker can run a chat task on (enabled,
+    /// not shadow, not a shorthand).
+    fn repos(&self) -> Vec<(String, String)> {
+        let Some(rows) = self
+            .status
+            .as_ref()
+            .and_then(|s| s.get("repos"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        rows.iter()
+            .filter(|r| r.get("enabled").and_then(Value::as_bool) != Some(false))
+            .filter(|r| s(r, "mode") != "shadow")
+            .filter(|r| r.get("shorthand").and_then(Value::as_bool) != Some(true))
+            .map(|r| (s(r, "name"), s(r, "github")))
+            .filter(|(n, _)| !n.is_empty())
+            .collect()
+    }
+
+    fn has_repo(&self, want: &str) -> bool {
+        let want = want.trim();
+        self.repos()
+            .iter()
+            .any(|(n, g)| n == want || (!g.is_empty() && g.eq_ignore_ascii_case(want)))
+    }
+
+    /// Running and queued tasks: lighter first.
+    fn load(&self) -> usize {
+        self.status
+            .as_ref()
+            .and_then(|s| s.get("tasks"))
+            .and_then(Value::as_array)
+            .map(|t| {
+                t.iter()
+                    .filter(|t| {
+                        matches!(
+                            t.get("status").and_then(Value::as_str),
+                            Some("running" | "queued")
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn has_task(&self, key: &str) -> bool {
+        self.status
+            .as_ref()
+            .and_then(|s| s.get("tasks"))
+            .and_then(Value::as_array)
+            .is_some_and(|t| {
+                t.iter()
+                    .any(|t| t.get("key").and_then(Value::as_str) == Some(key))
+            })
+    }
+}
+
+/// Every enabled remote worker, read again when its last read is older than
+/// [`FRESH_SECS`] (in parallel, a few seconds at most). Blocking.
+pub fn views(shared: &Shared) -> Vec<View> {
+    let cfg = shared.config.read().unwrap().clone();
+    let workers: Vec<WorkerEntry> = cfg
+        .workers
+        .iter()
+        .filter(|w| w.enabled && !w.local)
+        .cloned()
+        .collect();
+    let t = now();
+    let seen = shared.hub_view.snapshot();
+    let stale: Vec<&WorkerEntry> = workers
+        .iter()
+        .filter(|w| {
+            seen.get(&w.name)
+                .and_then(|s| s.tried_at)
+                .is_none_or(|at| t.duration_since(at).as_secs() >= FRESH_SECS)
+        })
+        .collect();
+    std::thread::scope(|s| {
+        for w in stale {
+            s.spawn(move || {
+                let _ = crate::hub::fetch_worker(shared, w, Duration::from_secs(5));
+            });
+        }
+    });
+    let seen = shared.hub_view.snapshot();
+    workers
+        .into_iter()
+        .map(|w| {
+            let snap = seen.get(&w.name);
+            View {
+                status: snap.and_then(|s| s.status.clone()),
+                error: snap.map(|s| s.error.clone()).unwrap_or_default(),
+                worker: w,
+            }
+        })
+        .collect()
+}
+
+/// The repo a `/add`, `/code` or `/test` line names: its first word that is
+/// not a flag (or a flag's value). A `/test` GitHub issue or pull request
+/// URL names its `owner/repo`.
+pub fn repo_word(cmd: &str, rest: &str) -> Option<String> {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = crate::telegram::normalize_flag_dashes(toks[i]);
+        if let Some(flag) = t.strip_prefix("--") {
+            i += match flag {
+                "provider" | "model" | "prefer" | "agent" | "labels" => 2,
+                _ => 1,
+            };
+            continue;
+        }
+        if cmd == "/test" {
+            if let Some(rest) = t
+                .strip_prefix("https://github.com/")
+                .or_else(|| t.strip_prefix("http://github.com/"))
+            {
+                let mut it = rest.split('/');
+                if let (Some(o), Some(n)) = (it.next(), it.next()) {
+                    return Some(format!("{o}/{n}"));
+                }
+            }
+        }
+        return Some(t.to_string());
+    }
+    None
+}
+
+enum Pick {
+    Worker(Box<WorkerEntry>),
+    Picker(Option<String>),
+    Refuse(String),
+}
+
+/// The worker for a repo command. `word`: the repo it names, if any.
+fn pick_for_repo(views: &[View], cmd: &str, word: Option<&str>, bare: bool) -> Pick {
+    let usable: Vec<&View> = views.iter().filter(|v| !v.worker.held()).collect();
+    let lightest = |vs: Vec<&View>| -> Option<WorkerEntry> {
+        vs.into_iter()
+            .enumerate()
+            .min_by_key(|(i, v)| (v.load(), *i))
+            .map(|(_, v)| v.worker.clone())
+    };
+    if let Some(w) = word.filter(|w| *w != "host") {
+        let with: Vec<&View> = views.iter().filter(|v| v.has_repo(w)).collect();
+        if !with.is_empty() {
+            let free: Vec<&View> = with.iter().copied().filter(|v| !v.worker.held()).collect();
+            if free.is_empty() {
+                let names: Vec<&str> = with.iter().map(|v| v.worker.name.as_str()).collect();
+                return Pick::Refuse(format!(
+                    "repo {w} is only on {} (drained or held), so nothing was queued. /undrain it first.",
+                    names.join(", ")
+                ));
+            }
+            let up: Vec<&View> = free.iter().copied().filter(|v| v.up()).collect();
+            if up.is_empty() {
+                let v = free[0];
+                return Pick::Refuse(format!(
+                    "worker {} (repo {w}) is not reachable ({}), so nothing was queued.",
+                    v.worker.name,
+                    clip(&v.error, 200)
+                ));
+            }
+            return lightest(up).map_or(Pick::Refuse("no worker".into()), |w| {
+                Pick::Worker(Box::new(w))
+            });
+        }
+        if matches!(cmd, "/code" | "/test") {
+            let note = format!("No worker has a repo named {w}.");
+            if usable.len() > 1 {
+                return Pick::Picker(Some(note));
+            }
+        }
+    } else if bare && matches!(cmd, "/code" | "/test") && usable.len() > 1 {
+        return Pick::Picker(None);
+    }
+    let up: Vec<&View> = usable.iter().copied().filter(|v| v.up()).collect();
+    match lightest(up) {
+        Some(w) => Pick::Worker(Box::new(w)),
+        None if views.is_empty() => {
+            Pick::Refuse("the hub has no [[worker]] to run tasks on, so nothing was queued.".into())
+        }
+        None if usable.is_empty() => Pick::Refuse(
+            "every worker is drained or held, so nothing was queued. /undrain one first.".into(),
+        ),
+        None => Pick::Refuse(format!(
+            "no worker is reachable ({}), so nothing was queued.",
+            usable
+                .iter()
+                .map(|v| format!("{}: {}", v.worker.name, clip(&v.error, 120)))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )),
+    }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    format!("{}…", s.chars().take(n).collect::<String>())
+}
+
+/// A repo picker over every worker's repos: each button goes to the worker
+/// that has the repo.
+fn picker(shared: &Shared, chat: i64, cmd: &str, views: &[View], note: Option<&str>) -> Outgoing {
+    let prefix = if cmd == "/test" { "tp:" } else { "cd:" };
+    let mut seen = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for v in views.iter().filter(|v| !v.worker.held()) {
+        for (n, _) in v.repos() {
+            seen.entry(n).or_default().push(v.worker.name.clone());
+        }
+    }
+    let mut buttons = Vec::new();
+    for (name, workers) in &seen {
+        if format!("{prefix}{name}").len() > 64 {
+            continue;
+        }
+        for w in workers {
+            let text = if workers.len() > 1 {
+                format!("{name} · {w}")
+            } else {
+                name.clone()
+            };
+            let data = keep_callback(&shared.db, w, &format!("{prefix}{name}"));
+            buttons.push(json!({"text": text, "callback_data": data}));
+        }
+    }
+    if buttons.is_empty() {
+        return plain(
+            chat,
+            "no worker reports an enabled repo (or none is reachable), so nothing was queued."
+                .into(),
+        );
+    }
+    let rows: Vec<Value> = buttons.chunks(2).map(|c| json!(c)).collect();
+    let mark = crate::telegram::HTML_MARK;
+    let what = if cmd == "/test" {
+        "🧪 <b>Run or trigger a proof</b>"
+    } else {
+        "💻 <b>Start a coding task</b>"
+    };
+    let mut text = format!("{mark}{what}\nPick a repo, or send <code>{cmd} &lt;repo&gt; …</code>");
+    if let Some(n) = note {
+        text.push_str(&format!("\n{}", html(n)));
+    }
+    Outgoing {
+        markup: Some(json!({"inline_keyboard": rows})),
+        ..plain(chat, text)
+    }
+}
+
+fn html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+// ------------------------------------------------------------- task keys
+
+/// Remember that task `key` runs on `worker` (a card or answer the hub sent
+/// for it), so `/retry <key>` and a reply find it.
+pub fn note_task(db: &crate::db::Db, worker: &str, key: &str) {
+    let key = key.trim();
+    if worker.is_empty() || key.is_empty() || key.len() > 200 || key.contains('|') {
+        return;
+    }
+    let _ = db.meta_set(
+        &format!("{META_TASK}{key}"),
+        &format!("{worker}|{}", crate::db::now_rfc3339()),
+    );
+}
+
+/// The worker that runs `tok` (`<worker>/<key>` or a bare key) and the key
+/// as that worker knows it.
+pub fn resolve_key(
+    shared: &Shared,
+    tok: &str,
+) -> std::result::Result<(WorkerEntry, String), String> {
+    let cfg = shared.config.read().unwrap().clone();
+    let remote: Vec<&WorkerEntry> = cfg
+        .workers
+        .iter()
+        .filter(|w| w.enabled && !w.local)
+        .collect();
+    let by_name = |n: &str| -> Option<WorkerEntry> {
+        crate::hub_config::find_worker(&cfg.workers, n)
+            .ok()
+            .filter(|w| w.enabled && !w.local)
+            .cloned()
+    };
+    if let Some((w, k)) = tok.split_once('/') {
+        if let Some(w) = by_name(w) {
+            return Ok((w, k.to_string()));
+        }
+    }
+    let noted = shared
+        .db
+        .meta_get(&format!("{META_TASK}{tok}"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.split('|').next().map(str::to_string));
+    if let Some(w) = noted.as_deref().and_then(by_name) {
+        return Ok((w, tok.to_string()));
+    }
+    let found: Vec<WorkerEntry> = views(shared)
+        .into_iter()
+        .filter(|v| v.has_task(tok))
+        .map(|v| v.worker)
+        .collect();
+    if found.len() == 1 {
+        return Ok((found[0].clone(), tok.to_string()));
+    }
+    if found.is_empty() && remote.len() == 1 {
+        return Ok((remote[0].clone(), tok.to_string()));
+    }
+    let names: Vec<&str> = remote.iter().map(|w| w.name.as_str()).collect();
+    if names.is_empty() {
+        return Err("the hub has no [[worker]] to send this to.".into());
+    }
+    Err(format!(
+        "which worker has {tok}? Send it as <worker>/{tok} (workers: {}).",
+        names.join(", ")
+    ))
+}
+
+// ------------------------------------------------------------- buttons
+
+/// Keep `data` (a worker's callback data) on the hub and return the short
+/// `hw:<id>` that stands for it in the hub's message.
+pub fn keep_callback(db: &crate::db::Db, worker: &str, data: &str) -> String {
+    let id = &crate::util::sha256_hex(format!("{worker}\n{data}").as_bytes())[..16];
+    let row = json!({"w": worker, "d": data, "at": crate::db::now_rfc3339()});
+    let _ = db.meta_set(&format!("{META_CB}{id}"), &row.to_string());
+    format!("{CB_PREFIX}{id}")
+}
+
+/// The worker and its callback data for a `hw:<id>` tap.
+pub fn kept_callback(db: &crate::db::Db, data: &str) -> Option<(String, String)> {
+    let id = data.strip_prefix(CB_PREFIX)?;
+    let raw = db.meta_get(&format!("{META_CB}{id}")).ok().flatten()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    Some((
+        v.get("w")?.as_str()?.to_string(),
+        v.get("d")?.as_str()?.to_string(),
+    ))
+}
+
+/// Every `callback_data` of `markup` kept for `worker`; URL buttons stay.
+pub fn keep_markup(db: &crate::db::Db, worker: &str, markup: &Value) -> Value {
+    let mut m = markup.clone();
+    if let Some(rows) = m.get_mut("inline_keyboard").and_then(Value::as_array_mut) {
+        for row in rows {
+            let Some(row) = row.as_array_mut() else {
+                continue;
+            };
+            for b in row {
+                let data = b
+                    .get("callback_data")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(d) = data {
+                    b["callback_data"] = json!(keep_callback(db, worker, &d));
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Drop kept buttons and task notes past their age. The hub loop calls it.
+pub fn prune(db: &crate::db::Db) {
+    let t = now();
+    let old = |at: &str, keep: i64| {
+        crate::rfc3339::parse(at).is_none_or(|x| t.duration_since(x).as_secs() > keep)
+    };
+    for (id, raw) in db.meta_with_prefix(META_CB).unwrap_or_default() {
+        let at = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("at").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        if old(&at, KEEP_CB_SECS) {
+            let _ = db.meta_delete(&format!("{META_CB}{id}"));
+        }
+    }
+    for (key, raw) in db.meta_with_prefix(META_TASK).unwrap_or_default() {
+        let at = raw.split_once('|').map(|(_, a)| a).unwrap_or("");
+        if old(at, KEEP_TASK_SECS) {
+            let _ = db.meta_delete(&format!("{META_TASK}{key}"));
+        }
+    }
+}
+
+// ------------------------------------------------------------- hub side
+
+/// Hub side: a slash command for a worker. `None`: the hub answers it
+/// itself (not a task command, or a `/test <repo> #N` the hub can label).
+pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoing>> {
+    let (word, rest) = match cmd.split_once(char::is_whitespace) {
+        Some((w, r)) => (w, r.trim()),
+        None => (cmd.trim(), ""),
+    };
+    match route_of(word)? {
+        Route::Repo => {
+            if word == "/test" && test_on_hub(shared, rest) {
+                return None;
+            }
+            let views = views(shared);
+            let repo = repo_word(word, rest);
+            match pick_for_repo(&views, word, repo.as_deref(), rest.is_empty()) {
+                Pick::Worker(w) => Some(forward(shared, &w, request(Kind::Message, chat, cmd))),
+                Pick::Picker(note) => {
+                    Some(vec![picker(shared, chat, word, &views, note.as_deref())])
+                }
+                Pick::Refuse(why) => Some(vec![plain(chat, why)]),
+            }
+        }
+        Route::Key => {
+            let mut toks = rest.splitn(2, char::is_whitespace);
+            let tok = toks.next().unwrap_or("").trim();
+            if tok.is_empty() {
+                // The hub's own usage line.
+                return None;
+            }
+            let after = toks.next().unwrap_or("").trim();
+            match resolve_key(shared, tok) {
+                Ok((w, key)) => {
+                    let text = if after.is_empty() {
+                        format!("{word} {key}")
+                    } else {
+                        format!("{word} {key} {after}")
+                    };
+                    Some(forward(shared, &w, request(Kind::Message, chat, &text)))
+                }
+                Err(why) => Some(vec![plain(chat, why)]),
+            }
+        }
+    }
+}
+
+/// `/test <repo> #N` (or an issue URL) the hub labels itself: it is a hub
+/// with a proof intake label and knows that repo.
+fn test_on_hub(shared: &Shared, rest: &str) -> bool {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let cfg = shared.config.read().unwrap().clone();
+    let is_ref = |t: &str| t.starts_with('#') || t.contains("github.com/");
+    let known = |name: &str| cfg.repo_by_name(name).is_some_and(|r| r.enabled);
+    match toks.as_slice() {
+        [url] if url.contains("github.com/") => repo_word("/test", url).is_some_and(|slug| {
+            cfg.effective_repos()
+                .iter()
+                .any(|r| r.enabled && r.github.eq_ignore_ascii_case(&slug))
+        }),
+        [repo, r] => is_ref(r) && known(repo),
+        _ => false,
+    }
+}
+
+fn request(kind: Kind, chat: i64, text: &str) -> Request {
+    let slack = match crate::telegram::current_transport() {
+        crate::telegram::Transport::Slack {
+            channel,
+            thread,
+            user,
+        } => Some(SlackFrom {
+            channel,
+            thread,
+            user,
+        }),
+        crate::telegram::Transport::Telegram => None,
+    };
+    Request {
+        kind,
+        chat,
+        text: text.to_string(),
+        key: String::new(),
+        message_id: None,
+        slack,
+    }
+}
+
+/// Hub side: a reply to a message the hub sent for `worker`'s task `key`.
+pub fn forward_reply(
+    shared: &Shared,
+    chat: i64,
+    worker: &str,
+    key: &str,
+    text: &str,
+) -> Vec<Outgoing> {
+    let w = {
+        let cfg = shared.config.read().unwrap();
+        crate::hub_config::find_worker(&cfg.workers, worker)
+            .ok()
+            .cloned()
+    };
+    let Some(w) = w.filter(|w| w.enabled && !w.local) else {
+        return vec![plain(
+            chat,
+            format!("task {key} ran on worker {worker}, which is no longer in the hub's [[worker]] list; nothing was sent."),
+        )];
+    };
+    let mut req = request(Kind::Reply, chat, text);
+    req.key = key.to_string();
+    forward(shared, &w, req)
+}
+
+/// Hub side: a tap on a button the hub keeps for a worker.
+pub fn forward_callback(
+    shared: &Shared,
+    chat: i64,
+    data: &str,
+    message_id: Option<i64>,
+) -> Vec<Outgoing> {
+    let toast = |text: &str, t: &str| {
+        vec![Outgoing {
+            edit_message_id: None,
+            callback_toast: Some(t.into()),
+            ..plain(chat, text.into())
+        }]
+    };
+    let Some((worker, d)) = kept_callback(&shared.db, data) else {
+        return toast("that button has expired; send the command again", "Expired");
+    };
+    let w = {
+        let cfg = shared.config.read().unwrap();
+        crate::hub_config::find_worker(&cfg.workers, &worker)
+            .ok()
+            .cloned()
+    };
+    let Some(w) = w.filter(|w| w.enabled && !w.local) else {
+        return toast(
+            &format!("that button is for worker {worker}, which is no longer in the hub's [[worker]] list; nothing was sent"),
+            "Worker gone",
+        );
+    };
+    let mut req = request(Kind::Callback, chat, &d);
+    req.message_id = message_id;
+    forward(shared, &w, req)
+}
+
+/// The worker's base URL from its `status_url` (`…/status` dropped).
+pub fn worker_base(status_url: &str) -> String {
+    let s = status_url.trim().trim_end_matches('/');
+    match s.strip_suffix("/status") {
+        Some(b) => b.to_string(),
+        None => {
+            // scheme://host[:port] only.
+            let (scheme, rest) = s.split_once("://").unwrap_or(("http", s));
+            let host = rest.split('/').next().unwrap_or("");
+            format!("{scheme}://{host}")
+        }
+    }
+}
+
+/// Hub side: POST `req` to `w` and turn its answer into the hub bot's
+/// messages. Every failure says so, and whether anything changed.
+pub fn forward(shared: &Shared, w: &WorkerEntry, req: Request) -> Vec<Outgoing> {
+    let chat = req.chat;
+    match send(shared, w, &req) {
+        Ok(outs) => outs
+            .into_iter()
+            .map(|o| {
+                let markup = o
+                    .markup
+                    .as_ref()
+                    .map(|m| keep_markup(&shared.db, &w.name, m));
+                let task_key = o.task_key.as_deref().map(|k| {
+                    note_task(&shared.db, &w.name, k);
+                    format!("{}/{k}", w.name)
+                });
+                Outgoing {
+                    chat_id: chat,
+                    text: o.text,
+                    markup,
+                    edit_message_id: o.edit_message_id,
+                    callback_toast: o.callback_toast,
+                    task_key,
+                    thread_id: None,
+                }
+            })
+            .collect(),
+        Err(why) => {
+            let mut o = plain(chat, why);
+            if req.kind == Kind::Callback {
+                o.callback_toast = Some("Not sent".into());
+            }
+            vec![o]
+        }
+    }
+}
+
+fn what(req: &Request) -> &'static str {
+    match req.kind {
+        Kind::Message
+            if req.text.starts_with("/add")
+                || req.text.starts_with("/code")
+                || req.text.starts_with("/test") =>
+        {
+            " Nothing was queued."
+        }
+        Kind::Message => " Nothing was sent.",
+        Kind::Reply => " Your message was not sent.",
+        Kind::Callback => " Nothing changed.",
+    }
+}
+
+fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<Vec<Out>, String> {
+    let cfg = shared.config.read().unwrap().clone();
+    let name = &w.name;
+    let unchanged = what(req);
+    let Some(path) = cfg.hub.command_token_file.as_deref() else {
+        return Err(format!(
+            "task commands from this bot go to the workers with a key. Set [hub] command_token_file on the hub and [hub_report] command_token_file on worker {name} to files with the same key.{unchanged}"
+        ));
+    };
+    let Some(key) = crate::hub_command::read_key(path) else {
+        return Err(format!(
+            "the hub cannot read the key in [hub] command_token_file (missing or empty file).{unchanged}"
+        ));
+    };
+    let base = worker_base(&w.status_url);
+    if !crate::hub_command::safe_url(&base) {
+        return Err(format!(
+            "the key is only sent over https or to a worker on this host; worker {name}'s status_url is {}.{unchanged}",
+            w.status_url
+        ));
+    }
+    let url = format!("{base}{ROUTE}");
+    let resp = ureq::AgentBuilder::new()
+        .timeout(TIMEOUT)
+        .redirects(0)
+        .build()
+        .post(&url)
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(req);
+    let check = " Check /status before trying again.";
+    match resp {
+        Ok(r) => {
+            let body: Value = r.into_json().unwrap_or(Value::Null);
+            match body.get("outgoing").cloned().map(serde_json::from_value::<Vec<Out>>) {
+                Some(Ok(outs)) => Ok(outs),
+                _ => Err(format!("worker {name} answered without a result.{check}")),
+            }
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let why = body.get("error").and_then(Value::as_str).unwrap_or("");
+            Err(match code {
+                401 => format!("worker {name} refused the key: its [hub_report] command_token_file must hold the same key as [hub] command_token_file on the hub.{unchanged}"),
+                403 => format!("worker {name} refused it: {why}.{unchanged}"),
+                404 => format!("worker {name} has no {ROUTE} (an older atr). Upgrade it.{unchanged}"),
+                400 | 409 | 503 => format!("worker {name} refused it ({why}).{unchanged}"),
+                _ => format!("worker {name} answered HTTP {code} {why}; it may or may not have done it.{check}"),
+            })
+        }
+        Err(ureq::Error::Transport(t)) => Err(match t.kind() {
+            ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+                format!("worker {name} is not reachable at {base} ({t}).{unchanged}")
+            }
+            _ => format!("no answer from worker {name} at {base} ({t}); it may or may not have done it.{check}"),
+        }),
+    }
+}
+
+// ------------------------------------------------------------- worker side
+
+/// Worker side reply: HTTP code and JSON body.
+#[derive(Debug)]
+pub struct Reply {
+    pub code: u16,
+    pub body: Value,
+}
+
+fn err(code: u16, e: &str) -> Reply {
+    Reply {
+        code,
+        body: json!({"ok": false, "error": e}),
+    }
+}
+
+/// Worker side: check the key in `authorization` (the raw header), then run
+/// the command as this worker's bot would. Blocking.
+pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Reply {
+    if !shared.role().runs_tasks() {
+        return err(409, "this atr runs no tasks");
+    }
+    let path = shared
+        .config
+        .read()
+        .unwrap()
+        .hub_report
+        .command_token_file
+        .clone();
+    let Some(path) = path else {
+        return err(
+            503,
+            "[hub_report] command_token_file is not set on this worker",
+        );
+    };
+    let Some(want) = crate::hub_command::read_key(&path) else {
+        return err(
+            503,
+            "this worker cannot read its [hub_report] command_token_file",
+        );
+    };
+    let Some(got) = authorization.and_then(crate::mcp::bearer_token) else {
+        return err(401, "missing key");
+    };
+    if !crate::mcp::tokens_equal(&got, &want) {
+        tracing::warn!("worker chat: refused a request with a wrong key");
+        return err(401, "invalid key");
+    }
+    let req: Request = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return err(400, &format!("bad request: {e}")),
+    };
+    if req.text.len() > MAX_TEXT || req.key.len() > 200 {
+        return err(400, "too long");
+    }
+    if req.kind == Kind::Message {
+        let word = req.text.split_whitespace().next().unwrap_or("");
+        if route_of(word).is_none() {
+            return err(400, "not a task command");
+        }
+    }
+    if req.kind == Kind::Reply
+        && (req.key.is_empty() || crate::telegram::is_assistant_key(&req.key))
+    {
+        return err(400, "not a task key");
+    }
+    tracing::info!(kind = ?req.kind, slack = req.slack.is_some(), "worker chat: command from the hub's chat bot");
+    match crate::telegram::run_forwarded(shared, &req) {
+        Ok(outs) => Reply {
+            code: 200,
+            body: json!({"ok": true, "outgoing": outs.iter().map(Out::of).collect::<Vec<_>>()}),
+        },
+        Err((code, why)) => err(code, &why),
+    }
+}
+
+#[cfg(test)]
+mod tests;

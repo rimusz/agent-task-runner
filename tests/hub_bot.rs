@@ -275,8 +275,15 @@ fn the_hub_runs_the_bot_and_a_second_poller_on_the_token_stands_by() {
     let hub = serve(dir, "hub.toml", "hub", "hub", hub_port);
     let out = ask(&fake, dir, 10, "/workers", "here");
     assert!(!out.contains(TOKEN), "{out}");
-    let out = ask(&fake, dir, 11, "/add fix the flaky test", "runs no tasks");
-    assert!(out.contains("/workers"), "{out}");
+    // Task commands go to a worker; none is up yet, so nothing is queued.
+    let out = ask(
+        &fake,
+        dir,
+        11,
+        "/add fix the flaky test",
+        "nothing was queued",
+    );
+    assert!(out.contains("worker"), "{out}");
 
     // The worker with the same token on: it does not poll, and says why.
     let _worker = serve(dir, "config.toml", "worker", "worker", worker_port);

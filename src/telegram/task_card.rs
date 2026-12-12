@@ -624,9 +624,56 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
     let Some(o) = task_reply_outgoing(shared, task, text) else {
         return false;
     };
-    let cfg = shared.config.read().unwrap().telegram.clone();
-    send_outgoing(shared, &cfg, o);
+    let full = shared.config.read().unwrap().clone();
+    // #447 part 2: the hub's bot sends it when this worker has none.
+    if crate::hub_report::leave_reply_to_hub(
+        shared,
+        &full,
+        task,
+        &format!("tg:{}", o.chat_id),
+        &o.text,
+        o.markup.as_ref(),
+    ) {
+        return true;
+    }
+    send_outgoing(shared, &full.telegram, o);
     true
+}
+
+/// Send a task's reply to the chat that started it (`to`: `tg:<chat>` or
+/// `sl:<channel>[/<thread>]`), as [`deliver_task_reply`] and Slack's task
+/// reply do. The hub's bot uses it for a worker's reply (#447 part 2, with
+/// `task_ref` = `<worker>/<key>` so a reply to it goes back to that worker),
+/// and a worker for a reply the hub did not take.
+pub(crate) fn send_task_reply(
+    shared: &Shared,
+    cfg: &Config,
+    to: &str,
+    text: &str,
+    markup: Option<Value>,
+    task_ref: &str,
+) {
+    if let Some(chat) = to.strip_prefix("tg:").and_then(|c| c.parse::<i64>().ok()) {
+        let mut o = outgoing(chat, text.to_string(), markup, None);
+        o.task_key = Some(task_ref.to_string()).filter(|k| !k.is_empty());
+        send_outgoing(shared, &cfg.telegram, o);
+    } else if let Some(spec) = to.strip_prefix("sl:") {
+        crate::slack::deliver_task_reply(cfg, spec, text);
+    }
+}
+
+/// Slack's task reply, or left to the hub's bot (#447 part 2).
+pub(crate) fn deliver_slack_task_reply(
+    shared: &Shared,
+    cfg: &Config,
+    task: &Task,
+    spec: &str,
+    body: &str,
+) {
+    if crate::hub_report::leave_reply_to_hub(shared, cfg, task, &format!("sl:{spec}"), body, None) {
+        return;
+    }
+    crate::slack::deliver_task_reply(cfg, spec, body);
 }
 
 /// #400: a task started from a chat (Telegram, or a Slack DM or thread)
@@ -661,7 +708,7 @@ pub(crate) fn report_back_watched(
 /// `watched`: `None` = atr sent its own alert; `Some(target)` = watch took
 /// the alert's place, sending to `target` (if any).
 fn report_back_to(
-    _shared: &Shared,
+    shared: &Shared,
     cfg: &Config,
     event: crate::notify::Event,
     card: &AlertCard,
@@ -690,7 +737,7 @@ fn report_back_to(
             );
             if !spec.is_empty() && !is_watch_thread {
                 let text = crate::slack::format::telegram_html_to_slack_mrkdwn(&card.text);
-                crate::slack::deliver_task_reply(cfg, spec, &text);
+                deliver_slack_task_reply(shared, cfg, task, spec, &text);
             }
         }
         "telegram" => {
@@ -710,7 +757,11 @@ fn report_back_to(
                 if matches!(watched, Some(Some(Target::Telegram(w))) if *w == chat) {
                     return;
                 }
-                send_one(&cfg.telegram, chat, &card.text, None);
+                let to = format!("tg:{chat}");
+                if !crate::hub_report::leave_reply_to_hub(shared, cfg, task, &to, &card.text, None)
+                {
+                    send_one(&cfg.telegram, chat, &card.text, None);
+                }
             }
         }
         _ => {}

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Task commands from a chat bot in the hub service go to the workers (part 2 of #447). With the bot on in `hub.toml`, `/add`, `/code`, `/test`, `/task`, `/diff`, `/steer`, `/cancel`, `/retry`, `/approve` and `/pr` (Telegram and Slack), replies to a worker's task message and taps on a worker's buttons are handed to the right worker over a new `POST /worker/chat` route with the key in `[hub] command_token_file` (the worker checks it against its `[hub_report] command_token_file`, the same key as for chat `/drain`). A repo command goes to a worker whose `/status` lists the repo (the lighter one, never a drained or held one), a key command to the worker the key came from (`<worker>/<key>` names it outright); the worker runs it as its own bot would and the hub's bot sends the answer, with the buttons kept on the hub so a tap goes back to that worker. The reply to the chat that started a task (its answer, its pull request link, the report-back line) now also rides on the worker's report to the hub's bot when the hub says `chat_replies` for that front end; the hub sends it only to its own allowed chats, a Slack DM or a `mention_channels` thread, and the worker sends it itself when the hub refuses it or is down for 10 minutes. `/status` from the hub's bot lists the workers' tasks under Other hosts. A worker with `[hub_report] hub_url` and `command_token_file` set takes chat tasks from the hub with its own bot off; it answers only chats in its own `[telegram] allowed_chat_ids`. Clear answers for no key, a wrong key, a worker down or drained, an older worker and an unknown task key; nothing is queued then. `/watch` and chat with the assistant still need the bot in a worker's config. Single-process and hub-less setups are unchanged. LOCKSTEP: none (the route, the report field and the answer key are additive; no state db change).
+
 ## v0.1.86 (2026-12-12)
 
 ### Changed

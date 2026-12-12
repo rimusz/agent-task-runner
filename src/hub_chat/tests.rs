@@ -1,0 +1,642 @@
+//! Task commands from the chat bot in the hub service (#447 part 2), over
+//! real HTTP: a hub process (role hub) with its Telegram bot on and worker
+//! `m1` (role worker) with its bot off, which takes the commands on
+//! `POST /worker/chat` with the same key.
+
+use super::*;
+use crate::app::Role;
+use std::sync::{Arc, Mutex};
+
+const TOKEN_ENV: &str = "ATR_TEST_HUB_CHAT_TG_TOKEN";
+const KEY: &str = "hub-chat-test-key-0123456789";
+
+fn shared_with(dir: &std::path::Path, extra: &str) -> Arc<Shared> {
+    let cfg = crate::config::parse_config_toml(&format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+display_timezone = "UTC"
+[host]
+enabled = false
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+{extra}
+"#,
+        d = dir.display()
+    ))
+    .unwrap();
+    Shared::from_config(dir.join("config.toml"), cfg).unwrap()
+}
+
+/// Serve `router` on a loopback port from a background runtime.
+fn serve(router: axum::Router) -> String {
+    let std_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_l.set_nonblocking(true).unwrap();
+    let addr = std_l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let l = tokio::net::TcpListener::from_std(std_l).unwrap();
+                axum::serve(l, router).await.ok();
+            });
+    });
+    format!("http://{addr}")
+}
+
+/// A fake Telegram: every request body it got.
+fn fake_telegram() -> (String, Arc<Mutex<Vec<String>>>) {
+    let got = Arc::new(Mutex::new(Vec::<String>::new()));
+    let g = got.clone();
+    let app = axum::Router::new().fallback(move |body: axum::body::Bytes| {
+        let g = g.clone();
+        async move {
+            g.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).to_string());
+            axum::Json(json!({"ok": true, "result": {"message_id": 501}}))
+        }
+    });
+    (serve(app), got)
+}
+
+fn telegram(enabled: bool, api: &str) -> String {
+    format!(
+        "[telegram]\nenabled = {enabled}\nbot_token_env = \"{TOKEN_ENV}\"\n\
+         allowed_chat_ids = [42]\nnotify_interval = \"1s\"\ndaily_summary = \"\"\n\
+         report_back = true\napi_base = \"{api}\"\n"
+    )
+}
+
+struct Mesh {
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    hub: Arc<Shared>,
+    worker: Arc<Shared>,
+    worker_url: String,
+    /// What the hub's bot sent to Telegram.
+    hub_tg: Arc<Mutex<Vec<String>>>,
+    /// What the worker sent to Telegram itself.
+    worker_tg: Arc<Mutex<Vec<String>>>,
+}
+
+/// A hub with its bot on and the key set, and worker `m1` with its bot off,
+/// repo `app`, the same key, reporting to the hub.
+fn mesh() -> Mesh {
+    std::env::set_var(TOKEN_ENV, "tok-hub-chat");
+    let (hd, wd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let key = hd.path().join("hub-command.token");
+    std::fs::write(&key, format!("{KEY}\n")).unwrap();
+    let (hub_api, hub_tg) = fake_telegram();
+    let hub = shared_with(
+        hd.path(),
+        &format!(
+            "{}[slack]\nenabled = false\n\
+             [hub]\nenabled = true\ncommand_token_file = \"{k}\"\n\
+             [[worker]]\nname = \"m1\"\nstatus_url = \"http://127.0.0.1:1/status\"\n",
+            telegram(true, &hub_api),
+            k = key.display()
+        ),
+    );
+    hub.role.set(Role::Hub).unwrap();
+    let hub_url = serve(crate::http::router(hub.clone()));
+    let (worker_api, worker_tg) = fake_telegram();
+    let worker = shared_with(
+        wd.path(),
+        &format!(
+            "{}[slack]\nenabled = false\n\
+             [hub_report]\nhub_url = \"{hub_url}\"\nworker = \"m1\"\ncommand_token_file = \"{k}\"\n\
+             [[repo]]\nname = \"app\"\npath = \"{d}\"\ngithub = \"example/app-repo\"\nenabled = true\n",
+            telegram(false, &worker_api),
+            k = key.display(),
+            d = wd.path().display()
+        ),
+    );
+    worker.role.set(Role::Worker).unwrap();
+    let worker_url = serve(crate::http::router(worker.clone()));
+    hub.config.write().unwrap().workers[0].status_url = format!("{worker_url}/status");
+    Mesh {
+        _dirs: (hd, wd),
+        hub,
+        worker,
+        worker_url,
+        hub_tg,
+        worker_tg,
+    }
+}
+
+fn tg_msg(text: &str) -> Value {
+    json!({"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": text}})
+}
+
+fn tg_reply(text: &str, to: i64) -> Value {
+    json!({"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": text,
+        "reply_to_message": {"message_id": to}}})
+}
+
+fn tg_tap(data: &str) -> Value {
+    json!({"callback_query": {"id": "cb1", "data": data, "from": {"id": 42},
+        "message": {"message_id": 77, "chat": {"id": 42, "type": "private"}}}})
+}
+
+fn say(shared: &Shared, update: &Value) -> Vec<Outgoing> {
+    crate::telegram::handle_update(shared, update).unwrap()
+}
+
+/// The `callback_data` of every button in `o`.
+fn buttons(o: &Outgoing) -> Vec<String> {
+    o.markup
+        .as_ref()
+        .and_then(|m| m.get("inline_keyboard"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|b| b.get("callback_data").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The hub's button whose worker data starts with `prefix`.
+fn button(hub: &Shared, o: &Outgoing, prefix: &str) -> String {
+    buttons(o)
+        .into_iter()
+        .find(|d| kept_callback(&hub.db, d).is_some_and(|(_, w)| w.starts_with(prefix)))
+        .unwrap_or_else(|| panic!("no {prefix} button in {o:?}"))
+}
+
+#[test]
+fn a_hub_bot_queues_a_task_on_the_worker_through_a_confirm_card() {
+    let m = mesh();
+    let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
+    assert_eq!(outs.len(), 1, "{outs:?}");
+    assert!(
+        outs[0].text.contains("Queue this task?"),
+        "{}",
+        outs[0].text
+    );
+    assert!(outs[0].text.contains("repo app"), "{}", outs[0].text);
+    // The worker's Confirm buttons are kept on the hub, for m1.
+    let all = buttons(&outs[0]);
+    assert!(
+        !all.is_empty() && all.iter().all(|d| d.starts_with(CB_PREFIX)),
+        "{all:?}"
+    );
+    let yes = button(&m.hub, &outs[0], "y:");
+    assert_eq!(kept_callback(&m.hub.db, &yes).unwrap().0, "m1");
+    // Nothing queued anywhere before the tap.
+    assert!(m.worker.db.list_tasks().unwrap().is_empty());
+
+    let outs = say(&m.hub, &tg_tap(&yes));
+    assert!(outs[0].text.contains("queued"), "{outs:?}");
+    assert_eq!(
+        outs[0].edit_message_id,
+        Some(77),
+        "the card is edited in place"
+    );
+    let tasks = m.worker.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1, "queued on the worker");
+    let t = &tasks[0];
+    assert_eq!(t.source_kind, "telegram");
+    assert_eq!(
+        t.output_spec, "42",
+        "the task answers the chat it came from"
+    );
+    assert!(
+        m.hub.db.list_tasks().unwrap().is_empty(),
+        "the hub runs no tasks"
+    );
+
+    // A key command finds the task's worker (the only one here) and the card
+    // it sends back is bound to `m1/<key>` for replies.
+    let outs = say(&m.hub, &tg_msg(&format!("/task {}", t.key)));
+    assert!(outs[0].text.contains(&t.key), "{outs:?}");
+    assert_eq!(
+        outs[0].task_key.as_deref(),
+        Some(format!("m1/{}", t.key).as_str())
+    );
+    // `<worker>/<key>` names the worker outright.
+    let outs = say(&m.hub, &tg_msg(&format!("/retry m1/{}", t.key)));
+    assert!(
+        outs[0].text.contains(&format!("Retry {}", t.key)),
+        "{outs:?}"
+    );
+    assert!(buttons(&outs[0]).iter().all(|d| d.starts_with(CB_PREFIX)));
+
+    // A reply to a message the hub sent for that task goes to the worker.
+    m.hub
+        .db
+        .meta_set("tg_msg_task:42:600", &format!("m1/{}", t.key))
+        .unwrap();
+    let outs = say(&m.hub, &tg_reply("also update the docs", 600));
+    assert!(outs[0].text.contains("Follow-up queued"), "{outs:?}");
+    assert!(m.hub.db.list_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn slack_from_a_hub_bot_goes_to_the_worker_and_the_task_answers_that_dm() {
+    let m = mesh();
+    let outs = crate::telegram::handle_slack_message(
+        &m.hub,
+        "D123",
+        None,
+        "U1",
+        "/code app fix the build",
+    )
+    .unwrap();
+    assert!(!buttons(&outs[0]).is_empty(), "{outs:?}");
+    let yes = button(&m.hub, &outs[0], "y:");
+    let outs =
+        crate::telegram::handle_slack_callback(&m.hub, "D123", None, "U1", &yes, true).unwrap();
+    assert!(outs[0].text.contains("queued"), "{outs:?}");
+    let tasks = m.worker.db.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].source_kind, "slack");
+    assert_eq!(tasks[0].output_spec, "D123");
+}
+
+#[test]
+fn a_down_worker_queues_nothing_and_says_so() {
+    let m = mesh();
+    // The hub read m1 once (it has repo app), then m1 went away.
+    let st = m.worker.status_json();
+    m.hub.hub_view.note("m1", Ok(&st), jiff::Timestamp::now());
+    m.hub.config.write().unwrap().workers[0].status_url = "http://127.0.0.1:1/status".into();
+    let outs = say(&m.hub, &tg_msg("/add app fix it"));
+    assert!(
+        outs[0].text.contains("worker m1 is not reachable"),
+        "{}",
+        outs[0].text
+    );
+    assert!(
+        outs[0].text.contains("Nothing was queued"),
+        "{}",
+        outs[0].text
+    );
+    // A button for it: nothing changed, and the tap says so.
+    let data = keep_callback(&m.hub.db, "m1", "y:1");
+    let outs = say(&m.hub, &tg_tap(&data));
+    assert!(outs[0].text.contains("Nothing changed"), "{}", outs[0].text);
+    assert_eq!(outs[0].callback_toast.as_deref(), Some("Not sent"));
+    // Once the hub knows it is down, a repo command names it before sending.
+    let _ = views(&m.hub);
+    m.hub
+        .hub_view
+        .note("m1", Err("GET: connection refused"), jiff::Timestamp::now());
+    let outs = say(&m.hub, &tg_msg("/add app fix it"));
+    assert!(
+        outs[0].text.contains("is not reachable"),
+        "{}",
+        outs[0].text
+    );
+    assert!(m.worker.db.list_tasks().unwrap().is_empty());
+    assert!(m.hub.db.list_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn key_trouble_and_an_older_worker_change_nothing() {
+    let m = mesh();
+    // No key on the hub.
+    m.hub.config.write().unwrap().hub.command_token_file = None;
+    let out = say(&m.hub, &tg_msg("/retry app-1")).remove(0).text;
+    assert!(out.contains("[hub] command_token_file"), "{out}");
+    assert!(out.contains("Nothing was sent"), "{out}");
+    // A different key on the worker.
+    let other = m._dirs.1.path().join("other.token");
+    std::fs::write(&other, "another-key").unwrap();
+    let key = m._dirs.0.path().join("hub-command.token");
+    m.hub.config.write().unwrap().hub.command_token_file = Some(key);
+    m.worker
+        .config
+        .write()
+        .unwrap()
+        .hub_report
+        .command_token_file = Some(other);
+    let out = say(&m.hub, &tg_msg("/retry app-1")).remove(0).text;
+    assert!(out.contains("refused the key"), "{out}");
+    // An older worker has no /worker/chat.
+    let old = serve(axum::Router::new());
+    m.hub.config.write().unwrap().workers[0].status_url = format!("{old}/status");
+    let out = say(&m.hub, &tg_msg("/retry app-1")).remove(0).text;
+    assert!(out.contains("an older atr"), "{out}");
+    assert!(m.worker.db.list_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn the_worker_route_takes_only_task_commands_with_the_key() {
+    let m = mesh();
+    let post = |auth: Option<&str>, body: Value| -> (u16, Value) {
+        let mut r = ureq::post(&format!("{}{ROUTE}", m.worker_url));
+        if let Some(a) = auth {
+            r = r.set("Authorization", a);
+        }
+        match r.send_json(body) {
+            Ok(resp) => (resp.status(), resp.into_json().unwrap()),
+            Err(ureq::Error::Status(c, resp)) => (c, resp.into_json().unwrap()),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let msg = |text: &str| json!({"kind": "message", "chat": 42, "text": text});
+    let bearer = format!("Bearer {KEY}");
+    assert_eq!(post(None, msg("/task x")).0, 401);
+    assert_eq!(post(Some("Bearer nope"), msg("/task x")).0, 401);
+    // Not a task command: a hub key does not change this worker's config.
+    let (code, body) = post(Some(&bearer), msg("/config set telegram.enabled true"));
+    assert_eq!(code, 400, "{body}");
+    // A chat this worker does not know.
+    let (code, body) = post(
+        Some(&bearer),
+        json!({"kind": "message", "chat": 7, "text": "/task x"}),
+    );
+    assert_eq!(code, 403, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("allowed_chat_ids"));
+    let (code, body) = post(Some(&bearer), msg("/task nosuch-1"));
+    assert_eq!(code, 200, "{body}");
+    assert!(body["outgoing"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("unknown task"));
+    // A worker without the key takes nothing.
+    m.worker
+        .config
+        .write()
+        .unwrap()
+        .hub_report
+        .command_token_file = None;
+    assert_eq!(post(Some(&bearer), msg("/task x")).0, 503);
+}
+
+/// One report from the worker to the hub; its answer.
+fn report_once(m: &Mesh) -> Value {
+    let cfg = m.worker.config.read().unwrap().clone();
+    crate::hub_report::report_now_for_test(&m.worker, &cfg).unwrap()
+}
+
+fn task(key: &str) -> crate::db::Task {
+    crate::db::Task {
+        key: key.into(),
+        ..crate::db::Task::default()
+    }
+}
+
+#[test]
+fn a_task_reply_goes_back_through_the_hubs_bot_with_its_buttons() {
+    let m = mesh();
+    let reply = report_once(&m);
+    assert_eq!(reply["chat_replies"], json!(["telegram"]), "{reply}");
+    let wcfg = m.worker.config.read().unwrap().clone();
+    assert!(crate::hub_report::hub_sends_replies(
+        &wcfg,
+        &m.worker.db,
+        "tg:42"
+    ));
+    // The hub's Slack bot is off: a Slack reply stays with the worker.
+    assert!(!crate::hub_report::hub_sends_replies(
+        &wcfg,
+        &m.worker.db,
+        "sl:D1"
+    ));
+    let markup = json!({"inline_keyboard": [[{"text": "Retry", "callback_data": "rt:app-7"}]]});
+    assert!(crate::hub_report::leave_reply_to_hub(
+        &m.worker,
+        &wcfg,
+        &task("app-7"),
+        "tg:42",
+        "MARK-REPLY app-7 finished",
+        Some(&markup),
+    ));
+    let reply = report_once(&m);
+    assert_eq!(
+        reply["alerts_stored"].as_array().unwrap().len(),
+        1,
+        "{reply}"
+    );
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let sent = m.hub_tg.lock().unwrap().clone();
+    let msg = sent
+        .iter()
+        .find(|b| b.contains("MARK-REPLY"))
+        .unwrap_or_else(|| panic!("the hub's bot did not send it: {sent:?}"));
+    assert!(
+        msg.contains(CB_PREFIX) && !msg.contains("rt:app-7"),
+        "{msg}"
+    );
+    // Bound to m1's task, so a reply to it goes back to m1.
+    assert_eq!(
+        m.hub.db.meta_get("tg_msg_task:42:501").unwrap().as_deref(),
+        Some("m1/app-7")
+    );
+    assert!(!m
+        .worker_tg
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|b| b.contains("MARK-REPLY")));
+    // `/retry app-7` now knows its worker without asking.
+    assert_eq!(resolve_key(&m.hub, "app-7").unwrap().0.name, "m1");
+
+    // A chat the hub's bot may not write to: refused, sent by the worker.
+    assert!(crate::hub_report::leave_reply_to_hub(
+        &m.worker,
+        &wcfg,
+        &task("app-8"),
+        "tg:999",
+        "MARK-ELSEWHERE",
+        None,
+    ));
+    let reply = report_once(&m);
+    assert_eq!(
+        reply["alerts_refused"].as_array().unwrap().len(),
+        1,
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_reply_the_hub_does_not_take_is_sent_by_the_worker_when_the_hub_is_down() {
+    let m = mesh();
+    report_once(&m);
+    let wcfg = m.worker.config.read().unwrap().clone();
+    assert!(crate::hub_report::leave_reply_to_hub(
+        &m.worker,
+        &wcfg,
+        &task("app-9"),
+        "tg:42",
+        "MARK-LATE app-9 finished",
+        None,
+    ));
+    // The hub goes down and the reply waits past the fallback.
+    crate::hub_report::age_held_for_test(&m.worker, 3600);
+    m.worker.config.write().unwrap().hub_report.hub_url = "http://127.0.0.1:1".into();
+    let cfg = m.worker.config.read().unwrap().clone();
+    assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());
+    let sent = m.worker_tg.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|b| b.contains("MARK-LATE")),
+        "the worker sent it itself: {sent:?}"
+    );
+}
+
+#[test]
+fn single_host_and_worker_bots_do_not_hand_anything_over() {
+    let m = mesh();
+    // A worker's own process never routes.
+    assert!(!routes_here(&m.worker));
+    let d = tempfile::tempdir().unwrap();
+    let both = shared_with(
+        d.path(),
+        "[hub]\nenabled = true\n[[worker]]\nname = \"local\"\nlocal = true\n",
+    );
+    both.role.set(Role::Both).unwrap();
+    assert!(!routes_here(&both));
+    assert!(routes_here(&m.hub));
+    // A worker without `[hub_report] command_token_file` keeps chat intake
+    // tied to its own bot.
+    let mut cfg = m.worker.config.read().unwrap().clone();
+    assert!(cfg.intake_allows(crate::task::SourceKind::Telegram));
+    cfg.hub_report.command_token_file = None;
+    assert!(!cfg.intake_allows(crate::task::SourceKind::Telegram));
+}
+
+#[test]
+fn routing_pieces() {
+    assert_eq!(route_of("/add"), Some(Route::Repo));
+    assert_eq!(route_of("/approve"), Some(Route::Key));
+    assert_eq!(route_of("/status"), None);
+    assert_eq!(route_of("/watch"), None);
+    assert_eq!(
+        repo_word("/add", "--provider grok --check-only app do it"),
+        Some("app".into())
+    );
+    assert_eq!(repo_word("/add", "\u{2014}pr app x"), Some("app".into()));
+    assert_eq!(
+        repo_word("/test", "https://github.com/example/app-repo/issues/4"),
+        Some("example/app-repo".into())
+    );
+    assert_eq!(repo_word("/code", ""), None);
+    assert_eq!(
+        worker_base("https://m1.example.com/status"),
+        "https://m1.example.com"
+    );
+    assert_eq!(
+        worker_base("http://127.0.0.1:8080/x/status/"),
+        "http://127.0.0.1:8080/x"
+    );
+    assert_eq!(worker_base("https://h:9/other"), "https://h:9");
+
+    let w = |name: &str, hold: bool| WorkerEntry {
+        name: name.into(),
+        label: format!("atr:{name}"),
+        status_url: String::new(),
+        local: false,
+        capabilities: vec![],
+        proof: true,
+        daytime_only: false,
+        window: None,
+        window_raw: String::new(),
+        runner_lock: false,
+        enabled: true,
+        drain: false,
+        hold,
+        aliases: vec![],
+        timezone: String::new(),
+        weekends: true,
+    };
+    let st = |repos: &[&str], running: usize| {
+        json!({
+            "repos": repos.iter().map(|r| json!({"name": r, "github": format!("example/{r}"), "enabled": true, "mode": "direct"})).collect::<Vec<_>>(),
+            "tasks": (0..running).map(|i| json!({"key": format!("t{i}"), "status": "running"})).collect::<Vec<_>>(),
+        })
+    };
+    let v = |name: &str, hold: bool, repos: &[&str], running: usize| View {
+        worker: w(name, hold),
+        status: Some(st(repos, running)),
+        error: String::new(),
+    };
+    // The lighter of two workers with the repo; by GitHub slug too.
+    let views = vec![
+        v("a", false, &["app"], 3),
+        v("b", false, &["app", "web"], 1),
+    ];
+    let name = |p: Pick| match p {
+        Pick::Worker(w) => w.name,
+        Pick::Picker(n) => format!("picker {n:?}"),
+        Pick::Refuse(r) => format!("refused {r}"),
+    };
+    assert_eq!(name(pick_for_repo(&views, "/add", Some("app"), false)), "b");
+    assert_eq!(
+        name(pick_for_repo(&views, "/add", Some("example/web"), false)),
+        "b"
+    );
+    // Answer-only `/add`: the lightest worker.
+    assert_eq!(
+        name(pick_for_repo(&views, "/add", Some("explain"), false)),
+        "b"
+    );
+    // A bare `/code` with two workers is a picker over both.
+    assert!(name(pick_for_repo(&views, "/code", None, true)).starts_with("picker"));
+    assert!(name(pick_for_repo(&views, "/code", Some("nope"), false)).contains("No worker has"));
+    // A repo only a held worker has: refused, never sent elsewhere.
+    let views = vec![v("a", true, &["app"], 0), v("b", false, &["web"], 0)];
+    let out = name(pick_for_repo(&views, "/add", Some("app"), false));
+    assert!(
+        out.starts_with("refused") && out.contains("drained or held"),
+        "{out}"
+    );
+}
+
+#[test]
+fn status_on_a_hub_bot_lists_the_workers_tasks() {
+    let m = mesh();
+    let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
+    let yes = button(&m.hub, &outs[0], "y:");
+    say(&m.hub, &tg_tap(&yes));
+    let key = m.worker.db.list_tasks().unwrap()[0].key.clone();
+    let text: String = say(&m.hub, &tg_msg("/status"))
+        .iter()
+        .map(|o| o.text.clone())
+        .collect();
+    assert!(
+        text.contains("Other hosts") && text.contains("m1"),
+        "{text}"
+    );
+    assert!(text.contains(&key), "{text}");
+}
+
+#[test]
+fn the_hubs_owner_list_holds_for_what_it_hands_over() {
+    let m = mesh();
+    // A Confirm button the worker made, kept before the owner list is set.
+    let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
+    let yes = button(&m.hub, &outs[0], "y:");
+    {
+        let mut cfg = m.hub.config.write().unwrap();
+        cfg.telegram.agent.enabled = true;
+        cfg.telegram.agent.owners = vec![crate::config::Owner {
+            name: "the owner".into(),
+            telegram: 7,
+            slack: String::new(),
+        }];
+    }
+    // Chat 42 is allowed but not an owner: nothing that changes a task is sent.
+    let out = say(&m.hub, &tg_msg("/add app fix it")).remove(0);
+    assert!(out.text.contains("only an owner"), "{}", out.text);
+    let out = say(&m.hub, &tg_tap(&yes)).remove(0);
+    assert_eq!(
+        out.callback_toast.as_deref(),
+        Some(crate::telegram::OWNER_ONLY_TOAST)
+    );
+    m.hub.db.meta_set("tg_msg_task:42:601", "m1/app-1").unwrap();
+    let out = say(&m.hub, &tg_reply("go on", 601)).remove(0);
+    assert!(out.text.contains("only an owner"), "{}", out.text);
+    assert!(m.worker.db.list_tasks().unwrap().is_empty());
+    // Reading is fine.
+    let out = say(&m.hub, &tg_msg("/task nosuch-1")).remove(0);
+    assert!(out.text.contains("unknown task"), "{}", out.text);
+}

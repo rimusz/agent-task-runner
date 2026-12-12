@@ -161,7 +161,7 @@ fn hub_lines(mark: &str) -> usize {
 /// One hub loop pass's worth: hand the outbox to the hub's bot.
 fn flush(m: &Mesh) {
     let cfg = m.hub.config.read().unwrap().clone();
-    flush_chat_alerts(&cfg, &m.hub.db);
+    flush_chat_alerts(&m.hub, &cfg);
 }
 
 fn held(m: &Mesh) -> usize {
@@ -335,7 +335,14 @@ fn the_hub_refuses_cards_it_cannot_send_and_cleans_what_it_stores() {
         a("bad|1|x", "no-such-event", "x"),
         a("empty|1|failed", "failed", "  "),
     ];
-    let (stored, refused) = take_alerts(true, &m.hub.db, &w, &alerts).unwrap();
+    let (stored, refused) = take_alerts(
+        true,
+        &m.hub.config.read().unwrap().clone(),
+        &m.hub.db,
+        &w,
+        &alerts,
+    )
+    .unwrap();
     assert_eq!(stored, vec!["ok|1|failed".to_string()]);
     assert_eq!(
         refused,
@@ -347,7 +354,14 @@ fn the_hub_refuses_cards_it_cannot_send_and_cleans_what_it_stores() {
     let kept: ChatAlert = serde_json::from_str(&out[0].1).unwrap();
     assert_eq!(kept.text, "app-9 failed?");
     // Off: everything is refused, nothing stored.
-    let (stored, refused) = take_alerts(false, &m.hub.db, &w, &alerts[..1]).unwrap();
+    let (stored, refused) = take_alerts(
+        false,
+        &m.hub.config.read().unwrap().clone(),
+        &m.hub.db,
+        &w,
+        &alerts[..1],
+    )
+    .unwrap();
     assert!(stored.is_empty());
     assert_eq!(refused.len(), 1);
     // The card's keys carry the worker's name on the hub.
