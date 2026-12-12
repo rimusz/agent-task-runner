@@ -692,7 +692,7 @@ fn inspect_output(
             tracing::warn!(
                 tree = %dest.display(),
                 timeout_secs = timeout.as_secs_f32(),
-                "git did not answer while inspecting a worktree; treating the answer as unknown"
+                "git did not answer in time while inspecting a worktree"
             );
             Err(InspectTimedOut)
         }
@@ -700,11 +700,25 @@ fn inspect_output(
     }
 }
 
-/// `git <args>` in `dest`, bounded by [`INSPECT_GIT_TIMEOUT`].
-fn inspect_git(dest: &Path, args: &[&str]) -> std::result::Result<Option<String>, InspectTimedOut> {
+/// The command for an inspection `git <args>` in `dest`. Git is told not
+/// to take optional locks (like [`tree_facts`]): `git status` then never
+/// takes `index.lock`, so killing it at the timeout cannot leave a stale
+/// lock that would wedge the tree and fail the next check (#479).
+fn inspect_command(dest: &Path, args: &[&str]) -> Command {
     let mut cmd = capture_git();
-    cmd.args(args).current_dir(dest);
-    inspect_output(&mut cmd, INSPECT_GIT_TIMEOUT, dest)
+    cmd.args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(dest);
+    cmd
+}
+
+/// `git <args>` in `dest`, bounded by `timeout`.
+fn inspect_git(
+    dest: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::result::Result<Option<String>, InspectTimedOut> {
+    inspect_output(&mut inspect_command(dest, args), timeout, dest)
 }
 
 /// [`current_branch`] for pool and `/status` inspection: bounded by
@@ -712,10 +726,14 @@ fn inspect_git(dest: &Path, args: &[&str]) -> std::result::Result<Option<String>
 /// fails or does not answer in time, so a stalled git cannot wedge the
 /// caller (#479).
 pub fn current_branch_bounded(dest: &Path) -> Option<String> {
-    inspect_git(dest, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .ok()
-        .flatten()
-        .and_then(|s| head_branch(&s))
+    inspect_git(
+        dest,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+        INSPECT_GIT_TIMEOUT,
+    )
+    .ok()
+    .flatten()
+    .and_then(|s| head_branch(&s))
 }
 
 /// Untracked paths that are tool caches, not task work, when
@@ -872,6 +890,18 @@ pub fn undelivered(wt: &Path, key: &str) -> Option<Undelivered> {
 
 /// [`undelivered`] with an explicit ignore list.
 pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<Undelivered> {
+    undelivered_within(wt, key, ignore, INSPECT_GIT_TIMEOUT)
+}
+
+/// [`undelivered_ignoring`] with each git call bounded by `timeout`. A
+/// status or unpushed count that does not answer in time keeps the tree
+/// (`timed_out`); a status that fails means nothing to hold.
+fn undelivered_within(
+    wt: &Path,
+    key: &str,
+    ignore: &[String],
+    timeout: std::time::Duration,
+) -> Option<Undelivered> {
     if key.is_empty() || !dest_is_git(wt) {
         return None;
     }
@@ -891,6 +921,7 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
     let status = match inspect_git(
         wt,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
+        timeout,
     ) {
         Ok(Some(s)) => s,
         Ok(None) => return None,
@@ -899,7 +930,7 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
     let changed = changed_paths(&status, ignore).len();
     let args = unpushed_args(key, own.as_deref());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (unpushed, timed_out) = match inspect_git(wt, &args) {
+    let (unpushed, timed_out) = match inspect_git(wt, &args, timeout) {
         Ok(out) => (
             out.and_then(|o| o.trim().parse::<u64>().ok()).unwrap_or(0),
             false,
@@ -2006,6 +2037,73 @@ mod tests {
             inspect_output(&mut failing, INSPECT_GIT_TIMEOUT, dir.path()),
             Ok(None)
         );
+    }
+
+    /// #479 review: inspection git takes no optional locks, so a status
+    /// killed at the timeout cannot leave `index.lock` behind.
+    #[test]
+    fn inspection_git_takes_no_optional_locks() {
+        let cmd = inspect_command(Path::new("/home/user/repo"), &["status"]);
+        let locks = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_OPTIONAL_LOCKS")
+            .and_then(|(_, v)| v);
+        assert_eq!(locks, Some(std::ffi::OsStr::new("0")));
+    }
+
+    /// #479 review: a `git status` that stalls (here an fsmonitor hook that
+    /// never answers) keeps the tree as timed out, and leaves no
+    /// `index.lock`, so the next check reads the tree again.
+    #[test]
+    fn stalled_status_keeps_the_tree_and_leaves_no_index_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = task_tree(dir.path());
+        std::fs::write(wt.join("README.md"), "changed\n").unwrap();
+        let hook = dir.path().join("stall.sh");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_in(&wt, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+
+        let started = std::time::Instant::now();
+        let got = undelivered_within(&wt, "k", &[], std::time::Duration::from_millis(500));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(
+            got,
+            Some(Undelivered {
+                changed: 0,
+                unpushed: 0,
+                timed_out: true
+            }),
+            "a status that did not answer keeps the tree"
+        );
+        let git_dir = git_out(&wt, &["rev-parse", "--absolute-git-dir"]);
+        assert!(
+            !Path::new(&git_dir).join("index.lock").exists(),
+            "a killed inspection left index.lock"
+        );
+        // Once git answers again, the same tree reads as usual.
+        git_in(&wt, &["config", "--unset", "core.fsmonitor"]);
+        assert_eq!(
+            undelivered_within(&wt, "k", &[], INSPECT_GIT_TIMEOUT),
+            Some(Undelivered {
+                changed: 1,
+                unpushed: 0,
+                timed_out: false
+            })
+        );
+    }
+
+    /// #479 review: a `git status` that fails at once (a corrupt index)
+    /// is not a timeout: nothing is held, as before.
+    #[test]
+    fn failing_status_releases_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = task_tree(dir.path());
+        std::fs::write(wt.join("README.md"), "changed\n").unwrap();
+        let git_dir = git_out(&wt, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::write(Path::new(&git_dir).join("index"), "not an index").unwrap();
+        assert_eq!(undelivered_within(&wt, "k", &[], INSPECT_GIT_TIMEOUT), None);
     }
 
     /// #479: the bounded lookup names the same branch as the plain one,
