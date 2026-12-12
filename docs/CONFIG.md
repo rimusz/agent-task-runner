@@ -1161,8 +1161,12 @@ the owner chat. The chat is where `/suggestions on` was typed, else the
 first owner's Telegram chat, else the first allowed chat. The turn's
 message asks for at most three short next steps about `focus`, using only
 the live status every chat turn already carries and the knowledge files,
-or "Nothing to suggest right now." The pass is read-only: its reply drives
-no `ATR:` line and no `/diag` follow-up, so nothing runs from it.
+or "Nothing to suggest right now." The pass is read-only: a turn that
+answers only the pass drives no `ATR:` line and no `/diag` follow-up, so
+nothing runs from it. When the owner's own message joins the same turn
+(sent while the pass waited), that turn keeps the normal command path.
+The day's budget and the next time are each taken in one transaction, so
+two ticks or two processes on one state db never both run a pass.
 
 - It needs the assistant on (`[telegram.assistant] enabled`); `atr doctor`
   warns otherwise.

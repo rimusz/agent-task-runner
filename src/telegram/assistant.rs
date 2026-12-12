@@ -742,9 +742,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     // merged), also when a user message shares the turn.
     // #402 suggestions: a suggestions pass is read-only; its reply drives
     // nothing either.
-    let suggestion_turn = run_msgs
-        .iter()
-        .any(|m| m.source == super::suggestions::SOURCE);
+    let suggestion_turn = super::suggestions::only_suggestions(&run_msgs);
     if !watch_msgs.is_empty() || suggestion_turn {
         cmds.clear();
         item_cmds.clear();
@@ -893,7 +891,7 @@ pub fn run_diag_followup(
 ) -> (Option<String>, bool) {
     if outcome != "success"
         || super::watch::run_has_watch(shared, run_id)
-        || super::suggestions::run_has_suggestions(shared, run_id)
+        || super::suggestions::run_only_suggestions(shared, run_id)
     {
         return (None, false);
     }

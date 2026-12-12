@@ -59,15 +59,17 @@ pub(super) fn target(shared: &Shared, cfg: &Config) -> Option<Target> {
         .map(|c| Target::Telegram(*c))
 }
 
-/// A run that answered a suggestions pass: its reply drives no command and
-/// no `/diag` follow-up (read-only, and no turn beyond the budget).
-pub fn run_has_suggestions(shared: &Shared, run_id: i64) -> bool {
-    shared
-        .db
-        .messages_for_run(run_id)
-        .unwrap_or_default()
-        .iter()
-        .any(|m| m.source == SOURCE)
+/// A run that answered a suggestions pass and nothing else: its reply
+/// drives no command and no `/diag` follow-up (read-only, and no turn
+/// beyond the budget). A run that also holds the owner's own message keeps
+/// the normal command path, so a pass waiting in the queue never mutes it.
+pub fn run_only_suggestions(shared: &Shared, run_id: i64) -> bool {
+    only_suggestions(&shared.db.messages_for_run(run_id).unwrap_or_default())
+}
+
+/// [`run_only_suggestions`] for messages already read.
+pub fn only_suggestions(msgs: &[crate::db::Message]) -> bool {
+    !msgs.is_empty() && msgs.iter().all(|m| m.source == SOURCE)
 }
 
 /// The message of a suggestions turn.
@@ -111,33 +113,89 @@ fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
     Ok(())
 }
 
-/// Queue a pass now when there is budget and the chat is free. `Ok(false)`
-/// with the reason when it does not.
-fn run_pass(
+/// Why a pass did not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Skip {
+    AssistantOff,
+    NoChat,
+    /// The chat has a turn queued or running: try again next tick.
+    Busy,
+    /// Another tick (or process) took this pass.
+    Taken,
+    Budget {
+        used: u32,
+        max: u32,
+    },
+}
+
+impl Skip {
+    fn words(&self) -> String {
+        match self {
+            Skip::AssistantOff => "the assistant is off ([telegram.assistant])".into(),
+            Skip::NoChat => "no chat to send to".into(),
+            Skip::Busy => "that chat has a turn queued or running".into(),
+            Skip::Taken => "another pass was just started".into(),
+            Skip::Budget { used, max } => {
+                format!("today's budget is used ({used} of {max} turns)")
+            }
+        }
+    }
+}
+
+/// Take one turn from today's budget in one transaction (another process on
+/// the same db cannot take the same one). False when it is used up.
+pub(super) fn claim_turn(
     shared: &Shared,
     cfg: &Config,
     now: jiff::Timestamp,
-) -> Result<std::result::Result<(), String>> {
+) -> Result<Result<(), Skip>> {
+    let max = cfg.telegram.suggestions.max_turns_per_day;
+    let mut used = 0u32;
+    let mut won = false;
+    shared.db.meta_update(&turns_key(now), |old| {
+        used = old.and_then(|s| s.parse().ok()).unwrap_or(0);
+        if used < max {
+            won = true;
+            Some((used + 1).to_string())
+        } else {
+            None
+        }
+    })?;
+    Ok(if won {
+        Ok(())
+    } else {
+        Err(Skip::Budget { used, max })
+    })
+}
+
+/// The checks before a pass: the assistant is on, there is a chat, and it
+/// is free.
+fn ready(shared: &Shared, cfg: &Config) -> std::result::Result<Target, Skip> {
     if !cfg.telegram.assistant.enabled {
-        return Ok(Err("the assistant is off ([telegram.assistant])".into()));
+        return Err(Skip::AssistantOff);
     }
-    let Some(target) = target(shared, cfg) else {
-        return Ok(Err("no chat to send to".into()));
-    };
+    let target = target(shared, cfg).ok_or(Skip::NoChat)?;
     if !super::watch::can_ask(shared, &target) {
-        return Ok(Err("that chat has a turn queued or running".into()));
+        return Err(Skip::Busy);
     }
-    let used = turns_today(shared, now);
-    if used >= cfg.telegram.suggestions.max_turns_per_day {
-        return Ok(Err(format!(
-            "today's budget is used ({used} of {} turns)",
-            cfg.telegram.suggestions.max_turns_per_day
-        )));
+    Ok(target)
+}
+
+/// `/suggestions now`: one pass from today's budget, and the next planned
+/// pass one interval from now (no overdue pass right after it).
+fn pass_now(shared: &Shared, cfg: &Config) -> Result<std::result::Result<(), Skip>> {
+    let target = match ready(shared, cfg) {
+        Ok(t) => t,
+        Err(why) => return Ok(Err(why)),
+    };
+    let now = jiff::Timestamp::now();
+    if let Err(why) = claim_turn(shared, cfg, now)? {
+        return Ok(Err(why));
     }
     queue(shared, cfg, &target)?;
     shared
         .db
-        .meta_set(&turns_key(now), &(used + 1).to_string())?;
+        .meta_set(META_NEXT, &crate::rfc3339::millis(now + every(cfg)))?;
     Ok(Ok(()))
 }
 
@@ -160,24 +218,44 @@ pub fn on_tick(shared: &Shared) {
             return Ok(());
         }
         let now = jiff::Timestamp::now();
-        let next = meta(shared, META_NEXT).and_then(|s| crate::rfc3339::parse(&s));
-        let Some(next) = next else {
+        let seen = meta(shared, META_NEXT);
+        let Some(next) = seen.as_deref().and_then(crate::rfc3339::parse) else {
+            // The first pass is one interval away.
+            let first = crate::rfc3339::millis(now + every(&cfg));
             shared
                 .db
-                .meta_set(META_NEXT, &crate::rfc3339::millis(now + every(&cfg)))?;
+                .meta_update(META_NEXT, |old| old.is_none().then(|| first.clone()))?;
             return Ok(());
         };
         if now < next {
             return Ok(());
         }
-        match run_pass(shared, &cfg, now)? {
-            Err(why) if why.contains("queued or running") => return Ok(()),
-            Err(why) => tracing::info!("suggestions: pass skipped: {why}"),
-            Ok(()) => {}
+        let target = match ready(shared, &cfg) {
+            Ok(t) => Some(t),
+            // Busy: this pass stays due and is tried on the next tick.
+            Err(Skip::Busy) => return Ok(()),
+            Err(why) => {
+                tracing::info!("suggestions: pass skipped: {}", why.words());
+                None
+            }
+        };
+        // Move the next time from the one this tick read, in one
+        // transaction: only one tick (one process) takes this pass.
+        let later = crate::rfc3339::millis(now + every(&cfg));
+        let mut won = false;
+        shared.db.meta_update(META_NEXT, |old| {
+            (old == seen.as_deref()).then(|| {
+                won = true;
+                later.clone()
+            })
+        })?;
+        let Some(target) = target.filter(|_| won) else {
+            return Ok(());
+        };
+        match claim_turn(shared, &cfg, now)? {
+            Ok(()) => queue(shared, &cfg, &target)?,
+            Err(why) => tracing::info!("suggestions: pass skipped: {}", why.words()),
         }
-        shared
-            .db
-            .meta_set(META_NEXT, &crate::rfc3339::millis(now + every(&cfg)))?;
         Ok(())
     }));
     let err = match run {
@@ -268,9 +346,9 @@ pub(super) fn handle(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
                     let _ = shared.db.meta_set(META_ON, "off");
                     reply(chat, status_text(shared, &cfg))
                 }
-                _ => match run_pass(shared, &cfg, jiff::Timestamp::now()) {
+                _ => match pass_now(shared, &cfg) {
                     Ok(Ok(())) => reply(chat, "Looking around; the suggestions come in a moment."),
-                    Ok(Err(why)) => reply(chat, format!("no pass now: {why}")),
+                    Ok(Err(why)) => reply(chat, format!("no pass now: {}", why.words())),
                     Err(e) => reply(chat, format!("suggestions: {e:#}")),
                 },
             }

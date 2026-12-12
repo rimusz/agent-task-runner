@@ -176,3 +176,86 @@ fn with_owners_listed_only_an_owner_changes_suggestions() {
         .text
         .starts_with("suggestions: on"));
 }
+
+#[test]
+fn an_owner_message_sharing_the_run_keeps_its_commands_and_diag() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    say(&shared, "/suggestions now");
+    let key = assistant_task_key(42);
+    shared
+        .submit_with(
+            &key,
+            "pause intake please",
+            "telegram",
+            None,
+            None,
+            false,
+            true,
+            Default::default(),
+        )
+        .unwrap();
+    let run = shared.db.start_run(&key, "grok", "").unwrap();
+    let ids: Vec<i64> = shared
+        .db
+        .pending_messages(&key)
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    shared.db.mark_consumed(&ids, run).unwrap();
+    shared
+        .db
+        .insert_event(
+            run,
+            "text",
+            r#"{"type":"text","data":"Sure.\nATR: /pause"}"#,
+        )
+        .unwrap();
+    let out = assistant_reply(&shared, &key, run, "success");
+    assert!(
+        out.iter().any(|o| o.text.contains("Pause intake")),
+        "the owner's command still gets its Confirm card: {:?}",
+        out.iter().map(|o| &o.text).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn the_budget_is_taken_once_even_by_two_callers() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    let cfg = shared.config.read().unwrap().clone();
+    let now = jiff::Timestamp::now();
+    let day = now.strftime("%Y-%m-%d").to_string();
+    shared
+        .db
+        .meta_set(&format!("suggestions.turns.{day}"), "1")
+        .unwrap();
+    assert!(crate::telegram::suggestions::claim_turn(&shared, &cfg, now)
+        .unwrap()
+        .is_ok());
+    assert!(crate::telegram::suggestions::claim_turn(&shared, &cfg, now)
+        .unwrap()
+        .is_err());
+    assert_eq!(
+        shared
+            .db
+            .meta_get(&format!("suggestions.turns.{day}"))
+            .unwrap()
+            .as_deref(),
+        Some("2"),
+        "never past the cap"
+    );
+}
+
+#[test]
+fn a_pass_now_moves_the_planned_pass_a_full_interval() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    make_due(&shared);
+    assert!(say(&shared, "/suggestions now")
+        .text
+        .contains("Looking around"));
+    assert!((next_at(&shared).unwrap() - jiff::Timestamp::now()).as_secs() > 23 * 3600);
+}

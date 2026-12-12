@@ -43,13 +43,8 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
             }),
         ),
         ("skills", t.skills.enabled, None),
-        (
-            "suggestions",
-            t.suggestions.enabled,
-            (t.suggestions.enabled && !t.assistant.enabled).then(|| {
-                "[telegram.suggestions] is on but [telegram.assistant] is off".to_string()
-            }),
-        ),
+        // The "assistant is off" warning comes from `suggestions::doctor_detail`.
+        ("suggestions", t.suggestions.enabled, None),
         (
             "items",
             t.items.enabled,

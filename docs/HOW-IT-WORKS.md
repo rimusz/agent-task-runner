@@ -481,9 +481,11 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   (`suggestions.next_at`), checks the day's budget
   (`suggestions.turns.<day>`) and `watch::can_ask`, and queues one chat
   message with source `suggestions` in the target chat (`submit_with`, the
-  watch way). `assistant_reply_inner` clears every command of a run that
-  holds such a message, and `run_diag_followup` skips its `/diag` lines
-  (`run_has_suggestions`).
+  watch way). `assistant_reply_inner` clears every command of a run whose
+  messages are all such passes, and `run_diag_followup` skips its `/diag`
+  lines (`run_only_suggestions`); a run that also holds the owner's
+  message keeps the normal path. The budget (`claim_turn`) and the next
+  time are claimed with `Db::meta_update` (`BEGIN IMMEDIATE`).
 - **Local skills** (`src/assistant_skills.rs`, `[telegram.skills]`, #402):
   `scheduler::execute` calls `assistant_skills::sync` right after the
   knowledge pack for a chat turn. It reads the folder (`read_dir`: `*.md`
