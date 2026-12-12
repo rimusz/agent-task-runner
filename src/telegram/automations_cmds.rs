@@ -112,6 +112,7 @@ fn run(
     let out = match name {
         "remind" => remind(shared, cfg, chat, rest, origin),
         "when" => when(shared, cfg, chat, rest, origin),
+        "every" => every(shared, cfg, chat, rest, origin),
         "automations" => list(shared, cfg, chat, rest, scope),
         "automation" => one(shared, cfg, chat, rest, scope),
         _ => Ok(reply(chat, REMIND_USAGE)),
@@ -146,6 +147,36 @@ fn remind(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) ->
     ))
 }
 
+const EVERY_USAGE: &str = "usage: /every <day 09:00 | weekday 09:00 | monday 10:00 | 2h> <text>";
+
+/// `/every <schedule> <text>`: send the text on a repeating schedule, in
+/// the display time zone, until it is cancelled.
+fn every(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+    let (schedule, text) = match automations::parse_every(rest) {
+        Ok(x) => x,
+        Err(e) => return Ok(reply(chat, format!("{e}\n{EVERY_USAGE}"))),
+    };
+    let now = jiff::Timestamp::now();
+    let next = schedule.next_after(&cfg.display_timezone, now)?;
+    let id = shared.db.automation_create(
+        automations::Kind::Every,
+        &schedule.spec(),
+        &text,
+        origin,
+        Some(&crate::rfc3339::millis(next)),
+    )?;
+    Ok(reply(
+        chat,
+        format!(
+            "🔁 #{id} {} ({}), first at {}: {}\n/automation {id} cancel to stop it",
+            schedule.words(),
+            cfg.display_timezone.label,
+            cfg.display_timezone.format_short(next),
+            automations::clean(&text, automations::TEXT_MAX)
+        ),
+    ))
+}
+
 const WHEN_USAGE: &str =
     "usage: /when task <key> [note] · /when pr <owner/repo#N | <repo>#N | #N | URL> [note]";
 
@@ -165,6 +196,13 @@ fn when(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> R
             let Some(task) = shared.db.get_task(target)? else {
                 return Ok(reply(chat, format!("unknown task {target}")));
             };
+            // Shadow runs and chat sessions send no events a wait could hear.
+            if task.shadow || is_assistant_key(target) || crate::tui::is_tui_key(target) {
+                return Ok(reply(
+                    chat,
+                    format!("task {target} is a chat or shadow session: no wait for it"),
+                ));
+            }
             if crate::db::RESTING_STATUSES.contains(&task.status.as_str()) {
                 return Ok(reply(
                     chat,
@@ -236,6 +274,23 @@ fn line(cfg: &Config, a: &Automation) -> String {
     };
     match a.kind {
         automations::Kind::Remind => format!("#{} ⏰ {when} · {}", a.id, a.text),
+        automations::Kind::Every => {
+            let what = automations::Schedule::from_spec(&a.spec)
+                .map(|s| s.words())
+                .unwrap_or_else(|| format!("every {}", a.spec));
+            let state = match (
+                a.state,
+                a.next_at.as_deref().and_then(crate::rfc3339::parse),
+            ) {
+                (State::Active, Some(t)) => {
+                    format!("next {}", cfg.display_timezone.format_short(t))
+                }
+                (State::Active, None) => "active".into(),
+                (State::Done, _) => "ended".into(),
+                (State::Cancelled, _) => "cancelled".into(),
+            };
+            format!("#{} 🔁 {what} · {state} · {}", a.id, a.text)
+        }
         automations::Kind::WhenTask | automations::Kind::WhenPr => {
             let what = if a.kind == automations::Kind::WhenTask {
                 format!("when task {} ends", a.spec)
@@ -343,7 +398,10 @@ fn one(shared: &Shared, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -
 /// `ATR:` lines for automations the assistant may drive while they are on:
 /// `/remind`, `/automations` and `/automation`.
 pub(super) fn extra_commands(text: &str) -> Vec<String> {
-    super::items_cmds::atr_lines(text, &["/remind", "/when", "/automations", "/automation"])
+    super::items_cmds::atr_lines(
+        text,
+        &["/remind", "/every", "/when", "/automations", "/automation"],
+    )
 }
 
 #[cfg(test)]

@@ -1099,7 +1099,19 @@ pr_check_interval = "5m"       # how often a /when pr wait checks the pull reque
   The assistant may add `ATR: /when task <key>` and `ATR: /when pr <ref>`
   under the same rules as its reminders. A wait never acts: it only tells.
 
-Repeating schedules follow in the next part of #402.
+Repeating reminders: `/every <schedule> <text>` sends the text on a
+schedule until `/automation <n> cancel`. `<schedule>` is `day 09:00` (also
+`daily`), `weekday 09:00` (Monday to Friday), `monday 10:00` (any day, short
+names too) or an interval `2h` / `30m` / `1h30m` (from 15 minutes to 7
+days), with an optional `at` before the time and `to` before the text:
+`/every weekday at 09:00 to post the standup`. Times are in the display
+time zone. The notify tick sends `🔁 #n: <text>` to the chat or thread it
+was set in and moves it to its next time, counted from now: after downtime
+it is sent once, not once for every time it missed. Like a reminder it is
+plain text from atr, with no LLM turn. `/automations` shows `every day at
+09:00 · next …`; with `[slack] word_commands` the word `every` followed by
+a schedule works in a Slack DM ("every time I ask" stays chat); the
+assistant may add `ATR: /every …`.
 
 Session and answer rules for the chat (#400):
 

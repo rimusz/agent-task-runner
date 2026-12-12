@@ -405,3 +405,80 @@ fn slack_when_words_need_a_key_or_a_pull_request() {
     assert_eq!(w(true, false, true, "when pr is green tell me"), None);
     assert_eq!(w(true, false, false, "when task task-12-fix"), None);
 }
+
+// --- part 3: repeating schedules ---
+
+#[test]
+fn a_repeating_reminder_fires_and_moves_to_its_next_time() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    let o = say(&shared, "/every day at 09:00 to log the standup-3e9");
+    assert!(
+        o.text
+            .starts_with("🔁 #1 every day at 09:00 (UTC), first at "),
+        "{}",
+        o.text
+    );
+    let a = shared.db.automation_get(1).unwrap().unwrap();
+    assert_eq!(
+        (a.kind, a.spec.as_str()),
+        (crate::automations::Kind::Every, "day 09:00")
+    );
+    assert!(say(&shared, "/automations")
+        .text
+        .contains("#1 🔁 every day at 09:00 · next "));
+    // Due now: sent once, and the next time is tomorrow-ish, still active.
+    shared
+        .db
+        .automation_reschedule(
+            1,
+            &crate::rfc3339::millis(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(30)),
+        )
+        .unwrap();
+    crate::automations::on_tick(&shared);
+    let sent = sent_with("standup-3e9");
+    assert_eq!(
+        sent.len(),
+        1,
+        "once after downtime, not once per missed day: {sent:?}"
+    );
+    assert_eq!(sent[0].1, "🔁 #1: log the standup-3e9");
+    let a = shared.db.automation_get(1).unwrap().unwrap();
+    assert_eq!(a.state, crate::automations::State::Active);
+    assert_eq!(a.fired_count, 1);
+    let next = crate::rfc3339::parse(a.next_at.as_deref().unwrap()).unwrap();
+    let ahead = (next - jiff::Timestamp::now()).as_secs();
+    assert!((1..=86400).contains(&ahead), "{ahead}");
+    crate::automations::on_tick(&shared);
+    assert_eq!(sent_with("standup-3e9").len(), 1);
+    assert!(say(&shared, "/automation 1 cancel")
+        .text
+        .contains("cancelled"));
+    assert!(say(&shared, "/every 5m too often")
+        .text
+        .contains("between every 15m and every 7d"));
+    assert!(say(&shared, "/every").text.contains("usage: /every"));
+}
+
+#[test]
+fn a_wait_on_a_chat_session_task_is_refused() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    let key = assistant_task_key(42);
+    shared.db.upsert_task(&key, "/r", None).unwrap();
+    shared.db.set_status(&key, "running").unwrap();
+    let o = say(&shared, &format!("/when task {key}"));
+    assert!(o.text.contains("chat or shadow session"), "{}", o.text);
+    assert!(shared.db.automations_list(true, 10).unwrap().is_empty());
+}
+
+#[test]
+fn slack_every_words_need_a_schedule() {
+    use super::commands::slack_word_command as w;
+    assert_eq!(
+        w(true, false, true, "every day at 09:00 standup").as_deref(),
+        Some("/every day at 09:00 standup")
+    );
+    assert_eq!(w(true, false, true, "every time I ask"), None);
+    assert_eq!(w(true, false, false, "every day at 09:00 x"), None);
+}

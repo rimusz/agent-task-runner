@@ -701,6 +701,7 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/done <n>` | Mark an item done | Items (with [telegram.items] on) |
 | `/needs_you <n> [question [\| option …]]` | Mark an item as needing you | Items (with [telegram.items] on) |
 | `/remind <when> <text>` | Remind me at a time | Automations (with [telegram.automations] on) |
+| `/every <day 09:00\|weekday 09:00\|monday 10:00\|2h> <text>` | Repeat a reminder | Automations (with [telegram.automations] on) |
 | `/when task <key>\|pr <ref> [note]` | Tell me when a task or PR ends | Automations (with [telegram.automations] on) |
 | `/automations [all]` | Reminders and automations | Automations (with [telegram.automations] on) |
 | `/automation <n> [cancel]` | Show or cancel an automation | Automations (with [telegram.automations] on) |

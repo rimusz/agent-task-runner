@@ -36,6 +36,8 @@ pub enum Kind {
     /// Tell the chat when a pull request's checks are all green, or it
     /// failed, was merged or closed (`spec` is its URL).
     WhenPr,
+    /// Send a text on a repeating schedule (`spec` is the schedule).
+    Every,
 }
 
 impl Kind {
@@ -44,6 +46,7 @@ impl Kind {
             Kind::Remind => "remind",
             Kind::WhenTask => "when_task",
             Kind::WhenPr => "when_pr",
+            Kind::Every => "every",
         }
     }
 
@@ -52,6 +55,7 @@ impl Kind {
             "remind" => Some(Kind::Remind),
             "when_task" => Some(Kind::WhenTask),
             "when_pr" => Some(Kind::WhenPr),
+            "every" => Some(Kind::Every),
             _ => None,
         }
     }
@@ -262,6 +266,7 @@ pub fn on_tick(shared: &crate::app::Shared) {
     }
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         fire_due(shared, &cfg)?;
+        fire_every(shared, &cfg)?;
         check_prs(shared, &cfg)
     }));
     let err = match run {
@@ -302,6 +307,206 @@ fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The shortest repeat of an interval schedule.
+const EVERY_MIN_SECS: i64 = 15 * 60;
+/// The longest repeat of an interval schedule.
+const EVERY_MAX_SECS: i64 = 7 * 86400;
+
+/// A repeating schedule, in the display time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schedule {
+    /// Every day at a time.
+    Daily(jiff::civil::Time),
+    /// Monday to Friday at a time.
+    Weekdays(jiff::civil::Time),
+    /// One day of the week at a time.
+    Weekly(jiff::civil::Weekday, jiff::civil::Time),
+    /// Every so many seconds (15m to 7d).
+    Interval(i64),
+}
+
+fn weekday_of(s: &str) -> Option<jiff::civil::Weekday> {
+    use jiff::civil::Weekday::*;
+    Some(match s {
+        "monday" | "mon" => Monday,
+        "tuesday" | "tue" | "tues" => Tuesday,
+        "wednesday" | "wed" => Wednesday,
+        "thursday" | "thu" | "thurs" => Thursday,
+        "friday" | "fri" => Friday,
+        "saturday" | "sat" => Saturday,
+        "sunday" | "sun" => Sunday,
+        _ => return None,
+    })
+}
+
+fn weekday_name(w: jiff::civil::Weekday) -> &'static str {
+    use jiff::civil::Weekday::*;
+    match w {
+        Monday => "monday",
+        Tuesday => "tuesday",
+        Wednesday => "wednesday",
+        Thursday => "thursday",
+        Friday => "friday",
+        Saturday => "saturday",
+        Sunday => "sunday",
+    }
+}
+
+fn hm(t: jiff::civil::Time) -> String {
+    format!("{:02}:{:02}", t.hour(), t.minute())
+}
+
+impl Schedule {
+    /// A schedule from the front of `words` and how many words it used:
+    /// `day 09:00` (also `daily`), `weekday 09:00` (Monday to Friday),
+    /// `monday 10:00` (any day, short names too), or `2h` / `30m` / `1h30m`
+    /// (15 minutes to 7 days). An `at` before the time is read too.
+    fn parse_words(words: &[String]) -> Result<(Schedule, usize)> {
+        let first = words.first().map(String::as_str).unwrap_or("");
+        let time_at = |i: usize| -> Result<(jiff::civil::Time, usize)> {
+            let (j, w) = match words.get(i).map(String::as_str) {
+                Some("at") => (i + 1, words.get(i + 1)),
+                _ => (i, words.get(i)),
+            };
+            match w.and_then(|w| parse_hm(w)) {
+                Some(t) => Ok((t, j + 1)),
+                None => bail!("say a time: {first} 09:00"),
+            }
+        };
+        match first {
+            "day" | "daily" => {
+                let (t, n) = time_at(1)?;
+                Ok((Schedule::Daily(t), n))
+            }
+            "weekday" | "weekdays" => {
+                let (t, n) = time_at(1)?;
+                Ok((Schedule::Weekdays(t), n))
+            }
+            w if weekday_of(w).is_some() => {
+                let (t, n) = time_at(1)?;
+                Ok((Schedule::Weekly(weekday_of(w).unwrap(), t), n))
+            }
+            w => match parse_span(w) {
+                Some(s) if (EVERY_MIN_SECS..=EVERY_MAX_SECS).contains(&s) => {
+                    Ok((Schedule::Interval(s), 1))
+                }
+                Some(_) => bail!("repeat between every 15m and every 7d"),
+                None => bail!("say how often: day 09:00, weekday 09:00, monday 10:00 or 2h"),
+            },
+        }
+    }
+
+    /// How it is stored and shown: `day 09:00`, `weekday 09:00`,
+    /// `monday 10:00`, `2h` (`90m` for an odd interval).
+    pub fn spec(&self) -> String {
+        match self {
+            Schedule::Daily(t) => format!("day {}", hm(*t)),
+            Schedule::Weekdays(t) => format!("weekday {}", hm(*t)),
+            Schedule::Weekly(w, t) => format!("{} {}", weekday_name(*w), hm(*t)),
+            Schedule::Interval(s) if s % 86400 == 0 => format!("{}d", s / 86400),
+            Schedule::Interval(s) if s % 3600 == 0 => format!("{}h", s / 3600),
+            Schedule::Interval(s) => format!("{}m", s / 60),
+        }
+    }
+
+    /// Read back a stored [`Schedule::spec`].
+    pub fn from_spec(spec: &str) -> Option<Schedule> {
+        let words: Vec<String> = spec
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        match Schedule::parse_words(&words) {
+            Ok((s, n)) if n == words.len() => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The first time strictly after `after`.
+    pub fn next_after(&self, tz: &crate::tz::DisplayTz, after: Timestamp) -> Result<Timestamp> {
+        use jiff::civil::Weekday;
+        let (time, fits): (jiff::civil::Time, Box<dyn Fn(Weekday) -> bool>) = match *self {
+            Schedule::Interval(s) => {
+                return Ok(after.checked_add(jiff::SignedDuration::from_secs(s))?);
+            }
+            Schedule::Daily(t) => (t, Box::new(|_| true)),
+            Schedule::Weekdays(t) => (
+                t,
+                Box::new(|w| !matches!(w, Weekday::Saturday | Weekday::Sunday)),
+            ),
+            Schedule::Weekly(day, t) => (t, Box::new(move |w| w == day)),
+        };
+        let mut day = tz.local(after).date();
+        for _ in 0..9 {
+            if fits(day.weekday()) {
+                let at = tz.instant(day.to_datetime(time))?;
+                if at > after {
+                    return Ok(at);
+                }
+            }
+            day = day.tomorrow()?;
+        }
+        bail!("no next time for {}", self.spec())
+    }
+
+    /// Plain words: `every day at 09:00`, `every weekday at 09:00`,
+    /// `every monday at 10:00`, `every 2h`.
+    pub fn words(&self) -> String {
+        match self {
+            Schedule::Daily(t) => format!("every day at {}", hm(*t)),
+            Schedule::Weekdays(t) => format!("every weekday at {}", hm(*t)),
+            Schedule::Weekly(w, t) => format!("every {} at {}", weekday_name(*w), hm(*t)),
+            Schedule::Interval(_) => format!("every {}", self.spec()),
+        }
+    }
+}
+
+/// A schedule from the front of `text` and the rest (the text to send); a
+/// leading `to` of the rest is dropped.
+pub fn parse_every(text: &str) -> Result<(Schedule, String)> {
+    let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    let lower: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    let (schedule, used) = Schedule::parse_words(&lower)?;
+    let mut rest: Vec<&str> = words[used..].iter().map(String::as_str).collect();
+    if rest.first().is_some_and(|w| w.eq_ignore_ascii_case("to")) {
+        rest.remove(0);
+    }
+    let rest = rest.join(" ");
+    if rest.trim().is_empty() {
+        bail!("say what to send");
+    }
+    Ok((schedule, rest))
+}
+
+/// Whether `text` starts like a schedule (for a Slack plain word `every …`;
+/// "every time I ask" stays chat).
+pub fn looks_like_schedule(text: &str) -> bool {
+    let lower: Vec<String> = text
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    Schedule::parse_words(&lower).is_ok()
+}
+
+fn fire_every(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
+    let now = Timestamp::now();
+    for a in shared
+        .db
+        .automations_due(Kind::Every, &crate::rfc3339::millis(now), FIRE_PER_TICK)?
+    {
+        // The next time counts from now: after downtime it is sent once,
+        // never once for every time it missed.
+        let next = Schedule::from_spec(&a.spec)
+            .and_then(|s| s.next_after(&cfg.display_timezone, now).ok())
+            .map(crate::rfc3339::millis);
+        if !shared.db.automation_fired(a.id, next.as_deref())? {
+            continue;
+        }
+        let text = format!("🔁 #{}: {}", a.id, a.text);
+        crate::telegram::send_to_origin(cfg, &a.origin, &text);
+    }
+    Ok(())
+}
+
 /// How long a pull request wait goes on before it gives up.
 const PR_WAIT_DAYS: i64 = 14;
 /// At most this many pull requests are checked in one tick (each is one
@@ -316,7 +521,7 @@ pub fn parse_pr_ref(cfg: &Config, text: &str) -> Result<String> {
     if let Some(rest) = t.strip_prefix("https://github.com/") {
         let parts: Vec<&str> = rest.split('/').collect();
         if let [owner, repo, "pull", n, ..] = parts.as_slice() {
-            if let Ok(n) = n.parse::<u64>() {
+            if let (Ok(n), true) = (n.parse::<u64>(), slug_ok(&format!("{owner}/{repo}"))) {
                 return Ok(format!("https://github.com/{owner}/{repo}/pull/{n}"));
             }
         }
@@ -347,14 +552,23 @@ pub fn parse_pr_ref(cfg: &Config, text: &str) -> Result<String> {
             _ => bail!("no [[repo]] named {repo} with a GitHub repo"),
         }
     };
-    let valid = slug.split('/').count() == 2
-        && slug
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
-    if !valid {
+    if !slug_ok(&slug) {
         bail!("not a GitHub repo: {slug}");
     }
     Ok(format!("https://github.com/{slug}/pull/{n}"))
+}
+
+/// `owner/repo`: two parts of letters, digits, `-`, `_` and `.`, neither
+/// empty nor a dot path.
+fn slug_ok(slug: &str) -> bool {
+    let parts: Vec<&str> = slug.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && !p.chars().all(|c| c == '.')
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
 }
 
 /// `owner/repo#12` for a pull request URL (for messages).
@@ -414,7 +628,7 @@ pub fn pr_outcome_from_json(v: &serde_json::Value) -> PrOutcome {
             .and_then(|x| x.as_str())
             .unwrap_or("check")
             .to_string();
-        if c.get("context").is_some() {
+        if c.get("context").and_then(|x| x.as_str()).is_some() {
             match c.get("state").and_then(|x| x.as_str()).unwrap_or("") {
                 "SUCCESS" => {}
                 "PENDING" | "EXPECTED" | "" => pending = true,
@@ -636,6 +850,8 @@ pub const PROMPT_INSTRUCTIONS: &str = "\n## Reminders\n\
 When the owner asks to be reminded of something at a time, add `ATR: /remind <when> <text>`; <when> is \
 `17:00`, `tomorrow 09:00`, `2026-12-24 09:00` or `in 30m` (times in the display time zone). atr sends the \
 reminder to this chat itself, with no turn of yours. `ATR: /automations` lists them.\n\
+For a repeating ask (every day at 09:00, remind me to …) add `ATR: /every <schedule> <text>`; <schedule> is `day 09:00`, \
+`weekday 09:00`, `monday 10:00` or `2h` (15m to 7d).\n\
 When the owner asks to be told when a task ends or a pull request's checks are green, add \
 `ATR: /when task <key>` or `ATR: /when pr <owner/repo#N>`; atr tells this chat once, by itself.\n";
 
@@ -874,5 +1090,101 @@ mod tests {
         assert!(task_message(&t, Event::Cancelled, "", &task("cancelled"))
             .unwrap()
             .contains("✖ task k1 was cancelled"));
+    }
+
+    #[test]
+    fn schedules_read_round_trip_and_find_their_next_time() {
+        let dubai = tz("Asia/Dubai");
+        // Friday 2026-12-11 10:00 UTC = 14:00 in Dubai.
+        let now = crate::clock::utc(2026, 12, 11, 10, 0, 0);
+        let (s, text) = parse_every("day at 09:00 to stand up").unwrap();
+        assert_eq!(
+            (s.spec().as_str(), text.as_str()),
+            ("day 09:00", "stand up")
+        );
+        assert_eq!(s.words(), "every day at 09:00");
+        // 09:00 Dubai has passed today: tomorrow, 05:00 UTC.
+        assert_eq!(
+            s.next_after(&dubai, now).unwrap(),
+            crate::clock::utc(2026, 12, 12, 5, 0, 0)
+        );
+        // Weekdays skip Saturday and Sunday.
+        let (w, _) = parse_every("weekday 09:00 x").unwrap();
+        assert_eq!(
+            w.next_after(&dubai, now).unwrap(),
+            crate::clock::utc(2026, 12, 14, 5, 0, 0)
+        );
+        let (m, _) = parse_every("Mon at 10:30 sync").unwrap();
+        assert_eq!(m.spec(), "monday 10:30");
+        assert_eq!(
+            m.next_after(&dubai, now).unwrap(),
+            crate::clock::utc(2026, 12, 14, 6, 30, 0)
+        );
+        // Later today still counts.
+        let (late, _) = parse_every("friday 18:00 x").unwrap();
+        assert_eq!(
+            late.next_after(&dubai, now).unwrap(),
+            crate::clock::utc(2026, 12, 11, 14, 0, 0)
+        );
+        let (i, _) = parse_every("1h30m check").unwrap();
+        assert_eq!(i.spec(), "90m");
+        assert_eq!(i.words(), "every 90m");
+        assert_eq!(
+            i.next_after(&dubai, now).unwrap(),
+            crate::clock::utc(2026, 12, 11, 11, 30, 0)
+        );
+        for spec in [
+            "day 09:00",
+            "weekday 09:00",
+            "monday 10:30",
+            "2h",
+            "90m",
+            "1d",
+        ] {
+            assert_eq!(Schedule::from_spec(spec).unwrap().spec(), spec);
+        }
+        assert_eq!(Schedule::from_spec("day 09:00 extra"), None);
+        for bad in [
+            "",
+            "day",
+            "day x",
+            "5m too often",
+            "8d too rare",
+            "sometimes x",
+            "day 09:00",
+            "monday 25:00 x",
+        ] {
+            assert!(parse_every(bad).is_err(), "{bad:?}");
+        }
+        assert!(looks_like_schedule("day at 09:00 standup"));
+        assert!(looks_like_schedule("2h stretch"));
+        assert!(!looks_like_schedule("time I ask"));
+        assert!(!looks_like_schedule("day is long"));
+    }
+
+    #[test]
+    fn a_dotted_or_odd_url_slug_is_not_a_pull_request() {
+        let one = cfg_with("[github]\nrepo = \"example/app-repo\"\n");
+        for bad in [
+            "https://github.com/../x/pull/1",
+            "https://github.com/a/../pull/1",
+            "https://github.com/a b/c/pull/1",
+        ] {
+            assert!(parse_pr_ref(&one, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_check_run_with_a_null_context_is_a_check_run() {
+        let v = serde_json::json!({"state": "OPEN", "headRefOid": "abcdef1", "statusCheckRollup": [
+            {"name": "linux", "context": null, "status": "COMPLETED", "conclusion": "SUCCESS"}
+        ]});
+        assert_eq!(
+            pr_outcome_from_json(&v),
+            PrOutcome::Green {
+                checks: 1,
+                sha: "abcdef1".into()
+            }
+        );
     }
 }
