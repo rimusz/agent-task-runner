@@ -110,13 +110,9 @@ fn load_text(st: &Value) -> Option<String> {
 }
 
 fn memory_text(st: &Value) -> Option<String> {
+    // The same words as hub cards, `/hosts` and `atr status`.
     let c = crate::hub::placement::compute_from_status(st)?;
-    let gb = |mb: u64| format!("{:.0}", mb as f64 / 1024.0);
-    match (c.available_mb, c.total_mb.filter(|t| *t > 0)) {
-        (Some(free), Some(total)) => Some(format!("{} of {} GB free", gb(free), gb(total))),
-        (Some(free), None) => Some(format!("{} GB free", gb(free))),
-        _ => None,
-    }
+    Some(crate::host::memory_free_text(c.available_mb?, c.total_mb))
 }
 
 /// `1 of 4 in use (coding 1 of 2, testing 0 of 1); research 0 of 3`. The

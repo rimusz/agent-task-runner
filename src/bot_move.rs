@@ -21,7 +21,10 @@
 //!
 //! A run stopped between 3 and 4 (Ctrl-C, a kill) leaves the bot off in
 //! both files; the marker makes the next run, in either direction, turn it
-//! on in its target instead of refusing with "no chat bot is on".
+//! on in its target instead of refusing with "no chat bot is on". The
+//! marker also holds the time the file the bot leaves was written: once
+//! that file was changed by hand, the marker is stale and never turns a
+//! bot on again.
 //!
 //! So the bot is never on in both files, and nothing is restarted: no task
 //! is interrupted. [`doctor_line`] is the `atr doctor` side: it flags a
@@ -193,8 +196,38 @@ pub fn backup_root(pair: &Pair) -> PathBuf {
 }
 
 /// The newest move that wrote the file the bot leaves and stopped before
-/// the other one: its folder and the bots it moved.
-fn pending(pair: &Pair) -> Option<(PathBuf, Vec<Bot>)> {
+/// the other one.
+struct Pending {
+    dir: PathBuf,
+    bots: Vec<Bot>,
+    /// The file the bot left is as that move wrote it. False once it was
+    /// changed since (a hand restore from the backup, a hand edit): the
+    /// files no longer say where that move stopped.
+    fresh: bool,
+}
+
+/// The modification time of `p`, in nanoseconds, as the marker stores it.
+fn mtime(p: &Path) -> Option<u128> {
+    fs::metadata(p)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
+/// Write the marker: `<to> <bots>`, and once the file the bot leaves is
+/// written, `wrote <its mtime>` on a second line.
+fn mark_pending(dir: &Path, to: Kind, what: &str, wrote: Option<&Path>) -> std::io::Result<()> {
+    let mut text = format!("{} {what}\n", to.as_str());
+    if let Some(t) = wrote.and_then(mtime) {
+        text.push_str(&format!("wrote {t}\n"));
+    }
+    fs::write(dir.join(PENDING), text)
+}
+
+fn pending(pair: &Pair) -> Option<Pending> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(backup_root(pair))
         .ok()?
         .flatten()
@@ -204,11 +237,28 @@ fn pending(pair: &Pair) -> Option<(PathBuf, Vec<Bot>)> {
     dirs.sort();
     let dir = dirs.pop()?;
     let text = fs::read_to_string(dir.join(PENDING)).ok()?;
+    let words: Vec<&str> = text.split_whitespace().collect();
     let bots = BOTS
         .into_iter()
-        .filter(|b| text.split_whitespace().any(|w| w == b.as_str()))
+        .filter(|b| words.contains(&b.as_str()))
         .collect();
-    Some((dir, bots))
+    // A marker without a time (stopped right after the write, or an older
+    // atr) is taken as it is.
+    let wrote = words
+        .iter()
+        .position(|w| *w == "wrote")
+        .and_then(|i| words.get(i + 1))
+        .and_then(|t| t.parse::<u128>().ok());
+    let left = match words.first() {
+        Some(&"hub") => Some(&pair.worker_cfg),
+        Some(&"worker") => Some(&pair.hub_cfg),
+        _ => None,
+    };
+    let fresh = match (wrote, left) {
+        (Some(t), Some(p)) => mtime(p) == Some(t),
+        _ => true,
+    };
+    Some(Pending { dir, bots, fresh })
 }
 
 fn clear_pending(pair: &Pair) {
@@ -284,15 +334,17 @@ pub fn plan(pair: &Pair, to: Kind) -> Result<Plan> {
     let (fname, tname) = (file_name(from_path), file_name(to_path));
 
     // A bot an earlier, stopped move left off in both files.
-    let (resumes, stuck) = match pending(pair) {
-        Some((dir, bots)) => {
-            let stuck: Vec<Bot> = bots
+    let (resumes, stuck, stale) = match pending(pair) {
+        Some(p) if p.fresh => {
+            let stuck: Vec<Bot> = p
+                .bots
                 .into_iter()
                 .filter(|b| !on(&from_cfg, *b) && !on(&to_cfg, *b))
                 .collect();
-            ((!stuck.is_empty()).then_some(dir), stuck)
+            ((!stuck.is_empty()).then_some(p.dir), stuck, None)
         }
-        None => (None, Vec::new()),
+        Some(p) => (None, Vec::new(), Some(p.dir)),
+        None => (None, Vec::new(), None),
     };
     let bots: Vec<Bot> = BOTS
         .into_iter()
@@ -305,8 +357,12 @@ pub fn plan(pair: &Pair, to: Kind) -> Result<Plan> {
             .map(|b| b.as_str())
             .collect();
         if already.is_empty() {
+            let stopped = stale.map_or(String::new(), |d| format!(
+                ". An earlier move stopped halfway ({}), but the files were changed by hand since, so it is not finished on its own: copy both files back from that folder, or turn the bot on in one of them",
+                d.display()
+            ));
             bail!(
-                "no chat bot is on in {fname} or {tname} ([telegram] / [slack] enabled = false in both); set one up first (`atr telegram setup`)"
+                "no chat bot is on in {fname} or {tname} ([telegram] / [slack] enabled = false in both); set one up first (`atr telegram setup`){stopped}"
             );
         }
         bail!(
@@ -538,12 +594,19 @@ pub fn move_bot(
     say(&format!("saved both files in {}", dir.display()));
     // Before the first write: a run stopped from here on is finished by
     // the next one.
-    fs::write(dir.join(PENDING), format!("{} {what}\n", to.as_str()))
+    mark_pending(&dir, to, &what, None)
         .with_context(|| format!("write {}", dir.join(PENDING).display()))?;
     if let Err(e) = crate::config_edit::write_atomic(from_path, &plan.from_text) {
         let _ = fs::remove_file(dir.join(PENDING));
         return Err(e)
             .with_context(|| format!("write {}; nothing was changed", from_path.display()));
+    }
+    // With the time of that write, so a hand edit later makes it stale.
+    if let Err(e) = mark_pending(&dir, to, &what, Some(from_path)) {
+        say(&format!(
+            "note: could not record the time of that write in {} ({e}); if this run stops before it ends, remove that file after any hand edit",
+            dir.join(PENDING).display()
+        ));
     }
     say(&format!("wrote {fname}"));
 
