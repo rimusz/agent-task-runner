@@ -177,7 +177,7 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
             }
             // Nothing reached that worker: the hub picks another one (it
             // keeps no conversation of its own to lose).
-            Err(why) if auto && why.contains(UNREACHABLE) && skip.len() < 3 => {
+            Err(why) if auto && why.contains(UNREACHABLE) => {
                 tracing::info!(worker = %w.name, "hub: the assistant's worker is not reachable; picking another");
                 skip.push(w.name.clone());
             }

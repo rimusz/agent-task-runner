@@ -91,6 +91,12 @@ pub struct Request {
     pub message_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<SlackFrom>,
+    /// #447 part 3: the Telegram private-chat topic (`message_thread_id`)
+    /// the message came from, so the worker keeps that topic's own
+    /// assistant session (`tg<chat>_t<thread>`) and answers in it. An older
+    /// worker ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<i64>,
 }
 
 /// One message of the worker's answer.
@@ -805,6 +811,10 @@ fn request(kind: Kind, chat: i64, text: &str) -> Request {
         text: text.to_string(),
         key: String::new(),
         message_id: None,
+        thread: slack
+            .is_none()
+            .then(crate::telegram::current_topic)
+            .flatten(),
         slack,
     }
 }

@@ -183,9 +183,43 @@ pub(crate) fn ask_owner_about_item(shared: &Shared, cfg: &Config, item: &crate::
 }
 
 /// #447 part 3, hub side: an assistant answer a worker sent through this
-/// bot takes the place of the "thinking" message the bot sent for it.
-pub(crate) fn end_hub_interim(shared: &Shared, cfg: &TelegramConfig, chat: i64) {
-    let _ = finish_interim(shared, cfg, chat, None, true);
+/// bot takes the place of the "thinking" message the bot sent for it (in
+/// that topic).
+pub(crate) fn end_hub_interim(
+    shared: &Shared,
+    cfg: &TelegramConfig,
+    chat: i64,
+    thread: Option<i64>,
+) {
+    with_thread(thread, || {
+        let _ = finish_interim(shared, cfg, chat, None, true);
+    });
+}
+
+/// The Telegram private-chat topic of the message being handled, if any.
+pub(crate) fn current_topic() -> Option<i64> {
+    current_thread()
+}
+
+/// A Telegram reply target with its topic (#447 part 3): `tg:<chat>` or
+/// `tg:<chat>/t<thread>`.
+pub(crate) fn tg_target(chat: i64, thread: Option<i64>) -> String {
+    match thread.filter(|t| *t > 0) {
+        Some(t) => format!("tg:{chat}/t{t}"),
+        None => format!("tg:{chat}"),
+    }
+}
+
+/// The chat and topic of a `tg:<chat>[/t<thread>]` target.
+pub(crate) fn parse_tg_target(to: &str) -> Option<(i64, Option<i64>)> {
+    let rest = to.strip_prefix("tg:")?;
+    match rest.split_once("/t") {
+        Some((c, t)) => Some((
+            c.parse().ok()?,
+            Some(t.parse().ok().filter(|t: &i64| *t > 0)?),
+        )),
+        None => Some((rest.parse().ok()?, None)),
+    }
 }
 pub(crate) use task_card::{report_back, report_back_watched};
 

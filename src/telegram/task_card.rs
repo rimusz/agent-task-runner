@@ -723,9 +723,11 @@ pub(crate) fn send_task_reply(
     markup: Option<Value>,
     task_ref: &str,
 ) {
-    if let Some(chat) = to.strip_prefix("tg:").and_then(|c| c.parse::<i64>().ok()) {
+    if let Some((chat, thread)) = super::parse_tg_target(to) {
         let mut o = outgoing(chat, text.to_string(), markup, None);
         o.task_key = Some(task_ref.to_string()).filter(|k| !k.is_empty());
+        // #447 part 3: an answer for a private-chat topic goes into it.
+        o.thread_id = thread;
         send_outgoing(shared, &cfg.telegram, o);
     } else if let Some(spec) = to.strip_prefix("sl:") {
         match markup {
@@ -764,32 +766,8 @@ fn send_slack_with_buttons(cfg: &Config, spec: &str, text: &str, markup: Value) 
 /// buttons and no task binding (the hub's bot receives taps and replies).
 /// True only when it went out (Slack: queued with a bot token).
 pub(crate) fn send_task_reply_here(cfg: &Config, to: &str, text: &str) -> bool {
-    if let Some(chat) = to.strip_prefix("tg:").and_then(|c| c.parse::<i64>().ok()) {
-        let tg = &cfg.telegram;
-        let Some(token) = bot_token(tg) else {
-            return false;
-        };
-        if !allowed_chats(tg).contains(&chat) {
-            return false;
-        }
-        let sent = match text.strip_prefix(HTML_MARK) {
-            Some(html) => {
-                let body = sanitize_full(html, &[&token]);
-                match super::client::send_message_mode(tg, &token, chat, &body, None, Some("HTML"))
-                {
-                    Err(e) if e.starts_with("HTTP 400") => {
-                        let plain = body.replace(['<', '>'], " ");
-                        super::client::send_message_mode(tg, &token, chat, &plain, None, None)
-                    }
-                    other => other,
-                }
-            }
-            None => {
-                let body = sanitize(text, &[&token]);
-                super::client::send_message_mode(tg, &token, chat, &body, None, None)
-            }
-        };
-        return sent.is_ok();
+    if let Some((chat, thread)) = super::parse_tg_target(to) {
+        return with_thread(thread, || send_tg_here(cfg, chat, text));
     }
     if let Some(spec) = to.strip_prefix("sl:") {
         if crate::slack::bot_token(&cfg.slack).is_none() {
@@ -799,6 +777,34 @@ pub(crate) fn send_task_reply_here(cfg: &Config, to: &str, text: &str) -> bool {
         return true;
     }
     false
+}
+
+/// [`send_task_reply_here`] for one Telegram chat (in the current topic).
+fn send_tg_here(cfg: &Config, chat: i64, text: &str) -> bool {
+    let tg = &cfg.telegram;
+    let Some(token) = bot_token(tg) else {
+        return false;
+    };
+    if !allowed_chats(tg).contains(&chat) {
+        return false;
+    }
+    let sent = match text.strip_prefix(HTML_MARK) {
+        Some(html) => {
+            let body = sanitize_full(html, &[&token]);
+            match super::client::send_message_mode(tg, &token, chat, &body, None, Some("HTML")) {
+                Err(e) if e.starts_with("HTTP 400") => {
+                    let plain = body.replace(['<', '>'], " ");
+                    super::client::send_message_mode(tg, &token, chat, &plain, None, None)
+                }
+                other => other,
+            }
+        }
+        None => {
+            let body = sanitize(text, &[&token]);
+            super::client::send_message_mode(tg, &token, chat, &body, None, None)
+        }
+    };
+    sent.is_ok()
 }
 
 /// Slack's task reply, or left to the hub's bot (#447 part 2).

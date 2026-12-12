@@ -820,7 +820,7 @@ pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome
 
 /// Parts of one answer sent through the hub's bot at most; the rest is cut
 /// with a note (a report carries no file).
-const HUB_MAX_PARTS: usize = 8;
+const HUB_MAX_PARTS: usize = 6;
 /// Markdown bytes of one part (its HTML stays under the hub's 3500 bytes).
 const HUB_PART_BYTES: usize = 2800;
 
@@ -862,7 +862,8 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
         return false;
     };
     let full = shared.config.read().unwrap().clone();
-    let to = format!("tg:{chat}");
+    // A private-chat topic's session answers in that topic.
+    let to = tg_target(chat, thread_from_assistant_key(key));
     if !crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
         return false;
     }
@@ -876,7 +877,10 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
         .enumerate()
     {
         if i == 0 && outcome == "success" {
-            let body = sanitize_full(&o.text, &[]);
+            // This host's own tokens are redacted before the text is held.
+            let secrets = snapshot_secrets(&full);
+            let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            let body = sanitize_full(&o.text, &refs);
             let mut parts = crate::telegram_health::split_markdown(&body, HUB_PART_BYTES);
             if parts.len() > HUB_MAX_PARTS {
                 parts.truncate(HUB_MAX_PARTS);
@@ -1037,7 +1041,8 @@ pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &
     };
     let full = shared.config.read().unwrap().clone();
     let line = sanitize(&text, &[]);
-    if crate::hub_report::leave_chat_to_hub(shared, &full, "", &format!("tg:{chat}"), &line, None) {
+    let to = tg_target(chat, thread_from_assistant_key(key));
+    if crate::hub_report::leave_chat_to_hub(shared, &full, "", &to, &line, None) {
         return;
     }
     with_thread(thread_from_assistant_key(key), || {

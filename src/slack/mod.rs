@@ -593,6 +593,7 @@ pub fn deliver_assistant_result(
             if i == 0 && outcome == "success" && !worker.is_empty() {
                 text.push_str(&format!("\n_on worker {worker}_"));
             }
+            let text = sanitize_full(&text, &refs);
             if !crate::hub_report::leave_chat_to_hub(
                 shared,
                 &full,
@@ -601,7 +602,15 @@ pub fn deliver_assistant_result(
                 &text,
                 o.markup.as_ref(),
             ) {
-                tracing::warn!(task = %key, "slack: assistant answer for the hub not held");
+                // Not held: send it from here when this worker has a token.
+                tracing::warn!(task = %key, "slack: assistant answer for the hub not held; sending it from here");
+                if let Some(token) = bot_token(&cfg) {
+                    let mut o = o.clone();
+                    o.text = text;
+                    let so =
+                        in_thread(format::outgoing_to_slack(&o, channel, None, &refs), &thread);
+                    client::send_outgoing(&cfg, &token, &so);
+                }
             }
         }
         crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);

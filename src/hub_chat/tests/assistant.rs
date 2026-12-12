@@ -425,3 +425,67 @@ fn a_report_without_the_key_drops_the_assistants_confirm() {
         "no Confirm without the key: {msg}"
     );
 }
+
+#[test]
+fn a_private_chat_topic_keeps_its_own_session_and_gets_its_answer() {
+    let m = assistant_mesh();
+    report_once(&m);
+    let topic = |text: &str| {
+        json!({"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+            "message_thread_id": 7, "is_topic_message": true, "text": text}})
+    };
+    let outs = say(&m.hub, &topic("hello from a topic"));
+    assert!(outs.iter().all(|o| o.thread_id == Some(7)), "{outs:?}");
+    // The worker keeps the topic's own session.
+    assert!(m.worker.db.get_task("tg42_t7").unwrap().is_some());
+    assert!(m.worker.db.get_task("tg42").unwrap().is_none());
+    let run = m.worker.db.start_run("tg42_t7", "claude", "opus").unwrap();
+    m.worker
+        .db
+        .insert_event(
+            run,
+            "assistant",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"MARK-TOPIC answer"}]}}"#,
+        )
+        .unwrap();
+    m.worker.db.finish_run(run, "success", Some(0)).unwrap();
+    crate::telegram::deliver_assistant_result(&m.worker, "tg42_t7", run, "success");
+    report_once(&m);
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let sent = sent_by_hub(&m, "MARK-TOPIC").expect("the hub's bot sent it");
+    assert!(
+        sent.contains("\"message_thread_id\":7"),
+        "into the topic: {sent}"
+    );
+    // The worker sends it into the topic too when the hub is down.
+    let wcfg = m.worker.config.read().unwrap().clone();
+    assert!(crate::hub_report::leave_chat_to_hub(
+        &m.worker,
+        &wcfg,
+        "tg42_t7",
+        "tg:42/t7",
+        "MARK-TOPIC-LATE",
+        None,
+    ));
+    crate::hub_report::age_held_for_test(&m.worker, 3600);
+    m.worker.config.write().unwrap().hub_report.hub_url = "http://127.0.0.1:1".into();
+    let cfg = m.worker.config.read().unwrap().clone();
+    assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());
+    let late = m
+        .worker_tg
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|b| b.contains("MARK-TOPIC-LATE"))
+        .cloned()
+        .expect("sent by the worker");
+    assert!(late.contains("\"message_thread_id\":7"), "{late}");
+    assert_eq!(
+        crate::telegram::parse_tg_target("tg:42/t7"),
+        Some((42, Some(7)))
+    );
+    assert_eq!(crate::telegram::parse_tg_target("tg:42"), Some((42, None)));
+    assert_eq!(crate::telegram::parse_tg_target("tg:42/tx"), None);
+    assert_eq!(crate::telegram::tg_target(42, Some(7)), "tg:42/t7");
+}

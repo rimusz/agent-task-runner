@@ -583,11 +583,11 @@ fn buttons_where(markup: &Value, data_ok: impl Fn(&str) -> bool) -> Option<Value
 /// own Telegram chats, or a Slack DM or a `mention_channels` thread. A report
 /// carries no token, so it cannot aim the hub's bot anywhere else.
 fn reply_target_ok(cfg: &Config, to: &str) -> bool {
-    if let Some(chat) = to.strip_prefix("tg:") {
+    if to.starts_with("tg:") {
+        // `tg:<chat>` or, for a private-chat topic, `tg:<chat>/t<thread>`.
         return cfg.telegram.enabled
-            && chat
-                .parse::<i64>()
-                .is_ok_and(|c| crate::telegram::allowed_chats(&cfg.telegram).contains(&c));
+            && crate::telegram::parse_tg_target(to)
+                .is_some_and(|(c, _)| crate::telegram::allowed_chats(&cfg.telegram).contains(&c));
     }
     let Some(spec) = to.strip_prefix("sl:") else {
         return false;
@@ -643,9 +643,8 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
                 // binding, so a reply to it is chat for the assistant.
                 let assistant = crate::telegram::is_assistant_key(&a.task);
                 if assistant {
-                    if let Some(chat) = a.reply_to.strip_prefix("tg:").and_then(|c| c.parse().ok())
-                    {
-                        crate::telegram::end_hub_interim(shared, &cfg.telegram, chat);
+                    if let Some((chat, thread)) = crate::telegram::parse_tg_target(&a.reply_to) {
+                        crate::telegram::end_hub_interim(shared, &cfg.telegram, chat, thread);
                     }
                 }
                 let task_ref = if a.task.is_empty() || assistant {

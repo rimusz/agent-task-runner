@@ -401,44 +401,50 @@ pub(crate) fn run_forwarded(
         }
     };
     // A file (a long diff or log) goes back to the hub, never out with a
-    // token this worker may not have.
+    // token this worker may not have. A Telegram topic keeps its own
+    // assistant session (#447 part 3).
+    let thread = req.thread.filter(|t| *t > 0 && req.slack.is_none());
     Ok(super::task_card::capturing_docs(|| {
-        with_transport(transport, || match req.kind {
-            Kind::Message => vec![handle_command(
-                shared,
-                req.chat,
-                &strip_bot_mention(&req.text),
-            )],
-            Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
-            Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
-            // #447 part 3: chat with the assistant, as this worker's bot
-            // would take it. Its answer rides on this worker's reports.
-            Kind::Chat => {
-                // Only the assistant's paths: a slash command the route
-                // checked, else a turn (never a plain `drain <worker>`).
-                let text = req.text.trim();
-                let mut outs = if text.starts_with('/') {
-                    dispatch_message(shared, req.chat, text, None)
-                } else {
-                    let cfg = shared.config.read().unwrap().telegram.clone();
-                    let on = cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
-                    vec![chat_message(shared, req.chat, text, on)]
-                };
-                if req.slack.is_none() {
-                    // The "thinking" message's Cancel acts on this worker's
-                    // turn: the hub keeps the button for it.
-                    for o in &mut outs {
-                        if o.text.starts_with(super::INTERIM_PREFIX)
-                            && o.markup.is_none()
-                            && o.edit_message_id.is_none()
-                        {
-                            o.markup =
-                                Some(super::cancel_markup(&super::assistant_task_key(req.chat)));
+        with_thread(thread, || {
+            with_transport(transport, || match req.kind {
+                Kind::Message => vec![handle_command(
+                    shared,
+                    req.chat,
+                    &strip_bot_mention(&req.text),
+                )],
+                Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
+                Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
+                // #447 part 3: chat with the assistant, as this worker's bot
+                // would take it. Its answer rides on this worker's reports.
+                Kind::Chat => {
+                    // Only the assistant's paths: a slash command the route
+                    // checked, else a turn (never a plain `drain <worker>`).
+                    let text = req.text.trim();
+                    let mut outs = if text.starts_with('/') {
+                        dispatch_message(shared, req.chat, text, None)
+                    } else {
+                        let cfg = shared.config.read().unwrap().telegram.clone();
+                        let on =
+                            cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
+                        vec![chat_message(shared, req.chat, text, on)]
+                    };
+                    if req.slack.is_none() {
+                        // The "thinking" message's Cancel acts on this worker's
+                        // turn: the hub keeps the button for it.
+                        for o in &mut outs {
+                            if o.text.starts_with(super::INTERIM_PREFIX)
+                                && o.markup.is_none()
+                                && o.edit_message_id.is_none()
+                            {
+                                o.markup = Some(super::cancel_markup(&super::assistant_task_key(
+                                    req.chat,
+                                )));
+                            }
                         }
                     }
+                    outs
                 }
-                outs
-            }
+            })
         })
     }))
 }
