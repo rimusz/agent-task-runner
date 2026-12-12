@@ -173,12 +173,10 @@ fn list(
         "all" => true,
         _ => return Ok(reply(chat, "usage: /automations [all]")),
     };
-    let rows: Vec<Automation> = shared
-        .db
-        .automations_list(all, LIST_MAX)?
-        .into_iter()
-        .filter(|a| scope.sees(a))
-        .collect();
+    let rows: Vec<Automation> = match scope.origin {
+        None => shared.db.automations_list(all, LIST_MAX)?,
+        Some(o) => shared.db.automations_list_from(o, all, LIST_MAX)?,
+    };
     if rows.is_empty() {
         return Ok(reply(
             chat,

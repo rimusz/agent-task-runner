@@ -17,6 +17,8 @@ pub const TEXT_MAX: usize = 1000;
 const FIRE_PER_TICK: usize = 20;
 /// A reminder sent this much after its time says it is late.
 const LATE_AFTER_SECS: i64 = 120;
+/// A reminder may be set at most this far ahead.
+const MAX_AHEAD_DAYS: i64 = 366;
 /// Meta key of the last error of the automations tick, for `atr doctor`.
 pub const LAST_ERROR_KEY: &str = "automations.last_error";
 
@@ -153,7 +155,13 @@ pub fn parse_when(
         else {
             bail!("say how long: in 30m, in 2h, in 1h30m");
         };
-        (now + jiff::SignedDuration::from_secs(secs), 2)
+        if secs > MAX_AHEAD_DAYS * 86400 {
+            bail!("that is too far ahead (at most {MAX_AHEAD_DAYS} days)");
+        }
+        let Ok(at) = now.checked_add(jiff::SignedDuration::from_secs(secs)) else {
+            bail!("that is too far ahead (at most {MAX_AHEAD_DAYS} days)");
+        };
+        (at, 2)
     } else if let Some(t) = parse_hm(&first) {
         let mut at = tz.instant(today.to_datetime(t))?;
         if at <= now {
@@ -180,6 +188,9 @@ pub fn parse_when(
     };
     if at <= now {
         bail!("that time has passed");
+    }
+    if (at - now).as_secs() > MAX_AHEAD_DAYS * 86400 {
+        bail!("that is too far ahead (at most {MAX_AHEAD_DAYS} days)");
     }
     let spec = words[..used].join(" ");
     let mut rest: Vec<&str> = words[used..].to_vec();
@@ -233,8 +244,8 @@ pub fn until(now: Timestamp, at: Timestamp) -> String {
 
 /// One notify tick: send every reminder that is due to its chat, then mark
 /// it done. Off, this returns before any read. Errors are logged and kept
-/// for `atr doctor`; a send that fails is logged and the reminder is still
-/// marked, so it is never sent twice.
+/// for `atr doctor`. A reminder is marked sent before it is sent, so it
+/// goes at most once: a send that Telegram or Slack drops is not retried.
 pub fn on_tick(shared: &crate::app::Shared) {
     let cfg = shared.config.read().unwrap().clone();
     if !enabled(&cfg) {
@@ -354,6 +365,10 @@ mod tests {
             "17:00",
             "today 08:00 too late",
             "2026-12-01 09:00 past",
+            "in 3000000d far",
+            "in 99999999999999h far",
+            "in 400d far",
+            "2030-01-01 09:00 far",
             "25:00 x",
             "tomorrow call",
         ] {

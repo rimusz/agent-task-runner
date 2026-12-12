@@ -759,6 +759,10 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             format!("Checking: {}…", what.join(", "))
         } else if cmds.is_empty() && item_cmds.is_empty() && automation_cmds.is_empty() {
             "(no assistant text)".into()
+        } else if cmds.is_empty() && automation_cmds.is_empty() {
+            "Items:".into()
+        } else if cmds.is_empty() && item_cmds.is_empty() {
+            "Reminders:".into()
         } else if cmds.is_empty() {
             "Done:".into()
         } else {

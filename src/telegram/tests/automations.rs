@@ -84,7 +84,9 @@ fn a_reminder_is_set_listed_shown_and_cancelled() {
         say(&shared, "/automation 1 cancel").text,
         "automation #1 is not active"
     );
-    // Usage errors say what to type.
+    // Usage errors say what to type, and a huge span is refused, never a panic.
+    let o = say(&shared, "/remind in 3000000d far away");
+    assert!(o.text.starts_with("that is too far ahead"), "{}", o.text);
     for bad in ["/remind", "/remind soon x", "/remind 17:00"] {
         assert!(say(&shared, bad).text.contains("usage: /remind"), "{bad}");
     }
@@ -197,9 +199,36 @@ fn an_assistant_line_sees_only_its_own_chats_automations() {
             Some(&future),
         )
         .unwrap();
+    // Many sooner reminders of another chat do not hide this chat's own.
+    let soon = crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(5));
+    for n in 0..40 {
+        shared
+            .db
+            .automation_create(
+                crate::automations::Kind::Remind,
+                "",
+                &format!("other {n}"),
+                "tg:99",
+                Some(&soon),
+            )
+            .unwrap();
+    }
+    let later =
+        crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(5));
+    shared
+        .db
+        .automation_create(
+            crate::automations::Kind::Remind,
+            "",
+            "mine-later",
+            "tg:42",
+            Some(&later),
+        )
+        .unwrap();
     let key = assistant_task_key(42);
     let o = automations_cmds::handle_for_session(&shared, 42, &key, "/automations");
     assert!(!o.text.contains("elsewhere"), "{}", o.text);
+    assert!(o.text.contains("mine-later"), "{}", o.text);
     let o = automations_cmds::handle_for_session(
         &shared,
         42,

@@ -127,6 +127,30 @@ impl Db {
         Ok(rows)
     }
 
+    /// [`Db::automations_list`] for one chat or thread (`origin`).
+    pub fn automations_list_from(
+        &self,
+        origin: &str,
+        all: bool,
+        limit: usize,
+    ) -> Result<Vec<Automation>> {
+        let conn = self.lock();
+        if !automations_table_exists(&conn)? {
+            return Ok(Vec::new());
+        }
+        let filter = if all { "" } else { "AND state = 'active'" };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM automations WHERE origin = ?1 {filter}
+             ORDER BY state <> 'active', CASE WHEN state = 'active' THEN next_at END,
+                      updated DESC, id DESC
+             LIMIT ?2"
+        ))?;
+        let rows = stmt
+            .query_map(params![origin, limit as i64], row_to_automation)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Active automations due at or before `now` (RFC 3339), soonest first.
     pub fn automations_due(&self, now: &str, limit: usize) -> Result<Vec<Automation>> {
         let conn = self.lock();

@@ -1048,8 +1048,8 @@ enabled = false                # reminders the bot sends at a time
   tomorrow once 17:00 has passed), `today 17:00`, `tomorrow 09:00`,
   `2026-12-24 09:00` or `in 30m` / `in 2h` / `in 1h30m`, in the display time
   zone (`display_timezone`). An optional `me` and `at` before it and `to`
-  after it are read too: `/remind me at 17:00 to call back`. The reply says
-  when it is due and how long until then.
+  after it are read too: `/remind me at 17:00 to call back`. At most 366
+  days ahead. The reply says when it is due and how long until then.
 - `/automations` lists the active ones, soonest first (`/automations all`
   adds the sent and cancelled ones); `/automation <n>` shows one and
   `/automation <n> cancel` drops it.
@@ -1059,8 +1059,8 @@ enabled = false                # reminders the bot sends at a time
 - The notify tick of the process that runs the bot (between Telegram polls,
   so within about half a minute of the time) sends each due reminder once to the chat or thread it was set in:
   `⏰ Reminder #3: call back`, with `(late: it was due at …)` when atr was
-  down at the time. It is marked sent before it is sent, so it never goes
-  twice. A reminder is plain text from atr: no LLM turn, no tokens, no slot.
+  down at the time. It is marked sent before it is sent, so it goes at most
+  once (a send that Telegram or Slack drops is not tried again). A reminder is plain text from atr: no LLM turn, no tokens, no slot.
 - The assistant's prompt says how to set one (only while on), and it may
   add `ATR: /remind <when> <text>` and `ATR: /automations`; those see only
   the reminders of their own chat and, with owners listed, run only in an
