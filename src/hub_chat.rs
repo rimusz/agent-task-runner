@@ -231,10 +231,23 @@ impl View {
     }
 
     fn has_repo(&self, want: &str) -> bool {
+        self.repo_name(want).is_some()
+    }
+
+    /// This worker's `[[repo]]` name for `want`: its name, or its GitHub
+    /// `owner/repo` (the worker takes only the name).
+    fn repo_name(&self, want: &str) -> Option<String> {
         let want = want.trim();
-        self.repos()
+        let repos = self.repos();
+        repos
             .iter()
-            .any(|(n, g)| n == want || (!g.is_empty() && g.eq_ignore_ascii_case(want)))
+            .find(|(n, _)| n == want)
+            .or_else(|| {
+                repos
+                    .iter()
+                    .find(|(_, g)| !g.is_empty() && g.eq_ignore_ascii_case(want))
+            })
+            .map(|(n, _)| n.clone())
     }
 
     /// Running and queued tasks: lighter first.
@@ -314,10 +327,37 @@ pub fn views(shared: &Shared) -> Vec<View> {
 /// not a flag (or a flag's value). A `/test` GitHub issue or pull request
 /// URL names its `owner/repo`.
 pub fn repo_word(cmd: &str, rest: &str) -> Option<String> {
-    let toks: Vec<&str> = rest.split_whitespace().collect();
+    repo_token(cmd, rest).map(|(_, w)| w)
+}
+
+/// The words of `s` with their byte offsets.
+fn words(s: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in s.char_indices() {
+        match (c.is_whitespace(), start) {
+            (true, Some(b)) => {
+                out.push((b, &s[b..i]));
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            _ => {}
+        }
+    }
+    if let Some(b) = start {
+        out.push((b, &s[b..]));
+    }
+    out
+}
+
+/// [`repo_word`] with the byte range of the word in `rest` (`None` for a
+/// URL: the worker reads that itself).
+fn repo_token(cmd: &str, rest: &str) -> Option<(Option<(usize, usize)>, String)> {
+    let toks = words(rest);
     let mut i = 0;
     while i < toks.len() {
-        let t = crate::telegram::normalize_flag_dashes(toks[i]);
+        let (at, raw) = toks[i];
+        let t = crate::telegram::normalize_flag_dashes(raw);
         if let Some(flag) = t.strip_prefix("--") {
             i += match flag {
                 "provider" | "model" | "prefer" | "agent" | "labels" => 2,
@@ -332,13 +372,30 @@ pub fn repo_word(cmd: &str, rest: &str) -> Option<String> {
             {
                 let mut it = rest.split('/');
                 if let (Some(o), Some(n)) = (it.next(), it.next()) {
-                    return Some(format!("{o}/{n}"));
+                    return Some((None, format!("{o}/{n}")));
                 }
             }
         }
-        return Some(t.to_string());
+        return Some((Some((at, at + raw.len())), t.to_string()));
     }
     None
+}
+
+/// `cmd` with the repo word it names (an `owner/repo`) written as worker
+/// `w`'s own `[[repo]]` name, which is all a worker takes.
+fn named_for(views: &[View], w: &WorkerEntry, word: &str, rest: &str, cmd: &str) -> String {
+    let Some((Some((a, b)), repo)) = repo_token(word, rest) else {
+        return cmd.to_string();
+    };
+    let Some(name) = views
+        .iter()
+        .find(|v| v.worker.name == w.name)
+        .and_then(|v| v.repo_name(&repo))
+        .filter(|n| *n != repo)
+    else {
+        return cmd.to_string();
+    };
+    format!("{word} {}{name}{}", &rest[..a], &rest[b..])
 }
 
 enum Pick {
@@ -628,13 +685,16 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
     };
     match route_of(word)? {
         Route::Repo => {
-            if word == "/test" && test_on_hub(shared, rest) {
+            if word == "/test" && test_on_hub(shared, rest).is_some() {
                 return None;
             }
             let views = views(shared);
             let repo = repo_word(word, rest);
             match pick_for_repo(&views, word, repo.as_deref(), rest.is_empty()) {
-                Pick::Worker(w) => Some(forward(shared, &w, request(Kind::Message, chat, cmd))),
+                Pick::Worker(w) => {
+                    let text = named_for(&views, &w, word, rest, cmd);
+                    Some(forward(shared, &w, request(Kind::Message, chat, &text)))
+                }
                 Pick::Picker(note) => {
                     Some(vec![picker(shared, chat, word, &views, note.as_deref())])
                 }
@@ -645,8 +705,15 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
             let mut toks = rest.splitn(2, char::is_whitespace);
             let tok = toks.next().unwrap_or("").trim();
             if tok.is_empty() {
-                // The hub's own usage line.
-                return None;
+                // `/task` and `/diff`: the hub's own usage line.
+                if matches!(word, "/task" | "/diff") {
+                    return None;
+                }
+                let more = if word == "/steer" { " <message>" } else { "" };
+                return Some(vec![plain(
+                    chat,
+                    format!("Usage: {word} <task-key>{more} (or <worker>/<task-key>)"),
+                )]);
             }
             let after = toks.next().unwrap_or("").trim();
             match resolve_key(shared, tok) {
@@ -666,20 +733,30 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
 
 /// `/test <repo> #N` (or an issue URL) the hub labels itself: it knows that
 /// repo. The hub's own `/test` then builds the label Confirm card (or says
-/// why it cannot, such as issue labels off).
-pub fn test_on_hub(shared: &Shared, rest: &str) -> bool {
+/// why it cannot, such as issue labels off). `Some`: the line the hub runs,
+/// with a repo named by its `owner/repo` written as the hub's own name.
+pub fn test_on_hub(shared: &Shared, rest: &str) -> Option<String> {
     let toks: Vec<&str> = rest.split_whitespace().collect();
     let cfg = shared.config.read().unwrap().clone();
     let is_ref = |t: &str| t.starts_with('#') || t.contains("github.com/");
-    let known = |name: &str| cfg.repo_by_name(name).is_some_and(|r| r.enabled);
+    let by_slug = |slug: &str| {
+        cfg.effective_repos()
+            .into_iter()
+            .find(|r| r.enabled && !r.github.is_empty() && r.github.eq_ignore_ascii_case(slug))
+            .map(|r| r.name)
+    };
     match toks.as_slice() {
-        [url] if url.contains("github.com/") => repo_word("/test", url).is_some_and(|slug| {
-            cfg.effective_repos()
-                .iter()
-                .any(|r| r.enabled && r.github.eq_ignore_ascii_case(&slug))
-        }),
-        [repo, r] => is_ref(r) && known(repo),
-        _ => false,
+        [url] if url.contains("github.com/") => repo_word("/test", url)
+            .and_then(|slug| by_slug(&slug))
+            .map(|_| rest.to_string()),
+        [repo, r] if is_ref(r) => {
+            if cfg.repo_by_name(repo).is_some_and(|x| x.enabled) {
+                Some(rest.to_string())
+            } else {
+                by_slug(repo).map(|name| format!("{name} {r}"))
+            }
+        }
+        _ => None,
     }
 }
 

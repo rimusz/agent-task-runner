@@ -311,8 +311,8 @@ fn route_to_worker(
             let rest = cmd
                 .split_once(char::is_whitespace)
                 .map_or("", |(_, r)| r.trim());
-            if crate::hub_chat::test_on_hub(shared, rest) {
-                return Some(vec![handle_command(shared, chat, &cmd)]);
+            if let Some(line) = crate::hub_chat::test_on_hub(shared, rest) {
+                return Some(vec![handle_command(shared, chat, &format!("/test {line}"))]);
             }
         }
         return crate::hub_chat::route_command(shared, chat, &cmd);

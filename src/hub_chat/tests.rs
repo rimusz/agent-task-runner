@@ -687,6 +687,7 @@ cli = "/bin/true"
     }
     for t in [
         "/test app #12",
+        "/test example/app-repo #12",
         "/test https://github.com/example/app-repo/issues/12",
     ] {
         let out = say(&m.hub, &tg_msg(t)).remove(0);
@@ -897,4 +898,75 @@ fn the_key_goes_only_to_a_plain_base_url() {
     assert!(!safe_url("https://user@m1.example.com"));
     assert!(!safe_url("http://other.example.com"));
     assert!(!safe_url("https://m1.example.com?x=1"));
+}
+
+#[test]
+fn a_repo_named_by_its_github_slug_reaches_the_worker_by_its_name() {
+    let m = mesh();
+    let outs = say(&m.hub, &tg_msg("/add example/app-repo fix the flaky test"));
+    assert!(outs[0].text.contains("workspace: repo app"), "{outs:?}");
+    assert!(outs[0].text.contains("fix the flaky test"), "{outs:?}");
+    assert!(!outs[0].text.contains("example/app-repo fix"), "{outs:?}");
+    let outs = say(
+        &m.hub,
+        &tg_msg("/add --provider claude example/app-repo\nline one\nline two"),
+    );
+    assert!(outs[0].text.contains("workspace: repo app"), "{outs:?}");
+    let outs = say(&m.hub, &tg_msg("/code Example/App-Repo fix the flaky test"));
+    assert!(!outs[0].text.contains("Name a repo first"), "{outs:?}");
+    assert!(outs[0].text.contains("Repo: <b>app</b>"), "{outs:?}");
+    let outs = say(&m.hub, &tg_msg("/test example/app-repo #5"));
+    assert!(!outs[0].text.contains("Name a repo first"), "{outs:?}");
+    assert!(outs[0].text.contains("hub proof"), "{outs:?}");
+    // A bare key command gets its usage, not "runs no tasks".
+    let outs = say(&m.hub, &tg_msg("/retry"));
+    assert!(outs[0].text.starts_with("Usage: /retry"), "{outs:?}");
+    assert!(m.worker.db.list_tasks().unwrap().is_empty());
+}
+
+#[test]
+fn only_the_repo_word_is_rewritten() {
+    let v = View {
+        worker: WorkerEntry {
+            name: "m1".into(),
+            label: "atr:m1".into(),
+            status_url: String::new(),
+            local: false,
+            capabilities: vec![],
+            proof: true,
+            daytime_only: false,
+            window: None,
+            window_raw: String::new(),
+            runner_lock: false,
+            enabled: true,
+            drain: false,
+            hold: false,
+            aliases: vec![],
+            timezone: String::new(),
+            weekends: true,
+        },
+        status: Some(json!({"repos": [{"name": "app", "github": "example/app-repo"}]})),
+        error: String::new(),
+        misses: 0,
+    };
+    let w = v.worker.clone();
+    let views = [v];
+    let go = |cmd: &str| {
+        let (word, rest) = cmd.split_once(' ').unwrap();
+        named_for(&views, &w, word, rest, cmd)
+    };
+    assert_eq!(
+        go("/add example/app-repo fix example/app-repo docs"),
+        "/add app fix example/app-repo docs"
+    );
+    assert_eq!(
+        go("/add --model x example/app-repo a\nb"),
+        "/add --model x app a\nb"
+    );
+    assert_eq!(go("/add app fix"), "/add app fix");
+    assert_eq!(
+        go("/test https://github.com/example/app-repo/issues/5"),
+        "/test https://github.com/example/app-repo/issues/5"
+    );
+    assert_eq!(go("/add other/repo fix"), "/add other/repo fix");
 }
