@@ -927,6 +927,9 @@ pub(super) async fn run_claimed_with_proof_timings(
             .swarm
             .register_run(&shared.db, &key, &repo, &wt, run_id, &provider);
     }
+    // An iOS proof lane: note which simulators were up before it, so the
+    // idle shutdown only takes down what this lane boots (`simidle`).
+    let sim_lane = crate::simidle::lane_begin(&shared, &cfg, &task).await;
     let result = runner::run_cli_with_options(
         &shared.db,
         &cfg,
@@ -959,6 +962,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         },
     )
     .await;
+    crate::simidle::lane_end(&shared, sim_lane).await;
 
     if shared.db.run_outcome(run_id)?.as_deref() == Some("restarted") {
         // `atr serve` is stopping. It ended this run and queued the task

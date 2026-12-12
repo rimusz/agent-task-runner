@@ -1,3 +1,4 @@
+use super::defaults::default_simulator_idle_shutdown_minutes;
 use super::*;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1806,7 +1807,7 @@ impl Default for RawScratch {
 
 /// `[proof]`: an app repo whose proof lanes get the loop-flow scope and a
 /// standing approval note. Empty = no repo is such an app repo.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RawProof {
     /// Repo names (the last part of a path or GitHub slug, any case).
     #[serde(default)]
@@ -1819,6 +1820,21 @@ pub struct RawProof {
     /// built-in example.
     #[serde(default)]
     pub scope_file: String,
+    /// Minutes with no iOS lane running or queued after which atr shuts
+    /// down the iOS simulators it booted itself (`simidle`). `0` = never.
+    #[serde(default = "default_simulator_idle_shutdown_minutes")]
+    pub simulator_idle_shutdown_minutes: u64,
+}
+
+impl Default for RawProof {
+    fn default() -> Self {
+        Self {
+            app_repos: Vec::new(),
+            standing_approval: String::new(),
+            scope_file: String::new(),
+            simulator_idle_shutdown_minutes: default_simulator_idle_shutdown_minutes(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
