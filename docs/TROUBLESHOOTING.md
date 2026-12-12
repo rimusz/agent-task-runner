@@ -531,6 +531,13 @@ owner's env var, ok/warn/fail and days left without printing values.
   set ([hub-and-workers.md](hub-and-workers.md#task-commands-through-the-hub)),
   and chat with the assistant, its commands and `/watch` to the assistant's
   worker ([hub-and-workers.md](hub-and-workers.md#the-assistant-through-the-hub)).
+- After `atr service move-bot hub`, task commands, chat and `/watch` answer
+  `… Set [hub] command_token_file on the hub and [hub_report]
+  command_token_file on worker <name> …`, and `atr doctor` warns `chat bot
+  key`: the hub's bot hands those to the workers with one key, which the
+  move does not write. Name one key file in both settings
+  ([runbook](runbooks/HUB-MIGRATION.md#move-the-chat-bot-to-the-hub-service)).
+  `/workers`, `/drain`, `/hosts` and the alert cards work without it.
 - Chat from the hub's bot answers `no worker that can run the assistant is
   reachable`, `the assistant runs on worker <name> ([hub] assistant_worker):
   … not reachable`, or `Assistant is off. … (assistant on worker <name>)`:

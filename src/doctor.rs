@@ -2556,12 +2556,16 @@ fn services_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
 }
 
 /// Where the chat bot runs on a host with a hub service (#447): one bot
-/// token on in both `config.toml` and `hub.toml` fails. Silent without a
-/// `hub.toml`.
+/// token on in both `config.toml` and `hub.toml` fails; a bot in the hub
+/// service without the key it hands work to the workers with warns. Silent
+/// without a `hub.toml`.
 fn chat_bot_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
     if let Some((ok, detail, hint)) = crate::bot_move::doctor_line(pair) {
         let status = if ok { Status::Ok } else { Status::Fail };
         push(checks, "chat bot", status, detail, hint);
+    }
+    if let Some((detail, hint)) = crate::bot_move::key_line(pair) {
+        push(checks, "chat bot key", Status::Warn, detail, Some(hint));
     }
 }
 
@@ -3873,8 +3877,11 @@ mod tests {
         };
         hub(true);
         let c = line(&pair);
-        assert_eq!(c.len(), 1);
+        assert_eq!(c.len(), 2, "{c:?}");
         assert_eq!(c[0].name, "chat bot");
+        // The bot is on in hub.toml, which has no key for the workers.
+        assert_eq!(c[1].name, "chat bot key");
+        assert_eq!(c[1].status, Status::Warn);
         assert_eq!(c[0].status, Status::Fail);
         assert!(
             c[0].detail

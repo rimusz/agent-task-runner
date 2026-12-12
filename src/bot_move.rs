@@ -164,6 +164,63 @@ pub fn doctor_line(pair: &Pair) -> Option<(bool, String, Option<String>)> {
     ))
 }
 
+/// The `atr doctor` warning about the key a bot in the hub service needs
+/// (#447 part 5): `(detail, hint)` when a bot is on in `hub.toml` and the
+/// hub cannot hand task commands, chat with the assistant and `/watch` to
+/// the worker on this host: no `[hub] command_token_file`, an unreadable
+/// key, no `[hub_report] command_token_file` on a worker that reports to the
+/// hub, or two different keys. `None` otherwise. A worker on another host
+/// is not seen from here; the hub's bot names it in its reply. Never shows
+/// a key.
+pub fn key_line(pair: &Pair) -> Option<(String, String)> {
+    if !pair.hub_cfg.is_file() || !pair.worker_cfg.is_file() {
+        return None;
+    }
+    let w = load_config(&pair.worker_cfg).ok()?;
+    let h = load_config(&pair.hub_cfg).ok()?;
+    if !BOTS.iter().any(|b| on(&h, *b)) {
+        return None;
+    }
+    let (wn, hn) = (file_name(&pair.worker_cfg), file_name(&pair.hub_cfg));
+    let what = "task commands, chat with the assistant and /watch from the hub's bot";
+    let unreadable = |file: &str, table: &str, p: &Path| {
+        format!(
+            "{table} command_token_file in {file} ({}) is missing or empty: {what} are not sent",
+            p.display()
+        )
+    };
+    let detail = match h.hub.command_token_file.as_deref() {
+        None => format!(
+            "the bot runs in the hub service, but {hn} has no [hub] command_token_file: {what} are not sent to any worker"
+        ),
+        Some(hp) => {
+            let Some(hub_key) = crate::hub_command::read_key(hp) else {
+                return Some((unreadable(&hn, "[hub]", hp), key_hint()));
+            };
+            if w.hub_report.hub_url.trim().is_empty() {
+                return None;
+            }
+            match w.hub_report.command_token_file.as_deref() {
+                None => format!(
+                    "the worker service ({wn}) has no [hub_report] command_token_file: it refuses {what}"
+                ),
+                Some(wp) => match crate::hub_command::read_key(wp) {
+                    None => unreadable(&wn, "[hub_report]", wp),
+                    Some(k) if k != hub_key => format!(
+                        "[hub] command_token_file in {hn} and [hub_report] command_token_file in {wn} hold different keys: the worker refuses {what}"
+                    ),
+                    Some(_) => return None,
+                },
+            }
+        }
+    };
+    Some((detail, key_hint()))
+}
+
+fn key_hint() -> String {
+    "name one key file (`openssl rand -hex 32`, mode 600) in `[hub] command_token_file` in hub.toml and `[hub_report] command_token_file` in each worker's config.toml, then SIGHUP or restart both; see docs/hub-and-workers.md#task-commands-through-the-hub".into()
+}
+
 /// What [`move_bot`] will write. Nothing is changed until it is applied.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -704,6 +761,12 @@ pub fn move_bot(
         ));
     }
     say(&format!("backup: {}   undo: {back}", dir.display()));
+    // Not a failed move: hub commands and alerts work without the key.
+    if to == Kind::Hub {
+        if let Some((detail, hint)) = key_line(pair) {
+            say(&format!("note: {detail}. To fix: {hint}"));
+        }
+    }
     Ok(Outcome { warned })
 }
 
