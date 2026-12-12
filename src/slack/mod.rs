@@ -582,6 +582,35 @@ pub fn deliver_assistant_result(
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let outs = crate::telegram::assistant_reply_for_slack(shared, channel, key, run_id, outcome);
     let thread = thread_from_assistant_key(key);
+    // #447 part 3: the bot runs in the hub service: the answer (and its
+    // Confirm buttons) rides on this worker's reports to the hub.
+    let full = shared.config.read().unwrap().clone();
+    let to = format!("sl:{}", output_spec(channel, thread.as_deref()));
+    if crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
+        let worker = full.hub_report.worker.trim().to_string();
+        for (i, o) in outs.iter().enumerate() {
+            let mut text = o.text.clone();
+            if i == 0 && outcome == "success" && !worker.is_empty() {
+                text.push_str(&format!("\n_on worker {worker}_"));
+            }
+            if !crate::hub_report::leave_chat_to_hub(
+                shared,
+                &full,
+                key,
+                &to,
+                &text,
+                o.markup.as_ref(),
+            ) {
+                tracing::warn!(task = %key, "slack: assistant answer for the hub not held");
+            }
+        }
+        crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+        let (line, _queued) = crate::telegram::run_diag_followup(shared, key, run_id, outcome);
+        if let Some(line) = line {
+            let _ = crate::hub_report::leave_chat_to_hub(shared, &full, "", &to, &line, None);
+        }
+        return;
+    }
     if let Some(token) = bot_token(&cfg) {
         for o in &outs {
             let slack_out = in_thread(format::outgoing_to_slack(o, channel, None, &refs), &thread);

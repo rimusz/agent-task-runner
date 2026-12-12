@@ -1,6 +1,6 @@
 //! The bot in the hub service (role `hub`, #447): hub commands run there,
-//! anything that needs a task runner gets a plain answer instead of a task
-//! that would wait for ever in a process that runs none.
+//! task commands and the assistant go to a worker, and nothing that needs a
+//! task runner is queued in a process that runs none.
 
 use super::*;
 use crate::app::Role;
@@ -71,9 +71,18 @@ fn what_needs_a_task_runner() {
 #[test]
 fn a_hub_bot_answers_task_commands_and_chat_without_queuing_anything() {
     let hub = shared_as(Role::Hub, HUB);
-    for t in ["hello", "@claude hi", "/watch on", "/new"] {
-        assert_eq!(say(&hub, t), HUB_RUNS_NO_TASKS, "{t}");
+    // Chat and the assistant's commands go to a worker (#447 part 3); none
+    // answers here, so nothing is sent and nothing queued.
+    for t in ["hello", "@claude hi", "/new"] {
+        let out = say(&hub, t);
+        assert!(out.contains("your message was not sent"), "{t}: {out}");
+        assert_ne!(out, HUB_RUNS_NO_TASKS, "{t}");
     }
+    let out = say(&hub, "/watch on");
+    assert!(
+        out.contains("worker m1") && out.contains("worker mini"),
+        "{out}"
+    );
     // Task commands go to a worker (#447 part 2); none answers here.
     for t in ["/add fix the flaky test", "/code app fix it"] {
         let out = say(&hub, t);
@@ -85,7 +94,11 @@ fn a_hub_bot_answers_task_commands_and_chat_without_queuing_anything() {
     );
     // Slack goes through the same core.
     let outs = handle_slack_message(&hub, "D123", None, "U1", "fix the build").unwrap();
-    assert_eq!(outs[0].text, HUB_RUNS_NO_TASKS);
+    assert!(
+        outs[0].text.contains("your message was not sent"),
+        "{}",
+        outs[0].text
+    );
     assert!(hub.db.list_tasks().unwrap().is_empty());
 }
 

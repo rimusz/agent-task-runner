@@ -728,8 +728,36 @@ pub(crate) fn send_task_reply(
         o.task_key = Some(task_ref.to_string()).filter(|k| !k.is_empty());
         send_outgoing(shared, &cfg.telegram, o);
     } else if let Some(spec) = to.strip_prefix("sl:") {
-        crate::slack::deliver_task_reply(cfg, spec, text);
+        match markup {
+            // #447 part 3: an assistant's Confirm or a watch card from a
+            // worker: Block Kit buttons the hub keeps for that worker.
+            Some(m) => send_slack_with_buttons(cfg, spec, text, m),
+            None => crate::slack::deliver_task_reply(cfg, spec, text),
+        }
     }
+}
+
+/// Post `text` with `markup`'s buttons to a Slack DM or thread (`spec`:
+/// `<channel>[/<thread>]`) with this process's Slack bot token.
+fn send_slack_with_buttons(cfg: &Config, spec: &str, text: &str, markup: Value) {
+    let Some(token) = crate::slack::bot_token(&cfg.slack) else {
+        return;
+    };
+    let (channel, thread) = match spec.split_once('/') {
+        Some((c, t)) => (c, Some(t.to_string())),
+        None => (spec, None),
+    };
+    let o = outgoing(
+        crate::slack::slack_chat_id(channel),
+        text.to_string(),
+        Some(markup),
+        None,
+    );
+    let secrets = crate::slack::secrets_for(&cfg.slack);
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let mut so = crate::slack::format::outgoing_to_slack(&o, channel, None, &refs);
+    so.thread_ts = thread;
+    crate::slack::client::send_outgoing(&cfg.slack, &token, &so);
 }
 
 /// A held task reply sent by this worker after all (#447 part 2): no

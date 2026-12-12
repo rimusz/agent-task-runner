@@ -16,6 +16,10 @@
 //! (#447 part 2) goes the same way when the hub says `chat_replies` for that
 //! front end; one the worker must send itself keeps its row until it went
 //! out (a worker without a bot token waits for the hub), for a day at most.
+//! #447 part 3: the assistant's answers, watch cards, reminders and item
+//! questions of a worker whose chat comes through the hub go the same way
+//! ([`leave_chat_to_hub`]); a report that carries the hub's key keeps all
+//! their buttons, one without keeps only a task card's own.
 
 use super::*;
 
@@ -211,11 +215,37 @@ pub fn leave_reply_to_hub(
     if task.shadow || text.trim().is_empty() || !hub_sends_replies(cfg, &shared.db, to) {
         return false;
     }
+    hold_reply(shared, &task.key, to, text, markup)
+}
+
+/// Leave a message of the assistant, watch, items or automations for `to`
+/// (`tg:<chat>` or `sl:<channel>[/<thread>]`) to the hub's bot (#447 part
+/// 3), as [`leave_reply_to_hub`] does for a task's reply. `key`: the
+/// assistant session the message answers (the hub then clears its
+/// "thinking" message), or empty for a message that answers no session (a
+/// watch card, a reminder, an item's question): the hub binds it to no
+/// task. True: it is held and rides on the next reports; false: send it the
+/// usual way.
+pub fn leave_chat_to_hub(
+    shared: &Shared,
+    cfg: &Config,
+    key: &str,
+    to: &str,
+    text: &str,
+    markup: Option<&Value>,
+) -> bool {
+    if text.trim().is_empty() || !hub_sends_replies(cfg, &shared.db, to) {
+        return false;
+    }
+    hold_reply(shared, key, to, text, markup)
+}
+
+fn hold_reply(shared: &Shared, key: &str, to: &str, text: &str, markup: Option<&Value>) -> bool {
     let markup = markup
         .filter(|m| serde_json::to_string(m).is_ok_and(|t| t.len() <= MAX_MARKUP_BYTES))
         .cloned();
     let at = crate::db::now_rfc3339();
-    let task_key = clip(&task.key);
+    let task_key = clip(key);
     let alert = ChatAlert {
         // Two replies of one task can be held in the same millisecond (the
         // answer, then the report-back line): each gets its own id.
@@ -233,23 +263,25 @@ pub fn leave_reply_to_hub(
         .and_then(|t| shared.db.meta_set(&format!("{HELD}{}", held.alert.id), &t));
     match stored {
         Ok(()) => {
-            tracing::info!(task = %task.key, "task reply left to the hub's chat bot");
+            tracing::info!(task = %key, "chat reply left to the hub's chat bot");
             true
         }
         Err(e) => {
-            tracing::warn!(task = %task.key, "task reply for the hub not held, sending it from here: {e:#}");
+            tracing::warn!(task = %key, "chat reply for the hub not held, sending it from here: {e:#}");
             false
         }
     }
 }
 
-/// What makes a held reply's id its own: a hash of where it goes and what it
-/// says, and a counter for two identical ones.
+/// What makes a held reply's id its own: a counter first (zero-padded, so
+/// the parts of one long answer held in the same millisecond keep their
+/// order on both sides, which sort by id), then a hash of where it goes and
+/// what it says.
 fn reply_suffix(to: &str, text: &str) -> String {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = crate::util::sha256_hex(format!("{to}\n{text}").as_bytes());
-    format!("{}{n}", &h[..8])
+    format!("{n:012}{}", &h[..8])
 }
 
 /// A task's alert card the usual way, or left to the hub's chat bot when it
@@ -433,6 +465,7 @@ pub(super) fn take_alerts(
     db: &crate::db::Db,
     worker: &crate::hub_config::WorkerEntry,
     alerts: &[ChatAlert],
+    keyed: bool,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let (mut stored, mut refused) = (Vec::new(), Vec::new());
     for a in alerts.iter().take(MAX_PER_REPORT * 4) {
@@ -474,7 +507,16 @@ pub(super) fn take_alerts(
                 .as_ref()
                 .filter(|_| !a.reply_to.is_empty())
                 .filter(|m| serde_json::to_string(m).is_ok_and(|t| t.len() <= MAX_MARKUP_BYTES))
-                .and_then(|m| task_buttons_only(m, &clean(&a.task))),
+                .and_then(|m| {
+                    // A task's reply keeps its task card's buttons either
+                    // way (#447 part 2); a chat message only with the key.
+                    let chat = a.task.is_empty() || crate::telegram::is_assistant_key(&a.task);
+                    if keyed && chat {
+                        chat_buttons_only(m)
+                    } else {
+                        task_buttons_only(m, &clean(&a.task))
+                    }
+                }),
         };
         db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
         stored.push(answer);
@@ -489,6 +531,18 @@ pub(super) fn take_alerts(
 /// a kept button is sent to the worker with the hub's key. `None` when no
 /// button is left.
 pub(super) fn task_buttons_only(markup: &Value, task: &str) -> Option<Value> {
+    buttons_where(markup, |d| crate::telegram::task_button_ok(d, task))
+}
+
+/// The buttons of a reply that came in a report with the hub's key (#447
+/// part 3): every button with callback data (the hub keeps it, so a tap
+/// goes back to that worker with the key: an assistant's Confirm, watch's
+/// Retry, an item's quick reply) and https links. `None` when none is left.
+pub(super) fn chat_buttons_only(markup: &Value) -> Option<Value> {
+    buttons_where(markup, |d| !d.is_empty() && d.len() <= 64)
+}
+
+fn buttons_where(markup: &Value, data_ok: impl Fn(&str) -> bool) -> Option<Value> {
     let rows = markup.get("inline_keyboard")?.as_array()?;
     let keep: Vec<Value> = rows
         .iter()
@@ -500,7 +554,7 @@ pub(super) fn task_buttons_only(markup: &Value, task: &str) -> Option<Value> {
                     let cb = b.get("callback_data").and_then(Value::as_str);
                     let url = b.get("url").and_then(Value::as_str);
                     let ok = match (cb, url) {
-                        (Some(d), None) => crate::telegram::task_button_ok(d, task),
+                        (Some(d), None) => data_ok(d),
                         (None, Some(u)) => {
                             u.starts_with("https://") && !u.contains(['"', '<', '>', ' '])
                         }
@@ -583,15 +637,31 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
                     .markup
                     .as_ref()
                     .map(|m| crate::hub_chat::keep_markup(db, worker, m));
+                // #447 part 3: an assistant answer takes the place of the
+                // "thinking" message this bot sent for it, and neither it nor
+                // a watch card, reminder or item question is a task: no
+                // binding, so a reply to it is chat for the assistant.
+                let assistant = crate::telegram::is_assistant_key(&a.task);
+                if assistant {
+                    if let Some(chat) = a.reply_to.strip_prefix("tg:").and_then(|c| c.parse().ok())
+                    {
+                        crate::telegram::end_hub_interim(shared, &cfg.telegram, chat);
+                    }
+                }
+                let task_ref = if a.task.is_empty() || assistant {
+                    String::new()
+                } else {
+                    format!("{worker}/{}", a.task)
+                };
                 crate::telegram::send_task_reply(
                     shared,
                     cfg,
                     &a.reply_to,
                     &a.text,
                     markup,
-                    &format!("{worker}/{}", a.task),
+                    &task_ref,
                 );
-                tracing::info!(worker = %worker, task = %a.task, "hub: worker task reply sent to chat");
+                tracing::info!(worker = %worker, task = %a.task, "hub: worker chat reply sent to chat");
             }
             let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());
         }

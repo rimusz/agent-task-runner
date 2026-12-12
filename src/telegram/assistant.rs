@@ -818,7 +818,100 @@ pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome
     });
 }
 
+/// Parts of one answer sent through the hub's bot at most; the rest is cut
+/// with a note (a report carries no file).
+const HUB_MAX_PARTS: usize = 8;
+/// Markdown bytes of one part (its HTML stays under the hub's 3500 bytes).
+const HUB_PART_BYTES: usize = 2800;
+
+/// The footer of an answer sent through the hub's bot (#447 part 3): the
+/// provider, how long the run took, and the worker that ran it.
+fn hub_footer_html(shared: &Shared, cfg: &Config, run_id: i64) -> String {
+    let run = shared.db.run_by_id(run_id).ok().flatten();
+    let provider = run
+        .as_ref()
+        .map(|r| r.provider.clone())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "assistant".into());
+    let secs = run.as_ref().and_then(|r| {
+        let start = crate::rfc3339::parse(&r.started)?;
+        let end = r
+            .ended
+            .as_deref()
+            .and_then(crate::rfc3339::parse)
+            .unwrap_or_else(Timestamp::now);
+        Some(end.duration_since(start).as_secs().max(0))
+    });
+    let worker = cfg.hub_report.worker.trim();
+    let mut s = html_escape(&provider);
+    if let Some(n) = secs {
+        s.push_str(&format!(" · {n}s"));
+    }
+    if !worker.is_empty() {
+        s.push_str(&format!(" · on worker {}", html_escape(worker)));
+    }
+    format!("<i>{s}</i>")
+}
+
+/// #447 part 3: the chat's bot runs in the hub service, so this worker's
+/// answer rides on its reports to the hub (Markdown as Telegram HTML, long
+/// answers in parts, the buttons kept by the hub for this worker). False:
+/// the hub does not send this worker's replies; send them the usual way.
+fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -> bool {
+    let Some(chat) = chat_from_assistant_key(key) else {
+        return false;
+    };
+    let full = shared.config.read().unwrap().clone();
+    let to = format!("tg:{chat}");
+    if !crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
+        return false;
+    }
+    let put = |k: &str, text: &str, markup: Option<&Value>| {
+        if !crate::hub_report::leave_chat_to_hub(shared, &full, k, &to, text, markup) {
+            send_one(&full.telegram, chat, text, markup.cloned());
+        }
+    };
+    for (i, o) in assistant_reply(shared, key, run_id, outcome)
+        .into_iter()
+        .enumerate()
+    {
+        if i == 0 && outcome == "success" {
+            let body = sanitize_full(&o.text, &[]);
+            let mut parts = crate::telegram_health::split_markdown(&body, HUB_PART_BYTES);
+            if parts.len() > HUB_MAX_PARTS {
+                parts.truncate(HUB_MAX_PARTS);
+                if let Some(last) = parts.last_mut() {
+                    last.push_str("\n\n(cut: the answer was longer than a chat message can carry)");
+                }
+            }
+            let footer = hub_footer_html(shared, &full, run_id);
+            let n = parts.len();
+            for (j, part) in parts.into_iter().enumerate() {
+                let last = j + 1 == n;
+                let mut html = markdown_to_telegram_html(&part);
+                if last {
+                    html = format!("{html}\n{footer}");
+                }
+                let markup = if last { o.markup.as_ref() } else { None };
+                put(key, &format!("{HTML_MARK}{html}"), markup);
+            }
+        } else {
+            put(key, &o.text, o.markup.as_ref());
+        }
+    }
+    crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+    // `/diag` (#400): a line for the chat; a queued follow-up answers later.
+    let (line, _queued) = run_diag_followup(shared, key, run_id, outcome);
+    if let Some(line) = line {
+        put("", &sanitize(&line, &[]), None);
+    }
+    true
+}
+
 fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
+    if deliver_through_hub(shared, key, run_id, outcome) {
+        return;
+    }
     let cfg = shared.config.read().unwrap().telegram.clone();
     let footer = if let Some(chat) = chat_from_assistant_key(key) {
         // The scheduler drops the in-flight entry before delivering, so the
@@ -926,15 +1019,29 @@ pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &
             &channel,
             crate::slack::thread_from_assistant_key(key).as_deref(),
         );
-        crate::slack::deliver_task_reply(&cfg, &spec, &text);
+        // #447 part 3: through the hub's bot when it sends this worker's chat.
+        if !crate::hub_report::leave_chat_to_hub(
+            shared,
+            &cfg,
+            "",
+            &format!("sl:{spec}"),
+            &text,
+            None,
+        ) {
+            crate::slack::deliver_task_reply(&cfg, &spec, &text);
+        }
         return;
     }
     let Some(chat) = chat_from_assistant_key(key) else {
         return;
     };
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let full = shared.config.read().unwrap().clone();
+    let line = sanitize(&text, &[]);
+    if crate::hub_report::leave_chat_to_hub(shared, &full, "", &format!("tg:{chat}"), &line, None) {
+        return;
+    }
     with_thread(thread_from_assistant_key(key), || {
-        send_one(&cfg, chat, &sanitize(&text, &[]), None);
+        send_one(&full.telegram, chat, &line, None);
     });
 }
 

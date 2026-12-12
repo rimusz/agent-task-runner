@@ -37,7 +37,7 @@ mod tests;
 
 pub use alerts::{
     emit_task_alert, flush_chat_alerts, hub_sends_alerts, hub_sends_replies, hub_takes_alerts,
-    leave_alert_to_hub, leave_reply_to_hub, ChatAlert,
+    leave_alert_to_hub, leave_chat_to_hub, leave_reply_to_hub, ChatAlert,
 };
 
 /// `hub_notes` kind of a task a chat `/drain <worker> --cancel` asked that
@@ -1127,12 +1127,21 @@ fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
 
 /// POST one report. No redirects: a report goes to the configured hub only.
 pub fn post(url: &str, report: &Report) -> Result<Value> {
-    let resp = ureq::AgentBuilder::new()
+    post_keyed(url, report, None)
+}
+
+/// [`post`] with the worker's key as a bearer token (#447 part 3), so the
+/// hub keeps the buttons of the assistant's messages in it.
+pub fn post_keyed(url: &str, report: &Report, key: Option<&str>) -> Result<Value> {
+    let mut req = ureq::AgentBuilder::new()
         .timeout(SEND_TIMEOUT)
         .redirects(0)
         .build()
-        .post(url)
-        .send_json(report);
+        .post(url);
+    if let Some(k) = key {
+        req = req.set("Authorization", &format!("Bearer {k}"));
+    }
+    let resp = req.send_json(report);
     match resp {
         Ok(r) if r.status() == 200 => Ok(r.into_json().unwrap_or(Value::Null)),
         Ok(r) => bail!("POST {url}: HTTP {}", r.status()),
@@ -1145,9 +1154,43 @@ pub fn post(url: &str, report: &Report) -> Result<Value> {
     }
 }
 
+/// The key a report carries (#447 part 3): `[hub_report] command_token_file`,
+/// sent only to an `https://` or loopback `hub_url` (as chat `/drain` is).
+/// With it the hub keeps every button of the assistant's, watch's and items'
+/// messages the report carries; without it, only a task card's own.
+pub fn report_key(cfg: &Config) -> Option<String> {
+    let path = cfg.hub_report.command_token_file.as_deref()?;
+    if !crate::hub_command::safe_url(&cfg.hub_report.hub_url) {
+        return None;
+    }
+    crate::hub_command::read_key(path)
+}
+
+/// Hub side: whether a report's `Authorization` header holds this hub's
+/// `[hub] command_token_file` key. A wrong or missing key is no error: the
+/// report is taken as one without a key.
+pub fn report_keyed(cfg: &Config, authorization: Option<&str>) -> bool {
+    let Some(got) = authorization.and_then(crate::mcp::bearer_token) else {
+        return false;
+    };
+    let want = cfg
+        .hub
+        .command_token_file
+        .as_deref()
+        .and_then(crate::hub_command::read_key);
+    let ok = want.is_some_and(|w| crate::mcp::tokens_equal(&got, &w));
+    if !ok {
+        tracing::warn!("hub: a report came with a key that is not [hub] command_token_file; taken as one without a key");
+    }
+    ok
+}
+
 fn deliver(shared: &Shared, target: &Target, report: Report) -> Result<Value> {
     match target {
-        Target::Http { url, .. } => post(url, &report),
+        Target::Http { url, .. } => {
+            let key = report_key(&crate::util::read_or_recover(&shared.config));
+            post_keyed(url, &report, key.as_deref())
+        }
         Target::Local { .. } => {
             let reply = receive(shared, report);
             if reply.code == 200 {
@@ -1412,6 +1455,12 @@ fn refuse(code: u16, error: &str) -> Reply {
 /// task event (or is the worker's first report), ask the hub loop for an
 /// outcome pass now. Nothing in the report decides a lane.
 pub fn receive(shared: &Shared, report: Report) -> Reply {
+    receive_keyed(shared, report, false)
+}
+
+/// [`receive`]; `keyed`: the report came with the hub's key
+/// ([`report_keyed`]), so the buttons of its chat messages are kept.
+pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.hub.enabled {
         return refuse(404, "this atr is not a hub ([hub] enabled is off)");
@@ -1495,14 +1544,20 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     // #447: task alert cards for this hub's chat bot, stored before the
     // answer like the needs_attention above, then handed to the bot.
     let takes_alerts = alerts::hub_takes_alerts(shared, &cfg);
-    let (alerts_stored, alerts_refused) =
-        match alerts::take_alerts(takes_alerts, &cfg, &shared.db, worker, &report.alerts) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(worker = %worker.name, "hub: task alert outbox not stored: {e:#}");
-                return refuse(500, "the hub could not store the report");
-            }
-        };
+    let (alerts_stored, alerts_refused) = match alerts::take_alerts(
+        takes_alerts,
+        &cfg,
+        &shared.db,
+        worker,
+        &report.alerts,
+        keyed,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(worker = %worker.name, "hub: task alert outbox not stored: {e:#}");
+            return refuse(500, "the hub could not store the report");
+        }
+    };
     // The hub loop hands stored cards to the bot on its next pass; the push
     // makes that pass now. Not here: a send must not hold up the answer.
     let poll = !events.is_empty() || report.boot || !alerts_stored.is_empty();

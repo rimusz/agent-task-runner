@@ -566,7 +566,7 @@ pub(super) fn cancel_unqueued_item(shared: &Shared, item: Option<i64>, key: &str
 /// its own thread, so a slow or broken Telegram/Slack never holds the
 /// caller (a task event on the scheduler's path). An item with no origin is
 /// not sent anywhere.
-pub(crate) fn ask_owner(cfg: &Config, it: &Item) {
+pub(crate) fn ask_owner(shared: &Shared, cfg: &Config, it: &Item) {
     let Some(target) = super::watch::Target::decode(&it.origin) else {
         return;
     };
@@ -575,6 +575,17 @@ pub(crate) fn ask_owner(cfg: &Config, it: &Item) {
         text.push_str(&format!("\n/item {} · /done {}", it.id, it.id));
     }
     let markup = quick_reply_markup(it);
+    // #447 part 3: this worker's chat comes through the hub's bot.
+    if crate::hub_report::leave_chat_to_hub(
+        shared,
+        cfg,
+        "",
+        &target.encode(),
+        &text,
+        markup.as_ref(),
+    ) {
+        return;
+    }
     #[cfg(test)]
     {
         let _ = cfg;

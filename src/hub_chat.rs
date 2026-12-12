@@ -17,6 +17,9 @@
 //! repo (lightest first, never a drained or held one); a key command goes to
 //! the worker the key came from (`<worker>/<key>`, a card or reply the hub
 //! sent for it, or the workers' `/status`). The key is never logged or shown.
+//!
+//! Part 3: chat with the assistant and its commands go the same way, as kind
+//! `chat`, to the worker that runs the assistant ([`assistant`]).
 
 use crate::app::Shared;
 use crate::hub_config::WorkerEntry;
@@ -45,6 +48,9 @@ const KEEP_CB_SECS: i64 = 7 * 86_400;
 const KEEP_TASK_SECS: i64 = 30 * 86_400;
 /// Longest text a request carries.
 const MAX_TEXT: usize = 4096;
+/// How [`send`] says a worker did not take the connection (nothing reached
+/// it); the assistant then tries another worker.
+const UNREACHABLE: &str = "is not reachable at";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,6 +61,10 @@ pub enum Kind {
     Callback,
     /// A reply to a task message: `text` goes to task `key`.
     Reply,
+    /// #447 part 3: chat with the assistant (plain text, `@provider …`) or
+    /// one of its commands ([`assistant_word`]), for the worker that runs
+    /// the assistant. An older worker refuses it (400).
+    Chat,
 }
 
 /// Where a Slack message came from, so the worker answers in Slack's form
@@ -164,6 +174,22 @@ pub fn route_of(word: &str) -> Option<Route> {
         }
         _ => None,
     }
+}
+
+/// #447 part 3: a command word (with its slash) that belongs to the
+/// assistant, so a bot in the hub service hands it to the worker that runs
+/// the assistant: `/new`, `/model`, `/task_model`, `/assistant`, `/watch`,
+/// the agent's commands but `/label` (a hub intake label), and the items,
+/// automations, skills and suggestions commands. `/help` stays on the hub.
+pub fn assistant_word(word: &str) -> bool {
+    use crate::telegram::command_table::{lookup, Group};
+    lookup(word).is_some_and(|c| match c.group {
+        Group::Chat => c.name != "help",
+        Group::Watch => c.name == "watch",
+        Group::Agent => c.name != "label",
+        Group::Items | Group::Automations | Group::Skills | Group::Suggestions => true,
+        Group::Work | Group::Control => false,
+    })
 }
 
 /// This process's bot hands task commands to the workers: it runs the hub
@@ -859,42 +885,50 @@ pub fn worker_base(status_url: &str) -> String {
 /// Hub side: POST `req` to `w` and turn its answer into the hub bot's
 /// messages. Every failure says so, and whether anything changed.
 pub fn forward(shared: &Shared, w: &WorkerEntry, req: Request) -> Vec<Outgoing> {
-    let chat = req.chat;
     match send(shared, w, &req) {
-        Ok(outs) => outs
-            .into_iter()
-            .map(|o| {
-                let markup = o
-                    .markup
-                    .as_ref()
-                    .map(|m| keep_markup(&shared.db, &w.name, m));
-                let task_key = o.task_key.as_deref().map(|k| {
-                    note_task(&shared.db, &w.name, k);
-                    format!("{}/{k}", w.name)
-                });
-                let text = match &o.document {
-                    Some(d) => send_doc(shared, &req, &w.name, d),
-                    None => o.text,
-                };
-                Outgoing {
-                    chat_id: chat,
-                    text,
-                    markup,
-                    edit_message_id: o.edit_message_id,
-                    callback_toast: o.callback_toast,
-                    task_key,
-                    thread_id: None,
-                }
-            })
-            .collect(),
-        Err(why) => {
-            let mut o = plain(chat, why);
-            if req.kind == Kind::Callback {
-                o.callback_toast = Some("Not sent".into());
-            }
-            vec![o]
-        }
+        Ok(outs) => answer(shared, w, &req, outs),
+        Err(why) => failed(&req, why),
     }
+}
+
+/// The hub bot's messages for worker `w`'s answer to `req`: its buttons kept
+/// for `w`, its task keys noted as `<worker>/<key>`, its files sent.
+fn answer(shared: &Shared, w: &WorkerEntry, req: &Request, outs: Vec<Out>) -> Vec<Outgoing> {
+    let chat = req.chat;
+    outs.into_iter()
+        .map(|o| {
+            let markup = o
+                .markup
+                .as_ref()
+                .map(|m| keep_markup(&shared.db, &w.name, m));
+            let task_key = o.task_key.as_deref().map(|k| {
+                note_task(&shared.db, &w.name, k);
+                format!("{}/{k}", w.name)
+            });
+            let text = match &o.document {
+                Some(d) => send_doc(shared, req, &w.name, d),
+                None => o.text,
+            };
+            Outgoing {
+                chat_id: chat,
+                text,
+                markup,
+                edit_message_id: o.edit_message_id,
+                callback_toast: o.callback_toast,
+                task_key,
+                thread_id: None,
+            }
+        })
+        .collect()
+}
+
+/// A request that was not done: the reason, and a toast for a button.
+fn failed(req: &Request, why: String) -> Vec<Outgoing> {
+    let mut o = plain(req.chat, why);
+    if req.kind == Kind::Callback {
+        o.callback_toast = Some("Not sent".into());
+    }
+    vec![o]
 }
 
 /// Send a worker's file with the hub's own bot (Telegram), or, in Slack, as
@@ -933,7 +967,7 @@ fn what(req: &Request) -> &'static str {
             " Nothing was queued."
         }
         Kind::Message => " Nothing was sent.",
-        Kind::Reply => " Your message was not sent.",
+        Kind::Reply | Kind::Chat => " Your message was not sent.",
         Kind::Callback => " Nothing changed.",
     }
 }
@@ -983,13 +1017,19 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
                 401 => format!("worker {name} refused the key: its [hub_report] command_token_file must hold the same key as [hub] command_token_file on the hub.{unchanged}"),
                 403 => format!("worker {name} refused it: {why}.{unchanged}"),
                 404 => format!("worker {name} has no {ROUTE} (an older atr). Upgrade it.{unchanged}"),
+                // #447 part 3: a worker older than chat through the hub.
+                400 if req.kind == Kind::Chat
+                    && (why.contains("unknown variant") || why.contains("not a task command")) =>
+                {
+                    format!("worker {name} runs an older atr that takes no assistant chat from the hub. Upgrade it.{unchanged}")
+                }
                 400 | 409 | 503 => format!("worker {name} refused it ({why}).{unchanged}"),
                 _ => format!("worker {name} answered HTTP {code} {why}; it may or may not have done it.{check}"),
             })
         }
         Err(ureq::Error::Transport(t)) => Err(match t.kind() {
             ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
-                format!("worker {name} is not reachable at {base} ({t}).{unchanged}")
+                format!("worker {name} {UNREACHABLE} {base} ({t}).{unchanged}")
             }
             _ => format!("no answer from worker {name} at {base} ({t}); it may or may not have done it.{check}"),
         }),
@@ -1057,6 +1097,14 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
             return err(400, "not a task command");
         }
     }
+    if req.kind == Kind::Chat {
+        let text = req.text.trim();
+        let word = crate::telegram::strip_bot_mention(text);
+        let word = word.split_whitespace().next().unwrap_or("");
+        if text.is_empty() || (text.starts_with('/') && !assistant_word(word)) {
+            return err(400, "not an assistant message");
+        }
+    }
     if req.kind == Kind::Reply
         && (req.key.is_empty() || crate::telegram::is_assistant_key(&req.key))
     {
@@ -1091,6 +1139,8 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         Err((code, why)) => err(code, &why),
     }
 }
+
+pub mod assistant;
 
 #[cfg(test)]
 mod tests;

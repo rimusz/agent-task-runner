@@ -730,8 +730,9 @@ the token) is taken, and it logs an error every 10 minutes until the first one
 stops, then takes over. It still sends its own alerts. A poller on another
 host gets HTTP 409 from Telegram, which atr logs as an error. A bot in the hub
 service (`--role hub`) runs the hub commands there, hands task commands to a
-worker (with `[hub] command_token_file`), and answers `/watch` and chat with
-"this bot runs in the hub service, which runs no tasks". With
+worker (with `[hub] command_token_file`), and hands chat with the assistant,
+its commands and `/watch` to the worker that runs the assistant (`[hub]
+assistant_worker`, below). With
 `enabled = false` and `bot_token_env` plus `allowed_chat_ids` still set, a
 process sends its alerts without polling. A hub with its bot on also sends
 the task alert cards of the workers that report to it and have no bot of
@@ -1172,9 +1173,10 @@ The day's budget and the next time are each taken in one transaction, so
 two ticks or two processes on one state db never both run a pass.
 
 - It needs the assistant on (`[telegram.assistant] enabled`); `atr doctor`
-  warns otherwise. A bot in the hub service runs no tasks, so it plans and
-  queues no pass there (`/suggestions now` gets the hub's "runs no tasks"
-  reply; status, `on` and `off` still answer).
+  warns otherwise. A hub service runs no tasks, so it plans and queues no
+  pass there; a bot in the hub service hands `/suggestions` to the worker that
+  runs the assistant (`[hub] assistant_worker`), which plans the passes with
+  its own settings.
 - It is a normal chat turn: it takes no worktree slot, does not count
   toward a provider's `max_parallel`, and waits when real work fills the
   provider.
@@ -2246,6 +2248,7 @@ On the hub:
 [hub]
 upgrade_hold = false          # true: hand out no upgrade slot (a release you roll out by hand)
 command_token_file = ""       # file with the key a worker's chat bot sends to POST /hub/command, and the hub's bot sends to a worker's POST /worker/chat; empty = both are off
+assistant_worker = ""         # the worker that runs the assistant for the hub's chat bot: a [[worker]] name, "hub-host" (the worker on this host), or empty = the hub picks one and keeps it
 ```
 
 `command_token_file` (on the hub, and under `[hub_report]` on the worker that
@@ -2270,6 +2273,19 @@ tasks from the hub even with its own bot off (an explicit `[[source]]` entry
 still decides). Keep `[telegram] allowed_chat_ids` on the worker: it answers
 only those chats. Details:
 [hub-and-workers.md](hub-and-workers.md#task-commands-through-the-hub).
+
+`assistant_worker` (#447 part 3): with the bot in the hub service, chat with
+the assistant, its commands (`/new`, `/model`, `/assistant`, the agent's,
+items', automations', skills' and suggestions' commands) and taps on its
+buttons go to one worker over the same route and key; `/watch` goes to every
+worker. That worker runs the turn with its own `config.toml`: its
+`[telegram.assistant]`, `[telegram.agent]` memory folder, items, automations,
+skills and suggestions settings, and its `<worktree_root>/_src/assistant`
+workspace. Turn the assistant on there. Empty: the hub picks the worker on its
+own host when it is up, else the first that is up, keeps it, and moves only
+when it does not answer (saying so in the chat). `hub-host`: the worker with a
+loopback `status_url`. The answers say which worker ran them. Details:
+[hub-and-workers.md](hub-and-workers.md#the-assistant-through-the-hub).
 
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue
 of that repo is only ever assigned or moved to a worker in its list, and it

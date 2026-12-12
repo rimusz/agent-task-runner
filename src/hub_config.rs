@@ -150,6 +150,12 @@ pub struct RawHub {
     /// Empty = that route is off.
     #[serde(default)]
     pub command_token_file: String,
+    /// Where the hub's chat bot runs the assistant, `/watch`'s diagnoses and
+    /// the agent (#447 part 3): a `[[worker]]` name, `hub-host` for the
+    /// worker on the hub's own host (a loopback `status_url`), or empty for
+    /// one the hub picks and keeps.
+    #[serde(default)]
+    pub assistant_worker: String,
 }
 
 /// `[hub.router]`.
@@ -361,6 +367,7 @@ impl Default for RawHub {
             router: RawHubRouter::default(),
             upgrade_hold: false,
             command_token_file: String::new(),
+            assistant_worker: String::new(),
         }
     }
 }
@@ -474,6 +481,8 @@ pub struct HubConfig {
     pub upgrade_hold: bool,
     /// `[hub] command_token_file`: key for `POST /hub/command`. `None` = off.
     pub command_token_file: Option<std::path::PathBuf>,
+    /// `[hub] assistant_worker` (#447 part 3), trimmed. Empty = the hub picks.
+    pub assistant_worker: String,
 }
 
 impl Default for HubConfig {
@@ -507,6 +516,7 @@ impl Default for HubConfig {
             router: HubRouterConfig::default(),
             upgrade_hold: false,
             command_token_file: None,
+            assistant_worker: String::new(),
         }
     }
 }
@@ -1099,6 +1109,7 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         router,
         upgrade_hold: raw.upgrade_hold,
         command_token_file: crate::hub_report::token_path(&raw.command_token_file),
+        assistant_worker: raw.assistant_worker.trim().to_string(),
     })
 }
 

@@ -305,7 +305,7 @@ fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
             })
             .unwrap_or_default();
         let text = format!("⏰ Reminder #{}: {}{late}", a.id, a.text);
-        crate::telegram::send_to_origin(cfg, &a.origin, &text);
+        crate::telegram::send_to_origin(shared, cfg, &a.origin, &text);
     }
     Ok(())
 }
@@ -509,7 +509,7 @@ fn fire_every(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
             continue;
         }
         let text = format!("🔁 #{}: {}", a.id, a.text);
-        crate::telegram::send_to_origin(cfg, &a.origin, &text);
+        crate::telegram::send_to_origin(shared, cfg, &a.origin, &text);
     }
     Ok(())
 }
@@ -751,7 +751,7 @@ fn check_prs(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
                     .db
                     .automation_fired(a.id, a.next_at.as_deref(), None)?
                 {
-                    crate::telegram::send_to_origin(cfg, &a.origin, &text);
+                    crate::telegram::send_to_origin(shared, cfg, &a.origin, &text);
                 }
             }
             None => {
@@ -820,7 +820,7 @@ pub fn on_task_event(
                 .db
                 .automation_fired(a.id, a.next_at.as_deref(), None)?
             {
-                crate::telegram::send_to_origin_async(cfg, &a.origin, &text);
+                crate::telegram::send_to_origin_async(shared, cfg, &a.origin, &text);
             }
         }
         Ok(())

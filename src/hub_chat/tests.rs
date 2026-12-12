@@ -87,6 +87,11 @@ struct Mesh {
 /// A hub with its bot on and the key set, and worker `m1` with its bot off,
 /// repo `app`, the same key, reporting to the hub.
 fn mesh() -> Mesh {
+    mesh_with("")
+}
+
+/// [`mesh`] with `worker_extra` at the end of the worker's config.
+fn mesh_with(worker_extra: &str) -> Mesh {
     std::env::set_var(TOKEN_ENV, "tok-hub-chat");
     let (hd, wd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let key = hd.path().join("hub-command.token");
@@ -110,7 +115,7 @@ fn mesh() -> Mesh {
         &format!(
             "{}[slack]\nenabled = false\n\
              [hub_report]\nhub_url = \"{hub_url}\"\nworker = \"m1\"\ncommand_token_file = \"{k}\"\n\
-             [[repo]]\nname = \"app\"\npath = \"{d}\"\ngithub = \"example/app-repo\"\nenabled = true\n",
+             [[repo]]\nname = \"app\"\npath = \"{d}\"\ngithub = \"example/app-repo\"\nenabled = true\n{worker_extra}",
             telegram(false, &worker_api),
             k = key.display(),
             d = wd.path().display()
@@ -1017,3 +1022,5 @@ fn a_reply_to_the_edited_confirm_card_is_a_follow_up_on_the_worker() {
     let outs = say(&m.hub, &tg_reply("also update the docs", 77));
     assert!(outs[0].text.contains("Follow-up queued"), "{outs:?}");
 }
+
+mod assistant;
