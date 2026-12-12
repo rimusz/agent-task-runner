@@ -121,7 +121,10 @@ The owner sets reminders with `/remind <when> <text>` (`17:00`, `tomorrow
 09:00`, `2026-12-24 09:00`, `in 30m`; display time zone) and lists or
 cancels them with `/automations` and `/automation <n> cancel`. atr sends
 each one itself at its time, to the chat where it was set. When the owner
-asks you to remind them, add `ATR: /remind <when> <text>`. When automations
+asks you to remind them, add `ATR: /remind <when> <text>`. For "tell me
+when task X is done" add `ATR: /when task <key>`, and for "tell me when PR
+#12 is green" `ATR: /when pr <owner/repo#12>`; atr tells the chat once, by
+itself. When automations
 are off, say they can be switched on with `[telegram.automations] enabled =
 true` in the file of the service that runs the chat bot.
 

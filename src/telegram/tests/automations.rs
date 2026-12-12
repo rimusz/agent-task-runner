@@ -277,3 +277,131 @@ fn the_prompt_prefix_says_how_to_remind_only_while_on() {
     assert!(on.starts_with(&off));
     assert!(on.contains("ATR: /remind <when> <text>"), "{on}");
 }
+
+// --- part 2: one-shot waits ---
+
+#[test]
+fn a_task_wait_tells_the_chat_once_when_the_task_ends() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    shared.db.upsert_task("wait-k1", "/r", None).unwrap();
+    shared.db.set_status("wait-k1", "running").unwrap();
+    let o = say(&shared, "/when task wait-k1 then open the PR");
+    assert!(
+        o.text
+            .starts_with("🔔 #1: I will tell you here when task wait-k1 ends"),
+        "{}",
+        o.text
+    );
+    let a = shared.db.automation_get(1).unwrap().unwrap();
+    assert_eq!(
+        (a.kind, a.spec.as_str()),
+        (crate::automations::Kind::WhenTask, "wait-k1")
+    );
+    assert!(say(&shared, "/automations")
+        .text
+        .contains("#1 🔔 when task wait-k1 ends · waiting · then open the PR"));
+    let cfg = shared.config.read().unwrap().clone();
+    let mut task = shared.db.get_task("wait-k1").unwrap().unwrap();
+    // A start does not end it.
+    crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Start, "start", &task);
+    assert!(sent_with("task wait-k1").is_empty());
+    task.status = "waiting".into();
+    crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "", &task);
+    let sent = sent_with("task wait-k1 finished");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "tg:42");
+    assert!(sent[0].1.contains("then open the PR"), "{}", sent[0].1);
+    crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "", &task);
+    assert_eq!(sent_with("task wait-k1 finished").len(), 1, "once");
+    // An ended task or an unknown one: no wait.
+    shared.db.set_status("wait-k1", "waiting").unwrap();
+    assert!(say(&shared, "/when task wait-k1")
+        .text
+        .contains("has already ended"));
+    assert_eq!(
+        say(&shared, "/when task nope-1").text,
+        "unknown task nope-1"
+    );
+    assert!(say(&shared, "/when").text.starts_with("usage: /when"));
+}
+
+#[test]
+fn a_pull_request_wait_checks_until_green_and_then_tells_once() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let dir = tempfile::tempdir().unwrap();
+    let answer = dir.path().join("answer.json");
+    let gh = dir.path().join("gh");
+    std::fs::write(&gh, format!("#!/bin/sh\ncat '{}'\n", answer.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shared = harness_shared_with(ON);
+    {
+        let mut cfg = shared.config.write().unwrap();
+        cfg.github.cli = gh.display().to_string();
+        cfg.github.repo = "example/app-repo".into();
+    }
+    let o = say(&shared, "/when pr #77");
+    assert!(
+        o.text.contains("when example/app-repo#77 is green"),
+        "{}",
+        o.text
+    );
+    assert!(o.text.contains("checked every 5m"), "{}", o.text);
+    std::fs::write(
+        &answer,
+        r#"{"state":"OPEN","headRefOid":"abc1234ff","statusCheckRollup":[{"name":"linux","status":"IN_PROGRESS","conclusion":""}]}"#,
+    )
+    .unwrap();
+    crate::automations::on_tick(&shared);
+    let a = shared.db.automation_get(1).unwrap().unwrap();
+    assert_eq!(
+        a.state,
+        crate::automations::State::Active,
+        "still running: keep waiting"
+    );
+    let next = crate::rfc3339::parse(a.next_at.as_deref().unwrap()).unwrap();
+    assert!(
+        (next - jiff::Timestamp::now()).as_secs() > 200,
+        "next check later"
+    );
+    // Due again, and green now.
+    shared
+        .db
+        .automation_reschedule(1, &crate::db::now_rfc3339())
+        .unwrap();
+    std::fs::write(
+        &answer,
+        r#"{"state":"OPEN","headRefOid":"abc1234ff","statusCheckRollup":[{"name":"linux","status":"COMPLETED","conclusion":"SUCCESS"}]}"#,
+    )
+    .unwrap();
+    crate::automations::on_tick(&shared);
+    let sent = sent_with("example/app-repo#77: all 1 checks passed");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        shared.db.automation_get(1).unwrap().unwrap().state,
+        crate::automations::State::Done
+    );
+    crate::automations::on_tick(&shared);
+    assert_eq!(
+        sent_with("example/app-repo#77: all 1 checks passed").len(),
+        1
+    );
+    assert!(say(&shared, "/when pr nope").text.contains("usage: /when"));
+}
+
+#[test]
+fn slack_when_words_need_a_key_or_a_pull_request() {
+    use super::commands::slack_word_command as w;
+    assert_eq!(
+        w(true, false, true, "when task task-12-fix").as_deref(),
+        Some("/when task task-12-fix")
+    );
+    assert_eq!(
+        w(true, false, true, "when pr example/app-repo#7").as_deref(),
+        Some("/when pr example/app-repo#7")
+    );
+    assert_eq!(w(true, false, true, "when task runner restarts"), None);
+    assert_eq!(w(true, false, true, "when pr is green tell me"), None);
+    assert_eq!(w(true, false, false, "when task task-12-fix"), None);
+}

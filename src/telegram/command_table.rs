@@ -275,6 +275,13 @@ pub const TABLE: &[Cmd] = &[
         Automations,
     ),
     c(
+        "when",
+        &[],
+        "task <key>|pr <ref> [note]",
+        "Tell me when a task or PR ends",
+        Automations,
+    ),
+    c(
         "automations",
         &[],
         "[all]",

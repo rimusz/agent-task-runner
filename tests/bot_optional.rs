@@ -89,7 +89,7 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
         let conn = rusqlite::Connection::open(&cfg.state_db).unwrap();
         conn.execute_batch(
             "CREATE TABLE items (x TEXT); CREATE TABLE item_links (y TEXT);
-             CREATE TABLE item_comments (z TEXT)",
+             CREATE TABLE item_comments (z TEXT); CREATE TABLE automations (w TEXT)",
         )
         .unwrap();
         let features = atr::telegram::features::list(&cfg);
@@ -115,6 +115,22 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
     );
     assert_eq!(
         off.shared.db.meta_get(atr::items::LAST_ERROR_KEY).unwrap(),
+        None
+    );
+    // The same for the automations task hook ("tell me when" waits).
+    assert!(
+        on.shared
+            .db
+            .meta_get(atr::automations::LAST_ERROR_KEY)
+            .unwrap()
+            .is_some(),
+        "the automations hook saw the task's events"
+    );
+    assert_eq!(
+        off.shared
+            .db
+            .meta_get(atr::automations::LAST_ERROR_KEY)
+            .unwrap(),
         None
     );
     assert_eq!(status_on, status_off, "same end state");

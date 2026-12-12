@@ -485,7 +485,15 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   sends `⏰ Reminder #n: …` with `telegram::send_to_origin`. It runs under
   `catch_unwind`; an error goes to the log and `meta`
   (`automations.last_error`) for doctor. `parse_when` reads the time in
-  the display zone (`DisplayTz::instant`).
+  the display zone (`DisplayTz::instant`). Waits: `/when task` rows
+  (`kind = when_task`, `spec` = the key) are ended by
+  `automations::on_task_event`, called from `scheduler::notify_run` after
+  the items hook (off: returns at once; on: `catch_unwind`, sends through
+  `send_to_origin_async` on its own thread). `/when pr` rows (`when_pr`,
+  `spec` = the URL, `next_at` = the next check) are checked by the tick
+  (`check_prs`: `gh pr view --json state,headRefOid,statusCheckRollup`,
+  `pr_outcome_from_json`), at most 3 a tick, and rescheduled by
+  `pr_check_interval` until green, failed, merged, closed or 14 days old.
 - **Items** (`src/items.rs`, `src/db/items.rs`, `[telegram.items]`, #402):
   the store for the assistant's items in the state db of the process that
   runs the chat bot. The tables (`items`, `item_links`, `item_comments`) are

@@ -126,6 +126,23 @@ pub(crate) fn send_to_origin(cfg: &Config, origin: &str, text: &str) {
     items_cmds::send(cfg, &target, text.to_string(), None);
 }
 
+/// [`send_to_origin`] on its own thread, for a caller on the scheduler's
+/// path (a task event): a slow Telegram or Slack never holds it.
+pub(crate) fn send_to_origin_async(cfg: &Config, origin: &str, text: &str) {
+    #[cfg(test)]
+    send_to_origin(cfg, origin, text);
+    #[cfg(not(test))]
+    {
+        let (cfg, origin, text) = (cfg.clone(), origin.to_string(), text.to_string());
+        let spawned = std::thread::Builder::new()
+            .name("atr-automation-send".into())
+            .spawn(move || send_to_origin(&cfg, &origin, &text));
+        if let Err(e) = spawned {
+            tracing::warn!("automations: message not sent: {e}");
+        }
+    }
+}
+
 /// What [`send_to_origin`] would have sent, in a unit test.
 #[cfg(test)]
 pub(crate) static SENT_TO_ORIGIN: std::sync::Mutex<Vec<(String, String)>> =

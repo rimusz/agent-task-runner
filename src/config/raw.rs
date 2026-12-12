@@ -601,6 +601,9 @@ impl Default for RawSlack {
 pub struct RawAutomations {
     #[serde(default)]
     pub enabled: bool,
+    /// How often a "tell me when PR … is green" wait checks the pull request. Empty = 5m.
+    #[serde(default)]
+    pub pr_check_interval: String,
 }
 
 /// `[telegram.items]` (#402): the durable list of what the assistant took on.

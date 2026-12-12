@@ -199,9 +199,20 @@ pub struct ItemsConfig {
 /// kept in the state db of the process that runs the chat bot and sent by
 /// its notify tick to the chat that asked. Off: nothing reads or writes the
 /// automations table, and it is never created.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AutomationsConfig {
     pub enabled: bool,
+    /// How often a pull request wait (`/when pr`) checks it (default 5m, at least 1m).
+    pub pr_check_interval: Duration,
+}
+
+impl Default for AutomationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pr_check_interval: Duration::from_secs(300),
+        }
+    }
 }
 
 impl Default for WatchConfig {
@@ -1675,6 +1686,9 @@ impl Config {
                     },
                     automations: AutomationsConfig {
                         enabled: t.automations.enabled,
+                        pr_check_interval: parse_duration(t.automations.pr_check_interval.trim())
+                            .unwrap_or(Duration::from_secs(300))
+                            .max(Duration::from_secs(60)),
                     },
                     assistant: TelegramAssistant {
                         enabled: t.assistant.enabled,
