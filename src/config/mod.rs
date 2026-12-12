@@ -1290,6 +1290,9 @@ pub struct ProofConfig {
     pub standing_approval: String,
     /// Expanded `scope_file`, `None` when unset.
     pub scope_file: Option<PathBuf>,
+    /// Idle minutes before atr shuts down the iOS simulators it booted
+    /// (`crate::simidle`). `0` = never.
+    pub simulator_idle_shutdown_minutes: u64,
 }
 
 impl ProofConfig {
@@ -1916,6 +1919,7 @@ impl Config {
                 scope_file: Some(raw.proof.scope_file.trim())
                     .filter(|s| !s.is_empty())
                     .map(expand_path),
+                simulator_idle_shutdown_minutes: raw.proof.simulator_idle_shutdown_minutes,
             },
             scratch: ScratchConfig {
                 drop: raw.scratch.drop,

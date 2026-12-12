@@ -120,6 +120,20 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Tasks (reflect tasks hidden) whose status is one of `statuses`.
+    pub fn list_tasks_with_status(&self, statuses: &[&str]) -> Result<Vec<Task>> {
+        if statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock();
+        let marks = vec!["?"; statuses.len()].join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_SELECT} FROM tasks WHERE role != 'reflect' AND status IN ({marks}) ORDER BY updated DESC"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(statuses.iter()), row_to_task)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Every task row, including internal reflect tasks (for gc).
     pub fn list_all_tasks(&self) -> Result<Vec<Task>> {
         let conn = self.lock();

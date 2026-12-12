@@ -571,3 +571,4 @@ enabled = true
 # app_repos = ["my-app"]
 # standing_approval = ""
 # scope_file = ""                     # used when the repo has no file of its own; empty = the built-in example
+# simulator_idle_shutdown_minutes = 20  # shut down the iOS simulators atr booted after this long with no iOS lane; 0 = never

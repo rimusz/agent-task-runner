@@ -1229,6 +1229,7 @@ impl Shared {
             "hub_heartbeats": crate::hub_report::hub_status_json(&cfg, &self.db),
             "hub_report": crate::hub_report::worker_status_json(&cfg, &self.db),
             "follow_hub": crate::follow_hub::status_json(&cfg, &self.db),
+            "simulators": crate::simidle::status_json(&cfg, &self.db, Timestamp::now()),
             "retry": {
                 "enabled": cfg.retry.enabled,
                 "max_attempts": cfg.retry.max_attempts,
@@ -1443,6 +1444,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = gated(role.runs_tasks(), crate::swarm::awareness_loop(swarm)) => {}
         _ = gated(role.runs_tasks(), crate::follow_hub::follow_loop(shared.clone())) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
+        _ = gated(role.runs_tasks(), crate::simidle::idle_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
         _ = crate::shared_config::pull_loop(shared.clone()) => {}
         _ = shutdown_signal() => {
@@ -1570,6 +1572,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let auth = shared.clone();
     tokio::spawn(async move {
         crate::auth_probe::daily_loop(auth).await;
+    });
+    let sims = shared.clone();
+    tokio::spawn(async move {
+        crate::simidle::idle_loop(sims).await;
     });
     let report = shared.clone();
     tokio::spawn(async move {
@@ -2260,6 +2266,10 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
         out.push('\n');
     }
     if let Some(line) = crate::follow_hub::status_line(v) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if let Some(line) = crate::simidle::status_line(v, &cfg.display_timezone) {
         out.push_str(&line);
         out.push('\n');
     }
