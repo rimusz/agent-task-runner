@@ -276,6 +276,7 @@ atr service install [--role split|worker|hub|both] [--dry-run] [--force]
 atr service upgrade [--dry-run] [--force]   # write the installed service files again as this atr writes them
 atr service uninstall [--only hub|worker]   # also removes the .bak copy of each service file
 atr service unsplit     # undo the move to a hub and a worker service
+atr service move-bot hub|worker [--dry-run]   # split host: the chat bot to the hub service (or back); never on in both files
 ```
 
 `atr service upgrade` is not `atr upgrade`: `atr upgrade` replaces the binary and never rewrites an installed plist or unit. Run `atr service upgrade` after an upgrade that changed what goes into the service files (`--dry-run` shows it). It keeps each service's `ATR_ROLE` and `ATR_CONFIG`, leaves an up-to-date file and its service alone, keeps a replaced file as `<file>.bak`, saves both state dbs to `~/.local/share/atr/service-upgrade-backup/` (not the folder `atr rollback` reads; it prints the commands that put each one back, and runs none of them; paste the lines under a db as one block, never one by one: on macOS the block waits for the old atr to be gone before it copies, see docs/USAGE.md) and reloads what changed: the worker first and only when idle, the hub last.
