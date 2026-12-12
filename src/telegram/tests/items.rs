@@ -212,31 +212,34 @@ fn items_commands_run_where_the_bot_runs_even_in_the_hub_service() {
 #[test]
 fn slack_items_words_need_items_on_and_a_number() {
     use super::commands::slack_word_command as w;
-    assert_eq!(w(true, true, "items").as_deref(), Some("/items"));
-    assert_eq!(w(true, true, "Items all").as_deref(), Some("/items all"));
-    assert_eq!(w(true, true, "done 3").as_deref(), Some("/done 3"));
-    assert_eq!(w(true, true, "Done #3").as_deref(), Some("/done #3"));
+    assert_eq!(w(true, true, false, "items").as_deref(), Some("/items"));
     assert_eq!(
-        w(true, true, "needs-you 3 Merge? | Yes").as_deref(),
+        w(true, true, false, "Items all").as_deref(),
+        Some("/items all")
+    );
+    assert_eq!(w(true, true, false, "done 3").as_deref(), Some("/done 3"));
+    assert_eq!(w(true, true, false, "Done #3").as_deref(), Some("/done #3"));
+    assert_eq!(
+        w(true, true, false, "needs-you 3 Merge? | Yes").as_deref(),
         Some("/needs_you 3 Merge? | Yes")
     );
     assert_eq!(
-        w(true, true, "item 2 note looks good").as_deref(),
+        w(true, true, false, "item 2 note looks good").as_deref(),
         Some("/item 2 note looks good")
     );
     assert_eq!(
-        w(true, true, "item new Buy milk").as_deref(),
+        w(true, true, false, "item new Buy milk").as_deref(),
         Some("/item new Buy milk")
     );
     // Chat stays chat.
-    assert_eq!(w(true, true, "done"), None);
-    assert_eq!(w(true, true, "done with that, thanks"), None);
-    assert_eq!(w(true, true, "items are piling up"), None);
-    assert_eq!(w(true, true, "item of note"), None);
+    assert_eq!(w(true, true, false, "done"), None);
+    assert_eq!(w(true, true, false, "done with that, thanks"), None);
+    assert_eq!(w(true, true, false, "items are piling up"), None);
+    assert_eq!(w(true, true, false, "item of note"), None);
     // Items off, or word commands off: as before.
-    assert_eq!(w(true, false, "items"), None);
-    assert_eq!(w(true, false, "done 3"), None);
-    assert_eq!(w(false, true, "done 3"), None);
+    assert_eq!(w(true, false, false, "items"), None);
+    assert_eq!(w(true, false, false, "done 3"), None);
+    assert_eq!(w(false, true, false, "done 3"), None);
 }
 
 // --- part 3: the assistant and task events ---

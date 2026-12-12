@@ -700,6 +700,9 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/item <n> [note <text>]\|new <title>` | Show, note or add an item | Items (with [telegram.items] on) |
 | `/done <n>` | Mark an item done | Items (with [telegram.items] on) |
 | `/needs_you <n> [question [\| option …]]` | Mark an item as needing you | Items (with [telegram.items] on) |
+| `/remind <when> <text>` | Remind me at a time | Automations (with [telegram.automations] on) |
+| `/automations [all]` | Reminders and automations | Automations (with [telegram.automations] on) |
+| `/automation <n> [cancel]` | Show or cancel an automation | Automations (with [telegram.automations] on) |
 <!-- chat-commands:end -->
 
 Details (allowed private chats only):

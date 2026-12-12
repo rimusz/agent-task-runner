@@ -1,5 +1,6 @@
 pub(crate) mod alert;
 mod assistant;
+mod automations_cmds;
 mod client;
 pub mod command_table;
 mod commands;
@@ -105,6 +106,30 @@ pub(crate) fn item_origin_of_session(key: &str) -> Option<String> {
     }
     chat_from_assistant_key(key).map(|c| watch::Target::Telegram(c).encode())
 }
+
+/// Send plain text to an item or automation origin (`tg:<chat>`,
+/// `sl:<channel>[/<thread>]`) on this thread (#402). Nothing for an origin
+/// that does not decode or a front end that is off.
+pub(crate) fn send_to_origin(cfg: &Config, origin: &str, text: &str) {
+    let Some(target) = watch::Target::decode(origin) else {
+        return;
+    };
+    #[cfg(test)]
+    {
+        let _ = cfg;
+        SENT_TO_ORIGIN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((target.encode(), text.to_string()));
+    }
+    #[cfg(not(test))]
+    items_cmds::send(cfg, &target, text.to_string(), None);
+}
+
+/// What [`send_to_origin`] would have sent, in a unit test.
+#[cfg(test)]
+pub(crate) static SENT_TO_ORIGIN: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Ask the owner about an item (#402), off the caller's thread.
 pub(crate) fn ask_owner_about_item(cfg: &Config, item: &crate::items::Item) {

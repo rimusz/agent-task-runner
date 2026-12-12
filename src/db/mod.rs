@@ -1,3 +1,4 @@
+mod automations;
 mod hub;
 mod items;
 mod lessons;

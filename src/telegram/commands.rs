@@ -32,7 +32,16 @@ pub(super) fn update_thread_id(update: &Value) -> Option<i64> {
 /// (`done 3`, `item #3 note …`). "done" alone, or followed by anything that
 /// is not a number, stays chat; with items off the items words are chat as
 /// before.
-pub(super) fn slack_word_command(words_on: bool, items_on: bool, text: &str) -> Option<String> {
+///
+/// With `[telegram.automations]` on: `remind` followed by a time
+/// (`remind me at 17:00 to …`, `remind in 30m …`), `automations`,
+/// `automations all` and `automation <n> [cancel]`.
+pub(super) fn slack_word_command(
+    words_on: bool,
+    items_on: bool,
+    automations_on: bool,
+    text: &str,
+) -> Option<String> {
     if !words_on || text.starts_with('/') {
         return None;
     }
@@ -41,6 +50,19 @@ pub(super) fn slack_word_command(words_on: bool, items_on: bool, text: &str) -> 
         None => (text, ""),
     };
     let cmd = super::command_table::lookup(first)?;
+    if cmd.group == super::command_table::Group::Automations {
+        if !automations_on {
+            return None;
+        }
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let ok = match cmd.name {
+            "remind" => crate::automations::looks_like_when(rest),
+            "automations" => matches!(words.as_slice(), [] | ["all"]),
+            _ => matches!(words.as_slice(), [n] | [n, "cancel"]
+                if n.trim_start_matches('#').parse::<u64>().is_ok()),
+        };
+        return ok.then(|| format!("/{}{}", cmd.name, rest));
+    }
     if cmd.group == super::command_table::Group::Items {
         if !items_on {
             return None;
@@ -105,11 +127,15 @@ pub(crate) fn handle_slack_message(
     }
     // A command word in a DM or mention ("dashboard", "drain macbook") runs
     // that command, like `/dashboard` (one command table).
-    let (words_on, items_on) = {
+    let (words_on, items_on, automations_on) = {
         let cfg = shared.config.read().unwrap();
-        (cfg.slack.word_commands, cfg.telegram.items.enabled)
+        (
+            cfg.slack.word_commands,
+            cfg.telegram.items.enabled,
+            cfg.telegram.automations.enabled,
+        )
     };
-    let word_cmd = slack_word_command(words_on, items_on, text);
+    let word_cmd = slack_word_command(words_on, items_on, automations_on, text);
     let text = word_cmd.as_deref().unwrap_or(text);
     Ok(with_transport(
         Transport::Slack {
@@ -732,6 +758,15 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             super::hub_cmds::handle_hub(shared, chat, &mut parts)
         }
         "/hosts" | "/hub" | "/swarm" => hosts_outgoing(shared, chat, None),
+        "/remind" | "/automations" | "/automation" => {
+            let name = cmd.trim_start_matches('/');
+            let rest = text
+                .trim()
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            super::automations_cmds::handle(shared, chat, name, rest)
+        }
         "/items" | "/item" | "/done" | "/needs_you" | "/needs-you" => {
             let name = cmd.trim_start_matches('/').replace('-', "_");
             super::items_cmds::handle(shared, chat, &name, &parts.collect::<Vec<_>>())
@@ -1407,6 +1442,12 @@ pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i6
     if cfg.telegram.items.enabled && !admin {
         body.push_str(&html_escape(
             "\n📋 Items: /items · /item <n> · /done <n> · /needs_you <n>\n",
+        ));
+    }
+    // Automations (#402): one line on the short card while they are on.
+    if cfg.telegram.automations.enabled && !admin {
+        body.push_str(&html_escape(
+            "\n⏰ Reminders: /remind <when> <text> · /automations\n",
         ));
     }
     Outgoing {

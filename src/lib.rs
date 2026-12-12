@@ -1,5 +1,6 @@
 pub mod app;
 pub mod auth_probe;
+pub mod automations;
 pub mod bootlog;
 pub mod bot_lock;
 pub mod cache_miss;

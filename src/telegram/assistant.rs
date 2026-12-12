@@ -55,6 +55,10 @@ pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String)
     if cfg.telegram.items.enabled {
         prefix.push_str(crate::items::PROMPT_INSTRUCTIONS);
     }
+    // Automations (#402): stable, config-derived; off, the prefix is unchanged.
+    if cfg.telegram.automations.enabled {
+        prefix.push_str(crate::automations::PROMPT_INSTRUCTIONS);
+    }
 }
 
 /// Stable prompt suffix: skill + no-shell contract. Same bytes every assistant turn.
@@ -725,12 +729,19 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     } else {
         Vec::new()
     };
+    // Automations (#402): /remind, /automations, /automation, only while on.
+    let mut automation_cmds = if shared.config.read().unwrap().telegram.automations.enabled {
+        super::automations_cmds::extra_commands(&raw)
+    } else {
+        Vec::new()
+    };
     // A turn that holds an incident reads untrusted task output: it drives
     // no command at all (`ATR:` lines and agent extras alike, after both are
     // merged), also when a user message shares the turn.
     if !watch_msgs.is_empty() {
         cmds.clear();
         item_cmds.clear();
+        automation_cmds.clear();
     }
     // `/diag` requests run after delivery (`diag::after_turn`), never as chat commands.
     let diags = super::diag::requested(&cmds);
@@ -746,10 +757,14 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
                 })
                 .collect();
             format!("Checking: {}…", what.join(", "))
-        } else if cmds.is_empty() && item_cmds.is_empty() {
+        } else if cmds.is_empty() && item_cmds.is_empty() && automation_cmds.is_empty() {
             "(no assistant text)".into()
-        } else if cmds.is_empty() {
+        } else if cmds.is_empty() && automation_cmds.is_empty() {
             "Items:".into()
+        } else if cmds.is_empty() && item_cmds.is_empty() {
+            "Reminders:".into()
+        } else if cmds.is_empty() {
+            "Done:".into()
         } else {
             "Proposed command — Confirm to apply.".into()
         };
@@ -777,6 +792,11 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     }
     for cmd in item_cmds {
         outs.push(super::items_cmds::handle_for_session(
+            shared, chat, key, &cmd,
+        ));
+    }
+    for cmd in automation_cmds {
+        outs.push(super::automations_cmds::handle_for_session(
             shared, chat, key, &cmd,
         ));
     }
