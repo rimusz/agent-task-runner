@@ -177,6 +177,14 @@ pub fn reset_read_only_tree(wt: &Path, head: &str) -> Result<()> {
     git_ok(wt, &["clean", "-fdq"])
 }
 
+/// Put a kept proof lane tree that holds none of the pull request back at
+/// `head` on `branch`, exactly as a pool slot is reset for a new task:
+/// leftovers are saved under `refs/atr/leftover/...` first (#480).
+pub fn reset_kept_tree(repo: &Path, wt: &Path, key: &str, branch: &str, head: &str) -> Result<()> {
+    detach_branch_elsewhere(repo, wt, branch);
+    reset_pool_slot(wt, key, branch, head)
+}
+
 /// Forget [`record_proof_start`]: the tree was reset to something else.
 pub fn clear_proof_start(repo: &Path, key: &str) {
     let name = proof_start_ref(key);

@@ -152,7 +152,7 @@ cli = "{gh}"
 [verify]
 enabled = true
 protect_tests = true
-commands = ["grep -q '^{verify_word}$' tests/check.sh"]
+commands = ["grep -Eq '^({verify_word})$' tests/check.sh"]
 [[repo]]
 name = "app"
 path = "{repo}"
@@ -471,12 +471,13 @@ async fn kept_tree_at_an_older_pull_request_head_records_that_head() {
 }
 
 /// A kept tree that started at the base branch (GitHub could not be asked
-/// then) holds none of the pull request: it gets no note, and the base
-/// branch stays the baseline.
+/// then, or a planning turn that was not a proof lane, #480) holds none of
+/// the pull request: the next run resets it to the head like a fresh tree,
+/// and writes the note there.
 #[tokio::test]
-async fn kept_tree_that_started_at_the_base_branch_gets_no_note() {
+async fn kept_tree_that_started_at_the_base_branch_is_reset_to_the_head() {
     for pool in [true, false] {
-        let fx = Fixture::new(pool, "DEVELOP");
+        let fx = Fixture::new(pool, "DEVELOP|PR");
         fx.github_says(OPEN_PR);
         let down = fx.dir.path().join("gh/down");
         std::fs::write(&down, "").unwrap();
@@ -484,6 +485,7 @@ async fn kept_tree_that_started_at_the_base_branch_gets_no_note() {
         assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
         let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
         assert_eq!(rev(&wt, "HEAD"), fx.develop);
+        assert_eq!(worktree::proof_start(&fx.repo, KEY), None, "pool={pool}");
 
         std::fs::remove_file(&down).unwrap();
         let t = fx.run("one more round").await;
@@ -492,10 +494,91 @@ async fn kept_tree_that_started_at_the_base_branch_gets_no_note() {
             Some(wt.clone()),
             "pool={pool}"
         );
-        assert_eq!(worktree::proof_start(&fx.repo, KEY), None, "pool={pool}");
-        assert_eq!(worktree::baseline_rev(&wt, KEY, "develop"), "develop");
+        assert_eq!(rev(&wt, "HEAD"), fx.pr_head, "pool={pool}: tree reset");
+        assert_eq!(
+            std::fs::read_to_string(wt.join("tests/check.sh")).unwrap(),
+            "PR\n"
+        );
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(fx.pr_head.as_str()),
+            "pool={pool}"
+        );
+        assert_eq!(worktree::baseline_rev(&wt, KEY, "develop"), fx.pr_head);
         assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+        assert_eq!(
+            fx.shared.db.last_run_outcome(KEY).unwrap().as_deref(),
+            Some("success"),
+            "pool={pool}"
+        );
     }
+}
+
+/// #480: a proof lane whose brief is at least `[planner] auto_chars` long
+/// takes no planning turn. The planning run was not a proof lane, so it
+/// skipped the GitHub lookup and made its pool tree at the base branch; the
+/// real run then kept that tree and tested the base branch.
+#[tokio::test]
+async fn long_proof_lane_brief_takes_no_planning_turn_and_runs_at_the_head() {
+    for pool in [true, false] {
+        let fx = Fixture::new(pool, "PR");
+        fx.github_says(OPEN_PR);
+        let body =
+            "prove pull request 7 on every platform\n".repeat(fx.cfg.planner.auto_chars / 20 + 1);
+        assert!(crate::plan::should_plan(&fx.cfg, &body));
+        let repo = fx.repo.display().to_string();
+        let db = &fx.shared.db;
+
+        // The same brief on a coding task still plans.
+        fx.shared
+            .submit("app-7", &body, "cli", Some(&repo), Some(7), false, false)
+            .unwrap();
+        assert_eq!(db.get_task("app-7").unwrap().unwrap().role, "plan");
+
+        fx.shared
+            .submit(KEY, &body, "cli", Some(&repo), Some(7), false, false)
+            .unwrap();
+        assert_ne!(
+            db.get_task(KEY).unwrap().unwrap().role,
+            "plan",
+            "pool={pool}"
+        );
+        db.set_status(KEY, "running").unwrap();
+        let provider = fx.cfg.provider("claude").unwrap().clone();
+        run_claimed(fx.shared.clone(), KEY.into(), provider)
+            .await
+            .unwrap();
+        let t = db.get_task(KEY).unwrap().unwrap();
+
+        assert_eq!(fx.claude_runs(), 1, "pool={pool}: one run, no planner");
+        assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+        let wt = PathBuf::from(t.worktree.clone().expect("worktree"));
+        assert_eq!(rev(&wt, "HEAD"), fx.pr_head, "pool={pool}");
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(fx.pr_head.as_str()),
+            "pool={pool}"
+        );
+    }
+}
+
+/// A proof lane row queued for planning by an older atr runs as one task at
+/// the pull request head: the planning role is dropped before the run.
+#[tokio::test]
+async fn proof_lane_queued_for_planning_runs_as_one_task_at_the_head() {
+    let fx = Fixture::new(true, "PR");
+    fx.github_says(OPEN_PR);
+    let db = &fx.shared.db;
+    db.upsert_task(KEY, &fx.repo.display().to_string(), Some(7))
+        .unwrap();
+    db.set_task_role(KEY, "plan").unwrap();
+    let t = fx.run("prove pull request 7").await;
+
+    assert_eq!(t.role, "worker", "{t:?}");
+    assert_eq!(fx.claude_runs(), 1);
+    assert_eq!(t.status, "waiting", "{t:?}");
+    let wt = PathBuf::from(t.worktree.clone().expect("worktree"));
+    assert_eq!(rev(&wt, "HEAD"), fx.pr_head);
 }
 
 #[test]

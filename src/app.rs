@@ -430,17 +430,6 @@ impl Shared {
             opts.output_spec.as_deref(),
             (!keeps_source).then_some(source_kind.as_str()),
         )?;
-        // A named model is one run on one provider: the planning turn would pin
-        // the task to the driver and its subtasks would lose the override.
-        // A task on a named branch is one change on that branch: subtasks
-        // would each get a branch of their own.
-        if existing.is_none()
-            && model.is_none()
-            && opts.target_branch.is_none()
-            && crate::plan::should_plan(&cfg, body)
-        {
-            let _ = self.db.set_task_role(key, "plan");
-        }
         if let Some(title) = opts.title.as_deref().filter(|s| !s.is_empty()) {
             let _ = self.db.set_task_title(key, title);
         }
@@ -473,6 +462,23 @@ impl Shared {
         }
         if let Some(paths) = opts.liveness_paths.as_deref() {
             self.db.set_liveness_paths(key, Some(paths))?;
+        }
+        // A named model is one run on one provider: the planning turn would pin
+        // the task to the driver and its subtasks would lose the override.
+        // A task on a named branch is one change on that branch: subtasks
+        // would each get a branch of their own. A proof, review or check-only
+        // lane checks one tree and must start at the pull request head (#480).
+        // Decided after labels and check_only are on the row.
+        if existing.is_none()
+            && model.is_none()
+            && opts.target_branch.is_none()
+            && crate::plan::should_plan(&cfg, body)
+            && !self
+                .db
+                .get_task(key)?
+                .is_some_and(|t| crate::slots::never_plans(&cfg, &t))
+        {
+            let _ = self.db.set_task_role(key, "plan");
         }
         if let Some(t) = opts.target_branch.as_ref() {
             crate::target_branch::set(&self.db, key, t)?;
