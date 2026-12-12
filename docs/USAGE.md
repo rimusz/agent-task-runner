@@ -705,6 +705,8 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/when task <key>\|pr <ref> [note]` | Tell me when a task or PR ends | Automations (with [telegram.automations] on) |
 | `/automations [all]` | Reminders and automations | Automations (with [telegram.automations] on) |
 | `/automation <n> [cancel]` | Show or cancel an automation | Automations (with [telegram.automations] on) |
+| `/skills` | The assistant's local skills | Skills (with [telegram.skills] on) |
+| `/skill <name>` | Show one local skill | Skills (with [telegram.skills] on) |
 <!-- chat-commands:end -->
 
 Details (allowed private chats only):

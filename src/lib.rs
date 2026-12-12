@@ -1,4 +1,5 @@
 pub mod app;
+pub mod assistant_skills;
 pub mod auth_probe;
 pub mod automations;
 pub mod bootlog;

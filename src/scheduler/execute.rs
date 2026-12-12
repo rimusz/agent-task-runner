@@ -469,6 +469,10 @@ pub(super) async fn run_claimed_with_proof_timings(
         if let Err(e) = crate::telegram::knowledge::sync(&wt) {
             tracing::warn!(task = %key, "assistant knowledge pack: {e:#}");
         }
+        // #402: the operator's local skills (off: only an old copy is removed).
+        if let Err(e) = crate::assistant_skills::sync(&cfg, &wt) {
+            tracing::warn!(task = %key, "assistant local skills: {e:#}");
+        }
     }
 
     if task.role == "plan" {

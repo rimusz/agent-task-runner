@@ -410,10 +410,15 @@ mod tests {
 
     #[test]
     fn the_assistant_drives_reminder_lines() {
-        let reply = "Sure.\nATR: /remind 17:00 call back\nATR: /automations\nATR: /pause\n```\nATR: /remind 18:00 x\n```\n";
+        let reply = "Sure.\nATR: /remind 17:00 call back\nATR: /every day 09:00 standup\nATR: /when pr #3\nATR: /automations\nATR: /pause\n```\nATR: /remind 18:00 x\n```\n";
         assert_eq!(
             extra_commands(reply),
-            vec!["/remind 17:00 call back", "/automations"]
+            vec![
+                "/remind 17:00 call back",
+                "/every day 09:00 standup",
+                "/when pr #3",
+                "/automations"
+            ]
         );
     }
 }

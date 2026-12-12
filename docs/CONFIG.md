@@ -1113,6 +1113,37 @@ plain text from atr, with no LLM turn. `/automations` shows `every day at
 a schedule works in a Slack DM ("every time I ask" stays chat); the
 assistant may add `ATR: /every …`.
 
+The assistant's local skills (`[telegram.skills]`, #402). Off by default:
+with `enabled = false` atr never reads the folder.
+
+```toml
+[telegram.skills]
+enabled = false
+dir = ""                       # empty = ~/.config/atr/assistant-skills
+```
+
+A skill is a small markdown how-to the operator writes for this host
+(release steps, troubleshooting, how to cut a pull request): `<name>.md` in
+the folder, or `<name>/SKILL.md` in a folder of its own. The name is
+letters, digits, `-` and `_`. The description is the `description:` line
+of a leading `---` block, else the first line that is not a heading. At most
+50 skills of up to 20 KB each are used. Links are never followed, and a file
+that is too large, linked or oddly named is left out (`atr doctor` names
+it). Token-shaped strings are replaced in what the assistant reads.
+
+While on, before each chat turn atr copies the skills into the turn's
+workspace under `knowledge/local-skills/<name>.md`, next to the built-in
+knowledge pack, and drops any file there that is not a skill. The cached
+prompt prefix lists each skill with its description, so the assistant reads
+the one a question needs. The list changes only when the folder does. atr
+never writes to the folder, and the chat cannot change it. Switched off,
+an old copy in the workspace is removed and the prompt has no list.
+
+`/skills` lists them (and what was left out) and `/skill <name>` shows one,
+in Telegram and Slack, owner only, in the `/` menu and `/help` only while
+on. `atr doctor` shows `skills on` with how many, and warns when the folder
+is missing or a file was left out.
+
 Session and answer rules for the chat (#400):
 
 ```toml

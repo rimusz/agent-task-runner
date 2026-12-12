@@ -15,6 +15,8 @@ pub enum Group {
     Items,
     /// Only with `[telegram.automations] enabled = true`.
     Automations,
+    /// Only with `[telegram.skills] enabled = true`.
+    Skills,
 }
 
 impl Group {
@@ -27,6 +29,7 @@ impl Group {
             Group::Agent => "Agent (with [telegram.agent] on)",
             Group::Items => "Items (with [telegram.items] on)",
             Group::Automations => "Automations (with [telegram.automations] on)",
+            Group::Skills => "Skills (with [telegram.skills] on)",
         }
     }
 }
@@ -302,6 +305,8 @@ pub const TABLE: &[Cmd] = &[
         "Show or cancel an automation",
         Automations,
     ),
+    c("skills", &[], "", "The assistant's local skills", Skills),
+    c("skill", &[], "<name>", "Show one local skill", Skills),
 ];
 
 /// Which optional command groups are shown (menu and `/help`).
@@ -310,6 +315,7 @@ pub struct Shown {
     pub agent: bool,
     pub items: bool,
     pub automations: bool,
+    pub skills: bool,
 }
 
 impl Shown {
@@ -318,6 +324,7 @@ impl Shown {
             agent: cfg.agent.enabled,
             items: cfg.items.enabled,
             automations: cfg.automations.enabled,
+            skills: cfg.skills.enabled,
         }
     }
 
@@ -326,6 +333,7 @@ impl Shown {
             Agent => self.agent,
             Items => self.items,
             Automations => self.automations,
+            Skills => self.skills,
             _ => true,
         }
     }
@@ -372,7 +380,16 @@ fn alias_note(c: &Cmd) -> String {
     }
 }
 
-const GROUPS: [Group; 7] = [Watch, Work, Control, Chat, Agent, Items, Automations];
+const GROUPS: [Group; 8] = [
+    Watch,
+    Work,
+    Control,
+    Chat,
+    Agent,
+    Items,
+    Automations,
+    Skills,
+];
 
 /// `/help` text (plain, HTML-escaped by the caller).
 pub fn help_text(shown: Shown) -> String {
@@ -464,13 +481,14 @@ mod tests {
             agent: true,
             items: true,
             automations: true,
+            skills: true,
         });
         for c in TABLE {
             assert!(on.contains(&format!("/{}", c.name)), "{}", c.name);
             assert_eq!(
                 off.contains(&format!("• /{} ", c.name))
                     || off.contains(&format!("• /{} —", c.name)),
-                c.group != Agent && c.group != Items && c.group != Automations,
+                c.group != Agent && c.group != Items && c.group != Automations && c.group != Skills,
                 "{}",
                 c.name
             );

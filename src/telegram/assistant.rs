@@ -59,6 +59,8 @@ pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String)
     if cfg.telegram.automations.enabled {
         prefix.push_str(crate::automations::PROMPT_INSTRUCTIONS);
     }
+    // Local skills (#402): listed only while on; changes when the folder does.
+    prefix.push_str(&crate::assistant_skills::prompt_lines(cfg));
 }
 
 /// Stable prompt suffix: skill + no-shell contract. Same bytes every assistant turn.

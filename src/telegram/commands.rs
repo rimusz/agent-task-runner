@@ -773,6 +773,15 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             super::hub_cmds::handle_hub(shared, chat, &mut parts)
         }
         "/hosts" | "/hub" | "/swarm" => hosts_outgoing(shared, chat, None),
+        "/skills" | "/skill" => {
+            let name = cmd.trim_start_matches('/');
+            let rest = text
+                .trim()
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            super::skills_cmds::handle(shared, chat, name, rest)
+        }
         "/remind" | "/every" | "/when" | "/automations" | "/automation" => {
             let name = cmd.trim_start_matches('/');
             let rest = text
@@ -1462,7 +1471,7 @@ pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i6
     // Automations (#402): one line on the short card while they are on.
     if cfg.telegram.automations.enabled && !admin {
         body.push_str(&html_escape(
-            "\n⏰ Reminders: /remind <when> <text> · /automations\n",
+            "\n⏰ Reminders: /remind <when> <text> · /every <schedule> <text> · /when task|pr … · /automations\n",
         ));
     }
     Outgoing {
