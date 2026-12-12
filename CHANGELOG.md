@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.86 (2026-12-12)
+
 ### Changed
 
 - Docs: a plain-language overview of everything atr does, grouped by what you want to get done, with what is on by default and what you turn on ([docs/WHAT-ATR-DOES.md](docs/WHAT-ATR-DOES.md), linked from the README). The atr skill now opens with the same short overview for "what can atr do", and the hub skill and the chat assistant's knowledge map point to it.
