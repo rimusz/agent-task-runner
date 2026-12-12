@@ -19,7 +19,7 @@ pub mod statuses;
 mod tests;
 
 pub use baseline::import_history;
-pub use io::{http_status, RealActions, RealGh, RealStatus};
+pub use io::{fetch_worker, http_status, RealActions, RealGh, RealStatus};
 pub(crate) use policy::is_proof_key;
 pub use policy::{
     cycle_age, decide, is_fail_outcome, lane_outcome, lane_outcome_any, lane_outcome_kind,
@@ -2888,7 +2888,7 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                 })();
                 // #447: worker task alerts for this hub's chat bot, also
                 // after a failed tick: the worker already dropped its copy.
-                crate::hub_report::flush_chat_alerts(&c, &s.db);
+                crate::hub_report::flush_chat_alerts(&s, &c);
                 ticked
             })
             .await;

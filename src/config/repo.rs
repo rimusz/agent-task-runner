@@ -584,13 +584,22 @@ impl Config {
         }
         match kind {
             crate::task::SourceKind::Github => self.github.enabled,
-            crate::task::SourceKind::Telegram => self.telegram.enabled,
-            crate::task::SourceKind::Slack => self.slack.enabled,
+            // #447 part 2: a worker whose chat bot runs in the hub service
+            // takes chat tasks the hub hands it (with the hub's key).
+            crate::task::SourceKind::Telegram => self.telegram.enabled || self.chat_from_hub(),
+            crate::task::SourceKind::Slack => self.slack.enabled || self.chat_from_hub(),
             crate::task::SourceKind::Inbox => false,
             crate::task::SourceKind::Mcp
             | crate::task::SourceKind::Cli
             | crate::task::SourceKind::Http => true,
         }
+    }
+
+    /// This worker takes task commands from the chat bot in its hub's
+    /// service (#447 part 2): it reports to a hub and holds the key the hub
+    /// sends them with (`[hub_report] hub_url` and `command_token_file`).
+    pub fn chat_from_hub(&self) -> bool {
+        !self.hub_report.hub_url.trim().is_empty() && self.hub_report.command_token_file.is_some()
     }
 
     pub fn inbox_sources(&self) -> Vec<&SourceEntry> {

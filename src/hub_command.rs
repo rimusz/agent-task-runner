@@ -239,6 +239,16 @@ pub fn not_hub_here(cfg: &crate::config::Config) -> String {
 /// https anywhere, plain http only to loopback: the key must not cross a
 /// network in clear text.
 pub fn safe_url(hub_url: &str) -> bool {
+    // A plain host and port: no `user@` (`http://127.0.0.1:1@other-host` is
+    // not loopback), and no `?`, `#` or `\` before the path that would end
+    // the host early. The path and anything after it are dropped before a
+    // POST (the base URL is scheme, host and port).
+    let authority = hub_url
+        .split_once("://")
+        .map_or("", |(_, r)| r.split('/').next().unwrap_or(""));
+    if authority.is_empty() || authority.contains(['@', '?', '#', '\\']) {
+        return false;
+    }
     if hub_url.starts_with("https://") {
         return true;
     }

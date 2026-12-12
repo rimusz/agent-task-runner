@@ -71,13 +71,13 @@ fn what_needs_a_task_runner() {
 #[test]
 fn a_hub_bot_answers_task_commands_and_chat_without_queuing_anything() {
     let hub = shared_as(Role::Hub, HUB);
-    for t in [
-        "/add fix the flaky test",
-        "/code app fix it",
-        "hello",
-        "@claude hi",
-    ] {
+    for t in ["hello", "@claude hi", "/watch on", "/new"] {
         assert_eq!(say(&hub, t), HUB_RUNS_NO_TASKS, "{t}");
+    }
+    // Task commands go to a worker (#447 part 2); none answers here.
+    for t in ["/add fix the flaky test", "/code app fix it"] {
+        let out = say(&hub, t);
+        assert!(out.contains("nothing was queued"), "{t}: {out}");
     }
     assert!(
         hub.db.list_tasks().unwrap().is_empty(),
