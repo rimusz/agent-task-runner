@@ -173,11 +173,12 @@ pub(super) fn claim_turn(
 
 /// Move the planned pass from `seen` (the time this tick read) to `later`,
 /// in one transaction. False when another tick or process moved it first:
-/// that one runs the pass, this one does nothing.
+/// that one runs the pass, this one does nothing. An empty value counts as
+/// no plan, as [`meta`] reads it.
 pub(super) fn claim_pass(shared: &Shared, seen: Option<&str>, later: &str) -> Result<bool> {
     let mut won = false;
     shared.db.meta_update(META_NEXT, |old| {
-        (old == seen).then(|| {
+        (old.filter(|s| !s.is_empty()) == seen).then(|| {
             won = true;
             later.to_string()
         })
@@ -210,24 +211,50 @@ fn ready(shared: &Shared, cfg: &Config) -> std::result::Result<Target, Skip> {
 }
 
 /// `/suggestions now`: one pass from today's budget, and the next planned
-/// pass one interval from now (no overdue pass right after it).
+/// pass one interval from now (no overdue pass right after it). It moves
+/// the planned pass with the same claim as a tick, so a `now` and a due
+/// tick (in this process or another one on the same db) queue one pass.
 fn pass_now(shared: &Shared, cfg: &Config) -> Result<std::result::Result<(), Skip>> {
+    pass_now_from(shared, cfg, meta(shared, META_NEXT))
+}
+
+/// [`pass_now`] with the planned time it read (`seen`).
+pub(super) fn pass_now_from(
+    shared: &Shared,
+    cfg: &Config,
+    seen: Option<String>,
+) -> Result<std::result::Result<(), Skip>> {
     let target = match ready(shared, cfg) {
         Ok(t) => t,
         Err(why) => return Ok(Err(why)),
     };
     let now = jiff::Timestamp::now();
+    // The pass first, then the turn, in the same order as a tick: of a
+    // `now` and a due tick racing for the day's last turn, exactly one
+    // queues.
+    let later = crate::rfc3339::millis(now + every(cfg));
+    if !claim_pass(shared, seen.as_deref(), &later)? {
+        return Ok(Err(Skip::Taken));
+    }
     if let Err(why) = claim_turn(shared, cfg, now)? {
+        unclaim_pass(shared, seen.as_deref(), &later);
         return Ok(Err(why));
     }
     if let Err(e) = queue(shared, cfg, &target) {
         refund_turn(shared, now);
+        unclaim_pass(shared, seen.as_deref(), &later);
         return Err(e);
     }
-    shared
-        .db
-        .meta_set(META_NEXT, &crate::rfc3339::millis(now + every(cfg)))?;
     Ok(Ok(()))
+}
+
+/// Put the planned pass back to `seen` while it is still the `later` this
+/// caller set. An empty value is the same as no plan: the next tick plans
+/// the first pass again.
+pub(super) fn unclaim_pass(shared: &Shared, seen: Option<&str>, later: &str) {
+    let _ = shared.db.meta_update(META_NEXT, |old| {
+        (old == Some(later)).then(|| seen.unwrap_or_default().to_string())
+    });
 }
 
 fn every(cfg: &Config) -> jiff::SignedDuration {
@@ -237,8 +264,10 @@ fn every(cfg: &Config) -> jiff::SignedDuration {
 
 /// One notify tick. Off (or paused), this returns before queuing anything.
 /// The first pass is one `every` after it is switched on; a chat that is
-/// busy is tried again on the next tick; a used-up budget waits a full
-/// `every`. Errors go to the log and `atr doctor`, never to a task.
+/// busy, the assistant switched off or no chat to send to keeps the pass
+/// due, so it runs on the first tick that can (turning the assistant back
+/// on does not wait a full `every`); a used-up budget waits a full `every`.
+/// Errors go to the log and `atr doctor`, never to a task.
 pub fn on_tick(shared: &Shared) {
     let cfg = shared.config.read().unwrap().clone();
     if !cfg.telegram.suggestions.enabled {
@@ -254,30 +283,30 @@ pub fn on_tick(shared: &Shared) {
         let Some(next) = seen.as_deref().and_then(crate::rfc3339::parse) else {
             // The first pass is one interval away.
             let first = crate::rfc3339::millis(now + every(&cfg));
-            shared
-                .db
-                .meta_update(META_NEXT, |old| old.is_none().then(|| first.clone()))?;
+            shared.db.meta_update(META_NEXT, |old| {
+                old.is_none_or(str::is_empty).then(|| first.clone())
+            })?;
             return Ok(());
         };
         if now < next {
             return Ok(());
         }
+        // Not ready (busy chat, assistant off, no chat): this pass stays
+        // due and is tried on the next tick. `atr doctor` warns while the
+        // assistant is off.
         let target = match ready(shared, &cfg) {
-            Ok(t) => Some(t),
-            // Busy: this pass stays due and is tried on the next tick.
-            Err(Skip::Busy) => return Ok(()),
+            Ok(t) => t,
             Err(why) => {
-                tracing::info!("suggestions: pass skipped: {}", why.words());
-                None
+                tracing::debug!("suggestions: pass waits: {}", why.words());
+                return Ok(());
             }
         };
         // Move the next time from the one this tick read, in one
         // transaction: only one tick (one process) takes this pass.
         let later = crate::rfc3339::millis(now + every(&cfg));
-        let won = claim_pass(shared, seen.as_deref(), &later)?;
-        let Some(target) = target.filter(|_| won) else {
+        if !claim_pass(shared, seen.as_deref(), &later)? {
             return Ok(());
-        };
+        }
         match claim_turn(shared, &cfg, now)? {
             Ok(()) => {
                 if let Err(e) = queue(shared, &cfg, &target) {
@@ -388,8 +417,9 @@ pub(super) fn handle(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
     }
 }
 
-/// `atr doctor` detail while on: the budget used today and the next pass;
-/// a warning when the assistant is off or the tick failed in the last 24 h.
+/// `atr doctor` detail while on: a `/suggestions off` pause and the budget
+/// used today; a warning when the assistant is off or the tick failed in the
+/// last 24 h.
 pub fn doctor_detail(cfg: &Config) -> Option<std::result::Result<String, String>> {
     if !cfg.telegram.suggestions.enabled {
         return None;
@@ -411,8 +441,13 @@ pub fn doctor_detail(cfg: &Config) -> Option<std::result::Result<String, String>
     let used: u32 = get(&turns_key(now))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let paused = if get(META_ON).as_deref() == Some("off") {
+        "paused with /suggestions off (/suggestions on resumes); "
+    } else {
+        ""
+    };
     let line = format!(
-        "suggestions: {used} of {} turns today",
+        "suggestions: {paused}{used} of {} turns today",
         cfg.telegram.suggestions.max_turns_per_day
     );
     Some(

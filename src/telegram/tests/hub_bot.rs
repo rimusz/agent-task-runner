@@ -171,3 +171,29 @@ fn telegram_409_is_a_second_poller_and_waits_longer() {
     assert!(text.contains("never both"), "{text}");
     assert!(!text.contains("tok-secret"), "{text}");
 }
+
+/// A 409 backoff stops once the bot is turned off in the config, so the
+/// receiver lock goes well inside `atr service move-bot`'s wait (#477).
+#[test]
+fn a_backoff_ends_when_the_bot_is_turned_off() {
+    let s = shared_as(Role::Worker, "");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // On: the whole (short) backoff is slept.
+    assert!(!rt.block_on(backoff_while_on(&s, Duration::from_millis(50))));
+    let s2 = s.clone();
+    let off = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        s2.config.write().unwrap().telegram.enabled = false;
+    });
+    let t0 = std::time::Instant::now();
+    let early = rt.block_on(backoff_while_on(
+        &s,
+        Duration::from_secs(CONFLICT_BACKOFF_SECS),
+    ));
+    off.join().unwrap();
+    assert!(early);
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+}

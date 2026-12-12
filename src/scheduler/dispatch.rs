@@ -277,6 +277,7 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         );
         // Register in-flight before the DB claim so the periodic reconcile
         // never sees a `running` row with no in-flight entry.
+        let kill = Arc::new(Mutex::new(None));
         {
             let mut map = crate::util::lock_or_recover(&shared.inflight);
             map.insert(
@@ -285,7 +286,7 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
                     provider: provider.name.clone(),
                     pid: 0,
                     run_id: 0,
-                    kill: Arc::new(Mutex::new(None)),
+                    kill: kill.clone(),
                     shadow: task.shadow,
                 },
             );
@@ -298,11 +299,11 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
                 }
             }
             Ok(false) => {
-                crate::util::lock_or_recover(&shared.inflight).remove(&key);
+                shared.release_inflight(&key, &kill);
                 continue;
             }
             Err(e) => {
-                crate::util::lock_or_recover(&shared.inflight).remove(&key);
+                shared.release_inflight(&key, &kill);
                 return Err(e);
             }
         }
@@ -314,6 +315,7 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
                 let _slot = InflightSlot {
                     shared: shared.clone(),
                     key: key.clone(),
+                    kill,
                 };
                 if let Err(e) = run_claimed(shared.clone(), key.clone(), provider).await {
                     if shared.is_stopping() {

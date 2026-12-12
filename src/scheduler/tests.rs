@@ -1145,6 +1145,56 @@ cli = "{cli}"
     Shared::from_config(dir.join("c.toml"), cfg).unwrap()
 }
 
+/// #486: a chat turn frees its key before its in-flight slot drops, and the
+/// next turn can be claimed in between. The old slot must not remove the
+/// new turn's entry: selfheal then saw a `running` task with no in-flight
+/// entry and no run yet, requeued it, and a second CLI ran next to the first.
+#[test]
+fn an_old_inflight_slot_leaves_the_next_runs_entry_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let entry = |kill: &std::sync::Arc<std::sync::Mutex<Option<u32>>>| InFlight {
+        provider: "claude".into(),
+        pid: 0,
+        run_id: 0,
+        kill: kill.clone(),
+        shadow: false,
+    };
+    let first = std::sync::Arc::new(std::sync::Mutex::new(None));
+    shared
+        .inflight
+        .lock()
+        .unwrap()
+        .insert("tg42".into(), entry(&first));
+    let old_slot = InflightSlot {
+        shared: shared.clone(),
+        key: "tg42".into(),
+        kill: first.clone(),
+    };
+    // The turn ends and frees the chat at once (its own entry).
+    assert!(shared.release_inflight("tg42", &first));
+    // The next question is claimed before the old slot drops.
+    let next = std::sync::Arc::new(std::sync::Mutex::new(None));
+    shared
+        .inflight
+        .lock()
+        .unwrap()
+        .insert("tg42".into(), entry(&next));
+    drop(old_slot);
+    let map = shared.inflight.lock().unwrap();
+    let kept = map.get("tg42").expect("the next turn keeps its entry");
+    assert!(std::sync::Arc::ptr_eq(&kept.kill, &next));
+    drop(map);
+    // A late early-release of the old turn leaves it too; its own slot frees it.
+    assert!(!shared.release_inflight("tg42", &first));
+    drop(InflightSlot {
+        shared: shared.clone(),
+        key: "tg42".into(),
+        kill: next,
+    });
+    assert!(shared.inflight.lock().unwrap().get("tg42").is_none());
+}
+
 #[test]
 fn fail_claimed_marks_running_task_failed_with_reason() {
     let dir = tempfile::tempdir().unwrap();

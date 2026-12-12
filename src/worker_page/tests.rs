@@ -118,7 +118,8 @@ fn says_who_it_is_how_it_is_and_what_it_runs_in_plain_words() {
         "09:00 UTC (13:00 Dubai), 2 h 5 min ago"
     );
     assert_eq!(fact(&v, "Load"), "45% (4.5 on 10 cores)");
-    assert_eq!(fact(&v, "Memory"), "22 of 48 GB free");
+    // The same words as hub cards and `atr status` (one decimal).
+    assert_eq!(fact(&v, "Memory"), "22.0 of 48 GB free");
     assert_eq!(
         fact(&v, "Slots"),
         "1 of 4 in use (coding 0 of 2, testing 1 of 1)"
@@ -392,6 +393,9 @@ fn slots_and_compute_read_sensibly_when_the_machine_reports_less() {
     // No limit at all.
     c.status["host"]["slots"] = json!({});
     assert_eq!(fact(&c.view(), "Slots"), "1 in use, no limit set");
+    // An older worker that sends no installed RAM.
+    c.status["host"]["compute"] = json!({"cores": 10, "load1": 1.0, "available_memory_mb": 13414});
+    assert_eq!(fact(&c.view(), "Memory"), "13.1 GB free");
     // One core, and memory the host could not read.
     c.status["host"]["compute"] = json!({"cores": 1, "load1": 0.25});
     assert_eq!(fact(&c.view(), "Load"), "25% (0.2 on 1 core)");

@@ -1183,12 +1183,17 @@ two ticks or two processes on one state db never both run a pass.
 - At most `max_turns_per_day` turns a UTC day. A pass that finds the
   budget used waits a full `every`. A chat that has a turn queued or
   running is tried again on the next tick, and no pass is stacked on it.
+  A pass that finds the assistant off stays due too: it runs on the first
+  tick after the assistant is back on, not a full `every` later.
+  `/suggestions now` moves the next pass one `every` ahead with the same
+  claim as a tick, so a `now` and a due tick never both queue a pass.
 - `/suggestions` shows the state, next time, focus, chat and today's
   budget. `/suggestions on` (also sets the chat to this one), `/suggestions
   off` (pause) and `/suggestions now` (one pass now, from the budget) are
   owner-only.
-- `atr doctor` shows `suggestions on` with `N of M turns today`, and warns
-  when the assistant is off or the tick failed in the last 24 hours.
+- `atr doctor` shows `suggestions on` with `N of M turns today` (and
+  `paused with /suggestions off` while paused), and warns when the
+  assistant is off or the tick failed in the last 24 hours.
 
 Session and answer rules for the chat (#400):
 
