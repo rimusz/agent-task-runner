@@ -226,6 +226,29 @@ impl Default for SkillsConfig {
     }
 }
 
+/// `[telegram.suggestions]` (#402): every `every`, the assistant looks at
+/// the live status (read-only) and sends the owner chat at most three next
+/// steps. Off: nothing runs and no token is spent.
+#[derive(Debug, Clone)]
+pub struct SuggestionsConfig {
+    pub enabled: bool,
+    pub every: Duration,
+    pub focus: String,
+    /// Assistant turns per UTC day for suggestions (the token budget).
+    pub max_turns_per_day: u32,
+}
+
+impl Default for SuggestionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            every: Duration::from_secs(24 * 3600),
+            focus: String::new(),
+            max_turns_per_day: 2,
+        }
+    }
+}
+
 /// Where the assistant's local skills live unless `[telegram.skills] dir` says.
 pub const DEFAULT_SKILLS_DIR: &str = "~/.config/atr/assistant-skills";
 
@@ -463,6 +486,8 @@ pub struct TelegramConfig {
     pub automations: AutomationsConfig,
     /// `[telegram.skills]`: the assistant's local skills folder (#402).
     pub skills: SkillsConfig,
+    /// `[telegram.suggestions]`: the periodic suggestions pass (#402).
+    pub suggestions: SuggestionsConfig,
     pub host_dir: String,
     pub deny: TelegramDeny,
     /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
@@ -492,6 +517,7 @@ impl Default for TelegramConfig {
             items: ItemsConfig::default(),
             automations: AutomationsConfig::default(),
             skills: SkillsConfig::default(),
+            suggestions: SuggestionsConfig::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
             agent: TelegramAgent::default(),
@@ -1709,6 +1735,17 @@ impl Config {
                     },
                     items: ItemsConfig {
                         enabled: t.items.enabled,
+                    },
+                    suggestions: SuggestionsConfig {
+                        enabled: t.suggestions.enabled,
+                        every: parse_duration(t.suggestions.every.trim())
+                            .unwrap_or(Duration::from_secs(24 * 3600))
+                            .max(Duration::from_secs(3600)),
+                        focus: t.suggestions.focus.trim().to_string(),
+                        max_turns_per_day: match t.suggestions.max_turns_per_day {
+                            0 => 2,
+                            n => n,
+                        },
                     },
                     skills: SkillsConfig {
                         enabled: t.skills.enabled,
