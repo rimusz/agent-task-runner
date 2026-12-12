@@ -891,7 +891,12 @@ pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> 
         }
     };
     let describe = |changed: usize, unpushed: u64| {
-        crate::worktree::Undelivered { changed, unpushed }.describe()
+        crate::worktree::Undelivered {
+            changed,
+            unpushed,
+            timed_out: false,
+        }
+        .describe()
     };
     if facts.changed > 0 {
         return Some(format!("{} in the worktree", describe(facts.changed, 0)));
