@@ -43,6 +43,9 @@ pub(super) async fn run_claimed_with_proof_timings(
     // a proof or review lane runs as one task, never a planner.
     if task.role == "plan" && crate::slots::never_plans(&cfg, &task) {
         tracing::info!(task = %key, "proof or review lane: no planning turn; running as one task");
+        // An interrupted planning run left a read-only planner session:
+        // the proof turn must not resume it.
+        shared.db.clear_task_sessions(&key)?;
         shared.db.set_task_role(&key, "worker")?;
         task.role = "worker".into();
     }
@@ -393,10 +396,14 @@ pub(super) async fn run_claimed_with_proof_timings(
     let mut kept_start = None;
     if let (Some(head), None, false) = (pr_head.as_deref(), branch_tip.as_deref(), fresh_tree) {
         match worktree::proof_start_on_kept_tree(&repo, &wt, &key, head, &base_branch) {
-            worktree::KeptStart::Base(why) => {
+            worktree::KeptStart::OffPr(why) => {
                 tracing::warn!(task = %key, head = %head, "proof lane: kept tree is not on the pull request, resetting it to the head: {why}");
-                worktree::reset_kept_tree(&repo, &wt, &key, &branch, head)
-                    .map_err(|e| e.context("reset the kept tree to the pull request head"))?;
+                let saved =
+                    worktree::reset_kept_tree(&repo, &wt, &key, &branch, head, &base_branch)
+                        .map_err(|e| e.context("reset the kept tree to the pull request head"))?;
+                if let Some(r) = saved {
+                    tracing::warn!(task = %key, leftover_ref = %r, "saved the kept tree's commits before the reset (git log {r})");
+                }
                 fresh_tree = true;
             }
             other => kept_start = Some(other),
@@ -443,7 +450,12 @@ pub(super) async fn run_claimed_with_proof_timings(
                         tracing::info!(task = %key, start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
                     }
                     // Reset to the head above.
-                    worktree::KeptStart::Base(_) => {}
+                    worktree::KeptStart::OffPr(_) => {}
+                    // The tree holds the pull request; only the note failed.
+                    // It is not reset: that could drop its commits.
+                    worktree::KeptStart::Base(why) => {
+                        tracing::warn!(task = %key, head = %head, "proof lane: kept tree has no start commit, protect_tests compares with the base branch: {why}");
+                    }
                 }
             }
             if worktree::refresh_stale_index(&wt) {

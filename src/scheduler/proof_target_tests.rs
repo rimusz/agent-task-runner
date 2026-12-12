@@ -486,6 +486,11 @@ async fn kept_tree_that_started_at_the_base_branch_is_reset_to_the_head() {
         let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
         assert_eq!(rev(&wt, "HEAD"), fx.develop);
         assert_eq!(worktree::proof_start(&fx.repo, KEY), None, "pool={pool}");
+        // A commit the earlier turn made on the base branch tree.
+        std::fs::write(wt.join("notes.txt"), "earlier turn\n").unwrap();
+        git(&wt, &["add", "notes.txt"]);
+        git(&wt, &["commit", "-m", "earlier turn"]);
+        let earlier = rev(&wt, "HEAD");
 
         std::fs::remove_file(&down).unwrap();
         let t = fx.run("one more round").await;
@@ -499,6 +504,19 @@ async fn kept_tree_that_started_at_the_base_branch_is_reset_to_the_head() {
             std::fs::read_to_string(wt.join("tests/check.sh")).unwrap(),
             "PR\n"
         );
+        let saved = crate::util::git_capture()
+            .current_dir(&fx.repo)
+            .args([
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/atr/leftover/",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&saved.stdout).contains(&earlier),
+            "pool={pool}: the earlier turn's commit is saved before the reset"
+        );
         assert_eq!(
             worktree::proof_start(&fx.repo, KEY).as_deref(),
             Some(fx.pr_head.as_str()),
@@ -511,6 +529,43 @@ async fn kept_tree_that_started_at_the_base_branch_is_reset_to_the_head() {
             Some("success"),
             "pool={pool}"
         );
+    }
+}
+
+/// A kept tree that holds the pull request, where only writing the note
+/// fails, is left as it is (#480 review): a reset would drop the older head
+/// the tree was made at.
+#[tokio::test]
+async fn kept_tree_whose_note_cannot_be_written_is_not_moved() {
+    for pool in [true, false] {
+        let fx = Fixture::new(pool, "DEVELOP|PR");
+        fx.github_says(OPEN_PR);
+        let first = fx.run("prove pull request 7").await;
+        assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
+        let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+        worktree::clear_proof_start(&fx.repo, KEY);
+        let new_head = fx.push_to_pull_request();
+        // A ref below the note's name: `git update-ref` cannot write it.
+        git(
+            &fx.repo,
+            &[
+                "update-ref",
+                &format!("refs/atr/proof-start/{KEY}/in-the-way"),
+                &fx.develop,
+            ],
+        );
+        assert!(worktree::record_proof_start(&fx.repo, KEY, &fx.pr_head).is_err());
+
+        let t = fx.run("one more round").await;
+        assert_eq!(
+            t.worktree.as_deref().map(PathBuf::from),
+            Some(wt.clone()),
+            "pool={pool}"
+        );
+        assert_eq!(fx.claude_runs(), 2, "pool={pool}");
+        assert_eq!(rev(&wt, "HEAD"), fx.pr_head, "pool={pool}: tree not moved");
+        assert_ne!(rev(&wt, "HEAD"), new_head);
+        assert_eq!(worktree::proof_start(&fx.repo, KEY), None, "pool={pool}");
     }
 }
 
