@@ -34,6 +34,15 @@ fn cfg(p: &Path) -> Config {
     load_config(p).unwrap()
 }
 
+/// [`move_bot`] with its lines collected; `Err` text as it is.
+fn run(pair: &Pair, to: Kind, opts: MoveOpts) -> Result<String> {
+    let mut lines = Vec::new();
+    let done = move_bot(pair, to, opts, &mut |l| lines.push(l.to_string()))?;
+    let text = lines.join("\n");
+    assert_eq!(done.warned, text.contains("warning:"), "{text}");
+    Ok(text)
+}
+
 fn fast() -> MoveOpts {
     MoveOpts {
         dry_run: false,
@@ -171,7 +180,7 @@ fn a_dry_run_changes_nothing() {
         fs::read_to_string(&pair.worker_cfg).unwrap(),
         fs::read_to_string(&pair.hub_cfg).unwrap(),
     );
-    let out = move_bot(
+    let out = run(
         &pair,
         Kind::Hub,
         MoveOpts {
@@ -187,7 +196,16 @@ fn a_dry_run_changes_nothing() {
     assert!(out.contains("undo: atr service move-bot worker"), "{out}");
     assert_eq!(fs::read_to_string(&pair.worker_cfg).unwrap(), w);
     assert_eq!(fs::read_to_string(&pair.hub_cfg).unwrap(), h);
-    assert!(!pair.worker_cfg.with_file_name("config.toml.bak").exists());
+    assert!(!backup_root(&pair).exists());
+}
+
+/// The backup folders of every move so far, oldest first.
+fn backups(pair: &Pair) -> Vec<PathBuf> {
+    let mut d: Vec<PathBuf> = fs::read_dir(backup_root(pair))
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    d.sort();
+    d
 }
 
 /// A stand-in for a running service: holds the token's lock while its
@@ -254,7 +272,7 @@ fn the_move_hands_the_bot_over_and_is_never_on_in_both_files() {
     }
     let hub = stand_in(pair.hub_cfg.clone(), lock.clone(), stop.clone(), || {});
 
-    let out = move_bot(
+    let out = run(
         &pair,
         Kind::Hub,
         MoveOpts {
@@ -272,17 +290,19 @@ fn the_move_hands_the_bot_over_and_is_never_on_in_both_files() {
     assert!(!cfg(&pair.worker_cfg).telegram.enabled);
     assert!(cfg(&pair.hub_cfg).telegram.enabled);
     assert!(doctor_line(&pair).unwrap().0);
-    // Both files were backed up before the edit.
-    let bak = |p: &Path| {
-        let mut n = p.file_name().unwrap().to_os_string();
-        n.push(".bak");
-        p.with_file_name(n)
-    };
-    assert!(cfg(&bak(&pair.worker_cfg)).telegram.enabled);
-    assert!(!cfg(&bak(&pair.hub_cfg)).telegram.enabled);
+    // Both files were saved before the edit, in the move's own folder.
+    let first = backups(&pair);
+    assert_eq!(first.len(), 1);
+    let (saved_w, saved_h) = (
+        fs::read_to_string(first[0].join("config.toml")).unwrap(),
+        fs::read_to_string(first[0].join("hub.toml")).unwrap(),
+    );
+    assert!(parse_config_toml(&saved_w).unwrap().telegram.enabled);
+    assert!(!parse_config_toml(&saved_h).unwrap().telegram.enabled);
+    assert!(!first[0].join(PENDING).exists(), "the move finished");
 
     // The rollback: the same step the other way.
-    let out = move_bot(
+    let out = run(
         &pair,
         Kind::Worker,
         MoveOpts {
@@ -298,6 +318,19 @@ fn the_move_hands_the_bot_over_and_is_never_on_in_both_files() {
     assert!(out.contains("undo: atr service move-bot hub"), "{out}");
     assert!(cfg(&pair.worker_cfg).telegram.enabled);
     assert!(!cfg(&pair.hub_cfg).telegram.enabled);
+    // The rollback saved its own folder: the files from before the first
+    // move are still there, byte for byte.
+    let all = backups(&pair);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], first[0]);
+    assert_eq!(
+        fs::read_to_string(all[0].join("config.toml")).unwrap(),
+        saved_w
+    );
+    assert_eq!(
+        fs::read_to_string(all[0].join("hub.toml")).unwrap(),
+        saved_h
+    );
 
     stop.store(true, Ordering::SeqCst);
     assert!(worker.join().unwrap());
@@ -308,7 +341,7 @@ fn the_move_hands_the_bot_over_and_is_never_on_in_both_files() {
 fn a_service_that_never_lets_go_or_never_takes_over_is_named() {
     // Nobody takes the bot: the hub service is not running.
     let (_h, pair) = host(TG_ON, TG_OFF);
-    let out = move_bot(&pair, Kind::Hub, fast()).unwrap();
+    let out = run(&pair, Kind::Hub, fast()).unwrap();
     assert!(
         out.contains("warning: no process took the telegram token"),
         "{out}"
@@ -325,7 +358,7 @@ fn a_service_that_never_lets_go_or_never_takes_over_is_named() {
         .open(&lock)
         .unwrap();
     f.try_lock().unwrap();
-    let out = move_bot(&pair, Kind::Hub, fast()).unwrap();
+    let out = run(&pair, Kind::Hub, fast()).unwrap();
     assert!(
         out.contains("warning: a process on this host still received for the telegram token"),
         "{out}"
@@ -341,7 +374,7 @@ fn a_service_that_never_lets_go_or_never_takes_over_is_named() {
 fn slack_alerts_only_is_moved_without_waiting_for_a_receiver() {
     let alerts_only = "[slack]\nenabled = true\nbot_token_env = \"ATR_TEST_MOVE_SB\"\napp_token_env = \"ATR_TEST_MOVE_SA\"\n";
     let (_h, pair) = host(alerts_only, "");
-    let out = move_bot(&pair, Kind::Hub, fast()).unwrap();
+    let out = run(&pair, Kind::Hub, fast()).unwrap();
     assert!(!out.contains("warning"), "{out}");
     assert!(cfg(&pair.hub_cfg).slack.enabled);
     assert!(!cfg(&pair.worker_cfg).slack.enabled);
@@ -365,7 +398,7 @@ fn a_token_on_in_both_files_is_turned_off_where_it_leaves_without_waiting() {
         .notes
         .contains(&"hub.toml: [telegram] stays on (it was on in both files)".to_string()));
     let started = Instant::now();
-    let out = move_bot(
+    let out = run(
         &pair,
         Kind::Hub,
         MoveOpts {
@@ -383,4 +416,67 @@ fn a_token_on_in_both_files_is_turned_off_where_it_leaves_without_waiting() {
     assert!(cfg(&pair.hub_cfg).telegram.enabled);
     assert!(doctor_line(&pair).unwrap().0);
     drop(f);
+}
+
+/// A move stopped after it wrote the file the bot leaves (Ctrl-C, a kill):
+/// the bot is off in both files, and the next run finishes it instead of
+/// saying there is no bot.
+#[test]
+fn a_move_stopped_halfway_is_finished_by_the_next_run() {
+    for again in [Kind::Hub, Kind::Worker] {
+        let (_h, pair) = host(TG_ON, TG_OFF);
+        // What the first run had done when it was stopped: backup and
+        // marker, then config.toml with the bot off.
+        let p = plan(&pair, Kind::Hub).unwrap();
+        let dir = backup(&pair).unwrap();
+        fs::write(dir.join(PENDING), "hub telegram\n").unwrap();
+        crate::config_edit::write_atomic(&pair.worker_cfg, &p.from_text).unwrap();
+        assert!(!cfg(&pair.worker_cfg).telegram.enabled);
+        assert!(!cfg(&pair.hub_cfg).telegram.enabled);
+        assert!(!doctor_line(&pair).unwrap().1.contains("in the"));
+
+        // Either direction ends with the bot on in one file.
+        let out = run(&pair, again, fast()).unwrap();
+        assert!(out.contains("this run finishes it"), "{out}");
+        let (w, h) = (
+            cfg(&pair.worker_cfg).telegram.enabled,
+            cfg(&pair.hub_cfg).telegram.enabled,
+        );
+        assert_eq!((w, h), (again == Kind::Worker, again == Kind::Hub));
+        assert!(
+            backups(&pair).iter().all(|d| !d.join(PENDING).exists()),
+            "no marker left"
+        );
+        // And then it is an ordinary host: nothing left to resume.
+        let e = run(&pair, again, fast()).unwrap_err().to_string();
+        assert!(e.contains("already runs in the"), "{e}");
+    }
+}
+
+/// The plan is printed before the first write: a stop during the wait
+/// still leaves the operator the list of edits and the backup folder.
+#[test]
+fn the_plan_is_said_before_the_files_are_written() {
+    let (_h, pair) = host(TG_ON, TG_OFF);
+    let worker = pair.worker_cfg.clone();
+    let mut seen = Vec::new();
+    move_bot(&pair, Kind::Hub, fast(), &mut |l| {
+        seen.push((l.to_string(), cfg(&worker).telegram.enabled))
+    })
+    .unwrap();
+    let before_write: Vec<&str> = seen
+        .iter()
+        .take_while(|(_, on)| *on)
+        .map(|(l, _)| l.as_str())
+        .collect();
+    assert!(
+        before_write.contains(&"  config.toml: [telegram] enabled = false"),
+        "{seen:?}"
+    );
+    assert!(
+        before_write
+            .iter()
+            .any(|l| l.starts_with("saved both files in ")),
+        "{seen:?}"
+    );
 }

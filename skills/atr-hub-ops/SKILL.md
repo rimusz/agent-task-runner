@@ -40,7 +40,8 @@ atr worker drain --name <n> | undrain --name <n>
 # /hub cycles|reassign|reset) to the hub;
 # needs the same key file in [hub] command_token_file and [hub_report] command_token_file
 # Or the bot in the hub service: atr service move-bot hub [--dry-run] (off in config.toml,
-# then on in hub.toml; never both; restarts nothing; .bak of both; `move-bot worker` rolls back;
+# then on in hub.toml; never both; restarts nothing; both saved in move-bot-backup/<time>/; a run stopped halfway is
+# finished by the next; exit 1 if a service did not hand over; `move-bot worker` rolls back;
 # doctor `chat bot` fails a token on in both files). Task commands then answer "runs no tasks";
 # workers with no bot of their own leave their task alert cards to the hub's bot (atr status:
 # "task alerts: sent by the hub's chat bot"), and send them themselves if the hub is down 10 min

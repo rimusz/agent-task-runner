@@ -94,8 +94,14 @@ fn move_bot_to_the_hub_and_back() {
     assert!(out.contains("undo: atr service move-bot worker"), "{out}");
     assert!(!telegram_on(&worker));
     assert!(telegram_on(&hub));
-    assert!(worker.with_file_name("config.toml.bak").is_file());
-    assert!(hub.with_file_name("hub.toml.bak").is_file());
+    let saved: Vec<_> = std::fs::read_dir(worker.with_file_name("move-bot-backup"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].join("config.toml").is_file());
+    assert!(saved[0].join("hub.toml").is_file());
 
     // Again: nothing to move, and nothing changed.
     let (ok, out) = atr(home.path(), &worker, &["service", "move-bot", "hub"]);

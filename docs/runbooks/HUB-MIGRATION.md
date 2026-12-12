@@ -157,13 +157,15 @@ atr doctor | grep 'chat bot'          # telegram in the hub service (hub.toml), 
 It moves every bot that is on in `config.toml`:
 
 1. **Checks, and stops if one fails. Nothing is changed.** `hub.toml` exists, both files load, a bot is on in `config.toml`, and `hub.toml` names the same token (`bot_token_env`, `token_file`, `app_token_env`, `api_base`); another token would be another bot.
-2. **Saves** both files as `config.toml.bak` and `hub.toml.bak`.
+2. **Saves** both files in a new folder, `~/.config/atr/move-bot-backup/<UTC time>/config.toml` and `hub.toml`, with a `pending` marker. Every run has its own folder, so the files from before the first move stay there.
+
+It prints this list and the backup folder before it writes anything.
 3. **Writes `config.toml`** with `[telegram]` / `[slack] enabled = false`. The worker keeps the token settings and `allowed_chat_ids`: it uses them when it has to send a card itself and for the reply to the chat that started a task. The running worker reads its changed config within seconds; the command waits (up to a minute) until no process on the host holds the token's receiver lock.
 4. **Writes `hub.toml`** with `enabled = true`, plus the keys of that table `hub.toml` does not have yet (keys it has stay as they are), and waits until the hub service has taken the lock.
 
-So the bot is never on in both files. No service is restarted and no task is interrupted, so it does not wait for an idle worker. The lock checks need the token: in this shell's environment, in `shadow.env` beside the config, or in `[telegram] token_file`. When it cannot read it, it says the handover was not watched; check the hub's log.
+So the bot is never on in both files. If the command is stopped between 3 and 4 (Ctrl-C, a closed SSH session), the bot is off in both files and the `pending` marker stays: run `atr service move-bot hub` (or `worker`) again and it turns the bot on in its target (`… is already off (an earlier move stopped …; this run finishes it)`). No service is restarted and no task is interrupted, so it does not wait for an idle worker. The lock checks need the token: in this shell's environment, in `shadow.env` beside the config, or in `[telegram] token_file`. When it cannot read it, it says the handover was not watched; check the hub's log.
 
-Two warnings it can print:
+Two warnings it can print; with either it exits 1 (the files are moved all the same):
 
 - `a process on this host still received for the … token …`: the worker did not let go (it did not read its config again). The files are already moved; the lock keeps the hub from receiving until the worker lets go. `atr service restart --only worker` when the worker is idle.
 - `no process took the … token …`: the hub service is not running, or it has no token in its environment (the services read `shadow.env` only at start). `atr service restart --only hub`; that never interrupts a task.
@@ -176,7 +178,7 @@ What the bot in the hub does, and what it still answers with "runs no tasks", is
 atr service move-bot worker
 ```
 
-The same steps the other way: off in `hub.toml` first, then on in `config.toml`, waiting for each side. It keeps the `.bak` copies of both files as they were before this run. To go back to the exact files from before the first move instead, put the `.bak` copies back while the services run (they read a changed config within seconds) and check `atr doctor` shows no `chat bot` failure.
+The same steps the other way: off in `hub.toml` first, then on in `config.toml`, waiting for each side, with its own backup folder. To go back to the exact files from before the first move instead, copy `config.toml` and `hub.toml` from the oldest folder under `~/.config/atr/move-bot-backup/` back while the services run (they read a changed config within seconds), and check that `atr doctor` shows no `chat bot` failure.
 
 `atr service unsplit` (one process again) restores the `config.toml` saved at the split, where the bot is on; it does not need the bot moved back first.
 

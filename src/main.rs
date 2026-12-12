@@ -997,8 +997,10 @@ enum ServiceCmd {
     },
     /// Move the Telegram and Slack bot to the hub service or back to the
     /// worker service: off in one config, then on in the other, never on in
-    /// both. Backs both files up as `<file>.bak`; restarts nothing.
-    /// `atr service move-bot worker` undoes `move-bot hub`.
+    /// both. Saves both files under `move-bot-backup/<time>/` first;
+    /// restarts nothing. A move that was stopped halfway is finished by the
+    /// next run. `atr service move-bot worker` undoes `move-bot hub`. Exits
+    /// 1 when a service did not hand over in time (the files moved).
     MoveBot {
         /// The service that runs the bot from now on.
         #[arg(value_enum)]
@@ -2293,14 +2295,24 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 ServiceCmd::Unsplit { force } => {
                     atr::split::rollback(&pair, force, &atr::service::SystemOps)?
                 }
-                ServiceCmd::MoveBot { to, dry_run } => atr::bot_move::move_bot(
-                    &pair,
-                    to,
-                    atr::bot_move::MoveOpts {
-                        dry_run,
-                        ..Default::default()
-                    },
-                )?,
+                ServiceCmd::MoveBot { to, dry_run } => {
+                    // Lines are printed as they happen: the move waits for
+                    // the services in between.
+                    let done = atr::bot_move::move_bot(
+                        &pair,
+                        to,
+                        atr::bot_move::MoveOpts {
+                            dry_run,
+                            ..Default::default()
+                        },
+                        &mut |line| println!("{line}"),
+                    )?;
+                    return Ok(if done.warned {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    });
+                }
             };
             println!("{msg}");
             Ok(ExitCode::SUCCESS)

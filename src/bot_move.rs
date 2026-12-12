@@ -10,13 +10,18 @@
 //!    it goes to, plus the keys of that table the target file does not have
 //!    yet. A target that names another token is refused: that would be
 //!    another bot, not a move;
-//! 2. back both files up as `<file>.bak`;
+//! 2. save both files in a new folder `move-bot-backup/<UTC time>/` beside
+//!    them, with a `pending` marker that names the move;
 //! 3. write the file the bot leaves first and wait until no process on this
 //!    host holds the token's receiver lock ([`crate::bot_lock`]): a running
 //!    service reloads its config within seconds and lets the lock go after
 //!    its current long poll;
-//! 4. then write the file the bot goes to, and wait until a process holds
-//!    the lock again (the other service took it).
+//! 4. then write the file the bot goes to (and drop the marker), and wait
+//!    until a process holds the lock again (the other service took it).
+//!
+//! A run stopped between 3 and 4 (Ctrl-C, a kill) leaves the bot off in
+//! both files; the marker makes the next run, in either direction, turn it
+//! on in its target instead of refusing with "no chat bot is on".
 //!
 //! So the bot is never on in both files, and nothing is restarted: no task
 //! is interrupted. [`doctor_line`] is the `atr doctor` side: it flags a
@@ -169,6 +174,49 @@ pub struct Plan {
     pub to_text: String,
     /// Plain-word list of every edit, for the operator.
     pub notes: Vec<String>,
+    /// The backup folder of an earlier move that stopped before it wrote
+    /// its target: this plan finishes it.
+    pub resumes: Option<PathBuf>,
+}
+
+/// Folder beside the two configs that holds one folder per move.
+pub const BACKUP_DIR: &str = "move-bot-backup";
+/// In a move's backup folder while the move has written the file the bot
+/// leaves and not yet the file it goes to.
+const PENDING: &str = "pending";
+
+pub fn backup_root(pair: &Pair) -> PathBuf {
+    pair.worker_cfg
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(BACKUP_DIR)
+}
+
+/// The newest move that wrote the file the bot leaves and stopped before
+/// the other one: its folder and the bots it moved.
+fn pending(pair: &Pair) -> Option<(PathBuf, Vec<Bot>)> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(backup_root(pair))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join(PENDING).is_file())
+        .collect();
+    dirs.sort();
+    let dir = dirs.pop()?;
+    let text = fs::read_to_string(dir.join(PENDING)).ok()?;
+    let bots = BOTS
+        .into_iter()
+        .filter(|b| text.split_whitespace().any(|w| w == b.as_str()))
+        .collect();
+    Some((dir, bots))
+}
+
+fn clear_pending(pair: &Pair) {
+    if let Ok(rd) = fs::read_dir(backup_root(pair)) {
+        for e in rd.flatten() {
+            let _ = fs::remove_file(e.path().join(PENDING));
+        }
+    }
 }
 
 fn other(k: Kind) -> Kind {
@@ -235,7 +283,21 @@ pub fn plan(pair: &Pair, to: Kind) -> Result<Plan> {
         .with_context(|| format!("parse {}", to_path.display()))?;
     let (fname, tname) = (file_name(from_path), file_name(to_path));
 
-    let bots: Vec<Bot> = BOTS.into_iter().filter(|b| on(&from_cfg, *b)).collect();
+    // A bot an earlier, stopped move left off in both files.
+    let (resumes, stuck) = match pending(pair) {
+        Some((dir, bots)) => {
+            let stuck: Vec<Bot> = bots
+                .into_iter()
+                .filter(|b| !on(&from_cfg, *b) && !on(&to_cfg, *b))
+                .collect();
+            ((!stuck.is_empty()).then_some(dir), stuck)
+        }
+        None => (None, Vec::new()),
+    };
+    let bots: Vec<Bot> = BOTS
+        .into_iter()
+        .filter(|b| on(&from_cfg, *b) || stuck.contains(b))
+        .collect();
     if bots.is_empty() {
         let already: Vec<&str> = BOTS
             .into_iter()
@@ -258,7 +320,11 @@ pub fn plan(pair: &Pair, to: Kind) -> Result<Plan> {
     for bot in &bots {
         let table = bot.as_str();
         set_enabled(&mut from_doc, table, false);
-        notes.push(format!("{fname}: [{table}] enabled = false"));
+        notes.push(if stuck.contains(bot) {
+            format!("{fname}: [{table}] is already off (an earlier move stopped before it turned it on in {tname}; this run finishes it)")
+        } else {
+            format!("{fname}: [{table}] enabled = false")
+        });
         let added = fill_missing(&from_doc, &mut to_doc, table);
         set_enabled(&mut to_doc, table, true);
         notes.push(if on(&to_cfg, *bot) {
@@ -298,9 +364,9 @@ pub fn plan(pair: &Pair, to: Kind) -> Result<Plan> {
                 bot.as_str()
             );
         }
-        if *bot == Bot::Telegram && t.telegram.allowed_chat_ids.is_empty() {
+        if *bot == Bot::Telegram && crate::telegram::allowed_chats(&t.telegram).is_empty() {
             notes.push(format!(
-                "note: [telegram] allowed_chat_ids is empty in {tname}; the bot there answers no chat until it is set"
+                "note: [telegram] has no allowed chat in {tname} (allowed_chat_ids, chat_id_file); the bot there answers no chat until one is set"
             ));
         }
     }
@@ -312,6 +378,7 @@ pub fn plan(pair: &Pair, to: Kind) -> Result<Plan> {
         from_text,
         to_text,
         notes,
+        resumes,
     })
 }
 
@@ -373,33 +440,72 @@ fn names(bots: &[Bot]) -> String {
         .join(" and ")
 }
 
-/// `atr service move-bot <hub|worker>`.
-pub fn move_bot(pair: &Pair, to: Kind, opts: MoveOpts) -> Result<String> {
+/// Save both files in a new folder under [`backup_root`].
+fn backup(pair: &Pair) -> Result<PathBuf> {
+    let root = backup_root(pair);
+    let stamp = jiff::Timestamp::now()
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string();
+    let mut dir = root.join(&stamp);
+    let mut n = 2;
+    while dir.exists() {
+        dir = root.join(format!("{stamp}-{n}"));
+        n += 1;
+    }
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    for p in [&pair.worker_cfg, &pair.hub_cfg] {
+        let to = dir.join(file_name(p));
+        crate::util::copy_file(p, &to)?;
+        if let Ok(meta) = fs::metadata(p) {
+            let _ = fs::set_permissions(&to, meta.permissions());
+        }
+    }
+    Ok(dir)
+}
+
+/// What [`move_bot`] ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome {
+    /// The files moved, but a service did not let go or did not take over
+    /// in time (or the handover could not be watched): it printed why.
+    pub warned: bool,
+}
+
+/// `atr service move-bot <hub|worker>`. Each line goes to `say` as it
+/// happens, so the operator sees the plan before the first write.
+pub fn move_bot(
+    pair: &Pair,
+    to: Kind,
+    opts: MoveOpts,
+    say: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
     let plan = plan(pair, to)?;
     let from = other(to);
     let (from_path, to_path) = (path_of(pair, from), path_of(pair, to));
+    let (fname, tname) = (file_name(from_path), file_name(to_path));
     let what = names(&plan.bots);
     let back = format!("atr service move-bot {}", from.as_str());
+    let head = format!(
+        "move {what} from the {} service to the {} service",
+        from.as_str(),
+        to.as_str()
+    );
     if opts.dry_run {
-        let mut out = vec![format!(
-            "dry run: would move {what} from the {} service to the {} service. Nothing was changed.",
-            from.as_str(),
-            to.as_str()
-        )];
-        out.extend(plan.notes.iter().map(|n| format!("  {n}")));
-        out.push(format!(
-            "{} is written first; {} only once no process on this host receives for the token any more. No service is restarted.",
-            file_name(from_path),
-            file_name(to_path)
+        say(&format!("dry run: would {head}. Nothing was changed."));
+        for n in &plan.notes {
+            say(&format!("  {n}"));
+        }
+        say(&format!(
+            "{fname} is written first; {tname} only once no process on this host receives for the token any more. No service is restarted."
         ));
-        out.push(format!(
-            "backup: {}.bak and {}.bak   undo: {back}",
-            from_path.display(),
-            to_path.display()
+        say(&format!(
+            "backup: {}/<time>/   undo: {back}",
+            backup_root(pair).display()
         ));
-        return Ok(out.join("\n"));
+        return Ok(Outcome { warned: false });
     }
 
+    let mut warned = false;
     let from_cfg = load_config(from_path)?;
     let watched: Vec<Bot> = plan
         .bots
@@ -407,11 +513,14 @@ pub fn move_bot(pair: &Pair, to: Kind, opts: MoveOpts) -> Result<String> {
         .copied()
         .filter(|b| !plan.already_on.contains(b))
         .collect();
+    // A lock this shell cannot open is not watched: it would look like
+    // "done" at once.
     let locks: Vec<(Bot, PathBuf)> = watched
         .iter()
         .filter_map(|b| {
             token_id(&from_cfg, from_path, *b)
                 .lock()
+                .filter(|p| held(p).is_some())
                 .map(|p| (*b, p.to_path_buf()))
         })
         .collect();
@@ -421,23 +530,38 @@ pub fn move_bot(pair: &Pair, to: Kind, opts: MoveOpts) -> Result<String> {
         .filter(|b| !locks.iter().any(|(l, _)| l == b))
         .collect();
 
-    let from_bak = crate::config_edit::backup_config(from_path)?;
-    let to_bak = crate::config_edit::backup_config(to_path)?;
-    crate::config_edit::write_atomic(from_path, &plan.from_text)?;
-    let mut out = vec![format!(
-        "moving {what} from the {} service to the {} service:",
-        from.as_str(),
-        to.as_str()
-    )];
-    out.extend(plan.notes.iter().map(|n| format!("  {n}")));
+    let dir = backup(pair)?;
+    say(&format!("{head}:"));
+    for n in &plan.notes {
+        say(&format!("  {n}"));
+    }
+    say(&format!("saved both files in {}", dir.display()));
+    // Before the first write: a run stopped from here on is finished by
+    // the next one.
+    fs::write(dir.join(PENDING), format!("{} {what}\n", to.as_str()))
+        .with_context(|| format!("write {}", dir.join(PENDING).display()))?;
+    if let Err(e) = crate::config_edit::write_atomic(from_path, &plan.from_text) {
+        let _ = fs::remove_file(dir.join(PENDING));
+        return Err(e)
+            .with_context(|| format!("write {}; nothing was changed", from_path.display()));
+    }
+    say(&format!("wrote {fname}"));
 
+    if !locks.is_empty() {
+        say(&format!(
+            "waiting up to {}s for the {} service to let the {} token go …",
+            opts.wait.as_secs(),
+            from.as_str(),
+            names(&locks.iter().map(|(b, _)| *b).collect::<Vec<_>>())
+        ));
+    }
     let still = wait_locks(&locks, false, opts.wait);
     if !still.is_empty() {
-        out.push(format!(
-            "warning: a process on this host still received for the {} token {}s after {} turned it off. It may not have read its config again: `atr service restart --only {}`{}. The {} service takes the bot once it lets go.",
+        warned = true;
+        say(&format!(
+            "warning: a process on this host still received for the {} token {}s after {fname} turned it off. It may not have read its config again: `atr service restart --only {}`{}. The {} service takes the bot once it lets go.",
             names(&still),
             opts.wait.as_secs(),
-            file_name(from_path),
             from.as_str(),
             if from == Kind::Worker { " (when the worker is idle)" } else { "" },
             to.as_str()
@@ -445,67 +569,79 @@ pub fn move_bot(pair: &Pair, to: Kind, opts: MoveOpts) -> Result<String> {
     }
     if let Err(e) = crate::config_edit::write_atomic(to_path, &plan.to_text) {
         // Put the bot back where it was: never leave it off in both files.
-        let undo = crate::util::copy_file(&from_bak, from_path);
+        let saved = dir.join(&fname);
+        let undo = crate::util::copy_file(&saved, from_path);
+        if undo.is_ok() {
+            let _ = fs::remove_file(dir.join(PENDING));
+        }
         bail!(
             "writing {} failed: {e:#}. {}",
             to_path.display(),
             match undo {
-                Ok(_) => format!("{} was put back from its backup.", from_path.display()),
+                Ok(_) => format!("{} was put back from {}.", from_path.display(), saved.display()),
                 Err(e2) => format!(
-                    "Putting {} back also failed ({e2:#}); its old text is in {}",
+                    "Putting {} back also failed ({e2:#}); run `atr service move-bot {}` again to finish, or copy {} back",
                     from_path.display(),
-                    from_bak.display()
+                    to.as_str(),
+                    saved.display()
                 ),
             }
         );
     }
-    if still.is_empty() {
-        // Only a bot that receives takes the lock: Slack without
-        // allowed_user_ids posts alerts and opens no socket.
-        let to_cfg = parse_config_toml(&plan.to_text)?;
-        let receiving: Vec<(Bot, PathBuf)> = locks
-            .iter()
-            .filter(|(b, _)| receives(&to_cfg, *b))
-            .cloned()
-            .collect();
-        let late = wait_locks(&receiving, true, opts.wait);
-        let took: Vec<Bot> = receiving
-            .iter()
-            .map(|(b, _)| *b)
-            .filter(|b| !late.contains(b))
-            .collect();
-        if !took.is_empty() {
-            out.push(format!(
-                "the {} service receives for {} now",
-                to.as_str(),
-                names(&took)
-            ));
-        }
-        if !late.is_empty() {
-            out.push(format!(
-                "warning: no process took the {} token within {}s. Is the {} service running on {}? `atr service restart --only {}`{}",
-                names(&late),
-                opts.wait.as_secs(),
-                to.as_str(),
-                to_path.display(),
-                to.as_str(),
-                if to == Kind::Worker { " (when idle)" } else { "" }
-            ));
-        }
+    clear_pending(pair);
+    say(&format!("wrote {tname}"));
+
+    // Only a bot that receives takes the lock: Slack without
+    // allowed_user_ids posts alerts and opens no socket. A bot whose old
+    // receiver never let go cannot be taken yet.
+    let to_cfg = parse_config_toml(&plan.to_text)?;
+    let receiving: Vec<(Bot, PathBuf)> = locks
+        .iter()
+        .filter(|(b, _)| receives(&to_cfg, *b) && !still.contains(b))
+        .cloned()
+        .collect();
+    if !receiving.is_empty() {
+        say(&format!(
+            "waiting up to {}s for the {} service to take it …",
+            opts.wait.as_secs(),
+            to.as_str()
+        ));
+    }
+    let late = wait_locks(&receiving, true, opts.wait);
+    let took: Vec<Bot> = receiving
+        .iter()
+        .map(|(b, _)| *b)
+        .filter(|b| !late.contains(b))
+        .collect();
+    if !took.is_empty() {
+        say(&format!(
+            "the {} service receives for {} now",
+            to.as_str(),
+            names(&took)
+        ));
+    }
+    if !late.is_empty() {
+        warned = true;
+        say(&format!(
+            "warning: no process took the {} token within {}s. Is the {} service running on {}? `atr service restart --only {}`{}",
+            names(&late),
+            opts.wait.as_secs(),
+            to.as_str(),
+            to_path.display(),
+            to.as_str(),
+            if to == Kind::Worker { " (when idle)" } else { "" }
+        ));
     }
     if !unread.is_empty() {
-        out.push(format!(
-            "the {} token is not readable from this shell, so the handover was not watched; check the {} service's log",
+        warned = true;
+        say(&format!(
+            "warning: the {} token or its lock file is not readable from this shell, so the handover was not watched; check the {} service's log",
             names(&unread),
             to.as_str()
         ));
     }
-    out.push(format!(
-        "backup: {} and {}   undo: {back}",
-        from_bak.display(),
-        to_bak.display()
-    ));
-    Ok(out.join("\n"))
+    say(&format!("backup: {}   undo: {back}", dir.display()));
+    Ok(Outcome { warned })
 }
 
 #[cfg(test)]
