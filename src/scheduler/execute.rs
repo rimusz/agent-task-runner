@@ -870,27 +870,39 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
     let _ = shared.db.set_handoff(&key, None);
 
-    let pid_slot = Arc::new(Mutex::new(None));
-    {
+    // The entry the dispatcher made for this claim keeps its `kill` cell:
+    // that cell is how this run removes its own entry and only its own
+    // (`Shared::release_inflight`, #486). A run started without one (tests
+    // call `run_claimed` directly) owns the entry it makes here.
+    let mut own_entry = None;
+    let pid_slot = {
         let mut map = crate::util::lock_or_recover(&shared.inflight);
         if let Some(slot) = map.get_mut(&key) {
             slot.run_id = run_id;
-            slot.kill = pid_slot.clone();
             slot.provider = provider.name.clone();
             slot.shadow = task.shadow;
+            slot.kill.clone()
         } else {
+            let kill = Arc::new(Mutex::new(None));
             map.insert(
                 key.clone(),
                 InFlight {
                     provider: provider.name.clone(),
                     pid: 0,
                     run_id,
-                    kill: pid_slot.clone(),
+                    kill: kill.clone(),
                     shadow: task.shadow,
                 },
             );
+            own_entry = Some(InflightSlot {
+                shared: shared.clone(),
+                key: key.clone(),
+                kill: kill.clone(),
+            });
+            kill
         }
-    }
+    };
+    let _own_entry = own_entry;
 
     notify_run(
         &shared,
@@ -1058,11 +1070,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         }
         tracing::info!(task = %key, "run was force-cancelled; no provider cooldown");
         if assistant {
-            shared
-                .inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+            shared.release_inflight(&key, &pid_slot);
             shared.kick.notify_waiters();
             let sh = Arc::clone(&shared);
             let k = key.clone();
@@ -1123,11 +1131,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 // See the end of this function: a requeued turn keeps its
                 // in-flight entry until its slot drops.
                 if !requeued {
-                    shared
-                        .inflight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&key);
+                    shared.release_inflight(&key, &pid_slot);
                 }
                 shared.kick.notify_waiters();
                 let sh = Arc::clone(&shared);
@@ -1974,15 +1978,12 @@ pub(super) async fn run_claimed_with_proof_timings(
                 .get_task(&key)?
                 .is_some_and(|t| t.status == "queued");
         // Free the chat for its next message at once, except when this
-        // turn was queued again: then the next run may be claimed before
-        // this one's in-flight slot drops, and that drop would remove the
-        // new run's entry (the reconciler then failed it as orphaned).
+        // turn was queued again: its retry starts once this run's slot
+        // drops. Either way only this run's own entry goes: the next turn
+        // may hold the key before this slot drops, and losing its entry let
+        // selfheal requeue that live turn and start a second CLI (#486).
         if !requeued {
-            shared
-                .inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+            shared.release_inflight(&key, &pid_slot);
         }
         shared.kick.notify_waiters();
         let sh = Arc::clone(&shared);
