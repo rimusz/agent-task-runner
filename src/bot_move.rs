@@ -602,7 +602,12 @@ pub fn move_bot(
             .with_context(|| format!("write {}; nothing was changed", from_path.display()));
     }
     // With the time of that write, so a hand edit later makes it stale.
-    let _ = mark_pending(&dir, to, &what, Some(from_path));
+    if let Err(e) = mark_pending(&dir, to, &what, Some(from_path)) {
+        say(&format!(
+            "note: could not record the time of that write in {} ({e}); if this run stops before it ends, remove that file after any hand edit",
+            dir.join(PENDING).display()
+        ));
+    }
     say(&format!("wrote {fname}"));
 
     if !locks.is_empty() {

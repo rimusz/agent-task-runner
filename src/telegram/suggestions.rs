@@ -173,11 +173,12 @@ pub(super) fn claim_turn(
 
 /// Move the planned pass from `seen` (the time this tick read) to `later`,
 /// in one transaction. False when another tick or process moved it first:
-/// that one runs the pass, this one does nothing.
+/// that one runs the pass, this one does nothing. An empty value counts as
+/// no plan, as [`meta`] reads it.
 pub(super) fn claim_pass(shared: &Shared, seen: Option<&str>, later: &str) -> Result<bool> {
     let mut won = false;
     shared.db.meta_update(META_NEXT, |old| {
-        (old == seen).then(|| {
+        (old.filter(|s| !s.is_empty()) == seen).then(|| {
             won = true;
             later.to_string()
         })
@@ -228,23 +229,32 @@ pub(super) fn pass_now_from(
         Err(why) => return Ok(Err(why)),
     };
     let now = jiff::Timestamp::now();
-    if let Err(why) = claim_turn(shared, cfg, now)? {
-        return Ok(Err(why));
-    }
+    // The pass first, then the turn, in the same order as a tick: of a
+    // `now` and a due tick racing for the day's last turn, exactly one
+    // queues.
     let later = crate::rfc3339::millis(now + every(cfg));
     if !claim_pass(shared, seen.as_deref(), &later)? {
-        refund_turn(shared, now);
         return Ok(Err(Skip::Taken));
+    }
+    if let Err(why) = claim_turn(shared, cfg, now)? {
+        unclaim_pass(shared, seen.as_deref(), &later);
+        return Ok(Err(why));
     }
     if let Err(e) = queue(shared, cfg, &target) {
         refund_turn(shared, now);
-        // Put the planned pass back where it was.
-        let _ = shared.db.meta_update(META_NEXT, |old| {
-            (old == Some(later.as_str())).then(|| seen.clone().unwrap_or_default())
-        });
+        unclaim_pass(shared, seen.as_deref(), &later);
         return Err(e);
     }
     Ok(Ok(()))
+}
+
+/// Put the planned pass back to `seen` while it is still the `later` this
+/// caller set. An empty value is the same as no plan: the next tick plans
+/// the first pass again.
+pub(super) fn unclaim_pass(shared: &Shared, seen: Option<&str>, later: &str) {
+    let _ = shared.db.meta_update(META_NEXT, |old| {
+        (old == Some(later)).then(|| seen.unwrap_or_default().to_string())
+    });
 }
 
 fn every(cfg: &Config) -> jiff::SignedDuration {
@@ -273,9 +283,9 @@ pub fn on_tick(shared: &Shared) {
         let Some(next) = seen.as_deref().and_then(crate::rfc3339::parse) else {
             // The first pass is one interval away.
             let first = crate::rfc3339::millis(now + every(&cfg));
-            shared
-                .db
-                .meta_update(META_NEXT, |old| old.is_none().then(|| first.clone()))?;
+            shared.db.meta_update(META_NEXT, |old| {
+                old.is_none_or(str::is_empty).then(|| first.clone())
+            })?;
             return Ok(());
         };
         if now < next {
@@ -284,8 +294,12 @@ pub fn on_tick(shared: &Shared) {
         // Not ready (busy chat, assistant off, no chat): this pass stays
         // due and is tried on the next tick. `atr doctor` warns while the
         // assistant is off.
-        let Ok(target) = ready(shared, &cfg) else {
-            return Ok(());
+        let target = match ready(shared, &cfg) {
+            Ok(t) => t,
+            Err(why) => {
+                tracing::debug!("suggestions: pass waits: {}", why.words());
+                return Ok(());
+            }
         };
         // Move the next time from the one this tick read, in one
         // transaction: only one tick (one process) takes this pass.

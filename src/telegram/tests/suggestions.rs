@@ -363,9 +363,10 @@ fn a_pass_skipped_while_the_assistant_is_off_runs_once_it_is_on() {
     assert!((next_at(&shared).unwrap() - jiff::Timestamp::now()).as_secs() > 23 * 3600);
 }
 
-/// `/suggestions now` takes the planned pass with the same claim as a tick:
-/// one that read a time another caller has moved since queues nothing and
-/// gives its turn back.
+/// `/suggestions now` takes the planned pass with the same claim as a tick,
+/// before the day's turn: one that read a time another caller has moved
+/// since queues nothing and never touches the budget, so the caller that
+/// took the pass also gets the day's last turn.
 #[test]
 fn a_pass_now_that_loses_the_claim_queues_nothing() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
@@ -384,11 +385,7 @@ fn a_pass_now_that_loses_the_claim_queues_nothing() {
         .pending_messages(&assistant_task_key(42))
         .unwrap()
         .is_empty());
-    assert_eq!(
-        turns(&shared).as_deref(),
-        Some("0"),
-        "the turn is given back"
-    );
+    assert_eq!(turns(&shared), None, "the budget is not touched");
     assert_eq!(
         shared.db.meta_get("suggestions.next_at").unwrap(),
         Some(later)
@@ -433,4 +430,54 @@ fn a_pass_goes_to_the_first_owner_chat() {
         .pending_messages(&assistant_task_key(42))
         .unwrap()
         .is_empty());
+}
+
+/// A `/suggestions now` refused before any tick planned a pass leaves no
+/// plan behind that would block the first one: the next tick plans it, and
+/// a later `now` is not told another pass started.
+#[test]
+fn a_refused_pass_now_before_the_first_tick_leaves_the_plan_free() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+    shared
+        .db
+        .meta_set(&format!("suggestions.turns.{day}"), "2")
+        .unwrap();
+    let o = say(&shared, "/suggestions now");
+    assert!(o.text.contains("today's budget is used"), "{}", o.text);
+    assert_eq!(next_at(&shared), None, "no plan left by the refused now");
+    crate::telegram::suggestions::on_tick(&shared);
+    let first = next_at(&shared).expect("the first pass is planned");
+    assert!((first - jiff::Timestamp::now()).as_secs() > 23 * 3600);
+    // The same for a claim given back after a failed enqueue.
+    let fresh = harness_shared_with(ON);
+    let later =
+        crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24));
+    assert!(crate::telegram::suggestions::claim_pass(&fresh, None, &later).unwrap());
+    crate::telegram::suggestions::unclaim_pass(&fresh, None, &later);
+    assert!(say(&fresh, "/suggestions now")
+        .text
+        .contains("Looking around"));
+}
+
+/// No chat to send to keeps the pass due, like the assistant off.
+#[test]
+fn a_pass_with_no_chat_stays_due() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ON);
+    shared
+        .config
+        .write()
+        .unwrap()
+        .telegram
+        .allowed_chat_ids
+        .clear();
+    make_due(&shared);
+    crate::telegram::suggestions::on_tick(&shared);
+    assert!(
+        next_at(&shared).unwrap() < jiff::Timestamp::now(),
+        "still due"
+    );
+    assert_eq!(turns(&shared), None, "no budget spent");
 }

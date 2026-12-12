@@ -466,12 +466,18 @@ fn a_stale_marker_does_not_turn_a_bot_on() {
     crate::config_edit::write_atomic(&pair.worker_cfg, &p.from_text).unwrap();
     mark_pending(&dir, Kind::Hub, "telegram", Some(&pair.worker_cfg)).unwrap();
     // Hand restore, then a hand edit back to the same bytes the move wrote.
-    // The sleeps keep the times apart on a file system with a coarse clock.
-    std::thread::sleep(Duration::from_millis(50));
     crate::util::copy_file(&dir.join("config.toml"), &pair.worker_cfg).unwrap();
     assert!(cfg(&pair.worker_cfg).telegram.enabled);
-    std::thread::sleep(Duration::from_millis(50));
     crate::config_edit::write_atomic(&pair.worker_cfg, &p.from_text).unwrap();
+    // A hand edit comes seconds later; set that time outright, so a file
+    // system with a coarse clock cannot give the edit the move's own time.
+    let written = fs::metadata(&pair.worker_cfg).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&pair.worker_cfg)
+        .unwrap()
+        .set_modified(written + Duration::from_secs(5))
+        .unwrap();
     for to in [Kind::Hub, Kind::Worker] {
         let e = run(&pair, to, fast()).unwrap_err().to_string();
         assert!(e.contains("no chat bot is on"), "{e}");

@@ -403,7 +403,8 @@ pub fn multipart_document_in(
     let boundary = format!("atr{:x}", Timestamp::now().as_nanosecond());
     // The name and caption can come from a worker's reply (the hub sends a
     // forwarded `/diff` for it): a `"`, CR or LF must not end the quoted
-    // name or the header, and a caption without CR cannot start a part.
+    // name or the header, and no caption line may start with `--` (a part
+    // delimiter, also to a parser that takes a bare LF).
     let filename: String = filename
         .chars()
         .map(|c| {
@@ -414,7 +415,18 @@ pub fn multipart_document_in(
             }
         })
         .collect();
-    let caption = caption.replace('\r', "");
+    let caption = caption
+        .replace('\r', "")
+        .split('\n')
+        .map(|l| {
+            if l.starts_with("--") {
+                format!(" {l}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let caption = caption.as_str();
     let mut b: Vec<u8> = Vec::new();
     let mut field = |name: &str, val: &str| {
@@ -474,12 +486,20 @@ mod tests {
         );
         assert_eq!(text.matches("name=\"chat_id\"\r\n").count(), 1, "{text}");
         assert!(!text.contains("cap\r"), "{text}");
-        // Parts: chat_id, caption, document.
+        // Parts: chat_id, caption, document, and the closing line; no other
+        // line starts like a delimiter, CRLF or bare LF.
         assert_eq!(
             text.matches(&format!("--{boundary}\r\n")).count(),
             3,
             "{text}"
         );
+        assert_eq!(
+            text.matches(&format!("--{boundary}--")).count(),
+            1,
+            "{text}"
+        );
+        let starts = text.split('\n').filter(|l| l.starts_with("--")).count();
+        assert_eq!(starts, 4, "{text}");
     }
 
     #[test]
