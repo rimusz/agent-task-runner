@@ -3335,6 +3335,46 @@ fn intake_assigns_to_the_roomier_worker_and_records_the_wait_reason() {
         lines.iter().any(|l| l.starts_with("hub waiting: ")),
         "{lines:?}"
     );
+    // #484: each worker's memory says the installed RAM too.
+    let workers = lines
+        .iter()
+        .find(|l| l.starts_with("hub workers: "))
+        .expect("hub workers line");
+    assert!(workers.contains(", 19.5 of 32 GB free"), "{workers}");
+}
+
+/// #484: a worker that does not report its installed RAM keeps the short
+/// form on the `atr status` line.
+#[test]
+fn status_lines_say_free_of_total_and_the_short_form_for_an_older_worker() {
+    let st = json!({"workers": [
+        {"name": "host-a", "state": "free",
+         "compute": {"load_per_core": 0.2, "max_load": 0.85,
+                     "available_memory_mb": 13414, "total_memory_mb": 49152}},
+        {"name": "host-b", "state": "free",
+         "compute": {"load_per_core": 0.1, "max_load": 0.85,
+                     "available_memory_mb": 10240, "total_memory_mb": null}},
+    ]});
+    let lines = placement::status_lines(&st);
+    assert_eq!(
+        lines,
+        vec![
+            "hub workers: host-a free load 0.20/0.85 per core, 13.1 of 48 GB free · \
+             host-b free load 0.10/0.85 per core, 10.0 GB free"
+                .to_string()
+        ]
+    );
+    // The hub reads the worker's own top-level field as well (additive).
+    let mut old = status_compute(1.0, 4, 10_240);
+    old["host"]["compute"]
+        .as_object_mut()
+        .unwrap()
+        .remove("total_memory_mb");
+    let c = placement::compute_from_status(&old).unwrap();
+    assert_eq!(c.memory_text().as_deref(), Some("10.0 GB free"));
+    old["host"]["total_memory_mb"] = json!(16384);
+    let c = placement::compute_from_status(&old).unwrap();
+    assert_eq!(c.memory_text().as_deref(), Some("10.0 of 16 GB free"));
 }
 
 // ------------------------------------------- repo -> worker routing (#216)
