@@ -201,8 +201,8 @@ changed with `atr config set <key> <value>`; the full list is in
   it `/hosts` and `/hub cycles` show only the bot's own machine with a note,
   and `/drain` and `/undrain` say they changed nothing. A bot you move into
   the hub service (`[telegram] enabled = true` in `hub.toml`, off in
-  `config.toml`) needs no key, but it runs no tasks, so task commands there
-  say so.
+  `config.toml`) needs no key for these, and hands task commands to the
+  workers with the same key in `[hub] command_token_file`.
 - **Alerts from the hub's bot.** When the bot runs in the hub service, a
   worker with no bot of its own sends its task alerts through the hub. Off
   until you move the bot to the hub.

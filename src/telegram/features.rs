@@ -43,6 +43,8 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
             }),
         ),
         ("skills", t.skills.enabled, None),
+        // The "assistant is off" warning comes from `suggestions::doctor_detail`.
+        ("suggestions", t.suggestions.enabled, None),
         (
             "items",
             t.items.enabled,
@@ -70,6 +72,7 @@ pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
         crate::items::doctor_detail(cfg),
         crate::automations::doctor_detail(cfg),
         crate::assistant_skills::doctor_detail(cfg),
+        super::suggestions::doctor_detail(cfg),
     ] {
         match detail {
             Some(Ok(line)) => {

@@ -9,6 +9,7 @@ mod hub_bot;
 mod hub_forward;
 mod items;
 mod skills;
+mod suggestions;
 
 #[test]
 fn human_reset_date_uses_the_offset_local_date() {
@@ -618,6 +619,7 @@ fn bot_commands_menu_equals_the_command_table() {
                 && c.group != command_table::Group::Items
                 && c.group != command_table::Group::Automations
                 && c.group != command_table::Group::Skills
+                && c.group != command_table::Group::Suggestions
         })
         .map(|c| c.name)
         .collect();
@@ -660,6 +662,7 @@ fn bot_commands_menu_equals_the_command_table() {
                 command_table::Group::Items
                     | command_table::Group::Automations
                     | command_table::Group::Skills
+                    | command_table::Group::Suggestions
             )
         })
         .count();
@@ -671,6 +674,7 @@ fn bot_commands_menu_equals_the_command_table() {
     cfg.items.enabled = true;
     cfg.automations.enabled = true;
     cfg.skills.enabled = true;
+    cfg.suggestions.enabled = true;
     let all = agent_commands_payload(&cfg);
     assert_eq!(
         all["commands"].as_array().unwrap().len(),
@@ -1096,6 +1100,7 @@ fn help_lists_commands() {
             && c.group != command_table::Group::Items
             && c.group != command_table::Group::Automations
             && c.group != command_table::Group::Skills
+            && c.group != command_table::Group::Suggestions
     }) {
         assert!(
             admin[0].text.contains(&format!("• /{}", c.name)),

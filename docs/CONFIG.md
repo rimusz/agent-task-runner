@@ -721,14 +721,17 @@ Chat turns themselves still use `[telegram.assistant] providers`.
 enabled`) on in one config per token. On a host with a hub service that is
 either `config.toml` (the worker service; the default after
 `atr service install`) or `hub.toml` (the hub service runs the bot), never
-both. A second atr on the same host with the same token turned on does not
+both. `atr service move-bot hub` moves it from `config.toml` to `hub.toml` in
+one step (`move-bot worker` moves it back), and `atr doctor` fails its
+`chat bot` line when one token is on in both files. A second atr on the same host with the same token turned on does not
 poll or open a socket: a lock file beside its config
 (`.atr-telegram-bot-<hash>.lock`, `.atr-slack-bot-<hash>.lock`; a hash, never
 the token) is taken, and it logs an error every 10 minutes until the first one
 stops, then takes over. It still sends its own alerts. A poller on another
 host gets HTTP 409 from Telegram, which atr logs as an error. A bot in the hub
-service (`--role hub`) runs the hub commands there and answers task commands
-and chat with "this bot runs in the hub service, which runs no tasks". With
+service (`--role hub`) runs the hub commands there, hands task commands to a
+worker (with `[hub] command_token_file`), and answers `/watch` and chat with
+"this bot runs in the hub service, which runs no tasks". With
 `enabled = false` and `bot_token_env` plus `allowed_chat_ids` still set, a
 process sends its alerts without polling. A hub with its bot on also sends
 the task alert cards of the workers that report to it and have no bot of
@@ -1143,6 +1146,47 @@ an old copy in the workspace is removed and the prompt has no list.
 in Telegram and Slack, owner only, in the `/` menu and `/help` only while
 on. `atr doctor` shows `skills on` with how many, and warns when the folder
 is missing or a file was left out.
+
+The suggestions pass (`[telegram.suggestions]`, #402). Off by default: with
+`enabled = false` nothing runs and no token is spent.
+
+```toml
+[telegram.suggestions]
+enabled = false
+every = "24h"                  # how often (at least 1h)
+focus = ""                     # what to look at, in plain words; empty = the whole host
+max_turns_per_day = 2          # assistant turns per UTC day for suggestions (the token budget)
+```
+
+Every `every` (the first one interval after it is switched on), the
+notify tick of the process that runs the bot queues one assistant turn in
+the owner chat. The chat is where `/suggestions on` was typed, else the
+first owner's Telegram chat, else the first allowed chat. The turn's
+message asks for at most three short next steps about `focus`, using only
+the live status every chat turn already carries and the knowledge files,
+or "Nothing to suggest right now." The pass is read-only: a turn that
+answers only the pass drives no `ATR:` line and no `/diag` follow-up, so
+nothing runs from it. When the owner's own message joins the same turn
+(sent while the pass waited), that turn keeps the normal command path.
+The day's budget and the next time are each taken in one transaction, so
+two ticks or two processes on one state db never both run a pass.
+
+- It needs the assistant on (`[telegram.assistant] enabled`); `atr doctor`
+  warns otherwise. A bot in the hub service runs no tasks, so it plans and
+  queues no pass there (`/suggestions now` gets the hub's "runs no tasks"
+  reply; status, `on` and `off` still answer).
+- It is a normal chat turn: it takes no worktree slot, does not count
+  toward a provider's `max_parallel`, and waits when real work fills the
+  provider.
+- At most `max_turns_per_day` turns a UTC day. A pass that finds the
+  budget used waits a full `every`. A chat that has a turn queued or
+  running is tried again on the next tick, and no pass is stacked on it.
+- `/suggestions` shows the state, next time, focus, chat and today's
+  budget. `/suggestions on` (also sets the chat to this one), `/suggestions
+  off` (pause) and `/suggestions now` (one pass now, from the budget) are
+  owner-only.
+- `atr doctor` shows `suggestions on` with `N of M turns today`, and warns
+  when the assistant is off or the tick failed in the last 24 hours.
 
 Session and answer rules for the chat (#400):
 

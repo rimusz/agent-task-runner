@@ -126,6 +126,10 @@ impl Target {
         };
         (!channel.is_empty()).then_some(Target::Slack { channel, thread })
     }
+    /// [`Target::assistant_key`] for the other chat features (#402).
+    pub(super) fn assistant_key_pub(&self) -> String {
+        self.assistant_key()
+    }
     /// The assistant chat session this target talks through.
     fn assistant_key(&self) -> String {
         match self {
@@ -529,7 +533,7 @@ pub fn run_has_watch(shared: &Shared, run_id: i64) -> bool {
 
 /// One incident per diagnosis turn: while the watch chat has a turn queued
 /// or running, a new incident gets its own plain card instead of joining it.
-fn can_ask(shared: &Shared, target: &Target) -> bool {
+pub(super) fn can_ask(shared: &Shared, target: &Target) -> bool {
     let key = target.assistant_key();
     !in_flight(shared, &key)
         && shared

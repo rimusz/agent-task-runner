@@ -39,8 +39,10 @@ atr worker drain --name <n> | undrain --name <n>
 # Bot in the worker service, hub in its own: the bot sends them (and /workers, /hosts,
 # /hub cycles|reassign|reset) to the hub;
 # needs the same key file in [hub] command_token_file and [hub_report] command_token_file
-# Or the bot in the hub service: [telegram]/[slack] enabled = true in hub.toml, false in
-# config.toml (never both: the second one does not poll). Task commands (/add /code /test /task
+# Or the bot in the hub service: atr service move-bot hub [--dry-run] (off in config.toml,
+# then on in hub.toml; never both; restarts nothing; both saved in move-bot-backup/<time>/; a run stopped halfway is
+# finished by the next; exit 1 if a service did not hand over; `move-bot worker` rolls back;
+# doctor `chat bot` fails a token on in both files). Task commands (/add /code /test /task
 # /retry /cancel /approve /pr /steer /diff), replies to task messages and card buttons then go to a
 # worker over POST /worker/chat with the same key (worker needs [hub_report] command_token_file and
 # [telegram] allowed_chat_ids); /watch and assistant chat answer "runs no tasks" for now;

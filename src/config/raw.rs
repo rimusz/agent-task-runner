@@ -521,6 +521,9 @@ pub struct RawTelegram {
     /// The assistant's local skills folder (#402). Absent = off.
     #[serde(default)]
     pub skills: RawSkills,
+    /// A periodic read-only suggestions pass by the assistant (#402). Absent = off.
+    #[serde(default)]
+    pub suggestions: RawSuggestions,
     /// Plain-dir ops workspace for `/add host` (created if missing).
     #[serde(default)]
     pub host_dir: String,
@@ -597,6 +600,22 @@ impl Default for RawSlack {
             alerts: RawSlackAlerts::default(),
         }
     }
+}
+
+/// `[telegram.suggestions]` (#402): a periodic read-only suggestions pass.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawSuggestions {
+    #[serde(default)]
+    pub enabled: bool,
+    /// How often. Empty = 24h; at least 1h.
+    #[serde(default)]
+    pub every: String,
+    /// What to look at, in plain words. Empty = the whole host.
+    #[serde(default)]
+    pub focus: String,
+    /// Assistant turns per UTC day for suggestions (the token budget). 0 = 2.
+    #[serde(default)]
+    pub max_turns_per_day: u32,
 }
 
 /// `[telegram.skills]` (#402): a folder of markdown how-tos for the assistant.

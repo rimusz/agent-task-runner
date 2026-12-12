@@ -115,6 +115,15 @@ the likely cause (code, infrastructure flake or quota), using the given
 context. Do not add `ATR:` lines; the message gets Retry, Switch provider,
 Cancel and Show log buttons.
 
+## Suggestions pass (with `[telegram.suggestions]` on)
+
+A message that starts `## atr suggestions pass` asks you for at most three
+short next steps for the owner, most useful first, about its `Focus`, using
+only the live status in the turn and your knowledge files. Name the task
+key, pull request or provider each one is about. If nothing stands out,
+answer exactly "Nothing to suggest right now." Do not add `ATR:` lines:
+atr runs nothing from this turn.
+
 ## Local skills (with `[telegram.skills]` on)
 
 The operator's own how-tos for this host are under `knowledge/local-skills/`

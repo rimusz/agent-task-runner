@@ -510,8 +510,10 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Bot silent, and `atr logs` shows `another atr process on this host already
   receives for this bot token`: the same token is turned on in two configs
   (on a host with a hub service, usually `config.toml` and `hub.toml`). Only
-  the first process to start polls. Set `[telegram] enabled = false` (or
-  `[slack] enabled = false`) in one of them and restart it. `getUpdates status
+  the first process to start polls. `atr doctor` fails its `chat bot` line.
+  `atr service move-bot hub` (or `worker`) turns it off in the other file;
+  by hand, set `[telegram] enabled = false` (or `[slack] enabled = false`) in
+  one of them and restart it. `getUpdates status
   409` with `Another process polls this bot token` is the same on two hosts,
   or a webhook on the token.
 - Task alerts missing after the bot moved to `hub.toml`: `atr status` on the
@@ -524,8 +526,10 @@ owner's env var, ok/warn/fail and days left without printing values.
   in 10 minutes is sent by the worker (`the hub did not take a task alert in
   time`).
 - The bot answers `This bot runs in the hub service, which runs no tasks`:
-  the bot is on in `hub.toml`. Hub commands work there; for `/add`, `/code`,
-  `/test` and chat move it back to `config.toml`
+  the bot is on in `hub.toml`. Hub commands work there, and task commands go
+  to a worker with the key set
+  ([hub-and-workers.md](hub-and-workers.md#task-commands-through-the-hub));
+  for `/watch` and chat with the assistant move it back to `config.toml`
   ([hub-and-workers.md](hub-and-workers.md#the-chat-bot-in-the-hub-service)).
 - The chat answered only `success` (#400, before this fix): the CLI exited 0
   with no answer text, typically grok `--resume` of a session idle for days
