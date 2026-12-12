@@ -707,6 +707,7 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/automation <n> [cancel]` | Show or cancel an automation | Automations (with [telegram.automations] on) |
 | `/skills` | The assistant's local skills | Skills (with [telegram.skills] on) |
 | `/skill <name>` | Show one local skill | Skills (with [telegram.skills] on) |
+| `/suggestions [on\|off\|now\|status]` | Read-only next-step suggestions | Suggestions (with [telegram.suggestions] on) |
 <!-- chat-commands:end -->
 
 Details (allowed private chats only):

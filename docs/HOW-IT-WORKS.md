@@ -475,6 +475,15 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   automatic action, and otherwise queues one assistant turn with source
   `watch` in the watch chat; the reply gets the incident's buttons. A handled
   event skips atr's own chat alert.
+- **Suggestions** (`src/telegram/suggestions.rs`, `[telegram.suggestions]`,
+  #402): `suggestions::on_tick` runs from `notify_batch::flush_due`. Off,
+  it returns at once. On, it keeps the next time in `meta`
+  (`suggestions.next_at`), checks the day's budget
+  (`suggestions.turns.<day>`) and `watch::can_ask`, and queues one chat
+  message with source `suggestions` in the target chat (`submit_with`, the
+  watch way). `assistant_reply_inner` clears every command of a run that
+  holds such a message, and `run_diag_followup` skips its `/diag` lines
+  (`run_has_suggestions`).
 - **Local skills** (`src/assistant_skills.rs`, `[telegram.skills]`, #402):
   `scheduler::execute` calls `assistant_skills::sync` right after the
   knowledge pack for a chat turn. It reads the folder (`read_dir`: `*.md`

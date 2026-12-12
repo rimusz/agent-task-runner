@@ -55,7 +55,9 @@ fn name_ok(name: &str) -> bool {
 /// the first line of text that is not a heading.
 fn description_of(text: &str) -> String {
     let mut lines = text.lines();
-    if text.starts_with("---") {
+    // A front-matter block only when it is closed; else the whole text counts.
+    let closed = text.starts_with("---") && text.lines().skip(1).any(|l| l.trim() == "---");
+    if closed {
         lines.next();
         for l in lines.by_ref() {
             if l.trim() == "---" {
@@ -116,7 +118,12 @@ pub fn read_dir(dir: &Path) -> Result<Found> {
                 .push(format!("{name} (use letters, digits, - and _)"));
             continue;
         }
-        if found.skills.iter().any(|s| s.name == name) {
+        // Any case: on a case-insensitive disk `Foo.md` and `foo.md` are one file.
+        if found
+            .skills
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&name))
+        {
             found.skipped.push(format!("{name} (named twice)"));
             continue;
         }
@@ -133,7 +140,15 @@ pub fn read_dir(dir: &Path) -> Result<Found> {
                 .push(format!("{name} (more than {MAX_SKILLS} skills)"));
             continue;
         }
-        let raw = std::fs::read_to_string(&path)?;
+        // One unreadable file (not UTF-8, no permission) is left out; it
+        // never empties the whole folder.
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                found.skipped.push(format!("{name} (cannot be read: {e})"));
+                continue;
+            }
+        };
         let text = crate::github_auth::redact_secrets(&raw);
         found.skills.push(Skill {
             name,
@@ -277,6 +292,7 @@ mod tests {
             "Tag, then push."
         );
         assert_eq!(description_of("# Only a heading\n"), "");
+        assert_eq!(description_of("---\nnot closed\nmore"), "not closed");
     }
 
     #[test]
@@ -314,6 +330,18 @@ mod tests {
         assert!(skipped.contains("huge (over 20 KB)"), "{skipped}");
         assert!(skipped.contains("bad name (use letters"), "{skipped}");
         assert!(read_dir(&d.join("missing")).unwrap().skills.is_empty());
+        // A file that is not UTF-8 is left out alone; a name in another case
+        // is the same skill.
+        std::fs::write(d.join("broken.md"), [0xff, 0xfe, 0x00]).unwrap();
+        // (A folder, so the two names are two entries on any disk.)
+        std::fs::create_dir(d.join("RELEASE")).unwrap();
+        std::fs::write(d.join("RELEASE/SKILL.md"), "# R\nother\n").unwrap();
+        let f = read_dir(d).unwrap();
+        let names: Vec<&str> = f.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["RELEASE", "cut-pr", "secret"]);
+        let skipped = f.skipped.join(" | ");
+        assert!(skipped.contains("broken (cannot be read"), "{skipped}");
+        assert!(skipped.contains("release (named twice)"), "{skipped}");
     }
 
     #[test]

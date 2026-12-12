@@ -16,6 +16,7 @@ mod model_cmd;
 mod notify_batch;
 mod shared_cmds;
 mod skills_cmds;
+pub mod suggestions;
 mod task_card;
 pub mod turn;
 pub mod watch;

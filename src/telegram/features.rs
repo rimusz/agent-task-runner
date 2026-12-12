@@ -44,6 +44,13 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
         ),
         ("skills", t.skills.enabled, None),
         (
+            "suggestions",
+            t.suggestions.enabled,
+            (t.suggestions.enabled && !t.assistant.enabled).then(|| {
+                "[telegram.suggestions] is on but [telegram.assistant] is off".to_string()
+            }),
+        ),
+        (
             "items",
             t.items.enabled,
             (t.items.enabled && !t.enabled && !cfg.slack.enabled).then(|| {
@@ -70,6 +77,7 @@ pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
         crate::items::doctor_detail(cfg),
         crate::automations::doctor_detail(cfg),
         crate::assistant_skills::doctor_detail(cfg),
+        super::suggestions::doctor_detail(cfg),
     ] {
         match detail {
             Some(Ok(line)) => {

@@ -86,6 +86,7 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
         cfg.telegram.items.enabled = true;
         cfg.telegram.automations.enabled = true;
         cfg.telegram.skills.enabled = true;
+        cfg.telegram.suggestions.enabled = true;
         cfg.telegram.skills.dir = cfg.worktree_root.join("no-such-skills-dir");
         // A broken items store: a table of that name with none of its columns.
         let conn = rusqlite::Connection::open(&cfg.state_db).unwrap();
@@ -96,7 +97,7 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
         .unwrap();
         let features = atr::telegram::features::list(&cfg);
         assert!(
-            features.iter().filter(|(_, on, _)| *on).count() >= 9,
+            features.iter().filter(|(_, on, _)| *on).count() >= 10,
             "{features:?}"
         );
     }

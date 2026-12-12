@@ -773,6 +773,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             super::hub_cmds::handle_hub(shared, chat, &mut parts)
         }
         "/hosts" | "/hub" | "/swarm" => hosts_outgoing(shared, chat, None),
+        "/suggestions" => super::suggestions::handle(shared, chat, &parts.collect::<Vec<_>>()),
         "/skills" | "/skill" => {
             let name = cmd.trim_start_matches('/');
             let rest = text

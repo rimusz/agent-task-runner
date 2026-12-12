@@ -130,6 +130,8 @@ pub fn flush_due(shared: &Shared) {
     super::watch::on_tick(shared);
     // #402 automations: due reminders (off: returns before any read).
     crate::automations::on_tick(shared);
+    // #402 suggestions: a periodic read-only pass (off: returns at once).
+    super::suggestions::on_tick(shared);
     let cfg = shared.config.read().unwrap().telegram.clone();
     if !cfg.enabled && bot_token(&cfg).is_none() {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
