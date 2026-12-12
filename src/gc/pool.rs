@@ -157,7 +157,9 @@ fn classify(cfg: &Config, db: &Db, view: &View, slot: &Path, now: Timestamp) -> 
             crate::poolslots::holder_why(h)
         ));
     }
-    let branch = worktree::current_branch(slot);
+    // Bounded (#479): a branch that does not answer is unknown, which keeps
+    // a `needs_attention` tree as if it were still its own.
+    let branch = worktree::current_branch_bounded(slot);
     for t in &on {
         let live = matches!(t.status.as_str(), "queued" | "running" | "held")
             || db.has_open_run(&t.key).unwrap_or(true);
