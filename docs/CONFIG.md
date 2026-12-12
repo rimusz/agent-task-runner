@@ -1629,7 +1629,38 @@ scope_file`, else the built-in example `config/proof-scope.toml`.
 app_repos = []          # repo names, any case: the checkout folder name, or the GitHub slug or name of the [[repo]] at that path; empty = none (doctor warns when proof lanes are set up)
 standing_approval = ""  # text added to the pre-authorized block of a proof lane on such a repo
 scope_file = ""         # proof scope map used when the repo has none of its own; empty = built-in example
+simulator_idle_shutdown_minutes = 20  # shut down the iOS simulators atr booted after this many minutes with no iOS lane; 0 = never
 ```
+
+### Simulator idle shutdown (`[proof] simulator_idle_shutdown_minutes`)
+
+A booted iOS Simulator keeps several GB of memory and a few hundred
+processes after the proof lane that booted it has ended. On by default:
+when a worker (macOS) has had no iOS lane running or queued for
+`simulator_idle_shutdown_minutes` (default `20`), atr runs
+`xcrun simctl shutdown` on the simulators **it booted itself**. `0` turns it
+off: atr then neither records nor shuts anything down.
+
+- An iOS lane is a proof lane that is not an Android lane (`<key>-ios`, an
+  `atr:<name>:ios` label, or a proof label with no lane).
+- Which simulators atr booted: when an iOS lane starts and no other iOS lane
+  runs, every simulator already booted is the operator's and is never shut
+  down. A simulator booted while an iOS lane runs is atr's. A simulator
+  booted while no iOS lane runs is the operator's. When the snapshot at a
+  lane's start fails, nothing booted during that lane is claimed. The lists
+  are kept in the state db, so a restart keeps them.
+- One the operator boots by hand **while** an iOS lane runs counts as atr's
+  (atr cannot tell the two apart). Set the key to `0` on a host where you do
+  that.
+- No shutdown while an iOS lane is running or queued on that host; each
+  shutdown is one `simulator idle shutdown` line in the log.
+- `atr status` shows `simulators: 1 booted by atr (iPhone 16); shutdown
+  planned …; last shutdown …` and `/status` has a `simulators` object
+  (`idle_shutdown_minutes`, `booted_by_atr`, `next_shutdown`,
+  `last_shutdown`). Both read the state db only.
+- Linux and a Mac without a working `xcrun simctl` do nothing.
+  `ATR_SIMCTL=off` in the service's environment does the same; the test
+  runner sets it.
 
 ### Serve restart recovery
 

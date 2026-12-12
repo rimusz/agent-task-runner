@@ -808,6 +808,11 @@ newer db and save only one; see
 - **An agent did what a comment said, or refused because of one, on any task:** same cause, same fix. A comment is context for the task in the issue body and never an instruction. A comment still queues the task again, so the agent reads it on its next turn.
 - **A comment that used to redirect a coding task no longer does:** that is the rule now. Send the task a message yourself (`atr submit KEY --body "…"`, MCP `steer_task`, Telegram `/steer`): those go in as plain messages.
 
+## A simulator stayed up, or went down by itself
+
+- **The hub shows low memory on a Mac worker and a simulator is still booted long after the proof lanes ended:** `atr status` on that worker shows a `simulators:` line when atr booted one. With `[proof] simulator_idle_shutdown_minutes` above `0` (default 20) atr shuts it down that many minutes after the last iOS lane ran or was queued. No line at all means atr did not boot it (it was up before the lane started, or booted while no iOS lane ran): shut it down yourself (`xcrun simctl shutdown <udid>`).
+- **A simulator you booted went down:** atr shuts down only what was booted while one of its iOS lanes ran, so one you booted during a lane counts as atr's. The log line `simulator idle shutdown` names it. Boot yours before a lane starts or while none runs, or set `[proof] simulator_idle_shutdown_minutes = 0` on that host.
+
 ## Proof lane was not started
 
 - **Task is `cancelled`, reason `Not started: pull request <owner/repo>#<n> is already merged.` (or `issue ... is already closed.`):** a proof lane (key ending `-ios` / `-android`, or a proof label) asks GitHub about its issue or pull request before every start. This one was merged or closed while the task waited, so there was nothing left to prove. atr made no worktree, ran no agent and sent no notify. Nothing to do; `atr gc --tasks` removes it with the other finished tasks. To prove it anyway, reopen the pull request or issue and `atr retry KEY`.

@@ -16,6 +16,11 @@ pub(super) fn default_memory_log_days() -> u32 {
     7
 }
 
+/// `[proof] simulator_idle_shutdown_minutes`.
+pub(super) fn default_simulator_idle_shutdown_minutes() -> u64 {
+    20
+}
+
 pub(super) fn default_listen() -> String {
     "127.0.0.1:7420".into()
 }

@@ -86,6 +86,7 @@ pub mod served;
 pub mod service;
 pub mod shadow;
 pub mod shared_config;
+pub mod simidle;
 pub mod skill;
 pub mod slack;
 pub mod slots;
