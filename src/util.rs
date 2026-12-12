@@ -591,16 +591,23 @@ fn send_sighup(pid: i32) -> Result<()> {
 /// `cargo test` sent it a SIGHUP per edit. The pid is recorded instead.
 #[cfg(test)]
 fn send_sighup(pid: i32) -> Result<()> {
-    SIGHUPS_NOT_SENT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(pid);
+    SIGHUPS_NOT_SENT.with(|s| s.borrow_mut().push(pid));
     Ok(())
 }
 
-/// Pids a unit test would have sent SIGHUP to.
 #[cfg(test)]
-pub(crate) static SIGHUPS_NOT_SENT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// Pids a unit test would have sent SIGHUP to, per test thread: tests
+    /// run in parallel, and one that clears the list must not empty another
+    /// test's record (#486).
+    static SIGHUPS_NOT_SENT: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Take the pids this thread would have sent SIGHUP to.
+#[cfg(test)]
+pub(crate) fn take_sighups_not_sent() -> Vec<i32> {
+    SIGHUPS_NOT_SENT.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
 
 /// Run `f` on this thread and return what it logged at WARN and up, for a
 /// unit test that checks an error is not dropped without a log line.
@@ -916,10 +923,7 @@ mod tests {
         assert!(pidfile_owner_alive(&cfg));
         sighup_daemon(&cfg).unwrap();
         assert!(
-            SIGHUPS_NOT_SENT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&me),
+            take_sighups_not_sent().contains(&me),
             "the stub must have taken the signal"
         );
     }
@@ -945,15 +949,9 @@ mod tests {
         assert!(sighup_daemon_for(&cfg, &hub_toml).is_err());
         write_pid_for(&cfg, &hub_toml).unwrap();
         let me = std::process::id() as i32;
-        SIGHUPS_NOT_SENT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        take_sighups_not_sent();
         sighup_daemon_for(&cfg, &hub_toml).unwrap();
-        assert!(SIGHUPS_NOT_SENT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&me));
+        assert!(take_sighups_not_sent().contains(&me));
         assert!(dir.path().join("atr-hub.pid").exists());
         assert!(dir.path().join("atr.pid").exists());
     }

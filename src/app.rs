@@ -24,6 +24,9 @@ pub struct InFlight {
     pub provider: String,
     pub pid: u32,
     pub run_id: i64,
+    /// The live CLI pid. A new cell for every claim, so it also tells one
+    /// run's entry from the next run's entry of the same task
+    /// ([`Shared::release_inflight`]).
     pub kill: Arc<Mutex<Option<u32>>>,
     pub shadow: bool,
 }
@@ -217,6 +220,21 @@ pub struct SubmitOpts {
 }
 
 impl Shared {
+    /// Remove `key`'s in-flight entry only while it is still the one whose
+    /// `kill` cell is `own`. A run that freed its chat early (#400) may find
+    /// the next turn of the same task already claimed under the same key:
+    /// removing that entry let selfheal requeue the live turn and start a
+    /// second CLI next to it (#486). Returns whether an entry was removed.
+    pub fn release_inflight(&self, key: &str, own: &Arc<Mutex<Option<u32>>>) -> bool {
+        let mut map = crate::util::lock_or_recover(&self.inflight);
+        if map.get(key).is_some_and(|i| Arc::ptr_eq(&i.kill, own)) {
+            map.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn open(config_path: PathBuf) -> Result<Arc<Self>> {
         let config = load_config(&config_path)?;
         Self::from_config(config_path, config)
@@ -732,7 +750,7 @@ impl Shared {
             self.db.finish_run(info.run_id, "cancelled", Some(-2))?;
             self.db.set_status(key, "failed")?;
             let _ = self.db.release_pool_slots(key);
-            crate::util::lock_or_recover(&self.inflight).remove(key);
+            self.release_inflight(key, &info.kill);
             self.swarm.prune_if_settled(&self.db, key);
             let _ = crate::deps::hold_dependents(&self.db, key);
             {

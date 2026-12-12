@@ -1758,15 +1758,21 @@ except Exception:
         let start = std::time::Instant::now();
         loop {
             let pid_ready = kill.lock().unwrap().is_some();
-            if w.lock.is_dir() && pid_ready && w.pidfile.exists() {
+            // The agent makes the lock dir before it writes the owner and the
+            // pids into it, and `started` last. A cancel between the two finds
+            // a lock with no stand-in on record and reaps nothing (#486).
+            let lock_written =
+                fs::read_to_string(w.lock.join("started")).is_ok_and(|s| s.ends_with('\n'));
+            if lock_written && pid_ready && w.pidfile.exists() {
                 break;
             }
             if start.elapsed() > Duration::from_secs(120) {
                 let finished = handle.is_finished();
                 let err = fs::read_to_string(&w.errfile).unwrap_or_default();
                 panic!(
-                    "cancel fixture did not arm (lock={} pidfile={} kill={} thread_finished={finished} agent={err})",
+                    "cancel fixture did not arm (lock={} started={} pidfile={} kill={} thread_finished={finished} agent={err})",
                     w.lock.is_dir(),
+                    w.lock.join("started").exists(),
                     w.pidfile.exists(),
                     kill.lock().unwrap().is_some(),
                 );
