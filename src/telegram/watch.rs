@@ -795,6 +795,18 @@ fn post(shared: &Shared, cfg: &Config, target: &Target, text: String, markup: Op
         thread_id: None,
     };
     sent_for_test(target, &o);
+    // #447 part 3: this worker's chat comes through the hub's bot; the card
+    // rides on its reports (its buttons come back here with the hub's key).
+    if crate::hub_report::leave_chat_to_hub(
+        shared,
+        cfg,
+        "",
+        &target.encode(),
+        &o.text,
+        o.markup.as_ref(),
+    ) {
+        return;
+    }
     // Unit tests read what was sent from `SENT`; they never reach the network
     // (a test that sets the bot token would otherwise retry a dead endpoint).
     if cfg!(test) {
@@ -813,7 +825,6 @@ fn post(shared: &Shared, cfg: &Config, target: &Target, text: String, markup: Op
             crate::slack::client::send_outgoing(&cfg.slack, &token, &so);
         }
     }
-    let _ = shared;
 }
 
 #[cfg(test)]

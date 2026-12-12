@@ -125,10 +125,14 @@ pub(crate) fn item_origin_of_session(key: &str) -> Option<String> {
 /// Send plain text to an item or automation origin (`tg:<chat>`,
 /// `sl:<channel>[/<thread>]`) on this thread (#402). Nothing for an origin
 /// that does not decode or a front end that is off.
-pub(crate) fn send_to_origin(cfg: &Config, origin: &str, text: &str) {
+pub(crate) fn send_to_origin(shared: &Shared, cfg: &Config, origin: &str, text: &str) {
     let Some(target) = watch::Target::decode(origin) else {
         return;
     };
+    // #447 part 3: this worker's chat comes through the hub's bot.
+    if crate::hub_report::leave_chat_to_hub(shared, cfg, "", &target.encode(), text, None) {
+        return;
+    }
     #[cfg(test)]
     {
         let _ = cfg;
@@ -143,15 +147,25 @@ pub(crate) fn send_to_origin(cfg: &Config, origin: &str, text: &str) {
 
 /// [`send_to_origin`] on its own thread, for a caller on the scheduler's
 /// path (a task event): a slow Telegram or Slack never holds it.
-pub(crate) fn send_to_origin_async(cfg: &Config, origin: &str, text: &str) {
+pub(crate) fn send_to_origin_async(shared: &Shared, cfg: &Config, origin: &str, text: &str) {
     #[cfg(test)]
-    send_to_origin(cfg, origin, text);
+    send_to_origin(shared, cfg, origin, text);
     #[cfg(not(test))]
     {
+        // Held for the hub's bot here (a db write), not on the thread.
+        if watch::Target::decode(origin).is_some_and(|t| {
+            crate::hub_report::leave_chat_to_hub(shared, cfg, "", &t.encode(), text, None)
+        }) {
+            return;
+        }
         let (cfg, origin, text) = (cfg.clone(), origin.to_string(), text.to_string());
         let spawned = std::thread::Builder::new()
             .name("atr-automation-send".into())
-            .spawn(move || send_to_origin(&cfg, &origin, &text));
+            .spawn(move || {
+                if let Some(target) = watch::Target::decode(&origin) {
+                    items_cmds::send(&cfg, &target, text, None);
+                }
+            });
         if let Err(e) = spawned {
             tracing::warn!("automations: message not sent: {e}");
         }
@@ -164,8 +178,48 @@ pub(crate) static SENT_TO_ORIGIN: std::sync::Mutex<Vec<(String, String)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Ask the owner about an item (#402), off the caller's thread.
-pub(crate) fn ask_owner_about_item(cfg: &Config, item: &crate::items::Item) {
-    items_cmds::ask_owner(cfg, item)
+pub(crate) fn ask_owner_about_item(shared: &Shared, cfg: &Config, item: &crate::items::Item) {
+    items_cmds::ask_owner(shared, cfg, item)
+}
+
+/// #447 part 3, hub side: an assistant answer a worker sent through this
+/// bot takes the place of the "thinking" message the bot sent for it (in
+/// that topic).
+pub(crate) fn end_hub_interim(
+    shared: &Shared,
+    cfg: &TelegramConfig,
+    chat: i64,
+    thread: Option<i64>,
+) {
+    with_thread(thread, || {
+        let _ = finish_interim(shared, cfg, chat, None, true);
+    });
+}
+
+/// The Telegram private-chat topic of the message being handled, if any.
+pub(crate) fn current_topic() -> Option<i64> {
+    current_thread()
+}
+
+/// A Telegram reply target with its topic (#447 part 3): `tg:<chat>` or
+/// `tg:<chat>/t<thread>`.
+pub(crate) fn tg_target(chat: i64, thread: Option<i64>) -> String {
+    match thread.filter(|t| *t > 0) {
+        Some(t) => format!("tg:{chat}/t{t}"),
+        None => format!("tg:{chat}"),
+    }
+}
+
+/// The chat and topic of a `tg:<chat>[/t<thread>]` target.
+pub(crate) fn parse_tg_target(to: &str) -> Option<(i64, Option<i64>)> {
+    let rest = to.strip_prefix("tg:")?;
+    match rest.split_once("/t") {
+        Some((c, t)) => Some((
+            c.parse().ok()?,
+            Some(t.parse().ok().filter(|t: &i64| *t > 0)?),
+        )),
+        None => Some((rest.parse().ok()?, None)),
+    }
 }
 pub(crate) use task_card::{report_back, report_back_watched};
 
@@ -880,7 +934,13 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
     };
     if text.starts_with('/') {
         let cmd = strip_bot_mention(text);
-        return crate::hub_chat::route_of(cmd.split_whitespace().next().unwrap_or("")).is_some();
+        let word = cmd.split_whitespace().next().unwrap_or("");
+        // #447 part 3: the assistant's commands go to its worker too.
+        return crate::hub_chat::route_of(word).is_some() || crate::hub_chat::assistant_word(word);
+    }
+    // #447 part 3: chat with the assistant goes to the worker that runs it.
+    if commands::goes_to_assistant(shared, text) {
+        return true;
     }
     let chat = update_chat_id(update).unwrap_or(0);
     update

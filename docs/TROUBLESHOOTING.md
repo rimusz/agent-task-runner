@@ -526,11 +526,19 @@ owner's env var, ok/warn/fail and days left without printing values.
   in 10 minutes is sent by the worker (`the hub did not take a task alert in
   time`).
 - The bot answers `This bot runs in the hub service, which runs no tasks`:
-  the bot is on in `hub.toml`. Hub commands work there, and task commands go
-  to a worker with the key set
-  ([hub-and-workers.md](hub-and-workers.md#task-commands-through-the-hub));
-  for `/watch` and chat with the assistant move it back to `config.toml`
-  ([hub-and-workers.md](hub-and-workers.md#the-chat-bot-in-the-hub-service)).
+  the bot is on in `hub.toml` of a process that runs no hub (`[hub] enabled`
+  is off there). With the hub on, task commands go to a worker with the key
+  set ([hub-and-workers.md](hub-and-workers.md#task-commands-through-the-hub)),
+  and chat with the assistant, its commands and `/watch` to the assistant's
+  worker ([hub-and-workers.md](hub-and-workers.md#the-assistant-through-the-hub)).
+- Chat from the hub's bot answers `no worker that can run the assistant is
+  reachable`, `the assistant runs on worker <name> ([hub] assistant_worker):
+  … not reachable`, or `Assistant is off. … (assistant on worker <name>)`:
+  the assistant runs on a worker, never in the hub service. Start that worker,
+  pick another with `[hub] assistant_worker`, or turn
+  `[telegram.assistant] enabled` on in that worker's `config.toml`. An answer
+  that never arrives: `atr logs` on the worker shows `chat reply left to the
+  hub's chat bot`, and on the hub `hub: worker chat reply sent to chat`.
 - The chat answered only `success` (#400, before this fix): the CLI exited 0
   with no answer text, typically grok `--resume` of a session idle for days
   whose prompt prefix had changed. Now such a run is `empty_reply`: atr

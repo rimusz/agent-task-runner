@@ -45,7 +45,10 @@ atr worker drain --name <n> | undrain --name <n>
 # doctor `chat bot` fails a token on in both files). Task commands (/add /code /test /task
 # /retry /cancel /approve /pr /steer /diff), replies to task messages and card buttons then go to a
 # worker over POST /worker/chat with the same key (worker needs [hub_report] command_token_file and
-# [telegram] allowed_chat_ids); /watch and assistant chat answer "runs no tasks" for now;
+# [telegram] allowed_chat_ids); assistant chat, its commands (/new /model /memory /items /remind
+# /skills /suggestions ...) and buttons go to one worker ([hub] assistant_worker = name | hub-host |
+# empty = hub picks and keeps; that worker's [telegram.assistant] must be on, its memory and
+# workspace are used, answers say "on worker <name>"); /watch goes to every worker;
 # workers with no bot of their own leave their task alert cards to the hub's bot (atr status:
 # "task alerts: sent by the hub's chat bot"), and send them themselves if the hub is down 10 min
 atr worker remove --name <n>

@@ -496,7 +496,21 @@ async fn hub_report(
                 .into_response()
         }
     };
-    match tokio::task::spawn_blocking(move || crate::hub_report::receive(&shared, report)).await {
+    // #447 part 3: a report with the hub's key keeps the buttons of its
+    // chat messages; without it, only a task card's own.
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    match tokio::task::spawn_blocking(move || {
+        let keyed = {
+            let cfg = crate::util::read_or_recover(&shared.config);
+            crate::hub_report::report_keyed(&cfg, auth.as_deref())
+        };
+        crate::hub_report::receive_keyed(&shared, report, keyed)
+    })
+    .await
+    {
         Ok(reply) => (
             StatusCode::from_u16(reply.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(reply.body),

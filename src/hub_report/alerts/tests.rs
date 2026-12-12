@@ -341,6 +341,7 @@ fn the_hub_refuses_cards_it_cannot_send_and_cleans_what_it_stores() {
         &m.hub.db,
         &w,
         &alerts,
+        false,
     )
     .unwrap();
     assert_eq!(stored, vec!["ok|1|failed".to_string()]);
@@ -360,6 +361,7 @@ fn the_hub_refuses_cards_it_cannot_send_and_cleans_what_it_stores() {
         &m.hub.db,
         &w,
         &alerts[..1],
+        false,
     )
     .unwrap();
     assert!(stored.is_empty());

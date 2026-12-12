@@ -229,6 +229,11 @@ fn dispatch_message(
         if let Some(outs) = route_to_worker(shared, chat, text, reply_to_message_id) {
             return outs;
         }
+        // #447 part 3: chat with the assistant and its commands go to the
+        // worker that runs the assistant.
+        if goes_to_assistant(shared, text) {
+            return crate::hub_chat::assistant::route(shared, chat, text);
+        }
     }
     if !shared.role().runs_tasks() && needs_task_runner(text, plain_drain(shared, text).is_some()) {
         return vec![plain_outgoing(chat, HUB_RUNS_NO_TASKS)];
@@ -253,20 +258,39 @@ fn dispatch_message(
         }
     } else if let Some(cmd) = plain_drain(shared, text) {
         vec![handle_command(shared, chat, &cmd)]
-    } else if let Some((name, rest)) = parse_at_provider(text) {
-        let known = shared.config.read().unwrap().provider(name).is_some();
-        if known {
-            vec![handle_at_provider(shared, chat, name, rest)]
-        } else if assistant_on {
-            vec![handle_assistant(shared, chat, text, None)]
-        } else {
-            vec![assistant_off_outgoing(chat)]
-        }
-    } else if assistant_on {
-        vec![handle_assistant(shared, chat, text, None)]
     } else {
-        vec![assistant_off_outgoing(chat)]
+        vec![chat_message(shared, chat, text, assistant_on)]
     }
+}
+
+/// Plain text for the assistant: one `@provider` turn, or a turn on the
+/// chat's own provider; the "off" tip when the assistant is off.
+fn chat_message(shared: &Shared, chat: i64, text: &str, assistant_on: bool) -> Outgoing {
+    if let Some((name, rest)) = parse_at_provider(text) {
+        if shared.config.read().unwrap().provider(name).is_some() {
+            return handle_at_provider(shared, chat, name, rest);
+        }
+    }
+    if assistant_on {
+        handle_assistant(shared, chat, text, None)
+    } else {
+        assistant_off_outgoing(chat)
+    }
+}
+
+/// Hub side (#447 part 3): `text` is for the assistant: plain text that is
+/// not a `drain <worker>` command (chat, `@provider …`), or one of the
+/// assistant's commands ([`crate::hub_chat::assistant_word`]).
+pub(super) fn goes_to_assistant(shared: &Shared, text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if text.starts_with('/') {
+        let cmd = strip_bot_mention(text);
+        return crate::hub_chat::assistant_word(cmd.split_whitespace().next().unwrap_or(""));
+    }
+    plain_drain(shared, text).is_none()
 }
 
 /// Hub side (#447): a task command or a reply to a worker's task message,
@@ -377,16 +401,50 @@ pub(crate) fn run_forwarded(
         }
     };
     // A file (a long diff or log) goes back to the hub, never out with a
-    // token this worker may not have.
+    // token this worker may not have. A Telegram topic keeps its own
+    // assistant session (#447 part 3).
+    let thread = req.thread.filter(|t| *t > 0 && req.slack.is_none());
     Ok(super::task_card::capturing_docs(|| {
-        with_transport(transport, || match req.kind {
-            Kind::Message => vec![handle_command(
-                shared,
-                req.chat,
-                &strip_bot_mention(&req.text),
-            )],
-            Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
-            Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
+        with_thread(thread, || {
+            with_transport(transport, || match req.kind {
+                Kind::Message => vec![handle_command(
+                    shared,
+                    req.chat,
+                    &strip_bot_mention(&req.text),
+                )],
+                Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
+                Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
+                // #447 part 3: chat with the assistant, as this worker's bot
+                // would take it. Its answer rides on this worker's reports.
+                Kind::Chat => {
+                    // Only the assistant's paths: a slash command the route
+                    // checked, else a turn (never a plain `drain <worker>`).
+                    let text = req.text.trim();
+                    let mut outs = if text.starts_with('/') {
+                        dispatch_message(shared, req.chat, text, None)
+                    } else {
+                        let cfg = shared.config.read().unwrap().telegram.clone();
+                        let on =
+                            cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
+                        vec![chat_message(shared, req.chat, text, on)]
+                    };
+                    if req.slack.is_none() {
+                        // The "thinking" message's Cancel acts on this worker's
+                        // turn: the hub keeps the button for it.
+                        for o in &mut outs {
+                            if o.text.starts_with(super::INTERIM_PREFIX)
+                                && o.markup.is_none()
+                                && o.edit_message_id.is_none()
+                            {
+                                o.markup = Some(super::cancel_markup(&super::assistant_task_key(
+                                    req.chat,
+                                )));
+                            }
+                        }
+                    }
+                    outs
+                }
+            })
         })
     }))
 }
@@ -397,8 +455,8 @@ pub(crate) fn run_forwarded(
 pub(super) const HUB_RUNS_NO_TASKS: &str =
     "This bot runs in the hub service, which runs no tasks. \
 Hub commands work here: /workers, /hosts, /drain, /undrain, /hub cycles, /hub reset, /dashboard. \
-Task commands (/add, /code, /test, /task, /retry, /cancel, /approve, …) and replies to task messages go to a worker. \
-/watch, /new and chat with the assistant need the bot in a worker's config for now.";
+Task commands (/add, /code, /test, /task, /retry, /cancel, /approve, …), replies to task messages, \
+/watch, /new and chat with the assistant go to a worker once [hub] enabled is on here.";
 
 /// True when `text` needs this process to run tasks: a Work command, a Chat
 /// command other than /help, /watch, a reply or `@provider` message, or chat with

@@ -1,0 +1,274 @@
+//! The assistant from a chat bot in the hub service (#447 part 3).
+//!
+//! The hub service runs no tasks, so an assistant turn cannot run there.
+//! Chat with the assistant (plain text, `@provider …`) and its commands
+//! ([`super::assistant_word`]: `/new`, `/model`, `/assistant`, the agent's,
+//! items', automations', skills' and suggestions' commands) go to ONE worker
+//! over the part 2 route (`POST /worker/chat`, kind `chat`, the same key):
+//! `[hub] assistant_worker` names it (`hub-host` = the worker on the hub's
+//! own host), or the hub picks one and keeps it, so the conversation, the
+//! agent's memory, items and reminders stay in one place. That worker runs
+//! the turn with its own config: its `[telegram.assistant]`, its memory
+//! folder and its `<worktree_root>/_src/assistant` workspace. The answer
+//! rides on that worker's reports to the hub (`hub_report::leave_chat_to_hub`)
+//! and says which worker ran it. `/watch` goes to every worker: each one
+//! watches its own tasks.
+
+use super::*;
+
+/// `meta` key: the worker the hub last picked for the assistant.
+const META_PICK: &str = "hub_assistant_worker";
+/// `[hub] assistant_worker` value for the worker on the hub's own host.
+pub const HUB_HOST: &str = "hub-host";
+
+/// A `status_url` on this host (loopback).
+pub fn on_hub_host(status_url: &str) -> bool {
+    let rest = status_url
+        .trim()
+        .split_once("://")
+        .map_or(status_url.trim(), |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(r) = authority.strip_prefix('[') {
+        r.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// The worker that runs the assistant for this hub's bot, and a line for the
+/// chat when the hub picked it now (the first time, or after the one it had
+/// went away). `skip`: workers that did not take the connection just now.
+pub fn pick(
+    shared: &Shared,
+    skip: &[String],
+) -> std::result::Result<(WorkerEntry, Option<String>), String> {
+    let cfg = shared.config.read().unwrap().clone();
+    let remote: Vec<&WorkerEntry> = cfg
+        .workers
+        .iter()
+        .filter(|w| w.enabled && !w.local)
+        .collect();
+    if remote.is_empty() {
+        return Err(
+            "the hub has no [[worker]] to run the assistant on, so your message was not sent."
+                .into(),
+        );
+    }
+    let want = cfg.hub.assistant_worker.trim();
+    if !want.is_empty() {
+        let found = if want.eq_ignore_ascii_case(HUB_HOST) {
+            remote
+                .iter()
+                .find(|w| on_hub_host(&w.status_url))
+                .map(|w| (*w).clone())
+        } else {
+            crate::hub_config::find_worker(&cfg.workers, want)
+                .ok()
+                .filter(|w| w.enabled && !w.local)
+                .cloned()
+        };
+        return found.map(|w| (w, None)).ok_or_else(|| {
+            if want.eq_ignore_ascii_case(HUB_HOST) {
+                "[hub] assistant_worker = \"hub-host\", but no enabled [[worker]] has a status_url on this host (127.0.0.1 or localhost), so your message was not sent.".to_string()
+            } else {
+                format!("[hub] assistant_worker = \"{want}\" is not an enabled [[worker]] on the hub, so your message was not sent.")
+            }
+        });
+    }
+    let views = views(shared);
+    let last = shared
+        .db
+        .meta_get(META_PICK)
+        .ok()
+        .flatten()
+        .filter(|n| !n.is_empty());
+    let free = |v: &&View| v.up() && !skip.contains(&v.worker.name);
+    if let Some(v) = last
+        .as_deref()
+        .and_then(|n| views.iter().find(|v| v.worker.name == n))
+        .filter(free)
+    {
+        return Ok((v.worker.clone(), None));
+    }
+    // A worker that takes new work, on this host first; a drained or held
+    // one only when no other is up.
+    let mut cands: Vec<&View> = views
+        .iter()
+        .filter(free)
+        .filter(|v| !v.worker.held())
+        .collect();
+    if cands.is_empty() {
+        cands = views.iter().filter(free).collect();
+    }
+    cands.sort_by_key(|v| !on_hub_host(&v.worker.status_url));
+    let Some(v) = cands.first() else {
+        let why: Vec<String> = views
+            .iter()
+            .map(|v| {
+                let e = if skip.contains(&v.worker.name) {
+                    "did not answer just now"
+                } else if v.error.is_empty() {
+                    "not read yet"
+                } else {
+                    v.error.as_str()
+                };
+                format!("{}: {}", v.worker.name, clip(e, 120))
+            })
+            .collect();
+        return Err(format!(
+            "no worker that can run the assistant is reachable ({}), so your message was not sent.",
+            why.join("; ")
+        ));
+    };
+    let name = v.worker.name.clone();
+    let _ = shared.db.meta_set(META_PICK, &name);
+    let note = match last {
+        Some(l) if l == name => None,
+        Some(l) => {
+            let why = if views.iter().any(|v| v.worker.name == l) {
+                "not reachable"
+            } else {
+                "no longer an enabled [[worker]]"
+            };
+            Some(format!(
+                "The assistant moved from worker {l} ({why}) to worker {name}. {name} has its own conversation, memory, items and reminders, not those on {l}. [hub] assistant_worker keeps it on one worker."
+            ))
+        }
+        None => Some(format!(
+            "The assistant runs on worker {name}: its conversation, memory, items and reminders are kept there. [hub] assistant_worker picks another."
+        )),
+    };
+    Ok((v.worker.clone(), note))
+}
+
+/// Hub side: chat or an assistant command (`text`) from this hub's bot, run
+/// on the worker that runs the assistant. `/watch` goes to every worker.
+pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
+    let text = text.trim();
+    let line = if text.starts_with('/') {
+        crate::telegram::strip_bot_mention(text)
+    } else {
+        text.to_string()
+    };
+    if line.split_whitespace().next() == Some("/watch") {
+        return watch_everywhere(shared, chat, &line);
+    }
+    let auto = shared
+        .config
+        .read()
+        .unwrap()
+        .hub
+        .assistant_worker
+        .trim()
+        .is_empty();
+    let mut skip: Vec<String> = Vec::new();
+    loop {
+        let (w, note) = match pick(shared, &skip) {
+            Ok(p) => p,
+            Err(why) => return vec![plain(chat, why)],
+        };
+        let req = request(Kind::Chat, chat, &line);
+        match send(shared, &w, &req) {
+            Ok(outs) => {
+                let mut outs = answer(shared, &w, &req, outs);
+                say_where(&mut outs, chat, &w.name, note);
+                return outs;
+            }
+            // Nothing reached that worker: the hub picks another one (it
+            // keeps no conversation of its own to lose).
+            Err(why) if auto && why.contains(UNREACHABLE) => {
+                tracing::info!(worker = %w.name, "hub: the assistant's worker is not reachable; picking another");
+                skip.push(w.name.clone());
+            }
+            Err(why) if auto => return failed(&req, why),
+            Err(why) => {
+                return failed(
+                    &req,
+                    format!(
+                        "the assistant runs on worker {} ([hub] assistant_worker): {why}",
+                        w.name
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// Say which worker runs the assistant: on the first message that is not
+/// the "thinking" message (an answer to `/new`, `/items`, `/memory`, …),
+/// and a line of its own when the hub picked the worker now.
+fn say_where(outs: &mut Vec<Outgoing>, chat: i64, worker: &str, note: Option<String>) {
+    let thinking = |o: &Outgoing| o.text.starts_with(crate::telegram::INTERIM_PREFIX);
+    if let Some(o) = outs
+        .iter_mut()
+        .find(|o| !thinking(o) && o.edit_message_id.is_none() && o.callback_toast.is_none())
+    {
+        let mark = crate::telegram::HTML_MARK;
+        if o.text.starts_with(mark) {
+            o.text
+                .push_str(&format!("\n<i>assistant on worker {}</i>", html(worker)));
+        } else {
+            o.text
+                .push_str(&format!("\n(assistant on worker {worker})"));
+        }
+    }
+    if let Some(n) = note {
+        outs.insert(0, plain(chat, n));
+    }
+}
+
+/// `/watch [on|off|status]` on every enabled worker: each watches its own
+/// tasks and posts to this chat through the hub. One message: what each
+/// worker said, or why it was not sent there.
+fn watch_everywhere(shared: &Shared, chat: i64, line: &str) -> Vec<Outgoing> {
+    let workers: Vec<WorkerEntry> = shared
+        .config
+        .read()
+        .unwrap()
+        .workers
+        .iter()
+        .filter(|w| w.enabled && !w.local)
+        .cloned()
+        .collect();
+    if workers.is_empty() {
+        return vec![plain(
+            chat,
+            "the hub has no [[worker]] whose tasks to watch, so nothing changed.".into(),
+        )];
+    }
+    let req = request(Kind::Chat, chat, line);
+    let answers: Vec<(String, std::result::Result<Vec<Out>, String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = workers
+            .iter()
+            .map(|w| {
+                let req = &req;
+                (w.name.clone(), s.spawn(move || send(shared, w, req)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(n, h)| (n, h.join().unwrap_or_else(|_| Err("failed".into()))))
+            .collect()
+    });
+    let mut text = String::from("Watch runs on each worker, for that worker's tasks:");
+    for (name, a) in answers {
+        let said = match a {
+            Ok(outs) => outs
+                .iter()
+                .map(|o| {
+                    o.text
+                        .strip_prefix(crate::telegram::HTML_MARK)
+                        .unwrap_or(&o.text)
+                        .trim()
+                        .to_string()
+                })
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(why) => why,
+        };
+        text.push_str(&format!("\n\n• worker {name}:\n{said}"));
+    }
+    vec![plain(chat, text)]
+}
