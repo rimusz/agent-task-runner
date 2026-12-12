@@ -401,6 +401,21 @@ pub fn multipart_document_in(
     caption: &str,
 ) -> (String, Vec<u8>) {
     let boundary = format!("atr{:x}", Timestamp::now().as_nanosecond());
+    // The name and caption can come from a worker's reply (the hub sends a
+    // forwarded `/diff` for it): a `"`, CR or LF must not end the quoted
+    // name or the header, and a caption without CR cannot start a part.
+    let filename: String = filename
+        .chars()
+        .map(|c| {
+            if c == '"' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let caption = caption.replace('\r', "");
+    let caption = caption.as_str();
     let mut b: Vec<u8> = Vec::new();
     let mut field = |name: &str, val: &str| {
         b.extend_from_slice(
@@ -440,6 +455,31 @@ mod tests {
 
     fn t(m: i64) -> Timestamp {
         crate::clock::utc(2026, 10, 1, 0, 0, 0) + SignedDuration::from_mins(m)
+    }
+
+    #[test]
+    fn a_document_name_or_caption_cannot_add_a_part_or_header() {
+        let (ct, body) = multipart_document_in(
+            42,
+            None,
+            "a\"; name=\"chat_id\"\r\nX: y.diff",
+            b"diff",
+            "cap\r\n--atr0\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n7",
+        );
+        let text = String::from_utf8(body).unwrap();
+        let boundary = ct.split("boundary=").nth(1).unwrap();
+        assert!(
+            text.contains("filename=\"a_; name=_chat_id___X: y.diff\""),
+            "{text}"
+        );
+        assert_eq!(text.matches("name=\"chat_id\"\r\n").count(), 1, "{text}");
+        assert!(!text.contains("cap\r"), "{text}");
+        // Parts: chat_id, caption, document.
+        assert_eq!(
+            text.matches(&format!("--{boundary}\r\n")).count(),
+            3,
+            "{text}"
+        );
     }
 
     #[test]

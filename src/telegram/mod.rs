@@ -567,9 +567,28 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             }
             PollOutcome::Backoff(retry_after) => {
                 err_streak = err_streak.saturating_add(1);
-                tokio::time::sleep(poll_backoff_delay(err_streak, retry_after)).await;
+                backoff_while_on(&shared, poll_backoff_delay(err_streak, retry_after)).await;
             }
         }
+    }
+}
+
+/// Sleep `dur` (a poll backoff), but stop within a second once the config
+/// turns the bot off, so the loop lets the receiver lock go. Without this a
+/// 409 backoff ([`CONFLICT_BACKOFF_SECS`]) holds the lock as long as
+/// `atr service move-bot` waits for it, and the move warns for nothing.
+/// True when it stopped early.
+pub(super) async fn backoff_while_on(shared: &Shared, dur: Duration) -> bool {
+    let end = tokio::time::Instant::now() + dur;
+    loop {
+        if !shared.config.read().unwrap().telegram.enabled {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        tokio::time::sleep((end - now).min(Duration::from_secs(1))).await;
     }
 }
 

@@ -429,8 +429,9 @@ fn a_move_stopped_halfway_is_finished_by_the_next_run() {
         // marker, then config.toml with the bot off.
         let p = plan(&pair, Kind::Hub).unwrap();
         let dir = backup(&pair).unwrap();
-        fs::write(dir.join(PENDING), "hub telegram\n").unwrap();
+        mark_pending(&dir, Kind::Hub, "telegram", None).unwrap();
         crate::config_edit::write_atomic(&pair.worker_cfg, &p.from_text).unwrap();
+        mark_pending(&dir, Kind::Hub, "telegram", Some(&pair.worker_cfg)).unwrap();
         assert!(!cfg(&pair.worker_cfg).telegram.enabled);
         assert!(!cfg(&pair.hub_cfg).telegram.enabled);
         assert!(!doctor_line(&pair).unwrap().1.contains("in the"));
@@ -451,6 +452,34 @@ fn a_move_stopped_halfway_is_finished_by_the_next_run() {
         let e = run(&pair, again, fast()).unwrap_err().to_string();
         assert!(e.contains("already runs in the"), "{e}");
     }
+}
+
+/// A marker left by a stopped move does not turn the bot on again once the
+/// files were changed by hand since: here the operator put config.toml back
+/// from the backup and later turned the bot off there by hand (#477).
+#[test]
+fn a_stale_marker_does_not_turn_a_bot_on() {
+    let (_h, pair) = host(TG_ON, TG_OFF);
+    let p = plan(&pair, Kind::Hub).unwrap();
+    let dir = backup(&pair).unwrap();
+    mark_pending(&dir, Kind::Hub, "telegram", None).unwrap();
+    crate::config_edit::write_atomic(&pair.worker_cfg, &p.from_text).unwrap();
+    mark_pending(&dir, Kind::Hub, "telegram", Some(&pair.worker_cfg)).unwrap();
+    // Hand restore, then a hand edit back to the same bytes the move wrote.
+    // The sleeps keep the times apart on a file system with a coarse clock.
+    std::thread::sleep(Duration::from_millis(50));
+    crate::util::copy_file(&dir.join("config.toml"), &pair.worker_cfg).unwrap();
+    assert!(cfg(&pair.worker_cfg).telegram.enabled);
+    std::thread::sleep(Duration::from_millis(50));
+    crate::config_edit::write_atomic(&pair.worker_cfg, &p.from_text).unwrap();
+    for to in [Kind::Hub, Kind::Worker] {
+        let e = run(&pair, to, fast()).unwrap_err().to_string();
+        assert!(e.contains("no chat bot is on"), "{e}");
+        assert!(e.contains("stopped halfway"), "{e}");
+        assert!(e.contains(&dir.display().to_string()), "{e}");
+    }
+    assert!(!cfg(&pair.worker_cfg).telegram.enabled);
+    assert!(!cfg(&pair.hub_cfg).telegram.enabled);
 }
 
 /// The plan is printed before the first write: a stop during the wait
