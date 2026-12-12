@@ -475,6 +475,14 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   automatic action, and otherwise queues one assistant turn with source
   `watch` in the watch chat; the reply gets the incident's buttons. A handled
   event skips atr's own chat alert.
+- **Local skills** (`src/assistant_skills.rs`, `[telegram.skills]`, #402):
+  `scheduler::execute` calls `assistant_skills::sync` right after the
+  knowledge pack for a chat turn. It reads the folder (`read_dir`: `*.md`
+  and `<name>/SKILL.md`, no links, 50 skills, 20 KB each, redacted) and
+  writes `knowledge/local-skills/<name>.md`, pruning the rest, through
+  `util::refuse_symlinks_below`. Off, it only removes an old copy.
+  `extend_assistant_prefix` appends `assistant_skills::prompt_lines`
+  (empty while off).
 - **Automations** (`src/automations.rs`, `src/db/automations.rs`,
   `src/telegram/automations_cmds.rs`, `[telegram.automations]`, #402):
   reminders in the `automations` table of the process that runs the bot

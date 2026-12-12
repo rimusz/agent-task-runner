@@ -115,6 +115,13 @@ the likely cause (code, infrastructure flake or quota), using the given
 context. Do not add `ATR:` lines; the message gets Retry, Switch provider,
 Cancel and Show log buttons.
 
+## Local skills (with `[telegram.skills]` on)
+
+The operator's own how-tos for this host are under `knowledge/local-skills/`
+and listed in your prompt (`## Local skills`) with a description each. When
+a question matches one, read it and follow it; do not edit it. `/skills`
+and `/skill <name>` show them to the owner.
+
 ## Reminders (with `[telegram.automations]` on)
 
 The owner sets reminders with `/remind <when> <text>` (`17:00`, `tomorrow

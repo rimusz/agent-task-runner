@@ -518,6 +518,9 @@ pub struct RawTelegram {
     /// Reminders and other automations (#402). Absent = off.
     #[serde(default)]
     pub automations: RawAutomations,
+    /// The assistant's local skills folder (#402). Absent = off.
+    #[serde(default)]
+    pub skills: RawSkills,
     /// Plain-dir ops workspace for `/add host` (created if missing).
     #[serde(default)]
     pub host_dir: String,
@@ -594,6 +597,16 @@ impl Default for RawSlack {
             alerts: RawSlackAlerts::default(),
         }
     }
+}
+
+/// `[telegram.skills]` (#402): a folder of markdown how-tos for the assistant.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawSkills {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The folder. Empty = `~/.config/atr/assistant-skills`.
+    #[serde(default)]
+    pub dir: String,
 }
 
 /// `[telegram.automations]` (#402): reminders and other automations.

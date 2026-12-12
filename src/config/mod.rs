@@ -206,6 +206,29 @@ pub struct AutomationsConfig {
     pub pr_check_interval: Duration,
 }
 
+/// `[telegram.skills]` (#402): a folder of small markdown how-tos (release
+/// steps, troubleshooting, how to cut a PR) the operator writes for this
+/// host. While on, they are copied into the assistant's workspace beside
+/// the knowledge pack and the prompt lists them. Off: the folder is never
+/// read.
+#[derive(Debug, Clone)]
+pub struct SkillsConfig {
+    pub enabled: bool,
+    pub dir: PathBuf,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: expand_path(DEFAULT_SKILLS_DIR),
+        }
+    }
+}
+
+/// Where the assistant's local skills live unless `[telegram.skills] dir` says.
+pub const DEFAULT_SKILLS_DIR: &str = "~/.config/atr/assistant-skills";
+
 impl Default for AutomationsConfig {
     fn default() -> Self {
         Self {
@@ -438,6 +461,8 @@ pub struct TelegramConfig {
     pub items: ItemsConfig,
     /// `[telegram.automations]`: reminders (#402).
     pub automations: AutomationsConfig,
+    /// `[telegram.skills]`: the assistant's local skills folder (#402).
+    pub skills: SkillsConfig,
     pub host_dir: String,
     pub deny: TelegramDeny,
     /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
@@ -466,6 +491,7 @@ impl Default for TelegramConfig {
             watch: WatchConfig::default(),
             items: ItemsConfig::default(),
             automations: AutomationsConfig::default(),
+            skills: SkillsConfig::default(),
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
             agent: TelegramAgent::default(),
@@ -1683,6 +1709,14 @@ impl Config {
                     },
                     items: ItemsConfig {
                         enabled: t.items.enabled,
+                    },
+                    skills: SkillsConfig {
+                        enabled: t.skills.enabled,
+                        dir: expand_path(if t.skills.dir.trim().is_empty() {
+                            DEFAULT_SKILLS_DIR
+                        } else {
+                            t.skills.dir.trim()
+                        }),
                     },
                     automations: AutomationsConfig {
                         enabled: t.automations.enabled,

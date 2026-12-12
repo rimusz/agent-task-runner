@@ -288,7 +288,10 @@ fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         .automations_due(Kind::Remind, &crate::rfc3339::millis(now), FIRE_PER_TICK)?
     {
         // Marked first: a send never repeats, even when it fails.
-        if !shared.db.automation_fired(a.id, None)? {
+        if !shared
+            .db
+            .automation_fired(a.id, a.next_at.as_deref(), None)?
+        {
             continue;
         }
         let due = a.next_at.as_deref().and_then(crate::rfc3339::parse);
@@ -387,6 +390,7 @@ impl Schedule {
                 Ok((Schedule::Weekly(weekday_of(w).unwrap(), t), n))
             }
             w => match parse_span(w) {
+                Some(s) if s % 60 != 0 => bail!("repeat in whole minutes: 15m, 1h30m"),
                 Some(s) if (EVERY_MIN_SECS..=EVERY_MAX_SECS).contains(&s) => {
                     Ok((Schedule::Interval(s), 1))
                 }
@@ -498,7 +502,10 @@ fn fire_every(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         let next = Schedule::from_spec(&a.spec)
             .and_then(|s| s.next_after(&cfg.display_timezone, now).ok())
             .map(crate::rfc3339::millis);
-        if !shared.db.automation_fired(a.id, next.as_deref())? {
+        if !shared
+            .db
+            .automation_fired(a.id, a.next_at.as_deref(), next.as_deref())?
+        {
             continue;
         }
         let text = format!("🔁 #{}: {}", a.id, a.text);
@@ -740,7 +747,10 @@ fn check_prs(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         };
         match msg {
             Some(text) => {
-                if shared.db.automation_fired(a.id, None)? {
+                if shared
+                    .db
+                    .automation_fired(a.id, a.next_at.as_deref(), None)?
+                {
                     crate::telegram::send_to_origin(cfg, &a.origin, &text);
                 }
             }
@@ -806,7 +816,10 @@ pub fn on_task_event(
             let Some(text) = task_message(&a, event, body, task) else {
                 continue;
             };
-            if shared.db.automation_fired(a.id, None)? {
+            if shared
+                .db
+                .automation_fired(a.id, a.next_at.as_deref(), None)?
+            {
                 crate::telegram::send_to_origin_async(cfg, &a.origin, &text);
             }
         }
@@ -1153,6 +1166,7 @@ mod tests {
             "sometimes x",
             "day 09:00",
             "monday 25:00 x",
+            "15m30s x",
         ] {
             assert!(parse_every(bad).is_err(), "{bad:?}");
         }

@@ -200,10 +200,17 @@ impl Db {
         Ok(n > 0)
     }
 
-    /// It fired: stamp the time and the count. `next_at` is when it is due
-    /// again (a repeating one) or `None`, which ends it (`done`). Only an
-    /// active one changes, so two ticks never fire it twice.
-    pub fn automation_fired(&self, id: i64, next_at: Option<&str>) -> Result<bool> {
+    /// It fired: stamp the time and the count. `seen` is the `next_at` the
+    /// caller read; the row changes only while it is still active with that
+    /// same `next_at`, so two ticks (or two processes on one db) that read
+    /// the same due row never both fire it. `next_at` is when it is due
+    /// again (a repeating one) or `None`, which ends it (`done`).
+    pub fn automation_fired(
+        &self,
+        id: i64,
+        seen: Option<&str>,
+        next_at: Option<&str>,
+    ) -> Result<bool> {
         let now = now_rfc3339();
         let conn = self.lock();
         if !automations_table_exists(&conn)? {
@@ -214,8 +221,8 @@ impl Db {
                 fired_at = ?1, fired_count = fired_count + 1, updated = ?1,
                 next_at = ?2,
                 state = CASE WHEN ?2 IS NULL THEN 'done' ELSE 'active' END
-             WHERE id = ?3 AND state = 'active'",
-            params![now, next_at, id],
+             WHERE id = ?3 AND state = 'active' AND next_at IS ?4",
+            params![now, next_at, id, seen],
         )?;
         Ok(n > 0)
     }
@@ -271,7 +278,7 @@ mod tests {
         assert_eq!(db.automation_get(1).unwrap(), None);
         assert_eq!(db.automations_active().unwrap(), 0);
         assert!(!db.automation_cancel(1).unwrap());
-        assert!(!db.automation_fired(1, None).unwrap());
+        assert!(!db.automation_fired(1, None, None).unwrap());
         assert!(!automations_table_exists(&db.lock()).unwrap());
         let user_version: i64 = db
             .lock()
@@ -315,8 +322,12 @@ mod tests {
             .automations_due(Kind::Remind, "2026-12-12T10:00:00.000Z", 10)
             .unwrap();
         assert_eq!(due.iter().map(|a| a.id).collect::<Vec<_>>(), vec![early]);
-        assert!(db.automation_fired(early, None).unwrap());
-        assert!(!db.automation_fired(early, None).unwrap(), "fires once");
+        let seen = Some("2026-12-12T09:00:00.000Z");
+        assert!(db.automation_fired(early, seen, None).unwrap());
+        assert!(
+            !db.automation_fired(early, seen, None).unwrap(),
+            "fires once"
+        );
         let a = db.automation_get(early).unwrap().unwrap();
         assert_eq!((a.state, a.fired_count), (State::Done, 1));
         assert!(a.fired_at.is_some() && a.next_at.is_none());
@@ -356,12 +367,25 @@ mod tests {
             )
             .unwrap();
         assert!(db
-            .automation_fired(id, Some("2026-12-13T09:00:00.000Z"))
+            .automation_fired(
+                id,
+                Some("2026-12-12T09:00:00.000Z"),
+                Some("2026-12-13T09:00:00.000Z")
+            )
             .unwrap());
         let a = db.automation_get(id).unwrap().unwrap();
         assert_eq!(a.state, State::Active);
         assert_eq!(a.next_at.as_deref(), Some("2026-12-13T09:00:00.000Z"));
         assert_eq!(a.fired_count, 1);
+        // A second tick that read the same due row does not fire it again.
+        assert!(!db
+            .automation_fired(
+                id,
+                Some("2026-12-12T09:00:00.000Z"),
+                Some("2026-12-13T09:00:00.000Z")
+            )
+            .unwrap());
+        assert_eq!(db.automation_get(id).unwrap().unwrap().fired_count, 1);
     }
 
     #[test]

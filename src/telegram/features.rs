@@ -42,6 +42,7 @@ pub fn list(cfg: &Config) -> Vec<(&'static str, bool, Option<String>)> {
                 "[telegram.automations] is on but neither [telegram] nor [slack] is on".to_string()
             }),
         ),
+        ("skills", t.skills.enabled, None),
         (
             "items",
             t.items.enabled,
@@ -68,6 +69,7 @@ pub fn doctor_check(cfg: &Config) -> crate::doctor::Check {
     for detail in [
         crate::items::doctor_detail(cfg),
         crate::automations::doctor_detail(cfg),
+        crate::assistant_skills::doctor_detail(cfg),
     ] {
         match detail {
             Some(Ok(line)) => {
