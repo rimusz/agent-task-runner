@@ -42,7 +42,10 @@ atr worker drain --name <n> | undrain --name <n>
 # Or the bot in the hub service: atr service move-bot hub [--dry-run] (off in config.toml,
 # then on in hub.toml; never both; restarts nothing; both saved in move-bot-backup/<time>/; a run stopped halfway is
 # finished by the next; exit 1 if a service did not hand over; `move-bot worker` rolls back;
-# doctor `chat bot` fails a token on in both files). Task commands then answer "runs no tasks";
+# doctor `chat bot` fails a token on in both files). Task commands (/add /code /test /task
+# /retry /cancel /approve /pr /steer /diff), replies to task messages and card buttons then go to a
+# worker over POST /worker/chat with the same key (worker needs [hub_report] command_token_file and
+# [telegram] allowed_chat_ids); /watch and assistant chat answer "runs no tasks" for now;
 # workers with no bot of their own leave their task alert cards to the hub's bot (atr status:
 # "task alerts: sent by the hub's chat bot"), and send them themselves if the hub is down 10 min
 atr worker remove --name <n>

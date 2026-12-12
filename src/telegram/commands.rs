@@ -188,6 +188,24 @@ fn dispatch_callback(
     data: &str,
     message_id: Option<i64>,
 ) -> Vec<Outgoing> {
+    // #447: a button a worker made, sent by the hub's bot: back to that worker.
+    if data.starts_with(crate::hub_chat::CB_PREFIX) && crate::hub_chat::routes_here(shared) {
+        // The hub's owner list holds for the worker's buttons too: a guest's
+        // press of one that changes something is not sent.
+        let changes = crate::hub_chat::kept_callback(&shared.db, data).is_some_and(|(_, d)| {
+            ["y:", "n:", "as:", "ix:", "cx:"]
+                .iter()
+                .any(|p| d.starts_with(p))
+        });
+        let cfg = shared.config.read().unwrap().clone();
+        if let Some(why) = owner_refusal(&cfg, chat).filter(|_| changes) {
+            return vec![Outgoing {
+                callback_toast: Some(super::OWNER_ONLY_TOAST.into()),
+                ..plain_outgoing(chat, &why)
+            }];
+        }
+        return crate::hub_chat::forward_callback(shared, chat, data, message_id);
+    }
     if ["st:", "ts:", "ti:", "us:", "ho:", "hp:"]
         .iter()
         .any(|p| data.starts_with(p))
@@ -205,6 +223,13 @@ fn dispatch_message(
 ) -> Vec<Outgoing> {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let assistant_on = cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
+    // #447: a bot in the hub service hands task commands, and replies to a
+    // worker's task message, to the worker that runs them.
+    if crate::hub_chat::routes_here(shared) {
+        if let Some(outs) = route_to_worker(shared, chat, text, reply_to_message_id) {
+            return outs;
+        }
+    }
     if !shared.role().runs_tasks() && needs_task_runner(text, plain_drain(shared, text).is_some()) {
         return vec![plain_outgoing(chat, HUB_RUNS_NO_TASKS)];
     }
@@ -244,14 +269,132 @@ fn dispatch_message(
     }
 }
 
+/// Hub side (#447): a task command or a reply to a worker's task message,
+/// handed to that worker. `None`: this process answers it itself.
+fn route_to_worker(
+    shared: &Shared,
+    chat: i64,
+    text: &str,
+    reply_to_message_id: Option<i64>,
+) -> Option<Vec<Outgoing>> {
+    // The hub's owner list ([[telegram.agent.owner]]) is checked here: the
+    // worker may not have one.
+    let refusal = || owner_refusal(&shared.config.read().unwrap().clone(), chat);
+    if let Some(mid) = reply_to_message_id {
+        if !text.starts_with('/') {
+            if let Some((worker, key)) = remote_task_message(shared, chat, mid) {
+                if let Some(why) = refusal() {
+                    return Some(vec![plain_outgoing(
+                        chat,
+                        &why.replace("start tasks", "steer tasks"),
+                    )]);
+                }
+                return Some(crate::hub_chat::forward_reply(
+                    shared, chat, &worker, &key, text,
+                ));
+            }
+        }
+    }
+    if text.starts_with('/') {
+        let cmd = strip_bot_mention(text);
+        let word = cmd.split_whitespace().next().unwrap_or("");
+        let changes = !matches!(word, "/task" | "/diff");
+        if crate::hub_chat::route_of(word).is_some() && changes {
+            if let Some(why) = refusal() {
+                return Some(vec![plain_outgoing(chat, &why)]);
+            }
+        }
+        // `/test <repo> #N` for a repo the hub knows: the hub puts the proof
+        // intake label on itself (a Confirm card here), nothing goes to a
+        // worker.
+        if word == "/test" {
+            let rest = cmd
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, r)| r.trim());
+            if crate::hub_chat::test_on_hub(shared, rest) {
+                return Some(vec![handle_command(shared, chat, &cmd)]);
+            }
+        }
+        return crate::hub_chat::route_command(shared, chat, &cmd);
+    }
+    None
+}
+
+/// The worker and task key of a message the hub's bot sent for a worker's
+/// task (bound as `<worker>/<key>`).
+pub(super) fn remote_task_message(
+    shared: &Shared,
+    chat: i64,
+    message_id: i64,
+) -> Option<(String, String)> {
+    if message_id <= 0 {
+        return None;
+    }
+    let raw = shared
+        .db
+        .meta_get(&task_msg_meta(chat, message_id))
+        .ok()
+        .flatten()?;
+    let (w, k) = raw.trim().split_once('/')?;
+    (!w.is_empty() && !k.is_empty()).then(|| (w.to_string(), k.to_string()))
+}
+
+/// Worker side (#447): run a command the hub's bot handed over, as this
+/// worker's own bot would, and return what that bot would have sent.
+pub(crate) fn run_forwarded(
+    shared: &Shared,
+    req: &crate::hub_chat::Request,
+) -> std::result::Result<Vec<Outgoing>, (u16, String)> {
+    use crate::hub_chat::Kind;
+    let transport = match &req.slack {
+        Some(s) => {
+            // The hub checked its own allow-list; one set here holds too.
+            let allowed = shared.config.read().unwrap().slack.allowed_user_ids.clone();
+            if !allowed.is_empty() && !allowed.iter().any(|u| u == &s.user) {
+                return Err((
+                    403,
+                    "that Slack user is not in [slack] allowed_user_ids on this worker".into(),
+                ));
+            }
+            Transport::Slack {
+                channel: s.channel.clone(),
+                thread: s.thread.clone(),
+                user: s.user.clone(),
+            }
+        }
+        None => {
+            let cfg = shared.config.read().unwrap().telegram.clone();
+            if !allowed_chats(&cfg).contains(&req.chat) {
+                return Err((
+                    403,
+                    format!(
+                        "chat {} is not in [telegram] allowed_chat_ids on this worker (it needs them to answer that chat)",
+                        req.chat
+                    ),
+                ));
+            }
+            Transport::Telegram
+        }
+    };
+    Ok(with_transport(transport, || match req.kind {
+        Kind::Message => vec![handle_command(
+            shared,
+            req.chat,
+            &strip_bot_mention(&req.text),
+        )],
+        Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
+        Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
+    }))
+}
+
 /// What a bot in the hub service (role `hub`, #447) answers to a message
-/// that needs a task runner: that process runs no tasks, so a queued task or
-/// a chat turn would wait there for ever.
+/// that needs a task runner and is not handed to a worker: that process runs
+/// no tasks, so a queued task or a chat turn would wait there for ever.
 pub(super) const HUB_RUNS_NO_TASKS: &str =
     "This bot runs in the hub service, which runs no tasks. \
 Hub commands work here: /workers, /hosts, /drain, /undrain, /hub cycles, /hub reset, /dashboard. \
-Tasks (/add, /code, /test and the other task commands), /watch, replies to task messages and chat with the \
-assistant need the bot in a worker's config for now.";
+Task commands (/add, /code, /test, /task, /retry, /cancel, /approve, …) and replies to task messages go to a worker. \
+/watch, /new and chat with the assistant need the bot in a worker's config for now.";
 
 /// True when `text` needs this process to run tasks: a Work command, a Chat
 /// command other than /help, /watch, a reply or `@provider` message, or chat with
@@ -876,7 +1019,7 @@ pub(super) enum AddWorkspace {
 
 /// iOS Smart Punctuation turns `--` into an em dash (U+2014) or en dash
 /// (U+2013). Also accept `—-` / `–-`. Prompt tokens after flags are left alone.
-pub(super) fn normalize_leading_flag_dashes(tok: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_leading_flag_dashes(tok: &str) -> Cow<'_, str> {
     const EM: char = '\u{2014}';
     const EN: char = '\u{2013}';
     let rest = tok.strip_prefix(EM).or_else(|| tok.strip_prefix(EN));

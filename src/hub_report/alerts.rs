@@ -34,10 +34,31 @@ pub struct ChatAlert {
     pub chain_key: String,
     #[serde(default)]
     pub terminal: bool,
+    /// #447 part 2: not an alert card but the reply to the chat that started
+    /// the task (`tg:<chat>`, `sl:<channel>[/<thread>]`): the task's result,
+    /// its pull request link, or the report-back line. Sent only to a hub
+    /// that named that front end in `chat_replies`; an older hub never gets
+    /// one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reply_to: String,
+    /// The reply's buttons (Telegram `inline_keyboard`); the hub keeps their
+    /// data so a tap comes back to this worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markup: Option<Value>,
 }
 
 /// Longest card text a report carries. Cards are 3 to 6 short lines.
 pub(super) const MAX_TEXT_BYTES: usize = 1500;
+/// Longest reply text (a task's answer to its chat) a report carries.
+pub(super) const MAX_REPLY_BYTES: usize = 3500;
+/// Most bytes of cards and replies one report carries (the hub reads at most
+/// 64 KiB; the heartbeat and task events need the rest).
+pub(super) const MAX_ALERT_BYTES: usize = 32 * 1024;
+/// Largest reply `markup` (serialized) a report carries.
+pub(super) const MAX_MARKUP_BYTES: usize = 2000;
+/// `meta` key: the front ends (`telegram`, `slack`, comma-separated) whose
+/// task replies the hub's last answer said it sends.
+pub(super) const META_REPLIES: &str = "hub_chat_replies";
 /// Cards one report carries at most (the rest go with the next):
 /// with [`MAX_TEXT_BYTES`] about 12 KiB of [`MAX_BODY`].
 pub(super) const MAX_PER_REPORT: usize = 8;
@@ -121,6 +142,7 @@ pub fn leave_alert_to_hub(
         state_key: clip(&card.state_key),
         chain_key: clip(&card.chain_key),
         terminal: card.is_terminal_failure,
+        ..ChatAlert::default()
     };
     let held = HeldAlert { at, alert };
     let stored = serde_json::to_string(&held)
@@ -136,6 +158,95 @@ pub fn leave_alert_to_hub(
             false
         }
     }
+}
+
+/// Whether this worker leaves the reply of a chat-started task for `to`
+/// (`tg:<chat>` or `sl:<channel>[/<thread>]`) to the hub's chat bot (#447
+/// part 2): it leaves its cards there, and the hub's last answer named that
+/// front end in `chat_replies`.
+pub fn hub_sends_replies(cfg: &Config, db: &crate::db::Db, to: &str) -> bool {
+    let front = if to.starts_with("tg:") {
+        "telegram"
+    } else if to.starts_with("sl:") {
+        "slack"
+    } else {
+        return false;
+    };
+    hub_sends_alerts(cfg, db)
+        && db
+            .meta_get(META_REPLIES)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.split(',').any(|f| f == front))
+}
+
+/// The front ends whose task replies this hub sends (`chat_replies` in its
+/// answer to a report).
+pub(super) fn reply_fronts(takes: bool, cfg: &Config) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if takes && cfg.telegram.enabled {
+        out.push("telegram");
+    }
+    if takes && cfg.slack.enabled {
+        out.push("slack");
+    }
+    out
+}
+
+/// Leave the reply to the chat that started `task` (`to`: `tg:<chat>` or
+/// `sl:<channel>[/<thread>]`) to the hub's bot (#447 part 2). True: it is
+/// held and rides on the next reports, so the caller sends nothing. False:
+/// send it the usual way.
+pub fn leave_reply_to_hub(
+    shared: &Shared,
+    cfg: &Config,
+    task: &crate::db::Task,
+    to: &str,
+    text: &str,
+    markup: Option<&Value>,
+) -> bool {
+    if task.shadow || text.trim().is_empty() || !hub_sends_replies(cfg, &shared.db, to) {
+        return false;
+    }
+    let markup = markup
+        .filter(|m| serde_json::to_string(m).is_ok_and(|t| t.len() <= MAX_MARKUP_BYTES))
+        .cloned();
+    let at = crate::db::now_rfc3339();
+    let task_key = clip(&task.key);
+    let alert = ChatAlert {
+        // Two replies of one task can be held in the same millisecond (the
+        // answer, then the report-back line): each gets its own id.
+        id: format!("{task_key}|{at}|reply-{}", reply_suffix(to, text)),
+        task: task_key,
+        event: crate::notify::Event::Finished.as_str().to_string(),
+        text: crate::util::truncate_utf8(text, MAX_REPLY_BYTES).to_string(),
+        reply_to: to.to_string(),
+        markup,
+        ..ChatAlert::default()
+    };
+    let held = HeldAlert { at, alert };
+    let stored = serde_json::to_string(&held)
+        .map_err(anyhow::Error::from)
+        .and_then(|t| shared.db.meta_set(&format!("{HELD}{}", held.alert.id), &t));
+    match stored {
+        Ok(()) => {
+            tracing::info!(task = %task.key, "task reply left to the hub's chat bot");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(task = %task.key, "task reply for the hub not held, sending it from here: {e:#}");
+            false
+        }
+    }
+}
+
+/// What makes a held reply's id its own: a hash of where it goes and what it
+/// says, and a counter for two identical ones.
+fn reply_suffix(to: &str, text: &str) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let h = crate::util::sha256_hex(format!("{to}\n{text}").as_bytes());
+    format!("{}{n}", &h[..8])
 }
 
 /// A task's alert card the usual way, or left to the hub's chat bot when it
@@ -165,7 +276,19 @@ pub(super) fn has_held(shared: &Shared) -> bool {
 
 /// Send a held card from this worker after all: its own Telegram and Slack
 /// settings decide where it goes (Telegram can send without its bot on).
-fn send_here(cfg: &Config, held: &HeldAlert) {
+/// A held reply goes to its chat the way this worker sends replies.
+fn send_here(shared: &Shared, cfg: &Config, held: &HeldAlert) {
+    if !held.alert.reply_to.is_empty() {
+        crate::telegram::send_task_reply(
+            shared,
+            cfg,
+            &held.alert.reply_to,
+            &held.alert.text,
+            held.alert.markup.clone(),
+            &held.alert.task,
+        );
+        return;
+    }
     let event = crate::notify::Event::parse_in(&held.alert.event, "held alert")
         .unwrap_or(crate::notify::Event::Failed);
     crate::notify::emit_chat_alert(cfg, event, &card_of(&held.alert, ""), false);
@@ -191,16 +314,23 @@ pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
             } else {
                 tracing::info!(id = %id, "the hub no longer sends chat alerts; sending a held task alert from this worker");
             }
-            send_here(cfg, &held);
+            send_here(shared, cfg, &held);
             let _ = shared.db.meta_delete(&meta);
             continue;
         }
         rows.push(held);
     }
     rows.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.alert.id.cmp(&b.alert.id)));
+    // A report stays well under the hub's limit: the rest go with the next.
+    let mut bytes = 0usize;
     rows.into_iter()
         .take(MAX_PER_REPORT)
         .map(|h| h.alert)
+        .take_while(|a| {
+            let first = bytes == 0;
+            bytes += serde_json::to_string(a).map_or(MAX_ALERT_BYTES, |t| t.len());
+            first || bytes <= MAX_ALERT_BYTES
+        })
         .collect()
 }
 
@@ -210,6 +340,21 @@ pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
 pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
     let takes = reply.get("chat_alerts").and_then(Value::as_bool) == Some(true);
     let _ = shared.db.meta_set(META_CHAT, if takes { "1" } else { "0" });
+    let fronts: Vec<&str> = if takes {
+        reply
+            .get("chat_replies")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|f| matches!(*f, "telegram" | "slack"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let _ = shared.db.meta_set(META_REPLIES, &fronts.join(","));
     let ids = |k: &str| -> Vec<String> {
         reply
             .get(k)
@@ -237,7 +382,7 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
                 .and_then(|raw| serde_json::from_str::<HeldAlert>(&raw).ok());
             if let Some(held) = held {
                 tracing::warn!(id = %id, "the hub will not send this task alert; sending it from this worker");
-                send_here(&cfg, &held);
+                send_here(shared, &cfg, &held);
             }
             let _ = shared.db.meta_delete(&meta);
         }
@@ -259,6 +404,7 @@ pub fn hub_takes_alerts(shared: &Shared, cfg: &Config) -> bool {
 /// worker keeps the cards.
 pub(super) fn take_alerts(
     takes: bool,
+    cfg: &Config,
     db: &crate::db::Db,
     worker: &crate::hub_config::WorkerEntry,
     alerts: &[ChatAlert],
@@ -268,7 +414,8 @@ pub(super) fn take_alerts(
         // What the worker matches the answer on: its own id.
         let answer = crate::util::truncate_utf8(&a.id, 3 * MAX_KEY_BYTES).to_string();
         let ok_event = crate::notify::Event::parse_in(&a.event, "alert").is_ok();
-        if !takes || worker.local || !ok_event || a.text.trim().is_empty() {
+        let reply_ok = a.reply_to.is_empty() || reply_target_ok(cfg, &a.reply_to);
+        if !takes || worker.local || !ok_event || a.text.trim().is_empty() || !reply_ok {
             refused.push(answer);
             continue;
         }
@@ -279,7 +426,12 @@ pub(super) fn take_alerts(
             stored.push(answer);
             continue;
         }
-        let text: String = crate::util::truncate_utf8(a.text.trim(), MAX_TEXT_BYTES)
+        let limit = if a.reply_to.is_empty() {
+            MAX_TEXT_BYTES
+        } else {
+            MAX_REPLY_BYTES
+        };
+        let text: String = crate::util::truncate_utf8(a.text.trim(), limit)
             .chars()
             .map(|c| if c.is_control() && c != '\n' { '?' } else { c })
             .collect();
@@ -291,6 +443,13 @@ pub(super) fn take_alerts(
             state_key: clean(&a.state_key),
             chain_key: clean(&a.chain_key),
             terminal: a.terminal,
+            reply_to: a.reply_to.clone(),
+            markup: a
+                .markup
+                .as_ref()
+                .filter(|_| !a.reply_to.is_empty())
+                .filter(|m| serde_json::to_string(m).is_ok_and(|t| t.len() <= MAX_MARKUP_BYTES))
+                .and_then(|m| task_buttons_only(m, &clean(&a.task))),
         };
         db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
         stored.push(answer);
@@ -298,11 +457,82 @@ pub(super) fn take_alerts(
     Ok((stored, refused))
 }
 
+/// The buttons of a reply's `markup` a report may carry (#447 part 2): the
+/// task card's own actions on that task (`tk`, `df`, `dl`, `rt`, `cn`, `pr`,
+/// `sp`) and https links. A report takes no key, so anything else (a
+/// Confirm `y:<n>`, an interrupt `ix:`, another task) is dropped: a tap on
+/// a kept button is sent to the worker with the hub's key. `None` when no
+/// button is left.
+pub(super) fn task_buttons_only(markup: &Value, task: &str) -> Option<Value> {
+    let rows = markup.get("inline_keyboard")?.as_array()?;
+    let keep: Vec<Value> = rows
+        .iter()
+        .filter_map(Value::as_array)
+        .map(|row| {
+            row.iter()
+                .filter(|b| {
+                    let text_ok = b.get("text").and_then(Value::as_str).is_some();
+                    let cb = b.get("callback_data").and_then(Value::as_str);
+                    let url = b.get("url").and_then(Value::as_str);
+                    let ok = match (cb, url) {
+                        (Some(d), None) => crate::telegram::task_button_ok(d, task),
+                        (None, Some(u)) => {
+                            u.starts_with("https://") && !u.contains(['"', '<', '>', ' '])
+                        }
+                        _ => false,
+                    };
+                    text_ok && ok
+                })
+                .map(|b| {
+                    let mut o = serde_json::Map::new();
+                    for k in ["text", "callback_data", "url"] {
+                        if let Some(v) = b.get(k) {
+                            o.insert(k.into(), v.clone());
+                        }
+                    }
+                    Value::Object(o)
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|r: &Vec<Value>| !r.is_empty())
+        .map(Value::Array)
+        .collect();
+    (!keep.is_empty()).then(|| json!({ "inline_keyboard": keep }))
+}
+
+/// Where a worker's task reply may go on this hub (#447 part 2): one of its
+/// own Telegram chats, or a Slack DM or a `mention_channels` thread. A report
+/// carries no token, so it cannot aim the hub's bot anywhere else.
+fn reply_target_ok(cfg: &Config, to: &str) -> bool {
+    if let Some(chat) = to.strip_prefix("tg:") {
+        return cfg.telegram.enabled
+            && chat
+                .parse::<i64>()
+                .is_ok_and(|c| crate::telegram::allowed_chats(&cfg.telegram).contains(&c));
+    }
+    let Some(spec) = to.strip_prefix("sl:") else {
+        return false;
+    };
+    let channel = spec.split('/').next().unwrap_or("");
+    let plain = |s: &str| {
+        !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+    };
+    cfg.slack.enabled
+        && plain(channel)
+        && spec.split('/').skip(1).all(plain)
+        && spec.split('/').count() <= 2
+        && (channel.starts_with('D') || cfg.slack.mention_channels.iter().any(|c| c == channel))
+}
+
 /// Hand what the hub's outbox holds to its chat bot (Telegram's alert queue,
 /// Slack's sender). The hub loop calls it on every pass (a report that
 /// stored cards wakes it); nothing else does, so two never run at once.
-/// A handed card leaves the outbox and is remembered for a day.
-pub fn flush_chat_alerts(cfg: &Config, db: &crate::db::Db) {
+/// A handed card leaves the outbox and is remembered for a day. A task
+/// reply goes to the chat that started the task, its buttons kept for the
+/// worker (#447 part 2).
+pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
+    let db = &shared.db;
+    crate::hub_chat::prune(db);
     let now = Timestamp::now();
     for (id, at) in db.meta_with_prefix(SENT).unwrap_or_default() {
         let old =
@@ -320,8 +550,24 @@ pub fn flush_chat_alerts(cfg: &Config, db: &crate::db::Db) {
         });
         if let (false, Some((a, event))) = (sent, parsed) {
             let worker = id.split('|').next().unwrap_or("");
-            crate::notify::emit_chat_alert(cfg, event, &card_of(&a, worker), false);
-            tracing::info!(worker = %worker, task = %a.task, event = %a.event, "hub: worker task alert sent to chat");
+            if a.reply_to.is_empty() {
+                crate::notify::emit_chat_alert(cfg, event, &card_of(&a, worker), false);
+                tracing::info!(worker = %worker, task = %a.task, event = %a.event, "hub: worker task alert sent to chat");
+            } else {
+                let markup = a
+                    .markup
+                    .as_ref()
+                    .map(|m| crate::hub_chat::keep_markup(db, worker, m));
+                crate::telegram::send_task_reply(
+                    shared,
+                    cfg,
+                    &a.reply_to,
+                    &a.text,
+                    markup,
+                    &format!("{worker}/{}", a.task),
+                );
+                tracing::info!(worker = %worker, task = %a.task, "hub: worker task reply sent to chat");
+            }
             let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());
         }
         let _ = db.meta_delete(&key);
@@ -330,3 +576,18 @@ pub fn flush_chat_alerts(cfg: &Config, db: &crate::db::Db) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn age_held_for_test(shared: &Shared, secs: i64) {
+    let at = Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_secs(secs))
+        .unwrap();
+    for (id, raw) in shared.db.meta_with_prefix(HELD).unwrap() {
+        let mut held: HeldAlert = serde_json::from_str(&raw).unwrap();
+        held.at = crate::rfc3339::secs(at);
+        let _ = shared.db.meta_set(
+            &format!("{HELD}{id}"),
+            &serde_json::to_string(&held).unwrap(),
+        );
+    }
+}

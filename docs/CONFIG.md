@@ -729,8 +729,9 @@ poll or open a socket: a lock file beside its config
 the token) is taken, and it logs an error every 10 minutes until the first one
 stops, then takes over. It still sends its own alerts. A poller on another
 host gets HTTP 409 from Telegram, which atr logs as an error. A bot in the hub
-service (`--role hub`) runs the hub commands there and answers task commands
-and chat with "this bot runs in the hub service, which runs no tasks". With
+service (`--role hub`) runs the hub commands there, hands task commands to a
+worker (with `[hub] command_token_file`), and answers `/watch` and chat with
+"this bot runs in the hub service, which runs no tasks". With
 `enabled = false` and `bot_token_env` plus `allowed_chat_ids` still set, a
 process sends its alerts without polling. A hub with its bot on also sends
 the task alert cards of the workers that report to it and have no bot of
@@ -2210,7 +2211,7 @@ On the hub:
 ```toml
 [hub]
 upgrade_hold = false          # true: hand out no upgrade slot (a release you roll out by hand)
-command_token_file = ""       # file with the key a worker's chat bot sends to POST /hub/command; empty = that route is off
+command_token_file = ""       # file with the key a worker's chat bot sends to POST /hub/command, and the hub's bot sends to a worker's POST /worker/chat; empty = both are off
 ```
 
 `command_token_file` (on the hub, and under `[hub_report]` on the worker that
@@ -2223,6 +2224,18 @@ the same key (any long random string, for example
 on one host both settings can name the same file). atr never logs or shows the
 key. The bot sends it only over `https://` or to a hub on loopback. Details:
 [hub-and-workers.md](hub-and-workers.md#drain-and-undrain-from-chat-on-a-split-host).
+
+The same key works the other way when the bot runs in the hub service: the
+hub's bot hands `/add`, `/code`, `/test`, `/task`, `/diff`, `/steer`,
+`/cancel`, `/retry`, `/approve`, `/pr`, replies to task messages and taps on
+the worker's buttons to a worker's `POST /worker/chat` (key in `[hub]
+command_token_file` on the hub and `[hub_report] command_token_file` on each
+worker; `https://` or loopback `status_url` only). A worker with
+`[hub_report] hub_url` and `command_token_file` set takes Telegram and Slack
+tasks from the hub even with its own bot off (an explicit `[[source]]` entry
+still decides). Keep `[telegram] allowed_chat_ids` on the worker: it answers
+only those chats. Details:
+[hub-and-workers.md](hub-and-workers.md#task-commands-through-the-hub).
 
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue
 of that repo is only ever assigned or moved to a worker in its list, and it

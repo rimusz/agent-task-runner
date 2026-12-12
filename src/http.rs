@@ -35,6 +35,12 @@ pub fn router(shared: Arc<Shared>) -> Router {
                 crate::hub_command::MAX_BODY,
             )),
         )
+        .route(
+            crate::hub_chat::ROUTE,
+            post(worker_chat).layer(axum::extract::DefaultBodyLimit::max(
+                crate::hub_chat::MAX_BODY,
+            )),
+        )
         .route("/tasks/:key", get(get_task))
         .route("/tasks/:key/result", get(get_result))
         .route("/mcp", post(mcp_post).get(mcp_get))
@@ -539,6 +545,45 @@ async fn hub_command(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": format!("hub command: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// Worker only: a task command from the chat bot in the hub service (#447).
+/// Needs the key in `[hub_report] command_token_file`; off while that is
+/// empty. A browser page cannot post here (foreign `Origin` is refused).
+async fn worker_chat(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let listen = crate::util::read_or_recover(&shared.config).listen.clone();
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    if !crate::mcp::origin_allowed(origin, &listen) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "origin denied"})),
+        )
+            .into_response();
+    }
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    match tokio::task::spawn_blocking(move || {
+        crate::hub_chat::receive(&shared, auth.as_deref(), &body)
+    })
+    .await
+    {
+        Ok(reply) => (
+            StatusCode::from_u16(reply.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(reply.body),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("worker chat: {e}")})),
         )
             .into_response(),
     }

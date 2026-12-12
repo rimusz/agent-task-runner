@@ -70,7 +70,10 @@ use commands::{
     assistant_off_outgoing, bind_task_message, handle_add, handle_command, help_outgoing,
     propose_add,
 };
-pub(crate) use commands::{handle_slack_callback, handle_slack_message, strip_bot_mention};
+pub(crate) use commands::{
+    handle_slack_callback, handle_slack_message,
+    normalize_leading_flag_dashes as normalize_flag_dashes, run_forwarded, strip_bot_mention,
+};
 #[cfg(test)]
 use commands::{parse_add_command, AddWorkspace};
 pub(crate) use confirm::confirm_agent;
@@ -97,7 +100,9 @@ pub(crate) use notify_batch::pending_notify_lines;
 pub use notify_batch::{
     clear_notify_batch, enqueue_alert, enqueue_notify, flush_due, should_send_alert,
 };
-pub(crate) use task_card::deliver_task_reply;
+pub(crate) use task_card::{
+    deliver_slack_task_reply, deliver_task_reply, send_task_reply, task_button_ok,
+};
 
 /// The item origin (`tg:<chat>`, `sl:<channel>[/<thread>]`) of a chat
 /// session key, so a turn sees only the items asked for in that chat.
@@ -826,6 +831,73 @@ pub(crate) fn update_is_slow(update: &Value) -> bool {
     )
 }
 
+/// A bot in the hub service hands this update to a worker (#447): a task
+/// command, a reply to a worker's task message, or a tap on a worker's
+/// button.
+fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
+    if !crate::hub_chat::routes_here(shared) {
+        return false;
+    }
+    if let Some(data) = update
+        .pointer("/callback_query/data")
+        .and_then(|v| v.as_str())
+    {
+        return data.starts_with(crate::hub_chat::CB_PREFIX);
+    }
+    let Some(text) = update
+        .pointer("/message/text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if text.starts_with('/') {
+        let cmd = strip_bot_mention(text);
+        return crate::hub_chat::route_of(cmd.split_whitespace().next().unwrap_or("")).is_some();
+    }
+    let chat = update_chat_id(update).unwrap_or(0);
+    update
+        .pointer("/message/reply_to_message/message_id")
+        .and_then(|v| v.as_i64())
+        .is_some_and(|mid| commands::remote_task_message(shared, chat, mid).is_some())
+}
+
+/// Run an update a worker answers (#447), then answer its button tap with
+/// the worker's toast and send what the worker said.
+fn run_worker_update(shared: Arc<Shared>, update: Value) {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    let outs = handle_update(&shared, &update).unwrap_or_default();
+    #[cfg(test)]
+    if let Some(id) = update.get("update_id").and_then(|n| n.as_i64()) {
+        if let Some(tx) = slow_capture()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+        {
+            let _ = tx.send(outs);
+            if let Some(chat) = update_chat_id(&update) {
+                disarm_typing(chat);
+            }
+            return;
+        }
+    }
+    if let Some(token) = bot_token(&cfg) {
+        if let Some(id) = update
+            .pointer("/callback_query/id")
+            .and_then(|v| v.as_str())
+        {
+            let toast = outs.iter().find_map(|o| o.callback_toast.as_deref());
+            answer_callback(&cfg, &token, id, toast);
+        }
+    }
+    for o in outs {
+        send_outgoing(&shared, &cfg, o);
+    }
+    if let Some(chat) = update_chat_id(&update) {
+        disarm_typing(chat);
+    }
+}
+
 /// A `y:<id>` tap on a `/hub reassign` or `/hub reset` card: may be sent to
 /// the hub over HTTP.
 fn confirm_is_hub(update: &Value) -> bool {
@@ -960,6 +1032,17 @@ fn run_slow_update(shared: Arc<Shared>, update: Value) {
 pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bool {
     let cfg = shared.config.read().unwrap().telegram.clone();
     let allowed = update_allowed(&cfg, update);
+    if allowed && update_goes_to_worker(shared, update) {
+        // #447: the hub's bot hands it to a worker over HTTP; the poll
+        // thread does not wait for that.
+        if let Some(chat) = update_chat_id(update) {
+            arm_typing(chat);
+        }
+        let shared2 = Arc::clone(shared);
+        let update = update.clone();
+        spawn_off_poll(move || run_worker_update(shared2, update));
+        return true;
+    }
     if allowed && update_is_slow(update) {
         if let Some(token) = bot_token(&cfg) {
             if let Some(chat) = update_chat_id(update) {

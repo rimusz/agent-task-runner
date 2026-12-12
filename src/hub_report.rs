@@ -36,8 +36,8 @@ mod alerts;
 mod tests;
 
 pub use alerts::{
-    emit_task_alert, flush_chat_alerts, hub_sends_alerts, hub_takes_alerts, leave_alert_to_hub,
-    ChatAlert,
+    emit_task_alert, flush_chat_alerts, hub_sends_alerts, hub_sends_replies, hub_takes_alerts,
+    leave_alert_to_hub, leave_reply_to_hub, ChatAlert,
 };
 
 /// `hub_notes` kind of a task a chat `/drain <worker> --cancel` asked that
@@ -1496,7 +1496,7 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     // answer like the needs_attention above, then handed to the bot.
     let takes_alerts = alerts::hub_takes_alerts(shared, &cfg);
     let (alerts_stored, alerts_refused) =
-        match alerts::take_alerts(takes_alerts, &shared.db, worker, &report.alerts) {
+        match alerts::take_alerts(takes_alerts, &cfg, &shared.db, worker, &report.alerts) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(worker = %worker.name, "hub: task alert outbox not stored: {e:#}");
@@ -1558,6 +1558,10 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
             "chat_alerts": takes_alerts,
             "alerts_stored": alerts_stored,
             "alerts_refused": alerts_refused,
+            // #447 part 2: the front ends whose replies of chat-started
+            // tasks it also sends (`alerts[].reply_to`); a worker holds no
+            // reply for one this list does not name.
+            "chat_replies": alerts::reply_fronts(takes_alerts, &cfg),
             // #418: whether this worker may upgrade now, and the hub's hold.
             "upgrade_slot": slot,
             "upgrade_hold": hold,
@@ -1856,4 +1860,29 @@ pub fn doctor_findings(cfg: &Config, db: &crate::db::Db, now: Timestamp) -> Vec<
         }
     }
     out
+}
+
+/// One report now, as the worker's loop sends it (tests of other modules).
+/// `Err`: the hub did not answer.
+#[cfg(test)]
+pub(crate) fn report_now_for_test(shared: &Shared, cfg: &Config) -> Result<Value> {
+    let target = target(cfg).expect("a hub to report to");
+    let mut rep = Reporter::default();
+    let report = rep.step(shared, cfg, &target).expect("a report is due");
+    let sent = report.events.len();
+    let result = deliver(shared, &target, report);
+    rep.settle(shared, sent, &result);
+    result
+}
+
+/// Make every card or reply held for the hub `secs` older (tests).
+#[cfg(test)]
+pub(crate) fn age_held_for_test(shared: &Shared, secs: i64) {
+    alerts::age_held_for_test(shared, secs)
+}
+
+/// [`alerts::task_buttons_only`] for tests of other modules.
+#[cfg(test)]
+pub(crate) fn task_buttons_only_for_test(markup: &Value, task: &str) -> Option<Value> {
+    alerts::task_buttons_only(markup, task)
 }
