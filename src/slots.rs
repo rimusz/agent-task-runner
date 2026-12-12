@@ -136,6 +136,16 @@ pub(crate) fn is_proof_lane(cfg: &Config, task: &Task) -> bool {
         && (proof_label(cfg, task) || crate::hub::is_proof_key(&task.key))
 }
 
+/// A proof lane or review lane never takes a planning turn (#480). The
+/// planning run is not a proof lane (`exempt`), so it skips the GitHub
+/// lookup and its pool tree starts at the base branch; the kept tree then
+/// carried that base into the real run. Does not look at `role`. A plain
+/// check-only task still plans: it has no pull request head to start at,
+/// and its subtasks inherit the flag.
+pub(crate) fn never_plans(cfg: &Config, task: &Task) -> bool {
+    is_review_lane(task) || proof_label(cfg, task) || crate::hub::is_proof_key(&task.key)
+}
+
 /// A hub review lane task (`<key>-review-cli` / `-review-agy`, #356).
 pub(crate) fn is_review_lane(task: &Task) -> bool {
     crate::hub_config::review_lane_of_task(&task.key, &task.labels).is_some()
@@ -604,6 +614,38 @@ mod tests {
         };
         assert!(!is_review_lane(&plain));
         assert_eq!(classify(&cfg, &plain), TaskSlot::Testing);
+    }
+
+    #[test]
+    fn proof_and_review_lanes_never_plan() {
+        let cfg = cfg();
+        let task = |key: &str, labels: &str| Task {
+            key: key.into(),
+            labels: labels.into(),
+            ..Task::default()
+        };
+        assert!(never_plans(&cfg, &task("app-repo-5", "atr:test")));
+        assert!(never_plans(&cfg, &task("app-repo-5-android", "")));
+        assert!(never_plans(
+            &cfg,
+            &task("app-repo-5-review-agy", "atr:review-agy")
+        ));
+        assert!(!never_plans(
+            &cfg,
+            &Task {
+                check_only: true,
+                ..task("app-repo-5", "")
+            }
+        ));
+        assert!(!never_plans(&cfg, &task("app-repo-5", "bug")));
+        // The planning role itself does not hide a proof lane (#480).
+        assert!(never_plans(
+            &cfg,
+            &Task {
+                role: "plan".into(),
+                ..task("app-repo-5", "atr:test")
+            }
+        ));
     }
 
     fn host(total: u32, testing: u32, coding: u32, research: u32) -> HostConfig {

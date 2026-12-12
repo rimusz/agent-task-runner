@@ -35,10 +35,17 @@ pub(super) async fn run_claimed_with_proof_timings(
     if crate::tui::is_tui_key(&key) {
         crate::tui::apply_session_knobs(&mut provider, &shared.db, &key);
     }
-    let task = shared
+    let mut task = shared
         .db
         .get_task(&key)?
         .ok_or_else(|| anyhow::anyhow!("task {key} vanished"))?;
+    // A row queued for planning before #480 (or labelled a proof lane later):
+    // a proof or review lane runs as one task, never a planner.
+    if task.role == "plan" && crate::slots::never_plans(&cfg, &task) {
+        tracing::info!(task = %key, "proof or review lane: no planning turn; running as one task");
+        shared.db.set_task_role(&key, "worker")?;
+        task.role = "worker".into();
+    }
     let pending = shared.db.pending_messages(&key)?;
     if pending.is_empty() {
         shared.db.set_status(&key, "waiting")?;
@@ -378,6 +385,23 @@ pub(super) async fn run_claimed_with_proof_timings(
             tracing::info!(task = %key, head = %head, "review lane: kept tree reset to the new pull request head");
         }
     }
+    // A proof lane on a kept tree (its pool slot or own tree from an earlier
+    // turn) is checked against the pull request head before it runs. A tree
+    // that holds none of the pull request started at the base branch, e.g.
+    // in a planning turn that was not a proof lane (#480): it is reset to
+    // the head like a fresh tree, not tested as it is.
+    let mut kept_start = None;
+    if let (Some(head), None, false) = (pr_head.as_deref(), branch_tip.as_deref(), fresh_tree) {
+        match worktree::proof_start_on_kept_tree(&repo, &wt, &key, head, &base_branch) {
+            worktree::KeptStart::Base(why) => {
+                tracing::warn!(task = %key, head = %head, "proof lane: kept tree is not on the pull request, resetting it to the head: {why}");
+                worktree::reset_kept_tree(&repo, &wt, &key, &branch, head)
+                    .map_err(|e| e.context("reset the kept tree to the pull request head"))?;
+                fresh_tree = true;
+            }
+            other => kept_start = Some(other),
+        }
+    }
     drop(tree_gate);
     if ws_kind == crate::task::WorkspaceKind::Git {
         if fresh_tree {
@@ -406,8 +430,8 @@ pub(super) async fn run_claimed_with_proof_timings(
             // fresh one: without it `protect_tests` diffs against the base
             // branch and blames the pull request's own test edits (#404).
             // A named branch wrote its note above.
-            if let (Some(head), None) = (pr_head.as_deref(), branch_tip.as_deref()) {
-                match worktree::proof_start_on_kept_tree(&repo, &wt, &key, head, &base_branch) {
+            if let (Some(head), Some(start)) = (pr_head.as_deref(), kept_start) {
+                match start {
                     worktree::KeptStart::Noted(_) => {}
                     worktree::KeptStart::Recorded { sha, at_head: true } => {
                         tracing::info!(task = %key, head = %sha, "proof lane starts at the pull request head (kept tree)");
@@ -418,9 +442,8 @@ pub(super) async fn run_claimed_with_proof_timings(
                     } => {
                         tracing::info!(task = %key, start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
                     }
-                    worktree::KeptStart::Base(why) => {
-                        tracing::warn!(task = %key, head = %head, "proof lane: kept tree has no start commit, protect_tests compares with the base branch: {why}");
-                    }
+                    // Reset to the head above.
+                    worktree::KeptStart::Base(_) => {}
                 }
             }
             if worktree::refresh_stale_index(&wt) {
