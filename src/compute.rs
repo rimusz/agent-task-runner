@@ -399,6 +399,7 @@ mod tests {
             memory_pressure: crate::host::MemoryPressure::Unknown,
             memory_free_pct: None,
             swap_used_mb: None,
+            total_memory_mb: None,
         }
     }
 

@@ -589,11 +589,20 @@ function machineDoing(w) {
   if (w.state === "up") return w.note || "idle";
   return w.note || String(w.word || "").toLowerCase();
 }
-// "load 16% · 21.0 GB free · slots 1/2": live numbers only.
+// "load 16% · 21.0 of 48 GB free · slots 1/2": live numbers only. A worker
+// that does not report its installed RAM says "21.0 GB free".
+function machineMemory(c) {
+  if (!c || c.mem_avail_mb == null) return "";
+  const free = (c.mem_avail_mb / 1024).toFixed(1);
+  return Number(c.mem_total_mb) > 0
+    ? free + " of " + (c.mem_total_mb / 1024).toFixed(0) + " GB free"
+    : free + " GB free";
+}
 function machineCapacity(w) {
   const c = w.compute, parts = [];
   if (c && c.load_pct != null) parts.push("load " + c.load_pct + "%");
-  if (c && c.mem_avail_mb != null) parts.push((c.mem_avail_mb / 1024).toFixed(1) + " GB free");
+  const mem = machineMemory(c);
+  if (mem) parts.push(mem);
   const s = w.slots;
   if (s && !s.last_known) {
     const total = (s.rows || []).find(r => r.name === "total");

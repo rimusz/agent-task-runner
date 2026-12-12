@@ -35,6 +35,15 @@ pub struct Compute {
     pub max_heavy: u32,
 }
 
+impl Compute {
+    /// `13.1 of 48 GB free`, or `13.1 GB free` from a worker that does not
+    /// report its installed RAM (#484). `None` when memory is not reported.
+    pub fn memory_text(&self) -> Option<String> {
+        self.available_mb
+            .map(|a| crate::host::memory_free_text(a, self.total_mb))
+    }
+}
+
 /// Lanes handed to a worker that it has not started yet, per kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pending {
@@ -106,7 +115,9 @@ pub fn compute_from_status(st: &Value) -> Option<Compute> {
         cores: cores.max(1),
         load_milli: (load * 1000.0).round() as u64,
         available_mb,
-        total_mb: u("/compute/total_memory_mb").filter(|m| *m > 0),
+        total_mb: u("/compute/total_memory_mb")
+            .or_else(|| u("/total_memory_mb"))
+            .filter(|m| *m > 0),
         max_load_milli,
         min_memory_mb: if limits_on {
             u("/limits/min_memory_mb").unwrap_or(0)
@@ -687,6 +698,13 @@ pub fn status_lines(v: &Value) -> Vec<String> {
                         s.push_str(&format!(" load {lpc:.2}/{max:.2} per core"));
                         if let Some(h) = c.get("coding_headroom").and_then(|x| x.as_f64()) {
                             s.push_str(&format!(", headroom {h:.2}"));
+                        }
+                        if let Some(avail) = c.get("available_memory_mb").and_then(Value::as_u64) {
+                            let total = c.get("total_memory_mb").and_then(Value::as_u64);
+                            s.push_str(&format!(
+                                ", {}",
+                                crate::host::memory_free_text(avail, total)
+                            ));
                         }
                     }
                     if let Some(r) = w.get("reason").and_then(|x| x.as_str()) {

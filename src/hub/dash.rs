@@ -1711,11 +1711,7 @@ fn compute_json(st: &Value, fallback_max_load: f64) -> Option<Value> {
             let pct = ((used_mb as f64 / total as f64) * 100.0)
                 .round()
                 .clamp(0.0, 100.0) as u64;
-            let text = format!(
-                "{:.1} of {:.0} GB free",
-                avail as f64 / 1024.0,
-                total as f64 / 1024.0
-            );
+            let text = crate::host::memory_free_text(avail, Some(total));
             let lvl = if pressure == Some("critical") || pct >= 90 {
                 "fail"
             } else if pressure == Some("warn") || pct >= 80 {
@@ -2029,19 +2025,15 @@ fn worker_recent_rows(i: &Input<'_>, when: &When<'_>, st: &Value) -> Vec<Value> 
     rows.into_iter().take(RECENT_CAP).map(|r| r.val).collect()
 }
 
-/// (`45%`, `22 of 48 GB free`) from the compute a worker reports.
+/// (`45%`, `21.0 of 48 GB free`) from the compute a worker reports; the
+/// memory is `21.0 GB free` from a worker that does not report its RAM.
 fn compute_texts(st: &Value) -> (Option<String>, Option<String>) {
     let Some(c) = compute_from_status(st) else {
         return (None, None);
     };
     let cores = c.cores.max(1) as f64;
     let load = (c.load_milli as f64 / 1000.0 / cores * 100.0).round() as i64;
-    let gb = |mb: u64| format!("{:.0}", mb as f64 / 1024.0);
-    let memory = match (c.available_mb, c.total_mb.filter(|t| *t > 0)) {
-        (Some(free), Some(total)) => Some(format!("{} of {} GB free", gb(free), gb(total))),
-        _ => None,
-    };
-    (Some(format!("{load}%")), memory)
+    (Some(format!("{load}%")), c.memory_text())
 }
 
 /// Task rows of one reachable worker, from the groups its `/status` reports.

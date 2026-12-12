@@ -19,6 +19,9 @@ pub struct PolledWorker {
     pub runner_lock: String,
     pub capabilities: String,
     pub why: String,
+    /// `13.1 of 48 GB free` (`13.1 GB free` from a worker that does not
+    /// report its RAM); `None` when it reports no memory (#484).
+    pub memory: Option<String>,
 }
 
 #[derive(Clone)]
@@ -55,12 +58,18 @@ pub fn note_worker_poll(cfg: &Config, statuses: &HashMap<String, Option<Value>>)
             runner_lock: lock_line(w.runner_lock, st),
             capabilities: worker_caps(w, st),
             why,
+            memory: worker_memory(st),
         });
     }
     *CACHE.lock().unwrap() = Some(Cache {
         at: Timestamp::now(),
         workers,
     });
+}
+
+/// The memory cell of a worker in `/hosts` (#484).
+fn worker_memory(st: Option<&Value>) -> Option<String> {
+    crate::hub::placement::compute_from_status(st?)?.memory_text()
 }
 
 fn running_of(st: Option<&Value>) -> Vec<(String, String)> {
@@ -365,8 +374,12 @@ pub fn hosts_html(shared: &crate::app::Shared) -> String {
             } else {
                 String::new()
             };
+            let memory = match &w.memory {
+                Some(m) if w.reachable => format!(" · {}", esc(m)),
+                _ => String::new(),
+            };
             out.push_str(&format!(
-                "{dot} {} · {} · lock {}{reach}\n",
+                "{dot} {} · {} · lock {}{memory}{reach}\n",
                 esc(&w.name),
                 esc(&w.capabilities),
                 esc(&w.runner_lock)
@@ -545,6 +558,27 @@ fn swarm_section(cfg: &Config) -> String {
 
 #[cfg(test)]
 mod caps_tests {
+    /// #484: `13.1 of 48 GB free` from a worker that reports its RAM, the
+    /// short form from one that does not, nothing without memory.
+    #[test]
+    fn worker_memory_says_free_of_total_or_the_short_form() {
+        let st = |compute: serde_json::Value| serde_json::json!({"host": {"load": 1.0, "cores": 8, "compute": compute}});
+        let full = st(serde_json::json!({"cores": 8, "load1": 1.0,
+            "available_memory_mb": 13414, "total_memory_mb": 49152}));
+        assert_eq!(
+            super::worker_memory(Some(&full)).as_deref(),
+            Some("13.1 of 48 GB free")
+        );
+        let old = st(serde_json::json!({"cores": 8, "load1": 1.0, "available_memory_mb": 10240}));
+        assert_eq!(
+            super::worker_memory(Some(&old)).as_deref(),
+            Some("10.0 GB free")
+        );
+        let none = st(serde_json::json!({"cores": 8, "load1": 1.0}));
+        assert_eq!(super::worker_memory(Some(&none)), None);
+        assert_eq!(super::worker_memory(None), None);
+    }
+
     #[test]
     fn hosts_says_coding_only_for_proof_false() {
         let cfg = crate::config::parse_config_toml(

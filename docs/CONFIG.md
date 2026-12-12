@@ -1951,13 +1951,16 @@ tasks have started. These keys keep that in check:
   every 10s) while the host gate would hold a new start, up to this long, then
   runs them with the capped parallelism above. `0s` runs them at once.
 
-`/status` and the dashboard `host` object add `heavy`
+`/status` and the dashboard `host` object carry `available_memory_mb` and
+`total_memory_mb` (the installed RAM, `null` when it cannot be read) beside
+`load` and `cores`, and add `heavy`
 (`{atr, testing, external, external_names, max}`), `compute` (`cores`,
 `load1`, `load5`, `load_per_core`, `available_memory_mb`, `total_memory_mb`,
 `memory_free_pct`, `free_disk_mb`, `power` = `ac` / `battery` on laptops or
 `null`, and the `build_jobs` cap that applies now), and `limits` (this host's
 `max_load`, `min_memory_mb`, `min_memory_free_pct`, `max_heavy`, and slot
-caps). The hub uses those for placement. The host line adds
+caps). The hub uses those for placement. The host line says memory as
+`13.1 of 48 GB free` (`13.1 GB free` when the installed RAM is unknown) and adds
 `heavy 2/3 (1 external)` when `max_heavy` is set or a marker is live. A held
 queued task's `why` in `atr status`, `/status`, and the dashboard's queued
 table names the reason (`waiting: CPU load …`, `waiting for a coding slot: 3

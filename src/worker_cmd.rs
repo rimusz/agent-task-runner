@@ -276,6 +276,7 @@ pub fn set_drain(config_path: &Path, name: &str, drain: bool) -> Result<String> 
 /// One row of `atr worker list`.
 pub fn row(w: &WorkerEntry, status: Option<&Value>, err: Option<&str>) -> Value {
     let s = |p: &str| status.and_then(|v| v.pointer(p)).cloned();
+    let compute = status.and_then(crate::hub::placement::compute_from_status);
     json!({
         "name": w.name,
         "label": w.label,
@@ -298,6 +299,10 @@ pub fn row(w: &WorkerEntry, status: Option<&Value>, err: Option<&str>) -> Value 
         "live_capabilities": status.and_then(|v| v.get("capabilities")).cloned(),
         "version": status.and_then(|v| v.get("version")).cloned(),
         "slots": status.and_then(|v| v.pointer("/host/slots")).cloned(),
+        // #484: available and installed RAM; the total is null from a worker
+        // that does not report it.
+        "available_memory_mb": compute.and_then(|c| c.available_mb),
+        "total_memory_mb": compute.and_then(|c| c.total_mb),
     })
 }
 
@@ -508,8 +513,18 @@ pub fn list_text(cfg: &Config, rows: &[Value]) -> String {
                     None => format!(", atr {v}"),
                 },
             };
+            let memory = match r.get("available_memory_mb").and_then(|v| v.as_u64()) {
+                Some(avail) => format!(
+                    ", {}",
+                    crate::host::memory_free_text(
+                        avail,
+                        r.get("total_memory_mb").and_then(|v| v.as_u64())
+                    )
+                ),
+                None => String::new(),
+            };
             format!(
-                "up, running {}, auth {}{lock}{atr}",
+                "up, running {}, auth {}{lock}{memory}{atr}",
                 r.get("running").and_then(|v| v.as_u64()).unwrap_or(0),
                 match g("github_auth") {
                     "" => "?",
@@ -1021,6 +1036,39 @@ local = true
             "{t}"
         );
         assert!(!t.contains("no caps set"), "{t}");
+    }
+
+    /// #484: a reachable worker's memory, with its installed RAM when it
+    /// reports it and the short form when it does not.
+    #[test]
+    fn list_shows_free_of_total_memory_or_the_short_form() {
+        let (_d, p) =
+            cfg_file("[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n");
+        let mut o = opts("host-a", "");
+        o.status_url = None;
+        o.local = true;
+        add(&p, o, &|_| panic!("local worker is not fetched")).unwrap();
+        let c = crate::config::load_config(&p).unwrap();
+        let status = |total: Option<u64>| {
+            json!({"running": [], "github_auth": {"level": "ok"}, "host": {
+                "load": 1.0, "cores": 8,
+                "compute": {"cores": 8, "load1": 1.0,
+                            "available_memory_mb": 13414, "total_memory_mb": total},
+            }})
+        };
+        let rows = list(&c, &|_| Ok(status(Some(49_152))), true);
+        assert_eq!(rows[0]["available_memory_mb"], 13414);
+        assert_eq!(rows[0]["total_memory_mb"], 49152);
+        let t = list_text(&c, &rows);
+        assert!(
+            t.contains("[up, running 0, auth ok, 13.1 of 48 GB free"),
+            "{t}"
+        );
+        let rows = list(&c, &|_| Ok(status(None)), true);
+        assert!(rows[0]["total_memory_mb"].is_null());
+        let t = list_text(&c, &rows);
+        assert!(t.contains("[up, running 0, auth ok, 13.1 GB free"), "{t}");
+        assert!(!t.contains(" of "), "{t}");
     }
 
     #[test]
