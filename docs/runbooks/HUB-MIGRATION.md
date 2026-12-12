@@ -144,6 +144,42 @@ It stops and removes the hub service, restores the saved `config.toml` and servi
 
 It leaves both state dbs as they are. It does not rewind GitHub labels the hub already wrote: when the hub still followed a cycle, the command names it, and the single process does not know that cycle. Re-apply the intake label to start it again.
 
+## Move the chat bot to the hub service
+
+`atr service install` leaves the Telegram and Slack bot in the worker service. On a host that is already split, one command moves it to the hub service:
+
+```sh
+atr service move-bot hub --dry-run    # read every line it prints
+atr service move-bot hub
+atr doctor | grep 'chat bot'          # telegram in the hub service (hub.toml), …
+```
+
+It moves every bot that is on in `config.toml`:
+
+1. **Checks, and stops if one fails. Nothing is changed.** `hub.toml` exists, both files load, a bot is on in `config.toml`, and `hub.toml` names the same token (`bot_token_env`, `token_file`, `app_token_env`, `api_base`); another token would be another bot.
+2. **Saves** both files as `config.toml.bak` and `hub.toml.bak`.
+3. **Writes `config.toml`** with `[telegram]` / `[slack] enabled = false`. The worker keeps the token settings and `allowed_chat_ids`: it uses them when it has to send a card itself and for the reply to the chat that started a task. The running worker reads its changed config within seconds; the command waits (up to a minute) until no process on the host holds the token's receiver lock.
+4. **Writes `hub.toml`** with `enabled = true`, plus the keys of that table `hub.toml` does not have yet (keys it has stay as they are), and waits until the hub service has taken the lock.
+
+So the bot is never on in both files. No service is restarted and no task is interrupted, so it does not wait for an idle worker. The lock checks need the token: in this shell's environment, in `shadow.env` beside the config, or in `[telegram] token_file`. When it cannot read it, it says the handover was not watched; check the hub's log.
+
+Two warnings it can print:
+
+- `a process on this host still received for the … token …`: the worker did not let go (it did not read its config again). The files are already moved; the lock keeps the hub from receiving until the worker lets go. `atr service restart --only worker` when the worker is idle.
+- `no process took the … token …`: the hub service is not running, or it has no token in its environment (the services read `shadow.env` only at start). `atr service restart --only hub`; that never interrupts a task.
+
+What the bot in the hub does, and what it still answers with "runs no tasks", is in [hub-and-workers.md](../hub-and-workers.md#the-chat-bot-in-the-hub-service).
+
+### Roll back the bot move
+
+```sh
+atr service move-bot worker
+```
+
+The same steps the other way: off in `hub.toml` first, then on in `config.toml`, waiting for each side. It keeps the `.bak` copies of both files as they were before this run. To go back to the exact files from before the first move instead, put the `.bak` copies back while the services run (they read a changed config within seconds) and check `atr doctor` shows no `chat bot` failure.
+
+`atr service unsplit` (one process again) restores the `config.toml` saved at the split, where the bot is on; it does not need the bot moved back first.
+
 ## Upgrades and restarts after the move
 
 `atr upgrade` and `atr service restart` manage both services. No `launchctl` by hand.
@@ -220,7 +256,7 @@ A service that loads and exits at once writes its reason to `~/Library/Logs/atr.
 ## Known risks
 
 - **The dashboard address changes.** In role `worker` the worker's port serves only the worker's own small page, and only to the machine itself (`http://127.0.0.1:<port>/`); the hub's port serves the one dashboard for every worker. Whatever Tailscale Serve maps to the worker's port keeps `/status`, `/mcp` and the write routes, but `/` there answers 404. Put the hub's port on the tailnet too (for example `tailscale serve --bg --https=8443 http://127.0.0.1:7421`) and set `[dashboard] public_url` to that address in `hub.toml`. Telegram `/ui` sends it: the bot stays in the worker, and on a host with a hub service it reads the link from the `hub.toml` beside its own config. On the host itself `atr ui` opens the hub dashboard and says so. The queue, usage and logs are on the hub's page from then on, also on a host that never ran a hub; `[dashboard] worker_page = true` in `config.toml` keeps the old full page at `/machine`, local only. See [hub-and-workers.md](../hub-and-workers.md#who-serves-what).
-- **Telegram and Slack stay on the worker.** `/status`, `/add`, `/code` and task cards work as before. The hub commands in Telegram (`/workers`, `/hub cycles`, `/hub reset`) read the worker's config and state, where the hub is now off. Use the CLI with `ATR_CONFIG=~/.config/atr/hub.toml`, or move the bot: set `[telegram] enabled = false` in `config.toml` and `true` in `hub.toml`, then `atr service restart`. A bot in the hub service runs the hub commands and sends the worker's task alert cards (the worker leaves them to it), but answers task commands and chat with "runs no tasks" for now ([hub-and-workers.md](../hub-and-workers.md#the-chat-bot-in-the-hub-service)). Never enable one bot token in both files: the second service to start finds the token's lock taken, does not poll, and logs `another atr process on this host already receives for this bot token`.
+- **Telegram and Slack stay on the worker.** `/status`, `/add`, `/code` and task cards work as before. The hub commands in Telegram (`/workers`, `/hub cycles`, `/hub reset`) read the worker's config and state, where the hub is now off. Use the CLI with `ATR_CONFIG=~/.config/atr/hub.toml`, or move the bot to the hub with `atr service move-bot hub` ([below](#move-the-chat-bot-to-the-hub-service)). A bot in the hub service runs the hub commands and sends the worker's task alert cards (the worker leaves them to it), but answers task commands and chat with "runs no tasks" for now ([hub-and-workers.md](../hub-and-workers.md#the-chat-bot-in-the-hub-service)). Never enable one bot token in both files: the second service to start finds the token's lock taken, does not poll, and logs `another atr process on this host already receives for this bot token`. `atr doctor` fails its `chat bot` line when that is so.
 - **A `hub.toml` written by hand needs every `[[provider]]` table.** The hub never runs a provider, but it loads the same config as a worker, and that load refuses a file with none: `atr serve` exits at start, and so does every command run on that config, with `config has no [[provider]] entries; order must be set in TOML`. The command writes `hub.toml` from `config.toml`, so the tables are there. Check a hand-written one with `ATR_CONFIG=~/.config/atr/hub.toml atr providers`.
 - **Hub commands need the hub config.** `atr worker …` and `atr hub …` with the default config read `config.toml`, where the hub is now off. Use `ATR_CONFIG=~/.config/atr/hub.toml`. `atr upgrade`, `atr service restart` and `atr service install` work the same with either config.
 - **`atr pause` pauses the process whose config you pass.** After the move, `atr pause` pauses the worker's own intake; `ATR_CONFIG=~/.config/atr/hub.toml atr pause` pauses the hub.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move the chat bot to the hub service in one step (part 4 of #447). `atr service move-bot hub` (`--dry-run` first) turns `[telegram]` / `[slack]` off in `config.toml`, waits until the worker service has let the token go (a running service reads its changed config within seconds), then turns them on in `hub.toml`, with the keys of that table it does not have yet, and waits until the hub service has taken the token. The bot is never on in both files, nothing is restarted and no task is interrupted; both files are kept as `.bak`. It refuses, and changes nothing, when `hub.toml` names another token. `atr service move-bot worker` is the rollback. `atr doctor` gains a `chat bot` line on a host with a `hub.toml`: it fails when one bot token is on in both files and otherwise says which service runs each bot. Runbook: [HUB-MIGRATION.md](docs/runbooks/HUB-MIGRATION.md#move-the-chat-bot-to-the-hub-service). LOCKSTEP: none (no wire change).
+
 ## v0.1.86 (2026-12-12)
 
 ### Changed

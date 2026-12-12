@@ -866,6 +866,7 @@ pub async fn run_with_listen(
     );
     shared_config_check(&mut checks, cfg);
     services_check(&mut checks, &crate::service::Pair::for_config(config_path));
+    chat_bot_check(&mut checks, &crate::service::Pair::for_config(config_path));
     launchd_keys_check(&mut checks, &crate::service::Pair::for_config(config_path));
     boot_log_check(&mut checks, &crate::service::Pair::for_config(config_path));
     state_db_schema_check(
@@ -2554,6 +2555,16 @@ fn services_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
     }
 }
 
+/// Where the chat bot runs on a host with a hub service (#447): one bot
+/// token on in both `config.toml` and `hub.toml` fails. Silent without a
+/// `hub.toml`.
+fn chat_bot_check(checks: &mut Vec<Check>, pair: &crate::service::Pair) {
+    if let Some((ok, detail, hint)) = crate::bot_move::doctor_line(pair) {
+        let status = if ok { Status::Ok } else { Status::Fail };
+        push(checks, "chat bot", status, detail, hint);
+    }
+}
+
 /// `ExitTimeOut` and `ThrottleInterval` of each installed LaunchAgent (#288).
 /// A plist an older atr wrote has neither: launchd then ends a stopping
 /// service after its own, shorter time. One line per installed plist, a
@@ -3833,6 +3844,53 @@ mod tests {
         let c = line(&pair);
         assert_eq!(c[0].status, Status::Warn);
         assert!(c[0].detail.contains("expected a worker and a hub"));
+    }
+
+    /// #447: one bot token on in both config.toml and hub.toml fails; the
+    /// bot in one file is an ok line that says where; no hub.toml, no line.
+    #[test]
+    fn chat_bot_line_fails_a_token_on_in_both_files() {
+        use crate::service::testing::pair_in;
+        let home = tempfile::tempdir().unwrap();
+        let tg = |on: bool| {
+            format!("[telegram]\nenabled = {on}\nbot_token_env = \"ATR_TEST_DOCTOR_BOT_TG\"\n")
+        };
+        let pair = pair_in(home.path(), "127.0.0.1:7420", &tg(true));
+        let line = |pair: &crate::service::Pair| {
+            let mut checks = Vec::new();
+            chat_bot_check(&mut checks, pair);
+            checks
+        };
+        assert!(line(&pair).is_empty(), "one process, one file: no line");
+
+        let hub = |on: bool| {
+            let worker = std::fs::read_to_string(&pair.worker_cfg).unwrap();
+            let text = worker
+                .replace("127.0.0.1:7420", "127.0.0.1:7421")
+                .replace("data/state.db", "data/hub/hub-state.db")
+                .replace(&tg(true), &format!("{}\n[hub]\nenabled = true\n\n[[worker]]\nname = \"host-a\"\nstatus_url = \"http://127.0.0.1:7420/status\"\n", tg(on)));
+            std::fs::write(&pair.hub_cfg, text).unwrap();
+        };
+        hub(true);
+        let c = line(&pair);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name, "chat bot");
+        assert_eq!(c[0].status, Status::Fail);
+        assert!(
+            c[0].detail
+                .contains("telegram on in both config.toml and hub.toml"),
+            "{}",
+            c[0].detail
+        );
+        assert!(c[0].hint.as_deref().unwrap().contains("move-bot"));
+
+        hub(false);
+        let c = line(&pair);
+        assert_eq!(c[0].status, Status::Ok);
+        assert_eq!(
+            c[0].detail,
+            "telegram in the worker service (config.toml), slack off"
+        );
     }
 
     /// #288: a plist without `ExitTimeOut` or `ThrottleInterval` (an older

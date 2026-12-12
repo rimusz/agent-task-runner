@@ -995,6 +995,18 @@ enum ServiceCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Move the Telegram and Slack bot to the hub service or back to the
+    /// worker service: off in one config, then on in the other, never on in
+    /// both. Backs both files up as `<file>.bak`; restarts nothing.
+    /// `atr service move-bot worker` undoes `move-bot hub`.
+    MoveBot {
+        /// The service that runs the bot from now on.
+        #[arg(value_enum)]
+        to: atr::service::Kind,
+        /// Print what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2281,6 +2293,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 ServiceCmd::Unsplit { force } => {
                     atr::split::rollback(&pair, force, &atr::service::SystemOps)?
                 }
+                ServiceCmd::MoveBot { to, dry_run } => atr::bot_move::move_bot(
+                    &pair,
+                    to,
+                    atr::bot_move::MoveOpts {
+                        dry_run,
+                        ..Default::default()
+                    },
+                )?,
             };
             println!("{msg}");
             Ok(ExitCode::SUCCESS)
