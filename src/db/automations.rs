@@ -151,21 +151,53 @@ impl Db {
         Ok(rows)
     }
 
-    /// Active automations due at or before `now` (RFC 3339), soonest first.
-    pub fn automations_due(&self, now: &str, limit: usize) -> Result<Vec<Automation>> {
+    /// Active automations of `kind` due at or before `now` (RFC 3339),
+    /// soonest first.
+    pub fn automations_due(&self, kind: Kind, now: &str, limit: usize) -> Result<Vec<Automation>> {
         let conn = self.lock();
         if !automations_table_exists(&conn)? {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLUMNS} FROM automations
-             WHERE state = 'active' AND next_at IS NOT NULL AND next_at <= ?1
-             ORDER BY next_at, id LIMIT ?2"
+             WHERE kind = ?1 AND state = 'active' AND next_at IS NOT NULL AND next_at <= ?2
+             ORDER BY next_at, id LIMIT ?3"
         ))?;
         let rows = stmt
-            .query_map(params![now, limit as i64], row_to_automation)?
+            .query_map(params![kind.as_str(), now, limit as i64], row_to_automation)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Active automations of `kind` whose `spec` is `spec` (the waits on one
+    /// task), oldest first.
+    pub fn automations_waiting(&self, kind: Kind, spec: &str) -> Result<Vec<Automation>> {
+        let conn = self.lock();
+        if !automations_table_exists(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM automations
+             WHERE kind = ?1 AND spec = ?2 AND state = 'active' ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map(params![kind.as_str(), spec], row_to_automation)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Move an active automation's next time (a wait checked again later).
+    pub fn automation_reschedule(&self, id: i64, next_at: &str) -> Result<bool> {
+        let now = now_rfc3339();
+        let conn = self.lock();
+        if !automations_table_exists(&conn)? {
+            return Ok(false);
+        }
+        let n = conn.execute(
+            "UPDATE automations SET next_at = ?1, updated = ?2 WHERE id = ?3 AND state = 'active'",
+            params![next_at, now, id],
+        )?;
+        Ok(n > 0)
     }
 
     /// It fired: stamp the time and the count. `next_at` is when it is due
@@ -233,7 +265,7 @@ mod tests {
         let (_d, db) = db();
         assert!(db.automations_list(true, 10).unwrap().is_empty());
         assert!(db
-            .automations_due("2030-01-01T00:00:00.000Z", 10)
+            .automations_due(Kind::Remind, "2030-01-01T00:00:00.000Z", 10)
             .unwrap()
             .is_empty());
         assert_eq!(db.automation_get(1).unwrap(), None);
@@ -279,7 +311,9 @@ mod tests {
         assert!(db
             .automation_create(Kind::Remind, "", "  ", "", None)
             .is_err());
-        let due = db.automations_due("2026-12-12T10:00:00.000Z", 10).unwrap();
+        let due = db
+            .automations_due(Kind::Remind, "2026-12-12T10:00:00.000Z", 10)
+            .unwrap();
         assert_eq!(due.iter().map(|a| a.id).collect::<Vec<_>>(), vec![early]);
         assert!(db.automation_fired(early, None).unwrap());
         assert!(!db.automation_fired(early, None).unwrap(), "fires once");
@@ -287,7 +321,7 @@ mod tests {
         assert_eq!((a.state, a.fired_count), (State::Done, 1));
         assert!(a.fired_at.is_some() && a.next_at.is_none());
         assert!(db
-            .automations_due("2026-12-12T10:00:00.000Z", 10)
+            .automations_due(Kind::Remind, "2026-12-12T10:00:00.000Z", 10)
             .unwrap()
             .is_empty());
         // The list: active first, ended ones only with `all`.

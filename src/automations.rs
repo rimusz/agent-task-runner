@@ -31,18 +31,27 @@ pub fn enabled(cfg: &Config) -> bool {
 pub enum Kind {
     /// Send a text at a time.
     Remind,
+    /// Tell the chat when a task ends (`spec` is the task key).
+    WhenTask,
+    /// Tell the chat when a pull request's checks are all green, or it
+    /// failed, was merged or closed (`spec` is its URL).
+    WhenPr,
 }
 
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Remind => "remind",
+            Kind::WhenTask => "when_task",
+            Kind::WhenPr => "when_pr",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
         match s {
             "remind" => Some(Kind::Remind),
+            "when_task" => Some(Kind::WhenTask),
+            "when_pr" => Some(Kind::WhenPr),
             _ => None,
         }
     }
@@ -251,7 +260,10 @@ pub fn on_tick(shared: &crate::app::Shared) {
     if !enabled(&cfg) {
         return;
     }
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fire_due(shared, &cfg)));
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fire_due(shared, &cfg)?;
+        check_prs(shared, &cfg)
+    }));
     let err = match run {
         Ok(Ok(())) => return,
         Ok(Err(e)) => format!("{e:#}"),
@@ -268,7 +280,7 @@ fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
     let now = Timestamp::now();
     for a in shared
         .db
-        .automations_due(&crate::rfc3339::millis(now), FIRE_PER_TICK)?
+        .automations_due(Kind::Remind, &crate::rfc3339::millis(now), FIRE_PER_TICK)?
     {
         // Marked first: a send never repeats, even when it fails.
         if !shared.db.automation_fired(a.id, None)? {
@@ -288,6 +300,314 @@ fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         crate::telegram::send_to_origin(cfg, &a.origin, &text);
     }
     Ok(())
+}
+
+/// How long a pull request wait goes on before it gives up.
+const PR_WAIT_DAYS: i64 = 14;
+/// At most this many pull requests are checked in one tick (each is one
+/// `gh` call; the rest wait for the next tick).
+const PR_CHECKS_PER_TICK: usize = 3;
+
+/// A pull request reference as a URL: a GitHub pull request URL,
+/// `owner/repo#12`, `<[[repo]] name>#12`, or `#12` when exactly one
+/// `[[repo]]` has a GitHub slug.
+pub fn parse_pr_ref(cfg: &Config, text: &str) -> Result<String> {
+    let t = text.trim().trim_end_matches('/');
+    if let Some(rest) = t.strip_prefix("https://github.com/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if let [owner, repo, "pull", n, ..] = parts.as_slice() {
+            if let Ok(n) = n.parse::<u64>() {
+                return Ok(format!("https://github.com/{owner}/{repo}/pull/{n}"));
+            }
+        }
+        bail!("not a pull request URL");
+    }
+    let Some((repo, n)) = t.rsplit_once('#') else {
+        bail!("say which pull request: owner/repo#12, <repo>#12, #12 or its URL");
+    };
+    let Ok(n) = n.parse::<u64>() else {
+        bail!("say which pull request: owner/repo#12, <repo>#12, #12 or its URL");
+    };
+    let slug = if repo.contains('/') {
+        repo.to_string()
+    } else if repo.is_empty() {
+        let slugs: Vec<String> = cfg
+            .effective_repos()
+            .into_iter()
+            .map(|r| r.github)
+            .filter(|g| !g.trim().is_empty())
+            .collect();
+        match slugs.as_slice() {
+            [one] => one.clone(),
+            _ => bail!("more than one repo here: say <repo>#{n} or owner/repo#{n}"),
+        }
+    } else {
+        match cfg.repo_by_name(repo).map(|r| r.github) {
+            Some(g) if !g.trim().is_empty() => g,
+            _ => bail!("no [[repo]] named {repo} with a GitHub repo"),
+        }
+    };
+    let valid = slug.split('/').count() == 2
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+    if !valid {
+        bail!("not a GitHub repo: {slug}");
+    }
+    Ok(format!("https://github.com/{slug}/pull/{n}"))
+}
+
+/// `owner/repo#12` for a pull request URL (for messages).
+pub fn pr_short(url: &str) -> String {
+    url.strip_prefix("https://github.com/")
+        .map(|r| r.replacen("/pull/", "#", 1))
+        .unwrap_or_else(|| url.to_string())
+}
+
+/// Where a pull request stands for a wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrOutcome {
+    /// Checks still running (or none yet): keep waiting.
+    Pending,
+    /// Every check and commit status passed.
+    Green {
+        checks: usize,
+        sha: String,
+    },
+    /// Every check finished and some failed.
+    Failed {
+        failed: Vec<String>,
+        sha: String,
+    },
+    Merged,
+    Closed,
+}
+
+/// The outcome from `gh pr view --json state,headRefOid,statusCheckRollup`.
+pub fn pr_outcome_from_json(v: &serde_json::Value) -> PrOutcome {
+    match v.get("state").and_then(|s| s.as_str()) {
+        Some("MERGED") => return PrOutcome::Merged,
+        Some("CLOSED") => return PrOutcome::Closed,
+        _ => {}
+    }
+    let sha: String = v
+        .get("headRefOid")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(7)
+        .collect();
+    let rollup = v
+        .get("statusCheckRollup")
+        .and_then(|r| r.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if rollup.is_empty() {
+        return PrOutcome::Pending;
+    }
+    let mut failed = Vec::new();
+    let mut pending = false;
+    for c in &rollup {
+        let name = c
+            .get("name")
+            .or_else(|| c.get("context"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("check")
+            .to_string();
+        if c.get("context").is_some() {
+            match c.get("state").and_then(|x| x.as_str()).unwrap_or("") {
+                "SUCCESS" => {}
+                "PENDING" | "EXPECTED" | "" => pending = true,
+                _ => failed.push(name),
+            }
+        } else {
+            let status = c.get("status").and_then(|x| x.as_str()).unwrap_or("");
+            let concl = c.get("conclusion").and_then(|x| x.as_str()).unwrap_or("");
+            if status != "COMPLETED" {
+                pending = true;
+            } else if !matches!(concl, "SUCCESS" | "NEUTRAL" | "SKIPPED") {
+                failed.push(name);
+            }
+        }
+    }
+    if pending {
+        PrOutcome::Pending
+    } else if failed.is_empty() {
+        PrOutcome::Green {
+            checks: rollup.len(),
+            sha,
+        }
+    } else {
+        PrOutcome::Failed { failed, sha }
+    }
+}
+
+/// One `gh pr view` for a wait; `None` when it cannot be read (checked
+/// again next time).
+fn pr_outcome(cfg: &Config, config_path: &std::path::Path, url: &str) -> Option<PrOutcome> {
+    let slug = url
+        .strip_prefix("https://github.com/")?
+        .split("/pull/")
+        .next()?
+        .to_string();
+    let cli = if cfg.github.cli.trim().is_empty() {
+        "gh"
+    } else {
+        cfg.github.cli.trim()
+    };
+    let mut cmd = std::process::Command::new(cli);
+    crate::gh_token::apply_std(&mut cmd, cfg, Some(config_path), Some(&slug));
+    cmd.args([
+        "pr",
+        "view",
+        url,
+        "--json",
+        "state,headRefOid,statusCheckRollup",
+    ])
+    .stdin(std::process::Stdio::null());
+    let out =
+        crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(20)).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    Some(pr_outcome_from_json(&v))
+}
+
+/// The message for a finished pull request wait, or `None` to keep waiting.
+pub fn pr_message(a: &Automation, outcome: &PrOutcome) -> Option<String> {
+    let pr = pr_short(&a.spec);
+    let note = if a.text.is_empty() || a.text == a.spec {
+        String::new()
+    } else {
+        format!("\n{}", a.text)
+    };
+    let line = match outcome {
+        PrOutcome::Pending => return None,
+        PrOutcome::Green { checks, sha } => {
+            format!("🟢 {pr}: all {checks} checks passed (head {sha})")
+        }
+        PrOutcome::Failed { failed, sha } => format!(
+            "🔴 {pr}: {} failed (head {sha}): {}",
+            if failed.len() == 1 {
+                "1 check".to_string()
+            } else {
+                format!("{} checks", failed.len())
+            },
+            failed.join(", ")
+        ),
+        PrOutcome::Merged => format!("🟣 {pr} was merged"),
+        PrOutcome::Closed => format!("⚪ {pr} was closed"),
+    };
+    Some(format!("🔔 #{} {line}{note}\n{}", a.id, a.spec))
+}
+
+fn check_prs(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
+    let now = Timestamp::now();
+    let next = crate::rfc3339::millis(
+        now + jiff::SignedDuration::try_from(cfg.telegram.automations.pr_check_interval)
+            .unwrap_or(jiff::SignedDuration::from_mins(5)),
+    );
+    for a in shared.db.automations_due(
+        Kind::WhenPr,
+        &crate::rfc3339::millis(now),
+        PR_CHECKS_PER_TICK,
+    )? {
+        let expired = crate::rfc3339::parse(&a.created)
+            .is_some_and(|c| (now - c).as_secs() > PR_WAIT_DAYS * 86400);
+        let msg = if expired {
+            Some(format!(
+                "🔔 #{} stopped waiting for {} after {PR_WAIT_DAYS} days",
+                a.id,
+                pr_short(&a.spec)
+            ))
+        } else {
+            pr_outcome(cfg, &shared.config_path, &a.spec).and_then(|o| pr_message(&a, &o))
+        };
+        match msg {
+            Some(text) => {
+                if shared.db.automation_fired(a.id, None)? {
+                    crate::telegram::send_to_origin(cfg, &a.origin, &text);
+                }
+            }
+            None => {
+                shared.db.automation_reschedule(a.id, &next)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The message for a task wait from one of the task's events, or `None`
+/// when the event does not end it (a start, a finish with more queued).
+pub fn task_message(
+    a: &Automation,
+    event: crate::notify::Event,
+    body: &str,
+    task: &crate::db::Task,
+) -> Option<String> {
+    use crate::notify::Event;
+    let key = &task.key;
+    let line = match event {
+        Event::Finished if matches!(task.status.as_str(), "waiting" | "done") => {
+            match Some(task.result_pr_url.as_str()).filter(|u| !u.is_empty()) {
+                Some(pr) => format!("✅ task {key} finished: {pr}"),
+                None => format!("✅ task {key} finished"),
+            }
+        }
+        Event::Failed => format!(
+            "❌ task {key} failed: {}",
+            body.lines().next().unwrap_or("").trim()
+        ),
+        Event::NeedsAttention => format!(
+            "⚠️ task {key} needs attention: {}",
+            body.lines().next().unwrap_or("").trim()
+        ),
+        Event::Cancelled => format!("✖ task {key} was cancelled"),
+        _ => return None,
+    };
+    let note = if a.text.is_empty() || a.text == a.spec {
+        String::new()
+    } else {
+        format!("\n{}", a.text)
+    };
+    Some(format!("🔔 #{} {line}{note}\n/task {key}", a.id))
+}
+
+/// Task events for `/when task` waits (called from `scheduler::notify_run`,
+/// after items). Off, this returns at once. On, it never fails or panics
+/// into the scheduler, and sends on its own thread.
+pub fn on_task_event(
+    shared: &crate::app::Shared,
+    cfg: &Config,
+    event: crate::notify::Event,
+    body: &str,
+    task: &crate::db::Task,
+) {
+    if !enabled(cfg) || task.shadow {
+        return;
+    }
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        for a in shared.db.automations_waiting(Kind::WhenTask, &task.key)? {
+            let Some(text) = task_message(&a, event, body, task) else {
+                continue;
+            };
+            if shared.db.automation_fired(a.id, None)? {
+                crate::telegram::send_to_origin_async(cfg, &a.origin, &text);
+            }
+        }
+        Ok(())
+    }));
+    let err = match run {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => "the automations task hook panicked".to_string(),
+    };
+    tracing::warn!(task = %task.key, "automations: task event not applied: {err}");
+    let _ = shared.db.meta_set(
+        LAST_ERROR_KEY,
+        &format!("{} {}", crate::db::now_rfc3339(), clean(&err, 300)),
+    );
 }
 
 /// `atr doctor` detail while automations are on: how many are active, and
@@ -315,7 +635,9 @@ pub fn doctor_detail(cfg: &Config) -> Option<Result<String, String>> {
 pub const PROMPT_INSTRUCTIONS: &str = "\n## Reminders\n\
 When the owner asks to be reminded of something at a time, add `ATR: /remind <when> <text>`; <when> is \
 `17:00`, `tomorrow 09:00`, `2026-12-24 09:00` or `in 30m` (times in the display time zone). atr sends the \
-reminder to this chat itself, with no turn of yours. `ATR: /automations` lists them.\n";
+reminder to this chat itself, with no turn of yours. `ATR: /automations` lists them.\n\
+When the owner asks to be told when a task ends or a pull request's checks are green, add \
+`ATR: /when task <key>` or `ATR: /when pr <owner/repo#N>`; atr tells this chat once, by itself.\n";
 
 #[cfg(test)]
 mod tests {
@@ -401,5 +723,156 @@ mod tests {
         assert_eq!(until(now, at(2 * 3600)), "2h");
         assert_eq!(until(now, at(2 * 3600 + 600)), "2h 10m");
         assert_eq!(until(now, at(3 * 86400 + 4 * 3600)), "3d 4h");
+    }
+
+    fn cfg_with(extra: &str) -> Config {
+        crate::config::parse_config_toml(&format!(
+            "repo_path = \"/tmp/x\"\n{extra}\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn pull_request_refs_read_as_urls() {
+        let one = cfg_with("[github]\nrepo = \"example/app-repo\"\n");
+        let url = "https://github.com/example/app-repo/pull/12";
+        assert_eq!(parse_pr_ref(&one, url).unwrap(), url);
+        assert_eq!(parse_pr_ref(&one, &format!("{url}/files")).unwrap(), url);
+        assert_eq!(parse_pr_ref(&one, "example/app-repo#12").unwrap(), url);
+        assert_eq!(parse_pr_ref(&one, "#12").unwrap(), url);
+        assert_eq!(pr_short(url), "example/app-repo#12");
+        for bad in [
+            "12",
+            "#x",
+            "https://github.com/a/b/issues/3",
+            "bad repo/x#1",
+            "nope#3",
+        ] {
+            assert!(parse_pr_ref(&one, bad).is_err(), "{bad}");
+        }
+        let two = cfg_with(
+            "[[repo]]\nname = \"app\"\npath = \"/tmp/a\"\ngithub = \"example/app-repo\"\n\
+             [[repo]]\nname = \"web\"\npath = \"/tmp/b\"\ngithub = \"example/web-repo\"\n",
+        );
+        assert!(parse_pr_ref(&two, "#12").is_err(), "two repos: say which");
+        assert_eq!(
+            parse_pr_ref(&two, "web#7").unwrap(),
+            "https://github.com/example/web-repo/pull/7"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_is_green_failed_pending_merged_or_closed() {
+        use serde_json::json;
+        let v = |rollup: serde_json::Value| json!({"state": "OPEN", "headRefOid": "abcdef1234", "statusCheckRollup": rollup});
+        assert_eq!(
+            pr_outcome_from_json(&v(json!([
+                {"name": "linux", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "docs", "status": "COMPLETED", "conclusion": "SKIPPED"},
+                {"context": "atr/review-cli", "state": "SUCCESS"}
+            ]))),
+            PrOutcome::Green {
+                checks: 3,
+                sha: "abcdef1".into()
+            }
+        );
+        assert_eq!(
+            pr_outcome_from_json(&v(json!([
+                {"name": "linux", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"context": "atr/review-cli", "state": "FAILURE"}
+            ]))),
+            PrOutcome::Failed {
+                failed: vec!["linux".into(), "atr/review-cli".into()],
+                sha: "abcdef1".into()
+            }
+        );
+        // Anything still running keeps waiting, even beside a failure.
+        assert_eq!(
+            pr_outcome_from_json(&v(json!([
+                {"name": "linux", "status": "IN_PROGRESS", "conclusion": ""},
+                {"name": "mac", "status": "COMPLETED", "conclusion": "FAILURE"}
+            ]))),
+            PrOutcome::Pending
+        );
+        assert_eq!(pr_outcome_from_json(&v(json!([]))), PrOutcome::Pending);
+        assert_eq!(
+            pr_outcome_from_json(&json!({"state": "MERGED"})),
+            PrOutcome::Merged
+        );
+        assert_eq!(
+            pr_outcome_from_json(&json!({"state": "CLOSED"})),
+            PrOutcome::Closed
+        );
+    }
+
+    fn wait(kind: Kind, spec: &str, text: &str) -> Automation {
+        Automation {
+            id: 4,
+            kind,
+            spec: spec.into(),
+            text: text.into(),
+            origin: "tg:1".into(),
+            state: State::Active,
+            next_at: None,
+            fired_at: None,
+            fired_count: 0,
+            created: String::new(),
+            updated: String::new(),
+        }
+    }
+
+    #[test]
+    fn wait_messages_read_plainly() {
+        use crate::notify::Event;
+        let url = "https://github.com/example/app-repo/pull/12";
+        let a = wait(Kind::WhenPr, url, url);
+        assert_eq!(pr_message(&a, &PrOutcome::Pending), None);
+        assert_eq!(
+            pr_message(
+                &a,
+                &PrOutcome::Green {
+                    checks: 7,
+                    sha: "abc1234".into()
+                }
+            )
+            .unwrap(),
+            format!("🔔 #4 🟢 example/app-repo#12: all 7 checks passed (head abc1234)\n{url}")
+        );
+        let noted = wait(Kind::WhenPr, url, "then merge it");
+        assert!(pr_message(&noted, &PrOutcome::Merged)
+            .unwrap()
+            .contains("was merged\nthen merge it"));
+        let t = wait(Kind::WhenTask, "k1", "k1");
+        let task = |status: &str| crate::db::Task {
+            key: "k1".into(),
+            status: status.into(),
+            ..Default::default()
+        };
+        assert_eq!(task_message(&t, Event::Start, "", &task("running")), None);
+        assert_eq!(
+            task_message(&t, Event::Finished, "", &task("queued")),
+            None,
+            "more queued: not the end"
+        );
+        assert_eq!(
+            task_message(&t, Event::Finished, "", &task("waiting")).unwrap(),
+            "🔔 #4 ✅ task k1 finished\n/task k1"
+        );
+        assert!(task_message(
+            &t,
+            Event::Failed,
+            "failed k1 (exit 1)\nmore",
+            &task("failed")
+        )
+        .unwrap()
+        .contains("❌ task k1 failed: failed k1 (exit 1)"));
+        assert!(
+            task_message(&t, Event::NeedsAttention, "x", &task("needs_attention"))
+                .unwrap()
+                .contains("⚠️ task k1 needs attention")
+        );
+        assert!(task_message(&t, Event::Cancelled, "", &task("cancelled"))
+            .unwrap()
+            .contains("✖ task k1 was cancelled"));
     }
 }

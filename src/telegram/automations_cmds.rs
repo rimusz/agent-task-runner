@@ -111,6 +111,7 @@ fn run(
 ) -> Outgoing {
     let out = match name {
         "remind" => remind(shared, cfg, chat, rest, origin),
+        "when" => when(shared, cfg, chat, rest, origin),
         "automations" => list(shared, cfg, chat, rest, scope),
         "automation" => one(shared, cfg, chat, rest, scope),
         _ => Ok(reply(chat, REMIND_USAGE)),
@@ -145,6 +146,81 @@ fn remind(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) ->
     ))
 }
 
+const WHEN_USAGE: &str =
+    "usage: /when task <key> [note] · /when pr <owner/repo#N | <repo>#N | #N | URL> [note]";
+
+/// `/when task <key> [note]` and `/when pr <ref> [note]`: tell this chat
+/// once when the task ends or the pull request's checks are green (or it
+/// fails, is merged or closed).
+fn when(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+    let mut words = rest.split_whitespace();
+    let what = words.next().unwrap_or("").to_ascii_lowercase();
+    let target = words.next().unwrap_or("");
+    let note = words.collect::<Vec<_>>().join(" ");
+    if target.is_empty() {
+        return Ok(reply(chat, WHEN_USAGE));
+    }
+    match what.as_str() {
+        "task" => {
+            let Some(task) = shared.db.get_task(target)? else {
+                return Ok(reply(chat, format!("unknown task {target}")));
+            };
+            if crate::db::RESTING_STATUSES.contains(&task.status.as_str()) {
+                return Ok(reply(
+                    chat,
+                    format!(
+                        "task {target} has already ended ({}); /task {target}",
+                        task.status
+                    ),
+                ));
+            }
+            let text = if note.is_empty() {
+                target
+            } else {
+                note.as_str()
+            };
+            let id = shared.db.automation_create(
+                automations::Kind::WhenTask,
+                target,
+                text,
+                origin,
+                None,
+            )?;
+            Ok(reply(
+                chat,
+                format!("🔔 #{id}: I will tell you here when task {target} ends.\n/automation {id} cancel to drop it"),
+            ))
+        }
+        "pr" => {
+            let url = match automations::parse_pr_ref(cfg, target) {
+                Ok(u) => u,
+                Err(e) => return Ok(reply(chat, format!("{e}\n{WHEN_USAGE}"))),
+            };
+            let text = if note.is_empty() {
+                url.as_str()
+            } else {
+                note.as_str()
+            };
+            let id = shared.db.automation_create(
+                automations::Kind::WhenPr,
+                &url,
+                text,
+                origin,
+                Some(&crate::db::now_rfc3339()),
+            )?;
+            Ok(reply(
+                chat,
+                format!(
+                    "🔔 #{id}: I will tell you here when {} is green, or fails, is merged or closed (checked every {}).\n/automation {id} cancel to drop it",
+                    automations::pr_short(&url),
+                    crate::duration::format_duration(cfg.telegram.automations.pr_check_interval)
+                ),
+            ))
+        }
+        _ => Ok(reply(chat, WHEN_USAGE)),
+    }
+}
+
 fn line(cfg: &Config, a: &Automation) -> String {
     let when = match (
         a.state,
@@ -158,7 +234,30 @@ fn line(cfg: &Config, a: &Automation) -> String {
         (State::Cancelled, _) => "cancelled".into(),
         (State::Active, None) => "active".into(),
     };
-    format!("#{} ⏰ {when} · {}", a.id, a.text)
+    match a.kind {
+        automations::Kind::Remind => format!("#{} ⏰ {when} · {}", a.id, a.text),
+        automations::Kind::WhenTask | automations::Kind::WhenPr => {
+            let what = if a.kind == automations::Kind::WhenTask {
+                format!("when task {} ends", a.spec)
+            } else {
+                format!("when {} is green", automations::pr_short(&a.spec))
+            };
+            let state = match a.state {
+                State::Active => "waiting".to_string(),
+                State::Done => match a.fired_at.as_deref().and_then(crate::rfc3339::parse) {
+                    Some(t) => format!("told {}", cfg.display_timezone.format_short(t)),
+                    None => "done".into(),
+                },
+                State::Cancelled => "cancelled".into(),
+            };
+            let note = if a.text == a.spec || a.text.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", a.text)
+            };
+            format!("#{} 🔔 {what} · {state}{note}", a.id)
+        }
+    }
 }
 
 fn list(
@@ -244,7 +343,7 @@ fn one(shared: &Shared, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -
 /// `ATR:` lines for automations the assistant may drive while they are on:
 /// `/remind`, `/automations` and `/automation`.
 pub(super) fn extra_commands(text: &str) -> Vec<String> {
-    super::items_cmds::atr_lines(text, &["/remind", "/automations", "/automation"])
+    super::items_cmds::atr_lines(text, &["/remind", "/when", "/automations", "/automation"])
 }
 
 #[cfg(test)]

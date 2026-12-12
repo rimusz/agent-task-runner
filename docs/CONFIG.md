@@ -1042,6 +1042,7 @@ table and the notify tick does nothing for them.
 ```toml
 [telegram.automations]
 enabled = false                # reminders the bot sends at a time
+pr_check_interval = "5m"       # how often a /when pr wait checks the pull request (at least 1m)
 ```
 
 - `/remind <when> <text>` sets a reminder. `<when>` is `17:00` (today, or
@@ -1076,8 +1077,29 @@ enabled = false                # reminders the bot sends at a time
   and warns when automations are on but neither `[telegram]` nor `[slack]`
   is, or when the tick failed in the last 24 hours (a warning only).
 
-"Tell me when …" waits on task and pull request events and repeating
-schedules follow in the next parts of #402.
+"Tell me when …" waits, told once to the chat or thread that asked:
+
+- `/when task <key> [note]`: when the task ends: it finished (with its pull
+  request link when it has one), failed, needs attention or was cancelled.
+  A finish with more messages queued is not the end. It comes from the
+  task's own events (the scheduler's notify path, like items): no polling,
+  sent on its own thread so a slow chat never holds a task. A task that has
+  already ended, or an unknown key, sets no wait.
+- `/when pr <ref> [note]`: when the pull request's checks and commit
+  statuses are all green, or they finished with a failure, or it was merged
+  or closed. `<ref>` is `owner/repo#12`, `<[[repo]] name>#12`, `#12` (when
+  one `[[repo]]` has a GitHub repo) or its URL. The notify tick checks it
+  with one `gh pr view` every `pr_check_interval` (at most 3 pull requests a
+  tick, 20 seconds each), with the GitHub token atr uses for that repo; a
+  check that cannot be read is tried again next time. After 14 days the wait
+  says so and stops.
+- They are listed in `/automations` and cancelled with `/automation <n>
+  cancel`. With `[slack] word_commands` on, `when task <key>` (a key has a
+  dash) and `when pr <ref>` (with `#N` or a GitHub URL) work as plain words.
+  The assistant may add `ATR: /when task <key>` and `ATR: /when pr <ref>`
+  under the same rules as its reminders. A wait never acts: it only tells.
+
+Repeating schedules follow in the next part of #402.
 
 Session and answer rules for the chat (#400):
 
