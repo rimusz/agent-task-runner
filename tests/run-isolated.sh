@@ -16,7 +16,8 @@
 # which is passed on untouched. Everything else is a test binary (`atr-<hash>`,
 # `e2e-<hash>`, ...) and is isolated. ATR_TEST_RUNNER=1 tells a test that it
 # was started this way. ATR_SIMCTL=off keeps a test's iOS proof lane away
-# from the host's real simulators (the idle shutdown, src/simidle.rs).
+# from the host's real simulators (the idle shutdown, src/simidle.rs), and
+# ATR_ADB=off its Android lane from the real emulators (src/emuidle.rs).
 set -u
 
 if [ "$#" -eq 0 ]; then
@@ -51,7 +52,7 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 before=$(snapshot)
-HOME="$home" ATR_TEST_RUNNER=1 ATR_SIMCTL=off "$@"
+HOME="$home" ATR_TEST_RUNNER=1 ATR_SIMCTL=off ATR_ADB=off "$@"
 rc=$?
 after=$(snapshot)
 

@@ -1,4 +1,6 @@
-use super::defaults::default_simulator_idle_shutdown_minutes;
+use super::defaults::{
+    default_emulator_idle_shutdown_minutes, default_simulator_idle_shutdown_minutes,
+};
 use super::*;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1824,6 +1826,10 @@ pub struct RawProof {
     /// down the iOS simulators it booted itself (`simidle`). `0` = never.
     #[serde(default = "default_simulator_idle_shutdown_minutes")]
     pub simulator_idle_shutdown_minutes: u64,
+    /// Minutes with no Android lane running or queued after which atr stops
+    /// the Android emulators it started itself (`emuidle`). `0` = never.
+    #[serde(default = "default_emulator_idle_shutdown_minutes")]
+    pub emulator_idle_shutdown_minutes: u64,
 }
 
 impl Default for RawProof {
@@ -1833,6 +1839,7 @@ impl Default for RawProof {
             standing_approval: String::new(),
             scope_file: String::new(),
             simulator_idle_shutdown_minutes: default_simulator_idle_shutdown_minutes(),
+            emulator_idle_shutdown_minutes: default_emulator_idle_shutdown_minutes(),
         }
     }
 }

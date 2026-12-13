@@ -1638,6 +1638,7 @@ app_repos = []          # repo names, any case: the checkout folder name, or the
 standing_approval = ""  # text added to the pre-authorized block of a proof lane on such a repo
 scope_file = ""         # proof scope map used when the repo has none of its own; empty = built-in example
 simulator_idle_shutdown_minutes = 20  # shut down the iOS simulators atr booted after this many minutes with no iOS lane; 0 = never
+emulator_idle_shutdown_minutes = 20   # stop the Android emulators atr started after this many minutes with no Android lane; 0 = never
 ```
 
 ### Simulator idle shutdown (`[proof] simulator_idle_shutdown_minutes`)
@@ -1669,6 +1670,61 @@ off: atr then neither records nor shuts anything down.
 - Linux and a Mac without a working `xcrun simctl` do nothing.
   `ATR_SIMCTL=off` in the service's environment does the same; the test
   runner sets it.
+- The saved state (state db `meta` key `simulator_idle`) is written in a
+  newer shape since the emulator shutdown shares its code. A downgraded atr
+  cannot read it and starts with empty lists: it then shuts nothing down
+  until its next iOS lane.
+
+### Emulator idle shutdown (`[proof] emulator_idle_shutdown_minutes`)
+
+A running Android emulator keeps several GB of memory after the proof lane
+that started it has ended. On by default: when a worker has had no Android
+lane running or queued for `emulator_idle_shutdown_minutes` (default `20`),
+atr runs `adb -s <serial> emu kill` on the emulators **it started itself**.
+`0` turns it off: atr then neither records nor stops anything. The key is
+independent of `simulator_idle_shutdown_minutes`; the ownership rules are
+the same.
+
+- An Android lane is a proof lane whose lane is `android` (`<key>-android`
+  or an `atr:<name>:android` label). A proof label with no lane is not one,
+  and iOS lanes never touch the emulators.
+- Which emulators atr started: the running emulators come from
+  `adb devices -l`. When an Android lane starts and no other Android lane
+  runs, every emulator already running is the operator's and is never
+  stopped. An emulator that appears while an Android lane runs (checked
+  every minute and when it ends) is atr's. One that appears while no
+  Android lane runs is the operator's. A device that is gone leaves the
+  lists. When the snapshot at a lane's start fails, nothing started during
+  that lane is claimed. The lists are kept in the state db, so a restart
+  keeps them.
+- An emulator's serial is its console port, and a new emulator gets it as
+  soon as the old one exits. So atr also records the AVD name of each
+  emulator it owns (`adb -s <serial> emu avd name`; it is also the name
+  `atr status` and `/status` show, filled in once the console answers). An
+  owned serial that comes back with another AVD is another emulator: atr
+  forgets it and never stops it. What stays indistinguishable is the same
+  AVD started again on the same serial between two snapshots (at most a
+  minute apart).
+- Only `emulator-<port>` serials are looked at: a physical device (USB or
+  network `adb`) is never on a list and never stopped.
+- One the operator starts by hand **while** an Android lane runs counts as
+  atr's. Set the key to `0` on a host where you do that.
+- No shutdown while an Android lane is running or queued on that host,
+  checked again right before each `emu kill`, so a lane queued during the
+  pass keeps the emulators left. Each shutdown is one
+  `emulator idle shutdown` line in the log.
+- A failed `emu kill` is logged and not tried again: atr stops tracking that
+  emulator (`last_shutdown.failed`). A lane whose run is aborted takes no
+  last snapshot, so an emulator it started is taken for the operator's and
+  left up. Both err on the side of leaving an emulator running.
+- `atr status` shows `emulators: 1 started by atr (emulator-5554); shutdown
+  planned …; last shutdown …` and `/status` has an `emulators` object
+  (`idle_shutdown_minutes`, `started_by_atr`, `android_lanes_busy`,
+  `last_android_lane`, `next_shutdown`, `last_shutdown`). Both read the
+  state db only.
+- A host without `adb` (on `PATH` or under an SDK's `platform-tools`, as
+  `atr doctor` finds it) does nothing. `ATR_ADB=off` in the service's
+  environment does the same; the test runner sets it.
 
 ### Serve restart recovery
 

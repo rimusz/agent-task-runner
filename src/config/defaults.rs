@@ -21,6 +21,11 @@ pub(super) fn default_simulator_idle_shutdown_minutes() -> u64 {
     20
 }
 
+/// `[proof] emulator_idle_shutdown_minutes`.
+pub(super) fn default_emulator_idle_shutdown_minutes() -> u64 {
+    20
+}
+
 pub(super) fn default_listen() -> String {
     "127.0.0.1:7420".into()
 }
