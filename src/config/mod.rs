@@ -1293,6 +1293,9 @@ pub struct ProofConfig {
     /// Idle minutes before atr shuts down the iOS simulators it booted
     /// (`crate::simidle`). `0` = never.
     pub simulator_idle_shutdown_minutes: u64,
+    /// Idle minutes before atr stops the Android emulators it started
+    /// (`crate::emuidle`). `0` = never.
+    pub emulator_idle_shutdown_minutes: u64,
 }
 
 impl ProofConfig {
@@ -1920,6 +1923,7 @@ impl Config {
                     .filter(|s| !s.is_empty())
                     .map(expand_path),
                 simulator_idle_shutdown_minutes: raw.proof.simulator_idle_shutdown_minutes,
+                emulator_idle_shutdown_minutes: raw.proof.emulator_idle_shutdown_minutes,
             },
             scratch: ScratchConfig {
                 drop: raw.scratch.drop,
