@@ -428,7 +428,7 @@ One command does both edits: `atr service move-bot hub` (`--dry-run` first). It 
 
 By hand it is the same two edits; then `atr service restart`. The bot in the hub runs `/workers`, `/drain`, `/undrain`, `/hosts` and `/hub cycles` / `/hub reset` itself, in the process that has the hub's config and state: no `command_token_file` is needed for them. The hub runs no tasks: it hands the task commands to a worker ([Task commands through the hub](#task-commands-through-the-hub), below; that needs the key), and chat with the assistant, its commands and `/watch` to the worker that runs the assistant ([The assistant through the hub](#the-assistant-through-the-hub), below; the same key). `move-bot` does not write the key: when it is missing it ends with a `note:` saying so, and `atr doctor` warns with a `chat bot key` line while the bot is on in `hub.toml` and `[hub] command_token_file` is unset or unreadable, or the worker on the same host reports to the hub without the same key in `[hub_report] command_token_file` (it never shows a key). A worker on another host is not checked from here; the hub's bot names it in its reply.
 
-Not handed over yet: `/tasks`, `/usage`, `/shadow`, `/repos`, `/providers`, `/enable`, `/disable`, `/doctor`, `/tokens` and `/diag` from the hub's bot answer for the hub service itself (its `hub.toml` and its state db, which holds no tasks). Use `/status` for the workers' tasks, the hub dashboard for every worker's usage, and `atr` on the worker (or `/diag` from a bot in that worker service) for its providers and health.
+`/tasks`, `/usage`, `/shadow`, `/repos`, `/providers`, `/enable`, `/disable`, `/doctor`, `/tokens` and `/diag` from the hub's bot ask the workers too, with the same key ([Listings and provider switches through the hub](#listings-and-provider-switches-through-the-hub), below). `/config`, `/pause` and `/resume` stay with the hub service: they change `hub.toml` and the hub's own intake.
 
 **Task alerts go out through the hub's bot.** A hub with its bot on says so in every answer to a worker's report (`chat_alerts: true`). A worker that reports to it over HTTP (`[hub_report] hub_url`) and has no bot of its own (`[telegram]` and `[slack] enabled = false` in its `config.toml`) then leaves its task alert cards (failed, needs attention, held, stalled, done, cache miss, …: every card of a task's run) to the hub: each card is kept in the worker's state db and rides on its next reports until the hub answers that it stored it. The hub writes it to its outbox (its state db) before it answers and hands it to its own bot at once, which sends it to Telegram and Slack with the hub's `events` and `alerts` filters. One card is sent once, also when a report comes again. `atr status` on the worker shows `task alerts: sent by the hub's chat bot`.
 
@@ -469,9 +469,27 @@ The reply says what happened and never claims a change that did not happen:
 | `repo <x> is only on <worker> (drained or held) …` | `/undrain` it first, or wait |
 | `no answer from worker <name> … it may or may not have done it` | look with `/status` or `/task` before trying again |
 | `worker <name> has no /worker/chat (an older atr). Upgrade it.` | the worker runs an older release |
+| `worker <name> at … did not show a certificate this hub trusts …` | the worker's `https://` certificate is not valid for that name or not from a trusted issuer; nothing was sent |
 | `which worker has <key>? Send it as <worker>/<key> …` | the hub cannot tell; name the worker |
 
 Mixed versions: a newer hub with an older worker gets the "older atr" answer and changes nothing; the older worker sends its own task replies (it never holds one for the hub). An older hub never says `chat_replies`, so a newer worker sends its replies itself. No wire field was removed and the state dbs are unchanged, so hosts can upgrade one at a time.
+
+#### Listings and provider switches through the hub
+
+The hub service runs no tasks and uses no providers, so its own `/tasks` or `/providers` would say little. Its bot asks the workers instead, over the same route and key as the task commands (`POST <worker>/worker/chat`):
+
+| Command | Goes to | The reply |
+|---|---|---|
+| `/tasks`, `/usage`, `/shadow`, `/providers` (the list) | every enabled worker, at once | one message per worker, starting with `worker <name>`; its buttons (the `/tasks` tabs and Next, the `/usage` ranges) page on that worker and keep the label |
+| `/repos`, `/doctor`, `/tokens`, `/diag <command>` | the hub service and every enabled worker | the hub service's own part first (`hub service`: its `hub.toml` repos, its GitHub token, its health), then one message per worker |
+| `/diag hub cycles`, `/diag worker list`, a `/diag` the hub refuses | the hub service only | as before |
+| `/enable`, `/disable` `<worker>/<provider>`, `/providers add\|enable\|disable\|move\|model <worker>/<provider> …` | that worker | that worker's own Confirm card, under `worker <name>`; it changes that worker's state db or `config.toml`, never `hub.toml`. With one worker the name may be left out; with more the reply asks which |
+
+A drained or held worker still answers a listing. A worker that is down or older leaves only its own part out: the last message is `No answer to <command> from:` with one line per worker (`worker <name> is not reachable at …`, `worker <name> runs an older atr that does not take <command> from the hub. Upgrade it.`). The hub's owner list (`[[telegram.agent.owner]]`) holds for a provider switch as for a task command; reading is open to every allowed chat. Each worker answers only chats in its own `[telegram] allowed_chat_ids`.
+
+Mixed versions: an older worker answers these with the "older atr" line and the rest of the workers answer as usual; task commands to it work as before. An older hub answers them for itself, as before. Nothing on the wire was removed, so hosts can upgrade one at a time.
+
+A worker on another host is reached at its `status_url`, which must be `https://` for the hub to send the key (a TLS terminator in front of the worker, such as Tailscale Serve, passes the name the hub used: add it to the worker's `allowed_hosts`). A certificate the hub does not trust stops the request before anything is sent: `worker <name> at … did not show a certificate this hub trusts (…). Nothing was sent.`
 
 #### The assistant through the hub
 

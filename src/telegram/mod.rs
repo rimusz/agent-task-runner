@@ -936,7 +936,13 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
         let cmd = strip_bot_mention(text);
         let word = cmd.split_whitespace().next().unwrap_or("");
         // #447 part 3: the assistant's commands go to its worker too.
-        return crate::hub_chat::route_of(word).is_some() || crate::hub_chat::assistant_word(word);
+        let rest = cmd
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, r)| r.trim());
+        // #494: the listings and provider switches go to the workers too.
+        return crate::hub_chat::route_of(word).is_some()
+            || crate::hub_chat::assistant_word(word)
+            || crate::hub_chat::fanout::reach_of(word, rest).is_some();
     }
     // #447 part 3: chat with the assistant goes to the worker that runs it.
     if commands::goes_to_assistant(shared, text) {

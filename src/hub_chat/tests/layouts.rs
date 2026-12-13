@@ -12,14 +12,14 @@ const WATCH: &str = "[telegram.assistant]\nenabled = true\nprovider = \"claude\"
                      [telegram.watch]\nenabled = true\n";
 
 /// A worker beside [`Mesh`]'s `m1`, listed in the hub's `[[worker]]`.
-struct Remote {
-    _dir: tempfile::TempDir,
-    shared: Arc<Shared>,
+pub(super) struct Remote {
+    pub(super) _dir: tempfile::TempDir,
+    pub(super) shared: Arc<Shared>,
 }
 
 /// Worker `name` with repo `repo`, its bot off, reporting to the hub with
 /// its own copy of the key.
-fn remote(m: &Mesh, name: &str, repo: &str, extra: &str) -> Remote {
+pub(super) fn remote(m: &Mesh, name: &str, repo: &str, extra: &str) -> Remote {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("hub-command.token");
     std::fs::write(&key, format!("{KEY}\n")).unwrap();
@@ -47,13 +47,13 @@ fn remote(m: &Mesh, name: &str, repo: &str, extra: &str) -> Remote {
     Remote { _dir: dir, shared }
 }
 
-fn queue(m: &Mesh, line: &str) -> Vec<Outgoing> {
+pub(super) fn queue(m: &Mesh, line: &str) -> Vec<Outgoing> {
     let outs = say(&m.hub, &tg_msg(line));
     let yes = button(&m.hub, &outs[0], "y:");
     say(&m.hub, &tg_tap(&yes))
 }
 
-fn texts(outs: &[Outgoing]) -> String {
+pub(super) fn texts(outs: &[Outgoing]) -> String {
     outs.iter()
         .map(|o| o.text.as_str())
         .collect::<Vec<_>>()
@@ -61,7 +61,7 @@ fn texts(outs: &[Outgoing]) -> String {
 }
 
 /// The answer came from the worker: none of the hub's own refusals.
-fn from_worker(cmd: &str, outs: &[Outgoing]) {
+pub(super) fn from_worker(cmd: &str, outs: &[Outgoing]) {
     let t = texts(outs);
     assert!(!outs.is_empty(), "{cmd}: no answer");
     for hub_side in [

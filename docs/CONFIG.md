@@ -2283,6 +2283,11 @@ doctor` warns with a `chat bot key` line while the bot is on in `hub.toml`
 and the hub, or the worker on the same host, lacks it or holds another one.
 Details:
 [hub-and-workers.md](hub-and-workers.md#task-commands-through-the-hub).
+The same route and key carry the listings (#494): `/tasks`, `/usage`,
+`/shadow`, `/repos`, `/providers`, `/doctor`, `/tokens` and `/diag` from the
+hub's bot go to every worker and come back one message per worker, and
+`/enable`, `/disable` and a `/providers` change go to the worker named as
+`<worker>/<provider>` ([hub-and-workers.md](hub-and-workers.md#listings-and-provider-switches-through-the-hub)).
 
 `assistant_worker` (#447 part 3): with the bot in the hub service, chat with
 the assistant, its commands (`/new`, `/model`, `/assistant`, the agent's,
