@@ -74,6 +74,12 @@ pub struct Device {
     #[serde(alias = "udid")]
     pub id: String,
     pub name: String,
+    /// A second identity of the process behind `id`, for a backend whose ids
+    /// are reused (an emulator's serial is its console port, free again as
+    /// soon as it exits): the AVD name. `None` when the backend has none or
+    /// could not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ident: Option<String>,
 }
 
 /// One idle shutdown pass.
@@ -93,6 +99,11 @@ pub struct State {
     /// Running devices atr started: id -> name.
     #[serde(default)]
     pub owned: BTreeMap<String, String>,
+    /// [`Device::ident`] of an owned device, when known: id -> identity. A
+    /// device whose identity changes under the same id is another process
+    /// and is no longer atr's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owned_ident: BTreeMap<String, String>,
     /// Running devices that were up before a lane started: the operator's.
     /// Never stopped.
     #[serde(default)]
@@ -124,11 +135,52 @@ impl State {
         }
     }
 
-    /// Forget devices that are not running any more.
-    fn keep_running(&mut self, running: &[Device]) {
-        let up: BTreeSet<&str> = running.iter().map(|d| d.id.as_str()).collect();
-        self.owned.retain(|u, _| up.contains(u.as_str()));
-        self.operator.retain(|u| up.contains(u.as_str()));
+    /// Forget devices that are not running any more, and owned devices
+    /// whose identity changed (the id was reused by another process). Keep
+    /// the name and identity of what stays owned up to date: a device
+    /// claimed while it was still starting may have had neither.
+    fn keep_running(&mut self, kind: &Kind, running: &[Device]) {
+        let up: BTreeMap<&str, &Device> = running.iter().map(|d| (d.id.as_str(), d)).collect();
+        let idents = &self.owned_ident;
+        self.owned.retain(|id, name| {
+            let Some(d) = up.get(id.as_str()) else {
+                return false;
+            };
+            match (idents.get(id), d.ident.as_ref()) {
+                (Some(was), Some(now)) if was != now => {
+                    tracing::info!(
+                        id = %id,
+                        was = %was,
+                        now = %now,
+                        "{} {} by atr is gone; {} is now another {}: not atr's",
+                        kind.noun,
+                        kind.started,
+                        id,
+                        kind.noun
+                    );
+                    false
+                }
+                _ => {
+                    // A name read with the identity wins; otherwise fill in
+                    // only an empty one (a console that did not answer this
+                    // time does not undo a known AVD name).
+                    if !d.name.is_empty() && (d.ident.is_some() || name.is_empty()) {
+                        name.clone_from(&d.name);
+                    }
+                    true
+                }
+            }
+        });
+        for (id, d) in &up {
+            if let (true, Some(now)) = (self.owned.contains_key(*id), d.ident.as_ref()) {
+                self.owned_ident
+                    .entry((*id).to_string())
+                    .or_insert_with(|| now.clone());
+            }
+        }
+        let owned = &self.owned;
+        self.owned_ident.retain(|id, _| owned.contains_key(id));
+        self.operator.retain(|u| up.contains_key(u.as_str()));
     }
 
     /// Running devices on neither list were started during a lane.
@@ -144,6 +196,14 @@ impl State {
                     kind.lane
                 );
                 self.owned.insert(d.id.clone(), d.name.clone());
+                match &d.ident {
+                    Some(ident) => {
+                        self.owned_ident.insert(d.id.clone(), ident.clone());
+                    }
+                    None => {
+                        self.owned_ident.remove(&d.id);
+                    }
+                }
             }
         }
     }
@@ -268,7 +328,7 @@ impl Tracker {
         let mut st = State::load(kind, db);
         match dev.running() {
             Ok(running) => {
-                st.keep_running(&running);
+                st.keep_running(kind, &running);
                 if lanes.is_empty() {
                     st.mark_operator(&running);
                 } else if !lanes.unsure {
@@ -300,7 +360,7 @@ impl Tracker {
         let mut st = State::load(kind, db);
         match dev.running() {
             Ok(running) => {
-                st.keep_running(&running);
+                st.keep_running(kind, &running);
                 if !lanes.unsure {
                     st.claim_new(kind, &running);
                 }
@@ -341,7 +401,7 @@ impl Tracker {
                 return Vec::new();
             }
         };
-        st.keep_running(&running);
+        st.keep_running(kind, &running);
         let mut done = Vec::new();
         if !lanes.is_empty() {
             if !lanes.unsure {
@@ -361,7 +421,10 @@ impl Tracker {
                 }
             };
             if !st.owned.is_empty() && due(last, minutes).is_some_and(|d| now >= d) {
-                done = stop_owned(kind, &mut st, dev, minutes, now);
+                // A lane queued while `running()` answered (or while an
+                // earlier device went down) keeps what is left.
+                let idle = || busy_lanes(kind, cfg, db).is_empty();
+                done = stop_owned(kind, &mut st, dev, &idle, minutes, now);
             }
         }
         st.save(kind, db);
@@ -378,10 +441,13 @@ fn due(last: Timestamp, minutes: u64) -> Option<Timestamp> {
     last.checked_add(SignedDuration::from_mins(mins)).ok()
 }
 
+/// Stop the owned devices, one by one while `idle()` holds. What is left
+/// when a lane turns up stays owned and the idle clock starts again.
 fn stop_owned(
     kind: &Kind,
     st: &mut State,
     dev: &dyn Devices,
+    idle: &dyn Fn() -> bool,
     minutes: u64,
     now: Timestamp,
 ) -> Vec<Device> {
@@ -389,8 +455,21 @@ fn stop_owned(
         at: now.to_string(),
         ..Shutdown::default()
     };
-    for (id, name) in std::mem::take(&mut st.owned) {
-        let d = Device { id, name };
+    let ids: Vec<String> = st.owned.keys().cloned().collect();
+    for id in ids {
+        if !idle() {
+            tracing::info!(
+                "{} idle shutdown: an {} lane was queued; the {}s left stay up",
+                kind.noun,
+                kind.lane,
+                kind.noun
+            );
+            st.last_lane = Some(now.to_string());
+            break;
+        }
+        let name = st.owned.remove(&id).unwrap_or_default();
+        let ident = st.owned_ident.remove(&id);
+        let d = Device { id, name, ident };
         match dev.stop(&d.id) {
             Ok(()) => {
                 tracing::info!(
@@ -417,7 +496,9 @@ fn stop_owned(
         }
     }
     let done = pass.devices.clone();
-    st.last_shutdown = Some(pass);
+    if !pass.devices.is_empty() || !pass.failed.is_empty() {
+        st.last_shutdown = Some(pass);
+    }
     done
 }
 

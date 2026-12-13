@@ -842,7 +842,7 @@ newer db and save only one; see
 ## An emulator stayed up, or went down by itself
 
 - **A worker is low on memory and an Android emulator still runs long after the proof lanes ended:** `atr status` on that worker shows an `emulators:` line when atr started one. With `[proof] emulator_idle_shutdown_minutes` above `0` (default 20) atr stops it that many minutes after the last Android lane ran or was queued. No line at all means atr did not start it (it was running before the lane started, or started while no Android lane ran), or the service finds no `adb`: stop it yourself (`adb -s emulator-5554 emu kill`).
-- **An emulator you started went down:** atr stops only what appeared while one of its Android lanes ran, so one you started during a lane counts as atr's. The log line `emulator idle shutdown` names it. Start yours before a lane starts or while none runs, or set `[proof] emulator_idle_shutdown_minutes = 0` on that host. A physical device is never stopped.
+- **An emulator you started went down:** atr stops only what appeared while one of its Android lanes ran, so one you started during a lane counts as atr's. The log line `emulator idle shutdown` names it. Start yours before a lane starts or while none runs, or set `[proof] emulator_idle_shutdown_minutes = 0` on that host. A physical device is never stopped. An emulator of another AVD that took the serial of atr's emulator is not atr's; the same AVD started again on that serial within a minute of atr's exit is taken for atr's.
 
 ## Proof lane was not started
 

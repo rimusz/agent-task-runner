@@ -5,9 +5,11 @@ use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
 /// A fake `adb` in a temp dir. `devices` holds one `<serial> <state>
-/// [model]` line per attached device; `-s <serial> emu kill` removes the
-/// line and appends the serial to `kills`; every call is appended to
-/// `calls`. A `fail_kill` (`fail_list`) file makes kill (list) fail.
+/// [model [avd]]` line per attached device; `-s <serial> emu avd name`
+/// prints the avd (fails like a console that does not answer without one,
+/// or with `-`); `-s <serial> emu kill` removes the line and appends the
+/// serial to `kills`; every call is appended to `calls`. A `fail_kill`
+/// (`fail_list`) file makes kill (list) fail.
 const FAKE_ADB: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 echo "$*" >> "$dir/calls"
@@ -18,7 +20,7 @@ devices)
     exit 1
   fi
   echo "List of devices attached"
-  while read -r serial state model; do
+  while read -r serial state model avd; do
     [ -n "$serial" ] || continue
     if [ -n "$model" ]; then
       echo "$serial	$state product:sdk model:$model device:emu64a transport_id:1"
@@ -30,6 +32,15 @@ devices)
   ;;
 -s)
   serial=$2
+  if [ "$3 $4 $5" = "emu avd name" ]; then
+    avd=$(grep "^$serial " "$dir/devices" | awk '{print $4}')
+    if [ -z "$avd" ] || [ "$avd" = "-" ]; then
+      echo "error: could not connect to TCP port" >&2
+      exit 1
+    fi
+    printf '%s\r\nOK\r\n' "$avd"
+    exit 0
+  fi
   [ "$3 $4" = "emu kill" ] || exit 2
   if [ -e "$dir/fail_kill" ]; then
     echo "error: could not connect to TCP port" >&2
@@ -82,6 +93,26 @@ impl Fake {
         let p = self.bin().join("devices");
         let mut s = std::fs::read_to_string(&p).unwrap();
         s.push_str(&format!("{serial} device {model}\n"));
+        std::fs::write(p, s).unwrap();
+    }
+
+    /// An emulator whose console answers `emu avd name` with `avd` (`-`:
+    /// does not answer yet).
+    fn attach_avd(&self, serial: &str, model: &str, avd: &str) {
+        let p = self.bin().join("devices");
+        let mut s = std::fs::read_to_string(&p).unwrap();
+        s.push_str(&format!("{serial} device {model} {avd}\n"));
+        std::fs::write(p, s).unwrap();
+    }
+
+    fn detach(&self, serial: &str) {
+        let p = self.bin().join("devices");
+        let s: String = std::fs::read_to_string(&p)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with(&format!("{serial} ")))
+            .map(|l| format!("{l}\n"))
+            .collect();
         std::fs::write(p, s).unwrap();
     }
 
@@ -421,5 +452,158 @@ fn status_shows_what_atr_started_and_the_next_and_last_shutdown() {
     assert_eq!(
         status_line(&v, tz).unwrap(),
         format!("emulators: last shutdown {}: 1 emulator", tz.format(t(21)))
+    );
+}
+
+#[test]
+fn parses_the_avd_name() {
+    assert_eq!(
+        parse_avd_name("Pixel_8_API_35\r\nOK\r\n").as_deref(),
+        Some("Pixel_8_API_35")
+    );
+    assert_eq!(
+        parse_avd_name("\r\nLane AVD\r\nOK\r\n").as_deref(),
+        Some("Lane AVD")
+    );
+    for bad in [
+        "",
+        "OK\r\n",
+        "KO: unknown command\r\n",
+        "error: device offline\n",
+    ] {
+        assert_eq!(parse_avd_name(bad), None, "{bad:?}");
+    }
+    let f = Fake::new();
+    f.attach_avd("emulator-5554", "sdk_gphone64_arm64", "Pixel_8_API_35");
+    f.attach_avd("emulator-5556", "sdk_gphone64_arm64", "-");
+    let got = f.adb.emulators().unwrap();
+    assert_eq!(got[0].name, "Pixel_8_API_35");
+    assert_eq!(got[0].ident.as_deref(), Some("Pixel_8_API_35"));
+    // The console does not answer yet: the model, no identity.
+    assert_eq!(got[1].name, "sdk_gphone64_arm64");
+    assert_eq!(got[1].ident, None);
+    assert_eq!(f.adb.avd_name("R5CT1234567"), None);
+    assert!(!f.read("calls").contains("-s R5CT1234567"));
+}
+
+/// atr's emulator exits and the operator's takes the same serial before
+/// the next snapshot: another AVD, so it is not atr's any more.
+#[test]
+fn a_serial_reused_by_another_avd_is_not_atrs() {
+    let f = Fake::new();
+    let cfg = cfg(20);
+    let tr = Tracker::new(&KIND);
+    tr.lane_started(&f.db, &f.adb, "a-1-android", t(0));
+    f.attach_avd("emulator-5554", "sdk", "Lane_AVD");
+    tr.lane_ended(&f.db, &f.adb, "a-1-android", t(1));
+    let st = State::load(&KIND, &f.db);
+    assert_eq!(st.owned["emulator-5554"], "Lane_AVD");
+    assert_eq!(st.owned_ident["emulator-5554"], "Lane_AVD");
+
+    f.detach("emulator-5554");
+    f.attach_avd("emulator-5554", "sdk", "Operator_AVD");
+    assert!(tr.tick(&cfg, &f.db, &f.adb, t(30)).is_empty());
+    assert!(f.kills().is_empty());
+    let st = State::load(&KIND, &f.db);
+    assert!(st.owned.is_empty() && st.owned_ident.is_empty());
+    assert!(st.operator.contains("emulator-5554"));
+    assert!(tr.tick(&cfg, &f.db, &f.adb, t(300)).is_empty());
+    assert!(f.kills().is_empty());
+}
+
+/// The documented limit: the same AVD started again on the same serial
+/// between two snapshots looks like the emulator atr started.
+#[test]
+fn the_same_avd_on_the_same_serial_is_still_taken_for_atrs() {
+    let f = Fake::new();
+    let cfg = cfg(20);
+    let tr = Tracker::new(&KIND);
+    tr.lane_started(&f.db, &f.adb, "a-1-android", t(0));
+    f.attach_avd("emulator-5554", "sdk", "Lane_AVD");
+    tr.lane_ended(&f.db, &f.adb, "a-1-android", t(1));
+    f.detach("emulator-5554");
+    f.attach_avd("emulator-5554", "sdk", "Lane_AVD");
+    assert_eq!(
+        ids(&tr.tick(&cfg, &f.db, &f.adb, t(21))),
+        vec!["emulator-5554"]
+    );
+}
+
+/// Claimed while its console did not answer yet: the name and identity are
+/// filled in once it does, and a later change of AVD is still caught.
+#[test]
+fn an_emulator_claimed_while_starting_gets_its_name_and_identity_later() {
+    let f = Fake::new();
+    let cfg = cfg(20);
+    let tr = Tracker::new(&KIND);
+    tr.lane_started(&f.db, &f.adb, "a-1-android", t(0));
+    std::fs::write(f.bin().join("devices"), "emulator-5554 offline\n").unwrap();
+    assert!(tr.tick(&cfg, &f.db, &f.adb, t(1)).is_empty());
+    let st = State::load(&KIND, &f.db);
+    assert_eq!(st.owned["emulator-5554"], "");
+    assert!(st.owned_ident.is_empty());
+
+    f.detach("emulator-5554");
+    f.attach_avd("emulator-5554", "sdk_gphone64_arm64", "Lane_AVD");
+    tr.lane_ended(&f.db, &f.adb, "a-1-android", t(2));
+    let st = State::load(&KIND, &f.db);
+    assert_eq!(st.owned["emulator-5554"], "Lane_AVD");
+    assert_eq!(st.owned_ident["emulator-5554"], "Lane_AVD");
+    let v = status_json(&cfg, &f.db, t(3));
+    assert_eq!(v["started_by_atr"][0]["name"], "Lane_AVD");
+
+    // One pass where the console does not answer: name and owner stay.
+    f.detach("emulator-5554");
+    f.attach_avd("emulator-5554", "sdk_gphone64_arm64", "-");
+    assert!(tr.tick(&cfg, &f.db, &f.adb, t(3)).is_empty());
+    let st = State::load(&KIND, &f.db);
+    assert_eq!(st.owned["emulator-5554"], "Lane_AVD");
+    assert_eq!(st.owned_ident["emulator-5554"], "Lane_AVD");
+
+    f.detach("emulator-5554");
+    f.attach_avd("emulator-5554", "sdk_gphone64_arm64", "Other_AVD");
+    assert!(tr.tick(&cfg, &f.db, &f.adb, t(30)).is_empty());
+    assert!(f.kills().is_empty());
+}
+
+/// An adb that queues an Android lane while it answers `running()`: the
+/// lane turns up between the first busy check and the kill.
+struct QueuesALane<'a> {
+    f: &'a Fake,
+}
+
+impl Devices for QueuesALane<'_> {
+    fn running(&self) -> anyhow::Result<Vec<Device>> {
+        self.f.queue("a-2-android");
+        self.f.adb.running()
+    }
+
+    fn stop(&self, id: &str) -> anyhow::Result<()> {
+        self.f.adb.stop(id)
+    }
+}
+
+#[test]
+fn a_lane_queued_during_the_pass_keeps_the_emulators() {
+    let f = Fake::new();
+    let cfg = cfg(20);
+    let tr = Tracker::new(&KIND);
+    tr.lane_started(&f.db, &f.adb, "a-1-android", t(0));
+    f.attach_avd("emulator-5554", "sdk", "Lane_AVD");
+    tr.lane_ended(&f.db, &f.adb, "a-1-android", t(1));
+    assert!(tr
+        .tick(&cfg, &f.db, &QueuesALane { f: &f }, t(30))
+        .is_empty());
+    assert!(f.kills().is_empty());
+    let st = State::load(&KIND, &f.db);
+    assert!(st.owned.contains_key("emulator-5554"));
+    assert_eq!(st.last_lane, Some(t(30).to_string()));
+    assert!(st.last_shutdown.is_none());
+    // The lane ran and ended: the clock starts from there.
+    f.db.set_status("a-2-android", "done").unwrap();
+    assert!(tr.tick(&cfg, &f.db, &f.adb, t(49)).is_empty());
+    assert_eq!(
+        ids(&tr.tick(&cfg, &f.db, &f.adb, t(50))),
+        vec!["emulator-5554"]
     );
 }

@@ -175,6 +175,7 @@ pub fn parse_booted(text: &str) -> Result<Vec<Device>> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+                ident: None,
             })
         })
         .collect();

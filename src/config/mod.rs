@@ -1283,6 +1283,9 @@ impl Default for SwarmAwarenessConfig {
     }
 }
 
+/// `Default` is for tests and struct updates only: it leaves both idle
+/// shutdown windows at `0` (never). The live defaults (20 minutes each)
+/// come from `RawProof`, which every loaded config goes through.
 #[derive(Debug, Clone, Default)]
 pub struct ProofConfig {
     /// Lower-case repo names (last path or slug part).

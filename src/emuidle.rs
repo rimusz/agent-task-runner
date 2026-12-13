@@ -14,6 +14,13 @@
 //! device that is gone leaves the lists. The lists live in the state db
 //! (`meta` key [`META_KEY`]), so a restart of atr keeps them.
 //!
+//! An emulator's serial is its console port, free again as soon as it
+//! exits. So atr also records the AVD name (`adb -s <serial> emu avd name`)
+//! of each emulator it owns, and an owned serial that comes back with
+//! another AVD is another emulator: atr forgets it. What stays
+//! indistinguishable is the same AVD started again on the same serial
+//! between two snapshots (at most a minute apart).
+//!
 //! Only `emulator-<port>` serials are looked at: a physical device (USB or
 //! network `adb`) is never on a list and never stopped. No shutdown while an
 //! Android lane is running or queued on this host. A host without `adb`, and
@@ -39,6 +46,8 @@ pub const META_KEY: &str = "emulator_idle";
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// `emu kill` returns once the console took the command.
 const KILL_TIMEOUT: Duration = Duration::from_secs(60);
+/// `emu avd name` is one console round trip.
+const AVD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Android emulators, `[proof] emulator_idle_shutdown_minutes`.
 pub static KIND: Kind = Kind {
@@ -90,7 +99,8 @@ impl Adb {
             .with_context(|| format!("adb {}", args.join(" ")))
     }
 
-    /// Running emulators (physical devices left out).
+    /// Running emulators (physical devices left out), each with its AVD
+    /// name as name and identity when its console answers.
     pub fn emulators(&self) -> Result<Vec<Device>> {
         let out = self.run(&["devices", "-l"], LIST_TIMEOUT)?;
         if !out.status.success() {
@@ -100,7 +110,30 @@ impl Adb {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Ok(parse_devices(&String::from_utf8_lossy(&out.stdout)))
+        let mut devices = parse_devices(&String::from_utf8_lossy(&out.stdout));
+        for d in &mut devices {
+            if let Some(avd) = self.avd_name(&d.id) {
+                d.name.clone_from(&avd);
+                d.ident = Some(avd);
+            }
+        }
+        Ok(devices)
+    }
+
+    /// `adb -s <serial> emu avd name`: the AVD the emulator on that serial
+    /// runs. `None` when the console does not answer (an emulator still
+    /// starting) or the serial is not an emulator.
+    pub fn avd_name(&self, serial: &str) -> Option<String> {
+        if !is_emulator_serial(serial) {
+            return None;
+        }
+        let out = self
+            .run(&["-s", serial, "emu", "avd", "name"], AVD_TIMEOUT)
+            .ok()?;
+        out.status
+            .success()
+            .then(|| parse_avd_name(&String::from_utf8_lossy(&out.stdout)))
+            .flatten()
     }
 
     /// `adb -s <serial> emu kill`. Refuses a serial that is not an emulator.
@@ -167,12 +200,23 @@ pub fn parse_devices(text: &str) -> Vec<Device> {
             Some(Device {
                 id: serial.to_string(),
                 name,
+                ident: None,
             })
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out.dedup_by(|a, b| a.id == b.id);
     out
+}
+
+/// `emu avd name` output (`Pixel_8_API_35`, then `OK`) -> the AVD name.
+pub fn parse_avd_name(text: &str) -> Option<String> {
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let lower = first.to_ascii_lowercase();
+    if first == "OK" || first.starts_with("KO") || lower.starts_with("error") {
+        return None;
+    }
+    Some(first.to_string())
 }
 
 /// An Android proof lane (a lane atr cannot place is not one).
