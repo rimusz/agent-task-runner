@@ -538,6 +538,15 @@ owner's env var, ok/warn/fail and days left without printing values.
   move does not write. Name one key file in both settings
   ([runbook](runbooks/HUB-MIGRATION.md#move-the-chat-bot-to-the-hub-service)).
   `/workers`, `/drain`, `/hosts` and the alert cards work without it.
+- `/tasks`, `/repos` or another listing from the hub's bot ends with `No
+  answer to <command> from:` and a line per worker: that worker is down
+  (`not reachable`), runs an older atr (`does not take <command> from the
+  hub`: upgrade it), has another key, or its `https://` certificate is not
+  trusted (`did not show a certificate this hub trusts`: the name in
+  `status_url` must be on the certificate). The other workers' parts are
+  complete. `/enable <provider>` answering `which worker?`: the hub has more
+  than one worker; send `/enable <worker>/<provider>`
+  ([hub-and-workers.md](hub-and-workers.md#listings-and-provider-switches-through-the-hub)).
 - Chat from the hub's bot answers `no worker that can run the assistant is
   reachable`, `the assistant runs on worker <name> ([hub] assistant_worker):
   … not reachable`, or `Assistant is off. … (assistant on worker <name>)`:

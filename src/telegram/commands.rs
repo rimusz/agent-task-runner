@@ -339,6 +339,25 @@ fn route_to_worker(
                 return Some(vec![handle_command(shared, chat, &format!("/test {line}"))]);
             }
         }
+        // #494: the listings go to every worker, a provider switch to one.
+        let rest = cmd
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, r)| r.trim());
+        if crate::hub_chat::fanout::reach_of(word, rest)
+            == Some(crate::hub_chat::fanout::Reach::One)
+        {
+            if let Some(why) = refusal() {
+                return Some(vec![plain_outgoing(
+                    chat,
+                    &why.replace("start tasks", "change a worker's providers"),
+                )]);
+            }
+        }
+        if let Some(outs) = crate::hub_chat::fanout::route(shared, chat, word, rest, &cmd, || {
+            handle_command(shared, chat, &cmd)
+        }) {
+            return Some(outs);
+        }
         return crate::hub_chat::route_command(shared, chat, &cmd);
     }
     None

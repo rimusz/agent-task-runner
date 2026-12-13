@@ -683,6 +683,45 @@ pub fn keep_markup(db: &crate::db::Db, worker: &str, markup: &Value) -> Value {
     m
 }
 
+/// #494: mark every kept button of `markup` (`hw:` ids) as sitting on a
+/// message labelled with its worker's name.
+pub fn mark_labelled(db: &crate::db::Db, markup: &Value) {
+    let rows = markup.get("inline_keyboard").and_then(Value::as_array);
+    for b in rows
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+    {
+        let Some(id) = b
+            .get("callback_data")
+            .and_then(Value::as_str)
+            .and_then(|d| d.strip_prefix(CB_PREFIX))
+        else {
+            continue;
+        };
+        let key = format!("{META_CB}{id}");
+        let Some(mut row) = db
+            .meta_get(&key)
+            .ok()
+            .flatten()
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        else {
+            continue;
+        };
+        row["l"] = json!(true);
+        let _ = db.meta_set(&key, &row.to_string());
+    }
+}
+
+/// A kept button ([`mark_labelled`]) of a labelled message.
+pub fn kept_labelled(db: &crate::db::Db, data: &str) -> bool {
+    data.strip_prefix(CB_PREFIX)
+        .and_then(|id| db.meta_get(&format!("{META_CB}{id}")).ok().flatten())
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .is_some_and(|v| v.get("l").and_then(Value::as_bool) == Some(true))
+}
+
 /// Drop kept buttons and task notes past their age. The hub loop calls it.
 pub fn prune(db: &crate::db::Db) {
     let t = now();
@@ -873,9 +912,15 @@ pub fn forward_callback(
             "Worker gone",
         );
     };
+    // Read before the answer keeps its own buttons (the same ids, unmarked).
+    let label = kept_labelled(&shared.db, data);
     let mut req = request(Kind::Callback, chat, &d);
     req.message_id = message_id;
-    forward(shared, &w, req)
+    let mut outs = forward(shared, &w, req);
+    if label {
+        fanout::label_tap(shared, &mut outs, &w.name);
+    }
+    outs
 }
 
 /// The worker's base URL from its `status_url` (`…/status` dropped).
@@ -1004,8 +1049,7 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
         ));
     }
     let url = format!("{base}{ROUTE}");
-    let resp = ureq::AgentBuilder::new()
-        .timeout(TIMEOUT)
+    let resp = worker_agent(TIMEOUT)
         .redirects(0)
         .build()
         .post(&url)
@@ -1033,16 +1077,87 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
                 {
                     format!("worker {name} runs an older atr that takes no assistant chat from the hub. Upgrade it.{unchanged}")
                 }
+                // #494: a worker older than the listings through the hub.
+                400 if req.kind == Kind::Message && why.contains("not a task command") => {
+                    let word = req.text.split_whitespace().next().unwrap_or("");
+                    format!("worker {name} runs an older atr that does not take {word} from the hub. Upgrade it.{unchanged}")
+                }
                 400 | 409 | 503 => format!("worker {name} refused it ({why}).{unchanged}"),
                 _ => format!("worker {name} answered HTTP {code} {why}; it may or may not have done it.{check}"),
             })
         }
         Err(ureq::Error::Transport(t)) => Err(match t.kind() {
+            // #494: the TLS handshake failed on the certificate (ureq says
+            // ConnectionFailed), so the request and the key never left this
+            // host. Before the unreachable arm: the worker is up.
+            _ if bad_certificate(&t) => format!(
+                "worker {name} at {base} did not show a certificate this hub trusts ({t}).{unchanged}"
+            ),
             ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
                 format!("worker {name} {UNREACHABLE} {base} ({t}).{unchanged}")
             }
             _ => format!("no answer from worker {name} at {base} ({t}); it may or may not have done it.{check}"),
         }),
+    }
+}
+
+/// A transport error from a TLS certificate the hub does not accept (an
+/// unknown issuer, another name, expired).
+fn bad_certificate(t: &ureq::Transport) -> bool {
+    use std::error::Error;
+    // ureq wraps the rustls error in an `io::Error`, whose `source()` skips
+    // it (`rustls::Error` has no source of its own): look at `get_ref()` too.
+    let cert = |e: &(dyn Error + 'static)| {
+        let r = e.downcast_ref::<rustls::Error>().or_else(|| {
+            e.downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        });
+        matches!(r, Some(rustls::Error::InvalidCertificate(_)))
+    };
+    let mut src: Option<&(dyn Error + 'static)> = t.source();
+    while let Some(e) = src {
+        if cert(e) {
+            return true;
+        }
+        src = e.source();
+    }
+    false
+}
+
+/// The HTTP client of the hub's calls to a worker (`/status` reads and
+/// [`ROUTE`]). Unit tests add the root of a local test TLS and resolve
+/// `*.test` names to loopback, so a worker behind real `https://` is
+/// reached as a remote one would be ([`TEST_TLS`]).
+pub(crate) fn worker_agent(timeout: Duration) -> ureq::AgentBuilder {
+    let b = ureq::AgentBuilder::new().timeout(timeout);
+    #[cfg(test)]
+    let b = test_seam(b);
+    b
+}
+
+/// Test seam of [`worker_agent`]: the client TLS config that trusts the
+/// test root (set once by the https tests; webpki roots stay in it).
+#[cfg(test)]
+pub(crate) static TEST_TLS: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn test_seam(b: ureq::AgentBuilder) -> ureq::AgentBuilder {
+    use std::net::ToSocketAddrs;
+    let b = b.resolver(
+        |netloc: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+            let (host, port) = netloc.rsplit_once(':').unwrap_or((netloc, "443"));
+            if host.ends_with(".test") {
+                let port: u16 = port.parse().unwrap_or(443);
+                return Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]);
+            }
+            netloc.to_socket_addrs().map(Iterator::collect)
+        },
+    );
+    match TEST_TLS.get() {
+        Some(tls) => b.tls_config(tls.clone()),
+        None => b,
     }
 }
 
@@ -1103,7 +1218,8 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     }
     if req.kind == Kind::Message {
         let word = req.text.split_whitespace().next().unwrap_or("");
-        if route_of(word).is_none() {
+        // #494: the listings and provider switches too.
+        if route_of(word).is_none() && !fanout::takes(word) {
             return err(400, "not a task command");
         }
     }
@@ -1151,6 +1267,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
 }
 
 pub mod assistant;
+pub mod fanout;
 
 #[cfg(test)]
 mod tests;

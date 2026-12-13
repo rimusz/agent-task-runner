@@ -324,8 +324,7 @@ pub struct RealStatus {
 
 /// GET a worker's `/status` (no token; tailnet only). Blocking.
 pub fn http_status(url: &str, timeout: Duration) -> Result<Value> {
-    let resp = ureq::AgentBuilder::new()
-        .timeout(timeout)
+    let resp = crate::hub_chat::worker_agent(timeout)
         .build()
         .get(url)
         .call()
