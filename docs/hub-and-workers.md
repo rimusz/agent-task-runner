@@ -480,10 +480,10 @@ The hub service runs no tasks and uses no providers, so its own `/tasks` or `/pr
 
 | Command | Goes to | The reply |
 |---|---|---|
-| `/tasks`, `/usage`, `/shadow`, `/providers` (the list) | every enabled worker, at once | one message per worker, starting with `worker <name>`; its buttons (the `/tasks` tabs and Next, the `/usage` ranges) page on that worker and keep the label |
+| `/tasks`, `/usage`, `/shadow`, `/providers` (the list) | every enabled worker, at once | one message per worker, starting with `worker <name>`; its buttons (the `/tasks` tabs, Next and Inspect, the `/usage` ranges) answer from that worker and keep the label |
 | `/repos`, `/doctor`, `/tokens`, `/diag <command>` | the hub service and every enabled worker | the hub service's own part first (`hub service`: its `hub.toml` repos, its GitHub token, its health), then one message per worker |
 | `/diag hub cycles`, `/diag worker list`, a `/diag` the hub refuses | the hub service only | as before |
-| `/enable`, `/disable` `<worker>/<provider>`, `/providers add\|enable\|disable\|move\|model <worker>/<provider> …` | that worker | that worker's own Confirm card, under `worker <name>`; it changes that worker's state db or `config.toml`, never `hub.toml`. With one worker the name may be left out; with more the reply asks which |
+| `/enable`, `/disable` `<worker>/<provider>`, `/providers add\|enable\|disable\|move\|model <worker>/<provider> …` | that worker | that worker's own Confirm card, under `worker <name>` (its result keeps the label); it changes that worker's state db or `config.toml`, never `hub.toml`. With one worker the name may be left out; with more, or a name that is no enabled `[[worker]]`, the reply asks which |
 
 A drained or held worker still answers a listing. A worker that is down or older leaves only its own part out: the last message is `No answer to <command> from:` with one line per worker (`worker <name> is not reachable at …`, `worker <name> runs an older atr that does not take <command> from the hub. Upgrade it.`). The hub's owner list (`[[telegram.agent.owner]]`) holds for a provider switch as for a task command; reading is open to every allowed chat. Each worker answers only chats in its own `[telegram] allowed_chat_ids`.
 

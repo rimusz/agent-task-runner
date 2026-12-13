@@ -153,13 +153,10 @@ fn everyone(
     let mut missing = Vec::new();
     for (w, a) in answers {
         match a {
-            Ok(got) => {
-                let mut got = answer(shared, w, &req, got).into_iter();
-                if let Some(first) = got.next() {
-                    outs.extend(labelled(first, &worker_label(&w.name)));
-                }
-                outs.extend(got);
-            }
+            Ok(got) => outs.extend(worker_part(shared, &w.name, answer(shared, w, &req, got))),
+            // The reason names the worker already ("worker m2 is not
+            // reachable …"); a key problem on the hub may not.
+            Err(why) if why.contains(&worker_label(&w.name)) => missing.push(format!("• {why}")),
             Err(why) => missing.push(format!("• worker {}: {why}", w.name)),
         }
     }
@@ -186,12 +183,19 @@ fn to_one(shared: &Shared, chat: i64, word: &str, rest: &str) -> Vec<Outgoing> {
             .filter(|w| w.enabled && !w.local)
             .map(|w| (w.clone(), p.to_string()))
     });
+    // `<x>/<provider>` where `<x>` is no enabled worker: never sent on as a
+    // provider name, even with one worker.
+    let unknown = toks
+        .get(at)
+        .and_then(|t| t.split_once('/'))
+        .map(|(w, _)| w.to_string())
+        .filter(|_| named.is_none());
     let w = match named {
         Some((w, p)) => {
             toks[at] = p;
             w
         }
-        None if remote.len() == 1 => remote[0].clone(),
+        None if remote.len() == 1 && unknown.is_none() => remote[0].clone(),
         None if remote.is_empty() => {
             return vec![plain(
                 chat,
@@ -205,10 +209,13 @@ fn to_one(shared: &Shared, chat: i64, word: &str, rest: &str) -> Vec<Outgoing> {
                 String::new()
             };
             let names: Vec<&str> = remote.iter().map(|w| w.name.as_str()).collect();
+            let not = unknown.map_or(String::new(), |u| {
+                format!(" {u} is not an enabled [[worker]] on the hub.")
+            });
             return vec![plain(
                 chat,
                 format!(
-                    "which worker? Send it as {word}{sub} <worker>/<provider> (workers: {}). The hub service runs no tasks, so nothing changed.",
+                    "which worker?{not} Send it as {word}{sub} <worker>/<provider> (workers: {}). The hub service runs no tasks, so nothing changed.",
                     names.join(", ")
                 ),
             )];
@@ -220,26 +227,36 @@ fn to_one(shared: &Shared, chat: i64, word: &str, rest: &str) -> Vec<Outgoing> {
         format!("{word} {}", toks.join(" "))
     };
     let req = request(Kind::Message, chat, &text);
-    let mut outs = forward(shared, &w, req).into_iter();
+    worker_part(shared, &w.name, forward(shared, &w, req))
+}
+
+/// Worker `name`'s part: its first message labelled, and every button on it
+/// marked, so the answer to a tap (a page, a task card, the Confirm card's
+/// result) keeps the label ([`label_tap`]).
+fn worker_part(shared: &Shared, name: &str, outs: Vec<Outgoing>) -> Vec<Outgoing> {
+    for m in outs.iter().filter_map(|o| o.markup.as_ref()) {
+        mark_labelled(&shared.db, m);
+    }
+    let mut outs = outs.into_iter();
     let mut out = Vec::new();
     if let Some(first) = outs.next() {
-        out.extend(labelled(first, &worker_label(&w.name)));
+        out.extend(labelled(first, &worker_label(name)));
     }
     out.extend(outs);
     out
 }
 
-/// Hub side: a tap on a worker's `/tasks` or `/usage` page button edits
-/// that message on the worker's behalf; keep its label.
-pub fn label_page(outs: &mut [Outgoing], worker: &str, data: &str) {
-    let paging = ["ts:", "ti:", "us:"].iter().any(|p| data.starts_with(p));
-    if !paging {
+/// Hub side: the answer to a tap on a button of a labelled part
+/// ([`kept_labelled`]) keeps the worker's label: a `/tasks` page or task
+/// card, a `/usage` range, a provider switch's Confirm result. Buttons of
+/// the task commands' own cards are not marked and stay as they were.
+pub fn label_tap(shared: &Shared, outs: &mut Vec<Outgoing>, worker: &str) {
+    let Some(i) = outs.iter().position(|o| !o.text.trim().is_empty()) else {
         return;
+    };
+    let got = labelled(outs[i].clone(), &worker_label(worker));
+    for m in got.iter().filter_map(|o| o.markup.as_ref()) {
+        mark_labelled(&shared.db, m);
     }
-    for o in outs.iter_mut().filter(|o| o.edit_message_id.is_some()) {
-        let mut got = labelled(o.clone(), &worker_label(worker));
-        if got.len() == 1 {
-            *o = got.remove(0);
-        }
-    }
+    outs.splice(i..=i, got);
 }

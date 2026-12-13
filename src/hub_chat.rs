@@ -683,6 +683,45 @@ pub fn keep_markup(db: &crate::db::Db, worker: &str, markup: &Value) -> Value {
     m
 }
 
+/// #494: mark every kept button of `markup` (`hw:` ids) as sitting on a
+/// message labelled with its worker's name.
+pub fn mark_labelled(db: &crate::db::Db, markup: &Value) {
+    let rows = markup.get("inline_keyboard").and_then(Value::as_array);
+    for b in rows
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+    {
+        let Some(id) = b
+            .get("callback_data")
+            .and_then(Value::as_str)
+            .and_then(|d| d.strip_prefix(CB_PREFIX))
+        else {
+            continue;
+        };
+        let key = format!("{META_CB}{id}");
+        let Some(mut row) = db
+            .meta_get(&key)
+            .ok()
+            .flatten()
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        else {
+            continue;
+        };
+        row["l"] = json!(true);
+        let _ = db.meta_set(&key, &row.to_string());
+    }
+}
+
+/// A kept button ([`mark_labelled`]) of a labelled message.
+pub fn kept_labelled(db: &crate::db::Db, data: &str) -> bool {
+    data.strip_prefix(CB_PREFIX)
+        .and_then(|id| db.meta_get(&format!("{META_CB}{id}")).ok().flatten())
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .is_some_and(|v| v.get("l").and_then(Value::as_bool) == Some(true))
+}
+
 /// Drop kept buttons and task notes past their age. The hub loop calls it.
 pub fn prune(db: &crate::db::Db) {
     let t = now();
@@ -873,10 +912,14 @@ pub fn forward_callback(
             "Worker gone",
         );
     };
+    // Read before the answer keeps its own buttons (the same ids, unmarked).
+    let label = kept_labelled(&shared.db, data);
     let mut req = request(Kind::Callback, chat, &d);
     req.message_id = message_id;
     let mut outs = forward(shared, &w, req);
-    fanout::label_page(&mut outs, &w.name, &d);
+    if label {
+        fanout::label_tap(shared, &mut outs, &w.name);
+    }
     outs
 }
 
@@ -1044,14 +1087,15 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
             })
         }
         Err(ureq::Error::Transport(t)) => Err(match t.kind() {
-            ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
-                format!("worker {name} {UNREACHABLE} {base} ({t}).{unchanged}")
-            }
-            // #494: the TLS handshake failed on the certificate, so the
-            // request (and the key) never left this host.
+            // #494: the TLS handshake failed on the certificate (ureq says
+            // ConnectionFailed), so the request and the key never left this
+            // host. Before the unreachable arm: the worker is up.
             _ if bad_certificate(&t) => format!(
                 "worker {name} at {base} did not show a certificate this hub trusts ({t}).{unchanged}"
             ),
+            ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+                format!("worker {name} {UNREACHABLE} {base} ({t}).{unchanged}")
+            }
             _ => format!("no answer from worker {name} at {base} ({t}); it may or may not have done it.{check}"),
         }),
     }
@@ -1061,10 +1105,20 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
 /// unknown issuer, another name, expired).
 fn bad_certificate(t: &ureq::Transport) -> bool {
     use std::error::Error;
+    // ureq wraps the rustls error in an `io::Error`, whose `source()` skips
+    // it (`rustls::Error` has no source of its own): look at `get_ref()` too.
+    let cert = |e: &(dyn Error + 'static)| {
+        let r = e.downcast_ref::<rustls::Error>().or_else(|| {
+            e.downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        });
+        matches!(r, Some(rustls::Error::InvalidCertificate(_)))
+    };
     let mut src: Option<&(dyn Error + 'static)> = t.source();
     while let Some(e) = src {
-        if let Some(r) = e.downcast_ref::<rustls::Error>() {
-            return matches!(r, rustls::Error::InvalidCertificate(_));
+        if cert(e) {
+            return true;
         }
         src = e.source();
     }

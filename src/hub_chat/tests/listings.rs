@@ -96,6 +96,22 @@ fn the_listings_from_a_hub_bot_come_from_every_worker_under_its_name() {
     let page = say(&m.hub, &tg_tap(&tab));
     assert_eq!(page[0].edit_message_id, Some(77), "{page:?}");
     assert!(has_label(&page[0], "worker m2"), "{page:?}");
+    // So does a task card opened from that page (a new message), and a
+    // range of m2's `/usage`.
+    let open = button(&m.hub, &page[0], "ti:");
+    let card = say(&m.hub, &tg_tap(&open));
+    assert!(has_label(&card[0], "worker m2"), "{card:?}");
+    assert!(card[0].text.contains(&k2), "{card:?}");
+    let outs = say(&m.hub, &tg_msg("/usage"));
+    let range = button(&m.hub, part(&outs, "worker m2"), "us:");
+    let page = say(&m.hub, &tg_tap(&range));
+    assert_eq!(page[0].edit_message_id, Some(77), "{page:?}");
+    assert!(has_label(&page[0], "worker m2"), "{page:?}");
+    // A task command's own card is not a labelled part: its tap answers as
+    // before.
+    let added = say(&m.hub, &tg_msg("/add app another fix"));
+    let yes = button(&m.hub, &added[0], "y:");
+    assert!(labels(&say(&m.hub, &tg_tap(&yes))).is_empty());
 
     // The repos each worker can run, and the hub's own watched repos.
     let outs = say(&m.hub, &tg_msg("/repos"));
@@ -134,8 +150,9 @@ fn the_listings_from_a_hub_bot_come_from_every_worker_under_its_name() {
         assert_eq!(outs.len(), 1, "{cmd}: {outs:#?}");
         assert!(labels(&outs).is_empty(), "{cmd}: {outs:#?}");
     }
-    // Nothing changed anywhere: still one task each, none on the hub.
-    assert_eq!(m.worker.db.list_tasks().unwrap().len(), 1);
+    // The listings changed nothing: m1 has the two `/add` tasks, m2 one,
+    // the hub none.
+    assert_eq!(m.worker.db.list_tasks().unwrap().len(), 2);
     assert_eq!(m2.shared.db.list_tasks().unwrap().len(), 1);
     assert!(m.hub.db.list_tasks().unwrap().is_empty());
 }
@@ -146,12 +163,21 @@ fn the_listings_from_a_hub_bot_come_from_every_worker_under_its_name() {
 #[test]
 fn a_provider_switch_from_a_hub_bot_goes_to_the_worker_it_names() {
     let m = mesh();
+    // A first part that is no worker is never sent on as a provider name,
+    // also with one worker.
+    let out = texts(&say(&m.hub, &tg_msg("/enable m9/claude")));
+    assert!(
+        out.contains("which worker? m9 is not an enabled [[worker]]") && out.contains("m1"),
+        "{out}"
+    );
     let outs = say(&m.hub, &tg_msg("/disable claude"));
     from_worker("/disable", &outs);
     assert!(has_label(&outs[0], "worker m1"), "{outs:#?}");
     let yes = button(&m.hub, &outs[0], "y:");
     assert_eq!(kept_callback(&m.hub.db, &yes).unwrap().0, "m1");
-    say(&m.hub, &tg_tap(&yes));
+    // The Confirm card's result keeps the label.
+    let done = say(&m.hub, &tg_tap(&yes));
+    assert!(has_label(&done[0], "worker m1"), "{done:#?}");
     assert_eq!(m.worker.db.enabled_override("claude").unwrap(), Some(false));
     assert_eq!(m.hub.db.enabled_override("claude").unwrap(), None);
 
@@ -215,9 +241,10 @@ fn a_down_or_older_worker_leaves_only_its_part_out() {
     assert_eq!(labels(&outs), ["hub service", "worker m1"], "{outs:#?}");
     let last = &outs.last().unwrap().text;
     assert!(
-        last.contains("No answer to /repos from") && last.contains("worker m2 is not reachable"),
+        last.contains("No answer to /repos from") && last.contains("• worker m2 is not reachable"),
         "{last}"
     );
+    assert!(!last.contains("worker m2: worker m2"), "{last}");
 
     // m2 runs an atr from before #494: it takes task commands only.
     let older = axum::Router::new().route(

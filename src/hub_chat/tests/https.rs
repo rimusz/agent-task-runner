@@ -215,16 +215,20 @@ fn a_remote_worker_over_https_takes_commands_and_listings_from_the_hub() {
     let (bad, bad_hits) = tls_front(pki.untrusted.clone(), backend);
     m.hub.config.write().unwrap().workers[1].status_url =
         format!("https://worker-c.test:{bad}/status");
+    let said = format!(
+        "worker m2 at https://worker-c.test:{bad} did not show a certificate this hub trusts ("
+    );
     let out = texts(&say(&m.hub, &tg_msg(&format!("/retry m2/{key}"))));
-    assert!(out.contains("worker m2"), "{out}");
-    assert!(out.contains("certificate"), "{out}");
-    assert!(out.contains("Nothing was sent"), "{out}");
+    assert!(out.contains(&said), "{out}");
+    assert!(out.ends_with("Nothing was sent."), "{out}");
+    assert!(!out.contains("is not reachable"), "{out}");
     let outs = say(&m.hub, &tg_msg("/repos"));
     let last = &outs.last().unwrap().text;
     assert!(
-        last.contains("No answer to /repos from") && last.contains("worker m2"),
+        last.contains("No answer to /repos from") && last.contains(&format!("• {said}")),
         "{last}"
     );
+    assert!(!last.contains("is not reachable"), "{last}");
     assert_eq!(bad_hits.load(Ordering::SeqCst), 0);
     assert_eq!(m2.shared.db.list_tasks().unwrap()[0].status, "queued");
 }
