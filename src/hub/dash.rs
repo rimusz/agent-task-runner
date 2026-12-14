@@ -1607,9 +1607,20 @@ pub(crate) fn address_is_here(host: &str) -> bool {
 #[derive(Default, Clone)]
 struct HereEntry {
     /// The last finished answer and when it ended.
-    done: Option<(std::time::Instant, bool)>,
+    done: Option<HereAnswer>,
     /// A lookup is running since then.
     pending: Option<std::time::Instant>,
+    /// Counts the lookups started for this name; only the newest one may
+    /// record its answer or end `pending`.
+    generation: u64,
+}
+
+/// When an answer ended, what it said and how long it holds.
+#[derive(Clone, Copy)]
+struct HereAnswer {
+    at: std::time::Instant,
+    here: bool,
+    ttl: Duration,
 }
 
 /// Name -> the addresses it resolves to.
@@ -1628,37 +1639,52 @@ fn here_with(memo: &'static HereMemo, host: &str, wait: Duration, resolve: Resol
     if let Ok(a) = host.parse::<std::net::IpAddr>() {
         return ip_is_here(a);
     }
-    let stale = {
+    let (stale, generation) = {
         let mut m = crate::util::lock_or_recover(memo);
         let e = m.entry(host.to_string()).or_default();
-        if let Some((_, v)) = e.done.filter(|(at, _)| at.elapsed() < HERE_TTL) {
-            return v;
+        if let Some(d) = e.done.filter(|d| d.at.elapsed() < d.ttl) {
+            return d.here;
         }
-        let stale = e.done.map(|(_, v)| v).unwrap_or(false);
+        let stale = e.done.is_some_and(|d| d.here);
         if e.pending.is_some_and(|t| t.elapsed() < RESOLVE_STUCK) {
             // One lookup of a name at a time; its answer lands in the memo.
             return stale;
         }
         e.pending = Some(Instant::now());
-        stale
+        e.generation += 1;
+        (stale, e.generation)
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let name = host.to_string();
     std::thread::spawn(move || {
-        let v = resolve(&name).into_iter().any(ip_is_here);
-        crate::util::lock_or_recover(memo).insert(
-            name,
-            HereEntry {
-                done: Some((Instant::now(), v)),
-                pending: None,
-            },
-        );
+        let ips = resolve(&name);
+        // A name that gave no address (an error) is asked again soon, so a
+        // brief failure does not hide a co-located worker for long.
+        let ttl = if ips.is_empty() {
+            HERE_NEGATIVE_TTL
+        } else {
+            HERE_TTL
+        };
+        let v = ips.into_iter().any(ip_is_here);
+        if let Some(e) = crate::util::lock_or_recover(memo).get_mut(&name) {
+            // A lookup that was given up on must not undo a newer one.
+            if e.generation == generation {
+                e.done = Some(HereAnswer {
+                    at: Instant::now(),
+                    here: v,
+                    ttl,
+                });
+                e.pending = None;
+            }
+        }
         let _ = tx.send(v);
     });
     rx.recv_timeout(wait).unwrap_or(stale)
 }
 
 const HERE_TTL: Duration = Duration::from_secs(300);
+/// How long a lookup that gave no address holds.
+const HERE_NEGATIVE_TTL: Duration = Duration::from_secs(15);
 /// The longest a page waits for one name to resolve.
 const RESOLVE_LIMIT: Duration = Duration::from_secs(1);
 /// A lookup that has not ended after this long is taken for lost and may be
@@ -1681,16 +1707,15 @@ fn hub_only_card(i: &Input<'_>) -> Value {
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .unwrap_or("hub");
-    let mut name = base.to_string();
-    let mut n = 1;
-    while taken(&name) {
-        n += 1;
-        name = if n == 2 {
-            format!("{base} (hub)")
-        } else {
-            format!("{base} (hub {n})")
-        };
-    }
+    // `base`, `base (hub)`, `base (hub 2)`, `base (hub 3)`, …: the first free.
+    let name = (0usize..)
+        .map(|n| match n {
+            0 => base.to_string(),
+            1 => format!("{base} (hub)"),
+            n => format!("{base} (hub {n})"),
+        })
+        .find(|c| !taken(c))
+        .unwrap_or_default();
     json!({
         "name": name,
         "hub_only": true,

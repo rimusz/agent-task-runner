@@ -460,6 +460,18 @@ fn the_hub_only_card_has_no_heartbeat_and_never_shares_a_name() {
     assert_eq!(v["workers"].as_array().unwrap().len(), 3);
     assert!(names_are_unique(&v));
 
+    // The next free names run on without a gap.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].name = "hub-host".into();
+    f.cfg.workers[1].name = "hub-host (hub)".into();
+    f.cfg.workers.push(f.cfg.workers[0].clone());
+    f.cfg.workers[2].name = "hub-host (hub 2)".into();
+    let v = f.build();
+    assert!(names_are_unique(&v));
+    assert_eq!(card(&v, "hub-host (hub 3)")["hub_only"], true);
+
     // No host name (the lookup failed): the card is `hub`, never `unknown`.
     let mut f = remote_workers(Fix::new(""))
         .snap("mhost", up(status(vec![]), 5))
@@ -4060,4 +4072,78 @@ fn a_name_that_resolves_late_is_local_on_the_next_call_and_one_lookup_runs() {
         Duration::from_secs(5),
         other
     ));
+}
+
+#[test]
+fn a_stale_lookup_cannot_overwrite_a_newer_answer_and_a_failed_one_is_asked_again_soon() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let memo: &'static HereMemo = Box::leak(Box::default());
+    // Plant a lookup started long ago that is given up on, then a newer one.
+    let first_started = Arc::new(AtomicUsize::new(0));
+    let release_first = Arc::new(AtomicUsize::new(0));
+    let (fs, rf) = (first_started.clone(), release_first.clone());
+    let slow_wrong: Resolver = Arc::new(move |_| {
+        fs.store(1, Ordering::SeqCst);
+        while rf.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vec!["192.0.2.9".parse().unwrap()]
+    });
+    assert!(!here_with(
+        memo,
+        "gen.example.net",
+        Duration::from_millis(5),
+        slow_wrong
+    ));
+    while first_started.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Give up on it (as RESOLVE_STUCK would) and start the newer lookup.
+    crate::util::lock_or_recover(memo)
+        .get_mut("gen.example.net")
+        .unwrap()
+        .pending = None;
+    let fresh: Resolver = Arc::new(|_| vec!["127.0.0.1".parse().unwrap()]);
+    assert!(here_with(
+        memo,
+        "gen.example.net",
+        Duration::from_secs(5),
+        fresh
+    ));
+    // The old lookup now ends with a different answer: it changes nothing.
+    release_first.store(1, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    let never: Resolver = Arc::new(|_| panic!("held answer must not be looked up again"));
+    assert!(here_with(
+        memo,
+        "gen.example.net",
+        Duration::from_secs(5),
+        never
+    ));
+
+    // A lookup that gave no address holds only for the short negative time.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let failing: Resolver = Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+    });
+    assert!(!here_with(
+        memo,
+        "down.example.net",
+        Duration::from_secs(5),
+        failing.clone()
+    ));
+    assert!(!here_with(
+        memo,
+        "down.example.net",
+        Duration::from_secs(5),
+        failing.clone()
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let held = crate::util::lock_or_recover(memo)["down.example.net"]
+        .done
+        .unwrap();
+    assert!(held.ttl < Duration::from_secs(60), "{:?}", held.ttl);
 }
