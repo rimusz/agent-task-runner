@@ -677,7 +677,7 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/pr <id>` | Open a PR for a task (Confirm) | Work |
 | `/pause` | Pause intake (Confirm) | Control |
 | `/resume` | Resume intake (Confirm) | Control |
-| `/providers [enable\|disable\|move\|model …]` | Providers & their order; the list ends with the chat assistant's order (`Chat: grok > agy > spark` from `[telegram.assistant] providers`, or `first available` when empty) | Control |
+| `/providers [enable\|disable\|move\|model …]` | Providers & their order | Control |
 | `/enable <provider>` | Turn a provider on (temporary) | Control |
 | `/disable <provider>` | Turn a provider off (temporary) | Control |
 | `/repos` | Watched repos | Control |
@@ -712,6 +712,8 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/skill <name>` | Show one local skill | Skills (with [telegram.skills] on) |
 | `/suggestions [on\|off\|now\|status]` | Read-only next-step suggestions | Suggestions (with [telegram.suggestions] on) |
 <!-- chat-commands:end -->
+
+`/providers` (the list) ends with the chat assistant's order, for example `Chat: grok > agy > spark`, from `[telegram.assistant] providers` (or its single `provider`; `first available (grok first)` when both are empty). A bot in the hub service starts its answer with that line ([hub-and-workers.md](hub-and-workers.md#listings-and-provider-switches-through-the-hub)).
 
 Details (allowed private chats only):
 
