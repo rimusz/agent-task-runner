@@ -1464,7 +1464,22 @@ pub(super) fn format_providers(shared: &Shared) -> String {
         out.push_str(&list.line());
         out.push('\n');
     }
+    out.push_str(&chat_providers_line(&cfg));
+    out.push('\n');
     sanitize(&out, &[])
+}
+
+/// What starts the chat assistant's line in `/providers` (#500).
+pub const CHAT_PROVIDERS_PREFIX: &str = "Chat: ";
+
+/// The order the chat assistant tries providers in (`[telegram.assistant]
+/// providers`, else its single `provider`, else the first available one),
+/// as one `/providers` line: `Chat: grok > agy > spark`.
+pub fn chat_providers_line(cfg: &Config) -> String {
+    format!(
+        "{CHAT_PROVIDERS_PREFIX}{}",
+        cfg.telegram.assistant.display()
+    )
 }
 
 fn digest_task_link(cfg: &Config, t: &crate::db::Task) -> String {

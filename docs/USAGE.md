@@ -677,7 +677,7 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/pr <id>` | Open a PR for a task (Confirm) | Work |
 | `/pause` | Pause intake (Confirm) | Control |
 | `/resume` | Resume intake (Confirm) | Control |
-| `/providers [enable\|disable\|move\|model …]` | Providers & their order | Control |
+| `/providers [enable\|disable\|move\|model …]` | Providers & their order; the list ends with the chat assistant's order (`Chat: grok > agy > spark` from `[telegram.assistant] providers`, or `first available` when empty) | Control |
 | `/enable <provider>` | Turn a provider on (temporary) | Control |
 | `/disable <provider>` | Turn a provider off (temporary) | Control |
 | `/repos` | Watched repos | Control |

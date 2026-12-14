@@ -143,6 +143,13 @@ fn everyone(
     if let Some(o) = mine {
         outs.extend(labelled(o, HUB_LABEL));
     }
+    let answers: Vec<_> = answers
+        .into_iter()
+        .map(|(w, a)| (w, a.map(|got| answer(shared, w, &req, got))))
+        .collect();
+    if word == "/providers" {
+        outs.push(plain(chat, chat_line(shared, &workers, &answers)));
+    }
     if workers.is_empty() {
         outs.push(plain(
             chat,
@@ -153,7 +160,7 @@ fn everyone(
     let mut missing = Vec::new();
     for (w, a) in answers {
         match a {
-            Ok(got) => outs.extend(worker_part(shared, &w.name, answer(shared, w, &req, got))),
+            Ok(got) => outs.extend(worker_part(shared, &w.name, got)),
             // The reason names the worker already ("worker m2 is not
             // reachable …"); a key problem on the hub may not.
             Err(why) if why.contains(&worker_label(&w.name)) => missing.push(format!("• {why}")),
@@ -167,6 +174,60 @@ fn everyone(
         ));
     }
     outs
+}
+
+/// #500: the chat assistant's provider order, the first line of a hub
+/// bot's `/providers`. With `[hub] assistant_worker` set the turn runs on
+/// that worker with its own `[telegram.assistant]`, so the line is the one
+/// from that worker's answer; unset, the hub's own list.
+fn chat_line(
+    shared: &Shared,
+    workers: &[WorkerEntry],
+    answers: &[(&WorkerEntry, std::result::Result<Vec<Outgoing>, String>)],
+) -> String {
+    let cfg = shared.config.read().unwrap().clone();
+    let want = cfg.hub.assistant_worker.trim();
+    if want.is_empty() {
+        return crate::telegram::chat_providers_line(&cfg);
+    }
+    let prefix = crate::telegram::CHAT_PROVIDERS_PREFIX;
+    let found = if want.eq_ignore_ascii_case(super::assistant::HUB_HOST) {
+        workers
+            .iter()
+            .find(|w| super::assistant::on_hub_host(&w.status_url))
+    } else {
+        crate::hub_config::find_worker(&cfg.workers, want)
+            .ok()
+            .and_then(|f| workers.iter().find(|w| w.name == f.name))
+    };
+    let Some(w) = found else {
+        return format!(
+            "{prefix}[hub] assistant_worker = \"{want}\" is not an enabled [[worker]] on the hub."
+        );
+    };
+    let got = answers
+        .iter()
+        .find(|(a, _)| a.name == w.name)
+        .map(|(_, got)| got);
+    let line = match got {
+        Some(Ok(outs)) => outs
+            .iter()
+            .flat_map(|o| o.text.lines())
+            .find_map(|l| l.trim().strip_prefix(prefix))
+            .map(str::to_string),
+        _ => None,
+    };
+    match (line, got) {
+        (Some(order), _) => format!("Chat (worker {}): {order}", w.name),
+        (None, Some(Ok(_))) => format!(
+            "{prefix}runs on worker {} ([hub] assistant_worker), which did not say its order (older atr).",
+            w.name
+        ),
+        (None, _) => format!(
+            "{prefix}runs on worker {} ([hub] assistant_worker), which did not answer.",
+            w.name
+        ),
+    }
 }
 
 /// `/enable`, `/disable` or `/providers <sub> …` for one worker.

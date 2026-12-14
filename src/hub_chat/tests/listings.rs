@@ -272,6 +272,69 @@ fn a_down_or_older_worker_leaves_only_its_part_out() {
     );
 }
 
+/// #500: a hub bot's `/providers` starts with the chat assistant's order:
+/// the hub's own `[telegram.assistant]` list, or with `[hub]
+/// assistant_worker` set, the list of the worker that runs the assistant.
+#[test]
+fn a_hub_bot_providers_starts_with_the_chat_order() {
+    let m = mesh();
+    let _m2 = remote(
+        &m,
+        "m2",
+        "web",
+        "[telegram.assistant]\nproviders = [\"claude\"]\n",
+    );
+    m.hub.config.write().unwrap().telegram.assistant.providers = vec!["grok".into(), "agy".into()];
+    let outs = say(&m.hub, &tg_msg("/providers"));
+    assert_eq!(outs[0].text, "Chat: grok > agy", "{outs:#?}");
+    assert_eq!(labels(&outs), ["worker m1", "worker m2"], "{outs:#?}");
+    // The per-worker blocks keep their own lines.
+    assert!(
+        part(&outs, "worker m1")
+            .text
+            .contains("Chat: first available (grok first)"),
+        "{outs:#?}"
+    );
+
+    m.hub
+        .config
+        .write()
+        .unwrap()
+        .telegram
+        .assistant
+        .providers
+        .clear();
+    let outs = say(&m.hub, &tg_msg("/providers"));
+    assert_eq!(
+        outs[0].text, "Chat: first available (grok first)",
+        "{outs:#?}"
+    );
+
+    m.hub.config.write().unwrap().hub.assistant_worker = "m2".into();
+    let outs = say(&m.hub, &tg_msg("/providers"));
+    assert_eq!(outs[0].text, "Chat (worker m2): claude", "{outs:#?}");
+
+    m.hub.config.write().unwrap().hub.assistant_worker = "nope".into();
+    let outs = say(&m.hub, &tg_msg("/providers"));
+    assert!(
+        outs[0]
+            .text
+            .contains("assistant_worker = \"nope\" is not an enabled [[worker]]"),
+        "{outs:#?}"
+    );
+
+    m.hub.config.write().unwrap().hub.assistant_worker = "m2".into();
+    m.hub.config.write().unwrap().workers[1].status_url = "http://127.0.0.1:1/status".into();
+    let outs = say(&m.hub, &tg_msg("/providers"));
+    assert!(
+        outs[0].text.contains("runs on worker m2") && outs[0].text.contains("did not answer"),
+        "{outs:#?}"
+    );
+    // Other listings get no chat line.
+    let outs = say(&m.hub, &tg_msg("/repos"));
+    assert!(!texts(&outs).contains("Chat"), "{outs:#?}");
+}
+
 /// A bot in a worker service, or a single process, answers for itself as
 /// before: no worker labels.
 #[test]
@@ -281,6 +344,11 @@ fn a_bot_that_runs_tasks_answers_the_listings_itself() {
         let outs = say(&m.worker, &tg_msg(cmd));
         assert!(labels(&outs).is_empty(), "{cmd}: {outs:#?}");
     }
+    let outs = say(&m.worker, &tg_msg("/providers"));
+    assert!(
+        texts(&outs).contains("\nChat: first available (grok first)"),
+        "{outs:#?}"
+    );
     let outs = say(&m.worker, &tg_msg("/repos"));
     assert!(texts(&outs).contains("app"), "{outs:#?}");
     let out = texts(&say(&m.worker, &tg_msg("/disable claude")));
