@@ -120,6 +120,14 @@ fn providers_list_is_readable_on_phone() {
     assert!(!out[0].text.contains("kind="), "{}", out[0].text);
     assert!(!out[0].text.contains("enabled="), "{}", out[0].text);
     assert!(!out[0].text.contains("en="), "{}", out[0].text);
+    // #500: the chat assistant's order, here the default.
+    assert!(
+        out[0]
+            .text
+            .contains("\nChat: first available (grok first)\n"),
+        "{}",
+        out[0].text
+    );
 
     shared.db.set_enabled_override("claude", false).unwrap();
     let out = handle_update(&shared, &upd).unwrap();
@@ -128,6 +136,19 @@ fn providers_list_is_readable_on_phone() {
         "{}",
         out[0].text
     );
+}
+
+#[test]
+fn providers_list_shows_the_chat_assistant_order() {
+    let shared = harness_shared();
+    shared.config.write().unwrap().telegram.assistant.providers =
+        vec!["grok".into(), "agy".into(), "spark".into()];
+    let text = format::format_providers(&shared);
+    assert!(text.ends_with("Chat: grok > agy > spark\n"), "{text}");
+    let mut cfg = shared.config.read().unwrap().clone();
+    cfg.telegram.assistant.providers.clear();
+    cfg.telegram.assistant.provider = "claude".into();
+    assert_eq!(chat_providers_line(&cfg), "Chat: claude");
 }
 
 #[test]

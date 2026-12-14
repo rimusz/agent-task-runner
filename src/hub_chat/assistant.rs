@@ -36,13 +36,31 @@ pub fn on_hub_host(status_url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
-/// The worker that runs the assistant for this hub's bot, and a line for the
-/// chat when the hub picked it now (the first time, or after the one it had
-/// went away). `skip`: workers that did not take the connection just now.
-pub fn pick(
-    shared: &Shared,
-    skip: &[String],
-) -> std::result::Result<(WorkerEntry, Option<String>), String> {
+/// The worker [`choose`] found, and how.
+pub enum Choice {
+    /// `[hub] assistant_worker` names it.
+    Set(WorkerEntry),
+    /// The hub's earlier pick, still up.
+    Kept(WorkerEntry),
+    /// Picked now; `last`: the worker it had before, if any.
+    New {
+        worker: WorkerEntry,
+        last: Option<String>,
+    },
+}
+
+impl Choice {
+    pub fn worker(&self) -> &WorkerEntry {
+        match self {
+            Choice::Set(w) | Choice::Kept(w) | Choice::New { worker: w, .. } => w,
+        }
+    }
+}
+
+/// The worker that runs the assistant for this hub's bot, without saving a
+/// new pick (#500: `/providers` reads it too). `skip`: workers that did not
+/// take the connection just now. The error says why there is none.
+pub fn choose(shared: &Shared, skip: &[String]) -> std::result::Result<Choice, String> {
     let cfg = shared.config.read().unwrap().clone();
     let remote: Vec<&WorkerEntry> = cfg
         .workers
@@ -50,10 +68,7 @@ pub fn pick(
         .filter(|w| w.enabled && !w.local)
         .collect();
     if remote.is_empty() {
-        return Err(
-            "the hub has no [[worker]] to run the assistant on, so your message was not sent."
-                .into(),
-        );
+        return Err("the hub has no [[worker]] to run the assistant on".into());
     }
     let want = cfg.hub.assistant_worker.trim();
     if !want.is_empty() {
@@ -68,11 +83,11 @@ pub fn pick(
                 .filter(|w| w.enabled && !w.local)
                 .cloned()
         };
-        return found.map(|w| (w, None)).ok_or_else(|| {
+        return found.map(Choice::Set).ok_or_else(|| {
             if want.eq_ignore_ascii_case(HUB_HOST) {
-                "[hub] assistant_worker = \"hub-host\", but no enabled [[worker]] has a status_url on this host (127.0.0.1 or localhost), so your message was not sent.".to_string()
+                "[hub] assistant_worker = \"hub-host\", but no enabled [[worker]] has a status_url on this host (127.0.0.1 or localhost)".to_string()
             } else {
-                format!("[hub] assistant_worker = \"{want}\" is not an enabled [[worker]] on the hub, so your message was not sent.")
+                format!("[hub] assistant_worker = \"{want}\" is not an enabled [[worker]] on the hub")
             }
         });
     }
@@ -89,7 +104,7 @@ pub fn pick(
         .and_then(|n| views.iter().find(|v| v.worker.name == n))
         .filter(free)
     {
-        return Ok((v.worker.clone(), None));
+        return Ok(Choice::Kept(v.worker.clone()));
     }
     // A worker that takes new work, on this host first; a drained or held
     // one only when no other is up.
@@ -117,16 +132,41 @@ pub fn pick(
             })
             .collect();
         return Err(format!(
-            "no worker that can run the assistant is reachable ({}), so your message was not sent.",
+            "no worker that can run the assistant is reachable ({})",
             why.join("; ")
         ));
     };
-    let name = v.worker.name.clone();
+    Ok(Choice::New {
+        worker: v.worker.clone(),
+        last,
+    })
+}
+
+/// The worker that runs the assistant for this hub's bot, and a line for the
+/// chat when the hub picked it now (the first time, or after the one it had
+/// went away). `skip`: workers that did not take the connection just now.
+pub fn pick(
+    shared: &Shared,
+    skip: &[String],
+) -> std::result::Result<(WorkerEntry, Option<String>), String> {
+    let (worker, last) = match choose(shared, skip) {
+        Err(why) => return Err(format!("{why}, so your message was not sent.")),
+        Ok(Choice::Set(w) | Choice::Kept(w)) => return Ok((w, None)),
+        Ok(Choice::New { worker, last }) => (worker, last),
+    };
+    let name = worker.name.clone();
     let _ = shared.db.meta_set(META_PICK, &name);
     let note = match last {
         Some(l) if l == name => None,
         Some(l) => {
-            let why = if views.iter().any(|v| v.worker.name == l) {
+            let known = shared
+                .config
+                .read()
+                .unwrap()
+                .workers
+                .iter()
+                .any(|w| w.enabled && !w.local && w.name == l);
+            let why = if known {
                 "not reachable"
             } else {
                 "no longer an enabled [[worker]]"
@@ -139,7 +179,7 @@ pub fn pick(
             "The assistant runs on worker {name}: its conversation, memory, items and reminders are kept there. [hub] assistant_worker picks another."
         )),
     };
-    Ok((v.worker.clone(), note))
+    Ok((worker, note))
 }
 
 /// Hub side: chat or an assistant command (`text`) from this hub's bot, run

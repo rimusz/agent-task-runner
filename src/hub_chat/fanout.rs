@@ -143,6 +143,13 @@ fn everyone(
     if let Some(o) = mine {
         outs.extend(labelled(o, HUB_LABEL));
     }
+    let answers: Vec<_> = answers
+        .into_iter()
+        .map(|(w, a)| (w, a.map(|got| answer(shared, w, &req, got))))
+        .collect();
+    if word == "/providers" {
+        outs.push(plain(chat, chat_line(shared, &answers)));
+    }
     if workers.is_empty() {
         outs.push(plain(
             chat,
@@ -153,7 +160,7 @@ fn everyone(
     let mut missing = Vec::new();
     for (w, a) in answers {
         match a {
-            Ok(got) => outs.extend(worker_part(shared, &w.name, answer(shared, w, &req, got))),
+            Ok(got) => outs.extend(worker_part(shared, &w.name, got)),
             // The reason names the worker already ("worker m2 is not
             // reachable …"); a key problem on the hub may not.
             Err(why) if why.contains(&worker_label(&w.name)) => missing.push(format!("• {why}")),
@@ -167,6 +174,48 @@ fn everyone(
         ));
     }
     outs
+}
+
+/// #500: the chat assistant's provider order, the first line of a hub
+/// bot's `/providers`. The hub runs no assistant turn: the worker that runs
+/// it ([`super::assistant::choose`]: `[hub] assistant_worker`, else the
+/// hub's pick) uses its own `[telegram.assistant]`, so the line is the last
+/// `Chat:` line of that worker's answer.
+fn chat_line(
+    shared: &Shared,
+    answers: &[(&WorkerEntry, std::result::Result<Vec<Outgoing>, String>)],
+) -> String {
+    use super::assistant::Choice;
+    let prefix = crate::telegram::CHAT_PROVIDERS_PREFIX;
+    let choice = match super::assistant::choose(shared, &[]) {
+        Ok(c) => c,
+        Err(why) => return format!("{prefix}{why}."),
+    };
+    let how = match choice {
+        Choice::Set(_) => "[hub] assistant_worker",
+        Choice::Kept(_) | Choice::New { .. } => "the hub's pick",
+    };
+    let name = &choice.worker().name;
+    let got = answers
+        .iter()
+        .find(|(a, _)| &a.name == name)
+        .map(|(_, got)| got);
+    let line = match got {
+        Some(Ok(outs)) => outs
+            .iter()
+            .flat_map(|o| o.text.lines())
+            .filter_map(|l| l.trim().strip_prefix(prefix))
+            .next_back()
+            .map(str::to_string),
+        _ => None,
+    };
+    match (line, got) {
+        (Some(order), _) => format!("Chat (worker {name}): {order}"),
+        (None, Some(Ok(_))) => format!(
+            "{prefix}runs on worker {name} ({how}), which did not say its order (older atr)."
+        ),
+        (None, _) => format!("{prefix}runs on worker {name} ({how}), which did not answer."),
+    }
 }
 
 /// `/enable`, `/disable` or `/providers <sub> …` for one worker.
