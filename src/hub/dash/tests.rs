@@ -109,6 +109,7 @@ struct Fix {
     samples: Vec<QuotaSample>,
     waiting: Vec<(String, String)>,
     heartbeats: Vec<HubHeartbeat>,
+    hub_host: String,
     hub_version: String,
     paused: bool,
     worker_samples: HashMap<String, Vec<HubWorkerSample>>,
@@ -126,6 +127,7 @@ impl Fix {
             samples: Vec::new(),
             waiting: Vec::new(),
             heartbeats: Vec::new(),
+            hub_host: "hub-host".into(),
             hub_version: crate::VERSION.to_string(),
             paused: false,
             worker_samples: HashMap::new(),
@@ -159,6 +161,7 @@ impl Fix {
             samples: &self.samples,
             waiting: &self.waiting,
             heartbeats: &self.heartbeats,
+            hub_host: &self.hub_host,
             hub_version: &self.hub_version,
             intake_paused: self.paused,
             worker_samples: &self.worker_samples,
@@ -205,6 +208,132 @@ fn card<'a>(v: &'a Value, name: &str) -> &'a Value {
         .iter()
         .find(|w| w["name"] == name)
         .unwrap()
+}
+
+#[test]
+fn every_configured_machine_gets_a_card_from_config_alone() {
+    // The card list is the hub's `[[worker]]` list: a host added to it shows
+    // with its state, version, load, memory and slots, with no code change.
+    // The hub's own host is such an entry (its worker service on loopback).
+    let extra = r#"
+[[worker]]
+name = "hub-host"
+status_url = "http://127.0.0.1:7420/status"
+[[worker]]
+name = "host-z"
+status_url = "http://127.0.0.1:3/status"
+"#;
+    let mut hub_host = status(vec![]);
+    hub_host["version"] = json!("0.1.90");
+    let f = Fix::new(extra)
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5))
+        .snap("hub-host", up(hub_host, 2))
+        .snap("host-z", silent(None));
+    let v = f.build();
+    let names: Vec<&str> = v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 4, "{names:?}");
+    for n in ["mhost", "m1", "hub-host", "host-z"] {
+        assert!(names.contains(&n), "{n} missing from {names:?}");
+    }
+    let h = card(&v, "hub-host");
+    assert_eq!(h["word"], "Up");
+    assert_eq!(h["version"], "0.1.90");
+    assert_eq!(h["cpu"], "42%");
+    assert_eq!(h["memory"], "21.0 of 48 GB free");
+    assert_eq!(h["slots"]["text"], "3 of 3 slots free");
+    // A configured machine that does not answer is a card too, and counts.
+    assert_eq!(card(&v, "host-z")["state"], "down");
+    assert_eq!(
+        v["overall"]["summary"],
+        "3 of 4 machines up · 0 tasks running · 0 waiting · 0 stuck"
+    );
+}
+
+/// Point every `[[worker]]` at its own remote host, as a hub apart from them.
+fn remote_workers(mut f: Fix) -> Fix {
+    for w in &mut f.cfg.workers {
+        w.status_url = format!("https://{}.example.net/status", w.name);
+    }
+    f
+}
+
+#[test]
+fn a_hub_on_a_host_of_its_own_gets_its_own_card() {
+    let f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    let v = f.build();
+    let cards = v["workers"].as_array().unwrap();
+    assert_eq!(cards.len(), 3);
+    let hub = card(&v, "hub-host");
+    assert_eq!(hub["roles"], json!(["hub"]));
+    assert_eq!(hub["roles_text"], "hub");
+    assert_eq!(hub["word"], "Up");
+    assert_eq!(hub["version"], crate::VERSION);
+    // The workers keep their single role, and the hub is not a worker in the
+    // machine counts.
+    assert_eq!(card(&v, "mhost")["roles"], json!(["worker"]));
+    assert_eq!(
+        v["overall"]["summary"],
+        "2 of 2 machines up · 0 tasks running · 0 waiting · 0 stuck"
+    );
+    assert_eq!(v["overall"]["level"], "ok");
+}
+
+#[test]
+fn a_worker_on_the_hub_host_shares_one_card_with_the_hub() {
+    // By a loopback status_url, by the host's own name, and in-process.
+    for url in [
+        "http://127.0.0.1:7420/status",
+        "http://localhost:7420/status",
+        "http://[::1]:7420/status",
+        "https://Hub-Host.example.net/status",
+    ] {
+        let mut f = remote_workers(Fix::new(""))
+            .snap("mhost", up(status(vec![]), 5))
+            .snap("m1", up(status(vec![]), 5));
+        f.cfg.workers[0].status_url = url.into();
+        let v = f.build();
+        let cards = v["workers"].as_array().unwrap();
+        assert_eq!(cards.len(), 2, "{url}: one card per host");
+        let c = card(&v, "mhost");
+        assert_eq!(c["roles"], json!(["hub", "worker"]), "{url}");
+        assert_eq!(c["roles_text"], "hub and worker");
+        assert_eq!(card(&v, "m1")["roles"], json!(["worker"]));
+        assert!(cards.iter().all(|c| c["name"] != "hub-host"), "{url}");
+        assert_eq!(
+            v["overall"]["summary"],
+            "2 of 2 machines up · 0 tasks running · 0 waiting · 0 stuck"
+        );
+    }
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[1].local = true;
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 2);
+    assert_eq!(card(&v, "m1")["roles"], json!(["hub", "worker"]));
+}
+
+#[test]
+fn two_workers_on_the_hub_host_put_the_hub_role_on_one_card() {
+    let f = Fix::new("")
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    let v = f.build();
+    let hubs = v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["roles"].as_array().unwrap().iter().any(|r| r == "hub"))
+        .count();
+    assert_eq!(hubs, 1);
 }
 
 #[test]

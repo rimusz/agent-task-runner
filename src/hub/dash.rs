@@ -381,6 +381,7 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         samples: &samples,
         waiting: &waiting,
         heartbeats: &heartbeats,
+        hub_host: &crate::selfheal::hostname(),
         worker_samples: &worker_samples,
         range,
         gh_ended: &gh_ended,
@@ -420,6 +421,8 @@ pub struct Input<'a> {
     /// Issues the hub could not place: (`owner/repo#N`, reason).
     pub waiting: &'a [(String, String)],
     pub heartbeats: &'a [HubHeartbeat],
+    /// This host's name, to tell which `[[worker]]` runs beside the hub.
+    pub hub_host: &'a str,
     pub hub_version: &'a str,
     pub intake_paused: bool,
     /// Load/memory samples of the last 24 h, per worker, oldest first.
@@ -939,7 +942,12 @@ pub fn build(i: &Input<'_>) -> Value {
         .serve
         .then(|| crate::shared_config::Published::from_config(i.cfg).version);
 
+    // The first worker that runs on the hub's own host carries the hub role
+    // on its card; when none does, the hub gets a card of its own below.
+    let mut hub_shares_a_card = false;
     for w in &i.cfg.workers {
+        let on_hub_host = !hub_shares_a_card && runs_on_hub_host(w, i.hub_host);
+        hub_shares_a_card |= on_hub_host;
         let snap = i.snaps.get(&w.name).cloned().unwrap_or_default();
         let hb = i.heartbeats.iter().find(|h| h.worker == w.name);
         if let Some(st) = snap.status.as_ref().filter(|_| w.enabled) {
@@ -957,6 +965,7 @@ pub fn build(i: &Input<'_>) -> Value {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
             lists_version.as_deref(),
+            on_hub_host,
             &mut problems,
         );
         match card.get("state").and_then(Value::as_str) {
@@ -1112,6 +1121,9 @@ pub fn build(i: &Input<'_>) -> Value {
             })
         })
         .collect();
+    // The hub on a host of its own: the hub answered this request, so its card
+    // is up. It is not a worker, so it is not in the machine counts.
+    let hub_card = (!hub_shares_a_card).then(|| hub_only_card(i));
     json!({
         "ok": true,
         "refresh_s": REFRESH.as_secs(),
@@ -1146,7 +1158,7 @@ pub fn build(i: &Input<'_>) -> Value {
                 })
                 .collect::<Vec<_>>(),
         ),
-        "workers": cards,
+        "workers": hub_card.into_iter().chain(cards).collect::<Vec<_>>(),
         "tasks": {
             "running": cap(groups.running),
             "waiting": cap(groups.waiting),
@@ -1185,6 +1197,7 @@ fn worker_card(
     active: &[HubLane],
     samples: &[HubWorkerSample],
     lists_version: Option<&str>,
+    hub_here: bool,
     problems: &mut Vec<Problem>,
 ) -> Value {
     let hm = w.zone_hm(when.now, when.tz);
@@ -1449,6 +1462,8 @@ fn worker_card(
     let slow = st.and_then(|_| slow_hint(snap, when));
     json!({
         "name": w.name,
+        "roles": if hub_here { json!(["hub", "worker"]) } else { json!(["worker"]) },
+        "roles_text": if hub_here { "hub and worker" } else { "worker" },
         "state": state,
         "word": word,
         "level": level,
@@ -1489,7 +1504,11 @@ fn worker_card(
         },
         "details": pairs(vec![
             ("atr version", version),
-            ("Where it runs", if w.local { "in the hub's own process".into() } else { "its own service".to_string() }),
+            ("Where it runs", match (w.local, hub_here) {
+                (true, _) => "in the hub's own process".to_string(),
+                (false, true) => "its own service, on the hub's host (this card is both roles)".to_string(),
+                (false, false) => "its own service".to_string(),
+            }),
             ("Label the hub writes", w.label.clone()),
             ("Can test", caps),
             ("Ready to test right now", live_caps),
@@ -1497,6 +1516,68 @@ fn worker_card(
             ("GitHub sign-in", st.and_then(|v| v.pointer("/github_auth/level")).and_then(Value::as_str).unwrap_or("").to_string()),
             ("Shared lists", lists_detail),
             ("Why the last check failed", snap.error.clone()),
+        ]),
+    })
+}
+
+/// True when this `[[worker]]` runs on the hub's own host: the in-process
+/// worker, a loopback `status_url`, or a `status_url` naming the hub's host.
+fn runs_on_hub_host(w: &WorkerEntry, hub_host: &str) -> bool {
+    if w.local {
+        return true;
+    }
+    let url = w.status_url.trim();
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    let host = if let Some(v6) = auth.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        auth.split(':').next().unwrap_or("")
+    };
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" || host == "::1" || host.starts_with("127.") {
+        return true;
+    }
+    let label = |h: &str| {
+        h.trim()
+            .to_ascii_lowercase()
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let mine = label(hub_host);
+    !mine.is_empty() && mine != "unknown" && label(&host) == mine
+}
+
+/// The card of a hub that runs on a host with no worker of this hub.
+fn hub_only_card(i: &Input<'_>) -> Value {
+    let name = if i.hub_host.trim().is_empty() {
+        "hub"
+    } else {
+        i.hub_host.trim()
+    };
+    json!({
+        "name": name,
+        "roles": ["hub"],
+        "roles_text": "hub",
+        "state": "up",
+        "word": "Up",
+        "level": "ok",
+        "note": "runs the hub",
+        "version": i.hub_version,
+        "version_label": format!("atr {}", i.hub_version),
+        "version_behind": false,
+        "version_ahead": false,
+        "drain": false,
+        "running": [],
+        "running_total": 0,
+        "recent": [],
+        "history": Value::Null,
+        "details": pairs(vec![
+            ("atr version", i.hub_version.to_string()),
+            ("Where it runs", "the hub's own host, with no worker of this hub".to_string()),
         ]),
     })
 }

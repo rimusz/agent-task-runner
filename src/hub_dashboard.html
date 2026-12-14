@@ -721,6 +721,7 @@ function machine(w, i) {
     '<span class="chev" aria-hidden="true"></span>' +
     '<span class="mline"><span class="name">' + esc(w.name) + "</span>" +
     '<span class="state">' + mark(w.level) + esc(w.word) + "</span>" +
+    (w.roles && w.roles.includes("hub") ? '<span class="ver">' + esc(w.roles_text) + "</span>" : "") +
     (w.version ? '<span class="ver">atr ' + esc(shortVersion(w.version)) + "</span>" : "") +
     warns.map(x => '<span class="badge">' + mark(x.level) + esc(x.text) + "</span>").join("") + "</span>" +
     '<span class="mline2"><span class="doing">' + esc(machineDoing(w)) + "</span>" +
