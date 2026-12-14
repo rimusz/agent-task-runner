@@ -713,6 +713,8 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/suggestions [on\|off\|now\|status]` | Read-only next-step suggestions | Suggestions (with [telegram.suggestions] on) |
 <!-- chat-commands:end -->
 
+`/providers` (the list) ends with the chat assistant's order, for example `Chat: grok > agy > spark`, from `[telegram.assistant] providers` (or its single `provider`; `first available (grok first)` when both are empty). A bot in the hub service starts its answer with the line of the worker that runs the assistant ([hub-and-workers.md](hub-and-workers.md#listings-and-provider-switches-through-the-hub)).
+
 Details (allowed private chats only):
 
 | Command | What it does |

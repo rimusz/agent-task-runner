@@ -92,6 +92,7 @@ use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
 use confirm::{insert_pending, next_id, pending, take_pending};
 pub use format::daily_summary_text;
 pub(crate) use format::daily_summary_text_for;
+pub use format::{chat_providers_line, CHAT_PROVIDERS_PREFIX};
 use format::{
     format_providers, format_repos, format_shadow, format_status, format_usage_card, nav_outgoing,
     parse_status_args, status_messages, status_outgoing, tasks_command_outgoing,
