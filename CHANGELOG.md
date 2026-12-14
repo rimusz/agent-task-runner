@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Telegram and Slack `/providers` ends with the chat assistant's provider order, `Chat: grok > agy > spark` (`[telegram.assistant] providers`, else its single `provider`, else `first available (grok first)`) (#500). A bot in the hub service starts its answer with that line: from the hub's own `[telegram.assistant]`, or with `[hub] assistant_worker` set, `Chat (worker <name>): …` taken from that worker's answer (the turn runs there with its own config), and says so when that worker is not an enabled `[[worker]]` or did not answer. The per-worker blocks are as before plus their own `Chat:` line. LOCKSTEP: none (chat text only).
+- Telegram and Slack `/providers` ends with the chat assistant's provider order, `Chat: grok > agy > spark` (`[telegram.assistant] providers`, else its single `provider`, else `first available (grok first)`) (#500). A bot in the hub service starts its answer with `Chat (worker <name>): …`, taken from the answer of the worker that runs the assistant (`[hub] assistant_worker`, `hub-host`, or the worker the hub picked or would pick; asking saves no pick), since the turn runs there with that worker's own config; it says so when there is no such worker or it did not answer. The per-worker blocks are as before plus their own `Chat:` line. LOCKSTEP: none (chat text only).
 
 ## v0.1.90 (2026-12-13)
 

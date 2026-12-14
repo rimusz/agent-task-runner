@@ -148,7 +148,7 @@ fn everyone(
         .map(|(w, a)| (w, a.map(|got| answer(shared, w, &req, got))))
         .collect();
     if word == "/providers" {
-        outs.push(plain(chat, chat_line(shared, &workers, &answers)));
+        outs.push(plain(chat, chat_line(shared, &answers)));
     }
     if workers.is_empty() {
         outs.push(plain(
@@ -177,56 +177,44 @@ fn everyone(
 }
 
 /// #500: the chat assistant's provider order, the first line of a hub
-/// bot's `/providers`. With `[hub] assistant_worker` set the turn runs on
-/// that worker with its own `[telegram.assistant]`, so the line is the one
-/// from that worker's answer; unset, the hub's own list.
+/// bot's `/providers`. The hub runs no assistant turn: the worker that runs
+/// it ([`super::assistant::choose`]: `[hub] assistant_worker`, else the
+/// hub's pick) uses its own `[telegram.assistant]`, so the line is the last
+/// `Chat:` line of that worker's answer.
 fn chat_line(
     shared: &Shared,
-    workers: &[WorkerEntry],
     answers: &[(&WorkerEntry, std::result::Result<Vec<Outgoing>, String>)],
 ) -> String {
-    let cfg = shared.config.read().unwrap().clone();
-    let want = cfg.hub.assistant_worker.trim();
-    if want.is_empty() {
-        return crate::telegram::chat_providers_line(&cfg);
-    }
+    use super::assistant::Choice;
     let prefix = crate::telegram::CHAT_PROVIDERS_PREFIX;
-    let found = if want.eq_ignore_ascii_case(super::assistant::HUB_HOST) {
-        workers
-            .iter()
-            .find(|w| super::assistant::on_hub_host(&w.status_url))
-    } else {
-        crate::hub_config::find_worker(&cfg.workers, want)
-            .ok()
-            .and_then(|f| workers.iter().find(|w| w.name == f.name))
+    let choice = match super::assistant::choose(shared, &[]) {
+        Ok(c) => c,
+        Err(why) => return format!("{prefix}{why}."),
     };
-    let Some(w) = found else {
-        return format!(
-            "{prefix}[hub] assistant_worker = \"{want}\" is not an enabled [[worker]] on the hub."
-        );
+    let how = match choice {
+        Choice::Set(_) => "[hub] assistant_worker",
+        Choice::Kept(_) | Choice::New { .. } => "the hub's pick",
     };
+    let name = &choice.worker().name;
     let got = answers
         .iter()
-        .find(|(a, _)| a.name == w.name)
+        .find(|(a, _)| &a.name == name)
         .map(|(_, got)| got);
     let line = match got {
         Some(Ok(outs)) => outs
             .iter()
             .flat_map(|o| o.text.lines())
-            .find_map(|l| l.trim().strip_prefix(prefix))
+            .filter_map(|l| l.trim().strip_prefix(prefix))
+            .next_back()
             .map(str::to_string),
         _ => None,
     };
     match (line, got) {
-        (Some(order), _) => format!("Chat (worker {}): {order}", w.name),
+        (Some(order), _) => format!("Chat (worker {name}): {order}"),
         (None, Some(Ok(_))) => format!(
-            "{prefix}runs on worker {} ([hub] assistant_worker), which did not say its order (older atr).",
-            w.name
+            "{prefix}runs on worker {name} ({how}), which did not say its order (older atr)."
         ),
-        (None, _) => format!(
-            "{prefix}runs on worker {} ([hub] assistant_worker), which did not answer.",
-            w.name
-        ),
+        (None, _) => format!("{prefix}runs on worker {name} ({how}), which did not answer."),
     }
 }
 

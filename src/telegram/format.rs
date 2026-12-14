@@ -1444,6 +1444,8 @@ pub(super) fn format_shadow(shared: &Shared) -> String {
 pub(super) fn format_providers(shared: &Shared) -> String {
     let cfg = shared.config.read().unwrap().clone();
     let mut out = String::from("Providers\n");
+    // Config load refuses an empty `[[provider]]` list, so the `Chat:`
+    // line below is always there in practice.
     if cfg.providers.is_empty() {
         out.push_str("(none)\n");
         return sanitize(&out, &[]);
