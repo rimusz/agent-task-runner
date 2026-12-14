@@ -109,6 +109,9 @@ struct Fix {
     samples: Vec<QuotaSample>,
     waiting: Vec<(String, String)>,
     heartbeats: Vec<HubHeartbeat>,
+    hub_host: Option<String>,
+    /// Addresses this test's hub host owns besides loopback.
+    here: Vec<String>,
     hub_version: String,
     paused: bool,
     worker_samples: HashMap<String, Vec<HubWorkerSample>>,
@@ -126,6 +129,8 @@ impl Fix {
             samples: Vec::new(),
             waiting: Vec::new(),
             heartbeats: Vec::new(),
+            hub_host: Some("hub-host".into()),
+            here: Vec::new(),
             hub_version: crate::VERSION.to_string(),
             paused: false,
             worker_samples: HashMap::new(),
@@ -150,6 +155,9 @@ impl Fix {
         self
     }
     fn build(&self) -> Value {
+        let same_host = same_host_workers(&self.cfg.workers, self.hub_host.as_deref(), &|h| {
+            self.here.iter().any(|a| a == h)
+        });
         build(&Input {
             cfg: &self.cfg,
             now: now(),
@@ -159,6 +167,8 @@ impl Fix {
             samples: &self.samples,
             waiting: &self.waiting,
             heartbeats: &self.heartbeats,
+            hub_host: self.hub_host.as_deref(),
+            same_host: &same_host,
             hub_version: &self.hub_version,
             intake_paused: self.paused,
             worker_samples: &self.worker_samples,
@@ -205,6 +215,289 @@ fn card<'a>(v: &'a Value, name: &str) -> &'a Value {
         .iter()
         .find(|w| w["name"] == name)
         .unwrap()
+}
+
+#[test]
+fn every_configured_machine_gets_a_card_from_config_alone() {
+    // The card list is the hub's `[[worker]]` list: a host added to it shows
+    // with its state, version, load, memory and slots, with no code change.
+    // The hub's own host is such an entry (its worker service on loopback).
+    let extra = r#"
+[[worker]]
+name = "hub-host"
+status_url = "http://127.0.0.1:7420/status"
+[[worker]]
+name = "host-z"
+status_url = "http://127.0.0.1:3/status"
+"#;
+    let mut hub_host = status(vec![]);
+    hub_host["version"] = json!("0.1.90");
+    let f = Fix::new(extra)
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5))
+        .snap("hub-host", up(hub_host, 2))
+        .snap("host-z", silent(None));
+    let v = f.build();
+    let names: Vec<&str> = v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 4, "{names:?}");
+    for n in ["mhost", "m1", "hub-host", "host-z"] {
+        assert!(names.contains(&n), "{n} missing from {names:?}");
+    }
+    let h = card(&v, "hub-host");
+    assert_eq!(h["word"], "Up");
+    assert_eq!(h["version"], "0.1.90");
+    assert_eq!(h["cpu"], "42%");
+    assert_eq!(h["memory"], "21.0 of 48 GB free");
+    assert_eq!(h["slots"]["text"], "3 of 3 slots free");
+    // A configured machine that does not answer is a card too, and counts.
+    assert_eq!(card(&v, "host-z")["state"], "down");
+    assert_eq!(
+        v["overall"]["summary"],
+        "3 of 4 machines up · 0 tasks running · 0 waiting · 0 stuck"
+    );
+}
+
+/// Point every `[[worker]]` at its own remote host, as a hub apart from them.
+fn remote_workers(mut f: Fix) -> Fix {
+    for w in &mut f.cfg.workers {
+        w.status_url = format!("https://{}.example.net/status", w.name);
+    }
+    f
+}
+
+#[test]
+fn a_hub_on_a_host_of_its_own_gets_its_own_card() {
+    let f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    let v = f.build();
+    let cards = v["workers"].as_array().unwrap();
+    assert_eq!(cards.len(), 3);
+    let hub = card(&v, "hub-host");
+    assert_eq!(hub["roles"], json!(["hub"]));
+    assert_eq!(hub["roles_text"], "hub");
+    assert_eq!(hub["word"], "Up");
+    assert_eq!(hub["version"], crate::VERSION);
+    // The workers keep their single role, and the hub is not a worker in the
+    // machine counts.
+    assert_eq!(card(&v, "mhost")["roles"], json!(["worker"]));
+    assert_eq!(
+        v["overall"]["summary"],
+        "2 of 2 machines up · 0 tasks running · 0 waiting · 0 stuck"
+    );
+    assert_eq!(v["overall"]["level"], "ok");
+}
+
+fn hub_cards(v: &Value) -> usize {
+    v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["roles"].as_array().unwrap().iter().any(|r| r == "hub"))
+        .count()
+}
+
+fn names_are_unique(v: &Value) -> bool {
+    let names: Vec<&str> = v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    let set: HashSet<&&str> = names.iter().collect();
+    set.len() == names.len()
+}
+
+#[test]
+fn a_worker_on_the_hub_host_shares_one_card_with_the_hub() {
+    // By a loopback status_url, by the host's own full name, by a
+    // non-loopback address of the host, and in-process.
+    for url in [
+        "http://127.0.0.1:7420/status",
+        "http://127.3.4.5:7420/status",
+        "http://localhost:7420/status",
+        "http://[::1]:7420/status",
+        "https://Hub-Host/status",
+        "https://hub-host./status",
+        "http://192.0.2.10:7420/status",
+        "https://alias.example.net/status",
+    ] {
+        let mut f = remote_workers(Fix::new(""))
+            .snap("mhost", up(status(vec![]), 5))
+            .snap("m1", up(status(vec![]), 5));
+        f.here = vec!["192.0.2.10".into(), "alias.example.net".into()];
+        f.cfg.workers[0].status_url = url.into();
+        let v = f.build();
+        assert_eq!(
+            v["workers"].as_array().unwrap().len(),
+            2,
+            "{url}: one card per host"
+        );
+        let c = card(&v, "mhost");
+        assert_eq!(c["roles"], json!(["hub", "worker"]), "{url}");
+        assert_eq!(c["roles_text"], "hub and worker");
+        assert_eq!(card(&v, "m1")["roles"], json!(["worker"]));
+        assert_eq!(hub_cards(&v), 1, "{url}");
+        assert!(
+            v["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["hub_only"].is_null()),
+            "{url}: no hub-only card beside the worker"
+        );
+        assert_eq!(
+            v["overall"]["summary"],
+            "2 of 2 machines up · 0 tasks running · 0 waiting · 0 stuck"
+        );
+    }
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[1].local = true;
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 2);
+    assert_eq!(card(&v, "m1")["roles"], json!(["hub", "worker"]));
+}
+
+#[test]
+fn another_host_with_the_same_first_name_is_not_the_hub_host() {
+    // `hub-host.example.net` is some other machine, not `hub-host`.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].status_url = "https://hub-host.example.net/status".into();
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 3);
+    assert_eq!(card(&v, "mhost")["roles"], json!(["worker"]));
+    assert_eq!(card(&v, "hub-host")["hub_only"], true);
+}
+
+#[test]
+fn the_hub_mark_goes_to_a_worker_that_is_on_and_answering() {
+    // The first worker on the hub host is off, then one that is down: the
+    // mark moves to the one that answers; one card, never a second.
+    let mut f = Fix::new("")
+        .snap("mhost", silent(None))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].enabled = false;
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 2);
+    assert_eq!(card(&v, "m1")["roles"], json!(["hub", "worker"]));
+    assert_eq!(card(&v, "mhost")["roles"], json!(["worker"]));
+
+    let f = Fix::new("")
+        .snap("mhost", silent(Some(900)))
+        .snap("m1", up(status(vec![]), 5));
+    let v = f.build();
+    assert_eq!(card(&v, "m1")["roles"], json!(["hub", "worker"]));
+    assert_eq!(hub_cards(&v), 1);
+
+    // Only a disabled one on the host: it still carries the mark.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].status_url = "http://127.0.0.1:7420/status".into();
+    f.cfg.workers[0].enabled = false;
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 2);
+    assert_eq!(card(&v, "mhost")["roles"], json!(["hub", "worker"]));
+}
+
+#[test]
+fn two_workers_on_the_hub_host_put_the_hub_role_on_one_card() {
+    let f = Fix::new("")
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    let v = f.build();
+    assert_eq!(
+        v["workers"].as_array().unwrap().len(),
+        2,
+        "no hub-only card"
+    );
+    assert_eq!(hub_cards(&v), 1);
+    assert!(v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["hub_only"].is_null()));
+}
+
+#[test]
+fn the_hub_only_card_has_no_heartbeat_and_never_shares_a_name() {
+    let f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    let v = f.build();
+    let hub = card(&v, "hub-host");
+    assert_eq!(hub["hub_only"], true);
+    assert!(hub["heartbeat"].is_null() && hub["status_read"].is_null());
+    assert!(names_are_unique(&v));
+
+    // A remote worker that has the hub host's name: the hub card is renamed.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].name = "hub-host".into();
+    f.snaps.insert("hub-host".into(), up(status(vec![]), 5));
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 3);
+    assert!(names_are_unique(&v));
+    assert_eq!(card(&v, "hub-host (hub)")["hub_only"], true);
+
+    // Even the fallback names are taken: still a name no card has.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].name = "hub-host".into();
+    f.cfg.workers[1].name = "hub-host (hub)".into();
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 3);
+    assert!(names_are_unique(&v));
+
+    // The next free names run on without a gap.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].name = "hub-host".into();
+    f.cfg.workers[1].name = "hub-host (hub)".into();
+    f.cfg.workers.push(f.cfg.workers[0].clone());
+    f.cfg.workers[2].name = "hub-host (hub 2)".into();
+    let v = f.build();
+    assert!(names_are_unique(&v));
+    assert_eq!(card(&v, "hub-host (hub 3)")["hub_only"], true);
+
+    // No host name (the lookup failed): the card is `hub`, never `unknown`.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.hub_host = None;
+    let v = f.build();
+    assert_eq!(card(&v, "hub")["hub_only"], true);
+    assert!(v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["name"] != "unknown"));
+}
+
+#[test]
+fn the_address_check_knows_loopback_and_not_a_documentation_address() {
+    assert!(address_is_here("127.0.0.1"));
+    assert!(address_is_here("::1"));
+    assert!(address_is_here("localhost"));
+    // Binds anywhere, so it must not count as an address of this host.
+    assert!(!address_is_here("0.0.0.0"));
+    assert!(!address_is_here("::"));
+    assert!(!address_is_here("::ffff:0.0.0.0"));
+    assert!(address_is_here("::ffff:127.0.0.1"));
+    // 192.0.2.0/24 is reserved for documentation: never an address of a host.
+    assert!(!address_is_here("192.0.2.77"));
 }
 
 #[test]
@@ -596,7 +889,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     assert_eq!(s.len(), 2, "{s:?}");
     assert_eq!(
         s.iter().find(|r| r["what"] == "app-repo #403").unwrap()["reason"],
-        "needs you: tests edited; approve to continue"
+        "needs a look: tests edited; approve to continue"
     );
     assert_eq!(
         s.iter().find(|r| r["what"] == "app-repo #404").unwrap()["reason"],
@@ -639,7 +932,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
         lines,
         [
             ("1 task failed in the last 24 hours", "failed"),
-            ("1 task asked for you in the last 24 hours", "failed"),
+            ("1 task needed a look in the last 24 hours", "failed"),
         ]
     );
     assert_eq!(
@@ -650,7 +943,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     let stuck_of = |what: &str| s.iter().find(|r| r["what"] == what).unwrap()["stuck"].clone();
     assert_eq!(
         stuck_of("app-repo #403"),
-        "asked for you in the last 24 hours"
+        "needed a look in the last 24 hours"
     );
     assert_eq!(stuck_of("app-repo #404"), "failed in the last 24 hours");
     assert!(f30
@@ -3083,7 +3376,7 @@ fn class_places_read_as_ordinals() {
 }
 
 /// #424: a needs_attention task whose repo has an owner is "sent back to"
-/// that owner: no stuck row, no "asked for you" line, a neutral headline.
+/// that owner: no stuck row, no "needed a look" line, a neutral headline.
 #[test]
 fn needs_attention_sent_back_to_the_repo_owner_is_counted_per_owner() {
     let row = |key: &str, issue: i64, why: &str| {
@@ -3137,7 +3430,7 @@ owner = "app-bot"
 }
 
 /// #424: the hub's `[notify] human_classes` read the worker's
-/// `attention_class`: such a row stays a stuck "needs you". A repo the hub
+/// `attention_class`: such a row stays a stuck "needs a look". A repo the hub
 /// has no owner for uses the worker's `sent_back_to`.
 #[test]
 fn a_human_class_stays_stuck_and_a_worker_owner_is_used_when_the_hub_has_none() {
@@ -3197,7 +3490,10 @@ owner = "app-bot"
         .find(|r| r["what"] == "example-app #1")
         .unwrap();
     assert!(
-        human["reason"].as_str().unwrap().starts_with("needs you"),
+        human["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("needs a look"),
         "{human}"
     );
     assert!(human.get("stuck").is_some(), "{human}");
@@ -3206,7 +3502,10 @@ owner = "app-bot"
         .find(|r| r["what"] == "example-app #3")
         .unwrap();
     assert!(
-        shadow["reason"].as_str().unwrap().starts_with("needs you"),
+        shadow["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("needs a look"),
         "{shadow}"
     );
     assert!(shadow.get("stuck").is_some(), "{shadow}");
@@ -3469,7 +3768,7 @@ fn begin_lets_one_read_of_a_worker_run_at_a_time() {
 /// A task that ended needs_attention is a problem only while it is not
 /// handled: no owner has it and its pull request (or issue) is still open.
 /// One GitHub has merged or closed since stays in the Failed list, with no
-/// stuck badge, no "asked for you" line and no sent-back count. A cancelled
+/// stuck badge, no "needed a look" line and no sent-back count. A cancelled
 /// task is not counted either.
 #[test]
 fn needs_attention_of_a_merged_or_closed_item_does_not_raise_the_headline() {
@@ -3536,7 +3835,7 @@ status_url = "http://127.0.0.1:3/status"
     let overall = &v["overall"];
     assert_eq!(overall["level"], "ok", "{overall}");
     assert_eq!(overall["problems"], json!([]), "{overall}");
-    assert!(!overall.to_string().contains("asked for you"), "{overall}");
+    assert!(!overall.to_string().contains("needed a look"), "{overall}");
     assert_eq!(overall["sent_back"], "sent back to app-bot (1)");
     assert!(
         overall["summary"].as_str().unwrap().contains("0 stuck"),
@@ -3557,10 +3856,10 @@ status_url = "http://127.0.0.1:3/status"
     };
     assert_eq!(
         reason("example-app #1"),
-        "needed you, pull request merged since: passed with nothing delivered: 1 unpushed commit"
+        "needed a look, pull request merged since: passed with nothing delivered: 1 unpushed commit"
     );
     assert!(
-        reason("example-app #2").starts_with("needed you, issue closed since: "),
+        reason("example-app #2").starts_with("needed a look, issue closed since: "),
         "{}",
         reason("example-app #2")
     );
@@ -3586,7 +3885,7 @@ status_url = "http://127.0.0.1:3/status"
             .to_string()
     };
     assert!(
-        why("#1").starts_with("needed you, pull request merged since: "),
+        why("#1").starts_with("needed a look, pull request merged since: "),
         "{recent:?}"
     );
     assert!(
@@ -3595,7 +3894,7 @@ status_url = "http://127.0.0.1:3/status"
     );
     assert_eq!(
         why("#2"),
-        "needed you, issue closed since: passed with nothing delivered: 1 unpushed commit"
+        "needed a look, issue closed since: passed with nothing delivered: 1 unpushed commit"
     );
     // Still open and routed: no "since" suffix.
     assert_eq!(
@@ -3609,7 +3908,7 @@ status_url = "http://127.0.0.1:3/status"
 }
 
 /// The same task while its pull request is open and no owner has it still
-/// asks for the operator, and only then says "asked for you".
+/// asks for the operator, and only then says "needed a look".
 #[test]
 fn an_unrouted_open_needs_attention_still_asks_for_you() {
     let mut t = task(
@@ -3640,7 +3939,7 @@ github = "example/app-repo"
         .iter()
         .map(|p| p["text"].as_str().unwrap())
         .collect();
-    assert_eq!(texts, ["1 task asked for you in the last 24 hours"]);
+    assert_eq!(texts, ["1 task needed a look in the last 24 hours"]);
 }
 
 #[test]
@@ -3734,4 +4033,117 @@ fn a_coding_only_worker_card_says_it_takes_no_proof_lane() {
     assert!(card(&v, "m1")["details"]
         .to_string()
         .contains("Ready to test right now"));
+}
+
+#[test]
+fn a_name_that_resolves_late_is_local_on_the_next_call_and_one_lookup_runs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let memo: &'static HereMemo = Box::leak(Box::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let resolve: Resolver = Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        vec!["127.0.0.1".parse().unwrap()]
+    });
+    let wait = Duration::from_millis(10);
+    // The answer is not there in time: not local yet, and a second call while
+    // the lookup runs starts no second one.
+    assert!(!here_with(memo, "late.example.net", wait, resolve.clone()));
+    assert!(!here_with(memo, "late.example.net", wait, resolve.clone()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The lookup ends by itself and the next call sees its answer.
+    let mut local = false;
+    for _ in 0..100 {
+        if here_with(memo, "late.example.net", wait, resolve.clone()) {
+            local = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(local, "the late answer was never used");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "kept, not looked up again");
+    // A name that is not this host stays not local.
+    let other: Resolver = Arc::new(|_| vec!["192.0.2.9".parse().unwrap()]);
+    assert!(!here_with(
+        memo,
+        "far.example.net",
+        Duration::from_secs(5),
+        other
+    ));
+}
+
+#[test]
+fn a_stale_lookup_cannot_overwrite_a_newer_answer_and_a_failed_one_is_asked_again_soon() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let memo: &'static HereMemo = Box::leak(Box::default());
+    // Plant a lookup started long ago that is given up on, then a newer one.
+    let first_started = Arc::new(AtomicUsize::new(0));
+    let release_first = Arc::new(AtomicUsize::new(0));
+    let (fs, rf) = (first_started.clone(), release_first.clone());
+    let slow_wrong: Resolver = Arc::new(move |_| {
+        fs.store(1, Ordering::SeqCst);
+        while rf.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vec!["192.0.2.9".parse().unwrap()]
+    });
+    assert!(!here_with(
+        memo,
+        "gen.example.net",
+        Duration::from_millis(5),
+        slow_wrong
+    ));
+    while first_started.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Give up on it (as RESOLVE_STUCK would) and start the newer lookup.
+    crate::util::lock_or_recover(memo)
+        .get_mut("gen.example.net")
+        .unwrap()
+        .pending = None;
+    let fresh: Resolver = Arc::new(|_| vec!["127.0.0.1".parse().unwrap()]);
+    assert!(here_with(
+        memo,
+        "gen.example.net",
+        Duration::from_secs(5),
+        fresh
+    ));
+    // The old lookup now ends with a different answer: it changes nothing.
+    release_first.store(1, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    let never: Resolver = Arc::new(|_| panic!("held answer must not be looked up again"));
+    assert!(here_with(
+        memo,
+        "gen.example.net",
+        Duration::from_secs(5),
+        never
+    ));
+
+    // A lookup that gave no address holds only for the short negative time.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let failing: Resolver = Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Vec::new()
+    });
+    assert!(!here_with(
+        memo,
+        "down.example.net",
+        Duration::from_secs(5),
+        failing.clone()
+    ));
+    assert!(!here_with(
+        memo,
+        "down.example.net",
+        Duration::from_secs(5),
+        failing.clone()
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let held = crate::util::lock_or_recover(memo)["down.example.net"]
+        .done
+        .unwrap();
+    assert!(held.ttl < Duration::from_secs(60), "{:?}", held.ttl);
 }

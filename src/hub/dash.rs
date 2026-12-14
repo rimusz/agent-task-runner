@@ -344,6 +344,7 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         .hub_quota_samples_since(&crate::rfc3339::millis(now - TREND_SPAN))
         .unwrap_or_default();
     let heartbeats = shared.db.hub_heartbeats().unwrap_or_default();
+    let same_host = same_host_workers(&cfg.workers, hub_host_name(), &address_is_here);
     let mut worker_samples: HashMap<String, Vec<HubWorkerSample>> = HashMap::new();
     let since = crate::rfc3339::secs(now - jiff::SignedDuration::from_secs(SERIES_HOURS * 3600));
     for x in shared
@@ -381,6 +382,8 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         samples: &samples,
         waiting: &waiting,
         heartbeats: &heartbeats,
+        hub_host: hub_host_name(),
+        same_host: &same_host,
         worker_samples: &worker_samples,
         range,
         gh_ended: &gh_ended,
@@ -420,6 +423,10 @@ pub struct Input<'a> {
     /// Issues the hub could not place: (`owner/repo#N`, reason).
     pub waiting: &'a [(String, String)],
     pub heartbeats: &'a [HubHeartbeat],
+    /// This host's name, to tell which `[[worker]]` runs beside the hub.
+    pub hub_host: Option<&'a str>,
+    /// Names of the `[[worker]]`s on the hub's own host ([`same_host_workers`]).
+    pub same_host: &'a HashSet<String>,
     pub hub_version: &'a str,
     pub intake_paused: bool,
     /// Load/memory samples of the last 24 h, per worker, oldest first.
@@ -856,7 +863,7 @@ fn is_stuck(row: &Value) -> bool {
 /// own line under the headline, in this order: (row reason, one, many with
 /// `{n}`).
 const STUCK_FAILED: &str = "failed in the last 24 hours";
-const STUCK_NEEDS: &str = "asked for you in the last 24 hours";
+const STUCK_NEEDS: &str = "needed a look in the last 24 hours";
 const STUCK_SILENT: &str = "its machine stopped answering";
 const STUCK_CLOSED: &str = "the hub closed it: open too long";
 const STUCK_LINES: [(&str, &str, &str); 4] = [
@@ -867,8 +874,8 @@ const STUCK_LINES: [(&str, &str, &str); 4] = [
     ),
     (
         STUCK_NEEDS,
-        "1 task asked for you in the last 24 hours",
-        "{n} tasks asked for you in the last 24 hours",
+        "1 task needed a look in the last 24 hours",
+        "{n} tasks needed a look in the last 24 hours",
     ),
     (
         STUCK_SILENT,
@@ -939,7 +946,26 @@ pub fn build(i: &Input<'_>) -> Value {
         .serve
         .then(|| crate::shared_config::Published::from_config(i.cfg).version);
 
+    // One worker on the hub's own host carries the hub role on its card (an
+    // enabled one that answers, else an enabled one, else the first); when
+    // none is on that host the hub gets a card of its own below.
+    let carrier: Option<&str> = i
+        .cfg
+        .workers
+        .iter()
+        .filter(|w| i.same_host.contains(&w.name))
+        .min_by_key(|w| {
+            let answers = i.snaps.get(&w.name).is_some_and(|s| s.status.is_some());
+            match (w.enabled, answers) {
+                (true, true) => 0,
+                (true, false) => 1,
+                _ => 2,
+            }
+        })
+        .map(|w| w.name.as_str());
+    let hub_shares_a_card = carrier.is_some();
     for w in &i.cfg.workers {
+        let on_hub_host = carrier == Some(w.name.as_str());
         let snap = i.snaps.get(&w.name).cloned().unwrap_or_default();
         let hb = i.heartbeats.iter().find(|h| h.worker == w.name);
         if let Some(st) = snap.status.as_ref().filter(|_| w.enabled) {
@@ -957,6 +983,7 @@ pub fn build(i: &Input<'_>) -> Value {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
             lists_version.as_deref(),
+            on_hub_host,
             &mut problems,
         );
         match card.get("state").and_then(Value::as_str) {
@@ -1112,6 +1139,9 @@ pub fn build(i: &Input<'_>) -> Value {
             })
         })
         .collect();
+    // The hub on a host of its own: the hub answered this request, so its card
+    // is up. It is not a worker, so it is not in the machine counts.
+    let hub_card = (!hub_shares_a_card).then(|| hub_only_card(i));
     json!({
         "ok": true,
         "refresh_s": REFRESH.as_secs(),
@@ -1146,7 +1176,7 @@ pub fn build(i: &Input<'_>) -> Value {
                 })
                 .collect::<Vec<_>>(),
         ),
-        "workers": cards,
+        "workers": hub_card.into_iter().chain(cards).collect::<Vec<_>>(),
         "tasks": {
             "running": cap(groups.running),
             "waiting": cap(groups.waiting),
@@ -1185,6 +1215,7 @@ fn worker_card(
     active: &[HubLane],
     samples: &[HubWorkerSample],
     lists_version: Option<&str>,
+    hub_here: bool,
     problems: &mut Vec<Problem>,
 ) -> Value {
     let hm = w.zone_hm(when.now, when.tz);
@@ -1449,6 +1480,8 @@ fn worker_card(
     let slow = st.and_then(|_| slow_hint(snap, when));
     json!({
         "name": w.name,
+        "roles": if hub_here { json!(["hub", "worker"]) } else { json!(["worker"]) },
+        "roles_text": if hub_here { "hub and worker" } else { "worker" },
         "state": state,
         "word": word,
         "level": level,
@@ -1489,7 +1522,12 @@ fn worker_card(
         },
         "details": pairs(vec![
             ("atr version", version),
-            ("Where it runs", if w.local { "in the hub's own process".into() } else { "its own service".to_string() }),
+            ("Where it runs", match (w.local, hub_here, i.same_host.contains(&w.name)) {
+                (true, _, _) => "in the hub's own process".to_string(),
+                (false, true, _) => "its own service, on the hub's host (this card is both roles)".to_string(),
+                (false, false, true) => "its own service, on the hub's host".to_string(),
+                (false, false, false) => "its own service".to_string(),
+            }),
             ("Label the hub writes", w.label.clone()),
             ("Can test", caps),
             ("Ready to test right now", live_caps),
@@ -1497,6 +1535,208 @@ fn worker_card(
             ("GitHub sign-in", st.and_then(|v| v.pointer("/github_auth/level")).and_then(Value::as_str).unwrap_or("").to_string()),
             ("Shared lists", lists_detail),
             ("Why the last check failed", snap.error.clone()),
+        ]),
+    })
+}
+
+/// The host part of a `status_url`, lower case, no brackets or port.
+fn url_host(url: &str) -> String {
+    let url = url.trim();
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    let host = if let Some(v6) = auth.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        auth.split(':').next().unwrap_or("")
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The names of the `[[worker]]`s that run on the hub's own host: the
+/// in-process worker, one reached by `localhost` or a loopback address, one
+/// whose `status_url` names the hub's host in full (not by its first label
+/// only), and one whose address `here` says belongs to this host (a
+/// non-loopback address of it, by number or by name).
+pub(crate) fn same_host_workers(
+    workers: &[WorkerEntry],
+    hub_host: Option<&str>,
+    here: &dyn Fn(&str) -> bool,
+) -> HashSet<String> {
+    let mine = hub_host.map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase());
+    workers
+        .iter()
+        .filter(|w| {
+            if w.local {
+                return true;
+            }
+            let host = url_host(&w.status_url);
+            host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|a| a.is_loopback())
+                || mine.as_deref().is_some_and(|m| !m.is_empty() && m == host)
+                || (!host.is_empty() && here(&host))
+        })
+        .map(|w| w.name.clone())
+        .collect()
+}
+
+/// Whether `host` (an address or a name) is an address of this machine: a
+/// loopback address, or one a socket can bind here. A name is resolved on a
+/// thread of its own that records its answer for [`HERE_TTL`] when it ends, so
+/// a slow resolver costs the page at most [`RESOLVE_LIMIT`] once, never starts
+/// a second lookup of the same name while one runs, and a late answer is used
+/// by the next call.
+pub(crate) fn address_is_here(host: &str) -> bool {
+    static MEMO: std::sync::LazyLock<HereMemo> = std::sync::LazyLock::new(Default::default);
+    here_with(
+        &MEMO,
+        host,
+        RESOLVE_LIMIT,
+        std::sync::Arc::new(|name: &str| -> Vec<std::net::IpAddr> {
+            use std::net::ToSocketAddrs;
+            (name, 0u16)
+                .to_socket_addrs()
+                .map(|it| it.map(|sa| sa.ip()).collect())
+                .unwrap_or_default()
+        }),
+    )
+}
+
+#[derive(Default, Clone)]
+struct HereEntry {
+    /// The last finished answer and when it ended.
+    done: Option<HereAnswer>,
+    /// A lookup is running since then.
+    pending: Option<std::time::Instant>,
+    /// Counts the lookups started for this name; only the newest one may
+    /// record its answer or end `pending`.
+    generation: u64,
+}
+
+/// When an answer ended, what it said and how long it holds.
+#[derive(Clone, Copy)]
+struct HereAnswer {
+    at: std::time::Instant,
+    here: bool,
+    ttl: Duration,
+}
+
+/// Name -> the addresses it resolves to.
+type Resolver = std::sync::Arc<dyn Fn(&str) -> Vec<std::net::IpAddr> + Send + Sync>;
+
+type HereMemo = std::sync::Mutex<std::collections::HashMap<String, HereEntry>>;
+
+fn ip_is_here(a: std::net::IpAddr) -> bool {
+    let a = a.to_canonical();
+    // The unspecified address binds anywhere: it is nobody's address.
+    !a.is_unspecified() && (a.is_loopback() || std::net::UdpSocket::bind((a, 0)).is_ok())
+}
+
+fn here_with(memo: &'static HereMemo, host: &str, wait: Duration, resolve: Resolver) -> bool {
+    use std::time::Instant;
+    if let Ok(a) = host.parse::<std::net::IpAddr>() {
+        return ip_is_here(a);
+    }
+    let (stale, generation) = {
+        let mut m = crate::util::lock_or_recover(memo);
+        let e = m.entry(host.to_string()).or_default();
+        if let Some(d) = e.done.filter(|d| d.at.elapsed() < d.ttl) {
+            return d.here;
+        }
+        let stale = e.done.is_some_and(|d| d.here);
+        if e.pending.is_some_and(|t| t.elapsed() < RESOLVE_STUCK) {
+            // One lookup of a name at a time; its answer lands in the memo.
+            return stale;
+        }
+        e.pending = Some(Instant::now());
+        e.generation += 1;
+        (stale, e.generation)
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    std::thread::spawn(move || {
+        let ips = resolve(&name);
+        // A name that gave no address (an error) is asked again soon, so a
+        // brief failure does not hide a co-located worker for long.
+        let ttl = if ips.is_empty() {
+            HERE_NEGATIVE_TTL
+        } else {
+            HERE_TTL
+        };
+        let v = ips.into_iter().any(ip_is_here);
+        if let Some(e) = crate::util::lock_or_recover(memo).get_mut(&name) {
+            // A lookup that was given up on must not undo a newer one.
+            if e.generation == generation {
+                e.done = Some(HereAnswer {
+                    at: Instant::now(),
+                    here: v,
+                    ttl,
+                });
+                e.pending = None;
+            }
+        }
+        let _ = tx.send(v);
+    });
+    rx.recv_timeout(wait).unwrap_or(stale)
+}
+
+const HERE_TTL: Duration = Duration::from_secs(300);
+/// How long a lookup that gave no address holds.
+const HERE_NEGATIVE_TTL: Duration = Duration::from_secs(15);
+/// The longest a page waits for one name to resolve.
+const RESOLVE_LIMIT: Duration = Duration::from_secs(1);
+/// A lookup that has not ended after this long is taken for lost and may be
+/// started again.
+const RESOLVE_STUCK: Duration = Duration::from_secs(60);
+
+/// This host's name, looked up once. `None` when `hostname` fails or says
+/// nothing: nothing is then matched by name and the card is just `hub`.
+pub(crate) fn hub_host_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(crate::selfheal::hostname_opt).as_deref()
+}
+
+/// The card of a hub that runs on a host with no worker of this hub.
+fn hub_only_card(i: &Input<'_>) -> Value {
+    // Never the name of a worker card: the page keys open cards by name.
+    let taken = |n: &str| i.cfg.workers.iter().any(|w| w.name == n);
+    let base = i
+        .hub_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("hub");
+    // `base`, `base (hub)`, `base (hub 2)`, `base (hub 3)`, …: the first free.
+    let name = (0usize..)
+        .map(|n| match n {
+            0 => base.to_string(),
+            1 => format!("{base} (hub)"),
+            n => format!("{base} (hub {n})"),
+        })
+        .find(|c| !taken(c))
+        .unwrap_or_default();
+    json!({
+        "name": name,
+        "hub_only": true,
+        "roles": ["hub"],
+        "roles_text": "hub",
+        "state": "up",
+        "word": "Up",
+        "level": "ok",
+        "note": "runs the hub",
+        "version": i.hub_version,
+        "version_label": format!("atr {}", i.hub_version),
+        "version_behind": false,
+        "version_ahead": false,
+        "drain": false,
+        "running": [],
+        "running_total": 0,
+        "recent": [],
+        "history": Value::Null,
+        "details": pairs(vec![
+            ("atr version", i.hub_version.to_string()),
+            ("Where it runs", "the hub's own host, with no worker of this hub".to_string()),
         ]),
     })
 }
@@ -1983,8 +2223,8 @@ fn worker_recent_rows(i: &Input<'_>, when: &When<'_>, st: &Value) -> Vec<Value> 
                     let ended = ended_since(i, t);
                     let lead = match (sent_back_owner(cfg, t), &ended) {
                         (Some(o), _) => Some(format!("sent back to {o}")),
-                        (None, Some(_)) => Some("needed you".to_string()),
-                        (None, None) if w.is_empty() => Some("needs you".to_string()),
+                        (None, Some(_)) => Some("needed a look".to_string()),
+                        (None, None) if w.is_empty() => Some("needs a look".to_string()),
                         (None, None) => None,
                     };
                     let lead = match (lead, ended) {
@@ -2191,8 +2431,8 @@ fn worker_rows(
                     let lead = if status == "needs_attention" {
                         let lead = match sent_back_owner(i.cfg, t) {
                             Some(o) => format!("sent back to {o}"),
-                            None if ended.is_some() => "needed you".to_string(),
-                            None => "needs you".to_string(),
+                            None if ended.is_some() => "needed a look".to_string(),
+                            None => "needs a look".to_string(),
                         };
                         match &ended {
                             Some(e) => format!("{lead}, {e}"),

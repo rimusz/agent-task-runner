@@ -652,7 +652,7 @@ fn age_attention_note(r: &Rig, n: i64, mins: i64) {
 }
 
 /// A needs_attention answer is kept as long as the Failed tab reaches back
-/// (30 days), so an older merged row there does not read "needs you" again;
+/// (30 days), so an older merged row there does not read "needs a look" again;
 /// past that it is pruned. No task asks GitHub here, so the poll only prunes.
 #[test]
 fn needs_attention_answers_are_kept_as_long_as_the_failed_tab_reaches_back() {

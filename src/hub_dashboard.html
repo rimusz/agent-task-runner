@@ -651,8 +651,8 @@ function machineBody(w) {
     (w.slow ? '<div class="note">' + esc(w.slow) + "</div>" : "") +
     '<dl class="facts">' +
     "<dt>atr</dt><dd>" + esc(versionText(w)) + "</dd>" +
-    "<dt>Heartbeat</dt><dd>" + heartbeatHtml(w) + "</dd>" +
-    "<dt>/status read</dt><dd>" + readHtml + "</dd>" +
+    (w.hub_only ? "" : "<dt>Heartbeat</dt><dd>" + heartbeatHtml(w) + "</dd>" +
+      "<dt>/status read</dt><dd>" + readHtml + "</dd>") +
     (w.capabilities ? "<dt>Can test</dt><dd>" + esc(w.capabilities) + "</dd>" : "") +
     (w.disk ? "<dt>Disk</dt><dd>" + esc(w.disk) + "</dd>" : "") +
     (w.lists ? "<dt>Shared lists</dt><dd>" + esc(w.lists.text) + "</dd>" : "") +
@@ -707,7 +707,8 @@ function machineBody(w) {
     : '<div class="muted small">Nothing finished recently.</div>';
   const work = "<div>" + (run.length ? '<div class="col-title">Now</div>' + nowHtml : "") +
     '<div class="col-title">Recent</div>' + recentHtml + "</div>";
-  return ident + cap + work;
+  // The hub-only card has no capacity numbers or tasks to show.
+  return w.hub_only ? ident : ident + cap + work;
 }
 
 function machine(w, i) {
@@ -721,6 +722,7 @@ function machine(w, i) {
     '<span class="chev" aria-hidden="true"></span>' +
     '<span class="mline"><span class="name">' + esc(w.name) + "</span>" +
     '<span class="state">' + mark(w.level) + esc(w.word) + "</span>" +
+    (w.roles && w.roles.includes("hub") ? '<span class="ver">' + esc(w.roles_text) + "</span>" : "") +
     (w.version ? '<span class="ver">atr ' + esc(shortVersion(w.version)) + "</span>" : "") +
     warns.map(x => '<span class="badge">' + mark(x.level) + esc(x.text) + "</span>").join("") + "</span>" +
     '<span class="mline2"><span class="doing">' + esc(machineDoing(w)) + "</span>" +
@@ -1315,7 +1317,9 @@ function paint(d) {
     .concat(((d.history || {}).providers || []).map(p => p.name));
   if (provNames.length) openProviders = keepKnown(openProviders, provNames, "atr-hub-open-providers");
   // The count only: how many are up is in the headline already.
-  $("machines-count").textContent = workers.length ? String(workers.length) : "";
+  // The hub-only card is not a worker: the count is the machines the headline counts.
+  const machineCount = workers.filter(w => !w.hub_only).length;
+  $("machines-count").textContent = machineCount ? String(machineCount) : "";
   keepFocus(() => setHtml($("machines"), workers.map(machine).join("") ||
     '<section class="card empty-card">No machines yet. Add one with <code>atr worker add</code>.</section>'));
   lastData = d;
