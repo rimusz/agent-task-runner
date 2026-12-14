@@ -188,6 +188,34 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     }
+    // Host preflight (#504): a proof lane on a repo with
+    // `[proof.repo.<name>] preflight = true` does not start on a host that
+    // lacks its simulator or emulator, env file or Dev Client.
+    let proof_settings = cfg.proof_repo_for(&repo.display().to_string());
+    let mut preflight_build: Option<String> = None;
+    if let Some(settings) = proof_settings.as_ref().filter(|s| {
+        s.preflight
+            && !assistant
+            && !task.shadow
+            && !cfg.dry_run
+            && crate::slots::is_proof_lane(&cfg, &task)
+    }) {
+        let plan =
+            crate::proof_preflight::plan(settings, crate::proof_preflight::lane_for(&task), &repo);
+        let checked = tokio::task::spawn_blocking(move || {
+            crate::proof_preflight::run(&crate::proof_preflight::HostProbe, &plan)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("preflight task: {e}"))?;
+        match checked {
+            Ok(build) => preflight_build = build,
+            Err(failure) => {
+                let why = failure.reason(&key, &crate::telegram::alert::short_hostname());
+                preflight_failed(&shared, &cfg, &key, &task, &why)?;
+                return Ok(());
+            }
+        }
+    }
     // `atr add --branch` (#302): the tree starts at the tip of that branch
     // on origin, and a branch that is gone fails the task here.
     // A dry run leaves the named branch alone (no fetch, no ref moved).
@@ -754,6 +782,58 @@ pub(super) async fn run_claimed_with_proof_timings(
     let has_slot = provider.kind == "codex" || !provider.system_prompt_flag.is_empty();
     // #310: a proof/test lane runs under a standing approval. Its first
     // prompt says so, and so does a resumed turn that brings a comment.
+    // Credit carry-over (#504): what earlier runs on this head and Dev
+    // Client build already passed, and the file this run reports to.
+    let run_credit = match proof_settings.as_ref().filter(|s| {
+        s.carry_over
+            && !assistant
+            && !task.shadow
+            && !cfg.dry_run
+            && crate::proof_scope::is_scoped(&task)
+    }) {
+        None => None,
+        Some(settings) => {
+            let lane = crate::proof_preflight::lane_for(&task);
+            let build = match (preflight_build.clone(), settings.dev_client_for(lane)) {
+                (Some(b), _) => Some(b),
+                (None, Some(id)) => {
+                    let id = id.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        crate::proof_preflight::build(&crate::proof_preflight::HostProbe, lane, &id)
+                    })
+                    .await
+                    .unwrap_or(None)
+                }
+                (None, None) => None,
+            };
+            let head = crate::hub::proof_lane_sha_token(&key)
+                .and_then(|t| worktree::resolve_commit(&wt, t))
+                .or_else(|| worktree::proof_start(&wt, &key))
+                .or_else(|| pr_head.clone())
+                .or_else(|| worktree::resolve_commit(&wt, "HEAD"));
+            let repo_str = repo.display().to_string();
+            let repo_id = crate::proof_scope::github_slug(&cfg, &repo_str)
+                .unwrap_or_else(|| crate::proof_scope::repo_basename(&repo_str));
+            let scope = crate::proof_scope::load_scope(
+                task.repo.as_deref(),
+                cfg.proof.scope_file.as_deref(),
+            );
+            crate::proof_credit::begin(
+                &shared.db,
+                crate::proof_credit::BeginIn {
+                    task_key: &key,
+                    repo_id: &repo_id,
+                    lane,
+                    head: head.as_deref(),
+                    build: build.as_deref(),
+                    files_dir: &files_dir,
+                    rule: crate::proof_scope::LoopRule::new(&cfg.proof, &scope),
+                    suite: scope.suite.clone(),
+                    resume: resume_delta,
+                },
+            )
+        }
+    };
     let preauth = (!assistant && crate::slots::is_proof_lane(&cfg, &task)).then(|| {
         let app = cfg.is_app_checkout(&repo.display().to_string())
             || entry.as_ref().is_some_and(|e| {
@@ -807,7 +887,15 @@ pub(super) async fn run_claimed_with_proof_timings(
             rendered =
                 crate::task::insert_before_messages(&rendered, crate::task::check_only_note());
         }
-        if let Some(block) = crate::proof_scope::injection_for_task(&cfg, &task) {
+        if let Some(block) = crate::proof_scope::injection_for_task(
+            &cfg,
+            &task,
+            run_credit.as_ref().and_then(|c| c.fixed_loops()),
+        ) {
+            rendered = crate::task::insert_before_messages(&rendered, &block);
+        }
+        if let Some(rc) = &run_credit {
+            let block = crate::proof_credit::prompt_block(&rc.file, rc.carried.as_ref());
             rendered = crate::task::insert_before_messages(&rendered, &block);
         }
         if let Some(note) = &preauth {
@@ -1013,6 +1101,24 @@ pub(super) async fn run_claimed_with_proof_timings(
     .await;
     crate::simidle::lane_end(&shared, sim_lane).await;
     crate::emuidle::lane_end(&shared, emu_lane).await;
+    if let Some(rc) = run_credit {
+        // Whatever the outcome: a stalled or failed run keeps what passed.
+        let lane = crate::proof_preflight::lane_for(&task);
+        let id = proof_settings
+            .as_ref()
+            .and_then(|s| s.dev_client_for(lane))
+            .unwrap_or_default()
+            .to_string();
+        let (s2, k2) = (shared.clone(), key.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            let build_now =
+                crate::proof_preflight::build(&crate::proof_preflight::HostProbe, lane, &id);
+            let passed = crate::lane_verdict::parse(&crate::output::last_text(&s2, &k2))
+                .is_some_and(|(v, _)| v == crate::lane_verdict::Verdict::Pass);
+            crate::proof_credit::finish(&s2.db, &rc, &k2, run_id, build_now.as_deref(), passed);
+        })
+        .await;
+    }
 
     if shared.db.run_outcome(run_id)?.as_deref() == Some("restarted") {
         // `atr serve` is stopping. It ended this run and queued the task
@@ -2071,6 +2177,24 @@ fn claim_named_branch(
             "branch `{branch}` is checked out at {at}{whose}; atr does not take a branch from another tree"
         );
     }
+    Ok(())
+}
+
+/// A proof lane whose host preflight failed (#504): not started, back to
+/// the operator with the reason.
+fn preflight_failed(
+    shared: &Arc<Shared>,
+    cfg: &Config,
+    key: &str,
+    task: &crate::db::Task,
+    why: &str,
+) -> Result<()> {
+    tracing::warn!(task = %key, "{why}");
+    shared.db.set_task_result(key, why, "", None)?;
+    shared.db.set_status(key, "needs_attention")?;
+    let _ = shared.db.release_pool_slots(key);
+    crate::runnerlock::release_for_task(cfg, key);
+    notify_run(shared, cfg, notify::Event::NeedsAttention, why, task);
     Ok(())
 }
 

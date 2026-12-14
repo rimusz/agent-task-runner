@@ -502,6 +502,55 @@ fn proof_app_check(checks: &mut Vec<Check>, cfg: &Config) {
     }
 }
 
+/// `[proof.repo.<name>]` tables (#504): a table for a repo outside
+/// `app_repos` loses its scope keys, and carry-over needs a Dev Client id to
+/// tell builds apart. Nothing when there is no table.
+fn proof_repo_check(checks: &mut Vec<Check>, cfg: &Config) {
+    if cfg.proof.repos.is_empty() {
+        return;
+    }
+    let mut problems = Vec::new();
+    for r in &cfg.proof.repos {
+        let scoped = r.carry_over || !r.config_only_globs.is_empty();
+        if scoped && !cfg.proof.is_app_repo(&r.name) {
+            problems.push(format!(
+                "[proof.repo.{}] is not in [proof] app_repos: config_only_* and carry_over do nothing there",
+                r.name
+            ));
+        }
+        if r.carry_over && r.ios_bundle_id.is_empty() && r.android_package.is_empty() {
+            problems.push(format!(
+                "[proof.repo.{}] carry_over needs ios_bundle_id or android_package to tell Dev Client builds apart",
+                r.name
+            ));
+        }
+        if r.config_only_globs.is_empty() != r.config_only_loop_flows.is_empty() {
+            problems.push(format!(
+                "[proof.repo.{}] config_only_globs and config_only_loop_flows work only together",
+                r.name
+            ));
+        }
+    }
+    let names: Vec<&str> = cfg.proof.repos.iter().map(|r| r.name.as_str()).collect();
+    if problems.is_empty() {
+        push(
+            checks,
+            "proof repos",
+            Status::Ok,
+            format!("proof lane settings for {}", names.join(",")),
+            None,
+        );
+    } else {
+        push(
+            checks,
+            "proof repos",
+            Status::Warn,
+            problems.join("; "),
+            Some("see docs/CONFIG.md, [proof.repo.<name>]".into()),
+        );
+    }
+}
+
 /// GitHub tasks whose labels say coding but whose stored output is `reply`
 /// (#301): created before #299, when a comment follow-up reset the output.
 fn coding_output_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -796,6 +845,7 @@ pub async fn run_with_listen(
     held_slots_check(&mut checks, cfg);
     coding_output_check(&mut checks, cfg);
     proof_app_check(&mut checks, cfg);
+    proof_repo_check(&mut checks, cfg);
     {
         // Counts files under worktree_root at most once a day: off the
         // async threads.
@@ -3580,6 +3630,34 @@ fn telegram_digest_check(checks: &mut Vec<Check>, cfg: &Config, last_sent: Optio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof_repo_check_names_tables_that_cannot_work() {
+        let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
+        let mut checks = Vec::new();
+        super::proof_repo_check(
+            &mut checks,
+            &crate::config::parse_config_toml(base).unwrap(),
+        );
+        assert!(checks.is_empty());
+        let good = crate::config::parse_config_toml(&format!(
+            "{base}[proof]\napp_repos = [\"app-repo\"]\n[proof.repo.app-repo]\ncarry_over = true\nios_bundle_id = \"com.example.app\"\n"
+        ))
+        .unwrap();
+        super::proof_repo_check(&mut checks, &good);
+        assert_eq!(checks[0].status, super::Status::Ok);
+        let bad = crate::config::parse_config_toml(&format!(
+            "{base}[proof.repo.other]\ncarry_over = true\nconfig_only_globs = [\"a\"]\n"
+        ))
+        .unwrap();
+        let mut checks = Vec::new();
+        super::proof_repo_check(&mut checks, &bad);
+        assert_eq!(checks[0].status, super::Status::Warn);
+        let d = &checks[0].detail;
+        assert!(d.contains("not in [proof] app_repos"), "{d}");
+        assert!(d.contains("needs ios_bundle_id or android_package"), "{d}");
+        assert!(d.contains("work only together"), "{d}");
+    }
+
     #[test]
     fn proof_app_check_warns_only_when_proof_lanes_have_no_app_repo() {
         let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";

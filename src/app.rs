@@ -1033,8 +1033,14 @@ impl Shared {
                 // passes a proof lane only on `PASS`.
                 if crate::slots::is_proof_lane(&cfg, t) {
                     let found = crate::lane_verdict::parse(&t.result_text);
+                    // #504: flow runs carried over from an earlier run.
+                    let credit =
+                        crate::proof_credit::used(&self.db, &t.key).filter(|u| u.count > 0);
                     val["verdict"] = json!(found.as_ref().map(|(v, _)| v.as_str()));
-                    val["verdict_line"] = json!(found.map(|(_, line)| line));
+                    val["verdict_line"] = json!(found.map(|(_, line)| {
+                        crate::proof_credit::verdict_line_with(&line, credit.as_ref())
+                    }));
+                    val["proof_credit"] = json!(credit.map(|u| u.note()));
                 }
             }
             if let Some(v) = verdicts.get(&t.key) {

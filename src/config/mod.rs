@@ -64,11 +64,11 @@ use raw::{
 pub use raw::{
     RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
     RawLabelPolicy, RawLessons, RawLog, RawMcp, RawNotify, RawPlanner, RawPlannerIn, RawPlugin,
-    RawPreset, RawProof, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry, RawReview,
-    RawScratch, RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts, RawSource,
-    RawSwarmAwareness, RawTelegram, RawTelegramAgent, RawTelegramAgentMemory, RawTelegramAssistant,
-    RawTelegramDeny, RawTincan, RawTui, RawUi, RawUpdate, RawUpgrade, RawVerify, RawVerifyRepo,
-    RawWorktree,
+    RawPreset, RawProof, RawProofRepo, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry,
+    RawReview, RawScratch, RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts,
+    RawSource, RawSwarmAwareness, RawTelegram, RawTelegramAgent, RawTelegramAgentMemory,
+    RawTelegramAssistant, RawTelegramDeny, RawTincan, RawTui, RawUi, RawUpdate, RawUpgrade,
+    RawVerify, RawVerifyRepo, RawWorktree,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -1299,6 +1299,41 @@ pub struct ProofConfig {
     /// Idle minutes before atr stops the Android emulators it started
     /// (`crate::emuidle`). `0` = never.
     pub emulator_idle_shutdown_minutes: u64,
+    /// Loops when one loop is quick; `0` = the scope file's `loop_count`.
+    pub loop_count_fast: u32,
+    /// Loops when one loop takes longer than `loop_minutes_threshold`.
+    pub loop_count_slow: u32,
+    /// `0` = the loop count does not depend on the loop's cost.
+    pub loop_minutes_threshold: u32,
+    /// `[proof.repo.<name>]`, the name lower-case.
+    pub repos: Vec<ProofRepo>,
+}
+
+/// `[proof.repo.<name>]`: one app repo's proof lane settings
+/// (`crate::proof_scope`, `crate::proof_credit`, `crate::proof_preflight`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProofRepo {
+    /// Lower-case repo name (last path or slug part).
+    pub name: String,
+    pub config_only_globs: Vec<String>,
+    pub config_only_loop_flows: Vec<String>,
+    pub carry_over: bool,
+    pub preflight: bool,
+    /// Trimmed and `~`-expanded; empty = no env file check.
+    pub env_file: String,
+    pub ios_bundle_id: String,
+    pub android_package: String,
+}
+
+impl ProofRepo {
+    /// The Dev Client id for `lane` (`ios` / `android`); `None` when unset.
+    pub fn dev_client_for(&self, lane: &str) -> Option<&str> {
+        let id = match lane {
+            "android" => self.android_package.as_str(),
+            _ => self.ios_bundle_id.as_str(),
+        };
+        Some(id).filter(|s| !s.is_empty())
+    }
 }
 
 impl ProofConfig {
@@ -1307,12 +1342,51 @@ impl ProofConfig {
         let name = crate::proof_scope::repo_basename(repo);
         !name.is_empty() && self.app_repos.iter().any(|r| r.eq_ignore_ascii_case(&name))
     }
+
+    /// The `[proof.repo.<name>]` table for `repo` (a path, a GitHub slug or
+    /// a name), matched like `app_repos`.
+    pub fn repo_settings(&self, repo: &str) -> Option<&ProofRepo> {
+        let name = crate::proof_scope::repo_basename(repo);
+        if name.is_empty() {
+            return None;
+        }
+        self.repos
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(&name))
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ChecklistConfig {
     pub enabled: bool,
     pub max_bytes: usize,
+}
+
+fn proof_repos(raw: &BTreeMap<String, raw::RawProofRepo>) -> Vec<ProofRepo> {
+    fn list(v: &[String]) -> Vec<String> {
+        v.iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+    raw.iter()
+        .filter_map(|(name, r)| {
+            let name = crate::proof_scope::repo_basename(name).to_ascii_lowercase();
+            (!name.is_empty()).then(|| ProofRepo {
+                name,
+                config_only_globs: list(&r.config_only_globs),
+                config_only_loop_flows: list(&r.config_only_loop_flows),
+                carry_over: r.carry_over,
+                preflight: r.preflight,
+                env_file: Some(r.env_file.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| expand_path(s).display().to_string())
+                    .unwrap_or_default(),
+                ios_bundle_id: r.ios_bundle_id.trim().to_string(),
+                android_package: r.android_package.trim().to_string(),
+            })
+        })
+        .collect()
 }
 
 pub fn expand_path(p: &str) -> PathBuf {
@@ -1927,6 +2001,10 @@ impl Config {
                     .map(expand_path),
                 simulator_idle_shutdown_minutes: raw.proof.simulator_idle_shutdown_minutes,
                 emulator_idle_shutdown_minutes: raw.proof.emulator_idle_shutdown_minutes,
+                loop_count_fast: raw.proof.loop_count_fast,
+                loop_count_slow: raw.proof.loop_count_slow,
+                loop_minutes_threshold: raw.proof.loop_minutes_threshold,
+                repos: proof_repos(&raw.proof.repo),
             },
             scratch: ScratchConfig {
                 drop: raw.scratch.drop,

@@ -315,7 +315,7 @@ A proof run (MCP/HTTP `check_only`) tells the **worker** not to edit files. No f
 
 An app proof lane is a task whose repo is in `[proof] app_repos` and whose labels include `proof` and/or `atr:test` (or `[hub] proof_class_label` when set). `atr:code` (or `[hub] coding_class_label`) is not a proof lane, even if `proof` is also present. A `proof` label on any other repo is only the existing `[labels.proof]` timeout class. It does not start this scope.
 
-On a proof lane atr runs one full pass of the Dev Client suite, then 5 loops (`DEFAULT_LOOP_COUNT`) of only the flows the pull request touches. 5/5 is PASS. 1–4/5 is FLAKY (not PASS). 0/5 is FAIL. Untouched flows must pass the single full pass. The suite length comes from `config/proof-scope.toml` (not a hardcoded 8).
+On a proof lane atr runs one full pass of the Dev Client suite, then loops of only the flows the pull request touches: 5 when one loop takes 10 minutes or less, else 3 (`[proof] loop_count_fast`, `loop_count_slow`, `loop_minutes_threshold`; threshold 0 = always the fast count). N/N is PASS. Fewer passes but not 0 is FLAKY (not PASS). 0/N is FAIL. Per app repo, `[proof.repo.<name>]` can loop only a smoke subset for a config-only diff (`config_only_globs`, `config_only_loop_flows`), carry passed flow runs over to a retry on the same head and Dev Client build (`carry_over`), and check the host before the lane starts (`preflight`: simulator or emulator, `env_file`, Dev Client; a failure is `PREFLIGHT FAILED <key> on <host>: …` in needs_attention). All off by default; docs/CONFIG.md. Untouched flows must pass the single full pass. The suite length comes from `config/proof-scope.toml` (not a hardcoded 8).
 
 Precedence:
 
