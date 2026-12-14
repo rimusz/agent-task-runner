@@ -1522,7 +1522,7 @@ fn worker_card(
         },
         "details": pairs(vec![
             ("atr version", version),
-            ("Where it runs", match (w.local, hub_here) {
+            ("Where it runs", match (w.local, hub_here || i.same_host.contains(&w.name)) {
                 (true, _) => "in the hub's own process".to_string(),
                 (false, true) => "its own service, on the hub's host (this card is both roles)".to_string(),
                 (false, false) => "its own service".to_string(),
@@ -1595,8 +1595,9 @@ pub(crate) fn address_is_here(host: &str) -> bool {
         }
     }
     // The unspecified address binds anywhere: it is nobody's address.
-    let local =
-        |a: IpAddr| !a.is_unspecified() && (a.is_loopback() || UdpSocket::bind((a, 0)).is_ok());
+    let local = |a: IpAddr| {
+        !a.to_canonical().is_unspecified() && (a.is_loopback() || UdpSocket::bind((a, 0)).is_ok())
+    };
     let v = match host.parse::<IpAddr>() {
         Ok(a) => local(a),
         Err(_) => {
@@ -1611,8 +1612,17 @@ pub(crate) fn address_is_here(host: &str) -> bool {
                     .unwrap_or_default();
                 let _ = tx.send(ips);
             });
-            rx.recv_timeout(RESOLVE_LIMIT)
-                .is_ok_and(|ips| ips.into_iter().any(local))
+            match rx.recv_timeout(RESOLVE_LIMIT) {
+                Ok(ips) => ips.into_iter().any(local),
+                Err(_) => {
+                    // No answer in time: not local for now, asked again soon.
+                    let soon = std::time::Instant::now()
+                        .checked_sub(HERE_TTL - RESOLVE_RETRY)
+                        .unwrap_or_else(std::time::Instant::now);
+                    crate::util::lock_or_recover(memo).insert(host.to_string(), (soon, false));
+                    return false;
+                }
+            }
         }
     };
     crate::util::lock_or_recover(memo).insert(host.to_string(), (std::time::Instant::now(), v));
@@ -1622,6 +1632,8 @@ pub(crate) fn address_is_here(host: &str) -> bool {
 const HERE_TTL: Duration = Duration::from_secs(300);
 /// The longest a page waits for one name to resolve.
 const RESOLVE_LIMIT: Duration = Duration::from_secs(1);
+/// How soon a name that did not resolve in time is tried again.
+const RESOLVE_RETRY: Duration = Duration::from_secs(15);
 
 /// This host's name, looked up once. `None` when `hostname` fails or says
 /// nothing: nothing is then matched by name and the card is just `hub`.
@@ -1634,12 +1646,21 @@ pub(crate) fn hub_host_name() -> Option<&'static str> {
 fn hub_only_card(i: &Input<'_>) -> Value {
     // Never the name of a worker card: the page keys open cards by name.
     let taken = |n: &str| i.cfg.workers.iter().any(|w| w.name == n);
-    let name = match i.hub_host.map(str::trim).filter(|h| !h.is_empty()) {
-        Some(h) if !taken(h) => h.to_string(),
-        Some(h) => format!("{h} (hub)"),
-        None if !taken("hub") => "hub".to_string(),
-        None => "this hub".to_string(),
-    };
+    let base = i
+        .hub_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("hub");
+    let mut name = base.to_string();
+    let mut n = 1;
+    while taken(&name) {
+        n += 1;
+        name = if n == 2 {
+            format!("{base} (hub)")
+        } else {
+            format!("{base} (hub {n})")
+        };
+    }
     json!({
         "name": name,
         "hub_only": true,

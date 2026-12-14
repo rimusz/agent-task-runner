@@ -450,6 +450,16 @@ fn the_hub_only_card_has_no_heartbeat_and_never_shares_a_name() {
     assert!(names_are_unique(&v));
     assert_eq!(card(&v, "hub-host (hub)")["hub_only"], true);
 
+    // Even the fallback names are taken: still a name no card has.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].name = "hub-host".into();
+    f.cfg.workers[1].name = "hub-host (hub)".into();
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 3);
+    assert!(names_are_unique(&v));
+
     // No host name (the lookup failed): the card is `hub`, never `unknown`.
     let mut f = remote_workers(Fix::new(""))
         .snap("mhost", up(status(vec![]), 5))
@@ -472,6 +482,7 @@ fn the_address_check_knows_loopback_and_not_a_documentation_address() {
     // Binds anywhere, so it must not count as an address of this host.
     assert!(!address_is_here("0.0.0.0"));
     assert!(!address_is_here("::"));
+    assert!(!address_is_here("::ffff:0.0.0.0"));
     // 192.0.2.0/24 is reserved for documentation: never an address of a host.
     assert!(!address_is_here("192.0.2.77"));
 }
