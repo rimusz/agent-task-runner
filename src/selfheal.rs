@@ -910,14 +910,14 @@ fn overall_status(report: &Report) -> &'static str {
 }
 
 pub(crate) fn hostname() -> String {
-    std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            (!s.is_empty()).then_some(s)
-        })
-        .unwrap_or_else(|| "unknown".into())
+    hostname_opt().unwrap_or_else(|| "unknown".into())
+}
+
+/// The `hostname` command's answer; `None` when it fails or prints nothing.
+pub(crate) fn hostname_opt() -> Option<String> {
+    let o = std::process::Command::new("hostname").output().ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (o.status.success() && !s.is_empty()).then_some(s)
 }
 
 fn write_health(cfg: &SelfhealConfig, snap: &Value) -> Result<()> {

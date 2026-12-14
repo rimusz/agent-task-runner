@@ -344,6 +344,7 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         .hub_quota_samples_since(&crate::rfc3339::millis(now - TREND_SPAN))
         .unwrap_or_default();
     let heartbeats = shared.db.hub_heartbeats().unwrap_or_default();
+    let same_host = same_host_workers(&cfg.workers, hub_host_name(), &address_is_here);
     let mut worker_samples: HashMap<String, Vec<HubWorkerSample>> = HashMap::new();
     let since = crate::rfc3339::secs(now - jiff::SignedDuration::from_secs(SERIES_HOURS * 3600));
     for x in shared
@@ -381,7 +382,8 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         samples: &samples,
         waiting: &waiting,
         heartbeats: &heartbeats,
-        hub_host: &crate::selfheal::hostname(),
+        hub_host: hub_host_name(),
+        same_host: &same_host,
         worker_samples: &worker_samples,
         range,
         gh_ended: &gh_ended,
@@ -422,7 +424,9 @@ pub struct Input<'a> {
     pub waiting: &'a [(String, String)],
     pub heartbeats: &'a [HubHeartbeat],
     /// This host's name, to tell which `[[worker]]` runs beside the hub.
-    pub hub_host: &'a str,
+    pub hub_host: Option<&'a str>,
+    /// Names of the `[[worker]]`s on the hub's own host ([`same_host_workers`]).
+    pub same_host: &'a HashSet<String>,
     pub hub_version: &'a str,
     pub intake_paused: bool,
     /// Load/memory samples of the last 24 h, per worker, oldest first.
@@ -942,12 +946,26 @@ pub fn build(i: &Input<'_>) -> Value {
         .serve
         .then(|| crate::shared_config::Published::from_config(i.cfg).version);
 
-    // The first worker that runs on the hub's own host carries the hub role
-    // on its card; when none does, the hub gets a card of its own below.
-    let mut hub_shares_a_card = false;
+    // One worker on the hub's own host carries the hub role on its card (an
+    // enabled one that answers, else an enabled one, else the first); when
+    // none is on that host the hub gets a card of its own below.
+    let carrier: Option<&str> = i
+        .cfg
+        .workers
+        .iter()
+        .filter(|w| i.same_host.contains(&w.name))
+        .min_by_key(|w| {
+            let answers = i.snaps.get(&w.name).is_some_and(|s| s.status.is_some());
+            match (w.enabled, answers) {
+                (true, true) => 0,
+                (true, false) => 1,
+                _ => 2,
+            }
+        })
+        .map(|w| w.name.as_str());
+    let hub_shares_a_card = carrier.is_some();
     for w in &i.cfg.workers {
-        let on_hub_host = !hub_shares_a_card && runs_on_hub_host(w, i.hub_host);
-        hub_shares_a_card |= on_hub_host;
+        let on_hub_host = carrier == Some(w.name.as_str());
         let snap = i.snaps.get(&w.name).cloned().unwrap_or_default();
         let hb = i.heartbeats.iter().find(|h| h.worker == w.name);
         if let Some(st) = snap.status.as_ref().filter(|_| w.enabled) {
@@ -1520,13 +1538,9 @@ fn worker_card(
     })
 }
 
-/// True when this `[[worker]]` runs on the hub's own host: the in-process
-/// worker, a loopback `status_url`, or a `status_url` naming the hub's host.
-fn runs_on_hub_host(w: &WorkerEntry, hub_host: &str) -> bool {
-    if w.local {
-        return true;
-    }
-    let url = w.status_url.trim();
+/// The host part of a `status_url`, lower case, no brackets or port.
+fn url_host(url: &str) -> String {
+    let url = url.trim();
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
     let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
@@ -1535,31 +1549,85 @@ fn runs_on_hub_host(w: &WorkerEntry, hub_host: &str) -> bool {
     } else {
         auth.split(':').next().unwrap_or("")
     };
-    let host = host.to_ascii_lowercase();
-    if host == "localhost" || host == "::1" || host.starts_with("127.") {
-        return true;
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The names of the `[[worker]]`s that run on the hub's own host: the
+/// in-process worker, one reached by `localhost` or a loopback address, one
+/// whose `status_url` names the hub's host in full (not by its first label
+/// only), and one whose address `here` says belongs to this host (a
+/// non-loopback address of it, by number or by name).
+pub(crate) fn same_host_workers(
+    workers: &[WorkerEntry],
+    hub_host: Option<&str>,
+    here: &dyn Fn(&str) -> bool,
+) -> HashSet<String> {
+    let mine = hub_host.map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase());
+    workers
+        .iter()
+        .filter(|w| {
+            if w.local {
+                return true;
+            }
+            let host = url_host(&w.status_url);
+            host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|a| a.is_loopback())
+                || mine.as_deref().is_some_and(|m| !m.is_empty() && m == host)
+                || (!host.is_empty() && here(&host))
+        })
+        .map(|w| w.name.clone())
+        .collect()
+}
+
+/// Whether `host` (an address or a name) is an address of this machine: a
+/// loopback address, or one a socket can bind here. Answers are kept for
+/// [`HERE_TTL`] so the page does not resolve names on every build.
+pub(crate) fn address_is_here(host: &str) -> bool {
+    use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+    type Memo = std::collections::HashMap<String, (std::time::Instant, bool)>;
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some((at, v)) = crate::util::lock_or_recover(memo).get(host) {
+        if at.elapsed() < HERE_TTL {
+            return *v;
+        }
     }
-    let label = |h: &str| {
-        h.trim()
-            .to_ascii_lowercase()
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .to_string()
+    let local = |a: IpAddr| a.is_loopback() || UdpSocket::bind((a, 0)).is_ok();
+    let v = match host.parse::<IpAddr>() {
+        Ok(a) => local(a),
+        Err(_) => (host, 0u16)
+            .to_socket_addrs()
+            .map(|mut it| it.any(|sa| local(sa.ip())))
+            .unwrap_or(false),
     };
-    let mine = label(hub_host);
-    !mine.is_empty() && mine != "unknown" && label(&host) == mine
+    crate::util::lock_or_recover(memo).insert(host.to_string(), (std::time::Instant::now(), v));
+    v
+}
+
+const HERE_TTL: Duration = Duration::from_secs(300);
+
+/// This host's name, looked up once. `None` when `hostname` fails or says
+/// nothing: nothing is then matched by name and the card is just `hub`.
+pub(crate) fn hub_host_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(crate::selfheal::hostname_opt).as_deref()
 }
 
 /// The card of a hub that runs on a host with no worker of this hub.
 fn hub_only_card(i: &Input<'_>) -> Value {
-    let name = if i.hub_host.trim().is_empty() {
-        "hub"
-    } else {
-        i.hub_host.trim()
+    // Never the name of a worker card: the page keys open cards by name.
+    let taken = |n: &str| i.cfg.workers.iter().any(|w| w.name == n);
+    let name = match i.hub_host.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) if !taken(h) => h.to_string(),
+        Some(h) => format!("{h} (hub)"),
+        None if !taken("hub") => "hub".to_string(),
+        None => "this hub".to_string(),
     };
     json!({
         "name": name,
+        "hub_only": true,
         "roles": ["hub"],
         "roles_text": "hub",
         "state": "up",

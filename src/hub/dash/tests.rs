@@ -109,7 +109,9 @@ struct Fix {
     samples: Vec<QuotaSample>,
     waiting: Vec<(String, String)>,
     heartbeats: Vec<HubHeartbeat>,
-    hub_host: String,
+    hub_host: Option<String>,
+    /// Addresses this test's hub host owns besides loopback.
+    here: Vec<String>,
     hub_version: String,
     paused: bool,
     worker_samples: HashMap<String, Vec<HubWorkerSample>>,
@@ -127,7 +129,8 @@ impl Fix {
             samples: Vec::new(),
             waiting: Vec::new(),
             heartbeats: Vec::new(),
-            hub_host: "hub-host".into(),
+            hub_host: Some("hub-host".into()),
+            here: Vec::new(),
             hub_version: crate::VERSION.to_string(),
             paused: false,
             worker_samples: HashMap::new(),
@@ -152,6 +155,9 @@ impl Fix {
         self
     }
     fn build(&self) -> Value {
+        let same_host = same_host_workers(&self.cfg.workers, self.hub_host.as_deref(), &|h| {
+            self.here.iter().any(|a| a == h)
+        });
         build(&Input {
             cfg: &self.cfg,
             now: now(),
@@ -161,7 +167,8 @@ impl Fix {
             samples: &self.samples,
             waiting: &self.waiting,
             heartbeats: &self.heartbeats,
-            hub_host: &self.hub_host,
+            hub_host: self.hub_host.as_deref(),
+            same_host: &same_host,
             hub_version: &self.hub_version,
             intake_paused: self.paused,
             worker_samples: &self.worker_samples,
@@ -286,27 +293,64 @@ fn a_hub_on_a_host_of_its_own_gets_its_own_card() {
     assert_eq!(v["overall"]["level"], "ok");
 }
 
+fn hub_cards(v: &Value) -> usize {
+    v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["roles"].as_array().unwrap().iter().any(|r| r == "hub"))
+        .count()
+}
+
+fn names_are_unique(v: &Value) -> bool {
+    let names: Vec<&str> = v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    let set: HashSet<&&str> = names.iter().collect();
+    set.len() == names.len()
+}
+
 #[test]
 fn a_worker_on_the_hub_host_shares_one_card_with_the_hub() {
-    // By a loopback status_url, by the host's own name, and in-process.
+    // By a loopback status_url, by the host's own full name, by a
+    // non-loopback address of the host, and in-process.
     for url in [
         "http://127.0.0.1:7420/status",
+        "http://127.3.4.5:7420/status",
         "http://localhost:7420/status",
         "http://[::1]:7420/status",
-        "https://Hub-Host.example.net/status",
+        "https://Hub-Host/status",
+        "https://hub-host./status",
+        "http://192.0.2.10:7420/status",
+        "https://alias.example.net/status",
     ] {
         let mut f = remote_workers(Fix::new(""))
             .snap("mhost", up(status(vec![]), 5))
             .snap("m1", up(status(vec![]), 5));
+        f.here = vec!["192.0.2.10".into(), "alias.example.net".into()];
         f.cfg.workers[0].status_url = url.into();
         let v = f.build();
-        let cards = v["workers"].as_array().unwrap();
-        assert_eq!(cards.len(), 2, "{url}: one card per host");
+        assert_eq!(
+            v["workers"].as_array().unwrap().len(),
+            2,
+            "{url}: one card per host"
+        );
         let c = card(&v, "mhost");
         assert_eq!(c["roles"], json!(["hub", "worker"]), "{url}");
         assert_eq!(c["roles_text"], "hub and worker");
         assert_eq!(card(&v, "m1")["roles"], json!(["worker"]));
-        assert!(cards.iter().all(|c| c["name"] != "hub-host"), "{url}");
+        assert_eq!(hub_cards(&v), 1, "{url}");
+        assert!(
+            v["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["hub_only"].is_null()),
+            "{url}: no hub-only card beside the worker"
+        );
         assert_eq!(
             v["overall"]["summary"],
             "2 of 2 machines up · 0 tasks running · 0 waiting · 0 stuck"
@@ -322,18 +366,110 @@ fn a_worker_on_the_hub_host_shares_one_card_with_the_hub() {
 }
 
 #[test]
+fn another_host_with_the_same_first_name_is_not_the_hub_host() {
+    // `hub-host.example.net` is some other machine, not `hub-host`.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].status_url = "https://hub-host.example.net/status".into();
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 3);
+    assert_eq!(card(&v, "mhost")["roles"], json!(["worker"]));
+    assert_eq!(card(&v, "hub-host")["hub_only"], true);
+}
+
+#[test]
+fn the_hub_mark_goes_to_a_worker_that_is_on_and_answering() {
+    // The first worker on the hub host is off, then one that is down: the
+    // mark moves to the one that answers; one card, never a second.
+    let mut f = Fix::new("")
+        .snap("mhost", silent(None))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].enabled = false;
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 2);
+    assert_eq!(card(&v, "m1")["roles"], json!(["hub", "worker"]));
+    assert_eq!(card(&v, "mhost")["roles"], json!(["worker"]));
+
+    let f = Fix::new("")
+        .snap("mhost", silent(Some(900)))
+        .snap("m1", up(status(vec![]), 5));
+    let v = f.build();
+    assert_eq!(card(&v, "m1")["roles"], json!(["hub", "worker"]));
+    assert_eq!(hub_cards(&v), 1);
+
+    // Only a disabled one on the host: it still carries the mark.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].status_url = "http://127.0.0.1:7420/status".into();
+    f.cfg.workers[0].enabled = false;
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 2);
+    assert_eq!(card(&v, "mhost")["roles"], json!(["hub", "worker"]));
+}
+
+#[test]
 fn two_workers_on_the_hub_host_put_the_hub_role_on_one_card() {
     let f = Fix::new("")
         .snap("mhost", up(status(vec![]), 5))
         .snap("m1", up(status(vec![]), 5));
     let v = f.build();
-    let hubs = v["workers"]
+    assert_eq!(
+        v["workers"].as_array().unwrap().len(),
+        2,
+        "no hub-only card"
+    );
+    assert_eq!(hub_cards(&v), 1);
+    assert!(v["workers"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["roles"].as_array().unwrap().iter().any(|r| r == "hub"))
-        .count();
-    assert_eq!(hubs, 1);
+        .all(|c| c["hub_only"].is_null()));
+}
+
+#[test]
+fn the_hub_only_card_has_no_heartbeat_and_never_shares_a_name() {
+    let f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    let v = f.build();
+    let hub = card(&v, "hub-host");
+    assert_eq!(hub["hub_only"], true);
+    assert!(hub["heartbeat"].is_null() && hub["status_read"].is_null());
+    assert!(names_are_unique(&v));
+
+    // A remote worker that has the hub host's name: the hub card is renamed.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.cfg.workers[0].name = "hub-host".into();
+    f.snaps.insert("hub-host".into(), up(status(vec![]), 5));
+    let v = f.build();
+    assert_eq!(v["workers"].as_array().unwrap().len(), 3);
+    assert!(names_are_unique(&v));
+    assert_eq!(card(&v, "hub-host (hub)")["hub_only"], true);
+
+    // No host name (the lookup failed): the card is `hub`, never `unknown`.
+    let mut f = remote_workers(Fix::new(""))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5));
+    f.hub_host = None;
+    let v = f.build();
+    assert_eq!(card(&v, "hub")["hub_only"], true);
+    assert!(v["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["name"] != "unknown"));
+}
+
+#[test]
+fn the_address_check_knows_loopback_and_not_a_documentation_address() {
+    assert!(address_is_here("127.0.0.1"));
+    assert!(address_is_here("::1"));
+    // 192.0.2.0/24 is reserved for documentation: never an address of a host.
+    assert!(!address_is_here("192.0.2.77"));
 }
 
 #[test]
