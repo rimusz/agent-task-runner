@@ -1522,10 +1522,11 @@ fn worker_card(
         },
         "details": pairs(vec![
             ("atr version", version),
-            ("Where it runs", match (w.local, hub_here || i.same_host.contains(&w.name)) {
-                (true, _) => "in the hub's own process".to_string(),
-                (false, true) => "its own service, on the hub's host (this card is both roles)".to_string(),
-                (false, false) => "its own service".to_string(),
+            ("Where it runs", match (w.local, hub_here, i.same_host.contains(&w.name)) {
+                (true, _, _) => "in the hub's own process".to_string(),
+                (false, true, _) => "its own service, on the hub's host (this card is both roles)".to_string(),
+                (false, false, true) => "its own service, on the hub's host".to_string(),
+                (false, false, false) => "its own service".to_string(),
             }),
             ("Label the hub writes", w.label.clone()),
             ("Can test", caps),

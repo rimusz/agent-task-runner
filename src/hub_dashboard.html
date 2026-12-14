@@ -707,7 +707,8 @@ function machineBody(w) {
     : '<div class="muted small">Nothing finished recently.</div>';
   const work = "<div>" + (run.length ? '<div class="col-title">Now</div>' + nowHtml : "") +
     '<div class="col-title">Recent</div>' + recentHtml + "</div>";
-  return ident + cap + work;
+  // The hub-only card has no capacity numbers or tasks to show.
+  return w.hub_only ? ident : ident + cap + work;
 }
 
 function machine(w, i) {
