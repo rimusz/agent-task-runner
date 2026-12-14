@@ -913,11 +913,11 @@ pub(crate) fn hostname() -> String {
     hostname_opt().unwrap_or_else(|| "unknown".into())
 }
 
-/// The `hostname` command's answer; `None` when it fails or prints nothing.
+/// The `hostname` command's answer; `None` when it cannot run or prints nothing.
 pub(crate) fn hostname_opt() -> Option<String> {
     let o = std::process::Command::new("hostname").output().ok()?;
     let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    (o.status.success() && !s.is_empty()).then_some(s)
+    (!s.is_empty()).then_some(s)
 }
 
 fn write_health(cfg: &SelfhealConfig, snap: &Value) -> Result<()> {

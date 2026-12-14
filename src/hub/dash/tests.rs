@@ -468,6 +468,10 @@ fn the_hub_only_card_has_no_heartbeat_and_never_shares_a_name() {
 fn the_address_check_knows_loopback_and_not_a_documentation_address() {
     assert!(address_is_here("127.0.0.1"));
     assert!(address_is_here("::1"));
+    assert!(address_is_here("localhost"));
+    // Binds anywhere, so it must not count as an address of this host.
+    assert!(!address_is_here("0.0.0.0"));
+    assert!(!address_is_here("::"));
     // 192.0.2.0/24 is reserved for documentation: never an address of a host.
     assert!(!address_is_here("192.0.2.77"));
 }

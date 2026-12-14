@@ -1594,19 +1594,34 @@ pub(crate) fn address_is_here(host: &str) -> bool {
             return *v;
         }
     }
-    let local = |a: IpAddr| a.is_loopback() || UdpSocket::bind((a, 0)).is_ok();
+    // The unspecified address binds anywhere: it is nobody's address.
+    let local =
+        |a: IpAddr| !a.is_unspecified() && (a.is_loopback() || UdpSocket::bind((a, 0)).is_ok());
     let v = match host.parse::<IpAddr>() {
         Ok(a) => local(a),
-        Err(_) => (host, 0u16)
-            .to_socket_addrs()
-            .map(|mut it| it.any(|sa| local(sa.ip())))
-            .unwrap_or(false),
+        Err(_) => {
+            // A name is resolved on its own thread with a short limit, so a
+            // slow resolver cannot hold the page; a miss is kept like a hit.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let name = host.to_string();
+            std::thread::spawn(move || {
+                let ips: Vec<IpAddr> = (name.as_str(), 0u16)
+                    .to_socket_addrs()
+                    .map(|it| it.map(|sa| sa.ip()).collect())
+                    .unwrap_or_default();
+                let _ = tx.send(ips);
+            });
+            rx.recv_timeout(RESOLVE_LIMIT)
+                .is_ok_and(|ips| ips.into_iter().any(local))
+        }
     };
     crate::util::lock_or_recover(memo).insert(host.to_string(), (std::time::Instant::now(), v));
     v
 }
 
 const HERE_TTL: Duration = Duration::from_secs(300);
+/// The longest a page waits for one name to resolve.
+const RESOLVE_LIMIT: Duration = Duration::from_secs(1);
 
 /// This host's name, looked up once. `None` when `hostname` fails or says
 /// nothing: nothing is then matched by name and the card is just `hub`.
