@@ -730,7 +730,7 @@ pub(crate) async fn run_cli_with_options(
         crate::providers::apply_dir_confinement(provider, &mut spec, worktree);
     }
     wire_claude_hooks(cfg, provider, &mut spec, task_key);
-    let mut atr_loop_flows = None;
+    let mut proof_env: Vec<(&'static str, String)> = Vec::new();
     let mut proof_watch = None;
     let mut slot = None;
     if let Ok(Some(task)) = db.get_task(task_key) {
@@ -742,7 +742,17 @@ pub(crate) async fn run_cli_with_options(
                 &crate::deny::effective_rules(&cfg.telegram.deny),
             );
         }
-        atr_loop_flows = crate::proof_scope::env_value(&task);
+        let credit = crate::proof_credit::used(db, task_key);
+        proof_env = crate::proof_scope::env_vars(cfg, &task, credit.as_ref().and_then(|u| u.loops));
+        let credit_file = files_dir.join(crate::proof_credit::FILE_NAME);
+        let carry_over = task
+            .repo
+            .as_deref()
+            .and_then(|r| cfg.proof_repo_for(r))
+            .is_some_and(|r| r.carry_over);
+        if carry_over && crate::proof_scope::is_scoped(&task) && credit_file.is_file() {
+            proof_env.push((crate::proof_credit::ENV, credit_file.display().to_string()));
+        }
         if !cfg.dry_run && crate::slots::is_proof_lane(cfg, &task) {
             proof_watch = Some(crate::proof_evidence::ProofEvidenceWatch::new(
                 &task,
@@ -781,8 +791,8 @@ pub(crate) async fn run_cli_with_options(
     cmd.env("ATR_PROVIDER", &provider.name);
     // Host tooling (runner-lock scripts) writes this as the lock owner (#181).
     cmd.env("ATR_TASK_KEY", task_key);
-    if let Some(flows) = atr_loop_flows {
-        cmd.env("ATR_LOOP_FLOWS", flows);
+    for (name, value) in &proof_env {
+        cmd.env(name, value);
     }
     if let Some(extra) = path_prepend {
         let mut path = extra.display().to_string();

@@ -21,6 +21,16 @@ pub(super) fn default_simulator_idle_shutdown_minutes() -> u64 {
     20
 }
 
+/// `[proof] loop_count_slow`.
+pub(super) fn default_loop_count_slow() -> u32 {
+    3
+}
+
+/// `[proof] loop_minutes_threshold`.
+pub(super) fn default_loop_minutes() -> u32 {
+    10
+}
+
 /// `[proof] emulator_idle_shutdown_minutes`.
 pub(super) fn default_emulator_idle_shutdown_minutes() -> u64 {
     20

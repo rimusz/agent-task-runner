@@ -574,3 +574,14 @@ enabled = true
 # scope_file = ""                     # used when the repo has no file of its own; empty = the built-in example
 # simulator_idle_shutdown_minutes = 20  # shut down the iOS simulators atr booted after this long with no iOS lane; 0 = never
 # emulator_idle_shutdown_minutes = 20   # stop the Android emulators atr started after this long with no Android lane; 0 = never
+# loop_count_fast = 0          # loops when one loop takes loop_minutes_threshold minutes or less; 0 = the scope file's loop_count
+# loop_count_slow = 3          # loops when one loop takes longer
+# loop_minutes_threshold = 10  # 0 = always loop_count_fast
+# [proof.repo.my-app]          # per app repo; every key is off when unset
+# config_only_globs = []       # a diff of only these paths loops config_only_loop_flows
+# config_only_loop_flows = []  # the smoke subset for such a diff
+# carry_over = false           # a retry on the same head and Dev Client build skips flow runs that passed
+# preflight = false            # check simulator/emulator, env file and Dev Client before a proof lane starts
+# env_file = ""                # absolute, or relative to the repo checkout
+# ios_bundle_id = ""
+# android_package = ""

@@ -9,6 +9,8 @@ mod stop;
 #[cfg(test)]
 mod host_slot_tests;
 #[cfg(test)]
+mod proof_lane_tests;
+#[cfg(test)]
 mod proof_target_tests;
 #[cfg(test)]
 mod stop_tests;

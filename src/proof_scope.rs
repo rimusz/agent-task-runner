@@ -26,6 +26,9 @@ pub const NOTE_FALLBACK_UNKNOWN: &str = "loop-flows fallback: all suite flows (u
 pub const NOTE_FALLBACK_GH: &str = "loop-flows fallback: all suite flows (could not list PR files)";
 pub const NOTE_FALLBACK_EMPTY_DIFF: &str =
     "loop-flows fallback: all suite flows (no changed files)";
+/// A diff of config or startup paths only (#504): the loops run the repo's
+/// `[proof.repo.<name>] config_only_loop_flows`.
+pub const NOTE_CONFIG_ONLY_PREFIX: &str = "loop-flows config-only diff: smoke subset ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
@@ -223,20 +226,105 @@ pub fn phase_plan(suite: &[String], loop_flows: &[String], loop_count: u32) -> V
     out
 }
 
-pub fn prompt_block(scope: &Scope, loop_flows_csv: &str) -> String {
-    let n = scope.loop_count;
+/// How many loops of the selected flows a proof lane runs (#504): `fast`
+/// when one loop takes `minutes` minutes or less, else `slow`. `minutes == 0`
+/// (or `slow >= fast`) is a fixed count of `fast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopRule {
+    pub fast: u32,
+    pub slow: u32,
+    pub minutes: u32,
+}
+
+impl LoopRule {
+    /// `[proof] loop_count_fast` (else the scope's `loop_count`),
+    /// `loop_count_slow` and `loop_minutes_threshold`.
+    pub fn new(cfg: &crate::config::ProofConfig, scope: &Scope) -> LoopRule {
+        let fast = if cfg.loop_count_fast > 0 {
+            cfg.loop_count_fast
+        } else if scope.loop_count > 0 {
+            scope.loop_count
+        } else {
+            DEFAULT_LOOP_COUNT
+        };
+        let slow = if cfg.loop_count_slow == 0 {
+            fast
+        } else {
+            cfg.loop_count_slow.min(fast)
+        };
+        LoopRule {
+            fast,
+            slow,
+            minutes: cfg.loop_minutes_threshold,
+        }
+    }
+
+    /// Always `n` loops.
+    pub fn fixed(n: u32) -> LoopRule {
+        let n = n.max(1);
+        LoopRule {
+            fast: n,
+            slow: n,
+            minutes: 0,
+        }
+    }
+
+    /// The count does not depend on how long a loop takes.
+    pub fn is_fixed(&self) -> bool {
+        self.minutes == 0 || self.slow >= self.fast
+    }
+
+    /// The loop count for one loop that took `loop_minutes`.
+    pub fn count_for(&self, loop_minutes: f64) -> u32 {
+        if self.is_fixed() || loop_minutes <= f64::from(self.minutes) {
+            self.fast
+        } else {
+            self.slow
+        }
+    }
+
+    /// Whether `n` is a count this rule can give.
+    pub fn allows(&self, n: u32) -> bool {
+        n == self.fast || (!self.is_fixed() && n == self.slow)
+    }
+}
+
+pub fn prompt_block(scope: &Scope, loop_flows_csv: &str, rule: LoopRule) -> String {
     let suite = scope.suite.join(", ");
-    let flaky_hi = n.saturating_sub(1);
+    if rule.is_fixed() {
+        let n = rule.fast;
+        let flaky_hi = n.saturating_sub(1);
+        return format!(
+            "## Proof scope\n\
+             Run these phases on this platform, in order. Do not rewrite the brief above.\n\
+             - full: {suite}\n\
+             - loop1..loop{n}: {loop_flows_csv} each\n\
+             Phase full is one pass of the whole suite ({suite}).\n\
+             PASS only if loop1..loop{n} are {n}/{n} pass. 1–{flaky_hi}/{n} is FLAKY (not PASS). 0/{n} is FAIL.\n\
+             Untouched flows must pass the single full-suite run.\n\
+             Do not rerun the whole suite on each loop.\n\
+             ATR_LOOP_FLOWS={loop_flows_csv}\n"
+        );
+    }
+    let LoopRule {
+        fast,
+        slow,
+        minutes,
+    } = rule;
     format!(
         "## Proof scope\n\
          Run these phases on this platform, in order. Do not rewrite the brief above.\n\
          - full: {suite}\n\
-         - loop1..loop{n}: {loop_flows_csv} each\n\
+         - loop1..loopN: {loop_flows_csv} each, N = {fast} or {slow} (below)\n\
          Phase full is one pass of the whole suite ({suite}).\n\
-         PASS only if loop1..loop{n} are {n}/{n} pass. 1–{flaky_hi}/{n} is FLAKY (not PASS). 0/{n} is FAIL.\n\
+         Loop count: take how long one loop of {loop_flows_csv} takes, from the time those flows took in phase full or from loop1. \
+         {minutes} minutes or less: N = {fast}. More: N = {slow}. Decide before loop2 and keep N. \
+         Say it in your final message as `LOOPS: N (one loop M min)`.\n\
+         PASS only if loop1..loopN are N/N pass. Fewer passes but not 0 is FLAKY (not PASS). 0/N is FAIL.\n\
          Untouched flows must pass the single full-suite run.\n\
          Do not rerun the whole suite on each loop.\n\
-         ATR_LOOP_FLOWS={loop_flows_csv}\n"
+         ATR_LOOP_FLOWS={loop_flows_csv}\n\
+         ATR_LOOP_COUNT_FAST={fast} ATR_LOOP_COUNT_SLOW={slow} ATR_LOOP_MINUTES={minutes}\n"
     )
 }
 
@@ -435,6 +523,57 @@ pub fn derive(scope: &Scope, files: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// `[proof.repo.<name>]` `config_only_globs` and `config_only_loop_flows`.
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigOnly<'a> {
+    pub globs: &'a [String],
+    pub flows: &'a [String],
+}
+
+/// Whether every changed path is a config or startup path: each one matches
+/// a `globs` entry and no flow rule of `scope`. An empty list, or no globs,
+/// is not config-only.
+pub fn is_config_only(scope: &Scope, globs: &[String], files: &[String]) -> bool {
+    let files: Vec<&str> = files
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .collect();
+    if files.is_empty() || globs.iter().all(|g| g.trim().is_empty()) {
+        return false;
+    }
+    files.iter().all(|path| {
+        globs
+            .iter()
+            .any(|g| !g.trim().is_empty() && glob_match(g, path))
+            && !scope
+                .rules
+                .iter()
+                .any(|r| r.globs.iter().any(|g| glob_match(g, path)))
+    })
+}
+
+/// The smoke subset for a config-only diff, `None` when `config_only` is
+/// unset, the diff touches anything else, or the subset names a flow outside
+/// the suite (logged).
+fn config_only_flows(
+    scope: &Scope,
+    config_only: Option<ConfigOnly<'_>>,
+    files: &[String],
+) -> Option<Vec<String>> {
+    let c = config_only?;
+    if c.flows.is_empty() || !is_config_only(scope, c.globs, files) {
+        return None;
+    }
+    match parse_loop_flows(&c.flows.join(","), &scope.suite) {
+        Ok(flows) => Some(flows),
+        Err(e) => {
+            tracing::info!("[proof.repo] config_only_loop_flows ignored: {e}");
+            None
+        }
+    }
+}
+
 pub struct ResolveIn<'a> {
     pub repo: &'a str,
     /// Whether `repo` is in `[proof] app_repos`.
@@ -446,6 +585,8 @@ pub struct ResolveIn<'a> {
     pub proof_class_label: &'a str,
     pub coding_class_label: &'a str,
     pub scope: &'a Scope,
+    /// The repo's config-only paths and smoke subset; `None` = unset.
+    pub config_only: Option<ConfigOnly<'a>>,
 }
 
 pub fn resolve(input: ResolveIn<'_>) -> Result<Decision, String> {
@@ -508,6 +649,12 @@ pub fn resolve(input: ResolveIn<'_>) -> Result<Decision, String> {
             fallback_all(input.scope, NOTE_FALLBACK_EMPTY_DIFF)
         }
         FileList::Known(files) => {
+            if let Some(flows) = config_only_flows(input.scope, input.config_only, files) {
+                return Ok(Decision {
+                    flows: flows.join(","),
+                    note: format!("{NOTE_CONFIG_ONLY_PREFIX}{}", flows.join(",")),
+                });
+            }
             let derived = derive(input.scope, files);
             if derived.is_empty() {
                 fallback_all(input.scope, NOTE_FALLBACK_NO_HIT)
@@ -574,6 +721,7 @@ pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
             },
         }
     };
+    let settings = opts.cfg.proof_repo_for(opts.repo);
     let decision = resolve(ResolveIn {
         repo: opts.repo,
         app_repo,
@@ -584,6 +732,10 @@ pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
         proof_class_label: &opts.cfg.hub.proof_class_label,
         coding_class_label: &opts.cfg.hub.coding_class_label,
         scope: &scope,
+        config_only: settings.as_ref().map(|r| ConfigOnly {
+            globs: &r.config_only_globs,
+            flows: &r.config_only_loop_flows,
+        }),
     })?;
     if !decision.note.is_empty() {
         tracing::info!(task = %opts.key, "{}", decision.note);
@@ -700,16 +852,49 @@ fn scope_active(task: &Task) -> bool {
     !task.loop_flows.trim().is_empty() && !task.loop_flows_note.starts_with("loop-flows ignored")
 }
 
-pub fn injection_for_task(cfg: &Config, task: &Task) -> Option<String> {
+/// The `## Proof scope` block of an app proof lane. `fixed_loops` is a loop
+/// count already decided for this head (a carried-over run, #504).
+pub fn injection_for_task(cfg: &Config, task: &Task, fixed_loops: Option<u32>) -> Option<String> {
     if !scope_active(task) {
         return None;
     }
     let scope = load_scope(task.repo.as_deref(), cfg.proof.scope_file.as_deref());
-    Some(prompt_block(&scope, task.loop_flows.trim()))
+    let rule = fixed_loops
+        .map(LoopRule::fixed)
+        .unwrap_or_else(|| LoopRule::new(&cfg.proof, &scope));
+    Some(prompt_block(&scope, task.loop_flows.trim(), rule))
 }
 
-pub fn env_value(task: &Task) -> Option<String> {
-    scope_active(task).then(|| task.loop_flows.trim().to_string())
+/// Whether `task` is an app proof lane with a stored loop-flows list.
+pub fn is_scoped(task: &Task) -> bool {
+    scope_active(task)
+}
+
+/// `ATR_LOOP_FLOWS`, and the loop rule as `ATR_LOOP_COUNT_FAST`,
+/// `ATR_LOOP_COUNT_SLOW` and `ATR_LOOP_MINUTES` when the count depends on a
+/// loop's cost or was fixed by a carried-over run (`fixed_loops`), for an
+/// app proof lane's CLI. Empty for any other task.
+pub fn env_vars(
+    cfg: &Config,
+    task: &Task,
+    fixed_loops: Option<u32>,
+) -> Vec<(&'static str, String)> {
+    if !scope_active(task) {
+        return Vec::new();
+    }
+    let mut out = vec![("ATR_LOOP_FLOWS", task.loop_flows.trim().to_string())];
+    let scope = load_scope(task.repo.as_deref(), cfg.proof.scope_file.as_deref());
+    let rule = LoopRule::new(&cfg.proof, &scope);
+    if let Some(n) = fixed_loops {
+        out.push(("ATR_LOOP_COUNT_FAST", n.to_string()));
+        out.push(("ATR_LOOP_COUNT_SLOW", n.to_string()));
+        out.push(("ATR_LOOP_MINUTES", "0".into()));
+    } else if !rule.is_fixed() {
+        out.push(("ATR_LOOP_COUNT_FAST", rule.fast.to_string()));
+        out.push(("ATR_LOOP_COUNT_SLOW", rule.slow.to_string()));
+        out.push(("ATR_LOOP_MINUTES", rule.minutes.to_string()));
+    }
+    out
 }
 
 fn glob_match(pattern: &str, path: &str) -> bool {
@@ -823,6 +1008,7 @@ mod tests {
             proof_class_label: "",
             coding_class_label: "",
             scope,
+            config_only: None,
         })
     }
 
@@ -1090,8 +1276,8 @@ mod tests {
             loop_flows_note: stored.note.clone(),
             ..Task::default()
         };
-        assert!(injection_for_task(&plain_cfg(), &task).is_none());
-        assert!(env_value(&task).is_none());
+        assert!(injection_for_task(&plain_cfg(), &task, None).is_none());
+        assert!(env_vars(&plain_cfg(), &task, None).is_empty());
     }
 
     #[test]
@@ -1108,7 +1294,11 @@ mod tests {
         }
         let custom = phase_plan(&suite, &touched, 0);
         assert_eq!(custom.len(), 1 + DEFAULT_LOOP_COUNT as usize);
-        let block = prompt_block(&embedded(), "customer.smoke,provider.smoke");
+        let block = prompt_block(
+            &embedded(),
+            "customer.smoke,provider.smoke",
+            LoopRule::fixed(5),
+        );
         assert!(block.contains("## Proof scope"));
         assert!(block.contains("1–4/5 is FLAKY (not PASS)"));
         assert!(block.contains("ATR_LOOP_FLOWS=customer.smoke,provider.smoke"));
@@ -1119,9 +1309,254 @@ mod tests {
             loop_flows_note: NOTE_EXPLICIT.into(),
             ..Task::default()
         };
-        let injected = injection_for_task(&plain_cfg(), &active).unwrap();
-        assert!(injected.contains("loop1..loop5: customer.smoke"));
-        assert_eq!(env_value(&active).as_deref(), Some("customer.smoke"));
+        // The loop count by cost is on by default (#504): 5 or 3 loops.
+        let injected = injection_for_task(&plain_cfg(), &active, None).unwrap();
+        assert!(
+            injected.contains("loop1..loopN: customer.smoke each, N = 5 or 3"),
+            "{injected}"
+        );
+        assert!(injected.contains("10 minutes or less: N = 5. More: N = 3."));
+        assert!(injected.contains("PASS only if loop1..loopN are N/N pass."));
+        assert_eq!(
+            env_vars(&plain_cfg(), &active, None),
+            vec![
+                ("ATR_LOOP_FLOWS", "customer.smoke".to_string()),
+                ("ATR_LOOP_COUNT_FAST", "5".to_string()),
+                ("ATR_LOOP_COUNT_SLOW", "3".to_string()),
+                ("ATR_LOOP_MINUTES", "10".to_string()),
+            ]
+        );
+        // A count fixed by a carried-over run is the old wording.
+        let fixed = injection_for_task(&plain_cfg(), &active, Some(3)).unwrap();
+        assert!(
+            fixed.contains("loop1..loop3: customer.smoke each"),
+            "{fixed}"
+        );
+        assert!(fixed.contains("1–2/3 is FLAKY (not PASS)"));
+        assert_eq!(
+            env_vars(&plain_cfg(), &active, Some(3))[1..],
+            [
+                ("ATR_LOOP_COUNT_FAST", "3".to_string()),
+                ("ATR_LOOP_COUNT_SLOW", "3".to_string()),
+                ("ATR_LOOP_MINUTES", "0".to_string()),
+            ]
+        );
+        // Threshold 0 turns the rule off: the old prompt and no extra env.
+        let off = crate::config::parse_config_toml(
+            "[proof]\nloop_minutes_threshold = 0\n[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+        )
+        .unwrap();
+        let block = injection_for_task(&off, &active, None).unwrap();
+        assert!(
+            block.contains("loop1..loop5: customer.smoke each"),
+            "{block}"
+        );
+        assert_eq!(env_vars(&off, &active, None).len(), 1);
+    }
+
+    #[test]
+    fn loop_count_follows_the_cost_of_one_loop() {
+        let cfg = plain_cfg();
+        let rule = LoopRule::new(&cfg.proof, &embedded());
+        assert_eq!(
+            rule,
+            LoopRule {
+                fast: 5,
+                slow: 3,
+                minutes: 10
+            }
+        );
+        assert!(!rule.is_fixed());
+        assert_eq!(rule.count_for(4.0), 5);
+        assert_eq!(rule.count_for(10.0), 5);
+        assert_eq!(rule.count_for(10.5), 3);
+        assert_eq!(rule.count_for(43.0), 3);
+        assert!(rule.allows(5) && rule.allows(3) && !rule.allows(4));
+        // The scope file's loop_count is the fast count unless the key is set.
+        let scope = Scope {
+            loop_count: 7,
+            ..embedded()
+        };
+        assert_eq!(LoopRule::new(&cfg.proof, &scope).fast, 7);
+        let mut proof = cfg.proof.clone();
+        proof.loop_count_fast = 4;
+        proof.loop_count_slow = 6;
+        proof.loop_minutes_threshold = 20;
+        // A slow count above the fast one is cut to it: a fixed count.
+        let r = LoopRule::new(&proof, &scope);
+        assert_eq!((r.fast, r.slow, r.minutes), (4, 4, 20));
+        assert!(r.is_fixed());
+        assert_eq!(r.count_for(99.0), 4);
+        proof.loop_count_slow = 0;
+        assert_eq!(LoopRule::new(&proof, &scope).slow, 4);
+        // Threshold 0: always fast.
+        proof.loop_count_slow = 2;
+        proof.loop_minutes_threshold = 0;
+        let r = LoopRule::new(&proof, &scope);
+        assert!(r.is_fixed());
+        assert_eq!(r.count_for(99.0), 4);
+        assert!(!r.allows(2));
+        assert_eq!(LoopRule::fixed(0).fast, 1);
+    }
+
+    fn config_globs() -> Vec<String> {
+        vec![
+            "mobile/App.js".into(),
+            "mobile/app.config.*".into(),
+            "mobile/src/config/**".into(),
+            "**/.env*".into(),
+        ]
+    }
+
+    #[test]
+    fn config_only_diff_is_classified_by_globs_and_flow_rules() {
+        let scope = embedded();
+        let globs = config_globs();
+        let yes = |files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
+            is_config_only(&scope, &globs, &files)
+        };
+        assert!(yes(&["mobile/App.js"]));
+        assert!(yes(&[
+            "mobile/App.js",
+            "mobile/src/config/api.js",
+            "mobile/.env.example"
+        ]));
+        assert!(yes(&["Mobile/App.JS"]));
+        // A screen or flow file next to it: not config-only.
+        assert!(!yes(&[
+            "mobile/App.js",
+            "mobile/src/components/provider/Home.js"
+        ]));
+        assert!(!yes(&[
+            "mobile/App.js",
+            "qa/e2e/maestro/flows/customer/smoke.yaml"
+        ]));
+        // A config path that a flow rule also maps: the flow wins.
+        assert!(!yes(&["mobile/src/config/dashboard.js"]));
+        // Nothing changed, or no globs: never config-only.
+        assert!(!yes(&[]));
+        assert!(!yes(&["  "]));
+        assert!(!is_config_only(&scope, &[], &["mobile/App.js".into()]));
+        assert!(!is_config_only(
+            &scope,
+            &["".into()],
+            &["mobile/App.js".into()]
+        ));
+    }
+
+    #[test]
+    fn config_only_diff_loops_the_smoke_subset() {
+        let scope = embedded();
+        let globs = config_globs();
+        let smoke = vec!["Customer.Smoke".to_string()];
+        let run = |files: &[&str], flows: &[String], globs: &[String]| {
+            resolve(ResolveIn {
+                repo: "/src/app-repo",
+                app_repo: true,
+                labels: "proof",
+                body: "",
+                explicit: None,
+                files: FileList::Known(files.iter().map(|s| s.to_string()).collect()),
+                proof_class_label: "",
+                coding_class_label: "",
+                scope: &scope,
+                config_only: Some(ConfigOnly { globs, flows }),
+            })
+            .unwrap()
+        };
+        let d = run(
+            &["mobile/App.js", "mobile/src/config/env.js"],
+            &smoke,
+            &globs,
+        );
+        assert_eq!(d.flows, "customer.smoke");
+        assert_eq!(
+            d.note,
+            "loop-flows config-only diff: smoke subset customer.smoke"
+        );
+        // Not config-only: the usual derivation (App.js alone has no rule,
+        // the provider screen maps to provider.smoke).
+        let d = run(
+            &["mobile/App.js", "mobile/src/components/provider/Home.js"],
+            &smoke,
+            &globs,
+        );
+        assert_eq!(d.flows, "provider.smoke");
+        assert!(d.note.starts_with(NOTE_DERIVED_PREFIX));
+        // No smoke subset, or no globs: today's behaviour (App.js falls back
+        // to the whole suite).
+        let d = run(&["mobile/App.js"], &[], &globs);
+        assert_eq!(d.note, NOTE_FALLBACK_NO_HIT);
+        let d = run(&["mobile/App.js"], &smoke, &[]);
+        assert_eq!(d.note, NOTE_FALLBACK_NO_HIT);
+        // A subset that names an unknown flow is ignored.
+        let d = run(&["mobile/App.js"], &["nope.flow".to_string()], &globs);
+        assert_eq!(d.note, NOTE_FALLBACK_NO_HIT);
+        // An explicit list still wins over a config-only diff.
+        let d = resolve(ResolveIn {
+            repo: "/src/app-repo",
+            app_repo: true,
+            labels: "proof",
+            body: "",
+            explicit: Some("provider.smoke"),
+            files: FileList::Known(vec!["mobile/App.js".into()]),
+            proof_class_label: "",
+            coding_class_label: "",
+            scope: &scope,
+            config_only: Some(ConfigOnly {
+                globs: &globs,
+                flows: &smoke,
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            (d.flows.as_str(), d.note.as_str()),
+            ("provider.smoke", NOTE_EXPLICIT)
+        );
+    }
+
+    #[test]
+    fn prepare_reads_the_repo_table_for_a_config_only_diff() {
+        let cfg = crate::config::parse_config_toml(
+            "[proof]\napp_repos = [\"app-repo\"]\n\
+             [proof.repo.app-repo]\nconfig_only_globs = [\"mobile/App.js\"]\nconfig_only_loop_flows = [\"customer.smoke\"]\n\
+             [[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+        )
+        .unwrap();
+        let d = prepare(PrepareOpts {
+            key: "app-repo-12-ios",
+            repo: "/src/app-repo",
+            labels: "proof",
+            body: "",
+            issue: None,
+            explicit: None,
+            pr: None,
+            changed_files: Some(vec!["mobile/App.js".into()]),
+            cfg: &cfg,
+            config_path: Path::new("/nonexistent/config.toml"),
+        })
+        .unwrap();
+        assert_eq!(d.flows, "customer.smoke");
+        assert!(d.note.starts_with(NOTE_CONFIG_ONLY_PREFIX));
+        // Another app repo without a table: unchanged behaviour.
+        let d = prepare(PrepareOpts {
+            key: "other-1-ios",
+            repo: "/src/other-repo",
+            labels: "proof",
+            body: "",
+            issue: None,
+            explicit: None,
+            pr: None,
+            changed_files: Some(vec!["mobile/App.js".into()]),
+            cfg: &crate::config::parse_config_toml(
+                "[proof]\napp_repos = [\"other-repo\"]\n[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            )
+            .unwrap(),
+            config_path: Path::new("/nonexistent/config.toml"),
+        })
+        .unwrap();
+        assert_eq!(d.note, NOTE_FALLBACK_NO_HIT);
     }
 
     #[test]
