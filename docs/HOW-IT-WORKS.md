@@ -798,16 +798,24 @@ Config cannot be changed over MCP. Resources: `atr://status`, `atr://dashboard`.
 
 An app proof lane is a task whose repo is in `[proof] app_repos` and whose labels include `proof` and/or `atr:test` (or `[hub] proof_class_label` when that is set). `atr:code` (or `[hub] coding_class_label`) is not a proof lane. A `proof` label on any other repo is only the `[labels.proof]` timeout class.
 
-On a proof lane the worker runs one full pass of the Dev Client suite, then `loop_count` loops (default 5) of only the flows the pull request touches. 5/5 is PASS. 1–4/5 is FLAKY (not PASS). 0/5 is FAIL. Untouched flows must pass the single full pass. The suite length is the `suite` list in the mapping file, not a hardcoded 8.
+On a proof lane the worker runs one full pass of the Dev Client suite, then loops of only the flows the pull request touches. The loop count depends on the cost of one loop (#504): `[proof] loop_count_fast` (default the mapping file's `loop_count`, 5) when one loop takes `loop_minutes_threshold` minutes or less (default 10), else `loop_count_slow` (default 3). The agent measures one loop from the full pass or from loop1, decides before loop2 and reports `LOOPS: N (one loop M min)`. N/N is PASS. Fewer passes but not 0 is FLAKY (not PASS). 0/N is FAIL. `loop_minutes_threshold = 0` is a fixed count. Untouched flows must pass the single full pass. The suite length is the `suite` list in the mapping file, not a hardcoded 8.
 
 Precedence, first match wins:
 
 1. `atr add --loop-flows customer.smoke,provider.smoke`, or the same string as `loop_flows` on `POST /tasks` and MCP `add_task` (alias `loop-flows`). Whitespace is trimmed, empty entries are dropped, order is kept, duplicates are dropped. Unknown or empty tokens reject the create.
 2. A brief or issue line `loop-flows: customer.smoke,provider.smoke` (also YAML frontmatter). The flag wins when both are set.
 3. Otherwise atr derives the set from the pull request's changed files. The PR number is `--pr` / `pr`, else a `pr-347` or `pr:347` label, else a `pr:` line or a `/pull/N` URL, else the issue number tried as a PR. The map is `<repo>/.atr/proof-scope.toml` or `<repo>/qa/e2e/proof-scope.toml` when that file parses and its suite is non-empty, else `[proof] scope_file`, else the built-in example `config/proof-scope.toml`. The first matching glob wins per path. The union follows suite order. Unknown paths add no flows. `mobile/App.js` is unmapped on purpose.
-4. An empty derived set loops the whole suite and records one of: `loop-flows fallback: all suite flows (no PR, no changed files)`, `(no changed files)`, `(no mapping hit)`, `(unknown repo)`, or `(could not list PR files)`.
+4. A diff where every changed path matches the repo's `[proof.repo.<name>] config_only_globs` and no flow rule loops only its `config_only_loop_flows` and records `loop-flows config-only diff: smoke subset <flows>`. Unset (the default), this step does nothing.
+5. An empty derived set loops the whole suite and records one of: `loop-flows fallback: all suite flows (no PR, no changed files)`, `(no changed files)`, `(no mapping hit)`, `(unknown repo)`, or `(could not list PR files)`.
 
 The list is stored on the task as `loop_flows` and `loop_flows_note`, shown by `atr status --json` and the dashboard, and injected as `ATR_LOOP_FLOWS` plus a `## Proof scope` block after the cached prompt prefix. The user's brief is not rewritten. A non-proof task that passes the flag stores the list and records `loop-flows ignored: not an app proof lane` (no env var, no block).
+
+### Credit carry-over and host preflight
+
+Two more per-repo settings, both off by default (`[proof.repo.<name>]`, see [CONFIG.md](CONFIG.md#per-app-repo-proofreponame)):
+
+- `carry_over = true`: the agent appends `PASS <phase> <flow>` / `FAIL <phase> <flow>` lines to `$ATR_PROOF_CREDIT_FILE` as it goes. When a run ends, stalled, failed or not, atr keeps the passed flow runs in the state db for that repo and lane, with the head commit and the Dev Client build (read from the simulator or emulator, not from the agent). The next run on the same head and build gets a `## Proof credit` block that lists them and runs only the failed and unrun ones, with the same loop count. A new head, a new build, or a `PASS` verdict drops the credit. `/status` shows `tasks[].proof_credit` (`3 flow runs carried over from run 41 (app-repo-12-ios)`), also added to `verdict_line`.
+- `preflight = true`: before the lane starts (before any worktree or run), atr checks a booted simulator or a running emulator for the lane's platform, the `env_file`, and the Dev Client installed on that device. The first failing check sends the task to `needs_attention` with `PREFLIGHT FAILED <key> on <host>: <check>: <detail>. The lane was not started.`
 
 ### Simulators atr booted are shut down when idle
 

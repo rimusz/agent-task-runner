@@ -1,5 +1,6 @@
 use super::defaults::{
-    default_emulator_idle_shutdown_minutes, default_simulator_idle_shutdown_minutes,
+    default_emulator_idle_shutdown_minutes, default_loop_count_slow, default_loop_minutes,
+    default_simulator_idle_shutdown_minutes,
 };
 use super::*;
 
@@ -1830,6 +1831,21 @@ pub struct RawProof {
     /// the Android emulators it started itself (`emuidle`). `0` = never.
     #[serde(default = "default_emulator_idle_shutdown_minutes")]
     pub emulator_idle_shutdown_minutes: u64,
+    /// Loops of the selected flows when one loop takes
+    /// `loop_minutes_threshold` minutes or less. `0` = the scope file's
+    /// `loop_count` (default 5).
+    #[serde(default)]
+    pub loop_count_fast: u32,
+    /// Loops when one loop takes longer than `loop_minutes_threshold`.
+    #[serde(default = "default_loop_count_slow")]
+    pub loop_count_slow: u32,
+    /// Minutes one loop may take and still get `loop_count_fast` loops.
+    /// `0` = always `loop_count_fast`.
+    #[serde(default = "default_loop_minutes")]
+    pub loop_minutes_threshold: u32,
+    /// Per app repo settings: `[proof.repo.<name>]`.
+    #[serde(default)]
+    pub repo: BTreeMap<String, RawProofRepo>,
 }
 
 impl Default for RawProof {
@@ -1840,8 +1856,40 @@ impl Default for RawProof {
             scope_file: String::new(),
             simulator_idle_shutdown_minutes: default_simulator_idle_shutdown_minutes(),
             emulator_idle_shutdown_minutes: default_emulator_idle_shutdown_minutes(),
+            loop_count_fast: 0,
+            loop_count_slow: default_loop_count_slow(),
+            loop_minutes_threshold: default_loop_minutes(),
+            repo: BTreeMap::new(),
         }
     }
+}
+
+/// `[proof.repo.<name>]`: one app repo's proof lane settings. Every key is
+/// off when unset.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawProofRepo {
+    /// Globs of config or startup paths. A diff where every path matches one
+    /// (and no flow rule) loops only `config_only_loop_flows`.
+    #[serde(default)]
+    pub config_only_globs: Vec<String>,
+    /// The smoke subset a config-only diff loops.
+    #[serde(default)]
+    pub config_only_loop_flows: Vec<String>,
+    /// Carry passed flow runs over to a retry on the same head and build.
+    #[serde(default)]
+    pub carry_over: bool,
+    /// Check the host before a lane starts.
+    #[serde(default)]
+    pub preflight: bool,
+    /// The env file the lane needs: absolute, or relative to the checkout.
+    #[serde(default)]
+    pub env_file: String,
+    /// The Dev Client's iOS bundle id.
+    #[serde(default)]
+    pub ios_bundle_id: String,
+    /// The Dev Client's Android package.
+    #[serde(default)]
+    pub android_package: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

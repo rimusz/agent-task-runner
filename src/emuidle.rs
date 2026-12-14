@@ -136,6 +136,33 @@ impl Adb {
             .flatten()
     }
 
+    /// Serials adb lists in state `device` (emulators and physical devices
+    /// that are up and authorized).
+    pub fn online(&self) -> Result<Vec<String>> {
+        let out = self.run(&["devices"], LIST_TIMEOUT)?;
+        if !out.status.success() {
+            bail!(
+                "adb devices exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(parse_online(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    /// `adb -s <serial> shell dumpsys package <pkg>` output, `None` when
+    /// adb fails.
+    pub fn dumpsys_package(&self, serial: &str, pkg: &str) -> Result<Option<String>> {
+        let out = self.run(
+            &["-s", serial, "shell", "dumpsys", "package", pkg],
+            LIST_TIMEOUT,
+        )?;
+        Ok(out
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+    }
+
     /// `adb -s <serial> emu kill`. Refuses a serial that is not an emulator.
     pub fn kill(&self, serial: &str) -> Result<()> {
         if !is_emulator_serial(serial) {
@@ -206,6 +233,21 @@ pub fn parse_devices(text: &str) -> Vec<Device> {
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out.dedup_by(|a, b| a.id == b.id);
+    out
+}
+
+/// `adb devices` output -> the serials in state `device`, sorted.
+pub fn parse_online(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let serial = words.next()?;
+            (words.next() == Some("device")).then(|| serial.to_string())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
     out
 }
 

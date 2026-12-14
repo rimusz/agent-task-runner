@@ -1639,7 +1639,97 @@ standing_approval = ""  # text added to the pre-authorized block of a proof lane
 scope_file = ""         # proof scope map used when the repo has none of its own; empty = built-in example
 simulator_idle_shutdown_minutes = 20  # shut down the iOS simulators atr booted after this many minutes with no iOS lane; 0 = never
 emulator_idle_shutdown_minutes = 20   # stop the Android emulators atr started after this many minutes with no Android lane; 0 = never
+loop_count_fast = 0          # loops when one loop takes loop_minutes_threshold minutes or less; 0 = the scope file's loop_count (default 5)
+loop_count_slow = 3          # loops when one loop takes longer
+loop_minutes_threshold = 10  # 0 = always loop_count_fast (the count before #504)
+
+# One table per app repo, named like app_repos. Every key is off when unset.
+[proof.repo.app-repo]
+config_only_globs = []       # config or startup paths; a diff of only these loops config_only_loop_flows
+config_only_loop_flows = []  # the smoke subset for such a diff, e.g. ["customer.smoke"]
+carry_over = false           # a retry on the same head and Dev Client build skips flow runs that passed
+preflight = false            # check the host before a proof lane starts
+env_file = ""                # the env file the lane needs: absolute, or relative to the repo checkout
+ios_bundle_id = ""           # the Dev Client's iOS bundle id (preflight, carry_over)
+android_package = ""         # the Dev Client's Android package (preflight, carry_over)
 ```
+
+### Loop count by cost (`[proof] loop_count_*`)
+
+On by default. One full pass of the suite comes first, then the loops of the
+selected flows: `loop_count_fast` loops (default: the scope file's
+`loop_count`, 5) when one loop takes `loop_minutes_threshold` minutes or less
+(default 10), else `loop_count_slow` (default 3). atr does not run the flows
+itself, so the rule goes into the lane's `## Proof scope` block: the agent
+takes the time of one loop from what those flows took in the full pass or
+from loop1, decides before loop2, keeps the count, and says
+`LOOPS: N (one loop M min)` in its final message. PASS is N/N for the N it
+chose. The CLI also gets `ATR_LOOP_COUNT_FAST`, `ATR_LOOP_COUNT_SLOW` and
+`ATR_LOOP_MINUTES` for a driver script. `loop_minutes_threshold = 0`, or a
+slow count not below the fast one, is a fixed count and the prompt reads as
+before. A retry that carries credit over (below) keeps the count of the run
+it carries from.
+
+### Per app repo (`[proof.repo.<name>]`)
+
+The name is matched like `app_repos`: the checkout folder name, or the
+GitHub slug or name of the `[[repo]]` at that path, any case. A table for a
+repo outside `app_repos` only has `preflight`; `atr doctor` warns about keys
+that cannot work there (`proof repos`).
+
+**Config-only diffs.** With `config_only_globs` and `config_only_loop_flows`
+both set, a pull request whose every changed path matches one of the globs,
+and no flow rule of the scope map, loops only the smoke subset after the
+full pass. Use it for app entry, API and environment config: paths that touch
+no screen and no flow file. The note is `loop-flows config-only diff: smoke
+subset <flows>`. A path that also matches a flow rule is not config-only, so
+the flow wins. An explicit `--loop-flows` or a `loop-flows:` brief line still
+wins over the diff. A subset that names a flow outside the suite is ignored
+(logged) and the usual derivation runs. Globs work like the scope map's:
+case-insensitive, `*` does not cross `/`, `**` does.
+
+```toml
+[proof.repo.app-repo]
+config_only_globs = ["mobile/App.js", "mobile/app.config.*", "mobile/src/config/**", "**/.env*"]
+config_only_loop_flows = ["customer.smoke"]
+```
+
+**Credit carry-over.** With `carry_over = true` (and the Dev Client id for the
+lane's platform, `ios_bundle_id` / `android_package`), the agent appends one
+line per flow run to `$ATR_PROOF_CREDIT_FILE` (`PASS full customer.smoke`,
+`FAIL loop2 provider.smoke`, and `LOOPS <N> <minutes>`). When the run ends,
+whatever its outcome (a stall and a failure included), atr keeps the flow
+runs that passed in the state db for that repo and lane, with the head commit
+and the Dev Client build they ran on. The next run on the same head and build
+(a resume, a retry, or a new task such as `<key>-r2`) is told which flow runs
+already passed and runs only the failed and unrun ones. A new head commit or
+a new Dev Client build drops all credit, and so does a `PASS` verdict.
+
+- The build is read from the host, not from the agent: on iOS the installed
+  app's bundle path and time on the booted simulator (`simctl
+  get_app_container`), on Android `versionCode` and `lastUpdateTime` from
+  `adb shell dumpsys package`. A reinstall is a new build. It is read at the
+  start and at the end of the run: a build that changed during the run drops
+  the credit, and one that cannot be read at the end adds nothing.
+- No Dev Client id, no booted device, or no head commit: that run carries
+  nothing and records nothing.
+- The task that carried credit over shows it on `/status` as
+  `tasks[].proof_credit` (`3 flow runs carried over from run 41
+  (app-repo-12-ios)`), also added to `verdict_line`.
+- A flow run that failed is not carried: the retry runs it again, and its
+  result there counts.
+
+**Host preflight.** With `preflight = true`, before a proof lane on that repo
+starts, atr checks in this order: a booted iOS simulator (iOS lane, also a
+proof lane with no platform) or an Android emulator or device that is up
+(`adb devices`, Android lane); the `env_file`, when set; the Dev Client
+(`ios_bundle_id` / `android_package`, when set) installed on that device. The
+first check that fails stops the lane before a worktree or a run exists: the
+task goes to `needs_attention` with one reason, for example `PREFLIGHT FAILED
+app-repo-12-ios on host-a: simulator: no iOS simulator is booted. The lane
+was not started.` Fix the host and retry the task. `ATR_SIMCTL=off` /
+`ATR_ADB=off` make the device checks fail on that host. With preflight on,
+keep a simulator booted: the idle shutdown only stops the ones atr booted.
 
 ### Simulator idle shutdown (`[proof] simulator_idle_shutdown_minutes`)
 

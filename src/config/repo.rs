@@ -505,6 +505,19 @@ impl Config {
             })
     }
 
+    /// The `[proof.repo.<name>]` table of a checkout path (or slug), by its
+    /// own name or the GitHub slug or name of the `[[repo]]` at that path.
+    pub fn proof_repo_for(&self, path: &str) -> Option<ProofRepo> {
+        if let Some(r) = self.proof.repo_settings(path) {
+            return Some(r.clone());
+        }
+        let e = self.repo_for_path(Path::new(path))?;
+        self.proof
+            .repo_settings(&e.github)
+            .or_else(|| self.proof.repo_settings(&e.name))
+            .cloned()
+    }
+
     pub fn repo_for_path(&self, path: &Path) -> Option<RepoEntry> {
         self.effective_repos()
             .into_iter()

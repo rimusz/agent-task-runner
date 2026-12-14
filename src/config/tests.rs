@@ -1759,6 +1759,44 @@ fn proof_section_names_app_repos_by_their_last_part() {
 }
 
 #[test]
+fn proof_loop_rule_and_repo_tables_default_off_and_load() {
+    let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
+    let none = parse_config_toml(base).unwrap();
+    assert_eq!(none.proof.loop_count_fast, 0);
+    assert_eq!(none.proof.loop_count_slow, 3);
+    assert_eq!(none.proof.loop_minutes_threshold, 10);
+    assert!(none.proof.repos.is_empty());
+    assert!(none.proof_repo_for("/home/user/src/app-repo").is_none());
+    let text = format!(
+        "{base}[proof]\napp_repos = [\"app-repo\"]\nloop_count_fast = 6\nloop_count_slow = 2\nloop_minutes_threshold = 15\n\
+         [proof.repo.\"Example/App-Repo\"]\nconfig_only_globs = [\" mobile/App.js \", \"\"]\nconfig_only_loop_flows = [\"customer.smoke\"]\n\
+         carry_over = true\npreflight = true\nenv_file = \" mobile/.env \"\nios_bundle_id = \"com.example.app\"\nandroid_package = \"com.example.app.dev\"\n"
+    );
+    assert!(unknown_keys(&text).is_empty(), "{:?}", unknown_keys(&text));
+    let cfg = parse_config_toml(&text).unwrap();
+    assert_eq!(
+        (
+            cfg.proof.loop_count_fast,
+            cfg.proof.loop_count_slow,
+            cfg.proof.loop_minutes_threshold
+        ),
+        (6, 2, 15)
+    );
+    let r = cfg.proof_repo_for("/home/user/src/app-repo").unwrap();
+    assert_eq!(r.name, "app-repo");
+    assert_eq!(r.config_only_globs, ["mobile/App.js"]);
+    assert_eq!(r.config_only_loop_flows, ["customer.smoke"]);
+    assert!(r.carry_over && r.preflight);
+    assert_eq!(r.env_file, "mobile/.env");
+    assert_eq!(r.dev_client_for("ios"), Some("com.example.app"));
+    assert_eq!(r.dev_client_for("android"), Some("com.example.app.dev"));
+    assert!(cfg.proof_repo_for("/home/user/src/other").is_none());
+    // A misspelt key in the table is reported like any other.
+    let bad = format!("{base}[proof.repo.app-repo]\ncarry_overr = true\n");
+    assert_eq!(unknown_keys(&bad).len(), 1);
+}
+
+#[test]
 fn hub_review_status_prefix_and_deny_branches_are_checked() {
     let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
     let cfg = parse_config_toml(&format!(

@@ -116,6 +116,17 @@ impl Simctl {
         parse_booted(&String::from_utf8_lossy(&out.stdout))
     }
 
+    /// `simctl get_app_container <udid> <bundle> app`: the installed app's
+    /// bundle path on that simulator, `None` when it is not installed there.
+    pub fn app_container(&self, udid: &str, bundle: &str) -> Result<Option<PathBuf>> {
+        let out = self.run(&["get_app_container", udid, bundle, "app"], LIST_TIMEOUT)?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+    }
+
     pub fn shutdown(&self, udid: &str) -> Result<()> {
         let out = self.run(&["shutdown", udid], SHUTDOWN_TIMEOUT)?;
         if !out.status.success() {
