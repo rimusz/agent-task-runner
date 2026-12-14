@@ -859,7 +859,7 @@ fn is_stuck(row: &Value) -> bool {
 /// own line under the headline, in this order: (row reason, one, many with
 /// `{n}`).
 const STUCK_FAILED: &str = "failed in the last 24 hours";
-const STUCK_NEEDS: &str = "asked for you in the last 24 hours";
+const STUCK_NEEDS: &str = "needed a look in the last 24 hours";
 const STUCK_SILENT: &str = "its machine stopped answering";
 const STUCK_CLOSED: &str = "the hub closed it: open too long";
 const STUCK_LINES: [(&str, &str, &str); 4] = [
@@ -870,8 +870,8 @@ const STUCK_LINES: [(&str, &str, &str); 4] = [
     ),
     (
         STUCK_NEEDS,
-        "1 task asked for you in the last 24 hours",
-        "{n} tasks asked for you in the last 24 hours",
+        "1 task needed a look in the last 24 hours",
+        "{n} tasks needed a look in the last 24 hours",
     ),
     (
         STUCK_SILENT,
@@ -2064,8 +2064,8 @@ fn worker_recent_rows(i: &Input<'_>, when: &When<'_>, st: &Value) -> Vec<Value> 
                     let ended = ended_since(i, t);
                     let lead = match (sent_back_owner(cfg, t), &ended) {
                         (Some(o), _) => Some(format!("sent back to {o}")),
-                        (None, Some(_)) => Some("needed you".to_string()),
-                        (None, None) if w.is_empty() => Some("needs you".to_string()),
+                        (None, Some(_)) => Some("needed a look".to_string()),
+                        (None, None) if w.is_empty() => Some("needs a look".to_string()),
                         (None, None) => None,
                     };
                     let lead = match (lead, ended) {
@@ -2272,8 +2272,8 @@ fn worker_rows(
                     let lead = if status == "needs_attention" {
                         let lead = match sent_back_owner(i.cfg, t) {
                             Some(o) => format!("sent back to {o}"),
-                            None if ended.is_some() => "needed you".to_string(),
-                            None => "needs you".to_string(),
+                            None if ended.is_some() => "needed a look".to_string(),
+                            None => "needs a look".to_string(),
                         };
                         match &ended {
                             Some(e) => format!("{lead}, {e}"),

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Hub dashboard wording: a task that ended `needs_attention` reads `needs a look` (was `needs you`; `needed a look` once its pull request or issue ended), and the summary line reads `N tasks needed a look in the last 24 hours` (was `asked for you`). The Items box and the chat bots keep their own `needs you` status. LOCKSTEP: none (display text only).
 - Hub dashboard: the machine cards show the hub's host and say where the hub runs. A hub on a host with no worker of its own gets a `hub` card (up while the page answers, not counted in the machines-up total). A worker that runs on the hub's host (`local = true`, a loopback `status_url`, or a `status_url` naming the hub's host) shares one card with the hub, marked `hub and worker`, instead of two cards for one host. Every `[[worker]]` in the hub's config still gets a card with its state, atr version, load, memory and slots. LOCKSTEP: none (`/hub.json` `workers[]` gains `roles` and `roles_text`; no field removed).
 
 ## v0.1.90 (2026-12-13)

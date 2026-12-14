@@ -725,7 +725,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     assert_eq!(s.len(), 2, "{s:?}");
     assert_eq!(
         s.iter().find(|r| r["what"] == "app-repo #403").unwrap()["reason"],
-        "needs you: tests edited; approve to continue"
+        "needs a look: tests edited; approve to continue"
     );
     assert_eq!(
         s.iter().find(|r| r["what"] == "app-repo #404").unwrap()["reason"],
@@ -768,7 +768,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
         lines,
         [
             ("1 task failed in the last 24 hours", "failed"),
-            ("1 task asked for you in the last 24 hours", "failed"),
+            ("1 task needed a look in the last 24 hours", "failed"),
         ]
     );
     assert_eq!(
@@ -779,7 +779,7 @@ fn tasks_are_grouped_with_plain_reasons_and_links() {
     let stuck_of = |what: &str| s.iter().find(|r| r["what"] == what).unwrap()["stuck"].clone();
     assert_eq!(
         stuck_of("app-repo #403"),
-        "asked for you in the last 24 hours"
+        "needed a look in the last 24 hours"
     );
     assert_eq!(stuck_of("app-repo #404"), "failed in the last 24 hours");
     assert!(f30
@@ -3212,7 +3212,7 @@ fn class_places_read_as_ordinals() {
 }
 
 /// #424: a needs_attention task whose repo has an owner is "sent back to"
-/// that owner: no stuck row, no "asked for you" line, a neutral headline.
+/// that owner: no stuck row, no "needed a look" line, a neutral headline.
 #[test]
 fn needs_attention_sent_back_to_the_repo_owner_is_counted_per_owner() {
     let row = |key: &str, issue: i64, why: &str| {
@@ -3266,7 +3266,7 @@ owner = "app-bot"
 }
 
 /// #424: the hub's `[notify] human_classes` read the worker's
-/// `attention_class`: such a row stays a stuck "needs you". A repo the hub
+/// `attention_class`: such a row stays a stuck "needs a look". A repo the hub
 /// has no owner for uses the worker's `sent_back_to`.
 #[test]
 fn a_human_class_stays_stuck_and_a_worker_owner_is_used_when_the_hub_has_none() {
@@ -3326,7 +3326,10 @@ owner = "app-bot"
         .find(|r| r["what"] == "example-app #1")
         .unwrap();
     assert!(
-        human["reason"].as_str().unwrap().starts_with("needs you"),
+        human["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("needs a look"),
         "{human}"
     );
     assert!(human.get("stuck").is_some(), "{human}");
@@ -3335,7 +3338,10 @@ owner = "app-bot"
         .find(|r| r["what"] == "example-app #3")
         .unwrap();
     assert!(
-        shadow["reason"].as_str().unwrap().starts_with("needs you"),
+        shadow["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("needs a look"),
         "{shadow}"
     );
     assert!(shadow.get("stuck").is_some(), "{shadow}");
@@ -3598,7 +3604,7 @@ fn begin_lets_one_read_of_a_worker_run_at_a_time() {
 /// A task that ended needs_attention is a problem only while it is not
 /// handled: no owner has it and its pull request (or issue) is still open.
 /// One GitHub has merged or closed since stays in the Failed list, with no
-/// stuck badge, no "asked for you" line and no sent-back count. A cancelled
+/// stuck badge, no "needed a look" line and no sent-back count. A cancelled
 /// task is not counted either.
 #[test]
 fn needs_attention_of_a_merged_or_closed_item_does_not_raise_the_headline() {
@@ -3665,7 +3671,7 @@ status_url = "http://127.0.0.1:3/status"
     let overall = &v["overall"];
     assert_eq!(overall["level"], "ok", "{overall}");
     assert_eq!(overall["problems"], json!([]), "{overall}");
-    assert!(!overall.to_string().contains("asked for you"), "{overall}");
+    assert!(!overall.to_string().contains("needed a look"), "{overall}");
     assert_eq!(overall["sent_back"], "sent back to app-bot (1)");
     assert!(
         overall["summary"].as_str().unwrap().contains("0 stuck"),
@@ -3686,10 +3692,10 @@ status_url = "http://127.0.0.1:3/status"
     };
     assert_eq!(
         reason("example-app #1"),
-        "needed you, pull request merged since: passed with nothing delivered: 1 unpushed commit"
+        "needed a look, pull request merged since: passed with nothing delivered: 1 unpushed commit"
     );
     assert!(
-        reason("example-app #2").starts_with("needed you, issue closed since: "),
+        reason("example-app #2").starts_with("needed a look, issue closed since: "),
         "{}",
         reason("example-app #2")
     );
@@ -3715,7 +3721,7 @@ status_url = "http://127.0.0.1:3/status"
             .to_string()
     };
     assert!(
-        why("#1").starts_with("needed you, pull request merged since: "),
+        why("#1").starts_with("needed a look, pull request merged since: "),
         "{recent:?}"
     );
     assert!(
@@ -3724,7 +3730,7 @@ status_url = "http://127.0.0.1:3/status"
     );
     assert_eq!(
         why("#2"),
-        "needed you, issue closed since: passed with nothing delivered: 1 unpushed commit"
+        "needed a look, issue closed since: passed with nothing delivered: 1 unpushed commit"
     );
     // Still open and routed: no "since" suffix.
     assert_eq!(
@@ -3738,7 +3744,7 @@ status_url = "http://127.0.0.1:3/status"
 }
 
 /// The same task while its pull request is open and no owner has it still
-/// asks for the operator, and only then says "asked for you".
+/// asks for the operator, and only then says "needed a look".
 #[test]
 fn an_unrouted_open_needs_attention_still_asks_for_you() {
     let mut t = task(
@@ -3769,7 +3775,7 @@ github = "example/app-repo"
         .iter()
         .map(|p| p["text"].as_str().unwrap())
         .collect();
-    assert_eq!(texts, ["1 task asked for you in the last 24 hours"]);
+    assert_eq!(texts, ["1 task needed a look in the last 24 hours"]);
 }
 
 #[test]
