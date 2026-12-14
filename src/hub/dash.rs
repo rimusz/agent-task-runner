@@ -1583,58 +1583,87 @@ pub(crate) fn same_host_workers(
 }
 
 /// Whether `host` (an address or a name) is an address of this machine: a
-/// loopback address, or one a socket can bind here. Answers are kept for
-/// [`HERE_TTL`] so the page does not resolve names on every build.
+/// loopback address, or one a socket can bind here. A name is resolved on a
+/// thread of its own that records its answer for [`HERE_TTL`] when it ends, so
+/// a slow resolver costs the page at most [`RESOLVE_LIMIT`] once, never starts
+/// a second lookup of the same name while one runs, and a late answer is used
+/// by the next call.
 pub(crate) fn address_is_here(host: &str) -> bool {
-    use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
-    type Memo = std::collections::HashMap<String, (std::time::Instant, bool)>;
-    static MEMO: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some((at, v)) = crate::util::lock_or_recover(memo).get(host) {
-        if at.elapsed() < HERE_TTL {
-            return *v;
-        }
-    }
+    static MEMO: std::sync::LazyLock<HereMemo> = std::sync::LazyLock::new(Default::default);
+    here_with(
+        &MEMO,
+        host,
+        RESOLVE_LIMIT,
+        std::sync::Arc::new(|name: &str| -> Vec<std::net::IpAddr> {
+            use std::net::ToSocketAddrs;
+            (name, 0u16)
+                .to_socket_addrs()
+                .map(|it| it.map(|sa| sa.ip()).collect())
+                .unwrap_or_default()
+        }),
+    )
+}
+
+#[derive(Default, Clone)]
+struct HereEntry {
+    /// The last finished answer and when it ended.
+    done: Option<(std::time::Instant, bool)>,
+    /// A lookup is running since then.
+    pending: Option<std::time::Instant>,
+}
+
+/// Name -> the addresses it resolves to.
+type Resolver = std::sync::Arc<dyn Fn(&str) -> Vec<std::net::IpAddr> + Send + Sync>;
+
+type HereMemo = std::sync::Mutex<std::collections::HashMap<String, HereEntry>>;
+
+fn ip_is_here(a: std::net::IpAddr) -> bool {
+    let a = a.to_canonical();
     // The unspecified address binds anywhere: it is nobody's address.
-    let local = |a: IpAddr| {
-        !a.to_canonical().is_unspecified() && (a.is_loopback() || UdpSocket::bind((a, 0)).is_ok())
-    };
-    let v = match host.parse::<IpAddr>() {
-        Ok(a) => local(a),
-        Err(_) => {
-            // A name is resolved on its own thread with a short limit, so a
-            // slow resolver cannot hold the page; a miss is kept like a hit.
-            let (tx, rx) = std::sync::mpsc::channel();
-            let name = host.to_string();
-            std::thread::spawn(move || {
-                let ips: Vec<IpAddr> = (name.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map(|it| it.map(|sa| sa.ip()).collect())
-                    .unwrap_or_default();
-                let _ = tx.send(ips);
-            });
-            match rx.recv_timeout(RESOLVE_LIMIT) {
-                Ok(ips) => ips.into_iter().any(local),
-                Err(_) => {
-                    // No answer in time: not local for now, asked again soon.
-                    let soon = std::time::Instant::now()
-                        .checked_sub(HERE_TTL - RESOLVE_RETRY)
-                        .unwrap_or_else(std::time::Instant::now);
-                    crate::util::lock_or_recover(memo).insert(host.to_string(), (soon, false));
-                    return false;
-                }
-            }
+    !a.is_unspecified() && (a.is_loopback() || std::net::UdpSocket::bind((a, 0)).is_ok())
+}
+
+fn here_with(memo: &'static HereMemo, host: &str, wait: Duration, resolve: Resolver) -> bool {
+    use std::time::Instant;
+    if let Ok(a) = host.parse::<std::net::IpAddr>() {
+        return ip_is_here(a);
+    }
+    let stale = {
+        let mut m = crate::util::lock_or_recover(memo);
+        let e = m.entry(host.to_string()).or_default();
+        if let Some((_, v)) = e.done.filter(|(at, _)| at.elapsed() < HERE_TTL) {
+            return v;
         }
+        let stale = e.done.map(|(_, v)| v).unwrap_or(false);
+        if e.pending.is_some_and(|t| t.elapsed() < RESOLVE_STUCK) {
+            // One lookup of a name at a time; its answer lands in the memo.
+            return stale;
+        }
+        e.pending = Some(Instant::now());
+        stale
     };
-    crate::util::lock_or_recover(memo).insert(host.to_string(), (std::time::Instant::now(), v));
-    v
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    std::thread::spawn(move || {
+        let v = resolve(&name).into_iter().any(ip_is_here);
+        crate::util::lock_or_recover(memo).insert(
+            name,
+            HereEntry {
+                done: Some((Instant::now(), v)),
+                pending: None,
+            },
+        );
+        let _ = tx.send(v);
+    });
+    rx.recv_timeout(wait).unwrap_or(stale)
 }
 
 const HERE_TTL: Duration = Duration::from_secs(300);
 /// The longest a page waits for one name to resolve.
 const RESOLVE_LIMIT: Duration = Duration::from_secs(1);
-/// How soon a name that did not resolve in time is tried again.
-const RESOLVE_RETRY: Duration = Duration::from_secs(15);
+/// A lookup that has not ended after this long is taken for lost and may be
+/// started again.
+const RESOLVE_STUCK: Duration = Duration::from_secs(60);
 
 /// This host's name, looked up once. `None` when `hostname` fails or says
 /// nothing: nothing is then matched by name and the card is just `hub`.

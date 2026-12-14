@@ -483,6 +483,7 @@ fn the_address_check_knows_loopback_and_not_a_documentation_address() {
     assert!(!address_is_here("0.0.0.0"));
     assert!(!address_is_here("::"));
     assert!(!address_is_here("::ffff:0.0.0.0"));
+    assert!(address_is_here("::ffff:127.0.0.1"));
     // 192.0.2.0/24 is reserved for documentation: never an address of a host.
     assert!(!address_is_here("192.0.2.77"));
 }
@@ -4020,4 +4021,43 @@ fn a_coding_only_worker_card_says_it_takes_no_proof_lane() {
     assert!(card(&v, "m1")["details"]
         .to_string()
         .contains("Ready to test right now"));
+}
+
+#[test]
+fn a_name_that_resolves_late_is_local_on_the_next_call_and_one_lookup_runs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let memo: &'static HereMemo = Box::leak(Box::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let resolve: Resolver = Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        vec!["127.0.0.1".parse().unwrap()]
+    });
+    let wait = Duration::from_millis(10);
+    // The answer is not there in time: not local yet, and a second call while
+    // the lookup runs starts no second one.
+    assert!(!here_with(memo, "late.example.net", wait, resolve.clone()));
+    assert!(!here_with(memo, "late.example.net", wait, resolve.clone()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The lookup ends by itself and the next call sees its answer.
+    let mut local = false;
+    for _ in 0..100 {
+        if here_with(memo, "late.example.net", wait, resolve.clone()) {
+            local = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(local, "the late answer was never used");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "kept, not looked up again");
+    // A name that is not this host stays not local.
+    let other: Resolver = Arc::new(|_| vec!["192.0.2.9".parse().unwrap()]);
+    assert!(!here_with(
+        memo,
+        "far.example.net",
+        Duration::from_secs(5),
+        other
+    ));
 }
