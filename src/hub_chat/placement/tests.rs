@@ -326,24 +326,21 @@ fn a_lost_answer_is_read_again_before_anything_moves() {
     assert!(!ambiguous(
         "worker m1 refused it (its run has started). The turn stays there."
     ));
-    // After a lost drop answer: the old worker still lists it queued or
-    // running, so it kept it; waiting, or gone, means it let go.
-    assert!(!let_go(Some(Some("queued"))));
-    assert!(!let_go(Some(Some("running"))));
-    assert!(let_go(Some(Some("waiting"))));
-    assert!(let_go(Some(None)));
-    // The read failed: not known, so it did not let go (yet).
-    assert!(!let_go(None));
-    assert!(has_it(Some(Some("queued"))));
-    assert!(!has_it(Some(Some("waiting"))) && !has_it(None));
-    // A refusal after a lost drop: that drop went through, unless it started.
-    assert!(released_before(
-        "worker m1 refused it (it is waiting, not queued)."
-    ));
-    assert!(released_before(
-        "worker m1 refused it (it has no message waiting)."
-    ));
-    assert!(!released_before(
-        "worker m1 refused it (its run has started)."
-    ));
+    // After a lost chat answer: the new worker lists the turn, or a run of
+    // it started since the hub sent it, so it took it; the read failed, not
+    // known (the turn is not handed back blind).
+    let sent = 1_800_000_000;
+    assert_eq!(took_it(Some(Some(("queued", ""))), sent), Some(true));
+    assert_eq!(took_it(Some(Some(("running", ""))), sent), Some(true));
+    assert_eq!(
+        took_it(Some(Some(("waiting", "2027-01-15T08:00:00Z"))), sent),
+        Some(true),
+        "it ran already"
+    );
+    assert_eq!(
+        took_it(Some(Some(("waiting", "2020-01-01T00:00:00Z"))), sent),
+        Some(false)
+    );
+    assert_eq!(took_it(Some(None), sent), Some(false));
+    assert_eq!(took_it(None, sent), None);
 }

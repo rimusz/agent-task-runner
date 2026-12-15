@@ -452,8 +452,17 @@ fn set_turn(m: &Mesh, f: impl FnOnce(&mut crate::hub_chat::placement::Turn)) {
         .unwrap();
 }
 
+fn busy_queued() -> Value {
+    report(
+        14.0,
+        Some("CPU load high"),
+        json!([{"key": "tg42", "status": "queued"}]),
+        json!({}),
+    )
+}
+
 #[test]
-fn a_lost_drop_answer_moves_the_hubs_copy_once_the_worker_let_go() {
+fn a_lost_drop_answer_is_asked_again_and_moves_what_the_worker_handed_over() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
     m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
@@ -463,27 +472,94 @@ fn a_lost_drop_answer_moves_the_hubs_copy_once_the_worker_let_go() {
     send_all(&m, say(&m.hub, &tg_msg("second message")));
     // The drop went through on m1 but its answer was lost; the hub's view
     // of m1 is the old one (still queued).
-    crate::hub_chat::placement::release_queued(&m.worker, "tg42").unwrap();
-    set_turn(&m, |t| t.dropping = true);
-    seen(
-        &m,
-        "m1",
-        report(
-            14.0,
-            Some("CPU load high"),
-            json!([{"key": "tg42", "status": "queued"}]),
-            json!({}),
-        ),
+    let dropped = crate::hub_chat::placement::release_queued(&m.worker, "tg42").unwrap();
+    assert_eq!(dropped, ["first message", "second message"]);
+    // Asked again, m1 gives the same messages.
+    assert_eq!(
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42").unwrap(),
+        dropped
     );
+    set_turn(&m, |t| t.dropping = true);
+    seen(&m, "m1", busy_queued());
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
-    age_turn(&m, 90);
     crate::hub_chat::placement::tend_turns(&m.hub);
-    // m1 says the turn is no longer queued: that drop went through, so the
-    // hub's own copy goes to m2. Nothing is lost or left on m1.
     let t = turn(&m).unwrap();
     assert!(t.worker == "m2" && !t.dropping && !t.stay, "{t:?}");
     assert_eq!(bodies(&m2.shared), ["first message\n\nsecond message"]);
     assert!(bodies(&m.worker).is_empty());
+}
+
+#[test]
+fn a_lost_drop_answer_for_a_turn_that_ran_moves_nothing() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    // The drop never landed: the gate opened and m1 ran the turn, which
+    // leaves it waiting, as a drop would.
+    let ids: Vec<i64> = m
+        .worker
+        .db
+        .pending_messages("tg42")
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let run = m.worker.db.start_run("tg42", "claude", "opus").unwrap();
+    m.worker.db.mark_consumed(&ids, run).unwrap();
+    m.worker.db.finish_run(run, "success", Some(0)).unwrap();
+    m.worker.db.set_status("tg42", "waiting").unwrap();
+    assert_eq!(
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42").unwrap_err(),
+        "it already ran"
+    );
+    set_turn(&m, |t| t.dropping = true);
+    seen(&m, "m1", busy_queued());
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.worker == "m1" && t.stay && !t.dropping, "{t:?}");
+    assert!(
+        m2.shared.db.get_task("tg42").unwrap().is_none(),
+        "not placed again"
+    );
+}
+
+#[test]
+fn a_slack_turn_is_placed_but_not_tended() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    let outs =
+        crate::telegram::handle_slack_message(&m.hub, "D123", None, "U1", "hi from slack").unwrap();
+    assert!(!outs.is_empty());
+    assert!(m.worker.db.get_task("sl_D123").unwrap().is_some());
+    assert!(m
+        .hub
+        .db
+        .meta_with_prefix("hub_assistant_turn:")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_message_after_the_answer_starts_a_turn_of_its_own() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first")));
+    set_turn(&m, |t| {
+        t.moves = 1;
+        t.stay = true;
+    });
+    // Its answer took the "thinking" message's place; no tend since.
+    let hcfg = m.hub.config.read().unwrap().telegram.clone();
+    crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
+    send_all(&m, say(&m.hub, &tg_msg("next")));
+    let t = turn(&m).unwrap();
+    assert!(t.texts == ["next"] && t.moves == 0 && !t.stay, "{t:?}");
 }
 
 #[test]
