@@ -894,6 +894,30 @@ the issue. Proof lanes (`atr:<worker>:ios|android`), proof labels, and every
 other label keep `reply`. `[labels.<name>] output` overrides per label. See
 [CONFIG.md](CONFIG.md#github-intake-output).
 
+When a coding label (such as `atr:code`) is put on an **existing pull request**
+(#512), atr targets that pull request's own head branch instead of creating a
+new `<worktree_branch_prefix>/<key>` branch or opening a duplicate pull
+request:
+
+- **Same-repo PR:** atr fetches the pull request's head branch from `origin`
+  into the task's own worktree (never a pool slot), pushes fast-forward only
+  (never force-push), and records the existing pull request URL. If the head
+  branch moved forward while the task ran, atr rebases onto the new tip
+  (`--rebase-merges`) and retries the fast-forward push once; on a rebase
+  conflict or rewritten history, atr aborts the rebase, keeps the worktree, and
+  reports the failure without force-pushing.
+- **Fork PR or protected head branch:** atr refuses cleanly without pushing to
+  `origin` or opening a duplicate pull request (a fork PR is refused before any
+  agent runs; a protected-branch push refusal ends `needs_attention`).
+- **PR comment with `VERDICT:`:** every ending of a PR code-lane task — proven
+  (`VERDICT: PASS`), not proven (`VERDICT: NOT PROVEN`, `VERDICT: FLAKY`, a
+  missing verdict line, a no-op, or verification failure), `VERDICT: FAIL` (not
+  pushed), or push refused — posts one scrubbed comment starting `atr code (` on
+  that pull request carrying an explicit `VERDICT:` line. Workers skip comments
+  starting `atr code (` during comment polling, like `atr-hub:` and
+  `atr review (`. `/status` exposes `tasks[].verdict` and `tasks[].verdict_line`
+  for resting PR code-lane tasks as well as proof lanes.
+
 The output is set when the task is created; a comment (a follow-up) never
 changes it, and neither does `atr add --key <key>` (or `POST /tasks` with that
 `key`) without `--output`: only an output named in the request changes it (#337). A `pr` or `branch` task rests as `waiting` only after its work is

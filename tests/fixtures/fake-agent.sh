@@ -574,6 +574,30 @@ PY
     emit_success
     exit 0
     ;;
+  edit_assistant)
+    in_harness_worktree || { emit_success; exit 0; }
+    if [[ -f "$DIR/edit-file.txt" ]]; then
+      target_file=$(cat "$DIR/edit-file.txt")
+      printf '\n%s\n' "${ATR_FAKE_EDIT_LINE:-code-lane-edit}" >> "$target_file"
+    else
+      printf '\ncode-lane-edit\n' >> README.md
+    fi
+    if [[ -x "$DIR/during-run.sh" ]]; then
+      "$DIR/during-run.sh"
+    fi
+    TEXT="Applied the change.
+VERDICT: PASS"
+    if [[ -f "$DIR/assistant.txt" ]]; then
+      TEXT=$(cat "$DIR/assistant.txt")
+    fi
+    python3 - "$TEXT" "$sid" <<'PY'
+import json, sys
+text, sid = sys.argv[1], sys.argv[2]
+print(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":text}]}}), flush=True)
+print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":text,"session_id":sid,"total_cost_usd":0.01,"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":10,"output_tokens":8}}), flush=True)
+PY
+    exit 0
+    ;;
   check_only_artifacts)
     in_harness_worktree || { emit_success; exit 0; }
     mkdir -p ios android .expo .metro-cache .maestro/tests/run-1 maestro-output

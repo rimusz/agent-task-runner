@@ -216,13 +216,113 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     }
-    // `atr add --branch` (#302): the tree starts at the tip of that branch
-    // on origin, and a branch that is gone fails the task here.
+    // `atr add --branch` (#302) and `atr:code` on an existing PR (#512): the
+    // tree starts at the tip of that branch on origin, and a branch that is
+    // gone or from a fork never falls back to a new branch or duplicate PR.
     // A dry run leaves the named branch alone (no fetch, no ref moved).
-    let target =
+    let mut target =
         (ws_kind == crate::task::WorkspaceKind::Git && !assistant && !task.shadow && !cfg.dry_run)
             .then(|| crate::target_branch::get(&shared.db, &key))
             .flatten();
+    if let Some(t) = target.clone().filter(|t| t.is_existing_pr()) {
+        let pr_num = t.pr_number.unwrap();
+        let mut resolved = t;
+        let slug = entry
+            .as_ref()
+            .map(|e| e.github.trim().to_string())
+            .filter(|g| !g.is_empty());
+        match slug {
+            None if resolved.branch.is_empty() && !resolved.cross_repo => {
+                let why = format!(
+                    "pull request #{pr_num} has no head branch recorded and repo has no GitHub slug; not opening a duplicate pull request"
+                );
+                refuse_pr_code_target(&shared, &cfg, &key, &task, &resolved.branch, &why, true)?;
+                return Ok(());
+            }
+            None => {}
+            Some(slug) => {
+                // Always verify live PR state before starting when GitHub is
+                // configured, even when intake already recorded `headRefName`:
+                // a PR that merged or closed while queued must be refused
+                // instead of starting the agent or fast-forwarding a leftover
+                // head branch.
+                let (c2, p2, s2) = (cfg.clone(), shared.config_path.clone(), slug.clone());
+                let looked = tokio::task::spawn_blocking(move || {
+                    crate::target_branch::lookup_pr(&c2, &p2, &s2, pr_num)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("pr lookup task: {e}"))?;
+                match looked {
+                    Ok(crate::target_branch::PrLookup::Gone { merged }) => {
+                        let how = if merged { "merged" } else { "closed" };
+                        let why =
+                            format!("Not started: pull request {slug}#{pr_num} is already {how}.");
+                        refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
+                        return Ok(());
+                    }
+                    Ok(crate::target_branch::PrLookup::Open {
+                        branch,
+                        url,
+                        cross_repo,
+                    }) => {
+                        let pr_url = if url.is_empty() {
+                            resolved.pr_url.clone()
+                        } else {
+                            url
+                        };
+                        resolved = crate::target_branch::Target::for_pr(
+                            pr_num, &branch, &pr_url, cross_repo,
+                        );
+                        let _ = crate::target_branch::set(&shared.db, &key, &resolved);
+                    }
+                    Err(e) if resolved.branch.is_empty() && !resolved.cross_repo => {
+                        let why = format!(
+                            "could not resolve head branch for pull request #{pr_num}: {e:#}; not opening a duplicate pull request"
+                        );
+                        refuse_pr_code_target(
+                            &shared,
+                            &cfg,
+                            &key,
+                            &task,
+                            &resolved.branch,
+                            &why,
+                            true,
+                        )?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            task = %key,
+                            pr = pr_num,
+                            branch = %resolved.branch,
+                            "could not confirm pull request state before starting; continuing with recorded target: {e:#}"
+                        );
+                    }
+                }
+            }
+        }
+        if resolved.cross_repo {
+            let branch_note = if resolved.branch.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" (head branch `{}`)", resolved.branch.trim())
+            };
+            let why = format!(
+                "pull request #{pr_num} is from a fork{branch_note}; atr cannot push to a fork branch and will not open a duplicate pull request"
+            );
+            refuse_pr_code_target(&shared, &cfg, &key, &task, &resolved.branch, &why, true)?;
+            return Ok(());
+        }
+        if !crate::target_branch::is_valid_ref(&resolved.branch) {
+            let why = format!(
+                "pull request #{pr_num} head branch `{}` is not a valid git branch name; not opening a duplicate pull request",
+                resolved.branch
+            );
+            refuse_pr_code_target(&shared, &cfg, &key, &task, &resolved.branch, &why, true)?;
+            return Ok(());
+        }
+        target = Some(resolved);
+    }
     let mut branch_tip: Option<String> = None;
     if let Some(t) = target.as_ref() {
         let (r2, b2) = (repo.clone(), t.branch.clone());
@@ -882,6 +982,14 @@ pub(super) async fn run_claimed_with_proof_timings(
             crate::task::workspace_note(ws_kind, &wt.display().to_string(), output_kind)
         {
             rendered = crate::task::insert_before_messages(&rendered, &note);
+        }
+        if !assistant {
+            if let Some(t) = target.as_ref().filter(|t| t.is_existing_pr()) {
+                if let Some(pr_num) = t.pr_number {
+                    let note = prompt::code_pr_note(&t.branch, pr_num);
+                    rendered = crate::task::insert_before_messages(&rendered, &note);
+                }
+            }
         }
         if task.check_only && task.role != "plan" {
             rendered =
@@ -1630,6 +1738,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         }
         "no_op" => {
             let report = noop.clone().unwrap_or_default();
+            let model_text = crate::output::last_text(&shared, &key);
             shared.db.set_stall_retries(&key, 0)?;
             shared.db.clear_retry(&key)?;
             shared.db.set_tried(&key, None)?;
@@ -1642,6 +1751,19 @@ pub(super) async fn run_claimed_with_proof_timings(
             shared.db.set_status(&key, "needs_attention")?;
             tracing::warn!(task = %key, "{report}");
             notify_run(&shared, &cfg, notify::Event::NeedsAttention, &report, &task);
+            crate::output::maybe_post_code_pr_comment(
+                &shared,
+                &cfg,
+                &key,
+                &crate::output::CodeEnding::NotDelivered {
+                    branch: target
+                        .as_ref()
+                        .map(|t| t.branch.clone())
+                        .unwrap_or_default(),
+                    reason: report,
+                    model_text,
+                },
+            );
         }
         "success" => {
             shared.db.set_stall_retries(&key, 0)?;
@@ -1650,6 +1772,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             let _ = shared.db.set_degraded_until(&provider.name, None);
             let v = verify.unwrap_or_default();
             if v.reason.as_deref() == Some("tests_modified") {
+                let model_text = crate::output::last_text(&shared, &key);
                 shared.db.set_status(&key, "needs_attention")?;
                 notify_run(
                     &shared,
@@ -1657,6 +1780,19 @@ pub(super) async fn run_claimed_with_proof_timings(
                     notify::Event::NeedsAttention,
                     &format!("needs_attention {key} (tests_modified)"),
                     &task,
+                );
+                crate::output::maybe_post_code_pr_comment(
+                    &shared,
+                    &cfg,
+                    &key,
+                    &crate::output::CodeEnding::NotDelivered {
+                        branch: target
+                            .as_ref()
+                            .map(|t| t.branch.clone())
+                            .unwrap_or_default(),
+                        reason: "protected test files were modified".into(),
+                        model_text,
+                    },
                 );
             } else if !v.skipped && !v.passed {
                 let retry = !task.shadow || cfg.shadow.verify_mode == ShadowVerifyMode::Retry;
@@ -1679,6 +1815,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                     );
                     shared.kick.notify_waiters();
                 } else if retry {
+                    let model_text = crate::output::last_text(&shared, &key);
                     shared.db.set_status(&key, "needs_attention")?;
                     notify_run(
                         &shared,
@@ -1686,6 +1823,19 @@ pub(super) async fn run_claimed_with_proof_timings(
                         notify::Event::NeedsAttention,
                         &format!("needs_attention {key} (verify failed)"),
                         &task,
+                    );
+                    crate::output::maybe_post_code_pr_comment(
+                        &shared,
+                        &cfg,
+                        &key,
+                        &crate::output::CodeEnding::NotDelivered {
+                            branch: target
+                                .as_ref()
+                                .map(|t| t.branch.clone())
+                                .unwrap_or_default(),
+                            reason: "verification failed".into(),
+                            model_text,
+                        },
                     );
                 } else {
                     shared.db.set_verify_retries(&key, 0)?;
@@ -1718,6 +1868,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                         shared.kick.notify_waiters();
                     }
                     ReviewAfter::Attention => {
+                        let model_text = crate::output::last_text(&shared, &key);
                         shared.db.set_status(&key, "needs_attention")?;
                         notify_run(
                             &shared,
@@ -1725,6 +1876,19 @@ pub(super) async fn run_claimed_with_proof_timings(
                             notify::Event::NeedsAttention,
                             &format!("needs_attention {key} (review)"),
                             &task,
+                        );
+                        crate::output::maybe_post_code_pr_comment(
+                            &shared,
+                            &cfg,
+                            &key,
+                            &crate::output::CodeEnding::NotDelivered {
+                                branch: target
+                                    .as_ref()
+                                    .map(|t| t.branch.clone())
+                                    .unwrap_or_default(),
+                                reason: "review needs attention".into(),
+                                model_text,
+                            },
                         );
                     }
                     ReviewAfter::Skip | ReviewAfter::Done => {
@@ -1947,6 +2111,19 @@ pub(super) async fn run_claimed_with_proof_timings(
                 &task,
             );
             notify_held_dependents(&shared, &cfg, &key, task.shadow);
+            crate::output::maybe_post_code_pr_comment(
+                &shared,
+                &cfg,
+                &key,
+                &crate::output::CodeEnding::NotDelivered {
+                    branch: target
+                        .as_ref()
+                        .map(|t| t.branch.clone())
+                        .unwrap_or_default(),
+                    reason: "run was cancelled".into(),
+                    model_text: crate::output::last_text(&shared, &key),
+                },
+            );
         }
         "needs_attention" => {
             shared.db.unconsume_run(run_id)?;
@@ -2059,6 +2236,24 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &task,
                 );
                 notify_held_dependents(&shared, &cfg, &key, task.shadow);
+                let why = if result.snippet.trim().is_empty() {
+                    format!("run ended with {}", result.outcome)
+                } else {
+                    result.snippet.clone()
+                };
+                crate::output::maybe_post_code_pr_comment(
+                    &shared,
+                    &cfg,
+                    &key,
+                    &crate::output::CodeEnding::NotDelivered {
+                        branch: target
+                            .as_ref()
+                            .map(|t| t.branch.clone())
+                            .unwrap_or_default(),
+                        reason: why,
+                        model_text: crate::output::last_text(&shared, &key),
+                    },
+                );
             }
         }
     }
@@ -2177,6 +2372,42 @@ fn claim_named_branch(
             "branch `{branch}` is checked out at {at}{whose}; atr does not take a branch from another tree"
         );
     }
+    Ok(())
+}
+
+/// A PR code-lane task that cannot start (fork PR or unresolvable head
+/// branch, #512): park in `needs_attention`, never open a duplicate PR, and
+/// post a PR comment carrying `VERDICT: NOT PROVEN`.
+fn refuse_pr_code_target(
+    shared: &Arc<Shared>,
+    cfg: &Config,
+    key: &str,
+    task: &crate::db::Task,
+    branch: &str,
+    why: &str,
+    push_refused: bool,
+) -> Result<()> {
+    tracing::warn!(task = %key, "code lane PR refused: {why}");
+    let result = format!("VERDICT: NOT PROVEN — {why}");
+    shared.db.set_task_result(key, &result, "", None)?;
+    shared.db.set_status(key, "needs_attention")?;
+    let _ = shared.db.release_pool_slots(key);
+    crate::runnerlock::release_for_task(cfg, key);
+    notify_run(shared, cfg, notify::Event::NeedsAttention, &result, task);
+    let ending = if push_refused {
+        crate::output::CodeEnding::PushRefused {
+            branch: branch.to_string(),
+            reason: why.to_string(),
+            model_text: String::new(),
+        }
+    } else {
+        crate::output::CodeEnding::NotDelivered {
+            branch: branch.to_string(),
+            reason: why.to_string(),
+            model_text: String::new(),
+        }
+    };
+    crate::output::maybe_post_code_pr_comment(shared, cfg, key, &ending);
     Ok(())
 }
 

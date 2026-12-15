@@ -38,6 +38,13 @@ if [[ "$cmd $sub" == "pr create" && -f "$DIR/gh-allow-pr" ]]; then
   echo "https://github.com/example/repo/pull/7"
   exit 0
 fi
+if [[ "$cmd $sub" == "issue comment" && -f "$DIR/gh-allow-comment" ]]; then
+  printf '%s\n' "$@" >> "$DIR/gh-comment.log"
+  case " $* " in *" --body-file - "*) cat >> "$DIR/gh-comment.log" ;; esac
+  printf '\n---END-COMMENT---\n' >> "$DIR/gh-comment.log"
+  echo "https://github.com/example/repo/issues/1#issuecomment-1"
+  exit 0
+fi
 if [[ "$write" -eq 1 ]]; then
   echo "$*" >> "$DIR/gh-writes.log"
   echo "fake-gh: refusing write: $*" >&2
@@ -81,7 +88,9 @@ if [[ "$cmd" == "pr" && "$sub" == "list" ]]; then
   exit 0
 fi
 if [[ "$cmd" == "api" ]]; then
-  if [[ -f "$DIR/gh-comments.json" ]]; then
+  if [[ "$sub" == repos/*/pulls/* && -f "$DIR/gh-pr-meta.json" ]]; then
+    cat "$DIR/gh-pr-meta.json"
+  elif [[ -f "$DIR/gh-comments.json" ]]; then
     cat "$DIR/gh-comments.json"
   else
     echo '[]'
