@@ -1,6 +1,7 @@
 pub(crate) mod alert;
 mod assistant;
 mod automations_cmds;
+mod chat_md;
 mod client;
 pub mod command_table;
 mod commands;
@@ -76,6 +77,7 @@ pub(crate) fn send_outgoing_for_test(shared: &Shared, o: Outgoing) {
     let cfg = shared.config.read().unwrap().telegram.clone();
     send_outgoing(shared, &cfg, o);
 }
+pub(crate) use chat_md::flatten_for_chat;
 use commands::{
     assistant_off_outgoing, bind_task_message, handle_add, handle_command, help_outgoing,
     propose_add,

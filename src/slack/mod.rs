@@ -571,6 +571,17 @@ fn in_thread(mut out: SlackOutgoing, thread: &Option<String>) -> SlackOutgoing {
 /// Deliver a completed assistant turn (`sl_<channel>`) back to Slack,
 /// including any Confirm cards for `ATR:` commands, and log the turn to
 /// the shared host-local memory.
+/// The answer of a Slack turn that the hub's bot sends (#526): the Markdown
+/// as mrkdwn, as the direct path sends it, then the `_on worker …_` line
+/// (added after the conversion so it stays mrkdwn italics).
+pub(crate) fn hub_answer_text(md: &str, worker: &str) -> String {
+    let mut text = format::assistant_markdown_to_mrkdwn(md);
+    if !worker.is_empty() {
+        text.push_str(&format!("\n_on worker {worker}_"));
+    }
+    text
+}
+
 pub fn deliver_assistant_result(
     shared: &Shared,
     channel: &str,
@@ -590,10 +601,11 @@ pub fn deliver_assistant_result(
     if crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
         let worker = full.hub_report.worker.trim().to_string();
         for (i, o) in outs.iter().enumerate() {
-            let mut text = o.text.clone();
-            if i == 0 && outcome == "success" && !worker.is_empty() {
-                text.push_str(&format!("\n_on worker {worker}_"));
-            }
+            let text = if i == 0 && outcome == "success" {
+                hub_answer_text(&o.text, &worker)
+            } else {
+                o.text.clone()
+            };
             let text = sanitize_full(&text, &refs);
             if !crate::hub_report::leave_chat_to_hub(
                 shared,
@@ -622,8 +634,13 @@ pub fn deliver_assistant_result(
         return;
     }
     if let Some(token) = bot_token(&cfg) {
-        for o in &outs {
-            let slack_out = in_thread(format::outgoing_to_slack(o, channel, None, &refs), &thread);
+        for (i, o) in outs.iter().enumerate() {
+            let mut o = o.clone();
+            if i == 0 && outcome == "success" {
+                // The answer is Markdown; Slack wants mrkdwn (#526).
+                o.text = format::assistant_markdown_to_mrkdwn(&o.text);
+            }
+            let slack_out = in_thread(format::outgoing_to_slack(&o, channel, None, &refs), &thread);
             client::send_outgoing(&cfg, &token, &slack_out);
         }
     }
