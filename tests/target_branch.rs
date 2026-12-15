@@ -81,6 +81,7 @@ fn submit(h: &Harness, key: &str, output: &str, branch: &str, base: &str) {
                     branch: branch.into(),
                     base: base.into(),
                     expected_head: String::new(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

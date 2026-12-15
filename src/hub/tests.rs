@@ -2939,6 +2939,32 @@ fn new_head_sha_closes_open_cycle_and_starts_fresh_cycle() {
 }
 
 #[test]
+fn new_head_sha_does_not_supersede_open_coding_cycle() {
+    let mut r = rig("");
+    with_live_classes(&mut r);
+    r.gh.pr(REPO, 362, &["atr:code"], "1111111aaaaaaaa");
+    assert_eq!(r.hub().intake_tick().unwrap(), 1);
+    assert_eq!(r.lanes(362).len(), 1);
+    assert_eq!(r.lanes(362)[0].kind, "coding");
+    assert_eq!(r.lanes(362)[0].head_sha, "1111111aaaaaaaa");
+
+    // The coding worker pushes its commit to the PR's head branch: head_sha
+    // moves, and the hub must keep the open coding cycle instead of resetting
+    // and re-claiming it (#512).
+    r.gh.set_head_sha(362, "2222222bbbbbbbb");
+    assert_eq!(r.hub().intake_tick().unwrap(), 0);
+    let lanes = r.lanes(362);
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].state, "assigned");
+    assert_eq!(lanes[0].head_sha, "1111111aaaaaaaa");
+    let events = r.db.hub_events_for(REPO, 362).unwrap();
+    assert!(
+        !events.iter().any(|e| e.kind == "cycle_superseded"),
+        "{events:?}"
+    );
+}
+
+#[test]
 fn real_gh_parses_head_sha_and_inspects_pr_or_issue_and_closed_state() {
     let dir = tempfile::tempdir().unwrap();
     let gh = dir.path().join("gh");

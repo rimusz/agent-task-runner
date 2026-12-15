@@ -183,6 +183,22 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             tracing::warn!(task = %key, "per-task wall clock exceeded");
             record_task_timeout(shared, &cfg, &task);
             shared.db.set_status(&key, "failed")?;
+            let branch = crate::target_branch::get(&shared.db, &key)
+                .map(|t| t.branch)
+                .unwrap_or_default();
+            crate::output::maybe_post_code_pr_comment(
+                shared,
+                &cfg,
+                &key,
+                &crate::output::CodeEnding::NotDelivered {
+                    branch,
+                    reason: format!(
+                        "per-task wall-clock cap exceeded ({}s)",
+                        cfg.task_timeout.as_secs()
+                    ),
+                    model_text: crate::output::last_text(shared, &key),
+                },
+            );
             notify_run(
                 shared,
                 &cfg,
@@ -542,6 +558,19 @@ pub(super) fn fail_strict(
     } else {
         fail_model_pin(shared, cfg, task, run_id, reason);
     }
+    let branch = crate::target_branch::get(&shared.db, &task.key)
+        .map(|t| t.branch)
+        .unwrap_or_default();
+    crate::output::maybe_post_code_pr_comment(
+        shared,
+        cfg,
+        &task.key,
+        &crate::output::CodeEnding::NotDelivered {
+            branch,
+            reason: reason.to_string(),
+            model_text: crate::output::last_text(shared, &task.key),
+        },
+    );
 }
 
 /// A task that set a model cannot continue on its named provider: fail it

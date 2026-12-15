@@ -4611,3 +4611,53 @@ fn doctor_hint_for_a_task_is_not_replaced_by_a_session_inside_the_grace() {
     assert!(hint.contains("auto-release is off"), "{hint}");
     assert!(!hint.contains("held_slot_idle_release"), "{hint}");
 }
+
+#[test]
+fn code_ending_for_delivery_gap_distinguishes_uncommitted_and_noop_from_push_refused() {
+    let uncommitted = code_ending_for_delivery_gap(
+        "feature/x",
+        "2 uncommitted files in the worktree",
+        None,
+        "VERDICT: PASS".into(),
+    );
+    assert!(matches!(
+        uncommitted,
+        crate::output::CodeEnding::NotDelivered { .. }
+    ));
+    let body = crate::output::code_pr_comment_body("demo-1", &uncommitted);
+    assert!(
+        body.contains("2 uncommitted files in the worktree"),
+        "{body}"
+    );
+    assert!(!body.contains("push refused"), "{body}");
+    assert_eq!(
+        crate::lane_verdict::parse(&body).map(|(v, _)| v),
+        Some(crate::lane_verdict::Verdict::NotProven)
+    );
+
+    let nothing =
+        code_ending_for_delivery_gap("feature/x", "no commit past abcdef0", None, String::new());
+    assert!(matches!(
+        nothing,
+        crate::output::CodeEnding::NotDelivered { .. }
+    ));
+    let body = crate::output::code_pr_comment_body("demo-2", &nothing);
+    assert!(body.contains("no commit past abcdef0"), "{body}");
+    assert!(!body.contains("push refused"), "{body}");
+
+    let refused = code_ending_for_delivery_gap(
+        "feature/x",
+        "1 unpushed commit and no pull request",
+        Some("git push to origin failed: protected branch".into()),
+        "VERDICT: PASS".into(),
+    );
+    assert!(matches!(
+        refused,
+        crate::output::CodeEnding::PushRefused { .. }
+    ));
+    let body = crate::output::code_pr_comment_body("demo-3", &refused);
+    assert!(
+        body.contains("push refused") && body.contains("protected branch"),
+        "{body}"
+    );
+}

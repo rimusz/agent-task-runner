@@ -1014,7 +1014,11 @@ impl Hub<'_> {
             .iter()
             .find_map(|l| (!l.head_sha.is_empty()).then_some(l.head_sha.as_str()))
             .unwrap_or("");
-        if !old_sha.is_empty()
+        // A coding cycle on a pull request pushes to the PR's head branch
+        // (#512); its own push moves `head_sha` and must not supersede the
+        // open cycle. Proof and review cycles still supersede on a new head.
+        if !lanes.iter().all(|l| l.kind == "coding")
+            && !old_sha.is_empty()
             && !issue.head_sha.is_empty()
             && !old_sha.eq_ignore_ascii_case(&issue.head_sha)
         {

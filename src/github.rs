@@ -21,6 +21,18 @@ pub(crate) struct Issue {
     /// Head commit of a pull request (`gh pr list`); empty for an issue.
     #[serde(default, rename = "headRefOid")]
     pub(crate) head: String,
+    /// Head branch of a pull request (`gh pr list`); empty for an issue (#512).
+    #[serde(default, rename = "headRefName")]
+    pub(crate) head_branch: String,
+    /// True when a pull request comes from a fork (`gh pr list`, #512).
+    #[serde(default, rename = "isCrossRepository")]
+    pub(crate) is_cross_repository: bool,
+    /// Pull request URL (`gh pr list`); empty for an issue (#512).
+    #[serde(default)]
+    pub(crate) url: String,
+    /// True when this item came from `gh pr list` (#512).
+    #[serde(skip)]
+    pub(crate) is_pr: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,7 +281,10 @@ async fn poll_repo(
                     .collect(),
                 None => labels.clone(),
             };
-            let existed = shared.db.get_task(&key)?.is_some();
+            let output_kind = intake_output_kind(cfg, &labels, lane);
+            let pr_target = pr_target_for_issue(github, &issue, output_kind, lane);
+            let existing = shared.db.get_task(&key)?;
+            let existed = existing.is_some();
             if !existed {
                 let mut body = format!(
                     "# {}\n\n{}\n\nSource: GitHub {github}#{}",
@@ -294,7 +309,7 @@ async fn poll_repo(
                     false,
                     crate::app::SubmitOpts {
                         workspace_kind: Some("git".into()),
-                        output_kind: Some(intake_output_kind(cfg, &labels, lane).into()),
+                        output_kind: Some(output_kind.into()),
                         output_spec: None,
                         source_kind: Some("github".into()),
                         title: Some(issue.title.clone()),
@@ -305,6 +320,7 @@ async fn poll_repo(
                         agent: None,
                         check_only: false,
                         labels: labels.join(","),
+                        target_branch: pr_target.clone(),
                         ..Default::default()
                     },
                     model.as_deref(),
@@ -315,6 +331,21 @@ async fn poll_repo(
                         continue;
                     }
                     return Err(e);
+                }
+            } else if let (Some(existing_task), Some(t)) = (existing.as_ref(), pr_target.as_ref()) {
+                // Backfill the PR target only for an unstarted `pr`/`branch`
+                // task created before #512 (never overwriting a `reply` task or
+                // a task that already has its own worktree).
+                if matches!(existing_task.output_kind.as_str(), "pr" | "branch")
+                    && existing_task
+                        .worktree
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                    && crate::target_branch::get(&shared.db, &key).is_none()
+                {
+                    let _ = crate::target_branch::set(&shared.db, &key, t);
                 }
             }
             if lane_label.is_some() {
@@ -436,12 +467,42 @@ pub fn coding_tasks_stored_as_reply(
     found
 }
 
+/// Target branch for a coding task created from a label on an existing PR
+/// (#512). A proof or review lane, a plain issue, or a non-pushing output gets
+/// `None`. A pull request with `pr` or `branch` output targets the PR's own
+/// head branch (with an empty `base`, so atr updates the PR in place and never
+/// opens a duplicate one).
+fn pr_target_for_issue(
+    github: &str,
+    issue: &Issue,
+    output_kind: &str,
+    lane: Option<&str>,
+) -> Option<crate::target_branch::Target> {
+    if lane.is_some() || !issue.is_pr || !matches!(output_kind, "pr" | "branch") {
+        return None;
+    }
+    let url = if !issue.url.trim().is_empty() {
+        issue.url.trim().to_string()
+    } else if !github.trim().is_empty() {
+        format!("https://github.com/{}/pull/{}", github.trim(), issue.number)
+    } else {
+        String::new()
+    };
+    Some(crate::target_branch::Target::for_pr(
+        issue.number,
+        &issue.head_branch,
+        &url,
+        issue.is_cross_repository,
+    ))
+}
+
 /// `gh issue list` and `gh pr list` share these flags. `gh issue list` does
 /// not return pull requests (gh 2.103+), so worker polling asks both and merges.
 fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
-    // A pull request's head: a review lane reruns on a new one (#356).
+    // Pull request fields: head commit for review-lane reruns (#356), head
+    // branch / fork flag / url for `atr:code` updates in place (#512).
     let fields = if kind == "pr" {
-        "number,title,body,labels,headRefOid"
+        "number,title,body,labels,headRefOid,headRefName,isCrossRepository,url"
     } else {
         "number,title,body,labels"
     };
@@ -519,6 +580,14 @@ fn merge_issues(issues: Vec<Issue>, prs: Vec<Issue>) -> Vec<Issue> {
             if existing.head.is_empty() {
                 existing.head = pr.head;
             }
+            if existing.head_branch.is_empty() {
+                existing.head_branch = pr.head_branch;
+            }
+            if existing.url.is_empty() {
+                existing.url = pr.url;
+            }
+            existing.is_cross_repository |= pr.is_cross_repository;
+            existing.is_pr |= pr.is_pr;
         } else {
             out.push(pr);
         }
@@ -555,7 +624,14 @@ async fn list_kind(
             crate::github_auth::redact_secrets(stderr.trim())
         );
     }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("parse gh {kind} list"))
+    let mut items: Vec<Issue> =
+        serde_json::from_slice(&out.stdout).with_context(|| format!("parse gh {kind} list"))?;
+    if kind == "pr" {
+        for item in &mut items {
+            item.is_pr = true;
+        }
+    }
+    Ok(items)
 }
 
 async fn list_issues(
@@ -618,13 +694,16 @@ pub(crate) fn ingest_parsed_comments(
         if body.trim().is_empty() {
             continue;
         }
-        // The hub's audit line and atr's own review verdicts (#356) are for
-        // people, not a follow-up for the agent.
+        // The hub's audit line and atr's own review/code verdict comments
+        // (#356, #512) are for people, not a follow-up for the agent.
         if skip_atr_hub
             && (body.trim_start().starts_with("atr-hub:")
                 || body
                     .trim_start()
-                    .starts_with(crate::review_lane::COMMENT_PREFIX))
+                    .starts_with(crate::review_lane::COMMENT_PREFIX)
+                || body
+                    .trim_start()
+                    .starts_with(crate::output::CODE_COMMENT_PREFIX))
         {
             continue;
         }
@@ -1568,6 +1647,10 @@ output = "pull-request"
                 })
                 .collect(),
             head: String::new(),
+            head_branch: String::new(),
+            is_cross_repository: false,
+            url: String::new(),
+            is_pr: false,
         }
     }
 
@@ -1597,7 +1680,10 @@ output = "pull-request"
         assert!(pr_args.starts_with(&["pr".into(), "list".into()]));
         for (args, fields) in [
             (&issue_args, "number,title,body,labels"),
-            (&pr_args, "number,title,body,labels,headRefOid"),
+            (
+                &pr_args,
+                "number,title,body,labels,headRefOid,headRefName,isCrossRepository,url",
+            ),
         ] {
             assert_eq!(
                 &args[2..],
@@ -1992,5 +2078,101 @@ echo '[]'
                 .all(|l| !l.contains("github poller") || l.contains("INFO")),
             "{log}"
         );
+    }
+
+    #[tokio::test]
+    async fn pr_with_atr_code_sets_target_branch_to_pr_head_and_empty_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("gh-pr-list.json"),
+            r#"[{"number":42,"title":"Fix parser","body":"merge fix","headRefOid":"abc1234567890","headRefName":"feature/x","baseRefName":"main","isCrossRepository":false,"url":"https://github.com/owner/acme/pull/42","labels":[{"name":"atr:code"}]}]"#,
+        )
+        .unwrap();
+        let s = shared(dir.path(), "");
+        poll_once(&s).await.unwrap();
+        let t = s.db.get_task("task-42").unwrap().expect("PR task created");
+        assert_eq!(t.output_kind, "pr");
+        let target = crate::target_branch::get(&s.db, "task-42").expect("PR target stored");
+        assert_eq!(target.branch, "feature/x");
+        assert_eq!(target.base, "", "must never open a duplicate PR");
+        assert_eq!(target.pr_number, Some(42));
+        assert_eq!(target.pr_url, "https://github.com/owner/acme/pull/42");
+        assert!(!target.cross_repo);
+    }
+
+    #[tokio::test]
+    async fn fork_pr_with_atr_code_records_cross_repo_target_and_plain_issue_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("gh-issues.json"),
+            r#"[{"number":50,"title":"Plain issue","body":"new work","labels":[{"name":"atr:code"}]}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fake.join("gh-pr-list.json"),
+            r#"[{"number":51,"title":"Fork PR","body":"from fork","headRefOid":"def1234567890","headRefName":"main","baseRefName":"main","isCrossRepository":true,"url":"https://github.com/owner/acme/pull/51","labels":[{"name":"atr:code"}]}]"#,
+        )
+        .unwrap();
+        let s = shared(dir.path(), "");
+        poll_once(&s).await.unwrap();
+        assert_eq!(
+            crate::target_branch::get(&s.db, "task-50"),
+            None,
+            "plain issue gets its own task branch and opens a new PR"
+        );
+        let fork = crate::target_branch::get(&s.db, "task-51").expect("fork target stored");
+        assert!(fork.is_existing_pr());
+        assert!(fork.cross_repo);
+        assert_eq!(fork.pr_number, Some(51));
+    }
+
+    #[test]
+    fn atr_code_comment_is_skipped_when_ingesting_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let body = crate::output::code_pr_comment_body(
+            "task-42",
+            &crate::output::CodeEnding::Delivered {
+                branch: "feature/x".into(),
+                head_sha: Some("1234567890abcdef".into()),
+                model_text: "VERDICT: PASS".into(),
+            },
+        );
+        let comments = vec![
+            Comment {
+                id: 10,
+                body: Some(body),
+                user: Some(User {
+                    login: Some("maintainer".into()),
+                    kind: Some("User".into()),
+                }),
+            },
+            Comment {
+                id: 11,
+                body: Some("please also update docs".into()),
+                user: Some(User {
+                    login: Some("reviewer".into()),
+                    kind: Some("User".into()),
+                }),
+            },
+        ];
+        ingest_parsed_comments(
+            &s,
+            "task-42",
+            42,
+            comments,
+            "github-comment",
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        let msgs = s.db.pending_messages("task-42").unwrap();
+        assert_eq!(msgs.len(), 1, "atr code comment must be skipped: {msgs:?}");
+        assert!(msgs[0].body.contains("please also update docs"));
     }
 }

@@ -861,6 +861,7 @@ fn target_branch_of(
             .transpose()
             .map_err(bad)?
             .unwrap_or_default(),
+        ..Default::default()
     }))
 }
 
@@ -998,6 +999,7 @@ cli = "/bin/true"
                 branch: "feature/x".into(),
                 base: "main".into(),
                 expected_head: String::new(),
+                ..Default::default()
             }))
         );
         assert!(with(git, OutputKind::Branch, "feature/x", "")

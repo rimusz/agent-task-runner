@@ -763,6 +763,7 @@ fn is_non_command_atr_span(span: &str) -> bool {
             | "atr unlock"
     ) || span.starts_with("atr is not running")
         || span.starts_with("atr review (")
+        || span.starts_with("atr code (")
 }
 
 fn is_subcommand_word(word: &str) -> bool {
@@ -910,7 +911,7 @@ Use `atr tasks <key>`, `atr show <key>`, `atr run`, `ATR_CONFIG=hub.toml atr bog
 Ignore `atr --version`, `atr --repo .`, `atr <command>`, `atr 0.1.81`,
 `atr hub: more than one class label`, `atr on PATH`, `atr behind the hub`,
 `atr newer than the hub`, `atr assistant`, `atr is not running at …`,
-`atr review (cli) <sha>: PASS|CHANGES`, and `atr unlock`.
+`atr review (cli) <sha>: PASS|CHANGES`, `atr code (`, and `atr unlock`.
 ```sh
 # atr commented
 atr service restart && atr fake-shell
