@@ -398,7 +398,9 @@ fn tended(db: &crate::db::Db, chat: i64, thread: Option<i64>) -> Option<Turn> {
 pub fn holder(shared: &Shared, chat: i64, skip: &[String]) -> Option<WorkerEntry> {
     let thread = telegram_topic()?;
     let turn = tended(&shared.db, chat, thread)?;
-    crate::telegram::hub_interim(shared, chat, thread)?;
+    if !open(shared, &turn) {
+        return None;
+    }
     if skip.contains(&turn.worker) {
         return None;
     }
@@ -412,6 +414,14 @@ pub fn holder(shared: &Shared, chat: i64, skip: &[String]) -> Option<WorkerEntry
         .cloned()
 }
 
+/// The turn still waits for its answer: its "thinking" message is up, or
+/// was just handed to the bot and is not sent yet (the bot sends it after
+/// the route returns; an answer ends the turn's record at once).
+fn open(shared: &Shared, turn: &Turn) -> bool {
+    crate::telegram::hub_interim(shared, turn.chat, turn.thread).is_some()
+        || (!turn.seen_up && unix_now() - turn.posted < SEND_GRACE_SECS)
+}
+
 /// Hub side, from [`super::assistant::route`]: worker `w` took the chat's
 /// turn; `outs` is its answer for the hub's bot. Shows the turn's state on
 /// the "thinking" message (`busy`: why `w` is busy; `left`: the worker the
@@ -420,25 +430,37 @@ pub fn took(
     shared: &Shared,
     w: &WorkerEntry,
     req: &Request,
-    outs: &mut [Outgoing],
+    outs: &mut Vec<Outgoing>,
     busy: Option<&str>,
     left: Option<(String, String)>,
 ) {
     if req.slack.is_some() || req.kind != Kind::Chat {
         return;
     }
-    let Some(o) = outs.iter_mut().find(|o| {
+    let Some(at) = outs.iter().position(|o| {
         o.text.starts_with(crate::telegram::INTERIM_PREFIX) && o.edit_message_id.is_none()
     }) else {
         return;
     };
-    let behind = o.text == crate::telegram::INTERIM_QUEUED_TEXT;
-    // A follow-up to a turn the hub tends on this worker ([`holder`]) joins
-    // it: the wait, the moves and where it came from carry on.
     let up = crate::telegram::hub_interim(shared, req.chat, req.thread);
     let earlier = tended(&shared.db, req.chat, req.thread)
         .filter(|t| t.worker == w.name)
-        .filter(|_| up.is_some());
+        .filter(|t| open(shared, t));
+    // A follow-up whose turn's "thinking" message is not sent yet: no second
+    // one (the first shows the turn; the tending edits it).
+    if let (Some(mut turn), None) = (earlier.clone(), up.as_ref()) {
+        let behind = outs[at].text == crate::telegram::INTERIM_QUEUED_TEXT;
+        outs.remove(at);
+        turn.text = req.text.clone();
+        turn.texts.push(req.text.clone());
+        turn.behind = turn.behind || behind;
+        turn.save(&shared.db);
+        return;
+    }
+    let o = &mut outs[at];
+    let behind = o.text == crate::telegram::INTERIM_QUEUED_TEXT;
+    // A follow-up to a turn the hub tends on this worker ([`holder`]) joins
+    // it: the wait, the moves and where it came from carry on.
     // A follow-up shows on the turn's one "thinking" message (edited), not
     // a second one the earlier answer would take down.
     if earlier.is_some() {
@@ -497,9 +519,14 @@ pub fn answer_ends_interim(
     }
     let lock = chat_lock(chat, thread);
     let _held = crate::util::lock_or_recover(&lock);
-    let Some(mut turn) = tended(&shared.db, chat, thread).filter(|t| t.behind) else {
+    let Some(mut turn) = tended(&shared.db, chat, thread) else {
         return true;
     };
+    if !turn.behind {
+        // Its answer: the turn is over (a next message starts its own).
+        let _ = shared.db.meta_delete(&turn.meta_key());
+        return true;
+    }
     turn.behind = false;
     turn.behind_run.clear();
     turn.at = unix_now();

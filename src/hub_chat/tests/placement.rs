@@ -558,7 +558,12 @@ fn a_message_after_the_answer_starts_a_turn_of_its_own() {
         t.moves = 1;
         t.stay = true;
     });
-    // Its answer took the "thinking" message's place; no tend since.
+    // Its answer took the "thinking" message's place, as the hub's flush
+    // does it; no tend since.
+    let mut kept = std::collections::HashSet::new();
+    assert!(crate::hub_chat::placement::answer_ends_interim(
+        &m.hub, 42, None, &mut kept
+    ));
     let hcfg = m.hub.config.read().unwrap().telegram.clone();
     crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
     send_all(&m, say(&m.hub, &tg_msg("next")));
@@ -746,4 +751,39 @@ fn a_follow_up_after_a_lost_drop_answer_moves_with_the_turn() {
         ["one", "two"]
     );
     assert!(bodies(&m3.worker).is_empty());
+}
+
+#[test]
+fn a_follow_up_before_the_first_thinking_message_is_sent_joins_the_turn() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["hub".into(), "least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    // The first message is routed; its "thinking" message is not sent yet.
+    let first = say(&m.hub, &tg_msg("first"));
+    assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_none());
+    // m1 is busy now and m2 free: a new turn would go to m2, but this one
+    // joins the turn on m1, with no second "thinking" message.
+    seen(
+        &m,
+        "m1",
+        report(14.0, Some("CPU load high"), json!([]), json!({})),
+    );
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    let second = say(&m.hub, &tg_msg("second"));
+    assert!(
+        second
+            .iter()
+            .all(|o| !o.text.starts_with(crate::telegram::INTERIM_PREFIX)),
+        "{second:?}"
+    );
+    assert_eq!(bodies(&m.worker), ["first", "second"]);
+    assert!(m2.shared.db.get_task("tg42").unwrap().is_none());
+    let t = turn(&m).unwrap();
+    assert!(t.worker == "m1" && t.texts == ["first", "second"], "{t:?}");
+    // The one "thinking" message goes out; the tending edits it.
+    send_all(&m, first);
+    send_all(&m, second);
+    assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_some());
 }
