@@ -2636,8 +2636,11 @@ from worker <name> (<why>)` after a move. `assistant_move_after` (default
 `60s`, `0` = never): a turn still queued after this long moves to a worker
 that is not busy. The old worker drops it only while it has not started (an
 older worker that does not know the move keeps it), and the new one gets the
-same message. A turn moves at most twice. Slack turns are placed the same way
-but their message does not change. Details:
+same messages (a follow-up sent while the turn waits joins it on the same
+worker, and a move carries all of them, in order). A turn waiting behind the
+chat's reply still running there is tended until that reply ends; its own
+wait starts then. A turn moves at most twice. Slack turns are placed the same
+way, but their message does not change and they are never moved. Details:
 [hub-and-workers.md](hub-and-workers.md#chat-turns-on-the-least-loaded-worker).
 
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue

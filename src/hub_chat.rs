@@ -1246,11 +1246,19 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
             return err(400, "not this chat's assistant key");
         }
         return match placement::release_queued(shared, &req.key) {
-            Ok(()) => {
+            Ok(bodies) => {
                 tracing::info!(task = %req.key, "worker chat: the hub moved a queued assistant turn to another worker");
+                // The turn's messages, for the worker that runs it now.
+                let outs: Vec<Out> = bodies
+                    .into_iter()
+                    .map(|text| Out {
+                        text,
+                        ..Default::default()
+                    })
+                    .collect();
                 Reply {
                     code: 200,
-                    body: json!({"ok": true, "outgoing": []}),
+                    body: json!({"ok": true, "outgoing": outs}),
                 }
             }
             Err(why) => err(409, &why),

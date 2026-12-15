@@ -173,12 +173,15 @@ pub fn pick(
     shared: &Shared,
     skip: &[String],
 ) -> std::result::Result<(WorkerEntry, Option<String>), String> {
-    pick_turn(shared, skip).map(|(w, note, _)| (w, note))
+    pick_turn(shared, None, skip).map(|(w, note, _)| (w, note))
 }
 
 /// [`pick`], with the placement when `[hub] assistant_hosts` made it (#525).
+/// `chat`: a follow-up in a chat whose turn the hub tends goes to that turn's
+/// worker ([`super::placement::holder`]).
 fn pick_turn(
     shared: &Shared,
+    chat: Option<i64>,
     skip: &[String],
 ) -> std::result::Result<
     (
@@ -188,6 +191,18 @@ fn pick_turn(
     ),
     String,
 > {
+    let placing = !shared.config.read().unwrap().hub.assistant_hosts.is_empty();
+    if let Some(w) = chat
+        .filter(|_| placing)
+        .and_then(|c| super::placement::holder(shared, c, skip))
+    {
+        let p = super::placement::Placed {
+            worker: w.clone(),
+            busy: None,
+            left: None,
+        };
+        return Ok((w, None, Some(p)));
+    }
     let (worker, last) = match choose(shared, skip) {
         Err(why) => return Err(format!("{why}, so your message was not sent.")),
         Ok(Choice::Set(w) | Choice::Kept(w)) => return Ok((w, None, None)),
@@ -245,7 +260,7 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
     };
     let mut skip: Vec<String> = Vec::new();
     loop {
-        let (w, note, placed) = match pick_turn(shared, &skip) {
+        let (w, note, placed) = match pick_turn(shared, Some(chat), &skip) {
             Ok(p) => p,
             Err(why) => return vec![plain(chat, why)],
         };

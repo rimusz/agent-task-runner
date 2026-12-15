@@ -220,3 +220,136 @@ fn without_assistant_hosts_nothing_changes() {
     );
     assert!(turn(&m).is_none());
 }
+
+fn send_all(m: &Mesh, outs: Vec<Outgoing>) {
+    for o in outs {
+        crate::telegram::send_outgoing_for_test(&m.hub, o);
+    }
+}
+
+fn bodies(s: &Shared) -> Vec<String> {
+    s.db.pending_messages("tg42")
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect()
+}
+
+fn running_on(s: &Shared) {
+    s.inflight.lock().unwrap().insert(
+        "tg42".into(),
+        crate::app::InFlight {
+            provider: "claude".into(),
+            pid: 0,
+            run_id: 0,
+            kill: Arc::new(Mutex::new(None)),
+            shadow: false,
+        },
+    );
+}
+
+#[test]
+fn a_follow_up_joins_the_queued_turn_and_a_move_carries_both() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(
+        &m,
+        "m2",
+        report(9.0, Some("CPU load high"), json!([]), json!({})),
+    );
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    // m2 is now the lighter one, but the chat's turn waits on m1: the
+    // follow-up joins it there, one session.
+    seen(&m, "m1", report(3.0, None, json!([]), json!({})));
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    let outs = say(&m.hub, &tg_msg("second message"));
+    assert!(
+        outs.iter().any(|o| o.text == "⏳ queued on worker m1…"),
+        "{outs:?}"
+    );
+    send_all(&m, outs);
+    assert_eq!(bodies(&m.worker), ["first message", "second message"]);
+    assert!(bodies(&m2.shared).is_empty());
+    assert_eq!(turn(&m).unwrap().worker, "m1");
+    // m1 gets busy; the turn moves with both messages, in order.
+    seen(
+        &m,
+        "m1",
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "queued"}]),
+            json!({}),
+        ),
+    );
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    age_turn(&m, 90);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert_eq!(turn(&m).unwrap().worker, "m2");
+    assert_eq!(bodies(&m2.shared), ["first message", "second message"]);
+    assert!(bodies(&m.worker).is_empty(), "none stranded on m1");
+}
+
+#[test]
+fn a_follow_up_behind_a_running_reply_stays_behind_then_moves() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first")));
+    // m1 runs the first reply; a follow-up waits behind it there.
+    running_on(&m.worker);
+    let outs = say(&m.hub, &tg_msg("second"));
+    assert!(
+        outs.iter()
+            .any(|o| o.text == "⏳ queued behind the current reply on worker m1…"),
+        "{outs:?}"
+    );
+    send_all(&m, outs);
+    let running = || {
+        report(
+            0.5,
+            None,
+            json!([{"key": "tg42", "status": "running"}]),
+            json!({}),
+        )
+    };
+    seen(&m, "m1", running());
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).expect("still tended while behind");
+    assert!(t.behind && t.worker == "m1", "{t:?}");
+    assert!(t.shown.starts_with("⏳ queued behind"), "{}", t.shown);
+    // The first reply ended; the follow-up is queued on a busy m1. Its own
+    // wait starts now, and past the limit it moves.
+    m.worker.inflight.lock().unwrap().clear();
+    m.worker.db.set_status("tg42", "queued").unwrap();
+    let busy = || {
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "queued"}]),
+            json!({}),
+        )
+    };
+    seen(&m, "m1", busy());
+    age_turn(&m, 600);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.behind && t.worker == "m1", "the wait restarts: {t:?}");
+    assert!(
+        t.shown.contains("queued on worker m1: CPU load high"),
+        "{}",
+        t.shown
+    );
+    age_turn(&m, 90);
+    seen(&m, "m1", busy());
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert_eq!(turn(&m).unwrap().worker, "m2");
+    assert!(bodies(&m2.shared).contains(&"second".to_string()));
+}
