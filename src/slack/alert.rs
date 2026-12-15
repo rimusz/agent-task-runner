@@ -68,6 +68,112 @@ pub fn format_alert_body(cfg: &SlackConfig, body: &str) -> String {
     sanitize(&format!("{prefix} {body}"), &refs)
 }
 
+/// Synchronously post one alert message to `[slack.alerts] channel` in one
+/// HTTP attempt (no in-call sleeps), splitting retryable failures (DNS,
+/// connect, 429, 5xx) from permanent/ambiguous ones (4xx, read timeouts after
+/// send) so outbox callers never duplicate an alert whose delivery is unknown.
+pub fn post_alert_once(cfg: &SlackConfig, body: &str) -> crate::notify::DeliveryOutcome {
+    post_alert_once_timeout(cfg, body, Duration::from_secs(10))
+}
+
+pub(crate) fn post_alert_once_timeout(
+    cfg: &SlackConfig,
+    body: &str,
+    timeout: Duration,
+) -> crate::notify::DeliveryOutcome {
+    if !cfg.enabled {
+        return crate::notify::DeliveryOutcome::Delivered;
+    }
+    let channel = cfg.alerts.channel.trim();
+    if channel.is_empty() {
+        return crate::notify::DeliveryOutcome::Delivered;
+    }
+    let Some(token) = bot_token(cfg) else {
+        return crate::notify::DeliveryOutcome::PermanentOrAmbiguous(format!(
+            "{} unset",
+            cfg.bot_token_env
+        ));
+    };
+    let text = format_alert_body(cfg, body);
+    let url = format!("{}/chat.postMessage", super::api_base(cfg));
+    let payload = serde_json::json!({
+        "channel": channel,
+        "text": text,
+    });
+    let agent = crate::util::ureq_agent(timeout);
+    let resp = agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json; charset=utf-8")
+        .send_json(payload);
+    match resp {
+        Ok(r) => {
+            let retry_after = r
+                .header("retry-after")
+                .and_then(|h| h.trim().parse::<u64>().ok());
+            match r.into_json::<serde_json::Value>() {
+                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
+                    crate::notify::DeliveryOutcome::Delivered
+                }
+                Ok(v) => {
+                    let err = v
+                        .get("error")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("unknown_error");
+                    let msg = super::redact(&format!("slack api error: {err}"), &[&token]);
+                    // Slack reports transient rate-limit and service_unavailable
+                    // as HTTP 200 with ok:false (message not posted); keep
+                    // internal_error, fatal_error, request_timeout non-retryable.
+                    if matches!(err, "ratelimited" | "service_unavailable") {
+                        crate::notify::DeliveryOutcome::Retryable {
+                            msg,
+                            retry_after_secs: retry_after,
+                        }
+                    } else {
+                        crate::notify::DeliveryOutcome::PermanentOrAmbiguous(msg)
+                    }
+                }
+                Err(e) => crate::notify::DeliveryOutcome::PermanentOrAmbiguous(super::redact(
+                    &format!("invalid json after 200 (delivery unknown; not retried): {e}"),
+                    &[&token],
+                )),
+            }
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let retry_after = r
+                .header("retry-after")
+                .and_then(|h| h.trim().parse::<u64>().ok());
+            let txt = r.into_string().unwrap_or_default();
+            let msg = super::redact(
+                &format!("HTTP {code}: {}", txt.chars().take(300).collect::<String>()),
+                &[&token],
+            );
+            if code == 429 || (500..600).contains(&code) {
+                crate::notify::DeliveryOutcome::Retryable {
+                    msg,
+                    retry_after_secs: retry_after,
+                }
+            } else {
+                crate::notify::DeliveryOutcome::PermanentOrAmbiguous(msg)
+            }
+        }
+        Err(ureq::Error::Transport(t)) => {
+            let msg = super::redact(&t.to_string(), &[&token]);
+            match t.kind() {
+                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => {
+                    crate::notify::DeliveryOutcome::Retryable {
+                        msg,
+                        retry_after_secs: None,
+                    }
+                }
+                _ => crate::notify::DeliveryOutcome::PermanentOrAmbiguous(format!(
+                    "{msg} (delivery unknown; not retried)"
+                )),
+            }
+        }
+    }
+}
+
 /// Synchronously post one alert message to `[slack.alerts] channel`.
 /// Used by the background worker pool and unit tests.
 pub fn post_alert_sync(cfg: &SlackConfig, body: &str) -> std::result::Result<(), String> {

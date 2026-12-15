@@ -125,6 +125,56 @@ pub fn send_alert(cfg: &TelegramConfig, text: &str, doctor_button: bool) -> bool
     true
 }
 
+/// Synchronously send one alert line to a single Telegram `chat_id` in one
+/// HTTP attempt (no in-call retry sleeps, so a hub tick is never stalled).
+///
+/// Splits retryable failures (DNS, connect, 429, 5xx) from permanent or
+/// ambiguous failures (4xx, read/write timeouts after send) so outbox callers
+/// never duplicate an alert whose delivery is unknown.
+pub fn send_alert_to_chat_once(
+    cfg: &TelegramConfig,
+    chat_id: i64,
+    text: &str,
+) -> crate::notify::DeliveryOutcome {
+    send_alert_to_chat_once_timeout(cfg, chat_id, text, SEND_HTTP_TIMEOUT)
+}
+
+pub(crate) fn send_alert_to_chat_once_timeout(
+    cfg: &TelegramConfig,
+    chat_id: i64,
+    text: &str,
+    timeout: Duration,
+) -> crate::notify::DeliveryOutcome {
+    let Some(token) = bot_token(cfg) else {
+        return crate::notify::DeliveryOutcome::PermanentOrAmbiguous(
+            "telegram bot token unset".into(),
+        );
+    };
+    let prefix = if cfg.prefix.is_empty() {
+        "atr:"
+    } else {
+        cfg.prefix.as_str()
+    };
+    let body = sanitize(&format!("{prefix} {text}"), &[&token]);
+    let url = format!("{}/bot{}/sendMessage", api_base(cfg), token);
+    let payload = json!({
+        "chat_id": chat_id,
+        "text": body,
+        "disable_web_page_preview": true,
+    });
+    let agent = crate::util::ureq_agent(timeout);
+    match classify_send(agent.post(&url).send_json(payload)) {
+        SendOutcome::Sent => crate::notify::DeliveryOutcome::Delivered,
+        SendOutcome::Retry { msg, after } => crate::notify::DeliveryOutcome::Retryable {
+            msg: redact(&msg, &token),
+            retry_after_secs: after.map(|d| d.as_secs()),
+        },
+        SendOutcome::Fatal(msg) => {
+            crate::notify::DeliveryOutcome::PermanentOrAmbiguous(redact(&msg, &token))
+        }
+    }
+}
+
 pub fn doctor_markup() -> Value {
     json!({"inline_keyboard": [[{"text": "Run doctor", "callback_data": "doctor"}]]})
 }

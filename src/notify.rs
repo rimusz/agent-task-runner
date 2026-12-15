@@ -2,6 +2,27 @@ use crate::config::{Config, TelegramConfig, TincanConfig};
 use crate::db::Task;
 use anyhow::{bail, Result};
 
+/// Outcome of one synchronous single-shot alert HTTP send attempt.
+///
+/// Splits clearly-retryable failures (DNS/connect, HTTP 429/5xx) from
+/// permanent or ambiguous ones (4xx, read/write timeouts where the server may
+/// already have accepted the message) so outbox callers never duplicate an
+/// alert whose delivery is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    /// Server confirmed receipt (2xx).
+    Delivered,
+    /// Request did not reach the server or received a retryable status
+    /// (DNS, connect failure, HTTP 429 or 5xx). Safe to retry later.
+    Retryable {
+        msg: String,
+        retry_after_secs: Option<u64>,
+    },
+    /// Permanent error (4xx, missing token) or ambiguous delivery (timeout /
+    /// I/O error after sending). Must NOT be retried.
+    PermanentOrAmbiguous(String),
+}
+
 /// Stable Telegram notification kinds. `[telegram] events` filters these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Event {
