@@ -829,6 +829,7 @@ async fn create_task(
             pr: payload.pr,
             liveness_paths: payload.liveness_paths,
             branch: payload.branch,
+            branch_verbatim: false,
             base: payload.base,
             expected_head: None,
             files,

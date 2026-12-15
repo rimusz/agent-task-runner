@@ -127,6 +127,20 @@ pub fn is_valid_ref(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Validate a GitHub `headRefName` verbatim (trimmed, validated with
+/// [`is_valid_ref`], never stripping a literal `origin/` or `refs/heads/`
+/// prefix, matching [`Target::for_pr`]).
+pub fn check_verbatim_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("branch name is empty");
+    }
+    if !is_valid_ref(name) {
+        bail!("`{name}` is not a valid branch name");
+    }
+    Ok(name.to_string())
+}
+
 /// A branch name git accepts. Trimmed; `refs/heads/` and `origin/` in front
 /// are dropped, since both name the same branch on the remote.
 pub fn check_name(name: &str) -> Result<String> {

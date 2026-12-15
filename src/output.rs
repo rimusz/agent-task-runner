@@ -1433,8 +1433,8 @@ fn is_ancestor(wt: &Path, ancestor: &str, descendant: &str) -> bool {
 fn push_head(task: &Task, wt: &Path, target: Option<&crate::target_branch::Target>) -> Result<()> {
     let nothing = nothing_to_push(wt);
     if let Some(t) = target.filter(|t| !t.expected_head.is_empty()) {
-        let cur = git_out(wt, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .map(|s| s.trim().to_string())
+        let cur = git_out(wt, &["symbolic-ref", "--quiet", "HEAD"])
+            .and_then(|s| s.trim().strip_prefix("refs/heads/").map(str::to_string))
             .unwrap_or_default();
         if cur != t.branch {
             anyhow::bail!(
@@ -1473,8 +1473,11 @@ fn push_head(task: &Task, wt: &Path, target: Option<&crate::target_branch::Targe
         tracing::info!(task = %task.key, "nothing to push");
         return Ok(());
     }
+    let refspec = target
+        .map(|t| format!("HEAD:refs/heads/{}", t.branch))
+        .unwrap_or_else(|| "HEAD".into());
     let out = crate::util::git_capture()
-        .args(["push", "-u", "origin", "HEAD"])
+        .args(["push", "-u", "origin", &refspec])
         .current_dir(wt)
         .output();
     match out {

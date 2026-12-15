@@ -75,6 +75,7 @@ fn to_create_in(req: &WorkerTaskRequest) -> crate::intake::CreateIn {
         pr: req.pr,
         labels: req.labels.clone(),
         branch: Some(req.branch.clone()),
+        branch_verbatim: true,
         expected_head: req.expected_head.clone(),
         idempotency_key: Some(req.idempotency_key.clone()),
         ..crate::intake::CreateIn::default()

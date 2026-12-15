@@ -724,6 +724,7 @@ fn add_task(shared: &Shared, args: &Value) -> Result<Value, String> {
                 })
             }),
             branch: arg_str(args, &["branch"]),
+            branch_verbatim: false,
             base: arg_str(args, &["base"]),
             expected_head: None,
             files,

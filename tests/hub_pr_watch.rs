@@ -750,3 +750,200 @@ cli = "/bin/true"
     assert!(log.contains("page=1"), "{log}");
     assert!(log.contains("page=2"), "{log}");
 }
+
+#[tokio::test]
+async fn pr_head_named_origin_slash_release_targets_verbatim_branch_not_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let gh = FakeGh::install(root);
+    let (tincan_bin, _tincan_log) = install_fake_tincan(root);
+    let claude_bin = install_conflict_resolver_cli(root);
+    let key_file = root.join("hub.key");
+    std::fs::write(&key_file, "test-shared-hub-key-origin-prefix\n").unwrap();
+    let prompt_file = root.join("prompt.md");
+    std::fs::write(&prompt_file, "system\n").unwrap();
+
+    // Create a bare origin with BOTH `origin/release` AND `release` pointing at
+    // the exact same commit `pr_tip`, conflicting with `main`.
+    let head_branch = "origin/release";
+    let (origin, worker_repo, main_tip, pr_tip) = setup_forced_conflict_repo(root, head_branch);
+    let seed = root.join("seed");
+    let origin_str = origin.to_string_lossy().to_string();
+    git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            &origin_str,
+            &format!("{pr_tip}:refs/heads/release"),
+        ],
+    );
+    git(&worker_repo, &["fetch", "-q", "origin"]);
+    assert_eq!(
+        git(&origin, &["rev-parse", "refs/heads/origin/release"]),
+        pr_tip
+    );
+    assert_eq!(git(&origin, &["rev-parse", "refs/heads/release"]), pr_tip);
+
+    // Start real worker (HTTP + scheduler) on loopback.
+    let worker_dir = root.join("worker");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    let worker_cfg_path = worker_dir.join("config.toml");
+    std::fs::write(
+        &worker_cfg_path,
+        format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{w}/state.db"
+worktree_root = "{w}/work"
+system_prompt_file = "{prompt}"
+[github]
+enabled = false
+cli = "{gh}"
+[host]
+enabled = false
+[hub_report]
+hub_url = "http://127.0.0.1:1"
+worker = "host-a"
+command_token_file = "{key}"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{claude}"
+timeout = "5m"
+startup_timeout = "5m"
+[[repo]]
+name = "app-repo"
+path = "{repo}"
+github = "{REPO}"
+owner = "app-owner"
+"#,
+            w = worker_dir.display(),
+            prompt = prompt_file.display(),
+            gh = gh.bin.display(),
+            key = key_file.display(),
+            claude = claude_bin.display(),
+            repo = worker_repo.display(),
+        ),
+    )
+    .unwrap();
+    let worker_cfg = atr::load_config(&worker_cfg_path).unwrap();
+    let worker = Shared::from_config(worker_cfg_path, worker_cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_addr = listener.local_addr().unwrap();
+    let http_worker = worker.clone();
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, atr::http::router(http_worker)).await;
+    });
+    let sched_worker = worker.clone();
+    let sched_task = tokio::spawn(async move {
+        atr::scheduler::scheduler_loop(sched_worker).await;
+    });
+
+    // Start hub with pr_watch enabled.
+    let hub_dir = root.join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    let hub_cfg_path = hub_dir.join("hub.toml");
+    std::fs::write(
+        &hub_cfg_path,
+        format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{h}/state.db"
+worktree_root = "{h}/work"
+system_prompt_file = "{prompt}"
+[github]
+enabled = false
+cli = "{gh}"
+[host]
+enabled = false
+[notify.tincan]
+enabled = true
+bin = "{tincan}"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "app-repo"
+path = "{repo}"
+github = "{REPO}"
+owner = "app-owner"
+[hub]
+enabled = true
+placement = false
+pr_watch = true
+pr_watch_quiet_after = "0"
+command_token_file = "{key}"
+[[worker]]
+name = "host-a"
+label = "atr:host-a"
+status_url = "http://{addr}/status"
+"#,
+            h = hub_dir.display(),
+            prompt = prompt_file.display(),
+            gh = gh.bin.display(),
+            tincan = tincan_bin.display(),
+            repo = worker_repo.display(),
+            key = key_file.display(),
+            addr = worker_addr,
+        ),
+    )
+    .unwrap();
+    let hub_cfg = atr::load_config(&hub_cfg_path).unwrap();
+    let hub = Shared::from_config(hub_cfg_path, hub_cfg).unwrap();
+
+    // Seed conflicting PR #41 whose GitHub headRefName is literally `origin/release`.
+    gh.run(&["seed", REPO, "41", "atr:code", "Literal origin/release PR"]);
+    gh.run(&["head", REPO, "41", &pr_tip]);
+    gh.run(&["pr-meta", REPO, "41", "branch", head_branch]);
+    gh.run(&["pr-meta", REPO, "41", "base", "main"]);
+    gh.run(&["pr-meta", REPO, "41", "mergeable", "CONFLICTING"]);
+    gh.run(&["pr-meta", REPO, "41", "merge_state", "DIRTY"]);
+
+    let memos = (placement::Memo::default(), router::Memo::default());
+    run_pr_watch_tick(&hub, &memos, &gh).await;
+
+    let key = "app-repo-pr-41-fix-1";
+    let target = atr::target_branch::get(&worker.db, key).expect("target_branch must be stored");
+    assert_eq!(
+        target.branch, "origin/release",
+        "GitHub headRefName starting with origin/ must be kept verbatim, not stripped to release"
+    );
+    assert_eq!(target.expected_head, pr_tip);
+
+    // Wait for worker scheduler to resolve and push.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let t = worker.db.get_task(key).unwrap().unwrap();
+        let runs = worker.db.list_runs(Some(key)).unwrap();
+        if t.status == "waiting" && !runs.is_empty() && runs.iter().all(|r| r.outcome.is_some()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for origin/release fix task; status={} result={}",
+            t.status,
+            t.result_text
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify `refs/heads/origin/release` advanced with the merge commit AND
+    // `refs/heads/release` stayed completely untouched at `pr_tip`!
+    let new_tip = git(&origin, &["rev-parse", "refs/heads/origin/release"]);
+    assert_ne!(new_tip, pr_tip, "origin/release must have advanced");
+    let parents = git(&origin, &["rev-list", "--parents", "-n", "1", &new_tip]);
+    assert!(
+        parents.contains(&pr_tip) && parents.contains(&main_tip),
+        "expected merge commit with both {pr_tip} and {main_tip}, got: {parents}"
+    );
+    assert_eq!(
+        git(&origin, &["rev-parse", "refs/heads/release"]),
+        pr_tip,
+        "refs/heads/release must NEVER be modified when PR head is origin/release"
+    );
+
+    http_task.abort();
+    sched_task.abort();
+}

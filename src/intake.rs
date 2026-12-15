@@ -70,6 +70,9 @@ pub struct CreateIn {
     pub liveness_paths: Option<Vec<String>>,
     /// Existing branch of origin to commit on (`atr add --branch`, #302).
     pub branch: Option<String>,
+    /// Keep `branch` verbatim (validate with `is_valid_ref` instead of stripping
+    /// `origin/` / `refs/heads/`). Used for GitHub `headRefName` from PR watch (#511).
+    pub branch_verbatim: bool,
     /// Base of a pull request atr opens for `branch` when it has none.
     pub base: Option<String>,
     /// Expected commit SHA on `origin/<branch>` (#511): create, fetch, and push
@@ -781,6 +784,9 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     {
         put(&mut h, b"branch", b.as_bytes());
     }
+    if spec.branch_verbatim {
+        put(&mut h, b"branch_verbatim", b"1");
+    }
     if let Some(b) = spec
         .base
         .as_deref()
@@ -849,8 +855,13 @@ fn target_branch_of(
         )));
     }
     let bad = |e: anyhow::Error| CreateError::BadRequest(e.to_string());
+    let checked_branch = if spec.branch_verbatim {
+        crate::target_branch::check_verbatim_name(&branch).map_err(bad)?
+    } else {
+        crate::target_branch::check_name(&branch).map_err(bad)?
+    };
     Ok(Some(crate::target_branch::Target {
-        branch: crate::target_branch::check_name(&branch).map_err(bad)?,
+        branch: checked_branch,
         base: base
             .map(|b| crate::target_branch::check_name(&b))
             .transpose()
@@ -1016,6 +1027,19 @@ cli = "/bin/true"
         assert_eq!(
             with(git, OutputKind::Branch, "", "main"),
             Err("base needs a branch".into())
+        );
+        // Verbatim GitHub headRefName keeps literal `origin/` prefix intact.
+        let verbatim = CreateIn {
+            branch: Some("origin/release".into()),
+            branch_verbatim: true,
+            ..spec("x")
+        };
+        assert_eq!(
+            target_branch_of(&verbatim, git, OutputKind::Branch).unwrap(),
+            Some(crate::target_branch::Target {
+                branch: "origin/release".into(),
+                ..Default::default()
+            })
         );
         assert!(with(git, OutputKind::Branch, "a..b", "").is_err());
     }
