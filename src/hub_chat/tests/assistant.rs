@@ -280,7 +280,8 @@ fn an_older_worker_and_the_routes_checks() {
     // A worker older than this part refuses kind `chat`.
     let old = serve(axum::Router::new().route(
         ROUTE,
-        axum::routing::post(|| async {
+        // Drain the POST body before replying 400 so the client never hits TCP RST.
+        axum::routing::post(|_body: axum::body::Bytes| async {
             (
                 axum::http::StatusCode::BAD_REQUEST,
                 axum::Json(json!({"ok": false, "error": "bad request: unknown variant `chat`"})),

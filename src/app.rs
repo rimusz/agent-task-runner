@@ -833,10 +833,12 @@ impl Shared {
                 let windows = crate::quota::snapshots(&self.db, p, &clock).unwrap_or_default();
                 let reported_over =
                     crate::reported::reported_over(&self.db, p, &clock).unwrap_or(false);
+                let agy_plan_over = crate::quota::agy_plan_usage_over(&self.db, p, &clock);
                 let skip_new = cooling
                     || crate::quota::limit_reset_active(&self.db, &p.name, &clock).unwrap_or(false)
                     || windows.iter().any(|w| w.over)
-                    || reported_over;
+                    || reported_over
+                    || agy_plan_over;
                 let cli_reset = self.db.quota_reset_at(&p.name).ok().flatten();
                 let mut reset_at =
                     crate::quota::earliest_reset(&windows, cli_reset.as_deref(), clock.now());
@@ -845,6 +847,14 @@ impl Shared {
                         Some(cur) => cur.min(t),
                         None => t,
                     });
+                }
+                if agy_plan_over {
+                    if let Some(t) = crate::quota::agy_plan_usage_reset(p, clock.now()) {
+                        reset_at = Some(match reset_at {
+                            Some(cur) => cur.min(t),
+                            None => t,
+                        });
+                    }
                 }
                 if cooling {
                     if let Some(until) = self.db.cooldown_until(&p.name).ok().flatten() {

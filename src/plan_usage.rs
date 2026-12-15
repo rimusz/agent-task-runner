@@ -8,7 +8,7 @@
 //! to the keychain item it came from, or kept in this process if that write
 //! fails. A provider with no proven meter
 //! returns `status: unknown`. Antigravity (`agy`) is not an HTTP GET: the
-//! cache refresh runs `agy -p /usage --output-format text` (20s, no login).
+//! cache refresh runs `agy usage --json` (20s, read-only, no agent turn, no login).
 //! One provider's failure does not drop the others.
 //! Results are cached in memory for about five minutes.
 
@@ -298,7 +298,7 @@ pub async fn refresh(providers: &[Provider], db: &Db) -> Vec<PlanRow> {
         map_kind(
             &agy_names,
             run_agy_usage(&cli),
-            "agy -p /usage",
+            AGY_USAGE_SOURCE,
             &read_at_agy,
         )
     });
@@ -341,7 +341,7 @@ pub async fn refresh(providers: &[Provider], db: &Db) -> Vec<PlanRow> {
         vec![errored(
             "plan_usage",
             "plan",
-            "agy -p /usage",
+            AGY_USAGE_SOURCE,
             &scrub(&e.to_string()),
             &read_at,
         )]
@@ -1590,28 +1590,56 @@ fn agy_probe_cli(providers: &[Provider]) -> Option<PathBuf> {
         .map(|p| p.cli.clone())
 }
 
-/// `agy -p /usage --output-format text`. No other flags and no prompt.
-const AGY_USAGE_ARGS: &[&str] = &["-p", "/usage", "--output-format", "text"];
+/// `agy usage --json`: read-only account quota, no agent turn, no login.
+const AGY_USAGE_ARGS: &[&str] = &["usage", "--json"];
+const AGY_USAGE_SOURCE: &str = "agy usage --json";
 const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// One `agy -p /usage` run. `Err` always starts with `unknown:` so
-/// [`map_kind`] keeps `status: unknown` and never starts a login.
+/// Deduplicates WARN logs when `agy usage --json` fails, is missing, is logged
+/// out, or changes format. Cleared on the next successful read.
+static AGY_USAGE_LAST_WARN: Mutex<Option<String>> = Mutex::new(None);
+
+fn note_agy_usage_result(res: &std::result::Result<Vec<Metric>, String>) -> bool {
+    let mut guard = crate::util::lock_or_recover(&AGY_USAGE_LAST_WARN);
+    match res {
+        Ok(_) => {
+            *guard = None;
+            false
+        }
+        Err(err) => {
+            let reason = err.trim_start_matches("unknown:").trim();
+            if guard.as_deref() == Some(reason) {
+                return false;
+            }
+            *guard = Some(reason.to_string());
+            tracing::warn!(reason, "agy usage unavailable; showing as not reported");
+            true
+        }
+    }
+}
+
+/// One `agy usage --json` run. `Err` always starts with `unknown:` so
+/// [`map_kind`] keeps `status: unknown` and never starts a login or fails a task.
 fn run_agy_usage(cli: &Path) -> std::result::Result<Vec<Metric>, String> {
     let mut cmd = std::process::Command::new(cli);
     cmd.args(AGY_USAGE_ARGS).stdin(std::process::Stdio::null());
-    let out = match crate::util::output_with_timeout(&mut cmd, AGY_USAGE_TIMEOUT) {
-        Ok(o) => o,
+    let res = match crate::util::output_with_timeout(&mut cmd, AGY_USAGE_TIMEOUT) {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            interpret_agy_usage(out.status.success(), &stdout, &stderr)
+        }
         Err(e) => {
             let msg = scrub(&e.to_string());
             if msg.contains("timed out") {
-                return Err("unknown: agy /usage timed out".into());
+                Err("unknown: agy usage timed out".into())
+            } else {
+                Err(format!("unknown: agy usage failed ({msg})"))
             }
-            return Err(format!("unknown: agy /usage failed ({msg})"));
         }
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    interpret_agy_usage(out.status.success(), &stdout, &stderr)
+    let _ = note_agy_usage_result(&res);
+    res
 }
 
 fn interpret_agy_usage(
@@ -1626,72 +1654,204 @@ fn interpret_agy_usage(
         return Err("unknown: agy not signed in in this session".into());
     }
     if !success {
-        return Err("unknown: agy /usage failed".into());
+        return Err("unknown: agy usage failed".into());
     }
-    parse_agy_usage(stdout).map_err(|_| "unknown: unrecognized agy /usage output".to_string())
+    parse_agy_usage(stdout).map_err(|_| "unknown: unrecognized agy usage output".to_string())
 }
 
-fn parse_agy_usage(text: &str) -> std::result::Result<Vec<Metric>, String> {
-    let mut out = Vec::new();
+fn parse_agy_usage(raw: &str) -> std::result::Result<Vec<Metric>, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed)
+            .map_err(|_| "unrecognized agy usage output".to_string())?;
+        if let Some(status) = v.get("status").and_then(Value::as_str) {
+            if !status.eq_ignore_ascii_case("success") && !status.eq_ignore_ascii_case("ok") {
+                return Err("unrecognized agy usage output".into());
+            }
+        }
+        let structured = parse_agy_usage_groups(&v);
+        if !structured.is_empty() {
+            return Ok(structured);
+        }
+        if let Some(resp) = v.get("response").and_then(Value::as_str) {
+            return parse_agy_usage_text(resp);
+        }
+        return Err("unrecognized agy usage output".into());
+    }
+    parse_agy_usage_text(raw)
+}
+
+fn parse_agy_usage_groups(v: &Value) -> Vec<Metric> {
+    let Some(groups) = v.pointer("/command/data/groups").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Metric> = Vec::new();
+    for g in groups {
+        let gname = g.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(buckets) = g.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for b in buckets {
+            let id = b.get("id").and_then(Value::as_str).unwrap_or("");
+            let bname = b.get("name").and_then(Value::as_str).unwrap_or("");
+            let win_raw = b.get("window").and_then(Value::as_str).unwrap_or("");
+            let Some(group) = agy_group_key(gname).or_else(|| agy_bucket_group_key(id)) else {
+                continue;
+            };
+            let Some(window) = agy_window_key(win_raw)
+                .or_else(|| agy_window_key(bname))
+                .or_else(|| agy_window_key(id))
+            else {
+                continue;
+            };
+            let Some(rem) = b
+                .get("remaining_fraction")
+                .and_then(num_f64)
+                .filter(|n| (-0.01..=1.01).contains(n))
+            else {
+                continue;
+            };
+            let used = round1(((1.0 - rem.clamp(0.0, 1.0)) * 100.0).clamp(0.0, 100.0));
+            let resets_at = b
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| agy_reset_rfc3339(s).flatten());
+            let metric = format!("{group}_{window}");
+            if !out.iter().any(|m| m.metric == metric) {
+                out.push(Metric {
+                    metric,
+                    used: Some(used),
+                    limit: Some(100.0),
+                    pct: Some(used),
+                    resets_at,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_agy_usage_text(text: &str) -> std::result::Result<Vec<Metric>, String> {
+    let mut out: Vec<Metric> = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        // Strip terminal spinner frames that precede the real line with `\r`.
+        let line = line.rsplit('\r').next().unwrap_or(line).trim();
         if line.is_empty() || line.eq_ignore_ascii_case("quota:") {
             continue;
         }
         if let Some(metric) = parse_agy_usage_line(line) {
-            out.push(metric);
+            if !out.iter().any(|m| m.metric == metric.metric) {
+                out.push(metric);
+            }
         }
     }
     if out.is_empty() {
-        return Err("unrecognized agy /usage output".into());
+        return Err("unrecognized agy usage output".into());
     }
     Ok(out)
 }
 
+fn agy_group_key(s: &str) -> Option<&'static str> {
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini") {
+        Some("gemini")
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        Some("claude_gpt")
+    } else {
+        None
+    }
+}
+
+fn agy_bucket_group_key(id: &str) -> Option<&'static str> {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini") {
+        Some("gemini")
+    } else if lower.starts_with("3p") || lower.starts_with("claude") {
+        Some("claude_gpt")
+    } else {
+        None
+    }
+}
+
+fn agy_window_key(s: &str) -> Option<&'static str> {
+    let lower = s.trim().to_ascii_lowercase();
+    if lower == "5h"
+        || lower == "five_hour"
+        || lower.contains("five hour")
+        || lower.ends_with("-5h")
+    {
+        Some("5h")
+    } else if lower == "weekly"
+        || lower == "7d"
+        || lower == "seven_day"
+        || lower.contains("weekly")
+        || lower.ends_with("-weekly")
+        || lower.ends_with("-7d")
+    {
+        Some("7d")
+    } else {
+        None
+    }
+}
+
 fn parse_agy_usage_line(line: &str) -> Option<Metric> {
-    if !line.contains("Limit Remaining") {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("limit remaining") {
         return None;
     }
-    let group = if line.starts_with("Gemini") {
-        "gemini"
-    } else if line.to_ascii_lowercase().contains("claude") {
-        "claude_gpt"
-    } else {
-        return None;
-    };
-    let window = if line.contains("Five Hour") {
-        "5h"
-    } else if line.contains("Weekly") {
-        "7d"
-    } else {
-        return None;
-    };
+    let group = agy_group_key(line)?;
+    let window = agy_window_key(line)?;
     let remaining = line
         .split_whitespace()
+        .map(|t| t.trim_end_matches([',', ';']))
         .find(|t| t.ends_with('%') && t.len() > 1)
         .and_then(|t| t.trim_end_matches('%').parse::<f64>().ok())
         .filter(|n| n.is_finite())?;
     let used = round1((100.0 - remaining).clamp(0.0, 100.0));
+    let resets_at = if line.contains('\t') {
+        match line.split('\t').nth(3).map(str::trim) {
+            None | Some("") => None,
+            Some(col) => agy_reset_rfc3339(col)?,
+        }
+    } else {
+        agy_reset_rfc3339(line)?
+    };
     Some(Metric {
         metric: format!("{group}_{window}"),
         used: Some(used),
         limit: Some(100.0),
         pct: Some(used),
-        resets_at: agy_reset_rfc3339(line)?,
+        resets_at,
     })
 }
 
 /// `None` when the stamp is missing (line is not a meter). `Some(None)` when
 /// the window has not started (reset at or before 1970-01-02).
 fn agy_reset_rfc3339(line: &str) -> Option<Option<String>> {
-    let stamp = agy_stamp(line)?;
-    let t = rfc3339::parse(&stamp)?;
+    let t = agy_rfc3339_token(line).or_else(|| {
+        let stamp = agy_stamp(line)?;
+        rfc3339::parse(&stamp)
+    })?;
     let cutoff = rfc3339::parse("1970-01-03T00:00:00Z")?;
     if t < cutoff {
         Some(None)
     } else {
         Some(Some(rfc3339::millis(t)))
     }
+}
+
+/// RFC 3339 timestamp token in a line (`2026-12-21T14:43:20Z` or with offset).
+fn agy_rfc3339_token(line: &str) -> Option<Timestamp> {
+    line.split_whitespace().find_map(|tok| {
+        let tok = tok.trim_end_matches([',', ';', '.']);
+        if tok.contains('T') {
+            rfc3339::parse(tok)
+        } else {
+            None
+        }
+    })
 }
 
 /// `2026-12-03 18:27 +04` → `2026-12-03T18:27:00+04:00`.
@@ -2210,19 +2370,56 @@ mod tests {
         );
     }
 
-    /// Captured from agy 1.5.18 on 2026-11-26.
-    const AGY_USAGE_FIXTURE: &str = "\
-Quota:
+    /// Captured from `agy usage` (text) with unstarted 1970 resets on Claude/GPT.
+    const AGY_USAGE_TEXT_FIXTURE: &str = "\
+\r⠋ Fetching usage...\rQuota:
 Gemini Models          Weekly Limit Remaining     99%   2026-12-03 18:27 +04
 Gemini Models          Five Hour Limit Remaining  99%   2026-11-26 23:27 +04
 Claude and GPT models  Weekly Limit Remaining     100%  1970-01-01 04:00 +04
 Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 04:00 +04
 ";
 
+    /// Captured `agy usage --json` shape with both `response` and `command.data.groups`.
+    const AGY_USAGE_JSON_FULL_FIXTURE: &str = r#"{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t90%\t2026-12-21T14:43:20Z\nGemini Models\tFive Hour Limit Remaining\t73%\t2026-12-15T19:03:17Z\nClaude and GPT models\tWeekly Limit Remaining\t98%\t2026-12-18T09:40:13Z\nClaude and GPT models\tFive Hour Limit Remaining\t97%\t2026-12-15T21:18:24Z\n",
+  "duration_seconds": 0,
+  "num_turns": 0,
+  "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0},
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.90, "reset_time": "2026-12-21T14:43:20Z"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.73, "reset_time": "2026-12-15T19:03:17Z"}
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.98, "reset_time": "2026-12-18T09:40:13Z"},
+            {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.97, "reset_time": "2026-12-15T21:18:24Z"}
+          ]
+        }
+      ]
+    }
+  }
+}"#;
+
+    /// Minimal `agy usage --json` shape wrapping only the tab-separated table in `response`.
+    const AGY_USAGE_JSON_RESPONSE_ONLY: &str = r#"{
+  "status": "SUCCESS",
+  "response": "Gemini Models\tWeekly Limit Remaining\t90%\t2026-12-21T14:43:20Z\nGemini Models\tFive Hour Limit Remaining\t73%\t2026-12-15T19:03:17Z\nClaude and GPT models\tWeekly Limit Remaining\t95%\t2026-12-18T09:40:13Z\nClaude and GPT models\tFive Hour Limit Remaining\t80%\t2026-12-15T21:18:24Z\n"
+}"#;
+
     #[test]
-    fn parses_agy_usage_fixture_and_drops_unstarted_resets() {
-        assert_eq!(AGY_USAGE_ARGS, ["-p", "/usage", "--output-format", "text"]);
-        let rows = parse_agy_usage(AGY_USAGE_FIXTURE).unwrap();
+    fn parses_agy_usage_text_fixture_and_drops_unstarted_resets() {
+        assert_eq!(AGY_USAGE_ARGS, ["usage", "--json"]);
+        let rows = parse_agy_usage(AGY_USAGE_TEXT_FIXTURE).unwrap();
         assert_eq!(rows.len(), 4);
         let gemini_week = rows.iter().find(|r| r.metric == "gemini_7d").unwrap();
         assert_eq!(gemini_week.pct, Some(1.0));
@@ -2251,7 +2448,7 @@ Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 04:00 +04
                 limit: m.limit,
                 pct: m.pct,
                 resets_at: m.resets_at.clone(),
-                source: "agy -p /usage".into(),
+                source: AGY_USAGE_SOURCE.into(),
                 read_at: "t".into(),
                 error: None,
                 status: "ok".into(),
@@ -2266,21 +2463,117 @@ Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 04:00 +04
     }
 
     #[test]
-    fn agy_auth_failure_stays_unknown_and_does_not_parse() {
+    fn parses_agy_usage_json_forms_missing_group_and_rejects_garbage() {
+        // 1) Full JSON output (`command.data.groups` + `response`).
+        let full = parse_agy_usage(AGY_USAGE_JSON_FULL_FIXTURE).unwrap();
+        assert_eq!(full.len(), 4);
+        let g7 = full.iter().find(|m| m.metric == "gemini_7d").unwrap();
+        assert_eq!(g7.pct, Some(10.0));
+        assert_eq!(g7.resets_at.as_deref(), Some("2026-12-21T14:43:20.000Z"));
+        let g5 = full.iter().find(|m| m.metric == "gemini_5h").unwrap();
+        assert_eq!(g5.pct, Some(27.0));
+        assert_eq!(g5.resets_at.as_deref(), Some("2026-12-15T19:03:17.000Z"));
+        let c7 = full.iter().find(|m| m.metric == "claude_gpt_7d").unwrap();
+        assert_eq!(c7.pct, Some(2.0));
+        assert_eq!(c7.resets_at.as_deref(), Some("2026-12-18T09:40:13.000Z"));
+        let c5 = full.iter().find(|m| m.metric == "claude_gpt_5h").unwrap();
+        assert_eq!(c5.pct, Some(3.0));
+        assert_eq!(c5.resets_at.as_deref(), Some("2026-12-15T21:18:24.000Z"));
+
+        // 2) Minimal JSON wrapping only the tab-separated `response` table.
+        let resp_only = parse_agy_usage(AGY_USAGE_JSON_RESPONSE_ONLY).unwrap();
+        assert_eq!(resp_only.len(), 4);
+        assert_eq!(
+            resp_only
+                .iter()
+                .find(|m| m.metric == "gemini_5h")
+                .unwrap()
+                .pct,
+            Some(27.0)
+        );
+        assert_eq!(
+            resp_only
+                .iter()
+                .find(|m| m.metric == "claude_gpt_5h")
+                .unwrap()
+                .pct,
+            Some(20.0)
+        );
+
+        // 3) Missing group: only Gemini present (both JSON and text).
+        let one_group_json = r#"{"status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t90%\t2026-12-21T14:43:20Z\nGemini Models\tFive Hour Limit Remaining\t73%\t2026-12-15T19:03:17Z\n"}"#;
+        let one = parse_agy_usage(one_group_json).unwrap();
+        assert_eq!(one.len(), 2);
+        assert!(one.iter().any(|m| m.metric == "gemini_5h"));
+        assert!(one.iter().any(|m| m.metric == "gemini_7d"));
+        assert!(!one.iter().any(|m| m.metric.starts_with("claude_gpt_")));
+
+        let tz = crate::tz::DisplayTz::parse("UTC").unwrap();
+        let one_plan: Vec<PlanRow> = one
+            .iter()
+            .map(|m| PlanRow {
+                provider: "agy".into(),
+                metric: m.metric.clone(),
+                used: m.used,
+                limit: m.limit,
+                pct: m.pct,
+                resets_at: m.resets_at.clone(),
+                source: AGY_USAGE_SOURCE.into(),
+                read_at: "t".into(),
+                error: None,
+                status: "ok".into(),
+                reason: None,
+            })
+            .collect();
+        assert_eq!(
+            agy_status_line(&one_plan, &tz).as_deref(),
+            Some("gemini 5h 27% · 7d 10% · resets Dec 21")
+        );
+
+        // 4) Garbage / malformed JSON / error status / empty response.
+        for bad in [
+            "",
+            "not usage output at all",
+            "{not valid json",
+            r#"{"status":"ERROR","response":"Gemini Models\tWeekly Limit Remaining\t90%\t2026-12-21T14:43:20Z\n"}"#,
+            r#"{"status":"SUCCESS","response":""}"#,
+            r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#,
+            "Gemini Models\tWeekly Limit Remaining\tnan%\t2026-12-21T14:43:20Z\n",
+            "Gemini Models\tWeekly Limit Remaining\t90%\tnot-a-timestamp\n",
+        ] {
+            assert!(parse_agy_usage(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn agy_auth_failure_stays_unknown_and_logs_once() {
         let err = interpret_agy_usage(false, "", "not logged into Antigravity\n").unwrap_err();
         assert_eq!(err, "unknown: agy not signed in in this session");
         let err = interpret_agy_usage(true, "authentication required", "").unwrap_err();
-        assert_eq!(err, "unknown: unrecognized agy /usage output");
-        let with_word = format!("{AGY_USAGE_FIXTURE}\nauthentication note\n");
+        assert_eq!(err, "unknown: unrecognized agy usage output");
+        let with_word = format!("{AGY_USAGE_TEXT_FIXTURE}\nauthentication note\n");
         assert!(interpret_agy_usage(true, &with_word, "").is_ok());
         let err = interpret_agy_usage(true, "", "NOT LOGGED INTO ANTIGRAVITY\n").unwrap_err();
         assert_eq!(err, "unknown: agy not signed in in this session");
         let err = interpret_agy_usage(false, "", "authentication failed\n").unwrap_err();
-        assert_eq!(err, "unknown: agy /usage failed");
-        let err = interpret_agy_usage(false, AGY_USAGE_FIXTURE, "").unwrap_err();
-        assert_eq!(err, "unknown: agy /usage failed");
+        assert_eq!(err, "unknown: agy usage failed");
+        let err = interpret_agy_usage(false, AGY_USAGE_JSON_FULL_FIXTURE, "").unwrap_err();
+        assert_eq!(err, "unknown: agy usage failed");
         let err = interpret_agy_usage(true, "Quota:\nnothing\n", "").unwrap_err();
-        assert_eq!(err, "unknown: unrecognized agy /usage output");
+        assert_eq!(err, "unknown: unrecognized agy usage output");
+
+        // Log-once deduplication: first failure warns, repeat is suppressed,
+        // recovery resets so a later failure warns once again.
+        let _guard = test_cache_lock();
+        let _ = note_agy_usage_result(&Ok(Vec::new()));
+        let fail: std::result::Result<Vec<Metric>, String> =
+            Err("unknown: agy usage failed".into());
+        assert!(note_agy_usage_result(&fail));
+        assert!(!note_agy_usage_result(&fail));
+        assert!(!note_agy_usage_result(&Ok(Vec::new())));
+        assert!(note_agy_usage_result(&fail));
+        let _ = note_agy_usage_result(&Ok(Vec::new()));
+
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("agy");
         std::fs::write(
@@ -2297,6 +2590,87 @@ Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 04:00 +04
         }
         let err = run_agy_usage(&bin).unwrap_err();
         assert_eq!(err, "unknown: agy not signed in in this session");
+
+        // Missing binary degrades cleanly to unknown (never panics or errors).
+        let missing = dir.path().join("no-such-agy");
+        let err = run_agy_usage(&missing).unwrap_err();
+        assert!(err.starts_with("unknown: agy usage failed"), "{err}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn refresh_reads_agy_from_fake_binary_and_degrades_on_failure() {
+        let _guard = test_cache_lock();
+        cache_clear();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let bin = dir.path().join("agy");
+        let args_log = dir.path().join("agy.args");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncat <<'JSON'\n{}\nJSON\n",
+                args_log.display(),
+                AGY_USAGE_JSON_FULL_FIXTURE
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&bin).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&bin, perm).unwrap();
+        }
+        let mut agy = crate::config::Provider::test_stub("agy");
+        agy.kind = "agy".into();
+        agy.cli = bin.clone();
+        // Stub grok to a missing path so refresh never touches a host CLI.
+        let mut grok = crate::config::Provider::test_stub("grok");
+        grok.kind = "grok".into();
+        grok.cli = dir.path().join("missing-grok");
+
+        let rows = refresh(&[agy.clone(), grok.clone()], &db).await;
+        let agy_rows: Vec<_> = rows.iter().filter(|r| r.provider == "agy").collect();
+        assert_eq!(agy_rows.len(), 4, "{agy_rows:?}");
+        assert!(agy_rows.iter().all(|r| r.status == "ok"));
+        assert!(agy_rows.iter().all(|r| r.source == AGY_USAGE_SOURCE));
+        assert_eq!(
+            agy_rows
+                .iter()
+                .find(|r| r.metric == "gemini_5h")
+                .unwrap()
+                .pct,
+            Some(27.0)
+        );
+        let invoked = std::fs::read_to_string(&args_log).unwrap();
+        assert_eq!(invoked.trim(), "usage --json");
+
+        // Second refresh within CACHE_TTL returns cached rows without re-running binary.
+        let cached = refresh(&[agy.clone(), grok.clone()], &db).await;
+        assert_eq!(cached.len(), rows.len());
+        assert_eq!(
+            std::fs::read_to_string(&args_log).unwrap().lines().count(),
+            1,
+            "second refresh should hit cache"
+        );
+
+        // Failing agy degrades to status=unknown (not reported).
+        cache_clear();
+        std::fs::write(&bin, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+        let rows = refresh(&[agy, grok], &db).await;
+        let agy_rows: Vec<_> = rows.iter().filter(|r| r.provider == "agy").collect();
+        assert_eq!(agy_rows.len(), 1, "{agy_rows:?}");
+        assert_eq!(agy_rows[0].status, "unknown");
+        assert!(
+            agy_rows[0]
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("agy usage failed"),
+            "{agy_rows:?}"
+        );
+        cache_clear();
     }
 
     #[test]

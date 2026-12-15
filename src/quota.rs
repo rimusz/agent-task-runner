@@ -97,14 +97,53 @@ fn rolling_reset(
 }
 
 /// True when any configured window is at or above its skip threshold,
-/// or a reported-usage window is over `skip_at` / not allowed.
+/// a reported-usage window is over `skip_at` / not allowed, or an `agy`
+/// provider's cached `plan_usage` windows exhaust every family in its chain.
 pub fn over_quota(db: &Db, p: &Provider, clock: &Clock) -> Result<bool> {
     for w in &p.quota {
         if window_usage(db, &p.name, w, clock)?.over {
             return Ok(true);
         }
     }
-    crate::reported::reported_over(db, p, clock)
+    if crate::reported::reported_over(db, p, clock)? {
+        return Ok(true);
+    }
+    Ok(agy_plan_usage_over(db, p, clock))
+}
+
+/// True when `p` is an `agy` provider whose cached `plan_usage` windows
+/// exhaust every model family in its chain at or above `skip_at`.
+/// Missing, stale (past `resets_at`), or `unknown` meters never skip.
+pub fn agy_plan_usage_over(db: &Db, p: &Provider, clock: &Clock) -> bool {
+    if p.kind != "agy" || p.skip_at <= 0.0 {
+        return false;
+    }
+    let rows = crate::plan_usage::cached_rows();
+    if !rows
+        .iter()
+        .any(|r| r.provider.eq_ignore_ascii_case(&p.name) && r.status == "ok" && r.pct.is_some())
+    {
+        return false;
+    }
+    let windows = crate::hub::router::windows_from_plan_rows(&rows, &p.name, p.skip_at);
+    let chain = crate::hub::router::agy_model_chain(&p.model, &p.fallback_models);
+    let cooled = db.cooled_models(&p.name).unwrap_or_default();
+    crate::hub::router::pick_agy_model(&chain, &cooled, &windows, clock.now()).is_err()
+}
+
+/// Earliest future reset time among `p`'s over-threshold `plan_usage` windows
+/// (for `status_json` `quota_reset` when `agy_plan_usage_over` triggers).
+pub fn agy_plan_usage_reset(p: &Provider, now: Timestamp) -> Option<Timestamp> {
+    if p.kind != "agy" || p.skip_at <= 0.0 {
+        return None;
+    }
+    let rows = crate::plan_usage::cached_rows();
+    crate::hub::router::windows_from_plan_rows(&rows, &p.name, p.skip_at)
+        .into_iter()
+        .filter(|w| !w.unknown && w.used_ratio.is_some_and(|r| r >= w.threshold))
+        .filter_map(|w| w.resets_at)
+        .filter(|t| *t > now)
+        .min()
 }
 
 pub fn snapshots(db: &Db, p: &Provider, clock: &Clock) -> Result<Vec<WindowUsage>> {
@@ -645,5 +684,65 @@ mod tests {
         assert!(reset.contains("2026-10-13"), "{reset}");
         assert!(reset.contains("12:00"), "{reset}");
         assert!(!reset.contains("T12:00"), "{reset}");
+    }
+
+    #[test]
+    fn agy_plan_usage_over_skips_only_when_every_family_exhausted() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        crate::plan_usage::cache_clear();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let clock = Clock::frozen(t0());
+        let future = crate::rfc3339::millis(t0() + SignedDuration::from_hours(2));
+        let past = crate::rfc3339::millis(t0() - SignedDuration::from_hours(1));
+        let mut agy = Provider::test_stub("agy");
+        agy.kind = "agy".into();
+        agy.model.clear();
+        agy.skip_at = 0.9;
+        let row = |metric: &str, pct: f64, reset: &str| crate::plan_usage::PlanRow {
+            provider: "agy".into(),
+            metric: metric.into(),
+            used: Some(pct),
+            limit: Some(100.0),
+            pct: Some(pct),
+            resets_at: Some(reset.into()),
+            source: "agy usage --json".into(),
+            read_at: crate::rfc3339::millis(t0()),
+            error: None,
+            status: "ok".into(),
+            reason: None,
+        };
+
+        // Empty cache or unknown never skips.
+        assert!(!over_quota(&db, &agy, &clock).unwrap());
+
+        // Only Gemini exhausted, Claude/GPT has room -> does not skip agy
+        // (allows fallback to Claude model on agy).
+        crate::plan_usage::cache_put(vec![
+            row("gemini_5h", 95.0, &future),
+            row("gemini_7d", 20.0, &future),
+            row("claude_gpt_5h", 10.0, &future),
+            row("claude_gpt_7d", 15.0, &future),
+        ]);
+        assert!(!over_quota(&db, &agy, &clock).unwrap());
+
+        // Both Gemini and Claude/GPT over threshold -> over_quota skips agy.
+        crate::plan_usage::cache_put(vec![
+            row("gemini_5h", 95.0, &future),
+            row("gemini_7d", 20.0, &future),
+            row("claude_gpt_5h", 10.0, &future),
+            row("claude_gpt_7d", 94.0, &future),
+        ]);
+        assert!(over_quota(&db, &agy, &clock).unwrap());
+        assert!(agy_plan_usage_reset(&agy, t0()).is_some());
+
+        // Passed reset times are no longer active -> does not skip.
+        crate::plan_usage::cache_put(vec![
+            row("gemini_5h", 95.0, &past),
+            row("claude_gpt_5h", 96.0, &past),
+        ]);
+        assert!(!over_quota(&db, &agy, &clock).unwrap());
+
+        crate::plan_usage::cache_clear();
     }
 }

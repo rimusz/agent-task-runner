@@ -164,6 +164,34 @@ if [[ "$KIND" == "grok" && "${1:-}" == "usage" ]]; then
   exit 0
 fi
 
+# `agy usage [--json]`: read-only account quota lookup (never an agent turn).
+# Tests can override stdout via `$DIR/agy.usage.json` and exit status via
+# `$DIR/agy.usage.exit` (or stderr via `$DIR/agy.usage.stderr`).
+if [[ "$KIND" == "agy" && "${1:-}" == "usage" ]]; then
+  if [[ -f "$DIR/agy.usage.stderr" ]]; then
+    cat "$DIR/agy.usage.stderr" >&2
+  fi
+  if [[ -f "$DIR/agy.usage.json" ]]; then
+    cat "$DIR/agy.usage.json"
+  elif [[ "${2:-}" == "--json" ]]; then
+    cat <<'EOF'
+{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t90%\t2099-12-21T14:43:20Z\nGemini Models\tFive Hour Limit Remaining\t73%\t2099-12-15T19:03:17Z\nClaude and GPT models\tWeekly Limit Remaining\t98%\t2099-12-18T09:40:13Z\nClaude and GPT models\tFive Hour Limit Remaining\t97%\t2099-12-15T21:18:24Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.90,"reset_time":"2099-12-21T14:43:20Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.73,"reset_time":"2099-12-15T19:03:17Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.98,"reset_time":"2099-12-18T09:40:13Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.97,"reset_time":"2099-12-15T21:18:24Z"}]}]}}}
+EOF
+  else
+    cat <<'EOF'
+Quota:
+Gemini Models          Weekly Limit Remaining     90%  2099-12-21 14:43 +00
+Gemini Models          Five Hour Limit Remaining  73%  2099-12-15 19:03 +00
+Claude and GPT models  Weekly Limit Remaining     98%  2099-12-18 09:40 +00
+Claude and GPT models  Five Hour Limit Remaining  97%  2099-12-15 21:18 +00
+EOF
+  fi
+  if [[ -f "$DIR/agy.usage.exit" ]]; then
+    exit "$(cat "$DIR/agy.usage.exit")"
+  fi
+  exit 0
+fi
+
 SESSION=""
 MODEL=""
 args=("$@")
