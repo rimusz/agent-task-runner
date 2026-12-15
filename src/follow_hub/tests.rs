@@ -694,6 +694,17 @@ fn a_failure_at_the_running_version_is_not_shown() {
         status_line(&v).unwrap(),
         "follow hub: waiting for the next check"
     );
+    // Doctor shows the same rewrite, not the stale note (#508 review).
+    let (_d, db) = db();
+    save(&db, &st);
+    let cfg = cfg_for_tests(true);
+    let (ok, detail, _) = doctor_line_of(&cfg, &db, now(), "0.1.90").unwrap();
+    assert!(ok, "{detail}");
+    assert_eq!(detail, "waiting for the next check");
+    // Still behind the failed version: doctor still names the note.
+    let later = "2026-12-10T19:00:00Z".parse().unwrap();
+    let (_, detail, _) = doctor_line_of(&cfg, &db, later, "0.1.89").unwrap();
+    assert!(detail.contains("the last upgrade failed"), "{detail}");
     // A done upgrade is history worth showing on any version.
     let mut done = State::default();
     record_in(&mut done, "0.1.89", "0.1.90", "done", "ok", now());
