@@ -82,6 +82,8 @@ pub struct Shared {
     /// Worktree pool holders for `/status` `held_slots`, read off the request
     /// path (`git` per parked tree).
     pub held_slots: crate::poolslots::HeldCache,
+    /// Opt-in worker checks for macOS human prompts and daily CLI login health (#510).
+    pub prompt_alert: crate::prompt_alert::WorkerCache,
 }
 
 /// One queued task waiting for a worktree pool slot.
@@ -268,6 +270,7 @@ impl Shared {
             hub_view: crate::hub::dash::Cache::default(),
             shared_cfg: crate::shared_config::Runtime::default(),
             held_slots: crate::poolslots::HeldCache::default(),
+            prompt_alert: crate::prompt_alert::WorkerCache::default(),
         }))
     }
 
@@ -1485,6 +1488,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = gated(role.runs_tasks(), crate::swarm::awareness_loop(swarm)) => {}
         _ = gated(role.runs_tasks(), crate::follow_hub::follow_loop(shared.clone())) => {}
         _ = gated(role.runs_tasks(), crate::auth_probe::daily_loop(shared.clone())) => {}
+        _ = gated(role.runs_tasks(), crate::prompt_alert::worker_loop(shared.clone())) => {}
         _ = gated(role.runs_tasks(), crate::simidle::idle_loop(shared.clone())) => {}
         _ = gated(role.runs_tasks(), crate::emuidle::idle_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
@@ -1614,6 +1618,10 @@ pub async fn serve_background(shared: Arc<Shared>) -> Result<SocketAddr> {
     let auth = shared.clone();
     tokio::spawn(async move {
         crate::auth_probe::daily_loop(auth).await;
+    });
+    let pa = shared.clone();
+    tokio::spawn(async move {
+        crate::prompt_alert::worker_loop(pa).await;
     });
     let sims = shared.clone();
     tokio::spawn(async move {

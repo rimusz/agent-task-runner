@@ -2893,6 +2893,8 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                 // #447: worker task alerts for this hub's chat bot, also
                 // after a failed tick: the worker already dropped its copy.
                 crate::hub_report::flush_chat_alerts(&s, &c);
+                // #510: hub-only alerts for worker human prompts and CLI login health.
+                crate::prompt_alert::flush_hub_alerts(&s, &c);
                 ticked
             })
             .await;

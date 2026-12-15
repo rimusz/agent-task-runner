@@ -130,6 +130,10 @@ pub fn hub_table_fields() -> Vec<(&'static str, &'static [&'static str])> {
             introspect::fields::<crate::hub_report::RawHubReport>(),
         ),
         (
+            "prompt_alert",
+            introspect::fields::<crate::prompt_alert::RawPromptAlert>(),
+        ),
+        (
             "shared_config",
             introspect::fields::<crate::shared_config::RawSharedConfig>(),
         ),
@@ -163,6 +167,7 @@ pub(super) fn known_field_names() -> Vec<String> {
         introspect::fields::<RawHost>(),
         introspect::fields::<crate::hub_config::RawHub>(),
         introspect::fields::<crate::hub_report::RawHubReport>(),
+        introspect::fields::<crate::prompt_alert::RawPromptAlert>(),
         introspect::fields::<crate::hub_config::RawWorker>(),
         introspect::fields::<crate::hub_config::RawCost>(),
         introspect::fields::<RawLabelPolicy>(),
