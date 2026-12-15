@@ -227,73 +227,76 @@ pub(super) async fn run_claimed_with_proof_timings(
     if let Some(t) = target.clone().filter(|t| t.is_existing_pr()) {
         let pr_num = t.pr_number.unwrap();
         let mut resolved = t;
-        if resolved.branch.is_empty() && !resolved.cross_repo {
-            let slug = entry
-                .as_ref()
-                .map(|e| e.github.trim().to_string())
-                .filter(|g| !g.is_empty());
-            match slug {
-                None => {
-                    let why = format!(
-                        "pull request #{pr_num} has no head branch recorded and repo has no GitHub slug; not opening a duplicate pull request"
-                    );
-                    refuse_pr_code_target(
-                        &shared,
-                        &cfg,
-                        &key,
-                        &task,
-                        &resolved.branch,
-                        &why,
-                        true,
-                    )?;
-                    return Ok(());
-                }
-                Some(slug) => {
-                    let (c2, p2, s2) = (cfg.clone(), shared.config_path.clone(), slug.clone());
-                    let looked = tokio::task::spawn_blocking(move || {
-                        crate::target_branch::lookup_pr(&c2, &p2, &s2, pr_num)
-                    })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("pr lookup task: {e}"))?;
-                    match looked {
-                        Ok(crate::target_branch::PrLookup::Gone { merged }) => {
-                            let how = if merged { "merged" } else { "closed" };
-                            let why = format!(
-                                "Not started: pull request {slug}#{pr_num} is already {how}."
-                            );
-                            refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
-                            return Ok(());
-                        }
-                        Ok(crate::target_branch::PrLookup::Open {
-                            branch,
-                            url,
-                            cross_repo,
-                        }) => {
-                            let pr_url = if url.is_empty() {
-                                resolved.pr_url.clone()
-                            } else {
-                                url
-                            };
-                            resolved = crate::target_branch::Target::for_pr(
-                                pr_num, &branch, &pr_url, cross_repo,
-                            );
-                            let _ = crate::target_branch::set(&shared.db, &key, &resolved);
-                        }
-                        Err(e) => {
-                            let why = format!(
-                                "could not resolve head branch for pull request #{pr_num}: {e:#}; not opening a duplicate pull request"
-                            );
-                            refuse_pr_code_target(
-                                &shared,
-                                &cfg,
-                                &key,
-                                &task,
-                                &resolved.branch,
-                                &why,
-                                true,
-                            )?;
-                            return Ok(());
-                        }
+        let slug = entry
+            .as_ref()
+            .map(|e| e.github.trim().to_string())
+            .filter(|g| !g.is_empty());
+        match slug {
+            None if resolved.branch.is_empty() && !resolved.cross_repo => {
+                let why = format!(
+                    "pull request #{pr_num} has no head branch recorded and repo has no GitHub slug; not opening a duplicate pull request"
+                );
+                refuse_pr_code_target(&shared, &cfg, &key, &task, &resolved.branch, &why, true)?;
+                return Ok(());
+            }
+            None => {}
+            Some(slug) => {
+                // Always verify live PR state before starting when GitHub is
+                // configured, even when intake already recorded `headRefName`:
+                // a PR that merged or closed while queued must be refused
+                // instead of starting the agent or fast-forwarding a leftover
+                // head branch.
+                let (c2, p2, s2) = (cfg.clone(), shared.config_path.clone(), slug.clone());
+                let looked = tokio::task::spawn_blocking(move || {
+                    crate::target_branch::lookup_pr(&c2, &p2, &s2, pr_num)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("pr lookup task: {e}"))?;
+                match looked {
+                    Ok(crate::target_branch::PrLookup::Gone { merged }) => {
+                        let how = if merged { "merged" } else { "closed" };
+                        let why =
+                            format!("Not started: pull request {slug}#{pr_num} is already {how}.");
+                        refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
+                        return Ok(());
+                    }
+                    Ok(crate::target_branch::PrLookup::Open {
+                        branch,
+                        url,
+                        cross_repo,
+                    }) => {
+                        let pr_url = if url.is_empty() {
+                            resolved.pr_url.clone()
+                        } else {
+                            url
+                        };
+                        resolved = crate::target_branch::Target::for_pr(
+                            pr_num, &branch, &pr_url, cross_repo,
+                        );
+                        let _ = crate::target_branch::set(&shared.db, &key, &resolved);
+                    }
+                    Err(e) if resolved.branch.is_empty() && !resolved.cross_repo => {
+                        let why = format!(
+                            "could not resolve head branch for pull request #{pr_num}: {e:#}; not opening a duplicate pull request"
+                        );
+                        refuse_pr_code_target(
+                            &shared,
+                            &cfg,
+                            &key,
+                            &task,
+                            &resolved.branch,
+                            &why,
+                            true,
+                        )?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            task = %key,
+                            pr = pr_num,
+                            branch = %resolved.branch,
+                            "could not confirm pull request state before starting; continuing with recorded target: {e:#}"
+                        );
                     }
                 }
             }

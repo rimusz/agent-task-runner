@@ -1435,14 +1435,88 @@ fn push_head(task: &Task, wt: &Path) -> Result<()> {
     }
 }
 
+fn git_dir_path(wt: &Path) -> Option<PathBuf> {
+    let raw = git_out(wt, &["rev-parse", "--git-dir"])?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    Some(if p.is_absolute() { p } else { wt.join(p) })
+}
+
+pub(crate) fn is_mid_rebase(wt: &Path) -> bool {
+    git_dir_path(wt)
+        .is_some_and(|dir| dir.join("rebase-merge").exists() || dir.join("rebase-apply").exists())
+}
+
+fn is_rebase_conflict_output(stdout: &[u8], stderr: &[u8]) -> bool {
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    )
+    .to_ascii_lowercase();
+    text.contains("conflict") || text.contains("could not apply")
+}
+
+/// Abort an in-progress rebase and guarantee the worktree is not left
+/// mid-rebase. Returns `Err` if `git rebase --abort` itself failed (even after
+/// cleaning up stuck rebase metadata and restoring the pre-rebase commit).
+pub(crate) fn abort_rebase_cleanly(
+    wt: &Path,
+    pre_branch: Option<&str>,
+    pre_head: Option<&str>,
+) -> Result<()> {
+    if !is_mid_rebase(wt) {
+        return Ok(());
+    }
+    let mut abort = crate::util::git_capture();
+    abort.args(["rebase", "--abort"]).current_dir(wt);
+    let abort_err =
+        match crate::util::output_with_timeout(&mut abort, std::time::Duration::from_secs(15)) {
+            Ok(out) if out.status.success() && !is_mid_rebase(wt) => return Ok(()),
+            Ok(out) if !out.status.success() => {
+                format!("exit {}: {}", out.status, push_error(&out.stderr))
+            }
+            Ok(_) => "worktree remained mid-rebase after exit 0".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+    // Ensure the worktree is never left mid-rebase even when `git rebase --abort` failed.
+    if let Some(git_dir) = git_dir_path(wt) {
+        for name in ["rebase-merge", "rebase-apply"] {
+            let dir = git_dir.join(name);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    if let Some(br) = pre_branch.map(str::trim).filter(|b| !b.is_empty()) {
+        let mut co = crate::util::git_capture();
+        co.args(["checkout", "-q", "-f", br]).current_dir(wt);
+        let _ = crate::util::output_with_timeout(&mut co, std::time::Duration::from_secs(15));
+    }
+    if let Some(head) = pre_head.map(str::trim).filter(|h| !h.is_empty()) {
+        let mut reset = crate::util::git_capture();
+        reset.args(["reset", "--hard", "-q", head]).current_dir(wt);
+        let _ = crate::util::output_with_timeout(&mut reset, std::time::Duration::from_secs(15));
+    }
+    if is_mid_rebase(wt) {
+        anyhow::bail!("git rebase --abort failed ({abort_err}) and worktree is still mid-rebase");
+    }
+    anyhow::bail!("git rebase --abort failed ({abort_err}); cleaned up mid-rebase state")
+}
+
 /// Fast-forward push to `target.branch` on `origin` (never force-push, #512).
 ///
 /// When `origin/<branch>` moved forward while the task ran, atr fetches it,
 /// tries `git rebase --rebase-merges --onto origin/<branch> <start_rev>`, and
 /// retries the plain fast-forward push once. On a rebase conflict, atr runs
 /// `git rebase --abort` so the worktree keeps the task's commits intact and
-/// reports the conflict. On a rewritten/diverged head, fork PR, or protected
-/// branch refusal, atr reports clearly and never force-pushes.
+/// reports the conflict. If `git rebase --abort` fails, atr clears the stuck
+/// rebase state so the worktree is never left mid-rebase and returns an error.
+/// On a rewritten/diverged head, fork PR, or protected branch refusal, atr
+/// reports clearly and never force-pushes.
 pub(crate) fn push_target_branch(
     task: &Task,
     wt: &Path,
@@ -1508,6 +1582,10 @@ pub(crate) fn push_target_branch(
             anyhow::bail!("branch `{branch}` diverged while the task ran; not force-pushing");
         }
         let start = start.unwrap();
+        let pre_head = crate::worktree::resolve_commit(wt, "HEAD");
+        let pre_branch = git_out(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut rebase = crate::util::git_capture();
         if git_out(wt, &["config", "user.email"]).is_none_or(|s| s.trim().is_empty()) {
             rebase.args(["-c", "user.name=atr", "-c", "user.email=atr@localhost"]);
@@ -1539,21 +1617,45 @@ pub(crate) fn push_target_branch(
                     "git push to origin failed after rebase onto moved head (no force-push): {retry_why}"
                 );
             }
-            _ => {
-                let mut abort = crate::util::git_capture();
-                abort.args(["rebase", "--abort"]).current_dir(wt);
-                if let Err(e) =
-                    crate::util::output_with_timeout(&mut abort, std::time::Duration::from_secs(15))
+            other => {
+                let (conflict, rebase_why) = match other {
+                    Ok(o) => {
+                        let conflict =
+                            is_mid_rebase(wt) || is_rebase_conflict_output(&o.stdout, &o.stderr);
+                        let why = push_error(&o.stderr);
+                        (conflict, why)
+                    }
+                    Err(e) => (false, format!("{e:#}")),
+                };
+                if let Err(abort_err) =
+                    abort_rebase_cleanly(wt, pre_branch.as_deref(), pre_head.as_deref())
                 {
-                    tracing::warn!(task = %task.key, branch, "git rebase --abort failed: {e:#}");
+                    tracing::error!(
+                        task = %task.key,
+                        branch,
+                        "rebase failed ({rebase_why}) and abort failed: {abort_err:#}"
+                    );
+                    anyhow::bail!(
+                        "branch `{branch}` moved while the task ran; rebase failed ({rebase_why}) and {abort_err:#}; not force-pushing"
+                    );
+                }
+                if conflict {
+                    tracing::warn!(
+                        task = %task.key,
+                        branch,
+                        "branch moved while task ran and rebase conflicted; aborted rebase and not force-pushing"
+                    );
+                    anyhow::bail!(
+                        "branch `{branch}` moved while the task ran and rebase conflicted; not force-pushing"
+                    );
                 }
                 tracing::warn!(
                     task = %task.key,
                     branch,
-                    "branch moved while task ran and rebase conflicted; aborted rebase and not force-pushing"
+                    "branch moved while task ran and rebase failed: {rebase_why}; not force-pushing"
                 );
                 anyhow::bail!(
-                    "branch `{branch}` moved while the task ran and rebase conflicted; not force-pushing"
+                    "branch `{branch}` moved while the task ran and rebase failed ({rebase_why}); not force-pushing"
                 );
             }
         }
@@ -4037,5 +4139,162 @@ cli = "/bin/true"
         );
         assert!(!leaky.contains("tail1234.ts.net"), "{leaky}");
         assert!(!leaky.contains("100.64.1.2"), "{leaky}");
+    }
+
+    #[test]
+    fn abort_rebase_cleanly_errors_and_clears_mid_rebase_when_git_abort_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f.txt"), "base\n").unwrap();
+        run_git(&["add", "f.txt"]);
+        run_git(&["commit", "-q", "-m", "base"]);
+        run_git(&["checkout", "-q", "-b", "feature/x"]);
+        std::fs::write(repo.join("f.txt"), "ours\n").unwrap();
+        run_git(&["commit", "-q", "-am", "ours"]);
+        let pre_head = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["checkout", "-q", "main"]);
+        std::fs::write(repo.join("f.txt"), "theirs\n").unwrap();
+        run_git(&["commit", "-q", "-am", "theirs"]);
+        run_git(&["checkout", "-q", "feature/x"]);
+
+        // Start a conflicting rebase so `.git/rebase-merge` is created.
+        let conflicted = Command::new("git")
+            .args(["rebase", "main"])
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(!conflicted.status.success(), "expected rebase conflict");
+        assert!(is_mid_rebase(&repo), "repo must be mid-rebase");
+
+        // Corrupt `orig-head` so `git rebase --abort` exits non-zero and leaves
+        // `.git/rebase-merge` behind.
+        std::fs::write(
+            repo.join(".git/rebase-merge/orig-head"),
+            "not-a-valid-ref\n",
+        )
+        .unwrap();
+
+        let err = abort_rebase_cleanly(&repo, Some("feature/x"), Some(&pre_head)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("git rebase --abort failed"), "{msg}");
+        assert!(
+            !is_mid_rebase(&repo),
+            "worktree must never be left mid-rebase after failed abort"
+        );
+        assert_eq!(run_git(&["rev-parse", "HEAD"]), pre_head);
+        assert_eq!(run_git(&["rev-parse", "--abbrev-ref", "HEAD"]), "feature/x");
+    }
+
+    #[test]
+    fn push_target_branch_refuses_rewritten_history_without_force_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let repo = dir.path().join("repo");
+        let peer = dir.path().join("peer");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&remote, &["init", "-q", "--bare"]);
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f.txt"), "base\n").unwrap();
+        run_git(&repo, &["add", "f.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "base"]);
+        run_git(
+            &repo,
+            &["remote", "add", "origin", &remote.to_string_lossy()],
+        );
+        run_git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        run_git(&repo, &["checkout", "-q", "-b", "feature/x"]);
+        std::fs::write(repo.join("f.txt"), "initial pr commit\n").unwrap();
+        run_git(&repo, &["commit", "-q", "-am", "pr commit"]);
+        run_git(&repo, &["push", "-q", "-u", "origin", "feature/x"]);
+        let start = run_git(&repo, &["rev-parse", "HEAD"]);
+        crate::worktree::record_proof_start(&repo, "rewritten-1", &start).unwrap();
+
+        // Local task adds a commit on top of `start`.
+        std::fs::write(repo.join("local.txt"), "local work\n").unwrap();
+        run_git(&repo, &["add", "local.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "local work"]);
+
+        // Peer rewrites `origin/feature/x` (amended commit) so `start` is no
+        // longer an ancestor of the remote tip (`can_rebase == false`).
+        run_git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "feature/x",
+                &remote.to_string_lossy(),
+                "peer",
+            ],
+        );
+        std::fs::write(peer.join("f.txt"), "rewritten pr commit\n").unwrap();
+        run_git(&peer, &["commit", "-q", "--amend", "-am", "rewritten"]);
+        run_git(&peer, &["push", "-q", "--force", "origin", "feature/x"]);
+        let rewritten_tip = run_git(&peer, &["rev-parse", "HEAD"]);
+
+        let t = Task {
+            key: "rewritten-1".into(),
+            ..Task::default()
+        };
+        let target = crate::target_branch::Target::for_pr(
+            99,
+            "feature/x",
+            "https://github.com/example/repo/pull/99",
+            false,
+        );
+        let err = push_target_branch(&t, &repo, &target).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("diverged while the task ran") && msg.contains("not force-pushing"),
+            "{msg}"
+        );
+        assert_eq!(
+            run_git(&remote, &["rev-parse", "feature/x"]),
+            rewritten_tip,
+            "origin must never be force-pushed"
+        );
+        assert!(!is_mid_rebase(&repo));
     }
 }

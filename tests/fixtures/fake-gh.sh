@@ -88,7 +88,9 @@ if [[ "$cmd" == "pr" && "$sub" == "list" ]]; then
   exit 0
 fi
 if [[ "$cmd" == "api" ]]; then
-  if [[ -f "$DIR/gh-comments.json" ]]; then
+  if [[ "$sub" == repos/*/pulls/* && -f "$DIR/gh-pr-meta.json" ]]; then
+    cat "$DIR/gh-pr-meta.json"
+  elif [[ -f "$DIR/gh-comments.json" ]]; then
     cat "$DIR/gh-comments.json"
   else
     echo '[]'

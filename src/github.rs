@@ -24,9 +24,6 @@ pub(crate) struct Issue {
     /// Head branch of a pull request (`gh pr list`); empty for an issue (#512).
     #[serde(default, rename = "headRefName")]
     pub(crate) head_branch: String,
-    /// Base branch of a pull request (`gh pr list`); empty for an issue (#512).
-    #[serde(default, rename = "baseRefName")]
-    pub(crate) base_branch: String,
     /// True when a pull request comes from a fork (`gh pr list`, #512).
     #[serde(default, rename = "isCrossRepository")]
     pub(crate) is_cross_repository: bool,
@@ -505,7 +502,7 @@ fn gh_labelled_list_args(kind: &str, repo: &str, label: &str) -> Vec<String> {
     // Pull request fields: head commit for review-lane reruns (#356), head
     // branch / fork flag / url for `atr:code` updates in place (#512).
     let fields = if kind == "pr" {
-        "number,title,body,labels,headRefOid,headRefName,baseRefName,isCrossRepository,url"
+        "number,title,body,labels,headRefOid,headRefName,isCrossRepository,url"
     } else {
         "number,title,body,labels"
     };
@@ -585,9 +582,6 @@ fn merge_issues(issues: Vec<Issue>, prs: Vec<Issue>) -> Vec<Issue> {
             }
             if existing.head_branch.is_empty() {
                 existing.head_branch = pr.head_branch;
-            }
-            if existing.base_branch.is_empty() {
-                existing.base_branch = pr.base_branch;
             }
             if existing.url.is_empty() {
                 existing.url = pr.url;
@@ -1654,7 +1648,6 @@ output = "pull-request"
                 .collect(),
             head: String::new(),
             head_branch: String::new(),
-            base_branch: String::new(),
             is_cross_repository: false,
             url: String::new(),
             is_pr: false,
@@ -1689,7 +1682,7 @@ output = "pull-request"
             (&issue_args, "number,title,body,labels"),
             (
                 &pr_args,
-                "number,title,body,labels,headRefOid,headRefName,baseRefName,isCrossRepository,url",
+                "number,title,body,labels,headRefOid,headRefName,isCrossRepository,url",
             ),
         ] {
             assert_eq!(

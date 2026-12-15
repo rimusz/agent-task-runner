@@ -505,17 +505,8 @@ pub(super) fn finish_waiting(
                 shadow,
             );
             if let Some(t) = pr_target.as_ref() {
-                let why = delivery_error.unwrap_or_else(|| gap.clone());
-                crate::output::maybe_post_code_pr_comment(
-                    shared,
-                    cfg,
-                    key,
-                    &crate::output::CodeEnding::PushRefused {
-                        branch: t.branch.clone(),
-                        reason: why,
-                        model_text: text,
-                    },
-                );
+                let ending = code_ending_for_delivery_gap(&t.branch, &gap, delivery_error, text);
+                crate::output::maybe_post_code_pr_comment(shared, cfg, key, &ending);
             }
             return Ok(());
         }
@@ -578,6 +569,39 @@ pub(super) fn finish_waiting(
     );
     maybe_finish_parent(shared, key)?;
     Ok(())
+}
+
+/// Choose the code-lane PR comment ending when `delivery_gap` finds undelivered
+/// work after `output::finalize`. Only actual push/rebase/fork failures become
+/// `PushRefused`; uncommitted files or "no commit past ..." (where nothing was
+/// pushed) become `NotDelivered` naming the real delivery gap.
+pub(super) fn code_ending_for_delivery_gap(
+    branch: &str,
+    gap: &str,
+    delivery_error: Option<String>,
+    model_text: String,
+) -> crate::output::CodeEnding {
+    match delivery_error {
+        Some(why)
+            if !why.contains("nothing to open a PR for") && !why.contains("no commits past") =>
+        {
+            crate::output::CodeEnding::PushRefused {
+                branch: branch.to_string(),
+                reason: why,
+                model_text,
+            }
+        }
+        Some(why) => crate::output::CodeEnding::NotDelivered {
+            branch: branch.to_string(),
+            reason: format!("{gap} ({why})"),
+            model_text,
+        },
+        None => crate::output::CodeEnding::NotDelivered {
+            branch: branch.to_string(),
+            reason: gap.to_string(),
+            model_text,
+        },
+    }
 }
 
 /// Store the task's last agent message as its result, keeping its diff and

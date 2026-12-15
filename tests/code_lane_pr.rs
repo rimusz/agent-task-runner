@@ -524,3 +524,149 @@ git push -q origin {}
         );
     }
 }
+
+#[tokio::test]
+async fn atr_code_on_merged_or_closed_pr_with_intake_head_refuses_without_starting_agent() {
+    for (pr_num, merged, expected_word) in [(401, true, "merged"), (402, false, "closed")] {
+        let (h, remote, tip) = pr_harness("edit_assistant").await;
+        std::fs::write(
+            h.fake_dir.join("assistant.txt"),
+            "Should never run.\nVERDICT: PASS",
+        )
+        .unwrap();
+        // Intake already recorded a non-empty `headRefName`, but the PR merged
+        // or closed before execution started.
+        seed_pr(&h, pr_num, BRANCH, &tip, false);
+        let meta = serde_json::json!({
+            "state": "closed",
+            "merged": merged,
+            "html_url": format!("https://github.com/{REPO_SLUG}/pull/{pr_num}"),
+            "head": { "ref": BRANCH, "repo": { "full_name": REPO_SLUG } },
+            "base": { "ref": "main", "repo": { "full_name": REPO_SLUG } },
+        });
+        std::fs::write(
+            h.fake_dir.join("gh-pr-meta.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+
+        atr::github::poll_once(&h.shared).await.unwrap();
+        let key = format!("demo-{pr_num}");
+        let t = settled(&h, &key, "cancelled").await;
+
+        assert!(
+            t.result_text.contains(&format!("already {expected_word}")),
+            "expected refusal for {expected_word} PR: {}",
+            t.result_text
+        );
+        assert!(
+            h.shared.db.list_runs(Some(&key)).unwrap().is_empty(),
+            "agent must never start on a {expected_word} PR"
+        );
+        assert_eq!(
+            git(&remote, &["rev-parse", BRANCH]),
+            tip,
+            "leftover head branch on origin must stay untouched"
+        );
+        assert!(!h.fake_dir.join("gh-writes.log").exists());
+    }
+}
+
+#[tokio::test]
+async fn atr_code_on_pr_delivery_gap_uncommitted_files_reports_gap_not_push_refused() {
+    let (h, remote, tip) = pr_harness("edit_assistant").await;
+    // Configure broken commit signing so `commit_for_delivery` cannot commit
+    // the agent's edit; `delivery_gap` then reports uncommitted files with no
+    // push error.
+    git(&h.repo, &["config", "commit.gpgsign", "true"]);
+    git(&h.repo, &["config", "gpg.program", "/nonexistent/atr-gpg"]);
+
+    std::fs::write(
+        h.fake_dir.join("assistant.txt"),
+        "Edited README.\nVERDICT: PASS",
+    )
+    .unwrap();
+    seed_pr(&h, 502, BRANCH, &tip, false);
+
+    atr::github::poll_once(&h.shared).await.unwrap();
+    let _ = settled(&h, "demo-502", "needs_attention").await;
+
+    assert_eq!(git(&remote, &["rev-parse", BRANCH]), tip);
+    assert!(!h.fake_dir.join("gh-writes.log").exists());
+    let comment = comments_log(&h);
+    assert!(
+        comment.contains("502") && comment.contains(atr::output::CODE_COMMENT_PREFIX),
+        "{comment}"
+    );
+    assert!(
+        comment.contains("uncommitted"),
+        "PR comment must report the real delivery gap: {comment}"
+    );
+    assert!(
+        !comment.contains("push refused"),
+        "PR comment must not falsely say push refused when nothing was pushed: {comment}"
+    );
+    assert_eq!(
+        atr::lane_verdict::parse(&comment).map(|(v, _)| v),
+        Some(atr::lane_verdict::Verdict::NotProven),
+        "{comment}"
+    );
+}
+
+#[tokio::test]
+async fn atr_code_on_pr_per_task_wall_clock_cap_posts_code_verdict_comment() {
+    let (h, _remote, _tip) = pr_harness("assistant").await;
+    let key = "demo-503";
+    h.shared
+        .db
+        .upsert_task_spec(
+            key,
+            &h.repo.display().to_string(),
+            Some(503),
+            Some("git"),
+            Some("pr"),
+            None,
+            Some("github"),
+        )
+        .unwrap();
+    atr::target_branch::set(
+        &h.shared.db,
+        key,
+        &atr::target_branch::Target::for_pr(
+            503,
+            BRANCH,
+            &format!("https://github.com/{REPO_SLUG}/pull/503"),
+            false,
+        ),
+    )
+    .unwrap();
+    // Record a finished run so `wall_clock_started` is populated, then set
+    // `task_timeout` to 0s so `task_over_cap` fires on dispatch.
+    let run = h.shared.db.start_run(key, "claude", "").unwrap();
+    h.shared.db.finish_run(run, "error", Some(1)).unwrap();
+    h.shared.config.write().unwrap().task_timeout = std::time::Duration::from_secs(0);
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    h.shared
+        .db
+        .enqueue_message(key, "retry turn", "github")
+        .unwrap();
+    h.shared.db.set_status(key, "queued").unwrap();
+    h.shared.kick.notify_waiters();
+
+    let _ = settled(&h, key, "failed").await;
+
+    let comment = comments_log(&h);
+    assert!(
+        comment.contains("503") && comment.contains(atr::output::CODE_COMMENT_PREFIX),
+        "per-task wall-clock cap must post an atr code comment: {comment}"
+    );
+    assert!(
+        comment.contains("per-task wall-clock cap exceeded"),
+        "{comment}"
+    );
+    assert_eq!(
+        atr::lane_verdict::parse(&comment).map(|(v, _)| v),
+        Some(atr::lane_verdict::Verdict::NotProven),
+        "{comment}"
+    );
+}
