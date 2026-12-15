@@ -134,10 +134,16 @@ fn table_end(lines: &[&str], i: usize) -> Option<usize> {
         let t = l.trim();
         !t.is_empty() && t.contains('|') && !t.starts_with("```")
     };
-    // Header + delimiter row (GFM).
+    // Header + delimiter row (GFM). A later line is a row when it is piped
+    // (`| … |`) or has as many cell breaks as the header, so prose with one
+    // `|` right under a wide table stays prose.
     if lines.get(i + 1).is_some_and(|l| is_separator(l)) {
+        let breaks = split_cells(first).len().saturating_sub(1);
         let mut end = i + 2;
-        while end < lines.len() && row_continues(lines[end]) {
+        while end < lines.len()
+            && row_continues(lines[end])
+            && (is_piped_row(lines[end]) || split_cells(lines[end]).len() > breaks)
+        {
             end += 1;
         }
         return Some(end);
@@ -217,7 +223,7 @@ fn table_to_list(rows: &[&str]) -> Vec<String> {
         }
     } else {
         let legend = compact_row(&header);
-        if header.iter().filter(|h| !h.is_empty()).count() >= 2 && !legend.is_empty() {
+        if !legend.is_empty() {
             out.push(format!("**{legend}**"));
         }
         out.extend(compact.into_iter().map(|l| format!("• {l}")));
@@ -308,6 +314,21 @@ mod tests {
             flatten_for_chat(md),
             "**Cmd — Use**\n• `a | b` — pipe | here"
         );
+    }
+
+    #[test]
+    fn prose_with_a_pipe_after_a_wide_table_stays_prose() {
+        let md = "| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |\nlimits 5h | 7d";
+        assert_eq!(
+            flatten_for_chat(md),
+            "**a — b · c**\n• 1 — 2 · 3\nlimits 5h | 7d"
+        );
+    }
+
+    #[test]
+    fn one_column_table_keeps_its_header() {
+        let md = "| Repo |\n|---|\n| example/app-repo |";
+        assert_eq!(flatten_for_chat(md), "**Repo**\n• example/app-repo");
     }
 
     #[test]

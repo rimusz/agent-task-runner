@@ -2459,3 +2459,19 @@ slack = "U_OWNER"
         crate::items::Status::InProgress
     );
 }
+
+#[test]
+fn hub_held_slack_answer_is_mrkdwn() {
+    let md = crate::telegram::flatten_for_chat(
+        "## Providers\n| Provider | Slots |\n|---|---|\n| claude | 0/2 |\nSee [docs](https://example.com/docs).",
+    );
+    let text = super::hub_answer_text(&md, "host-a");
+    assert_eq!(
+        text,
+        "*Providers*\n*Provider — Slots*\n• claude — 0/2\nSee <https://example.com/docs|docs>.\n_on worker host-a_"
+    );
+    assert!(!text.contains("**"), "{text}");
+    assert!(!text.contains('|') || text.contains("<https://"), "{text}");
+    // No worker name: no footer line.
+    assert!(!super::hub_answer_text("ok", "").contains("on worker"));
+}
