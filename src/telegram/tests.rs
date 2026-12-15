@@ -3379,6 +3379,50 @@ fn usage_defaults_to_today_with_human_token_units_and_plan_quotas() {
 }
 
 #[test]
+fn usage_plan_quotas_include_cached_agy_meters() {
+    let _plan_cache = crate::plan_usage::test_cache_lock();
+    crate::plan_usage::cache_clear();
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    {
+        let mut cfg = shared.config.write().unwrap();
+        let mut agy = crate::config::Provider::test_stub("agy");
+        agy.kind = "agy".into();
+        cfg.providers.push(agy);
+    }
+    let out = handle_update(&shared, &tg_msg("/usage")).unwrap();
+    assert!(out[0].text.contains("agy"), "{}", out[0].text);
+    assert!(out[0].text.contains("not reported"), "{}", out[0].text);
+
+    let row = |metric: &str, pct: f64, reset: &str| crate::plan_usage::PlanRow {
+        provider: "agy".into(),
+        metric: metric.into(),
+        used: Some(pct),
+        limit: Some(100.0),
+        pct: Some(pct),
+        resets_at: Some(reset.into()),
+        source: "agy usage --json".into(),
+        read_at: "2026-12-15T12:00:00Z".into(),
+        error: None,
+        status: "ok".into(),
+        reason: None,
+    };
+    crate::plan_usage::cache_put(vec![
+        row("gemini_5h", 27.0, "2026-12-15T19:03:17Z"),
+        row("gemini_7d", 10.0, "2026-12-21T14:43:20Z"),
+        row("claude_gpt_5h", 3.0, "2026-12-15T21:18:24Z"),
+        row("claude_gpt_7d", 2.0, "2026-12-18T09:40:13Z"),
+    ]);
+    let out = handle_update(&shared, &tg_msg("/usage")).unwrap();
+    let t = &out[0].text;
+    assert!(
+        t.contains("• agy: gemini 5h 27% · 7d 10% · resets Dec 21 · claude/gpt 5h 3% · 7d 2% · resets Dec 18"),
+        "{t}"
+    );
+    crate::plan_usage::cache_clear();
+}
+
+#[test]
 fn usage_callbacks_stay_under_64_bytes_and_reject_junk() {
     use super::format::usage_callback;
     assert_eq!(usage_callback("us:r:30d").as_deref(), Some("30d"));
