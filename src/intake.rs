@@ -835,6 +835,7 @@ fn target_branch_of(
             .transpose()
             .map_err(bad)?
             .unwrap_or_default(),
+        ..Default::default()
     }))
 }
 
@@ -971,6 +972,7 @@ cli = "/bin/true"
             Ok(Some(crate::target_branch::Target {
                 branch: "feature/x".into(),
                 base: "main".into(),
+                ..Default::default()
             }))
         );
         assert!(with(git, OutputKind::Branch, "feature/x", "")
