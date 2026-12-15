@@ -1732,6 +1732,22 @@ pub async fn doctor(config: &Config) -> (bool, Vec<VersionCheck>) {
     (ok, checks)
 }
 
+/// Where a provider's stable prefix goes: the CLI's system-prompt slot, or
+/// the top of the prompt text (agy has no slot, #524).
+pub fn prefix_place(p: &crate::config::Provider) -> String {
+    if !crate::providers::has_system_prompt_slot(p) {
+        return if p.kind == "agy" {
+            "prompt (agy has no system-prompt slot)".into()
+        } else {
+            "prompt".into()
+        };
+    }
+    if p.kind == "codex" {
+        return crate::providers::CODEX_INSTRUCTIONS_KEY.into();
+    }
+    p.system_prompt_flag.trim().to_string()
+}
+
 /// Render two prompts per provider and check the cache prefix is stable.
 pub fn doctor_cache(config: &Config) -> (bool, String) {
     let mut ok = true;
@@ -1791,7 +1807,11 @@ pub fn doctor_cache(config: &Config) -> (bool, String) {
             && ha.contains("## Task header")
             && ha.contains("## Provider contract");
         if prefix_ok {
-            out.push_str(&format!("cache\t{}\tok\tsha256={hash}\n", p.name));
+            out.push_str(&format!(
+                "cache\t{}\tok\tsha256={hash}\tprefix={}\n",
+                p.name,
+                prefix_place(p)
+            ));
         } else {
             ok = false;
             out.push_str(&format!(

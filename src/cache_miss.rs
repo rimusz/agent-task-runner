@@ -759,6 +759,40 @@ mod tests {
         }
     }
 
+    /// #524: the recorded agy runs. The first is cold, the resume a hit; the
+    /// old normalisation clamped both to 0 input and 100%.
+    #[test]
+    fn agy_fixtures_classify_cold_then_hit() {
+        let run = |text: &str, is_resume: bool| {
+            let usage = crate::providers::sum_blob_usage("agy", text);
+            let raw: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            classify(&ClassifyInput {
+                kind: "agy".into(),
+                reports_cache: usage_has_cache_numbers(&usage, Some(&raw)),
+                usage,
+                is_resume,
+                had_prior_runs: is_resume,
+                current: sig("p1", "m1", "gemini-pro", "a1"),
+                previous: is_resume.then(|| sig("p1", "m1", "gemini-pro", "a1")),
+                idle: Some(Duration::from_secs(60)),
+                cache_lifetime: Duration::from_secs(3600),
+                hit_threshold: DEFAULT_HIT_THRESHOLD,
+            })
+        };
+        let first = run(
+            include_str!("../tests/fixtures/usage/agy-first.json"),
+            false,
+        );
+        assert_eq!(first.class, CacheClass::ExpectedCold, "{first:?}");
+        assert_eq!(first.reason, "first run");
+        let resume = run(
+            include_str!("../tests/fixtures/usage/agy-resume.jsonl"),
+            true,
+        );
+        assert_eq!(resume.class, CacheClass::Hit, "{resume:?}");
+        assert_eq!(resume.reason, "hit 90%");
+    }
+
     #[test]
     fn first_run_is_expected_cold() {
         let c = classify(&ClassifyInput {

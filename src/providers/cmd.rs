@@ -527,6 +527,22 @@ pub(super) fn read_grok_rules(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Whether the stable prefix goes to the CLI's system-prompt slot (written
+/// to `system.md`) instead of the prompt text. Codex always has one
+/// (`model_instructions_file`); Claude, Grok and OpenCode through
+/// `system_prompt_flag`. agy has none (#524): its only system-prompt input is
+/// an `always_on` rules file in the workspace (`.agents/rules/`), truncated
+/// past 24 KB, and its prompt cache does not reach across conversations, so
+/// the prefix stays at the top of the prompt. A `system_prompt_flag` set on
+/// an agy provider is ignored rather than dropping the prefix.
+pub fn has_system_prompt_slot(p: &Provider) -> bool {
+    match p.kind.as_str() {
+        "codex" => true,
+        "agy" => false,
+        _ => !p.system_prompt_flag.trim().is_empty(),
+    }
+}
+
 pub(super) fn attach_system_prompt(
     p: &Provider,
     args: &mut Vec<String>,

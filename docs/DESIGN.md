@@ -263,6 +263,11 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
      prompt; an operator `model_instructions_file` override wins)
    - OpenCode: first `--file` (OpenCode 2.x has no `--system`)
    - Cursor: no slot; prefix stays in the prompt file
+   - Antigravity (`agy`): no slot (#524). It has no system-prompt flag; an
+     `always_on` rules file in the workspace (`.agents/rules/`) is cut off
+     past 24 KB, and its cache does not reach across conversations, so the
+     prefix stays at the top of the prompt. `system_prompt_flag` is ignored
+     for agy (`providers::has_system_prompt_slot`).
    - **Stable, hashed, must be byte-identical for every task on a provider:**
      system/append-prompt file + repo `AGENTS.md` + the provider contract
      block + the task header *template* (field order only).
@@ -285,7 +290,10 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
    First-run and resume rates are reported separately. Short runs are
    shown but excluded from the headline. Claude-style denom =
    `input + cache_read + cache_write`. Codex-kind `input` is stored
-   uncached; denom = `input + cache_read`.
+   uncached; denom = `input + cache_read`. agy `input_tokens` already
+   exclude cache reads (denom = `input + cache_read`, no cache write); a
+   run's tokens are the sum of its finished `step_update` usages, since
+   `result.usage` is the conversation's running total (#524).
 
 `atr doctor --cache` renders two tasks/handoffs and asserts the prefix is
 byte-identical and before any variable content.

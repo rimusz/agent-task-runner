@@ -487,6 +487,11 @@ name = "claude"
 kind = "claude"
 cli = "/bin/true"
 permission_mode = "bypassPermissions"
+[[provider]]
+name = "agy"
+kind = "agy"
+cli = "/bin/true"
+system_prompt_flag = "--append-system-prompt-file"
 "#,
             db = dir.path().join("s.db").display(),
             root = dir.path().display(),
@@ -540,6 +545,17 @@ permission_mode = "bypassPermissions"
         let (ok, text) = crate::app::doctor_cache(&cfg);
         assert!(ok, "{text}");
         assert!(text.contains("claude\tok"));
+        assert!(
+            text.contains("prefix=--append-system-prompt-file\n"),
+            "{text}"
+        );
+        // #524: agy has no system-prompt slot, so its prefix is checked in the
+        // prompt text, and a flag set on it is ignored.
+        assert!(text.contains("agy\tok"), "{text}");
+        assert!(
+            text.contains("prefix=prompt (agy has no system-prompt slot)"),
+            "{text}"
+        );
     }
 
     #[test]
