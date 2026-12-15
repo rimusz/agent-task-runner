@@ -1245,7 +1245,8 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         if crate::telegram::chat_from_assistant_key(&req.key) != Some(req.chat) {
             return err(400, "not this chat's assistant key");
         }
-        return match placement::release_queued(shared, &req.key) {
+        let again = req.text.trim() == placement::MOVE_AGAIN;
+        return match placement::release_queued(shared, &req.key, again) {
             Ok(bodies) => {
                 tracing::info!(task = %req.key, "worker chat: the hub moved a queued assistant turn to another worker");
                 // The turn's messages, for the worker that runs it now.

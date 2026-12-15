@@ -27,6 +27,8 @@ pub const HUB: &str = "hub";
 /// while it is not busy).
 pub const LEAST_LOADED: &str = "least_loaded";
 
+/// `text` of a `kind: move` asked again after a lost answer.
+pub const MOVE_AGAIN: &str = "again";
 /// `messages.consumed_by_run` of a turn moved to another worker: no run
 /// id (they count up from 1), so no `unconsume_run` puts it back.
 const MOVED_RUN: i64 = -1;
@@ -510,6 +512,28 @@ pub fn answer_ends_interim(
     false
 }
 
+/// Hub side, from [`super::assistant::route`] under the chat's lock: a drop
+/// of this chat's turn whose answer was lost is settled before a new
+/// message is sent anywhere, so the message joins the turn where it is now
+/// and the old worker cannot start it alone.
+pub fn settle_before_routing(shared: &Shared, chat: i64, thread: Option<i64>) {
+    let Some(mut turn) = tended(&shared.db, chat, thread).filter(|t| t.dropping) else {
+        return;
+    };
+    let cfg = shared.config.read().unwrap().clone();
+    let Some(w) = cfg
+        .workers
+        .iter()
+        .find(|w| w.enabled && !w.local && w.name == turn.worker)
+        .cloned()
+    else {
+        return;
+    };
+    let why = format!("queued {}s", unix_now() - turn.at);
+    move_turn(shared, &cfg, &w, &mut turn, &why);
+    turn.save(&shared.db);
+}
+
 /// The turn's row on its worker's `/status`: its status and why it waits.
 fn row_of(status: &Value, key: &str) -> Option<(String, Option<String>)> {
     let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
@@ -625,8 +649,8 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
         Some((status, _)) if status == "running" => {
             let text = state_text(&agent, &turn.worker, TurnState::Running, turn.moved());
             show(shared, turn, text);
-            // A drop whose answer was lost did not land: it runs here.
-            turn.dropping = false;
+            // A drop whose answer was lost stays to be settled: a dispatch
+            // tick may show a dropped turn running for a moment.
             turn.at = t;
             turn.save(&shared.db);
             true
@@ -804,7 +828,13 @@ fn move_turn(
     let drop = Request {
         kind: Kind::Move,
         chat: turn.chat,
-        text: String::new(),
+        // A retry after a lost answer: the messages it already handed over
+        // too ([`release_queued`]).
+        text: if turn.dropping {
+            MOVE_AGAIN.to_string()
+        } else {
+            String::new()
+        },
         key: key.clone(),
         message_id: None,
         slack: None,
@@ -849,8 +879,15 @@ fn move_turn(
     };
     let hand_back = |turn: &mut Turn, why: &str| {
         tracing::warn!(task = %key, "hub: the assistant turn goes back to {} ({why})", old.name);
-        for body in &bodies {
-            if let Err(e) = send(shared, old, &chat(body.clone())) {
+        // One request, so it is one turn there again; one by one only when
+        // that is too long for a request.
+        let parts = if joined(&bodies).len() <= MAX_TEXT {
+            vec![joined(&bodies)]
+        } else {
+            bodies.clone()
+        };
+        for body in parts {
+            if let Err(e) = send(shared, old, &chat(body)) {
                 tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; a message of it is lost: {e}");
             }
         }
@@ -973,10 +1010,15 @@ pub async fn tend_loop(shared: std::sync::Arc<Shared>) {
 /// Worker side of a move: drop this chat's assistant turn `key` while it
 /// has not started (its messages marked taken, the task back to waiting).
 /// Its messages, oldest first, for the worker that runs it instead; the
-/// reason when it cannot. Idempotent: asked again after a lost answer it
-/// gives the same messages, and a turn that ran here says so (never
-/// "waiting" alone, which a normal finish also leaves).
-pub fn release_queued(shared: &Shared, key: &str) -> std::result::Result<Vec<String>, String> {
+/// reason when it cannot. `again` (a retry after a lost answer): the
+/// messages it already handed over since its last run come first, then any
+/// that came since, so the same turn moves whole. A turn that ran here says
+/// so (never "waiting" alone, which a normal finish also leaves).
+pub fn release_queued(
+    shared: &Shared,
+    key: &str,
+    again: bool,
+) -> std::result::Result<Vec<String>, String> {
     let err = |e: anyhow::Error| format!("{e:#}");
     // Under the in-flight lock: the scheduler registers a run there before
     // it claims the task, so the turn is either started or dropped.
@@ -987,34 +1029,37 @@ pub fn release_queued(shared: &Shared, key: &str) -> std::result::Result<Vec<Str
     let Some(task) = shared.db.get_task(key).map_err(err)? else {
         return Err("no such turn here".into());
     };
-    let pending = shared.db.pending_messages(key).map_err(err)?;
-    if pending.is_empty() {
-        // A drop asked again: the messages it already handed over.
-        let moved = shared
+    let mut bodies = if again {
+        shared
             .db
             .marked_since_last_run(key, MOVED_RUN)
-            .map_err(err)?;
-        if moved.is_empty() {
-            return Err("it already ran".into());
+            .map_err(err)?
+    } else {
+        Vec::new()
+    };
+    let pending = shared.db.pending_messages(key).map_err(err)?;
+    if !pending.is_empty() {
+        if task.status != "queued" {
+            return Err(format!("it is {}, not queued", task.status));
         }
-        return Ok(moved);
+        let ids: Vec<i64> = pending.iter().map(|m| m.id).collect();
+        // Taken by no run here: the turn runs on another worker. A dispatch
+        // tick that read the task before this may still claim it
+        // (`claim_task` takes `waiting` too); with no message left
+        // `scheduler/execute.rs` sets it back to waiting and runs nothing.
+        // Keep that exit if either side changes.
+        shared
+            .db
+            .mark_consumed(&ids, MOVED_RUN)
+            .and_then(|_| shared.db.set_status(key, "waiting"))
+            .map_err(err)?;
+        bodies.extend(pending.into_iter().map(|m| m.body));
     }
-    if task.status != "queued" {
-        return Err(format!("it is {}, not queued", task.status));
-    }
-    let ids: Vec<i64> = pending.iter().map(|m| m.id).collect();
-    // Taken by no run here: the turn runs on another worker. A dispatch
-    // tick that read the task before this may still claim it (`claim_task`
-    // takes `waiting` too); with no message left `scheduler/execute.rs`
-    // sets it back to waiting and runs nothing. Keep that exit if either
-    // side changes.
-    shared
-        .db
-        .mark_consumed(&ids, MOVED_RUN)
-        .and_then(|_| shared.db.set_status(key, "waiting"))
-        .map_err(err)?;
     drop(inflight);
-    Ok(pending.into_iter().map(|m| m.body).collect())
+    if bodies.is_empty() {
+        return Err("it already ran".into());
+    }
+    Ok(bodies)
 }
 
 #[cfg(test)]

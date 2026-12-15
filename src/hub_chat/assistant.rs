@@ -286,6 +286,9 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
         .filter(|_| placing)
         .map(|topic| super::placement::chat_lock(chat, topic));
     let _held = lock.as_ref().map(|l| crate::util::lock_or_recover(l));
+    if let Some(topic) = super::placement::telegram_topic().filter(|_| placing) {
+        super::placement::settle_before_routing(shared, chat, topic);
+    }
     let mut skip: Vec<String> = Vec::new();
     loop {
         let (w, note, placed) = match pick_turn(shared, Some(chat), &skip) {
