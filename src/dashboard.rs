@@ -500,10 +500,14 @@ pub fn snapshot_period(
             None => usage_today.push(row),
         }
     }
-    let run_stats = shared
+    // atr's own marker runs are not a provider row (#527).
+    let run_stats: Vec<crate::db::ProviderRunStats> = shared
         .db
         .provider_run_stats(&window_start)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !crate::usage::is_marker_provider(&cfg, &s.provider))
+        .collect();
     let mut names: Vec<String> = run_stats.iter().map(|s| s.provider.clone()).collect();
     for u in &usage_today {
         if !names.contains(&u.provider) {
@@ -1339,6 +1343,29 @@ kind = "claude"
         );
         assert_eq!(event_line("assistant", "not json"), "assistant");
         assert_eq!(first_line("\n  hello world\nx", 5), "hello…");
+    }
+
+    /// #527: atr's own marker runs (`task_timeout` of a task with no
+    /// provider) are not a provider row in the "Last 24 hours" card, nor runs.
+    #[test]
+    fn last_24_hours_card_has_no_atr_marker_row() {
+        let (shared, _dir) = harness();
+        shared.db.upsert_task("fin-1", "/tmp/r", None).unwrap();
+        let run = shared.db.start_run("fin-1", "claude", "opus").unwrap();
+        shared.db.finish_run(run, "success", Some(0)).unwrap();
+        shared.db.upsert_task("late-1", "/tmp/r", None).unwrap();
+        let marker = shared.db.start_run("late-1", "atr", "").unwrap();
+        shared.db.finish_run(marker, "task_timeout", None).unwrap();
+        let snap = snapshot(&shared);
+        let names: Vec<&str> = snap["today"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["provider"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["claude"], "{}", snap["today"]);
+        assert_eq!(snap["stats_today"]["runs"], 1);
+        assert_eq!(snap["stats_today"]["success_rate"], 100.0);
     }
 
     #[test]

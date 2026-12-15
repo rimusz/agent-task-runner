@@ -1000,6 +1000,8 @@ function fmtUsd(v) {
   const n = Number(v) || 0;
   return n >= 100 ? "$" + Math.round(n).toLocaleString("en-US") : "$" + n.toFixed(2);
 }
+// A provider's models, one line: "-" is a machine with no model set (#527).
+function modelLine(models) { return (models || []).filter(m => m && m !== "-").join(", "); }
 // END usage helpers
 
 function kpi(k, v, s) {
@@ -1087,7 +1089,7 @@ function providerRow(h, u, sum, hp, i) {
   const open = openProviders.includes(name);
   const id = "pbody-" + i;
   const why = (u.no_numbers_why || {})[name];
-  const model = (sum.models || []).join(", ");
+  const model = modelLine(sum.models);
   const badge = sum.state && sum.state !== "ready"
     ? '<span class="badge">' + mark(sum.level) + esc(sum.word + (sum.where ? " on " + sum.where.join(", ") : "")) + "</span>" : "";
   const fill = left.pct == null ? "" :
@@ -1106,7 +1108,7 @@ function providerRow(h, u, sum, hp, i) {
   }
   if ((sum.classes || []).length) kvs.push(["Class order", sum.classes.join(", ")]);
   if ((sum.machines || []).length > 1 || model) {
-    kvs.push(["On", (sum.machines || []).map(m => m.name + ": " + m.state + (m.model ? " (" + m.model + ")" : "")).join(" · ")]);
+    kvs.push(["On", (sum.machines || []).map(m => m.name + ": " + m.state + (modelLine([m.model]) ? " (" + m.model + ")" : "")).join(" · ")]);
   }
   return '<section class="prow ' + esc(sum.level || "muted") + (open ? " open" : "") + '">' +
     '<button type="button" class="ptoggle" data-provider="' + esc(name) + '" aria-expanded="' + open + '" aria-controls="' + id + '">' +
