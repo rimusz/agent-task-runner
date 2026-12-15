@@ -30,6 +30,10 @@ pub enum Event {
     UpgradeDone,
     /// A worker's follow-the-hub upgrade failed and was rolled back (#418).
     UpgradeFailed,
+    /// A macOS worker is waiting on a human prompt or cleared one (#510).
+    HumanPrompt,
+    /// A worker's CLI login is expiring, expired / logged out, or fixed (#510).
+    LoginHealth,
 }
 
 impl Event {
@@ -54,6 +58,8 @@ impl Event {
         Event::WaitingForInput,
         Event::UpgradeDone,
         Event::UpgradeFailed,
+        Event::HumanPrompt,
+        Event::LoginHealth,
     ];
 
     /// True for opt-in events excluded from Telegram's default empty list.
@@ -83,6 +89,8 @@ impl Event {
             Event::WaitingForInput => "waiting_for_input",
             Event::UpgradeDone => "upgrade_done",
             Event::UpgradeFailed => "upgrade_failed",
+            Event::HumanPrompt => "human_prompt",
+            Event::LoginHealth => "login_health",
         }
     }
 
@@ -112,6 +120,8 @@ impl Event {
             "waiting_for_input" => Ok(Event::WaitingForInput),
             "upgrade_done" => Ok(Event::UpgradeDone),
             "upgrade_failed" => Ok(Event::UpgradeFailed),
+            "human_prompt" => Ok(Event::HumanPrompt),
+            "login_health" => Ok(Event::LoginHealth),
             other => bail!(
                 "unknown {field} value {other:?}; expected one of: {}",
                 Event::ALL
@@ -198,6 +208,8 @@ pub fn alerts_allow(
                     | Event::Held
                     | Event::WaitingForInput
                     | Event::UpgradeFailed
+                    | Event::HumanPrompt
+                    | Event::LoginHealth
             ) || (event == Event::CapReached && is_terminal_failure)
         }
     }
@@ -647,12 +659,14 @@ mod tests {
         );
         assert_eq!(Event::parse("verify_retry").unwrap(), Event::VerifyRetry);
         assert_eq!(Event::parse("cache_miss").unwrap(), Event::CacheMiss);
-        assert_eq!(Event::ALL.len(), 20);
+        assert_eq!(Event::ALL.len(), 22);
         assert_eq!(Event::parse("upgrade_done").unwrap(), Event::UpgradeDone);
         assert_eq!(
             Event::parse("upgrade_failed").unwrap(),
             Event::UpgradeFailed
         );
+        assert_eq!(Event::parse("human_prompt").unwrap(), Event::HumanPrompt);
+        assert_eq!(Event::parse("login_health").unwrap(), Event::LoginHealth);
         assert_eq!(
             Event::parse("waiting_for_input").unwrap(),
             Event::WaitingForInput

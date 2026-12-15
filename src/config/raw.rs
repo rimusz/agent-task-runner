@@ -141,6 +141,10 @@ pub struct RawConfig {
     /// (`docs/HUB.md`). Off unless `hub_url` is set.
     #[serde(default)]
     pub hub_report: crate::hub_report::RawHubReport,
+    /// Opt-in per-worker check for macOS prompts waiting on a human and daily
+    /// CLI login health (#510). Off by default; only the hub notifies.
+    #[serde(default)]
+    pub prompt_alert: crate::prompt_alert::RawPromptAlert,
     /// Hub worker list (`[[worker]]`).
     #[serde(rename = "worker", default)]
     pub workers: Vec<crate::hub_config::RawWorker>,
@@ -198,6 +202,11 @@ pub struct RawWorktree {
     /// releases one. Absent means `24h`.
     #[serde(default)]
     pub held_slot_release_after: Option<String>,
+    /// Release the pool slot of an idle TUI or Telegram assistant session
+    /// after this long without a turn (same save-then-release path). Absent
+    /// or `off` (the default) never releases a session's slot.
+    #[serde(default)]
+    pub held_slot_idle_release: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

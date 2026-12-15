@@ -372,21 +372,41 @@ pub(crate) fn held_slot_age_check_with_db(
     let Ok(held) = crate::poolslots::held(cfg, db, now) else {
         return;
     };
-    let limit = cfg
+    let task_limit = cfg
         .worktree
         .held_slot_release_after
         .unwrap_or(crate::config::HELD_SLOT_RELEASE_AFTER_DEFAULT);
-    let over: Vec<String> = held
+    // A session's slot ages by its own opt-in key; with that off it is never
+    // released and never warned about here.
+    let limit_of = |h: &crate::poolslots::HeldSlot| {
+        if crate::poolslots::is_session_key(&h.holder.task) {
+            cfg.worktree.held_slot_idle_release
+        } else {
+            Some(task_limit)
+        }
+    };
+    // Only the rows that pass the filter are warned about, and the hint
+    // follows those rows.
+    let warned: Vec<&crate::poolslots::HeldSlot> = held
         .iter()
         .filter(|h| match h.release {
-            crate::poolslots::AutoRelease::Off => h.held_for(now).is_some_and(|d| d > limit),
+            crate::poolslots::AutoRelease::Off => {
+                limit_of(h).is_some_and(|l| h.held_for(now).is_some_and(|d| d > l))
+            }
             // atr serve releases a due slot within a minute: only one left
             // well past its time is news.
-            crate::poolslots::AutoRelease::Due => h
-                .held_for(now)
-                .is_some_and(|d| d > limit + std::time::Duration::from_secs(600)),
+            crate::poolslots::AutoRelease::Due => limit_of(h).is_some_and(|l| {
+                h.held_for(now)
+                    .is_some_and(|d| d > l + std::time::Duration::from_secs(600))
+            }),
             _ => false,
         })
+        .collect();
+    if warned.is_empty() {
+        return;
+    }
+    let over: Vec<String> = warned
+        .iter()
         .map(|h| {
             format!(
                 "{} ({}) held by {} for {}",
@@ -399,20 +419,32 @@ pub(crate) fn held_slot_age_check_with_db(
             )
         })
         .collect();
-    if over.is_empty() {
-        return;
+    let session =
+        |h: &&&crate::poolslots::HeldSlot| crate::poolslots::is_session_key(&h.holder.task);
+    let stuck = "if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`";
+    let mut hints: Vec<String> = Vec::new();
+    if warned
+        .iter()
+        .any(|h| !session(&h) && matches!(h.release, crate::poolslots::AutoRelease::Off))
+    {
+        hints.push("auto-release is off: set `[worktree] held_slot_release_after` (`atr config set worktree.held_slot_release_after 24h`), or free one with `atr slots release <task>` (the work is saved under refs/atr/leftover/...)".into());
     }
-    let hint = if cfg.worktree.held_slot_release_after.is_none() {
-        "auto-release is off: set `[worktree] held_slot_release_after` (`atr config set worktree.held_slot_release_after 24h`), or free one with `atr slots release <task>` (the work is saved under refs/atr/leftover/...)"
-    } else {
-        "past `[worktree] held_slot_release_after`: a running `atr serve` releases it within a minute; if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`"
-    };
+    if warned
+        .iter()
+        .any(|h| !session(&h) && matches!(h.release, crate::poolslots::AutoRelease::Due))
+    {
+        hints.push(format!("past `[worktree] held_slot_release_after`: a running `atr serve` releases it within a minute; {stuck}"));
+    }
+    if warned.iter().any(|h| session(&h)) {
+        hints.push(format!("a session slot is past `[worktree] held_slot_idle_release`: a running `atr serve` releases it within a minute; {stuck}"));
+    }
+    let hint = hints.join(" ");
     push(
         checks,
         "held slot age",
         Status::Warn,
         over.join("; "),
-        Some(hint.into()),
+        Some(hint),
     );
 }
 
@@ -5730,7 +5762,7 @@ allowed_chat_ids = []
         assert_eq!(alerts.status, Status::Ok);
         assert_eq!(
             alerts.detail,
-            "failures only: failed, needs_attention, held, cap_reached (no resumes left), waiting_for_input, upgrade_failed"
+            "failures only: failed, needs_attention, held, cap_reached (no resumes left), waiting_for_input, upgrade_failed, human_prompt, login_health"
         );
         assert_eq!(digest.status, Status::Ok);
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent 2026-12-03");
@@ -5751,7 +5783,7 @@ daily_summary = "04:00 UTC"
         assert_eq!(alerts.status, Status::Ok);
         assert_eq!(
             alerts.detail,
-            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held, waiting_for_input, upgrade_failed"
+            "failures only: failed, needs_attention, cap_reached (no resumes left); the events filter drops: held, waiting_for_input, upgrade_failed, human_prompt, login_health"
         );
         assert_eq!(digest.detail, "daily at 04:00 UTC; last sent never");
     }

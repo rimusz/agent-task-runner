@@ -402,6 +402,29 @@ On the hub (`POST /hub/report`):
 
 **Older versions.** A worker without `[hub_report]`, or an older atr, never reports: the hub follows it by polling alone, as before. A worker that reports to an older hub gets `404`, logs the warning once, and carries on.
 
+### Human prompts and CLI login health
+
+Workers can opt into two checks under `[prompt_alert]` in their own `config.toml` (`enabled = false` and `login_check = false` by default; see [CONFIG.md](CONFIG.md#worker-human-prompt-and-cli-login-health-checks-prompt_alert)):
+
+- **macOS human prompts (`prompt_state` on `POST /hub/report`):** active prompt types (`auth_prompt`, `keychain_prompt`, `permission_prompt`, `update_prompt`, `loginwindow`) and each prompt's first-seen UTC timestamp. Omitted when disabled, non-macOS, or before the first check completes. Text only; no screen capture.
+- **Daily CLI login health (`login_health` on `POST /hub/report`):** per-CLI status (`ok`, `expiring` with UTC expiry, `expired`, `logged_out`, `unknown`) for enabled `claude`, `grok`, `codex`, `cursor`, `agy`, and `opencode` providers. Omitted when `login_check = false`. Never contains token, refresh-token, or API-key values.
+
+**Only the hub notifies.** The worker never sends chat messages for these checks, even when the hub is unreachable. On the hub, alerts go out through its Telegram and Slack bot (the same chat-alert path used for task alert cards) under two filterable events:
+
+| Event | When the hub sends | Example message |
+|---|---|---|
+| `human_prompt` | Once when a `(worker, prompt type)` first opens | `atr: worker host-a is waiting on a human: auth_prompt (password / authorization dialog), since 2026-12-15 14:21 UTC` |
+| `human_prompt` | Once when that prompt type is no longer reported | `atr: worker host-a cleared: auth_prompt, waited 37m (since 2026-12-15 14:21 UTC)` |
+| `login_health` | Once per `(worker, cli, state)` when expiring within `login_warn_before`, expired, or logged out | `atr: worker host-a login: claude expires 2026-12-17 09:00 UTC (in 2d)` / `atr: worker host-a login: codex is logged out` |
+| `login_health` | Once when a previously reported login is healthy (`ok`) again | `atr: worker host-a login fixed: claude` |
+
+Rules:
+
+- Both `human_prompt` and `login_health` can be filtered with `[telegram] events` and `[slack] events` (included by default when `events = []` and under `alerts = "failures"`).
+- **Deduplication and hub restarts:** open prompts (`prompt_alert_open:<worker>`) and reported unhealthy logins (`login_health_state:<worker>`) are stored in the hub's SQLite `meta` table along with pending alert rows (`prompt_alert_outbox:*`). Repeated worker reports and hub restarts do not produce duplicate alerts.
+- **State transitions:** a login moving from `expiring` to `expired` sends one new alert; `unknown` never alerts and never clears a previously reported problem; all-healthy login reports are silent.
+- **Stale worker:** if a worker with an open prompt stops reporting, the hub leaves the prompt open and does not send "cleared" (the hub's existing stale-heartbeat handling applies).
+
 ### What a worker-only host still polls
 
 Pushing covers the worker-to-hub direction only. The hub still has no write path to a worker.

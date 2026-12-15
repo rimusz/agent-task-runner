@@ -395,6 +395,14 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
             "cache_miss".to_string(),
             format!("🧊 {key}: Avoidable prompt-cache miss"),
         ),
+        Event::HumanPrompt => (
+            "human_prompt".to_string(),
+            "🖐 Worker waiting on a human".to_string(),
+        ),
+        Event::LoginHealth => (
+            "login_health".to_string(),
+            "🔑 Worker CLI login".to_string(),
+        ),
     };
 
     let mut lines = vec![header];
@@ -550,7 +558,9 @@ fn render_why(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Optio
         | Event::WaitingForInput
         | Event::CacheMiss
         | Event::UpgradeDone
-        | Event::UpgradeFailed => {
+        | Event::UpgradeFailed
+        | Event::HumanPrompt
+        | Event::LoginHealth => {
             return first_nonempty_line(&ctx.raw_body);
         }
     }
@@ -612,7 +622,9 @@ fn render_next(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Stri
         Event::Cancelled | Event::Compare | Event::QuotaSkip | Event::Hook | Event::CacheMiss => {
             format!("/task {key}")
         }
-        Event::UpgradeDone | Event::UpgradeFailed => "/status".to_string(),
+        Event::UpgradeDone | Event::UpgradeFailed | Event::HumanPrompt | Event::LoginHealth => {
+            "/status".to_string()
+        }
         Event::Stalled
         | Event::CapReached
         | Event::VerifyRetry

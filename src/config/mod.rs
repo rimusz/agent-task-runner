@@ -593,6 +593,9 @@ pub struct Config {
     /// `[hub_report]`: where this worker pushes its task reports and
     /// heartbeat. Off (empty `hub_url`) by default.
     pub hub_report: crate::hub_report::Settings,
+    /// `[prompt_alert]`: opt-in worker check for macOS human prompts and daily
+    /// CLI login health (#510). Off by default.
+    pub prompt_alert: crate::prompt_alert::Settings,
     /// `[hub]`: off by default.
     pub hub: crate::hub_config::HubConfig,
     /// `[[worker]]` entries (used only when the hub is enabled).
@@ -651,6 +654,10 @@ pub struct WorktreeConfig {
     /// How long a finished task may hold a pool slot with undelivered work
     /// before atr releases it like `atr slots release`. `None` = never.
     pub held_slot_release_after: Option<Duration>,
+    /// How long a TUI or Telegram assistant session may sit idle holding a
+    /// pool slot with undelivered work before atr releases it the same way.
+    /// `None` (the default) = never.
+    pub held_slot_idle_release: Option<Duration>,
 }
 
 /// The default of `[worktree] held_slot_release_after`, and the age past
@@ -661,6 +668,7 @@ impl Default for WorktreeConfig {
     fn default() -> Self {
         Self {
             held_slot_release_after: Some(HELD_SLOT_RELEASE_AFTER_DEFAULT),
+            held_slot_idle_release: None,
         }
     }
 }
@@ -681,6 +689,24 @@ pub(crate) fn parse_held_slot_release_after(raw: Option<&str>) -> Result<Option<
         return Ok(None);
     }
     let d = parse_duration(t).context("[worktree] held_slot_release_after")?;
+    Ok((!d.is_zero()).then_some(d))
+}
+
+/// `held_slot_idle_release`: absent, `off`, `never`, `none`, `0`, `0s` or
+/// empty = never (opt-in); otherwise a duration.
+pub(crate) fn parse_held_slot_idle_release(raw: Option<&str>) -> Result<Option<Duration>> {
+    let Some(t) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if t.is_empty()
+        || matches!(
+            t.to_ascii_lowercase().as_str(),
+            "off" | "never" | "none" | "0"
+        )
+    {
+        return Ok(None);
+    }
+    let d = parse_duration(t).context("[worktree] held_slot_idle_release")?;
     Ok((!d.is_zero()).then_some(d))
 }
 
@@ -2129,6 +2155,7 @@ impl Config {
                 resume: raw.restart.resume,
             },
             hub_report: crate::hub_report::parse_settings(raw.hub_report)?,
+            prompt_alert: crate::prompt_alert::parse_settings(raw.prompt_alert)?,
             host: parse_host(raw.host)?,
             workers: crate::hub_config::parse_workers(raw.workers, &hub)?,
             hub,
@@ -2303,6 +2330,9 @@ impl Config {
             worktree: WorktreeConfig {
                 held_slot_release_after: parse_held_slot_release_after(
                     raw.worktree.held_slot_release_after.as_deref(),
+                )?,
+                held_slot_idle_release: parse_held_slot_idle_release(
+                    raw.worktree.held_slot_idle_release.as_deref(),
                 )?,
             },
             tui: TuiConfig {
