@@ -654,8 +654,9 @@ pub struct WorktreeConfig {
     /// How long a finished task may hold a pool slot with undelivered work
     /// before atr releases it like `atr slots release`. `None` = never.
     pub held_slot_release_after: Option<Duration>,
-    /// How long a TUI or Telegram assistant session may sit idle holding a
-    /// pool slot with undelivered work before atr releases it the same way.
+    /// How long a TUI or chat assistant session (Telegram or Slack) may sit
+    /// idle holding a pool slot with undelivered work before atr releases it
+    /// the same way.
     /// `None` (the default) = never.
     pub held_slot_idle_release: Option<Duration>,
 }

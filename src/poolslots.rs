@@ -339,8 +339,9 @@ pub enum AutoRelease {
     Due,
 }
 
-/// A TUI or Telegram assistant session key: its slot follows
-/// `[worktree] held_slot_idle_release`, not `held_slot_release_after`.
+/// A TUI or chat assistant session key (Telegram `tg…` or Slack `sl_…`):
+/// its slot follows `[worktree] held_slot_idle_release`, not
+/// `held_slot_release_after`.
 pub fn is_session_key(key: &str) -> bool {
     crate::tui::is_tui_key(key) || crate::telegram::is_assistant_key(key)
 }

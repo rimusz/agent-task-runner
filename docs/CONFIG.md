@@ -274,6 +274,8 @@ inside the window is kept. Every automatic release (tasks and sessions) logs
 `auto-released held worktree slot` and sends one `held` notification:
 `released idle slot claude-0 (held by cli-default, idle for 1d 1h
 (held_slot_idle_release 1d)); work saved at refs/atr/leftover/claude-0-<ts>`.
+It is a `held` event, so a non-empty `[telegram] events` or `[slack] events`
+list that leaves out `held` does not get it; add `held` there to see releases.
 `atr status` shows the policy per slot (`auto-release in 5h`) instead of
 `no auto-release (session; [worktree] held_slot_idle_release is off)`.
 Set it with `atr config set worktree.held_slot_idle_release 24h`.
