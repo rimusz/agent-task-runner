@@ -4422,6 +4422,7 @@ fn idle_session_release_is_off_by_default() {
 }
 
 /// A stub Telegram API that counts the `sendMessage` calls it gets.
+#[allow(clippy::type_complexity)]
 fn count_telegram_sends() -> (
     String,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
