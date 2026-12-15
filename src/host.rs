@@ -59,8 +59,9 @@ pub struct HostSnapshot {
     /// Available RAM in MiB.
     pub available_memory_mb: u64,
     pub memory_pressure: MemoryPressure,
-    /// System free percent (`0..=100`). `None` when the host did not report it.
-    pub memory_free_pct: Option<u8>,
+    /// `available_memory_mb` as a percent of the installed RAM (`0..=100`).
+    /// The same figure, not a second measure. `None` when either is unknown.
+    pub memory_available_pct: Option<u8>,
     /// Swap used, MiB. `None` when swap could not be read.
     pub swap_used_mb: Option<u64>,
     /// Installed RAM in MiB. `None` when it could not be read.
@@ -74,7 +75,7 @@ impl HostSnapshot {
             cores,
             available_memory_mb,
             memory_pressure: MemoryPressure::Unknown,
-            memory_free_pct: None,
+            memory_available_pct: None,
             swap_used_mb: None,
             total_memory_mb: None,
         }
@@ -133,10 +134,10 @@ pub fn decide_for(cfg: &HostConfig, snap: &HostSnapshot, class: AdmitClass) -> O
         });
     }
     if cfg.min_memory_free_pct > 0 {
-        if let Some(pct) = snap.memory_free_pct {
+        if let Some(pct) = snap.memory_available_pct {
             if pct < cfg.min_memory_free_pct {
                 return Some(GateWait {
-                    reason: format!("memory free {pct}% < {}%", cfg.min_memory_free_pct),
+                    reason: format!("available memory {pct}% < {}%", cfg.min_memory_free_pct),
                 });
             }
         }
@@ -201,6 +202,101 @@ fn cooldown_wait(cfg: &HostConfig, tripped_at: Option<Instant>, now: Instant) ->
     })
 }
 
+/// `[host] adaptive` is in effect: on, with a `max_total` to start from and
+/// a `max_total_adaptive` above it. Otherwise the fixed caps alone apply.
+pub fn adaptive_on(cfg: &HostConfig) -> bool {
+    cfg.adaptive && cfg.max_total > 0 && cfg.max_total_adaptive > cfg.max_total
+}
+
+/// What `[host] adaptive` allows right now (#HOSTCAP).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdaptiveTotal {
+    /// The testing + coding cap that applies now: `max_total_adaptive` while
+    /// the host is under both thresholds, else the fixed `max_total`.
+    pub limit: u32,
+    /// The room above `max_total` is open.
+    pub open: bool,
+    /// For the `host:` line: `load 0.15/core, 24.0 GB available` when open,
+    /// `held: load 0.80/core > 0.50` when not.
+    pub why: String,
+}
+
+/// The decision behind `[host] adaptive`, from one host sample. `None` when
+/// adaptive admission is off ([`adaptive_on`]). The fixed `max_total` always
+/// stays: above it a start needs load per core under `adaptive_max_load`,
+/// available memory at or over `adaptive_min_available_pct` of the installed
+/// RAM, and memory pressure that is not warn or critical. An unknown memory
+/// reading keeps the extra room closed (the fixed caps still apply).
+pub fn adaptive_total(cfg: &HostConfig, snap: &HostSnapshot) -> Option<AdaptiveTotal> {
+    if !adaptive_on(cfg) {
+        return None;
+    }
+    let per_core = snap.load / snap.cores.max(1) as f64;
+    let mut held = Vec::new();
+    if cfg.adaptive_max_load > 0.0 && per_core >= cfg.adaptive_max_load {
+        held.push(format!(
+            "load {per_core:.2}/core >= {:.2}",
+            cfg.adaptive_max_load
+        ));
+    }
+    if matches!(
+        snap.memory_pressure,
+        MemoryPressure::Warn | MemoryPressure::Critical
+    ) {
+        held.push(format!("memory pressure {}", snap.memory_pressure.as_str()));
+    }
+    let avail_known = snap.available_memory_mb != MEMORY_UNKNOWN;
+    if cfg.adaptive_min_available_pct > 0 {
+        match snap.memory_available_pct.filter(|_| avail_known) {
+            Some(pct) if pct < cfg.adaptive_min_available_pct => held.push(format!(
+                "{pct}% memory available < {}%",
+                cfg.adaptive_min_available_pct
+            )),
+            Some(_) => {}
+            None => held.push("available memory unknown".into()),
+        }
+    } else if !avail_known {
+        held.push("available memory unknown".into());
+    }
+    if held.is_empty() {
+        let gb = snap.available_memory_mb as f64 / 1024.0;
+        Some(AdaptiveTotal {
+            limit: cfg.max_total_adaptive,
+            open: true,
+            why: format!("load {per_core:.2}/core, {gb:.1} GB available"),
+        })
+    } else {
+        Some(AdaptiveTotal {
+            limit: cfg.max_total,
+            open: false,
+            why: format!("held: {}", held.join(", ")),
+        })
+    }
+}
+
+/// A start above the fixed `max_total` (only `[host] adaptive` lets one
+/// through) waits one `settle` window after the last start, so the load
+/// average sees each new task before the next one is added. `None` = go.
+pub fn adaptive_settle_wait(
+    cfg: &HostConfig,
+    used_total: u32,
+    last_start: Option<Instant>,
+    now: Instant,
+) -> Option<GateWait> {
+    if !adaptive_on(cfg) || used_total < cfg.max_total {
+        return None;
+    }
+    let t = last_start?;
+    let left = cfg.settle.saturating_sub(now.saturating_duration_since(t));
+    (!left.is_zero()).then(|| GateWait {
+        reason: format!(
+            "adaptive start above max_total {}: settle ({}s remaining)",
+            cfg.max_total,
+            left.as_secs().max(1)
+        ),
+    })
+}
+
 /// While gating is on, start at most one task per settle window.
 pub fn settle_ready(cfg: &HostConfig, last_start: Option<Instant>, now: Instant) -> bool {
     if !cfg.enabled {
@@ -229,32 +325,29 @@ fn read_sysinfo() -> Option<HostSnapshot> {
         .map(|n| n.get() as u32)
         .unwrap_or(1)
         .max(1);
+    // One memory figure (#HOSTCAP): available memory, and its percent of the
+    // installed RAM computed from it. macOS `kern.memorystatus_level` is a
+    // different measure and is no longer read; the pressure tier stays as
+    // its own signal.
     #[cfg(target_os = "macos")]
-    let (available_memory_mb, memory_pressure, memory_free_pct, swap_used_mb) = {
+    let (available_memory_mb, memory_pressure, swap_used_mb) = {
         let available_memory_mb = macos::read_vm_pages().and_then(|p| macos_available_mb(&p));
         let memory_pressure = MemoryPressure::from_kern_level(
             macos::sysctl_i32("kern.memorystatus_vm_pressure_level").unwrap_or(0),
         );
-        let memory_free_pct = macos::sysctl_i32("kern.memorystatus_level").and_then(pct_from_i32);
         let swap_used_mb = macos::read_swap_used_mb();
-        (
-            available_memory_mb,
-            memory_pressure,
-            memory_free_pct,
-            swap_used_mb,
-        )
+        (available_memory_mb, memory_pressure, swap_used_mb)
     };
     #[cfg(not(target_os = "macos"))]
-    let (available_memory_mb, memory_pressure, memory_free_pct, swap_used_mb) = {
-        // Pressure is a macOS kernel tier. Linux reports free % and swap from
-        // meminfo and leaves pressure unknown so that check fails open.
+    let (available_memory_mb, memory_pressure, swap_used_mb) = {
+        // Pressure is a macOS kernel tier. Linux reports MemAvailable and swap
+        // from meminfo and leaves pressure unknown so that check fails open.
         match std::fs::read_to_string("/proc/meminfo") {
             Ok(text) => {
                 let parsed = parse_meminfo(&text);
                 (
                     parsed.available_mb,
                     MemoryPressure::Unknown,
-                    parsed.free_pct,
                     parsed.swap_used_mb,
                 )
             }
@@ -265,11 +358,12 @@ fn read_sysinfo() -> Option<HostSnapshot> {
                     Some(sys.available_memory() / (1024 * 1024)).filter(|&mb| mb > 0),
                     MemoryPressure::Unknown,
                     None,
-                    None,
                 )
             }
         }
     };
+    let total_memory_mb = crate::compute::total_memory_mb();
+    let memory_available_pct = available_memory_mb.and_then(|a| available_pct(a, total_memory_mb));
     let available_memory_mb = available_memory_mb.unwrap_or_else(|| {
         tracing::debug!("host: available memory unreadable or 0; memory gate fails open");
         MEMORY_UNKNOWN
@@ -279,14 +373,24 @@ fn read_sysinfo() -> Option<HostSnapshot> {
         cores,
         available_memory_mb,
         memory_pressure,
-        memory_free_pct,
+        memory_available_pct,
         swap_used_mb,
-        total_memory_mb: crate::compute::total_memory_mb(),
+        total_memory_mb,
     })
 }
 
 fn pct_from_i32(v: i32) -> Option<u8> {
     u8::try_from(v).ok().filter(|p| *p <= 100)
+}
+
+/// `available_mb` as a whole percent of `total_mb` (`0..=100`). `None` when
+/// the total is unknown or 0, or available is [`MEMORY_UNKNOWN`].
+pub fn available_pct(available_mb: u64, total_mb: Option<u64>) -> Option<u8> {
+    let total = total_mb.filter(|t| *t > 0)?;
+    if available_mb == MEMORY_UNKNOWN {
+        return None;
+    }
+    Some((available_mb.saturating_mul(100) / total).min(100) as u8)
 }
 
 /// Linux `/proc/meminfo` fields the gate understands. Missing keys stay unknown.
@@ -343,14 +447,15 @@ pub struct VmPages {
     pub page_size: u64,
 }
 
-/// macOS available memory in MiB: `(free - speculative) + inactive + purgeable`
-/// pages times the page size (the same pages `vm_stat` shows as free,
-/// inactive and purgeable). `None` when the sample adds up to 0, which a live
-/// host never reports, so callers treat it as unknown and fail open.
+/// macOS available memory in MiB: `free + inactive + purgeable` pages times
+/// the page size. The kernel's `free_count` already holds the speculative
+/// (read-ahead) pages, which `vm_stat` prints apart as "speculative"; they are
+/// reclaimable, so they count (#HOSTCAP). `None` when the sample adds up to 0,
+/// which a live host never reports, so callers treat it as unknown and fail
+/// open.
 pub fn macos_available_mb(p: &VmPages) -> Option<u64> {
     let pages = p
         .free
-        .saturating_sub(p.speculative)
         .saturating_add(p.inactive)
         .saturating_add(p.purgeable);
     let mb = pages.saturating_mul(p.page_size) / (1024 * 1024);
@@ -461,14 +566,20 @@ pub fn sample_with(take: impl FnOnce() -> Option<HostSnapshot>) -> HostSnapshot 
     take().unwrap_or_else(|| HostSnapshot::unknown_rest(0.0, 1, MEMORY_UNKNOWN))
 }
 
-/// Available memory as people read it (#484): `13.1 of 48 GB free` when the
-/// installed RAM is known, else `13.1 GB free` (an older worker that does not
-/// report it). "Free" is available memory: free plus easily reclaimable.
+/// Available memory as people read it (#484, #HOSTCAP): `13.1 of 48 GB available
+/// (27%)` when the installed RAM is known, else `13.1 GB available` (an older
+/// worker that does not report it). Available is free plus reclaimable
+/// (macOS free + inactive + purgeable, Linux `MemAvailable`): the one memory
+/// figure atr shows, gates on and reports to the hub.
 pub fn memory_free_text(available_mb: u64, total_mb: Option<u64>) -> String {
     let avail = available_mb as f64 / 1024.0;
     match total_mb.filter(|t| *t > 0) {
-        Some(total) => format!("{avail:.1} of {:.0} GB free", total as f64 / 1024.0),
-        None => format!("{avail:.1} GB free"),
+        Some(total) => format!(
+            "{avail:.1} of {:.0} GB available ({}%)",
+            total as f64 / 1024.0,
+            available_pct(available_mb, Some(total)).unwrap_or(0)
+        ),
+        None => format!("{avail:.1} GB available"),
     }
 }
 
@@ -490,9 +601,6 @@ pub fn format_line_at(
     };
     let mut s = format!("host: load {:.2} on {} cores, {mem}", snap.load, snap.cores);
     s.push_str(&format!(", pressure {}", snap.memory_pressure.as_str()));
-    if let Some(pct) = snap.memory_free_pct {
-        s.push_str(&format!(", {pct}% memory free"));
-    }
     if let Some(swap) = snap.swap_used_mb {
         s.push_str(&format!(", swap {swap} MiB"));
     }
@@ -519,7 +627,9 @@ pub fn status_value(
         "available_memory_mb": snap.available_memory_mb,
         "total_memory_mb": snap.total_memory_mb,
         "memory_pressure": snap.memory_pressure.as_str(),
-        "memory_free_pct": snap.memory_free_pct,
+        "memory_available_pct": snap.memory_available_pct,
+        // Older readers: the same figure under its old name.
+        "memory_free_pct": snap.memory_available_pct,
         "swap_used_mb": snap.swap_used_mb,
         "waiting": waiting,
         "line": format_line_at(cfg, snap, tripped_at, now),
@@ -563,6 +673,122 @@ mod tests {
 
     fn snap(load: f64, cores: u32, available_memory_mb: u64) -> HostSnapshot {
         HostSnapshot::unknown_rest(load, cores, available_memory_mb)
+    }
+
+    /// The 14-core, 48 GB host from #HOSTCAP with `max_total = 3`,
+    /// `max_total_adaptive = 6` and the default thresholds.
+    fn adaptive_cfg() -> HostConfig {
+        HostConfig {
+            adaptive: true,
+            max_total: 3,
+            max_total_adaptive: 6,
+            ..cfg()
+        }
+    }
+
+    fn big_host(load: f64, avail_mb: u64, pressure: MemoryPressure) -> HostSnapshot {
+        HostSnapshot {
+            memory_pressure: pressure,
+            memory_available_pct: available_pct(avail_mb, Some(49_152)),
+            total_memory_mb: Some(49_152),
+            ..snap(load, 14, avail_mb)
+        }
+    }
+
+    #[test]
+    fn adaptive_is_off_by_default_and_needs_a_higher_ceiling() {
+        let idle = big_host(1.0, 24_576, MemoryPressure::Normal);
+        let mut c = cfg();
+        c.max_total = 3;
+        c.max_total_adaptive = 6;
+        assert!(!c.adaptive, "off by default");
+        assert_eq!(adaptive_total(&c, &idle), None);
+        // On, but no ceiling above max_total, or no max_total: nothing to do.
+        for (fixed, ceiling) in [(3, 0), (3, 3), (3, 2), (0, 6)] {
+            let c = HostConfig {
+                max_total: fixed,
+                max_total_adaptive: ceiling,
+                ..adaptive_cfg()
+            };
+            assert!(!adaptive_on(&c), "{fixed}/{ceiling}");
+            assert_eq!(adaptive_total(&c, &idle), None, "{fixed}/{ceiling}");
+        }
+    }
+
+    #[test]
+    fn adaptive_opens_the_higher_ceiling_on_an_idle_host() {
+        // load 2.1 on 14 cores = 0.15/core, 24 GB of 48 available (50%).
+        let a = adaptive_total(
+            &adaptive_cfg(),
+            &big_host(2.1, 24_576, MemoryPressure::Normal),
+        )
+        .unwrap();
+        assert_eq!(a.limit, 6);
+        assert!(a.open);
+        assert_eq!(a.why, "load 0.15/core, 24.0 GB available");
+        // Unknown pressure (Linux) does not hold it.
+        let a = adaptive_total(
+            &adaptive_cfg(),
+            &big_host(2.1, 24_576, MemoryPressure::Unknown),
+        )
+        .unwrap();
+        assert_eq!(a.limit, 6);
+    }
+
+    #[test]
+    fn adaptive_backs_off_to_the_fixed_cap_over_a_threshold() {
+        let c = adaptive_cfg();
+        // Load per core at the threshold (0.5 * 14 = 7.0).
+        let a = adaptive_total(&c, &big_host(7.0, 24_576, MemoryPressure::Normal)).unwrap();
+        assert_eq!((a.limit, a.open), (3, false));
+        assert_eq!(a.why, "held: load 0.50/core >= 0.50");
+        // Available memory under 30% of the installed RAM.
+        let a = adaptive_total(&c, &big_host(1.0, 12_288, MemoryPressure::Normal)).unwrap();
+        assert_eq!((a.limit, a.open), (3, false));
+        assert_eq!(a.why, "held: 25% memory available < 30%");
+        // Memory pressure warn or critical, whatever load and memory say.
+        for p in [MemoryPressure::Warn, MemoryPressure::Critical] {
+            let a = adaptive_total(&c, &big_host(1.0, 40_000, p)).unwrap();
+            assert_eq!((a.limit, a.open), (3, false));
+            assert_eq!(a.why, format!("held: memory pressure {}", p.as_str()));
+        }
+        // Every reason at once.
+        let a = adaptive_total(&c, &big_host(14.0, 4_096, MemoryPressure::Critical)).unwrap();
+        assert_eq!(
+            a.why,
+            "held: load 1.00/core >= 0.50, memory pressure critical, 8% memory available < 30%"
+        );
+        // Unknown memory keeps the extra room closed.
+        let a = adaptive_total(&c, &snap(1.0, 14, MEMORY_UNKNOWN)).unwrap();
+        assert_eq!((a.limit, a.open), (3, false));
+        assert_eq!(a.why, "held: available memory unknown");
+        // Thresholds at 0 are ignored, all but the pressure.
+        let off = HostConfig {
+            adaptive_max_load: 0.0,
+            adaptive_min_available_pct: 0,
+            ..adaptive_cfg()
+        };
+        let a = adaptive_total(&off, &big_host(14.0, 4_096, MemoryPressure::Normal)).unwrap();
+        assert_eq!(a.limit, 6);
+    }
+
+    #[test]
+    fn adaptive_starts_above_the_fixed_cap_one_settle_apart() {
+        let c = adaptive_cfg();
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_secs(10);
+        // Under max_total: no extra wait.
+        assert_eq!(adaptive_settle_wait(&c, 2, Some(t0), soon), None);
+        // At or above it: one settle window (30 s) after the last start.
+        let w = adaptive_settle_wait(&c, 3, Some(t0), soon).unwrap();
+        assert!(w.reason.contains("20s remaining"), "{}", w.reason);
+        assert_eq!(
+            adaptive_settle_wait(&c, 4, Some(t0), t0 + Duration::from_secs(30)),
+            None
+        );
+        assert_eq!(adaptive_settle_wait(&c, 4, None, soon), None);
+        // Adaptive off: never.
+        assert_eq!(adaptive_settle_wait(&cfg(), 9, Some(t0), soon), None);
     }
 
     #[test]
@@ -633,10 +859,13 @@ mod tests {
     }
 
     #[test]
-    fn macos_available_is_free_minus_speculative_plus_inactive_purgeable() {
-        // 1000 - 200 + 3000 + 296 = 4096 pages * 16 KiB = 64 MiB
-        let p = pages(1000, 200, 3000, 296, 0);
+    fn macos_available_is_free_plus_inactive_purgeable() {
+        // free_count holds the speculative pages already (#HOSTCAP):
+        // 800 + 3000 + 296 = 4096 pages * 16 KiB = 64 MiB, whatever
+        // speculative is.
+        let p = pages(800, 200, 3000, 296, 0);
         assert_eq!(macos_available_mb(&p), Some(64));
+        assert_eq!(macos_available_mb(&pages(800, 0, 3000, 296, 0)), Some(64));
     }
 
     #[test]
@@ -647,7 +876,7 @@ mod tests {
         let old_sysinfo = (p.free + p.inactive + p.purgeable).saturating_sub(p.compressor);
         assert_eq!(old_sysinfo, 0);
         let mb = macos_available_mb(&p).expect("non-zero");
-        assert_eq!(mb, (60_000 * PAGE) / (1024 * 1024));
+        assert_eq!(mb, (61_000 * PAGE) / (1024 * 1024));
         assert!(decide(&cfg(), &snap(0.1, 8, mb)).is_none());
     }
 
@@ -655,11 +884,20 @@ mod tests {
     fn macos_zero_or_bad_sample_is_unknown() {
         assert_eq!(macos_available_mb(&VmPages::default()), None);
         assert_eq!(macos_available_mb(&pages(0, 0, 0, 0, 9_999)), None);
-        // speculative larger than free does not underflow
+        // Less than one MiB of pages is no reading.
         assert_eq!(macos_available_mb(&pages(10, 50, 0, 0, 0)), None);
         let mut p = pages(1000, 0, 1000, 0, 0);
         p.page_size = 0;
         assert_eq!(macos_available_mb(&p), None);
+    }
+
+    #[test]
+    fn available_pct_is_of_the_installed_ram() {
+        assert_eq!(available_pct(12_288, Some(49_152)), Some(25));
+        assert_eq!(available_pct(60_000, Some(49_152)), Some(100));
+        assert_eq!(available_pct(12_288, None), None);
+        assert_eq!(available_pct(12_288, Some(0)), None);
+        assert_eq!(available_pct(MEMORY_UNKNOWN, Some(49_152)), None);
     }
 
     #[test]
@@ -682,7 +920,7 @@ mod tests {
     fn pressured(level: MemoryPressure, pct: Option<u8>, swap: Option<u64>) -> HostSnapshot {
         HostSnapshot {
             memory_pressure: level,
-            memory_free_pct: pct,
+            memory_available_pct: pct,
             swap_used_mb: swap,
             ..snap(0.2, 8, 20_000)
         }
@@ -822,7 +1060,8 @@ SwapFree:       1048576 kB
         let snap = pressured(MemoryPressure::Warn, Some(86), Some(2526));
         let v = status_value(&cfg(), &snap, None, Instant::now());
         assert_eq!(v["memory_pressure"], "warn");
-        assert_eq!(v["memory_free_pct"], 86);
+        assert_eq!(v["memory_available_pct"], 86);
+        assert_eq!(v["memory_free_pct"], 86, "old name, same figure");
         assert_eq!(v["swap_used_mb"], 2526);
         assert!(v["waiting"].is_null());
         let mut c = cfg();
@@ -837,31 +1076,42 @@ SwapFree:       1048576 kB
     /// available amount; without it the line keeps the short form.
     #[test]
     fn line_shows_free_of_total_and_the_short_form_without_a_total() {
-        assert_eq!(memory_free_text(13_414, Some(49_152)), "13.1 of 48 GB free");
-        assert_eq!(memory_free_text(13_414, None), "13.1 GB free");
-        assert_eq!(memory_free_text(13_414, Some(0)), "13.1 GB free");
+        assert_eq!(
+            memory_free_text(13_414, Some(49_152)),
+            "13.1 of 48 GB available (27%)"
+        );
+        assert_eq!(memory_free_text(13_414, None), "13.1 GB available");
+        assert_eq!(memory_free_text(13_414, Some(0)), "13.1 GB available");
         let known = HostSnapshot {
             total_memory_mb: Some(49_152),
             ..snap(0.2, 8, 13_414)
         };
         let line = format_line(&cfg(), &known);
-        assert!(line.contains(", 13.1 of 48 GB free,"), "{line}");
+        assert!(line.contains(", 13.1 of 48 GB available (27%),"), "{line}");
+        // #HOSTCAP: one memory figure, no second "% memory free" measure.
+        assert!(!line.contains("free"), "{line}");
         let v = status_value(&cfg(), &known, None, Instant::now());
         assert_eq!(v["total_memory_mb"], 49_152);
         assert_eq!(v["available_memory_mb"], 13_414);
         let old = snap(0.2, 8, 13_414);
         let line = format_line(&cfg(), &old);
-        assert!(line.contains(", 13.1 GB free,"), "{line}");
+        assert!(line.contains(", 13.1 GB available,"), "{line}");
         assert!(!line.contains(" of "), "{line}");
         assert!(status_value(&cfg(), &old, None, Instant::now())["total_memory_mb"].is_null());
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn live_macos_reads_pressure_free_pct_and_swap() {
+    fn live_macos_reads_pressure_available_pct_and_swap() {
         let snap = sample();
         assert_ne!(snap.memory_pressure, MemoryPressure::Unknown);
-        assert!(snap.memory_free_pct.is_some(), "{snap:?}");
+        // The percent is the available figure over the installed RAM.
+        assert_eq!(
+            snap.memory_available_pct,
+            available_pct(snap.available_memory_mb, snap.total_memory_mb),
+            "{snap:?}"
+        );
+        assert!(snap.memory_available_pct.is_some(), "{snap:?}");
         assert!(snap.swap_used_mb.is_some(), "{snap:?}");
     }
 

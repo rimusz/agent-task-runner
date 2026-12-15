@@ -3340,7 +3340,7 @@ fn intake_assigns_to_the_roomier_worker_and_records_the_wait_reason() {
         .iter()
         .find(|l| l.starts_with("hub workers: "))
         .expect("hub workers line");
-    assert!(workers.contains(", 19.5 of 32 GB free"), "{workers}");
+    assert!(workers.contains(", 19.5 of 32 GB available ("), "{workers}");
 }
 
 /// #484: a worker that does not report its installed RAM keeps the short
@@ -3359,8 +3359,8 @@ fn status_lines_say_free_of_total_and_the_short_form_for_an_older_worker() {
     assert_eq!(
         lines,
         vec![
-            "hub workers: host-a free load 0.20/0.85 per core, 13.1 of 48 GB free · \
-             host-b free load 0.10/0.85 per core, 10.0 GB free"
+            "hub workers: host-a free load 0.20/0.85 per core, 13.1 of 48 GB available (27%) · \
+             host-b free load 0.10/0.85 per core, 10.0 GB available"
                 .to_string()
         ]
     );
@@ -3371,10 +3371,13 @@ fn status_lines_say_free_of_total_and_the_short_form_for_an_older_worker() {
         .unwrap()
         .remove("total_memory_mb");
     let c = placement::compute_from_status(&old).unwrap();
-    assert_eq!(c.memory_text().as_deref(), Some("10.0 GB free"));
+    assert_eq!(c.memory_text().as_deref(), Some("10.0 GB available"));
     old["host"]["total_memory_mb"] = json!(16384);
     let c = placement::compute_from_status(&old).unwrap();
-    assert_eq!(c.memory_text().as_deref(), Some("10.0 of 16 GB free"));
+    assert_eq!(
+        c.memory_text().as_deref(),
+        Some("10.0 of 16 GB available (62%)")
+    );
 }
 
 // ------------------------------------------- repo -> worker routing (#216)

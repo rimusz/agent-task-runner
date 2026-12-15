@@ -154,9 +154,10 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         }
         // Host CPU/memory/pressure gate. Holds queued tasks; never fails them.
         // Separate from per-provider max_parallel. Task-type slots are not here.
+        // The same sample decides `[host] adaptive` below (#HOSTCAP).
+        let snap = crate::host::sample();
         {
             let host = &cfg.host;
-            let snap = crate::host::sample();
             let now = std::time::Instant::now();
             let tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
             if let Some(wait) = crate::host::gate(host, &snap, tripped, now) {
@@ -200,18 +201,43 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             crate::slots::live_holders(&cfg, &shared.db, inflight.keys().map(String::as_str));
         let slot_counts = slot_holders.counts();
         let slot = crate::slots::classify(&cfg, &task);
-        if let Some(wait) = crate::slots::slot_wait(&cfg.host, slot, &slot_holders) {
+        // `[host] adaptive` (#HOSTCAP): `max_total` may rise to
+        // `max_total_adaptive` while load and memory are under its thresholds.
+        let adaptive = crate::host::adaptive_total(&cfg.host, &snap);
+        let caps = crate::slots::effective_host(&cfg.host, adaptive.as_ref());
+        if let Some(wait) = crate::slots::slot_wait(&caps, slot, &slot_holders) {
             note_host_slot_wait(shared, &key, &wait);
             continue;
         }
         crate::util::lock_or_recover(&shared.host_slot_wait).remove(&key);
-        // Heavy-run cap: atr coding runs plus live external heavy-job markers.
-        if cfg.host.max_heavy > 0 && slot == crate::slots::TaskSlot::Coding {
+        if matches!(
+            slot,
+            crate::slots::TaskSlot::Testing | crate::slots::TaskSlot::Coding
+        ) {
+            let last = *crate::util::lock_or_recover(&shared.last_host_start);
+            if let Some(wait) = crate::host::adaptive_settle_wait(
+                &cfg.host,
+                slot_counts.total(),
+                last,
+                std::time::Instant::now(),
+            ) {
+                tracing::debug!(task = %key, reason = %wait.reason, "adaptive settle; keeping queued");
+                continue;
+            }
+        }
+        // Heavy-run cap: atr coding runs and device lanes plus live external
+        // heavy-job markers.
+        let heavy_start =
+            slot == crate::slots::TaskSlot::Coding || crate::slots::boots_device(&cfg, &task);
+        if cfg.host.max_heavy > 0 && heavy_start {
             let external = *external_heavy
                 .get_or_insert_with(|| crate::compute::external_jobs(&cfg.host).count);
-            if let Some(reason) =
-                crate::compute::heavy_wait_reason(&cfg.host, slot, slot_counts.coding, external)
-            {
+            if let Some(reason) = crate::compute::heavy_wait_reason(
+                &cfg.host,
+                heavy_start,
+                slot_holders.heavy(),
+                external,
+            ) {
                 tracing::debug!(task = %key, reason = %reason, "heavy cap; keeping queued");
                 continue;
             }
@@ -293,7 +319,7 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         }
         match shared.db.claim_task(&key) {
             Ok(true) => {
-                if cfg.host.enabled {
+                if cfg.host.enabled || crate::host::adaptive_on(&cfg.host) {
                     *crate::util::lock_or_recover(&shared.last_host_start) =
                         Some(std::time::Instant::now());
                 }

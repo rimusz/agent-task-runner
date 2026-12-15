@@ -155,8 +155,8 @@ The hub's `/status` and `dashboard.json` carry
 **Waiting**, and the hub's log has a `hub: waiting` line with the reason (see below).
 `atr status` on the hub prints them as `hub workers: …` and
 `hub waiting: owner/repo#N — …` lines. Each worker on the `hub workers:` line
-says its load and its memory as `13.1 of 48 GB free` (available memory of the
-installed RAM; `13.1 GB free` from a worker that does not report its RAM); the
+says its load and its memory as `13.1 of 48 GB available (27%)` (available memory of the
+installed RAM; `13.1 GB available` from a worker that does not report its RAM); the
 machine cards of the hub dashboard, the worker lines of `/hosts` and
 `atr worker list` say it the same way. It reads them from the running hub (they exist only in its memory), so with the hub stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` instead. A worker that reports no compute (older atr)
 is not projected. `placement = false` turns projection off; allowed-worker

@@ -5,8 +5,9 @@
 //!   `[host] external_jobs_dir`. The first token of the file is a pid; a dead
 //!   pid does not count. A marker without a readable pid counts until it is
 //!   `[host] external_job_ttl` old.
-//! * Heavy-run cap: `[host] max_heavy` holds a further coding start while
-//!   atr coding runs plus live external markers fill it. Proof lanes keep
+//! * Heavy-run cap: `[host] max_heavy` holds a further heavy start (a coding
+//!   run, or a proof lane that boots a simulator or emulator) while atr's
+//!   heavy runs plus live external markers fill it. Proof lanes also keep
 //!   their own `max_testing`.
 //! * Build parallelism: on a busy host, agent and verify children get
 //!   `CARGO_BUILD_JOBS` / `RUST_TEST_THREADS` so one cargo cannot take every core.
@@ -96,14 +97,16 @@ fn read_head(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..n]).to_string())
 }
 
-/// `None` = may start. Only coding starts use the heavy cap.
+/// `None` = may start. Only a heavy start (`heavy`: a coding run or a lane
+/// that boots a simulator or emulator) uses the heavy cap. `atr_heavy` is
+/// atr's live heavy runs, coding plus device lanes.
 pub fn heavy_wait_reason(
     host: &HostConfig,
-    slot: TaskSlot,
+    heavy: bool,
     atr_heavy: u32,
     external: u32,
 ) -> Option<String> {
-    if host.max_heavy == 0 || slot != TaskSlot::Coding {
+    if host.max_heavy == 0 || !heavy {
         return None;
     }
     let used = atr_heavy.saturating_add(external);
@@ -306,9 +309,22 @@ pub fn host_status(input: HostStatusIn<'_>) -> (serde_json::Value, crate::slots:
     let external = external_jobs(&cfg.host);
     let extras = sample_extras(input.disk_path);
     let mut host = crate::host::status_value(&cfg.host, &snap, input.tripped_at, now);
-    host["slots"] = counts.to_json(&cfg.host);
+    let adaptive = crate::host::adaptive_total(&cfg.host, &snap);
+    let caps = crate::slots::effective_host(&cfg.host, adaptive.as_ref());
+    host["slots"] = counts.to_json(&caps);
+    if let Some(a) = &adaptive {
+        host["slots"]["total"]["fixed_max"] = serde_json::json!(cfg.host.max_total);
+        host["adaptive"] = serde_json::json!({
+            "open": a.open,
+            "limit": a.limit,
+            "max_total": cfg.host.max_total,
+            "max_total_adaptive": cfg.host.max_total_adaptive,
+            "why": a.why,
+        });
+    }
     host["heavy"] = serde_json::json!({
-        "atr": counts.coding,
+        "atr": holders.heavy(),
+        "device": holders.device.len(),
         "testing": counts.testing,
         "external": external.count,
         "external_names": external.names,
@@ -323,10 +339,12 @@ pub fn host_status(input: HostStatusIn<'_>) -> (serde_json::Value, crate::slots:
         "available_memory_mb": (snap.available_memory_mb != crate::host::MEMORY_UNKNOWN)
             .then_some(snap.available_memory_mb),
         "total_memory_mb": total,
-        "memory_free_pct": snap.memory_free_pct,
+        "memory_available_pct": snap.memory_available_pct,
+        // Older hubs read this name; it is the same available figure.
+        "memory_free_pct": snap.memory_available_pct,
         "free_disk_mb": extras.free_disk_mb,
         "power": extras.power,
-        "build_jobs": build_jobs_for(&cfg.host, &snap, counts.coding.max(1)),
+        "build_jobs": build_jobs_for(&cfg.host, &snap, holders.heavy().max(1)),
     });
     host["limits"] = serde_json::json!({
         "enabled": cfg.host.enabled,
@@ -336,14 +354,15 @@ pub fn host_status(input: HostStatusIn<'_>) -> (serde_json::Value, crate::slots:
         "max_heavy": cfg.host.max_heavy,
         "max_testing": cfg.host.max_testing,
         "max_coding": cfg.host.max_coding,
-        "max_total": cfg.host.max_total,
+        "max_total": caps.max_total,
+        "adaptive": crate::host::adaptive_on(&cfg.host),
     });
     let mut extra_line = Vec::new();
-    if let Some(suffix) = counts.status_suffix(&cfg.host) {
+    if let Some(suffix) = counts.status_suffix(&caps, adaptive.as_ref()) {
         extra_line.push(suffix);
     }
     if cfg.host.max_heavy > 0 || external.count > 0 {
-        let heavy = counts.coding + external.count;
+        let heavy = holders.heavy() + external.count;
         let max = if cfg.host.max_heavy > 0 {
             format!("/{}", cfg.host.max_heavy)
         } else {
@@ -379,8 +398,8 @@ pub fn queued_wait_reason(
     if let Some(w) = crate::slots::slot_wait(&cfg.host, slot, holders) {
         return Some(w.reason());
     }
-    heavy_wait_reason(&cfg.host, slot, holders.counts().coding, external)
-        .map(|r| format!("waiting: {r}"))
+    let heavy = slot == TaskSlot::Coding || crate::slots::boots_device(cfg, task);
+    heavy_wait_reason(&cfg.host, heavy, holders.heavy(), external).map(|r| format!("waiting: {r}"))
 }
 
 #[cfg(test)]
@@ -397,7 +416,7 @@ mod tests {
             cores,
             available_memory_mb: 32_000,
             memory_pressure: crate::host::MemoryPressure::Unknown,
-            memory_free_pct: None,
+            memory_available_pct: None,
             swap_used_mb: None,
             total_memory_mb: None,
         }
@@ -441,14 +460,14 @@ mod tests {
     #[test]
     fn heavy_cap_counts_external_markers_and_spares_research_and_proof() {
         let mut h = host();
-        assert_eq!(heavy_wait_reason(&h, TaskSlot::Coding, 9, 9), None);
+        assert_eq!(heavy_wait_reason(&h, true, 9, 9), None);
         h.max_heavy = 3;
-        assert_eq!(heavy_wait_reason(&h, TaskSlot::Coding, 1, 1), None);
-        let r = heavy_wait_reason(&h, TaskSlot::Coding, 1, 2).unwrap();
+        assert_eq!(heavy_wait_reason(&h, true, 1, 1), None);
+        let r = heavy_wait_reason(&h, true, 1, 2).unwrap();
         assert!(r.contains("heavy runs full (3/3"), "{r}");
         assert!(r.contains("2 external"), "{r}");
-        assert_eq!(heavy_wait_reason(&h, TaskSlot::Research, 5, 5), None);
-        assert_eq!(heavy_wait_reason(&h, TaskSlot::Testing, 5, 5), None);
+        // Research and a testing task that boots no device are not heavy.
+        assert_eq!(heavy_wait_reason(&h, false, 5, 5), None);
     }
 
     #[test]

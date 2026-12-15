@@ -2057,7 +2057,7 @@ max_load = 0.85          # 1-minute load / cores; 0 ignores CPU
 min_memory_mb = 512      # available RAM for a start; 0 ignores memory
 min_testing_memory_mb = 0   # testing floor; 0 uses min_memory_mb (scheduler wiring is separate)
 max_memory_pressure = "off" # "off" | "normal" | "warn"; off does not look at kernel pressure
-min_memory_free_pct = 0  # 0..=100; 0 ignores. macOS kern.memorystatus_level, or Linux MemAvailable/MemTotal
+min_memory_free_pct = 0  # 0..=100; 0 ignores. Available memory as a percent of installed RAM
 max_swap_used_mb = 0     # swap used, MiB; 0 ignores swap
 settle = "30s"           # gap between starts while gating is on
 gate_cooldown = "0s"     # clean time after a block before the next start; 0s adds none
@@ -2065,7 +2065,11 @@ max_total = 0            # testing + coding at once; 0 = no cap. Research is not
 max_testing = 0          # proof / testing tasks at once; 0 = no cap
 max_coding = 0           # coding tasks at once; 0 = no cap
 max_research = 0         # light research tasks at once; 0 = no cap
-max_heavy = 0            # heavy runs at once: atr coding runs + live external markers; 0 = no cap
+max_heavy = 0            # heavy runs at once: atr coding runs + device proof lanes + live external markers; 0 = no cap
+adaptive = false         # opt-in: let max_total rise to max_total_adaptive on an idle host
+max_total_adaptive = 0   # testing + coding while load and memory are under the two keys below; must be > max_total
+adaptive_max_load = 0.5  # load per core under which the adaptive room is open
+adaptive_min_available_pct = 30  # available memory (percent of installed RAM) at or above which it is open; 0 ignores
 external_jobs_dir = ""   # marker dir for outside heavy jobs (first token = pid); empty = off
 external_job_ttl = "6h"  # a marker without a readable pid counts this long after its mtime
 build_jobs = 0           # CARGO_BUILD_JOBS / RUST_TEST_THREADS on a busy host; 0 = auto
@@ -2081,10 +2085,12 @@ A cargo build or `cargo test` can use every core, so a few at once (atr's own
 plus another tool's) can push the load far past the start gate after the
 tasks have started. These keys keep that in check:
 
-- `max_heavy` (default `0`, off) caps **heavy runs**: atr coding runs plus
-  live external markers. A further coding task stays `queued` with
-  `waiting: heavy runs full (3/3: 2 atr, 1 external)`. Proof lanes keep their
-  own `max_testing`; research is not heavy.
+- `max_heavy` (default `0`, off) caps **heavy runs**: atr coding runs, proof
+  lanes that boot a simulator or emulator (an iOS or Android proof lane), plus
+  live external markers. A further coding task or device lane stays `queued`
+  with `waiting: heavy runs full (3/3: 2 atr, 1 external)`. Proof lanes also
+  keep their own `max_testing`; research and a plain check-only task are not
+  heavy.
 - `external_jobs_dir` (default empty, off): a directory outside tools (another
   agent CLI, a CI runner, a script running `cargo test`) drop a marker file
   into while they run. The first whitespace token of the file is the job's
@@ -2108,13 +2114,17 @@ tasks have started. These keys keep that in check:
 `/status` and the dashboard `host` object carry `available_memory_mb` and
 `total_memory_mb` (the installed RAM, `null` when it cannot be read) beside
 `load` and `cores`, and add `heavy`
-(`{atr, testing, external, external_names, max}`), `compute` (`cores`,
+(`{atr, device, testing, external, external_names, max}`; `atr` is coding
+runs plus device lanes), `compute` (`cores`,
 `load1`, `load5`, `load_per_core`, `available_memory_mb`, `total_memory_mb`,
-`memory_free_pct`, `free_disk_mb`, `power` = `ac` / `battery` on laptops or
+`memory_available_pct` (also under its old name `memory_free_pct`),
+`free_disk_mb`, `power` = `ac` / `battery` on laptops or
 `null`, and the `build_jobs` cap that applies now), and `limits` (this host's
 `max_load`, `min_memory_mb`, `min_memory_free_pct`, `max_heavy`, and slot
-caps). The hub uses those for placement. The host line says memory as
-`13.1 of 48 GB free` (`13.1 GB free` when the installed RAM is unknown) and adds
+caps, `max_total` being the one that applies now, and `adaptive`). The hub
+uses those for placement. The host line says memory once, as `13.1 of 48 GB
+available (27%)` (`13.1 GB available` when the installed RAM is unknown), then
+the macOS memory pressure tier as its own signal, and adds
 `heavy 2/3 (1 external)` when `max_heavy` is set or a marker is live. A held
 queued task's `why` in `atr status`, `/status`, and the dashboard's queued
 table names the reason (`waiting: CPU load …`, `waiting for a coding slot: 3
@@ -2123,6 +2133,39 @@ of 3 in use by <tasks>`, `waiting: heavy runs full (…)`).
 `max_total`, `max_testing`, `max_coding`, and `max_research` default to `0`,
 which does not limit concurrency, so an existing config keeps today's
 behaviour. A task that would pass a cap stays `queued` (it is not failed).
+
+#### Adaptive admission (`[host] adaptive`)
+
+The caps are fixed counts, so a big idle host still runs at most `max_total`
+testing + coding tasks. With `adaptive = true` (default `false`, so nothing
+changes until it is set) atr may go above `max_total`, up to
+`max_total_adaptive`, while the host has room:
+
+- load per core is under `adaptive_max_load` (default `0.5`),
+- available memory is at least `adaptive_min_available_pct` (default `30`) of
+  the installed RAM (`0` ignores it; an unknown reading keeps the room shut),
+- and the macOS memory pressure tier is not `warn` or `critical`.
+
+When any of those fails atr backs off: it admits nothing new above
+`max_total` until the host is under them again (tasks already running keep
+running). `max_total` is always allowed (with the start gate above), and the
+other caps (`max_testing`, `max_coding`, `max_research`, `max_heavy`) stay hard
+ceilings. Above `max_total` starts are one `settle` apart, so the load average
+sees each new task before the next. Adaptive needs `max_total > 0` and
+`max_total_adaptive` above it; otherwise it does nothing and `atr doctor` warns
+in its `host slots` line.
+
+The host line and `/status` show the limit that applies now and why:
+
+```text
+slots testing 1/2, coding 0/4, research 0, total 1/6 (adaptive: load 0.15/core, 24.0 GB available)
+slots testing 1/2, coding 2/4, research 0, total 3/3 (adaptive: held: memory pressure warn)
+```
+
+`/status` `host.slots.total.max` is the limit now (`fixed_max` is
+`max_total`), and `host.adaptive` is `{open, limit, max_total,
+max_total_adaptive, why}`. The hub heartbeat reports the same limit, so the
+hub places work by it.
 `atr status` adds `host.slots` and, when any cap is set, a `slots …` fragment
 on the host line. A queued task's `why` names the full slot and the tasks in
 it: `waiting for a testing slot: 1 of 1 in use by app-40-ios` (the first three
@@ -2193,21 +2236,26 @@ limit). The worktree pool is then sized to the widest host cap, or 4 when
 every host cap is still `0`. An omitted `max_parallel` stays `1`. Ollama still
 runs one task per model.
 
-Before starting a new task, atr samples host load and free memory (macOS and
-Linux). Linux memory, free percent, and swap come from `/proc/meminfo` (sysinfo
-only if that file cannot be read). macOS memory comes from
-`host_statistics64` as free (minus speculative) + inactive + purgeable pages,
-the same pages `vm_stat` lists, without subtracting compressed pages (before
-v0.1.40 that subtraction often read 0 MiB and held every queued task). macOS
-also reads `kern.memorystatus_vm_pressure_level` (`normal` / `warn` /
-`critical`), `kern.memorystatus_level` (free percent), and `vm.swapusage`.
+Before starting a new task, atr samples host load and available memory (macOS
+and Linux). Available memory is one figure, used for the line, the gates
+(`min_memory_mb`, `min_memory_free_pct`, adaptive) and what the hub sees; its
+percent is that figure over the installed RAM. Linux available memory
+(`MemAvailable`) and swap come from `/proc/meminfo` (sysinfo only if that file
+cannot be read). macOS memory comes from `host_statistics64` as free
+(including speculative) + inactive + purgeable pages, the memory the OS can
+hand out without paging, without subtracting compressed pages (before v0.1.40
+that subtraction often read 0 MiB and held every queued task). macOS also
+reads `kern.memorystatus_vm_pressure_level` (`normal` / `warn` / `critical`),
+a separate signal, and `vm.swapusage`. Before #HOSTCAP the line also showed
+`kern.memorystatus_level` as `% memory free`, a different measure that
+contradicted the GB figure; atr no longer reads it.
 A missing reading fails open: available memory of 0 counts as unknown, and an
 unreadable pressure level, free percent, or swap does not hold a start.
 `max_memory_pressure`, `min_memory_free_pct`, `max_swap_used_mb`,
 `min_testing_memory_mb`, and `gate_cooldown` default off, so an existing config
 keeps the load and `min_memory_mb` gate only. Over a limit, the task stays
 `queued` (it is not failed and does not burn `task_timeout`). `atr status` and
-`/status` `host` show `memory_pressure`, `memory_free_pct`, `swap_used_mb`,
+`/status` `host` show `memory_pressure`, `memory_available_pct`, `swap_used_mb`,
 and `waiting`. After a block clears, `gate_cooldown` (when set) requires that
 long of clean samples before the next start, on top of `settle`. While the
 gate is on, queued work starts one at a time with `settle` between starts so a

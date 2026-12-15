@@ -36,7 +36,7 @@ pub struct Compute {
 }
 
 impl Compute {
-    /// `13.1 of 48 GB free`, or `13.1 GB free` from a worker that does not
+    /// `13.1 of 48 GB available (27%)`, or `13.1 GB available` from a worker that does not
     /// report its installed RAM (#484). `None` when memory is not reported.
     pub fn memory_text(&self) -> Option<String> {
         self.available_mb
@@ -182,7 +182,7 @@ pub fn project(
             let pct = after.max(0) * 100 / total as i64;
             if c.min_free_pct > 0 && pct < c.min_free_pct as i64 {
                 return Err(format!(
-                    "projected memory free {pct}% < {}%",
+                    "projected available memory {pct}% < {}%",
                     c.min_free_pct
                 ));
             }

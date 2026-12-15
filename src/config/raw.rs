@@ -1190,7 +1190,8 @@ pub struct RawHost {
     /// `"off"` (default) | `"normal"` | `"warn"`. Opt-in; does not change admission until set.
     #[serde(default = "default_host_pressure")]
     pub max_memory_pressure: String,
-    /// Free-memory percent floor (`0` ignores). macOS `kern.memorystatus_level`, or Linux MemAvailable/MemTotal.
+    /// Available-memory percent floor (`0` ignores): available memory (macOS
+    /// free + inactive + purgeable, Linux MemAvailable) over installed RAM.
     #[serde(default)]
     pub min_memory_free_pct: u8,
     /// Swap used, MiB. `0` ignores swap.
@@ -1217,10 +1218,26 @@ pub struct RawHost {
     /// Light research tasks at once. `0` (default) does not cap. Not part of `max_total`.
     #[serde(default)]
     pub max_research: u32,
-    /// Heavy runs at once: atr coding runs plus live external heavy-job
-    /// markers. `0` (default) does not cap. Proof lanes use `max_testing`.
+    /// Heavy runs at once: atr coding runs, proof lanes that boot a
+    /// simulator or emulator, plus live external heavy-job markers. `0`
+    /// (default) does not cap.
     #[serde(default)]
     pub max_heavy: u32,
+    /// Opt-in load/memory-aware admission (#HOSTCAP). `false` (default) = the
+    /// fixed caps only, as before.
+    #[serde(default)]
+    pub adaptive: bool,
+    /// Testing + coding cap while load and memory are under the adaptive
+    /// thresholds. Must be above `max_total` to do anything. `0` (default).
+    #[serde(default)]
+    pub max_total_adaptive: u32,
+    /// Load per core under which the adaptive room is open. Default `0.5`.
+    #[serde(default = "default_host_adaptive_load")]
+    pub adaptive_max_load: f64,
+    /// Available memory, percent of installed RAM, at or above which the
+    /// adaptive room is open. Default `30`; `0` ignores it.
+    #[serde(default = "default_host_adaptive_avail_pct")]
+    pub adaptive_min_available_pct: u8,
     /// Directory where outside tools drop heavy-job marker files (first
     /// token = pid). Empty (default) = off.
     #[serde(default)]
@@ -1261,6 +1278,10 @@ impl Default for RawHost {
             max_coding: 0,
             max_research: 0,
             max_heavy: 0,
+            adaptive: false,
+            max_total_adaptive: 0,
+            adaptive_max_load: default_host_adaptive_load(),
+            adaptive_min_available_pct: default_host_adaptive_avail_pct(),
             external_jobs_dir: String::new(),
             external_job_ttl: default_host_external_ttl(),
             build_jobs: 0,
@@ -1436,6 +1457,18 @@ pub(super) fn parse_host(raw: RawHost) -> Result<HostConfig> {
             raw.min_memory_free_pct
         );
     }
+    if !raw.adaptive_max_load.is_finite() || raw.adaptive_max_load < 0.0 {
+        bail!(
+            "[host] adaptive_max_load {} must be a finite number >= 0",
+            raw.adaptive_max_load
+        );
+    }
+    if raw.adaptive_min_available_pct > 100 {
+        bail!(
+            "[host] adaptive_min_available_pct {} must be 0..=100",
+            raw.adaptive_min_available_pct
+        );
+    }
     if !raw.build_jobs_load.is_finite() || raw.build_jobs_load < 0.0 {
         bail!(
             "[host] build_jobs_load {} must be a finite number >= 0",
@@ -1493,6 +1526,10 @@ pub(super) fn parse_host(raw: RawHost) -> Result<HostConfig> {
         max_coding: raw.max_coding,
         max_research: raw.max_research,
         max_heavy: raw.max_heavy,
+        adaptive: raw.adaptive,
+        max_total_adaptive: raw.max_total_adaptive,
+        adaptive_max_load: raw.adaptive_max_load,
+        adaptive_min_available_pct: raw.adaptive_min_available_pct,
         external_jobs_dir: if raw.external_jobs_dir.trim().is_empty() {
             PathBuf::new()
         } else {

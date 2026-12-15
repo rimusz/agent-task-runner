@@ -75,8 +75,15 @@ impl SlotCounts {
         })
     }
 
-    /// Human fragment for `atr status` when any cap is set.
-    pub fn status_suffix(self, host: &HostConfig) -> Option<String> {
+    /// Human fragment for `atr status` when any cap is set. `host` holds
+    /// the caps that apply now ([`effective_host`]); with `[host] adaptive`
+    /// on, the total names why: `total 1/6 (adaptive: load 0.15/core, 24.0
+    /// GB available)`.
+    pub fn status_suffix(
+        self,
+        host: &HostConfig,
+        adaptive: Option<&crate::host::AdaptiveTotal>,
+    ) -> Option<String> {
         if host.max_testing == 0
             && host.max_coding == 0
             && host.max_research == 0
@@ -84,13 +91,33 @@ impl SlotCounts {
         {
             return None;
         }
+        let mut total = pair(self.total(), host.max_total);
+        if let Some(a) = adaptive {
+            total.push_str(&format!(" (adaptive: {})", a.why));
+        }
         Some(format!(
-            "slots testing {}, coding {}, research {}, total {}",
+            "slots testing {}, coding {}, research {}, total {total}",
             pair(self.testing, host.max_testing),
             pair(self.coding, host.max_coding),
             pair(self.research, host.max_research),
-            pair(self.total(), host.max_total),
         ))
+    }
+}
+
+/// The `[host]` caps that apply right now: `max_total` is the adaptive
+/// limit while `[host] adaptive` has its room open (#HOSTCAP), else the config
+/// as it is. Every other cap stays the fixed one.
+pub fn effective_host<'a>(
+    host: &'a HostConfig,
+    adaptive: Option<&crate::host::AdaptiveTotal>,
+) -> std::borrow::Cow<'a, HostConfig> {
+    match adaptive {
+        Some(a) if a.limit != host.max_total => {
+            let mut h = host.clone();
+            h.max_total = a.limit;
+            std::borrow::Cow::Owned(h)
+        }
+        _ => std::borrow::Cow::Borrowed(host),
     }
 }
 
@@ -151,6 +178,13 @@ pub(crate) fn never_plans(cfg: &Config, task: &Task) -> bool {
 /// A hub review lane task (`<key>-review-cli` / `-review-agy`, #356).
 pub(crate) fn is_review_lane(task: &Task) -> bool {
     crate::hub_config::review_lane_of_task(&task.key, &task.labels).is_some()
+}
+
+/// A testing task that boots a simulator or emulator: a proof lane on the
+/// iOS or Android lane. It counts as a heavy run (`[host] max_heavy`, #HOSTCAP)
+/// next to coding runs.
+pub fn boots_device(cfg: &Config, task: &Task) -> bool {
+    is_proof_lane(cfg, task) && crate::devidle::lane_of(task).is_some()
 }
 
 fn is_testing(cfg: &Config, task: &Task) -> bool {
@@ -218,9 +252,17 @@ pub struct SlotHolders {
     pub testing: Vec<String>,
     pub coding: Vec<String>,
     pub research: Vec<String>,
+    /// The testing holders that boot a simulator or emulator
+    /// ([`boots_device`]); a subset of `testing`.
+    pub device: Vec<String>,
 }
 
 impl SlotHolders {
+    /// Heavy runs of this process's tasks: coding plus device lanes.
+    pub fn heavy(&self) -> u32 {
+        (self.coding.len() + self.device.len()) as u32
+    }
+
     pub fn counts(&self) -> SlotCounts {
         SlotCounts {
             testing: self.testing.len() as u32,
@@ -297,13 +339,19 @@ fn holders_of(cfg: &Config, db: &Db, keys: HashSet<String>) -> SlotHolders {
             continue;
         };
         match classify(cfg, &task) {
-            TaskSlot::Testing => out.testing.push(key),
+            TaskSlot::Testing => {
+                if boots_device(cfg, &task) {
+                    out.device.push(key.clone());
+                }
+                out.testing.push(key)
+            }
             TaskSlot::Coding => out.coding.push(key),
             TaskSlot::Research => out.research.push(key),
             TaskSlot::Exempt => {}
         }
     }
     out.testing.sort();
+    out.device.sort();
     out.coding.sort();
     out.research.sort();
     out
@@ -815,6 +863,107 @@ kind = "claude"
         );
     }
 
+    /// #HOSTCAP: with `[host] adaptive` open the total cap is the higher one,
+    /// and the line says why; every other cap stays fixed.
+    #[test]
+    fn adaptive_raises_only_the_total_and_says_why() {
+        let host = HostConfig {
+            adaptive: true,
+            max_total_adaptive: 6,
+            ..host(3, 2, 3, 3)
+        };
+        let counts = SlotCounts {
+            testing: 1,
+            coding: 2,
+            research: 0,
+        };
+        let open = crate::host::AdaptiveTotal {
+            limit: 6,
+            open: true,
+            why: "load 0.15/core, 24.0 GB available".into(),
+        };
+        let caps = effective_host(&host, Some(&open));
+        assert_eq!(caps.max_total, 6);
+        assert_eq!((caps.max_coding, caps.max_testing), (host.max_coding, 2));
+        assert_eq!(wait_reason(&caps, TaskSlot::Coding, &counts), None);
+        assert_eq!(
+            wait_reason(&host, TaskSlot::Coding, &counts).as_deref(),
+            Some("total slot full (3/3)")
+        );
+        let line = counts.status_suffix(&caps, Some(&open)).unwrap();
+        assert!(
+            line.ends_with("total 3/6 (adaptive: load 0.15/core, 24.0 GB available)"),
+            "{line}"
+        );
+        assert_eq!(caps.max_total, counts.to_json(&caps)["total"]["max"]);
+        // Held: the fixed cap, and the reason.
+        let held = crate::host::AdaptiveTotal {
+            limit: 3,
+            open: false,
+            why: "held: memory pressure warn".into(),
+        };
+        let caps = effective_host(&host, Some(&held));
+        assert_eq!(caps.max_total, 3);
+        let line = counts.status_suffix(&caps, Some(&held)).unwrap();
+        assert!(
+            line.ends_with("total 3/3 (adaptive: held: memory pressure warn)"),
+            "{line}"
+        );
+        // Off: the config as it is.
+        assert_eq!(effective_host(&host, None).max_total, 3);
+    }
+
+    /// #HOSTCAP: a proof lane on the iOS or Android lane boots a simulator or
+    /// emulator, so it is a heavy run next to the coding runs.
+    #[test]
+    fn a_device_lane_is_a_heavy_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        for key in ["app-repo-7-ios", "app-repo-7-android", "code-1"] {
+            db.upsert_task_spec(
+                key,
+                "/repo",
+                None,
+                Some("git"),
+                Some("pr"),
+                None,
+                Some("cli"),
+            )
+            .unwrap();
+            db.start_run(key, "claude", "m").unwrap();
+        }
+        // A testing task that boots nothing: a plain check-only run.
+        db.upsert_task_spec(
+            "check-1",
+            "/repo",
+            None,
+            Some("git"),
+            Some("text"),
+            None,
+            Some("cli"),
+        )
+        .unwrap();
+        db.set_check_only("check-1", true).unwrap();
+        db.start_run("check-1", "claude", "m").unwrap();
+        let holders = live_holders(&cfg, &db, std::iter::empty());
+        assert_eq!(holders.testing.len(), 3, "{holders:?}");
+        assert_eq!(
+            holders.device,
+            vec![
+                "app-repo-7-android".to_string(),
+                "app-repo-7-ios".to_string()
+            ]
+        );
+        assert_eq!(holders.heavy(), 3, "1 coding + 2 device lanes");
+        let ios = db.get_task("app-repo-7-ios").unwrap().unwrap();
+        assert!(boots_device(&cfg, &ios));
+        let check = db.get_task("check-1").unwrap().unwrap();
+        assert!(!boots_device(&cfg, &check));
+        let code = db.get_task("code-1").unwrap().unwrap();
+        assert!(!boots_device(&cfg, &code));
+    }
+
     #[test]
     fn unset_keys_keep_old_behaviour() {
         let host = host(0, 0, 0, 0);
@@ -826,7 +975,7 @@ kind = "claude"
         assert_eq!(wait_reason(&host, TaskSlot::Testing, &counts), None);
         assert_eq!(wait_reason(&host, TaskSlot::Coding, &counts), None);
         assert_eq!(wait_reason(&host, TaskSlot::Research, &counts), None);
-        assert!(counts.status_suffix(&host).is_none());
+        assert!(counts.status_suffix(&host, None).is_none());
     }
 
     #[test]
@@ -871,7 +1020,7 @@ kind = "claude"
         let ask = db.get_task("ask").unwrap().unwrap();
         assert_eq!(classify(&cfg, &ask), TaskSlot::Research);
         assert_eq!(wait_reason(&cfg.host, TaskSlot::Research, &counts), None);
-        let suffix = counts.status_suffix(&cfg.host).unwrap();
+        let suffix = counts.status_suffix(&cfg.host, None).unwrap();
         assert!(suffix.contains("coding 3/3"), "{suffix}");
         assert!(suffix.contains("research 0/3"), "{suffix}");
     }
@@ -1004,6 +1153,7 @@ kind = "claude"
             testing: keys(&["t-ios"]),
             coding: keys(&["code-1"]),
             research: keys(&["r1"]),
+            device: keys(&["t-ios"]),
         };
         let w = slot_wait(&host, TaskSlot::Testing, &holders).unwrap();
         assert_eq!(
