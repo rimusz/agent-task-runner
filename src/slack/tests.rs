@@ -2459,3 +2459,43 @@ slack = "U_OWNER"
         crate::items::Status::InProgress
     );
 }
+
+#[test]
+fn hub_held_slack_answer_is_mrkdwn() {
+    let md = crate::telegram::flatten_for_chat(
+        "## Providers\n| Provider | Slots |\n|---|---|\n| claude | 0/2 |\nSee [docs](https://example.com/docs).",
+    );
+    let text = super::hub_answer_text(&md, "host-a");
+    assert_eq!(
+        text,
+        "*Providers*\n*Provider — Slots*\n• claude — 0/2\nSee <https://example.com/docs|docs>.\n_on worker host-a_"
+    );
+    assert!(!text.contains("**"), "{text}");
+    assert!(!text.contains('|') || text.contains("<https://"), "{text}");
+    // No worker name: no footer line.
+    assert!(!super::hub_answer_text("ok", "").contains("on worker"));
+}
+
+#[test]
+fn slack_keeps_strike_and_quote_markers() {
+    let md = "~~old~~ new\n> first line\n> **second**\nafter";
+    let text = format::assistant_markdown_to_mrkdwn(&crate::telegram::flatten_for_chat(md));
+    assert_eq!(text, "~old~ new\n> first line\n> *second*\nafter");
+}
+
+#[test]
+fn slack_link_label_cannot_break_the_link_token() {
+    let md = "See [a | b > c](https://example.com/x).";
+    let text = format::assistant_markdown_to_mrkdwn(md);
+    assert_eq!(text, "See <https://example.com/x|a ∣ b &gt; c>.");
+}
+
+#[test]
+fn slack_quote_around_a_code_block_stays_a_code_block() {
+    let html = format!(
+        "{}head\n<blockquote expandable><pre><code class=\"language-diff\">+a\n-b</code></pre></blockquote>",
+        crate::telegram::HTML_MARK
+    );
+    let out = format::telegram_html_to_slack_mrkdwn(&html);
+    assert_eq!(out, "head\n```\n+a\n-b\n```");
+}

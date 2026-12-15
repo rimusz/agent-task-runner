@@ -70,6 +70,7 @@ pub fn assistant_stable_suffix() -> String {
 You are answering in Telegram about atr.\n\
 Never use the shell, edit files, or run git/gh. Do not write config.toml or shadow.env.\n\
 Propose changes only as `ATR: /command …` lines (same commands as the Telegram bot / CLI).\n\
+The chat shows no Markdown tables or headings: answer with short lists instead, one line per row (`name — value · value`), and keep lists one level deep.\n\
 Actions (retry, cancel, pause/resume, enable/disable, config) are only ever proposed that way; the owner confirms each one.\n\
 {}\
 When the person names a provider or model for a task (\"use claude for this\", \"run it with grok\"), add `--provider <name>` and `--prefer <model>`; \
@@ -751,7 +752,9 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     // `/diag` requests run after delivery (`diag::after_turn`), never as chat commands.
     let diags = super::diag::requested(&cmds);
     cmds.retain(|c| !diags.contains(c));
-    let mut visible = strip_atr_lines(&raw);
+    // #526: no tables, headings or nested lists in a chat: flatten them
+    // once here, so Telegram, the hub and Slack all get the same lines.
+    let mut visible = super::flatten_for_chat(&strip_atr_lines(&raw));
     if visible.is_empty() {
         visible = if !diags.is_empty() && cmds.is_empty() {
             let what: Vec<String> = diags
