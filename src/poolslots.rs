@@ -328,7 +328,8 @@ fn release_holder(shared: &Shared, holder: &SlotHolder, name: &str) -> Result<Re
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoRelease {
     /// The holder is not a finished task (running, queued, a live session
-    /// turn, a TUI or Telegram assistant session): never.
+    /// turn), or it is a TUI or chat assistant session and `[worktree]
+    /// held_slot_idle_release` is off: never.
     Never,
     /// `[worktree] held_slot_release_after` is off.
     Off,
@@ -338,26 +339,41 @@ pub enum AutoRelease {
     Due,
 }
 
+/// A TUI or Telegram assistant session key: its slot follows
+/// `[worktree] held_slot_idle_release`, not `held_slot_release_after`.
+pub fn is_session_key(key: &str) -> bool {
+    crate::tui::is_tui_key(key) || crate::telegram::is_assistant_key(key)
+}
+
 /// The age rule of the automatic release, pure. `parked` is
 /// [`SlotHolder::parked`] (finished with undelivered work, no live run);
-/// `rested_since` is when the task came to rest (`Task::finished_time`).
+/// `rested_since` is when the task came to rest (`Task::finished_time`, for
+/// a session the end of its last turn). `after` is `[worktree]
+/// held_slot_release_after` and applies to tasks; `idle_after` is
+/// `[worktree] held_slot_idle_release` and applies to TUI and assistant
+/// sessions only (off by default: `Never`).
 pub fn auto_release_decision(
     parked: bool,
     status: &str,
     key: &str,
     rested_since: Option<Timestamp>,
     after: Option<Duration>,
+    idle_after: Option<Duration>,
     now: Timestamp,
 ) -> AutoRelease {
-    if !parked
-        || !matches!(status, "waiting" | "needs_attention")
-        || crate::tui::is_tui_key(key)
-        || crate::telegram::is_assistant_key(key)
-    {
+    if !parked || !matches!(status, "waiting" | "needs_attention") {
         return AutoRelease::Never;
     }
-    let Some(after) = after else {
-        return AutoRelease::Off;
+    let after = if is_session_key(key) {
+        let Some(idle) = idle_after else {
+            return AutoRelease::Never;
+        };
+        idle
+    } else {
+        let Some(after) = after else {
+            return AutoRelease::Off;
+        };
+        after
     };
     // A rest time atr cannot read starts the clock now: never release early.
     let since = rested_since.unwrap_or(now);
@@ -407,6 +423,7 @@ fn held_from(
     now: Timestamp,
 ) -> Result<Vec<HeldSlot>> {
     let after = cfg.worktree.held_slot_release_after;
+    let idle_after = cfg.worktree.held_slot_idle_release;
     let mut out = Vec::new();
     for mut holder in holders.into_iter().filter(|h| h.parked) {
         let task = db.get_task(&holder.task)?;
@@ -421,7 +438,8 @@ fn held_from(
             .and_then(|t| t.finished_time())
             .and_then(crate::rfc3339::parse);
         let status = task.as_ref().map(|t| t.status.as_str()).unwrap_or("");
-        let release = auto_release_decision(true, status, &holder.task, since, after, now);
+        let release =
+            auto_release_decision(true, status, &holder.task, since, after, idle_after, now);
         let (name, repo) = slot_name_repo(&holder.path);
         out.push(HeldSlot {
             name,
@@ -456,6 +474,9 @@ pub fn held_note(h: &HeldSlot, now: Timestamp) -> String {
         .map(|d| format!("held {}", human_age(d)))
         .unwrap_or_else(|| "held".to_string());
     let release = match h.release {
+        AutoRelease::Never if is_session_key(&h.holder.task) => {
+            "no auto-release (session; [worktree] held_slot_idle_release is off)".to_string()
+        }
         AutoRelease::Never => "no auto-release (live)".to_string(),
         AutoRelease::Off => "auto-release off ([worktree] held_slot_release_after)".to_string(),
         AutoRelease::Due => "auto-release due now".to_string(),
@@ -638,9 +659,11 @@ pub struct AutoReleased {
 /// stays held and is tried again on the next tick.
 pub fn auto_release(shared: &Shared, now: Timestamp) -> Vec<AutoReleased> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
-    let Some(after) = cfg.worktree.held_slot_release_after else {
+    if cfg.worktree.held_slot_release_after.is_none()
+        && cfg.worktree.held_slot_idle_release.is_none()
+    {
         return Vec::new();
-    };
+    }
     let held = match held(&cfg, &shared.db, now) {
         Ok(h) => h,
         Err(e) => {
@@ -651,10 +674,23 @@ pub fn auto_release(shared: &Shared, now: Timestamp) -> Vec<AutoReleased> {
     let mut out = Vec::new();
     for h in held.into_iter().filter(|h| h.release == AutoRelease::Due) {
         let age = h.held_for(now).map(human_age).unwrap_or_else(|| "?".into());
+        let (key, limit) = if is_session_key(&h.holder.task) {
+            (
+                "held_slot_idle_release",
+                cfg.worktree.held_slot_idle_release,
+            )
+        } else {
+            (
+                "held_slot_release_after",
+                cfg.worktree.held_slot_release_after,
+            )
+        };
         let reason = format!(
-            "{} for {age} (held_slot_release_after {})",
+            "{} for {age} ({key} {})",
             crate::status::display_status(&h.holder.status),
-            crate::duration::format_duration(after)
+            limit
+                .map(crate::duration::format_duration)
+                .unwrap_or_else(|| "off".into())
         );
         match release_holder(shared, &h.holder, &h.name) {
             Ok(released) => {
@@ -666,6 +702,7 @@ pub fn auto_release(shared: &Shared, now: Timestamp) -> Vec<AutoReleased> {
                     leftover = released.saved.as_deref().unwrap_or("-"),
                     "auto-released held worktree slot"
                 );
+                notify_released(&cfg, &shared.db, &released, &reason);
                 out.push(AutoReleased { released, reason });
             }
             Err(e) => tracing::warn!(
@@ -676,4 +713,30 @@ pub fn auto_release(shared: &Shared, now: Timestamp) -> Vec<AutoReleased> {
         }
     }
     out
+}
+
+/// The one notification of an automatic release: `released idle slot
+/// claude-0 (held by tg42, needs_attention for 1d 1h (...)); work saved at
+/// refs/atr/leftover/claude-0-1700000000`. Sent once, because the slot is
+/// no longer held afterwards. A shadow task sends nothing, and the Tincan
+/// line names the task.
+fn notify_released(cfg: &Config, db: &Db, released: &Released, reason: &str) {
+    let task = db.get_task(&released.task).ok().flatten();
+    let saved = released
+        .saved
+        .as_deref()
+        .map(|r| format!("work saved at {r}"))
+        .unwrap_or_else(|| "no uncommitted or unpushed work to save".to_string());
+    let body = crate::public_text::scrub(&format!(
+        "released idle slot {} (held by {}, {reason}); {saved}",
+        released.slot, released.task
+    ));
+    let shadow = task.as_ref().is_some_and(|t| t.shadow);
+    crate::notify::emit(
+        cfg,
+        crate::notify::Event::Held,
+        &body,
+        shadow,
+        task.as_ref(),
+    );
 }

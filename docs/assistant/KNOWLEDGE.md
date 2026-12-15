@@ -89,7 +89,7 @@ or custom dates. Say "in the last 24 hours", never "today"; there is no
 | Why did task X fail? | `tasks X --verbose`, `logs --task X` | last run outcome, `CLI run failed` lines with stderr, `provider cooling; failing the task over`, verify output |
 | Why is task X `needs_attention`? | `tasks X` | `no_op` (no diff / no answer), `tests_modified`, `verify failed`, `check_only_modified`, review rounds, `main_checkout_edit` |
 | Is a provider limited? | `status`, `usage` | cooling until, plan usage (5h / 7d windows), `limit` runs |
-| Which slots are taken? | `slots` | held by finished tasks with undelivered work; auto-release after `[worktree] held_slot_release_after` |
+| Which slots are taken? | `slots` | held by finished tasks with undelivered work; auto-release after `[worktree] held_slot_release_after`; an idle TUI or chat assistant session only with opt-in `[worktree] held_slot_idle_release` |
 | Hub lane stuck or moved? | `hub cycles`, `worker list` | lane state per worker, `no ack`, `not_proven`, a worker label missing on GitHub |
 | Which hosts are behind the hub? | `worker list`, `doctor` | `atr <version> (behind the hub)` per worker, `hub version <worker>` warnings |
 | Why did a worker not follow the hub's version? | `status`, `doctor` on that worker | `follow hub:` line (busy, waiting for the slot, `upgrade_hold`, held by release notes, failed and backing off 6 h) |
