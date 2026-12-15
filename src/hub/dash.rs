@@ -3063,11 +3063,13 @@ fn provider_summary(i: &Input<'_>, when: &When<'_>) -> Value {
                 state,
                 inflight: p.get("inflight").and_then(Value::as_u64).unwrap_or(0),
                 max: p.get("max_parallel").and_then(Value::as_u64).unwrap_or(0),
+                // A worker's `-` means "no model set": not a model (#527).
                 model: p
                     .get("model")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| *m != "-")
                     .unwrap_or("")
-                    .trim()
                     .to_string(),
                 reset,
             });
