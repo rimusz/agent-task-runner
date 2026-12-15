@@ -301,6 +301,30 @@ pub fn proof_preauth(standing_approval: Option<&str>) -> String {
     out
 }
 
+/// Heading of the block a code-lane task on an existing pull request gets
+/// (#512).
+pub const CODE_PR_HEADING: &str = "## Pull request code lane";
+
+/// Per-task variable-tail instructions for a coding task created from a label
+/// on an existing pull request (#512): commit on the PR's head branch, never
+/// push/open a duplicate PR yourself, and end with a `VERDICT:` line.
+pub fn code_pr_note(branch: &str, pr_number: i64) -> String {
+    format!(
+        "{CODE_PR_HEADING}\n\
+This task updates existing pull request #{pr_number} on its head branch `{branch}`. \
+atr commits your changes, pushes fast-forward only to `{branch}` (never force-pushing \
+and never opening a new pull request), and posts a comment with your verdict on #{pr_number}. \
+Do not run `git push`, `gh pr create`, `gh pr comment`, or `gh issue comment` yourself.\n\
+\n\
+End your final message with one verdict line, on a line of its own and spelled exactly \
+like one of these: `VERDICT: PASS`, `VERDICT: FAIL`, `VERDICT: FLAKY` or \
+`VERDICT: NOT PROVEN`. PASS only when you completed and verified the requested change. \
+FAIL when the change failed. NOT PROVEN when you could not complete or verify it \
+(missing environment, blocked dependency, or incomplete check). You may add a short \
+reason after the word (`VERDICT: NOT PROVEN - could not run integration tests`).\n"
+    )
+}
+
 /// Follow-up on an existing session: new messages only, no prefix or task header.
 /// First message of the turn after `steer --interrupt` / TUI Esc.
 pub const INTERRUPT_PREAMBLE: &str = "Your previous turn was interrupted so you \
