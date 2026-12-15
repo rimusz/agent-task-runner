@@ -46,6 +46,10 @@ const MIN_BACKOFF_SECS: u64 = 5 * 60;
 pub(super) const LIST_PAGE_SIZE: usize = 100;
 /// Upper bound on REST list pages per repo per tick (2,000 items).
 pub(super) const MAX_LIST_PAGES: usize = 20;
+/// Maximum consecutive `Unknown` worker `/status` ticks (unreachable worker,
+/// missing `tasks`, or empty `tasks` array) before releasing a PR-watch fix
+/// lock so hub intake is never blocked indefinitely.
+pub(super) const MAX_UNKNOWN_FLIGHT_TICKS: u32 = 3;
 
 /// Single GraphQL query fetching all PR watch fields in one API call per PR.
 pub(super) const PR_WATCH_GRAPHQL: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
@@ -228,6 +232,8 @@ pub struct PrWatchRecord {
     pub active_head_sha: String,
     #[serde(default)]
     pub active_dkey: String,
+    #[serde(default)]
+    pub active_unknown_ticks: u32,
     #[serde(default)]
     pub sent_back: bool,
     #[serde(default)]
@@ -1344,10 +1350,45 @@ impl Hub<'_> {
                         rec.tries_used = rec.tries_used.saturating_add(1);
                         rec.seen_keys.push(rec.active_dkey.clone());
                     }
+                    rec.active_unknown_ticks = 0;
                     fix_still_running = true;
                 }
                 TaskFlight::Unknown => {
-                    fix_still_running = true;
+                    rec.active_unknown_ticks = rec.active_unknown_ticks.saturating_add(1);
+                    if rec.active_unknown_ticks < MAX_UNKNOWN_FLIGHT_TICKS {
+                        fix_still_running = true;
+                    } else {
+                        let expired_key = rec.active_task_key.clone();
+                        let unconfirmed = !rec.active_dkey.is_empty()
+                            && !rec.seen_keys.contains(&rec.active_dkey);
+                        if unconfirmed {
+                            rec.tries_used = rec.tries_used.saturating_add(1);
+                        }
+                        tracing::warn!(
+                            repo = %slug,
+                            pr = pr.number,
+                            worker = %rec.active_worker,
+                            task = %expired_key,
+                            unknown_ticks = rec.active_unknown_ticks,
+                            unconfirmed,
+                            "hub pr_watch: releasing fix lock after repeated unknown worker status"
+                        );
+                        let _ = self.db.hub_record_event(
+                            slug,
+                            pr.number,
+                            "",
+                            "pr_watch_lock_expired",
+                            &format!(
+                                "released lock on {expired_key} after {} unknown status ticks",
+                                rec.active_unknown_ticks
+                            ),
+                        );
+                        rec.active_task_key.clear();
+                        rec.active_worker.clear();
+                        rec.active_head_sha.clear();
+                        rec.active_dkey.clear();
+                        rec.active_unknown_ticks = 0;
+                    }
                 }
                 TaskFlight::FinishedListed => {
                     if !rec.active_dkey.is_empty() && !rec.seen_keys.contains(&rec.active_dkey) {
@@ -1358,12 +1399,17 @@ impl Hub<'_> {
                     rec.active_worker.clear();
                     rec.active_head_sha.clear();
                     rec.active_dkey.clear();
+                    rec.active_unknown_ticks = 0;
                 }
                 TaskFlight::Missing => {
+                    if !rec.active_dkey.is_empty() && !rec.seen_keys.contains(&rec.active_dkey) {
+                        rec.tries_used = rec.tries_used.saturating_add(1);
+                    }
                     rec.active_task_key.clear();
                     rec.active_worker.clear();
                     rec.active_head_sha.clear();
                     rec.active_dkey.clear();
+                    rec.active_unknown_ticks = 0;
                 }
             }
         }
@@ -1455,6 +1501,7 @@ impl Hub<'_> {
                                     rec.active_worker = worker.name.clone();
                                     rec.active_head_sha = pr.head_sha.clone();
                                     rec.active_dkey = dkey;
+                                    rec.active_unknown_ticks = 0;
                                     rec.next_action = format!("fix queued ({queued_key})");
                                     acted_now = true;
                                     let _ = self.db.hub_record_event(
@@ -1479,17 +1526,18 @@ impl Hub<'_> {
                                 }
                                 Err(e)
                                     if is_ambiguous_queue_error(&e)
-                                        || is_conflict_queue_error(&e) =>
+                                        || is_idempotency_conflict_error(&e) =>
                                 {
-                                    // The worker may already have created `task_key` (timeout /
-                                    // transport drop after POST, or 409 on existing key). Keep the
-                                    // fix lock on `task_key` without burning a try or sending back;
-                                    // the next tick checks worker `/status` to adopt or retry with
-                                    // the exact same key and idempotency key.
+                                    // The worker may already have created `task_key` (transport /
+                                    // timeout drop after POST, or real idempotency conflict). Hold
+                                    // a bounded lock on `task_key` without immediately burning a
+                                    // try; subsequent ticks adopt it if worker `/status` lists it
+                                    // or release and count a try once bounded retries expire.
                                     rec.active_task_key = task_key.clone();
                                     rec.active_worker = worker.name.clone();
                                     rec.active_head_sha = pr.head_sha.clone();
                                     rec.active_dkey = dkey;
+                                    rec.active_unknown_ticks = 0;
                                     rec.next_action =
                                         format!("fix pending confirmation ({task_key})");
                                     acted_now = true;
@@ -1983,13 +2031,25 @@ impl Hub<'_> {
     }
 }
 
-fn is_conflict_queue_error(err: &anyhow::Error) -> bool {
+/// True ONLY for a real worker idempotency conflict (`CreateError::Conflict`
+/// from `intake::conflict_err`), never for role refusal (`409: this atr runs
+/// no tasks`) or arbitrary 4xx/5xx errors whose body happens to mention
+/// "conflict" or "idempotency".
+fn is_idempotency_conflict_error(err: &anyhow::Error) -> bool {
     let low = format!("{err:#}").to_ascii_lowercase();
-    low.contains("(409)") || low.contains("idempotency") || low.contains("conflict")
+    let is_409_or_local =
+        low.contains("rejected task (409):") || low.contains("local task create failed:");
+    is_409_or_local && low.contains("idempotency key reused with a different request")
 }
 
+/// True only for transport/timeout/decode failures where the worker may have
+/// created the task without returning an HTTP response. Any explicit HTTP
+/// rejection (`rejected task (NNN):`) is definite, never ambiguous.
 fn is_ambiguous_queue_error(err: &anyhow::Error) -> bool {
     let low = format!("{err:#}").to_ascii_lowercase();
+    if low.contains("rejected task (") {
+        return false;
+    }
     low.contains("is not reachable")
         || low.contains("timed out")
         || low.contains("timeout")

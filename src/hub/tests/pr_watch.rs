@@ -1507,7 +1507,7 @@ fn empty_or_missing_tasks_array_keeps_active_fix_lock() {
     );
     assert!(pr_watch::has_active_fix(&db, REPO, 95));
 
-    // Missing `tasks` field in worker status -> lock must also stay held.
+    // Missing `tasks` field in worker status (2nd Unknown tick) -> still held.
     status
         .status
         .lock()
@@ -1520,9 +1520,76 @@ fn empty_or_missing_tasks_array_keeps_active_fix_lock() {
     assert_eq!(
         act.queued().len(),
         1,
-        "missing tasks field must not clear fix lock"
+        "missing tasks field must not clear fix lock on transient poll"
     );
     assert!(pr_watch::has_active_fix(&db, REPO, 95));
+
+    // 3rd consecutive Unknown poll reaches MAX_UNKNOWN_FLIGHT_TICKS -> lock is
+    // released so hub intake is never blocked forever and try 2 can proceed.
+    act.set_now("2026-12-15T12:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(
+        act.queued().len(),
+        2,
+        "bounded unknown status must release lock and allow progress"
+    );
+}
+
+#[test]
+fn unconfirmed_timeout_with_empty_tasks_expires_lock_counts_tries_and_sends_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default(); // empty `tasks: []` (e.g. brand-new worker)
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    *act.queue_err.lock().unwrap() =
+        Some("worker host-a is not reachable at http://127.0.0.1:9/worker/task: timed out".into());
+    let mut pr = base_pr(94, "dead1234beef5678", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr);
+
+    // Tick 1: timeout holds unconfirmed lock (tries_used = 0).
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(pr_watch::has_active_fix(&db, REPO, 94));
+    assert_eq!(pr_watch::load_record(&db, REPO, 94).unwrap().tries_used, 0);
+
+    // Ticks 2 & 3: worker returns empty `tasks: []` (Unknown ticks 1 & 2) -> lock held.
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(pr_watch::has_active_fix(&db, REPO, 94));
+    act.set_now("2026-12-15T12:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(pr_watch::has_active_fix(&db, REPO, 94));
+
+    // Tick 4 (3rd Unknown tick): expires unconfirmed lock, counts try 1, retries
+    // try 2 which times out again and holds lock for try 2.
+    act.set_now("2026-12-15T12:15:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec = pr_watch::load_record(&db, REPO, 94).unwrap();
+    assert_eq!(rec.tries_used, 1);
+    assert!(!rec.sent_back);
+    assert!(pr_watch::has_active_fix(&db, REPO, 94));
+
+    // Three more Unknown ticks on try 2 -> expires lock, counts try 2 == cap,
+    // sends PR back to owner, and releases `has_active_fix` so hub intake is
+    // no longer blocked!
+    for mins in [20, 25, 30] {
+        act.set_now(&format!("2026-12-15T12:{mins:02}:00Z"));
+        run_tick(&cfg, &db, &gh, &status, &act);
+    }
+    let rec_end = pr_watch::load_record(&db, REPO, 94).unwrap();
+    assert_eq!(rec_end.tries_used, 2);
+    assert!(
+        rec_end.sent_back,
+        "must send back at cap after bounded unknowns"
+    );
+    assert!(
+        !pr_watch::has_active_fix(&db, REPO, 94),
+        "fix lock must be cleared so hub intake is never blocked forever"
+    );
+    assert_eq!(act.notices().len(), 1);
 }
 
 #[test]
@@ -1709,8 +1776,10 @@ fn conflict_409_adopts_existing_task_instead_of_sending_back() {
     let status = MockPrStatus::default();
     let act = MockPrActions::at("2026-12-15T12:00:00Z");
 
-    *act.queue_err.lock().unwrap() =
-        Some("worker host-a rejected task (409): idempotency conflict".into());
+    *act.queue_err.lock().unwrap() = Some(
+        "worker host-a rejected task (409): idempotency key reused with a different request (same key requires the same body, workspace, output, and files)"
+            .into(),
+    );
     let mut pr = base_pr(99, "1234abcd5678ef90", "2026-12-15T11:55:00Z");
     pr.mergeable = "CONFLICTING".into();
     gh.set_pr(REPO, pr);
@@ -1722,4 +1791,59 @@ fn conflict_409_adopts_existing_task_instead_of_sending_back() {
     assert!(!rec.sent_back);
     assert!(pr_watch::has_active_fix(&db, REPO, 99));
     assert!(act.notices().is_empty());
+}
+
+#[test]
+fn role_refusal_409_and_definite_errors_with_conflict_text_count_tries_and_send_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // 409 role refusal (`this atr runs no tasks`) must NOT hold an active lock;
+    // it must count toward tries_used and send back at the cap.
+    *act.queue_err.lock().unwrap() =
+        Some("worker host-a rejected task (409): this atr runs no tasks".into());
+    let mut pr1 = base_pr(104, "aaaa1111bbbb2222", "2026-12-15T11:55:00Z");
+    pr1.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr1);
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let r1 = pr_watch::load_record(&db, REPO, 104).unwrap();
+    assert_eq!(r1.tries_used, 1);
+    assert!(!pr_watch::has_active_fix(&db, REPO, 104));
+    assert!(!r1.sent_back);
+
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let r2 = pr_watch::load_record(&db, REPO, 104).unwrap();
+    assert_eq!(r2.tries_used, 2);
+    assert!(!pr_watch::has_active_fix(&db, REPO, 104));
+    assert!(r2.sent_back);
+    assert_eq!(act.notices().len(), 1);
+
+    // A definite 400 whose body happens to contain "conflict" or "idempotency"
+    // must also take the queue-failure path, never the hold-lock path.
+    *act.queue_err.lock().unwrap() =
+        Some("worker host-a rejected task (400): branch conflict or bad idempotency_key".into());
+    let mut pr2 = base_pr(105, "cccc3333dddd4444", "2026-12-15T12:05:00Z");
+    pr2.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr2);
+
+    act.set_now("2026-12-15T12:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let r3 = pr_watch::load_record(&db, REPO, 105).unwrap();
+    assert_eq!(r3.tries_used, 1);
+    assert!(!pr_watch::has_active_fix(&db, REPO, 105));
+    assert!(!r3.sent_back);
+
+    act.set_now("2026-12-15T12:15:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let r4 = pr_watch::load_record(&db, REPO, 105).unwrap();
+    assert_eq!(r4.tries_used, 2);
+    assert!(!pr_watch::has_active_fix(&db, REPO, 105));
+    assert!(r4.sent_back);
+    assert_eq!(act.notices().len(), 2);
 }
