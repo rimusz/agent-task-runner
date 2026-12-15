@@ -310,6 +310,14 @@ pub(super) async fn run_claimed_with_proof_timings(
             refuse_pr_code_target(&shared, &cfg, &key, &task, &resolved.branch, &why, true)?;
             return Ok(());
         }
+        if !crate::target_branch::is_valid_ref(&resolved.branch) {
+            let why = format!(
+                "pull request #{pr_num} head branch `{}` is not a valid git branch name; not opening a duplicate pull request",
+                resolved.branch
+            );
+            refuse_pr_code_target(&shared, &cfg, &key, &task, &resolved.branch, &why, true)?;
+            return Ok(());
+        }
         target = Some(resolved);
     }
     let mut branch_tip: Option<String> = None;
@@ -2100,6 +2108,19 @@ pub(super) async fn run_claimed_with_proof_timings(
                 &task,
             );
             notify_held_dependents(&shared, &cfg, &key, task.shadow);
+            crate::output::maybe_post_code_pr_comment(
+                &shared,
+                &cfg,
+                &key,
+                &crate::output::CodeEnding::NotDelivered {
+                    branch: target
+                        .as_ref()
+                        .map(|t| t.branch.clone())
+                        .unwrap_or_default(),
+                    reason: "run was cancelled".into(),
+                    model_text: crate::output::last_text(&shared, &key),
+                },
+            );
         }
         "needs_attention" => {
             shared.db.unconsume_run(run_id)?;
@@ -2212,6 +2233,24 @@ pub(super) async fn run_claimed_with_proof_timings(
                     &task,
                 );
                 notify_held_dependents(&shared, &cfg, &key, task.shadow);
+                let why = if result.snippet.trim().is_empty() {
+                    format!("run ended with {}", result.outcome)
+                } else {
+                    result.snippet.clone()
+                };
+                crate::output::maybe_post_code_pr_comment(
+                    &shared,
+                    &cfg,
+                    &key,
+                    &crate::output::CodeEnding::NotDelivered {
+                        branch: target
+                            .as_ref()
+                            .map(|t| t.branch.clone())
+                            .unwrap_or_default(),
+                        reason: why,
+                        model_text: crate::output::last_text(&shared, &key),
+                    },
+                );
             }
         }
     }

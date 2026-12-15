@@ -498,11 +498,19 @@ git push -q origin {}
             "remote PR branch must keep the concurrent commit and never be force-pushed"
         );
         assert!(!h.fake_dir.join("gh-writes.log").exists());
-        // Worktree must not be left stuck mid-rebase.
+        // Worktree must not be left stuck mid-rebase (check the real linked
+        // worktree git dir, since `.git` in a linked worktree is a file).
         let wt = PathBuf::from(t.worktree.as_deref().expect("worktree kept"));
+        let git_dir = PathBuf::from(git(&wt, &["rev-parse", "--git-dir"]));
+        let git_dir = if git_dir.is_absolute() {
+            git_dir
+        } else {
+            wt.join(git_dir)
+        };
         assert!(
-            !wt.join(".git/rebase-merge").exists() && !wt.join(".git/rebase-apply").exists(),
-            "rebase must be aborted cleanly"
+            !git_dir.join("rebase-merge").exists() && !git_dir.join("rebase-apply").exists(),
+            "rebase must be aborted cleanly in {}",
+            git_dir.display()
         );
         let comment = comments_log(&h);
         assert_eq!(

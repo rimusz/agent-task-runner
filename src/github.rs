@@ -286,7 +286,8 @@ async fn poll_repo(
             };
             let output_kind = intake_output_kind(cfg, &labels, lane);
             let pr_target = pr_target_for_issue(github, &issue, output_kind, lane);
-            let existed = shared.db.get_task(&key)?.is_some();
+            let existing = shared.db.get_task(&key)?;
+            let existed = existing.is_some();
             if !existed {
                 let mut body = format!(
                     "# {}\n\n{}\n\nSource: GitHub {github}#{}",
@@ -334,11 +335,19 @@ async fn poll_repo(
                     }
                     return Err(e);
                 }
-            } else if let Some(t) = pr_target.as_ref() {
-                // Backfill the PR target for an existing task that was created
-                // before #512 (or without one), so a follow-up still targets
-                // the PR's head branch instead of opening a duplicate PR.
-                if crate::target_branch::get(&shared.db, &key).is_none() {
+            } else if let (Some(existing_task), Some(t)) = (existing.as_ref(), pr_target.as_ref()) {
+                // Backfill the PR target only for an unstarted `pr`/`branch`
+                // task created before #512 (never overwriting a `reply` task or
+                // a task that already has its own worktree).
+                if matches!(existing_task.output_kind.as_str(), "pr" | "branch")
+                    && existing_task
+                        .worktree
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                    && crate::target_branch::get(&shared.db, &key).is_none()
+                {
                     let _ = crate::target_branch::set(&shared.db, &key, t);
                 }
             }

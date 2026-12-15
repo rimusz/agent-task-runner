@@ -59,16 +59,11 @@ impl Target {
 
     /// Build a target for an existing pull request (#512). `base` is always
     /// empty so atr updates the existing pull request in place and never opens
-    /// a duplicate one.
+    /// a duplicate one. GitHub's `headRefName` is kept verbatim (never stripping
+    /// a literal `origin/` prefix).
     pub fn for_pr(number: i64, head_branch: &str, pr_url: &str, cross_repo: bool) -> Self {
-        let trimmed = head_branch.trim();
-        let branch = if cross_repo || trimmed.is_empty() {
-            trimmed.to_string()
-        } else {
-            check_name(trimmed).unwrap_or_else(|_| trimmed.to_string())
-        };
         Self {
-            branch,
+            branch: head_branch.trim().to_string(),
             base: String::new(),
             pr_number: Some(number),
             pr_url: pr_url.trim().to_string(),
@@ -114,6 +109,19 @@ pub fn set(db: &Db, key: &str, target: &Target) -> Result<()> {
     db.meta_set(&meta_key(key), &serde_json::to_string(target)?)
 }
 
+/// True when `name` is a valid git branch ref name verbatim (without stripping
+/// `origin/` or `refs/heads/`).
+pub fn is_valid_ref(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('-') {
+        return false;
+    }
+    crate::util::git_command()
+        .args(["check-ref-format", &format!("refs/heads/{name}")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// A branch name git accepts. Trimmed; `refs/heads/` and `origin/` in front
 /// are dropped, since both name the same branch on the remote.
 pub fn check_name(name: &str) -> Result<String> {
@@ -126,11 +134,7 @@ pub fn check_name(name: &str) -> Result<String> {
     if name.starts_with('-') {
         bail!("`{name}` is not a branch name");
     }
-    let ok = crate::util::git_command()
-        .args(["check-ref-format", &format!("refs/heads/{name}")])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
+    if !is_valid_ref(name) {
         bail!("`{name}` is not a valid branch name");
     }
     Ok(name.to_string())
@@ -573,7 +577,7 @@ mod tests {
 
         let pr = Target::for_pr(
             42,
-            "origin/feature/x",
+            "feature/x",
             "https://github.com/example/repo/pull/42",
             false,
         );
@@ -583,6 +587,17 @@ mod tests {
         assert_eq!(pr.pr_number, Some(42));
         set(&db, "pr42", &pr).unwrap();
         assert_eq!(get(&db, "pr42"), Some(pr));
+
+        // A literal `origin/release` headRefName from GitHub is kept verbatim.
+        let lit = Target::for_pr(
+            44,
+            "origin/release",
+            "https://github.com/example/repo/pull/44",
+            false,
+        );
+        assert_eq!(lit.branch, "origin/release");
+        assert!(is_valid_ref(&lit.branch));
+        assert!(!is_valid_ref("bad..name"));
 
         // A fork PR with no local branch name is still returned by `get`.
         let fork = Target::for_pr(43, "", "https://github.com/example/repo/pull/43", true);

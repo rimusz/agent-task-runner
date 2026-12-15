@@ -1459,6 +1459,11 @@ pub(crate) fn push_target_branch(
             "pull request has no target head branch; not opening a duplicate pull request"
         );
     }
+    if !crate::target_branch::is_valid_ref(branch) {
+        anyhow::bail!(
+            "pull request head branch `{branch}` is not a valid git branch name; not opening a duplicate pull request"
+        );
+    }
     if crate::worktree::current_branch(wt).as_deref() == Some(branch) && nothing_to_push(wt) {
         tracing::info!(task = %task.key, branch, "nothing to push");
         return Ok(());
@@ -1491,9 +1496,13 @@ pub(crate) fn push_target_branch(
     if moved {
         let rt = remote_tip.as_deref().unwrap();
         let start = crate::worktree::proof_start(wt, &task.key);
-        let can_rebase = start
-            .as_deref()
-            .is_some_and(|s| crate::worktree::is_merged_into(wt, s, rt));
+        // Require `start` to be an ancestor of BOTH the new remote tip and
+        // local HEAD, so we only replay commits built on top of `start` onto a
+        // fast-forwarded remote tip (never replaying an unrelated history).
+        let can_rebase = start.as_deref().is_some_and(|s| {
+            crate::worktree::is_merged_into(wt, s, rt)
+                && crate::worktree::is_merged_into(wt, s, "HEAD")
+        });
         if !can_rebase {
             tracing::warn!(task = %task.key, branch, "remote branch diverged while task ran; not force-pushing");
             anyhow::bail!("branch `{branch}` diverged while the task ran; not force-pushing");
@@ -1531,10 +1540,13 @@ pub(crate) fn push_target_branch(
                 );
             }
             _ => {
-                let _ = crate::util::git_capture()
-                    .args(["rebase", "--abort"])
-                    .current_dir(wt)
-                    .output();
+                let mut abort = crate::util::git_capture();
+                abort.args(["rebase", "--abort"]).current_dir(wt);
+                if let Err(e) =
+                    crate::util::output_with_timeout(&mut abort, std::time::Duration::from_secs(15))
+                {
+                    tracing::warn!(task = %task.key, branch, "git rebase --abort failed: {e:#}");
+                }
                 tracing::warn!(
                     task = %task.key,
                     branch,
