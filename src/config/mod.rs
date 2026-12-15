@@ -22,13 +22,14 @@ use defaults::{
     default_gc_pool_idle_days, default_gc_runs, default_gc_shadow, default_gc_warn_size_gb,
     default_gc_worktree, default_gh, default_gh_coding_labels, default_gh_coding_output,
     default_gh_label, default_handoff_bytes, default_headline_min_input, default_heartbeat,
-    default_host_build_jobs_load, default_host_cooldown, default_host_dir,
-    default_host_external_ttl, default_host_load, default_host_mem, default_host_pressure,
-    default_host_settle, default_host_verify_wait, default_kill_grace, default_lessons_bytes,
-    default_lessons_entries, default_lessons_ttl, default_listen, default_log_bytes,
-    default_log_keep, default_max_prompt_bytes, default_mcp_token_env, default_mcp_token_file,
-    default_memory_inject_chars, default_memory_log_days, default_no_shell_extra_retries,
-    default_parallel, default_permission_mode_flag, default_planner_chars, default_planner_mode,
+    default_host_adaptive_avail_pct, default_host_adaptive_load, default_host_build_jobs_load,
+    default_host_cooldown, default_host_dir, default_host_external_ttl, default_host_load,
+    default_host_mem, default_host_pressure, default_host_settle, default_host_verify_wait,
+    default_kill_grace, default_lessons_bytes, default_lessons_entries, default_lessons_ttl,
+    default_listen, default_log_bytes, default_log_keep, default_max_prompt_bytes,
+    default_mcp_token_env, default_mcp_token_file, default_memory_inject_chars,
+    default_memory_log_days, default_no_shell_extra_retries, default_parallel,
+    default_permission_mode_flag, default_planner_chars, default_planner_mode,
     default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
     default_protect_skip_label, default_quota_threshold, default_quota_unit,
     default_reported_interval, default_reported_timeout, default_retry_attempts,
@@ -653,8 +654,9 @@ pub struct WorktreeConfig {
     /// How long a finished task may hold a pool slot with undelivered work
     /// before atr releases it like `atr slots release`. `None` = never.
     pub held_slot_release_after: Option<Duration>,
-    /// How long a TUI or Telegram assistant session may sit idle holding a
-    /// pool slot with undelivered work before atr releases it the same way.
+    /// How long a TUI or chat assistant session (Telegram or Slack) may sit
+    /// idle holding a pool slot with undelivered work before atr releases it
+    /// the same way.
     /// `None` (the default) = never.
     pub held_slot_idle_release: Option<Duration>,
 }
@@ -922,7 +924,8 @@ pub struct HostConfig {
     /// Available-RAM floor for a testing start. `0` uses [`Self::min_memory_mb`].
     pub min_testing_memory_mb: u64,
     pub max_memory_pressure: MemoryPressureCap,
-    /// `kern.memorystatus_level` (or Linux MemAvailable/MemTotal) floor. `0` ignores it.
+    /// Available memory floor as a percent of the installed RAM (the same
+    /// available figure as `min_memory_mb`). `0` ignores it.
     pub min_memory_free_pct: u8,
     /// Swap used, MiB. `0` ignores swap.
     pub max_swap_used_mb: u64,
@@ -938,8 +941,19 @@ pub struct HostConfig {
     pub max_coding: u32,
     /// Concurrent light research tasks. `0` does not cap. Does not count toward `max_total`.
     pub max_research: u32,
-    /// Concurrent heavy runs (atr coding runs + live external markers). `0` does not cap.
+    /// Concurrent heavy runs (atr coding runs, proof lanes that boot a
+    /// simulator or emulator, and live external markers). `0` does not cap.
     pub max_heavy: u32,
+    /// Opt-in load/memory-aware admission (#508). Off = fixed caps only.
+    pub adaptive: bool,
+    /// Testing + coding cap while the host is idle enough. Only above
+    /// `max_total`; `0` (or not above it) leaves adaptive admission off.
+    pub max_total_adaptive: u32,
+    /// Load per core under which the adaptive room is open.
+    pub adaptive_max_load: f64,
+    /// Available memory percent (of installed RAM) at or above which the
+    /// adaptive room is open. `0` ignores it.
+    pub adaptive_min_available_pct: u8,
     /// External heavy-job marker directory. Empty = off.
     pub external_jobs_dir: PathBuf,
     /// How long a marker without a readable pid still counts.
@@ -972,6 +986,10 @@ impl Default for HostConfig {
             max_coding: 0,
             max_research: 0,
             max_heavy: 0,
+            adaptive: false,
+            max_total_adaptive: 0,
+            adaptive_max_load: default_host_adaptive_load(),
+            adaptive_min_available_pct: default_host_adaptive_avail_pct(),
             external_jobs_dir: PathBuf::new(),
             external_job_ttl: Duration::from_secs(6 * 3600),
             build_jobs: 0,

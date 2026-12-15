@@ -2486,8 +2486,44 @@ fn host_slots_check(
     total_memory_mb: Option<u64>,
 ) {
     let caps = crate::slots::Caps::of(&cfg.host);
+    let h = &cfg.host;
+    if h.adaptive && !crate::host::adaptive_on(h) {
+        // On, but with nothing to raise: say so rather than look active.
+        push(
+            checks,
+            "host slots",
+            Status::Warn,
+            format!(
+                "{}; [host] adaptive is on but does nothing: it needs max_total > 0 and max_total_adaptive above it (now {} and {})",
+                if caps.none_set() { "no caps set".to_string() } else { caps.summary() },
+                h.max_total,
+                h.max_total_adaptive
+            ),
+            Some("atr config set host.max_total_adaptive <n> (above host.max_total), or turn host.adaptive off".into()),
+        );
+        return;
+    }
     if !caps.none_set() {
-        push(checks, "host slots", Status::Ok, caps.summary(), None);
+        let mut detail = caps.summary();
+        if crate::host::adaptive_on(h) {
+            let mut when = Vec::new();
+            if h.adaptive_max_load > 0.0 {
+                when.push(format!("load < {:.2}/core", h.adaptive_max_load));
+            }
+            if h.adaptive_min_available_pct > 0 {
+                when.push(format!(
+                    ">= {}% memory available",
+                    h.adaptive_min_available_pct
+                ));
+            }
+            when.push("memory pressure not warn/critical".into());
+            detail.push_str(&format!(
+                "; adaptive total up to {} while {}",
+                h.max_total_adaptive,
+                when.join(" and ")
+            ));
+        }
+        push(checks, "host slots", Status::Ok, detail, None);
         return;
     }
     let hub_runs_tasks_here = cfg.hub.enabled && cfg.workers.iter().any(|w| w.enabled && w.local);
@@ -4960,6 +4996,32 @@ window = "00:00-00:01"
         ] {
             assert!(hint.contains(key), "{hint}");
         }
+        // #508: adaptive on names its ceiling and thresholds; on but with
+        // nothing to raise is a warning.
+        let mut adaptive = hub_cfg("");
+        adaptive.host.max_total = 3;
+        adaptive.host.adaptive = true;
+        adaptive.host.max_total_adaptive = 6;
+        let c = line(&adaptive);
+        assert_eq!(c.status, Status::Ok);
+        assert!(
+            c.detail.ends_with(
+                "; adaptive total up to 6 while load < 0.50/core and >= 30% memory available and memory pressure not warn/critical"
+            ),
+            "{}",
+            c.detail
+        );
+        adaptive.host.adaptive_max_load = 0.0;
+        let c = line(&adaptive);
+        assert!(!c.detail.contains("load <"), "{}", c.detail);
+        adaptive.host.max_total_adaptive = 3;
+        let c = line(&adaptive);
+        assert_eq!(c.status, Status::Warn);
+        assert!(
+            c.detail.contains("adaptive is on but does nothing"),
+            "{}",
+            c.detail
+        );
         // Caps set: ok on both, and the line names each cap.
         let mut capped = hub_cfg("");
         capped.host.max_testing = 1;

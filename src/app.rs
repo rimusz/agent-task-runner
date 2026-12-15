@@ -929,6 +929,8 @@ impl Shared {
             .get("waiting")
             .and_then(|w| w.as_str())
             .map(str::to_string);
+        let caps = crate::compute::caps_from_status(&cfg.host, &host);
+        let last_start = *crate::util::lock_or_recover(&self.last_host_start);
         let cutoff = opts.since.map(|d| {
             Timestamp::now()
                 - SignedDuration::try_from(d).unwrap_or(SignedDuration::from_hours(24 * 30))
@@ -1086,6 +1088,8 @@ impl Shared {
                     host_wait.as_deref(),
                     &slot_holders,
                     external_heavy,
+                    &caps,
+                    last_start,
                 ) {
                     why = reason;
                 }
@@ -1840,6 +1844,8 @@ pub fn print_tasks(
     }
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
+    // Sampled once for the whole list, on the first queued task.
+    let mut view: Option<QueuedWaitView> = None;
     for t in shared.db.list_tasks()? {
         if let Some(f) = repo {
             if !cfg.task_matches_repo(&t, f) {
@@ -1857,7 +1863,13 @@ pub fn print_tasks(
             if t.shadow { "shadow" } else { "-" },
             tz.format_str(&t.updated)
         );
-        if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+        let wait = (t.status == "queued")
+            .then(|| {
+                let view = view.get_or_insert_with(|| QueuedWaitView::take(shared, &cfg));
+                task_slot_wait_in(shared, &cfg, &t, view)
+            })
+            .flatten();
+        if let Some(wait) = wait {
             println!("wait\t{}\t{wait}", t.key);
         }
         if verbose {
@@ -1872,27 +1884,89 @@ pub fn print_tasks(
     Ok(())
 }
 
-/// Why a queued task has not started, when that is a slot: a full `[host]`
-/// slot cap (#249: `waiting for a testing slot: 1 of 1 in use by <task>`) or
-/// a held worktree pool slot (#212). In the dispatcher's order; a task that
-/// is still waiting on `after:` or a retry is not at the slot check yet.
+/// What a queued task's wait reason is read against, taken once per listing:
+/// the host gate, the slot holders, external heavy jobs, the caps that apply
+/// now (the `[host] adaptive` total) and the last host start (#508 review).
+/// The same inputs `atr status` and the dashboard pass to
+/// [`crate::compute::queued_wait_reason`].
+struct QueuedWaitView {
+    inflight: HashMap<String, InFlight>,
+    host_wait: Option<String>,
+    holders: crate::slots::SlotHolders,
+    external_heavy: u32,
+    caps: crate::config::HostConfig,
+    last_start: Option<std::time::Instant>,
+}
+
+impl QueuedWaitView {
+    fn take(shared: &Shared, cfg: &Config) -> Self {
+        let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+        let tripped_at = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
+        let (host, holders, external_heavy) =
+            crate::compute::host_status(crate::compute::HostStatusIn {
+                cfg,
+                db: &shared.db,
+                inflight_keys: inflight.keys().map(String::as_str).collect(),
+                tripped_at,
+                disk_path: &cfg.worktree_root,
+            });
+        let host_wait = host
+            .get("waiting")
+            .and_then(|w| w.as_str())
+            .map(str::to_string);
+        let caps = crate::compute::caps_from_status(&cfg.host, &host);
+        let last_start = *crate::util::lock_or_recover(&shared.last_host_start);
+        Self {
+            inflight,
+            host_wait,
+            holders,
+            external_heavy,
+            caps,
+            last_start,
+        }
+    }
+}
+
+/// Why a queued task has not started, when that is the host or a slot: the
+/// host gate, a full `[host]` slot cap (#249: `waiting for a testing slot: 1
+/// of 1 in use by <task>`), the adaptive settle gap, the heavy-run cap
+/// (device boots count, #508) or a held worktree pool slot (#212). In the
+/// dispatcher's order, through the same [`crate::compute::queued_wait_reason`]
+/// as `atr status` and the dashboard; a task that is still waiting on
+/// `after:` or a retry is not at the slot check yet.
 fn task_slot_wait(shared: &Shared, cfg: &Config, t: &crate::db::Task) -> Option<String> {
     if t.status != "queued" {
         return None;
     }
-    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    task_slot_wait_in(shared, cfg, t, &QueuedWaitView::take(shared, cfg))
+}
+
+fn task_slot_wait_in(
+    shared: &Shared,
+    cfg: &Config,
+    t: &crate::db::Task,
+    view: &QueuedWaitView,
+) -> Option<String> {
+    if t.status != "queued" {
+        return None;
+    }
     if status::waiting_why(t).is_empty() {
-        let holders =
-            crate::slots::view_holders(cfg, &shared.db, inflight.keys().map(String::as_str));
-        let slot = crate::slots::classify(cfg, t);
-        if let Some(wait) = crate::slots::slot_wait(&cfg.host, slot, &holders) {
-            return Some(wait.reason());
+        if let Some(why) = crate::compute::queued_wait_reason(
+            cfg,
+            t,
+            view.host_wait.as_deref(),
+            &view.holders,
+            view.external_heavy,
+            &view.caps,
+            view.last_start,
+        ) {
+            return Some(why);
         }
     }
     crate::scheduler::slot_wait_reason(
         cfg,
         &shared.db,
-        &inflight,
+        &view.inflight,
         t,
         &crate::clock::Clock::system(),
     )
@@ -2774,6 +2848,59 @@ cli = "/bin/true"
         let raw: crate::config::RawConfig = toml::from_str(&cfg).unwrap();
         let parsed = crate::config::Config::from_raw(raw).unwrap();
         Shared::from_config(dir.path().join("c.toml"), parsed).unwrap()
+    }
+
+    /// #508 review: `atr tasks` reads a queued task's wait through the same
+    /// `queued_wait_reason` as `atr status`, so it names the adaptive settle
+    /// gap and the heavy-run cap (device lanes count), not just the total.
+    #[test]
+    fn task_wait_names_the_settle_gap_and_the_heavy_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        let mut cfg = crate::util::read_or_recover(&shared.config).clone();
+        cfg.host.max_total = 1;
+        cfg.host.adaptive = true;
+        cfg.host.max_total_adaptive = 4;
+        let t = shared
+            .db
+            .upsert_task_spec("code-2", "/repo", None, Some("git"), Some("pr"), None, None)
+            .unwrap();
+        assert_eq!(t.status, "queued");
+        let mut caps = cfg.host.clone();
+        caps.max_total = 4;
+        let mut view = QueuedWaitView {
+            inflight: HashMap::new(),
+            host_wait: None,
+            holders: crate::slots::SlotHolders {
+                coding: vec!["code-1".into()],
+                ..Default::default()
+            },
+            external_heavy: 0,
+            caps,
+            last_start: Some(std::time::Instant::now()),
+        };
+        let why = task_slot_wait_in(&shared, &cfg, &t, &view).unwrap();
+        assert!(
+            why.starts_with("waiting: adaptive start above max_total 1: settle"),
+            "{why}"
+        );
+        // Past the settle gap, a device lane fills the heavy cap.
+        view.last_start = None;
+        assert_eq!(task_slot_wait_in(&shared, &cfg, &t, &view), None);
+        cfg.host.max_heavy = 1;
+        view.holders = crate::slots::SlotHolders {
+            testing: vec!["app-7-ios".into()],
+            device: vec!["app-7-ios".into()],
+            ..Default::default()
+        };
+        let why = task_slot_wait_in(&shared, &cfg, &t, &view).unwrap();
+        assert!(why.contains("heavy runs full (1/1"), "{why}");
+        // The host gate comes first, as in `atr status`.
+        view.host_wait = Some("CPU load high".into());
+        assert_eq!(
+            task_slot_wait_in(&shared, &cfg, &t, &view).as_deref(),
+            Some("waiting: CPU load high")
+        );
     }
 
     #[test]

@@ -309,6 +309,11 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
         st.held_version.clear();
         st.held_reason.clear();
     }
+    // A failed try at a version this atr now runs (or is past) is over: its
+    // back-off must not hold the next release (#508).
+    if st.last.as_ref().is_some_and(|o| failure_is_over(o, i.own)) {
+        st.backoff_until.clear();
+    }
     match version_skew(i.own, &link.hub_version) {
         None => {
             st.busy_tries = 0;
@@ -978,6 +983,33 @@ pub fn wait_health(listen: &str, version: &str, limit: Duration) -> Result<Strin
 
 // ------------------------------------------------- status and doctor
 
+/// A failed upgrade that no longer matters (#508): this atr already runs
+/// that version or a later one (upgraded by hand, or a later try worked).
+fn failure_is_over(o: &Outcome, own: &str) -> bool {
+    o.kind == "failed"
+        && !o.version.is_empty()
+        && (release(own) == release(&o.version)
+            || version_skew(own, &o.version) == Some(Skew::Ahead))
+}
+
+/// The stored outcome as `atr status` and doctor show it: a failure this
+/// atr is already past is history, not news.
+fn shown_last<'a>(st: &'a State, own: &str) -> Option<&'a Outcome> {
+    st.last.as_ref().filter(|o| !failure_is_over(o, own))
+}
+
+/// The stored state note as `atr status` and doctor show it. The note the
+/// last tick wrote can still name a failure that is over until the next
+/// tick (the back-off wait); that one is not repeated.
+fn shown_note<'a>(st: &'a State, own: &str) -> &'a str {
+    let stale_fail = st.last.as_ref().is_some_and(|o| failure_is_over(o, own));
+    if stale_fail && st.note.contains("the last upgrade failed") {
+        "waiting for the next check"
+    } else {
+        st.note.as_str()
+    }
+}
+
 /// `/status` `follow_hub`: `null` while following is off and nothing was
 /// ever recorded.
 pub fn status_json(cfg: &Config, db: &Db) -> Value {
@@ -985,15 +1017,22 @@ pub fn status_json(cfg: &Config, db: &Db) -> Value {
     if !cfg.upgrade.follow_hub && st == State::default() {
         return Value::Null;
     }
+    status_json_of(cfg.upgrade.follow_hub, &st, crate::VERSION)
+}
+
+fn status_json_of(enabled: bool, st: &State, own: &str) -> Value {
+    let last = shown_last(st, own);
+    // A back-off from a failure that is over is not a wait either.
+    let stale_fail = st.last.as_ref().is_some_and(|o| failure_is_over(o, own));
     json!({
-        "enabled": cfg.upgrade.follow_hub,
-        "state": st.note,
+        "enabled": enabled,
+        "state": shown_note(st, own),
         "asking": st.ask,
         "running": st.running,
-        "backoff_until": st.backoff_until,
+        "backoff_until": if stale_fail { "" } else { st.backoff_until.as_str() },
         "held_version": st.held_version,
         "held_reason": st.held_reason,
-        "last": st.last,
+        "last": last,
     })
 }
 
@@ -1029,6 +1068,15 @@ pub fn doctor_line(
     db: &Db,
     now: Timestamp,
 ) -> Option<(bool, String, Option<String>)> {
+    doctor_line_of(cfg, db, now, crate::VERSION)
+}
+
+fn doctor_line_of(
+    cfg: &Config,
+    db: &Db,
+    now: Timestamp,
+    own: &str,
+) -> Option<(bool, String, Option<String>)> {
     let st = load(db);
     if !cfg.upgrade.follow_hub && st == State::default() {
         return None;
@@ -1046,7 +1094,7 @@ pub fn doctor_line(
             Some("set [hub_report] hub_url and worker, or turn [upgrade] follow_hub off".into()),
         ));
     }
-    if let Some(o) = st.last.as_ref().filter(|o| o.kind == "failed") {
+    if let Some(o) = shown_last(&st, own).filter(|o| o.kind == "failed") {
         if after(&st.backoff_until, now) {
             return Some((
                 false,
@@ -1058,11 +1106,7 @@ pub fn doctor_line(
             ));
         }
     }
-    if held_now(
-        &st,
-        crate::hub_report::delivery(cfg, db).as_ref(),
-        crate::VERSION,
-    ) {
+    if held_now(&st, crate::hub_report::delivery(cfg, db).as_ref(), own) {
         return Some((
             false,
             format!("{} held: {}", st.held_version, st.held_reason),
@@ -1072,10 +1116,9 @@ pub fn doctor_line(
             )),
         ));
     }
-    let note = if st.note.is_empty() {
-        "on; no check yet".to_string()
-    } else {
-        st.note.clone()
+    let note = match shown_note(&st, own) {
+        "" => "on; no check yet".to_string(),
+        n => n.to_string(),
     };
     Some((true, note, None))
 }
