@@ -604,13 +604,41 @@ fn check_opencode_cli(cli: &Path, wanted_providers: &[&str]) -> LoginState {
 
 /// Classify `cursor-agent status` output (used on Linux where there is no
 /// macOS login keychain).
+///
+/// Only explicit logged-out phrases map to [`LoginState::LoggedOut`]; any
+/// unrecognized non-zero error, timeout, or keychain lock maps to
+/// [`LoginState::Unknown`] so transient failures never page a false logout.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn classify_cursor_status_output(text: &str, success: bool) -> LoginState {
-    match crate::detect::parse_auth_output(text, success) {
-        crate::detect::Auth::Yes => LoginState::Ok,
-        crate::detect::Auth::No => LoginState::LoggedOut,
-        crate::detect::Auth::KeychainLocked | crate::detect::Auth::Unknown => LoginState::Unknown,
+    let clean = crate::detect::strip_ansi(text);
+    let low = clean.to_ascii_lowercase();
+    if crate::providers::looks_like_keychain_lock(&clean) {
+        return LoginState::Unknown;
     }
+    if (low.contains("unknown") || low.contains("unrecognized") || low.contains("invalid"))
+        && (low.contains("command") || low.contains("argument") || low.contains("usage"))
+        || low.contains("unexpected argument")
+    {
+        return LoginState::Unknown;
+    }
+    if low.contains("not logged")
+        || low.contains("not authenticated")
+        || low.contains("not signed")
+        || low.contains("please log in")
+        || low.contains("please login")
+        || (low.contains("run `") && low.contains("login"))
+    {
+        return LoginState::LoggedOut;
+    }
+    if success
+        && (low.contains("logged in")
+            || low.contains("signed in")
+            || low.contains("authenticated")
+            || low.contains("active account"))
+    {
+        return LoginState::Ok;
+    }
+    LoginState::Unknown
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]

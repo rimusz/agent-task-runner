@@ -54,9 +54,10 @@ use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,
 };
 pub use client::assistant_footer_html;
+pub(crate) use client::send_alert_to_chat_once_timeout;
 pub use client::{
     assistant_started, cancel_markup, doctor_markup, interim_done_text, interim_working_text,
-    provider_label, send_alert, send_alert_sync, INTERIM_PREFIX, INTERIM_QUEUED_TEXT,
+    provider_label, send_alert, send_alert_to_chat_once, INTERIM_PREFIX, INTERIM_QUEUED_TEXT,
 };
 #[cfg(test)]
 pub(crate) use client::{classify_status, classify_transport, retry_send, SendOutcome, SendPolicy};

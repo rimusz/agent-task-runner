@@ -851,6 +851,19 @@ fn cursor_keychain_mapping_and_status_fallback() {
         classify_cursor_status_output("cursor-agent: keychain is locked.\n", false),
         LoginState::Unknown
     );
+    // Unrecognized / generic exit-1 errors must map to Unknown (never false logout).
+    assert_eq!(
+        classify_cursor_status_output("Error: timeout talking to api\n", false),
+        LoginState::Unknown
+    );
+    assert_eq!(
+        classify_cursor_status_output("network unreachable\n", false),
+        LoginState::Unknown
+    );
+    assert_eq!(
+        classify_cursor_status_output("", false),
+        LoginState::Unknown
+    );
 
     #[cfg(unix)]
     {
@@ -859,6 +872,13 @@ fn cursor_keychain_mapping_and_status_fallback() {
         std::fs::write(&script, "#!/bin/sh\necho 'Not logged in'\nexit 1\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(check_cursor_cli_status(&script), LoginState::LoggedOut);
+
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'Error: timeout talking to api' >&2\nexit 1\n",
+        )
+        .unwrap();
+        assert_eq!(check_cursor_cli_status(&script), LoginState::Unknown);
 
         std::fs::write(&script, "#!/bin/sh\necho 'Logged in'\nexit 0\n").unwrap();
         assert_eq!(check_cursor_cli_status(&script), LoginState::Ok);

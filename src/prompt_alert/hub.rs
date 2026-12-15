@@ -17,12 +17,13 @@ use super::{LoginState, LoginStatus, PromptKind, PromptState};
 use crate::app::Shared;
 use crate::config::Config;
 use crate::db::Db;
-use crate::notify::Event;
+use crate::notify::{DeliveryOutcome, Event};
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const META_PROMPTS_PREFIX: &str = "prompt_alert_open:";
 const META_LOGINS_PREFIX: &str = "login_health_state:";
@@ -48,10 +49,16 @@ pub struct HubAlert {
     /// RFC 3339 time this alert was queued.
     #[serde(default)]
     pub created_at: String,
-    /// True once Telegram delivery succeeded (so a Slack retry never repeats Telegram).
+    /// True once Telegram delivery is settled for every allowed chat (delivered
+    /// or permanently/ambiguously finished; never retried).
     #[serde(default)]
     pub tg_done: bool,
-    /// True once Slack delivery succeeded (so a Telegram retry never repeats Slack).
+    /// Telegram chat ids already delivered or settled (persisted before moving
+    /// on to the next chat so a later chat failure never resends to earlier chats).
+    #[serde(default)]
+    pub tg_chats_done: Vec<i64>,
+    /// True once Slack delivery is settled (delivered or permanently/ambiguously
+    /// finished; never retried).
     #[serde(default)]
     pub sl_done: bool,
     #[serde(default)]
@@ -106,15 +113,24 @@ pub fn take_report(
 /// Flush all due human-prompt and login-health alerts on the hub through its
 /// chat channels (Telegram + Slack, respecting `events` and `alerts` filters).
 ///
-/// Each eligible channel is delivered synchronously and an outbox row is
-/// removed only once every eligible channel has accepted it (or after 24 hours
-/// of failed retries). Per-channel completion flags are persisted before retry
-/// so a partial failure never double-sends an already-delivered channel.
+/// Each channel uses a single-shot synchronous HTTP attempt (no in-call retry
+/// sleeps on the hub tick). Per-chat Telegram progress is persisted before
+/// sending to the next chat, and `tg_done` is persisted before starting Slack.
+/// Ambiguous (timeout/I/O after send) and permanent (4xx) errors mark that
+/// chat/channel settled without retry so delivered messages are never
+/// duplicated. Only clearly retryable failures (DNS/connect, 429, 5xx) remain
+/// in the outbox with backoff retry (up to 24 hours).
 pub fn flush_hub_alerts(shared: &Shared, cfg: &Config) {
-    flush_hub_alerts_at(shared, cfg, Timestamp::now());
+    flush_hub_alerts_with_timeout(shared, cfg, Timestamp::now(), None);
 }
 
-pub(crate) fn flush_hub_alerts_at(shared: &Shared, cfg: &Config, now: Timestamp) {
+#[doc(hidden)]
+pub fn flush_hub_alerts_with_timeout(
+    shared: &Shared,
+    cfg: &Config,
+    now: Timestamp,
+    http_timeout: Option<Duration>,
+) {
     if !shared.role().runs_hub() || !cfg.hub.enabled {
         return;
     }
@@ -138,67 +154,121 @@ pub(crate) fn flush_hub_alerts_at(shared: &Shared, cfg: &Config, now: Timestamp)
             continue;
         }
 
-        let tg_want = !alert.tg_done
-            && crate::notify::allows_event(&cfg.telegram, event)
-            && crate::notify::alerts_allow(cfg.telegram.alerts, event, true)
-            && crate::notify::configured(&cfg.telegram);
-        let sl_want =
-            !alert.sl_done && crate::slack::should_deliver(&cfg.slack, event, true, false);
-
-        let mut failed_err: Option<String> = None;
-
-        if tg_want {
-            match crate::telegram::send_alert_sync(&cfg.telegram, &alert.text) {
-                Ok(_) => {
-                    alert.tg_done = true;
-                }
-                Err(e) => {
-                    failed_err = Some(format!("telegram: {e}"));
-                }
+        let persist = |a: &HubAlert| {
+            if let Ok(text) = serde_json::to_string(a) {
+                let _ = shared.db.meta_set(&key, &text);
             }
-        }
+        };
 
-        if sl_want {
-            match crate::slack::post_alert_sync(&cfg.slack, &alert.text) {
-                Ok(()) => {
-                    alert.sl_done = true;
-                }
-                Err(e) => {
-                    let msg = format!("slack: {e}");
-                    failed_err = Some(match failed_err {
-                        Some(prev) => format!("{prev}; {msg}"),
-                        None => msg,
-                    });
-                }
-            }
-        }
+        let mut retry_errs: Vec<String> = Vec::new();
+        let mut max_retry_after: u64 = 0;
+        let mut any_delivered = false;
 
-        if let Some(err) = failed_err {
-            let age =
-                crate::rfc3339::parse(&alert.created_at).map(|t| now.duration_since(t).as_secs());
-            if age.is_some_and(|a| a > OUTBOX_GIVE_UP_SECS) {
-                tracing::warn!(
-                    event = event.as_str(),
-                    key = %alert.task_key,
-                    "hub: prompt/login alert dropped after 24h of failures: {err}"
-                );
-                let _ = shared.db.meta_delete(&key);
+        // 1. Telegram (per chat, persisting progress before each subsequent chat
+        //    and persisting `tg_done` before starting Slack).
+        if !alert.tg_done {
+            let tg_eligible = crate::notify::allows_event(&cfg.telegram, event)
+                && crate::notify::alerts_allow(cfg.telegram.alerts, event, true)
+                && crate::notify::configured(&cfg.telegram);
+            if !tg_eligible {
+                alert.tg_done = true;
             } else {
-                alert.tries = alert.tries.saturating_add(1);
-                let wait = (60 * i64::from(alert.tries)).min(15 * 60);
-                alert.next_try_at = crate::rfc3339::secs(now + SignedDuration::from_secs(wait));
-                tracing::warn!(
-                    event = event.as_str(),
-                    key = %alert.task_key,
-                    tries = alert.tries,
-                    "hub: prompt/login alert delivery failed, keeping in outbox: {err}"
-                );
-                if let Ok(text) = serde_json::to_string(&alert) {
-                    let _ = shared.db.meta_set(&key, &text);
+                let chats = crate::telegram::allowed_chats(&cfg.telegram);
+                let mut tg_retryable = false;
+                for chat in chats {
+                    if alert.tg_chats_done.contains(&chat) {
+                        continue;
+                    }
+                    let outcome = match http_timeout {
+                        Some(t) => crate::telegram::send_alert_to_chat_once_timeout(
+                            &cfg.telegram,
+                            chat,
+                            &alert.text,
+                            t,
+                        ),
+                        None => crate::telegram::send_alert_to_chat_once(
+                            &cfg.telegram,
+                            chat,
+                            &alert.text,
+                        ),
+                    };
+                    match outcome {
+                        DeliveryOutcome::Delivered => {
+                            any_delivered = true;
+                            alert.tg_chats_done.push(chat);
+                            persist(&alert);
+                        }
+                        DeliveryOutcome::PermanentOrAmbiguous(err) => {
+                            tracing::warn!(
+                                event = event.as_str(),
+                                key = %alert.task_key,
+                                chat,
+                                "hub: telegram alert permanent or ambiguous failure; not retrying this chat: {err}"
+                            );
+                            alert.tg_chats_done.push(chat);
+                            persist(&alert);
+                        }
+                        DeliveryOutcome::Retryable {
+                            msg,
+                            retry_after_secs,
+                        } => {
+                            tg_retryable = true;
+                            if let Some(secs) = retry_after_secs {
+                                max_retry_after = max_retry_after.max(secs);
+                            }
+                            retry_errs.push(format!("telegram chat {chat}: {msg}"));
+                            // Stop trying further chats on this tick when the
+                            // Telegram endpoint is unreachable/5xx so we do not
+                            // stall the hub tick; earlier chats are already saved.
+                            break;
+                        }
+                    }
+                }
+                if !tg_retryable {
+                    alert.tg_done = true;
+                    persist(&alert);
                 }
             }
-        } else {
-            if tg_want || sl_want {
+        }
+
+        // 2. Slack (runs after Telegram's progress is already persisted).
+        if !alert.sl_done {
+            let sl_eligible = crate::slack::should_deliver(&cfg.slack, event, true, false);
+            if !sl_eligible {
+                alert.sl_done = true;
+            } else {
+                let outcome = match http_timeout {
+                    Some(t) => crate::slack::post_alert_once_timeout(&cfg.slack, &alert.text, t),
+                    None => crate::slack::post_alert_once(&cfg.slack, &alert.text),
+                };
+                match outcome {
+                    DeliveryOutcome::Delivered => {
+                        any_delivered = true;
+                        alert.sl_done = true;
+                    }
+                    DeliveryOutcome::PermanentOrAmbiguous(err) => {
+                        tracing::warn!(
+                            event = event.as_str(),
+                            key = %alert.task_key,
+                            "hub: slack alert permanent or ambiguous failure; not retrying: {err}"
+                        );
+                        alert.sl_done = true;
+                    }
+                    DeliveryOutcome::Retryable {
+                        msg,
+                        retry_after_secs,
+                    } => {
+                        if let Some(secs) = retry_after_secs {
+                            max_retry_after = max_retry_after.max(secs);
+                        }
+                        retry_errs.push(format!("slack: {msg}"));
+                    }
+                }
+            }
+        }
+
+        if alert.tg_done && alert.sl_done {
+            if any_delivered {
                 tracing::info!(
                     event = event.as_str(),
                     key = %alert.task_key,
@@ -206,8 +276,37 @@ pub(crate) fn flush_hub_alerts_at(shared: &Shared, cfg: &Config, now: Timestamp)
                 );
             }
             let _ = shared.db.meta_delete(&key);
+        } else {
+            let err = retry_errs.join("; ");
+            let age =
+                crate::rfc3339::parse(&alert.created_at).map(|t| now.duration_since(t).as_secs());
+            if age.is_some_and(|a| a > OUTBOX_GIVE_UP_SECS) {
+                tracing::warn!(
+                    event = event.as_str(),
+                    key = %alert.task_key,
+                    "hub: prompt/login alert dropped after 24h of retryable failures: {err}"
+                );
+                let _ = shared.db.meta_delete(&key);
+            } else {
+                alert.tries = alert.tries.saturating_add(1);
+                let base_wait = (60 * i64::from(alert.tries)).min(15 * 60);
+                let wait = base_wait.max(max_retry_after as i64);
+                alert.next_try_at = crate::rfc3339::secs(now + SignedDuration::from_secs(wait));
+                tracing::warn!(
+                    event = event.as_str(),
+                    key = %alert.task_key,
+                    tries = alert.tries,
+                    "hub: prompt/login alert delivery failed (retryable), keeping in outbox: {err}"
+                );
+                persist(&alert);
+            }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn flush_hub_alerts_at(shared: &Shared, cfg: &Config, now: Timestamp) {
+    flush_hub_alerts_with_timeout(shared, cfg, now, None);
 }
 
 /// Read currently queued hub alerts without flushing (for tests).
@@ -240,6 +339,7 @@ fn make_alert(
         text,
         created_at: now_str.to_string(),
         tg_done: false,
+        tg_chats_done: Vec::new(),
         sl_done: false,
         tries: 0,
         next_try_at: String::new(),

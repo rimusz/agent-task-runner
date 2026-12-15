@@ -379,21 +379,20 @@ enum Sec {
 
 #[cfg(target_os = "macos")]
 fn security_item(service: &str) -> Sec {
-    let out = std::process::Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-s",
-            service,
-            "-a",
-            "cursor-user",
-            "-w",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let Ok(out) = out else {
-        return Sec::Missing;
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.args([
+        "find-generic-password",
+        "-s",
+        service,
+        "-a",
+        "cursor-user",
+        "-w",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let Ok(out) = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(5)) else {
+        return Sec::Locked;
     };
     if !out.status.success() {
         return match out.status.code() {
