@@ -1244,11 +1244,8 @@ fn plan_quotas_html(shared: &Shared) -> String {
     let mut out = String::from("<b>Plan quotas</b>\n");
     let mut none = Vec::new();
     for p in cfg.providers.iter().filter(|p| p.enabled) {
-        let raw = crate::reported::format_provider_usage(
-            &crate::reported::provider_usage_view(&shared.db, &p.name),
-            tz,
-            now,
-        );
+        let view = crate::reported::provider_usage_view(&shared.db, &p.name);
+        let raw = crate::dashboard::dashboard_usage_line(&p.name, &view, tz, now);
         match human_usage_line(&raw) {
             Some(line) => out.push_str(&format!(
                 "• {}: {}\n",
@@ -1702,11 +1699,8 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
                     )
             })
             .count();
-        let raw_plan = crate::reported::format_provider_usage(
-            &crate::reported::provider_usage_view(&shared.db, &p.name),
-            tz,
-            now,
-        );
+        let view = crate::reported::provider_usage_view(&shared.db, &p.name);
+        let raw_plan = crate::dashboard::dashboard_usage_line(&p.name, &view, tz, now);
         let plan_suffix = human_usage_line(&raw_plan)
             .map(|l| format!(" · {l}"))
             .unwrap_or_default();

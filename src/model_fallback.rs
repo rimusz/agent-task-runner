@@ -20,7 +20,7 @@ pub const AGY_DEFAULT_FALLBACK: &[&str] = &["claude-sonnet-5-5-medium", "claude-
 /// Empty model means the CLI default, which for agy is a Gemini model.
 pub fn family(model: &str) -> &'static str {
     let m = model.trim().to_ascii_lowercase();
-    if m.is_empty() || m.starts_with("gemini") {
+    if m.is_empty() || m.starts_with("gemini") || m.starts_with("orchestrator") {
         "gemini"
     } else if m.starts_with("claude") {
         "claude"

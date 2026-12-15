@@ -509,8 +509,16 @@ fn router_pick(
             continue;
         }
         if let Some(why) = unavailable(cfg, p, db, inflight, false, clock)? {
-            st.available = false;
-            st.unavailable_reason = Some(why.into());
+            // Let `router::route` evaluate `agy` plan_usage itself so the
+            // routing reason names the exact exhausted family and windows.
+            if !(p.kind == "agy"
+                && why == "quota"
+                && crate::quota::agy_plan_usage_over(db, p, clock)
+                && !crate::reported::reported_over(db, p, clock).unwrap_or(false))
+            {
+                st.available = false;
+                st.unavailable_reason = Some(why.into());
+            }
             if why != "disabled" && why != "missing-cli" {
                 can_wait = true;
             }
