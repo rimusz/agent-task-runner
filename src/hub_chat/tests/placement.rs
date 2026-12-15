@@ -1,0 +1,222 @@
+//! #525 over real HTTP: with `[hub] assistant_hosts` the hub places each
+//! chat turn by the load the workers report, shows on the "thinking"
+//! message whether it is queued (and why) or running, and moves a turn that
+//! waited too long on a busy worker to an idle one.
+
+use super::layouts::remote;
+use super::*;
+
+const ASSISTANT: &str = "[telegram.assistant]\nenabled = true\nprovider = \"claude\"\n";
+
+/// A worker's `/status` as the hub reads it: its host, and its tasks.
+fn report(load: f64, waiting: Option<&str>, tasks: Value, groups: Value) -> Value {
+    json!({
+        "tasks": tasks,
+        "groups": groups,
+        "host": {
+            "enabled": true, "load": load, "cores": 8, "waiting": waiting,
+            "compute": {"cores": 8, "load1": load, "available_memory_mb": 30000},
+            "limits": {"enabled": true, "max_load": 1.0},
+        }
+    })
+}
+
+fn seen(m: &Mesh, worker: &str, status: Value) {
+    m.hub
+        .hub_view
+        .note(worker, Ok(&status), jiff::Timestamp::now());
+}
+
+fn turn(m: &Mesh) -> Option<crate::hub_chat::placement::Turn> {
+    m.hub
+        .db
+        .meta_get("hub_assistant_turn:42")
+        .unwrap()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn age_turn(m: &Mesh, secs: i64) {
+    let mut t = turn(m).expect("a turn the hub tends");
+    t.at -= secs;
+    t.first -= secs;
+    m.hub
+        .db
+        .meta_set("hub_assistant_turn:42", &serde_json::to_string(&t).unwrap())
+        .unwrap();
+}
+
+fn hub_sent(m: &Mesh, needle: &str) -> bool {
+    m.hub_tg.lock().unwrap().iter().any(|b| b.contains(needle))
+}
+
+#[test]
+fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    {
+        let mut cfg = m.hub.config.write().unwrap();
+        cfg.hub.assistant_hosts = vec!["least_loaded".into()];
+        cfg.hub.assistant_move_after = std::time::Duration::ZERO;
+    }
+    // m2 is busy, m1 idle: the turn goes to m1 and says it is thinking there.
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(
+        &m,
+        "m2",
+        report(
+            12.0,
+            Some("CPU load 12.00 on 8 cores > 1.00 per core"),
+            json!([]),
+            json!({}),
+        ),
+    );
+    let outs = say(&m.hub, &tg_msg("hello there"));
+    let thinking = outs
+        .iter()
+        .find(|o| o.text.starts_with(crate::telegram::INTERIM_PREFIX))
+        .unwrap_or_else(|| panic!("{outs:?}"));
+    assert!(
+        thinking.text.starts_with("⏳ ") && thinking.text.ends_with(" is thinking… (worker m1)"),
+        "{}",
+        thinking.text
+    );
+    assert!(m.worker.db.get_task("tg42").unwrap().is_some());
+    assert!(m2.shared.db.get_task("tg42").unwrap().is_none());
+    assert_eq!(turn(&m).unwrap().worker, "m1");
+    for o in outs {
+        crate::telegram::send_outgoing_for_test(&m.hub, o);
+    }
+    // Sent as it is, not rewritten to a plain "thinking".
+    assert!(hub_sent(&m, "(worker m1)"));
+
+    // m1 got busy and the turn waits there: the message says so, in place.
+    // assistant_move_after = 0: it is never moved.
+    let busy = "CPU load 14.00 on 8 cores > 1.00 per core";
+    let queued_on_m1 = || {
+        report(
+            14.0,
+            Some(busy),
+            json!([{"key": "tg42", "status": "queued"}]),
+            json!({"waiting": [{"key": "tg42", "why": format!("waiting: {busy}")}]}),
+        )
+    };
+    seen(&m, "m1", queued_on_m1());
+    seen(&m, "m2", report(0.2, None, json!([]), json!({})));
+    age_turn(&m, 120);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(hub_sent(&m, &format!("queued on worker m1: {busy}")));
+    assert_eq!(turn(&m).unwrap().worker, "m1");
+    assert!(m2.shared.db.get_task("tg42").unwrap().is_none());
+
+    // With a move limit, a turn queued longer than it moves to idle m2: m1
+    // drops it (not started), m2 gets the same message.
+    m.hub.config.write().unwrap().hub.assistant_move_after = std::time::Duration::from_secs(60);
+    seen(&m, "m1", queued_on_m1());
+    seen(&m, "m2", report(0.2, None, json!([]), json!({})));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).expect("still tended");
+    assert_eq!(t.worker, "m2", "{t:?}");
+    assert_eq!(t.from, "m1");
+    assert_eq!(t.moves, 1);
+    let left = m.worker.db.get_task("tg42").unwrap().unwrap();
+    assert_eq!(left.status, "waiting");
+    assert!(m.worker.db.pending_messages("tg42").unwrap().is_empty());
+    let pending = m2.shared.db.pending_messages("tg42").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].body.contains("hello there"), "{pending:?}");
+    assert!(hub_sent(&m, "moved from worker m1 (queued"));
+    assert_eq!(
+        m.hub
+            .db
+            .meta_get("hub_assistant_worker")
+            .unwrap()
+            .as_deref(),
+        Some("m2")
+    );
+
+    // Its run starts on m2: the message says it is thinking there, and the
+    // hub stops tending it.
+    seen(
+        &m,
+        "m2",
+        report(
+            0.3,
+            None,
+            json!([{"key": "tg42", "status": "running"}]),
+            json!({}),
+        ),
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(hub_sent(&m, "is thinking… (worker m2)"));
+    assert!(turn(&m).is_none());
+}
+
+#[test]
+fn a_turn_that_started_stays_and_an_answer_ends_the_tending() {
+    let m = mesh_with(ASSISTANT);
+    let _m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["m1".into(), "least_loaded".into()];
+    seen(&m, "m1", report(3.0, None, json!([]), json!({})));
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    let outs = say(&m.hub, &tg_msg("first"));
+    assert!(
+        outs.iter()
+            .any(|o| o.text.ends_with(" is thinking… (worker m1)")),
+        "a named worker first, though heavier: {outs:?}"
+    );
+    for o in outs {
+        crate::telegram::send_outgoing_for_test(&m.hub, o);
+    }
+    // The worker side refuses to drop a turn that is not queued.
+    m.worker.db.set_status("tg42", "running").unwrap();
+    assert!(crate::hub_chat::placement::release_queued(&m.worker, "tg42").is_err());
+    m.worker.db.set_status("tg42", "queued").unwrap();
+    // The hub's view says queued, but m1 started it meanwhile: it stays.
+    m.worker.inflight.lock().unwrap().insert(
+        "tg42".into(),
+        crate::app::InFlight {
+            provider: "claude".into(),
+            pid: 0,
+            run_id: 0,
+            kill: Arc::new(Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    seen(
+        &m,
+        "m1",
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "queued"}]),
+            json!({}),
+        ),
+    );
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    age_turn(&m, 90);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert_eq!(t.worker, "m1");
+    assert!(t.stay, "{t:?}");
+    assert!(hub_sent(&m, "queued on worker m1: CPU load high"));
+    // Its answer takes the "thinking" message's place: tending ends.
+    let hcfg = m.hub.config.read().unwrap().telegram.clone();
+    crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(turn(&m).is_none());
+}
+
+#[test]
+fn without_assistant_hosts_nothing_changes() {
+    let m = mesh_with(ASSISTANT);
+    let outs = say(&m.hub, &tg_msg("hello there"));
+    assert!(
+        outs[0].text.contains("The assistant runs on worker m1"),
+        "{outs:?}"
+    );
+    assert!(
+        outs.iter().all(|o| !o.text.contains("(worker m1)")),
+        "{outs:?}"
+    );
+    assert!(turn(&m).is_none());
+}

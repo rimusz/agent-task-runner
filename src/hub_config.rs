@@ -156,6 +156,15 @@ pub struct RawHub {
     /// one the hub picks and keeps.
     #[serde(default)]
     pub assistant_worker: String,
+    /// Where chat turns go, in order (#525): `hub` (the worker on the hub's
+    /// own host), `least_loaded`, or a `[[worker]]` name. Empty = today's
+    /// behaviour (`assistant_worker`, else one worker the hub picks and keeps).
+    #[serde(default)]
+    pub assistant_hosts: Vec<String>,
+    /// With `assistant_hosts` set: a turn still queued on a busy worker after
+    /// this long moves to another one (`0` = never). Default `60s`.
+    #[serde(default = "default_assistant_move_after")]
+    pub assistant_move_after: String,
 }
 
 /// `[hub.router]`.
@@ -332,6 +341,10 @@ fn default_ack_timeout() -> String {
     "3m".into()
 }
 
+fn default_assistant_move_after() -> String {
+    "60s".into()
+}
+
 fn default_cycle_max_age() -> String {
     "6h".into()
 }
@@ -368,6 +381,8 @@ impl Default for RawHub {
             upgrade_hold: false,
             command_token_file: String::new(),
             assistant_worker: String::new(),
+            assistant_hosts: Vec::new(),
+            assistant_move_after: default_assistant_move_after(),
         }
     }
 }
@@ -483,6 +498,11 @@ pub struct HubConfig {
     pub command_token_file: Option<std::path::PathBuf>,
     /// `[hub] assistant_worker` (#447 part 3), trimmed. Empty = the hub picks.
     pub assistant_worker: String,
+    /// `[hub] assistant_hosts` (#525): chat placement order, trimmed and
+    /// checked. Empty = `assistant_worker` / the hub's kept pick.
+    pub assistant_hosts: Vec<String>,
+    /// `[hub] assistant_move_after` (#525). Zero = never move a queued turn.
+    pub assistant_move_after: Duration,
 }
 
 impl Default for HubConfig {
@@ -517,6 +537,8 @@ impl Default for HubConfig {
             upgrade_hold: false,
             command_token_file: None,
             assistant_worker: String::new(),
+            assistant_hosts: Vec::new(),
+            assistant_move_after: Duration::from_secs(60),
         }
     }
 }
@@ -1046,6 +1068,15 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     } else {
         parse_duration(ack_raw).context("[hub] ack_timeout")?
     };
+    let assistant_hosts = parse_assistant_hosts(&raw.assistant_hosts)?;
+    let move_raw = raw.assistant_move_after.trim();
+    let assistant_move_after = if move_raw.is_empty() {
+        Duration::from_secs(60)
+    } else if move_raw == "0" {
+        Duration::ZERO
+    } else {
+        parse_duration(move_raw).context("[hub] assistant_move_after")?
+    };
     if !raw.placement_max_load.is_finite() || raw.placement_max_load < 0.0 {
         bail!(
             "[hub] placement_max_load {} must be a finite number >= 0",
@@ -1110,7 +1141,32 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         upgrade_hold: raw.upgrade_hold,
         command_token_file: crate::hub_report::token_path(&raw.command_token_file),
         assistant_worker: raw.assistant_worker.trim().to_string(),
+        assistant_hosts,
+        assistant_move_after,
     })
+}
+
+/// `[hub] assistant_hosts` entries (#525): `hub` (or `hub-host`),
+/// `least_loaded` (or `least-loaded`), or a worker name; trimmed, the two
+/// words in their one spelling, no empty entry and none twice.
+fn parse_assistant_hosts(raw: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for e in raw {
+        let e = e.trim();
+        if e.is_empty() {
+            bail!("[hub] assistant_hosts has an empty entry");
+        }
+        let e = match e.to_ascii_lowercase().as_str() {
+            "hub" | "hub-host" | "hub_host" => crate::hub_chat::placement::HUB.to_string(),
+            "least_loaded" | "least-loaded" => crate::hub_chat::placement::LEAST_LOADED.to_string(),
+            _ => e.to_string(),
+        };
+        if out.contains(&e) {
+            bail!("[hub] assistant_hosts lists {e:?} twice");
+        }
+        out.push(e);
+    }
+    Ok(out)
 }
 
 fn parse_router(raw: &RawHubRouter) -> Result<HubRouterConfig> {

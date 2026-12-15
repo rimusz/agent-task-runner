@@ -1,0 +1,629 @@
+//! Where the hub's chat bot runs an assistant turn, and what the "thinking"
+//! message says while it waits (#525).
+//!
+//! With `[hub] assistant_hosts` set, every chat turn is placed again from the
+//! load and memory the workers report on `/status` (`host.waiting`,
+//! `host.compute`, `host.limits`): the entries are tried in order (`hub`: the
+//! worker on the hub's own host; `least_loaded`: the lightest worker, or the
+//! one the chat used last while it is not busy, which keeps its warm session;
+//! a `[[worker]]` name), and the first one that is not busy takes the turn.
+//! When every one is busy, the lightest of them does. Empty: the hub keeps
+//! one worker ([`super::assistant::choose`], as before).
+//!
+//! The hub then tends each Telegram turn it placed ([`tend_turns`]): the
+//! "thinking" message says `queued on worker <name>: <why>` or `<agent> is
+//! thinking… (worker <name>)`, edited in place, and a turn still queued after
+//! `[hub] assistant_move_after` moves to a worker that is not busy: the old
+//! worker drops it (`kind: move`, only while it has not started) and the new
+//! one gets the same message. The message then says where it moved from and
+//! why.
+
+use super::assistant::{on_hub_host, META_PICK};
+use super::*;
+
+/// `[hub] assistant_hosts` entry: the worker on the hub's own host.
+pub const HUB: &str = "hub";
+/// `[hub] assistant_hosts` entry: the lightest worker (the chat's last one
+/// while it is not busy).
+pub const LEAST_LOADED: &str = "least_loaded";
+
+/// `meta` key prefix: a turn the hub tends, per chat and topic.
+const META_TURN: &str = "hub_assistant_turn:";
+/// A turn moves at most this many times.
+const MAX_MOVES: u32 = 2;
+/// A turn is tended at most this long after its message came.
+const KEEP_TURN_SECS: i64 = 30 * 60;
+/// The "thinking" message may not be up yet this long after the turn was
+/// handed over (the bot sends it after the route returns).
+const SEND_GRACE_SECS: i64 = 20;
+/// How often the hub looks at the turns it tends.
+const TEND_EVERY: Duration = Duration::from_secs(5);
+/// A turn's worker is read again when its last read is this old.
+const READ_EVERY_SECS: i64 = 4;
+
+// ------------------------------------------------------------- the load
+
+/// What a worker's `/status` says about running a chat turn there now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLoad {
+    /// Why a new turn would wait (its host gate) or crawl (CPU load over the
+    /// limit) there; `None` = not busy.
+    pub busy: Option<String>,
+    /// Load per core × 1000; `u64::MAX` when not reported (ranked last).
+    pub load_milli: u64,
+    /// Available memory in MiB, when reported.
+    pub available_mb: Option<u64>,
+    /// Running and queued tasks.
+    pub tasks: usize,
+}
+
+impl ChatLoad {
+    /// Lighter first: not busy, lower load per core, more memory, fewer tasks.
+    fn rank(&self) -> (bool, u64, std::cmp::Reverse<u64>, usize) {
+        (
+            self.busy.is_some(),
+            self.load_milli,
+            std::cmp::Reverse(self.available_mb.unwrap_or(0)),
+            self.tasks,
+        )
+    }
+}
+
+/// The load of worker `v` for a chat turn. `max_load`: the hub's
+/// `placement_max_load`, for a worker that reports no `[host] max_load`.
+pub fn chat_load(v: &View, max_load: f64) -> ChatLoad {
+    let st = v.status.as_ref();
+    let host = st.and_then(|s| s.get("host"));
+    let gate_on = host
+        .and_then(|h| h.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let waiting = host
+        .and_then(|h| h.get("waiting"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|w| gate_on && !w.is_empty())
+        .map(str::to_string);
+    let compute = st.and_then(crate::hub::placement::compute_from_status);
+    let load_milli = compute.map_or(u64::MAX, |c| c.load_milli / c.cores.max(1) as u64);
+    let over_cpu = compute.and_then(|c| {
+        let limit = c
+            .max_load_milli
+            .map(|m| m as f64 / 1000.0)
+            .or((max_load > 0.0).then_some(max_load))?;
+        let per_core = c.load_milli as f64 / 1000.0 / c.cores.max(1) as f64;
+        (per_core > limit).then(|| {
+            format!(
+                "CPU load {:.2} on {} cores > {:.2} per core",
+                c.load_milli as f64 / 1000.0,
+                c.cores,
+                limit
+            )
+        })
+    });
+    ChatLoad {
+        busy: waiting.or(over_cpu),
+        load_milli,
+        available_mb: compute.and_then(|c| c.available_mb),
+        tasks: v.load(),
+    }
+}
+
+// ------------------------------------------------------------- placement
+
+/// Where [`place`] put a turn.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    pub worker: WorkerEntry,
+    /// Why it is busy, when every place was.
+    pub busy: Option<String>,
+    /// The chat's last worker, when the turn left it, and why.
+    pub left: Option<(String, String)>,
+}
+
+/// Does `[hub] assistant_hosts` entry `entry` name worker `v`?
+fn names(entry: &str, v: &View) -> bool {
+    match entry {
+        HUB => on_hub_host(&v.worker.status_url),
+        LEAST_LOADED => true,
+        name => v.worker.name.eq_ignore_ascii_case(name),
+    }
+}
+
+/// The worker for a chat turn by `hosts` (`[hub] assistant_hosts`), from the
+/// workers as the hub read them. `last`: the chat's last worker (kept by
+/// `least_loaded` while it is not busy); `skip`: workers not to use now.
+/// `None` when no worker is up.
+pub fn place(
+    views: &[View],
+    hosts: &[String],
+    last: Option<&str>,
+    skip: &[String],
+    max_load: f64,
+) -> Option<Placed> {
+    let up: Vec<&View> = views
+        .iter()
+        .filter(|v| v.up() && !skip.contains(&v.worker.name))
+        .collect();
+    // A worker that takes new work; a drained or held one only when no
+    // other is up.
+    let takes: Vec<&View> = up.iter().copied().filter(|v| !v.worker.held()).collect();
+    let pool = if takes.is_empty() { up } else { takes };
+    if pool.is_empty() {
+        return None;
+    }
+    let loads: Vec<ChatLoad> = pool.iter().map(|v| chat_load(v, max_load)).collect();
+    let best = |want: &dyn Fn(&View) -> bool| -> Option<usize> {
+        (0..pool.len())
+            .filter(|&i| want(pool[i]))
+            .min_by_key(|&i| loads[i].rank())
+    };
+    let kept = last.and_then(|n| pool.iter().position(|v| v.worker.name == n));
+    let mut chosen = None;
+    for entry in hosts {
+        if entry == LEAST_LOADED {
+            if let Some(i) = kept.filter(|&i| loads[i].busy.is_none()) {
+                chosen = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = best(&|v| names(entry, v)).filter(|&i| loads[i].busy.is_none()) {
+            chosen = Some(i);
+            break;
+        }
+    }
+    // Every listed place is busy: the lightest of them, else of all.
+    let i = chosen
+        .or_else(|| best(&|v| hosts.iter().any(|e| names(e, v))))
+        .or_else(|| best(&|_| true))?;
+    let worker = pool[i].worker.clone();
+    let left = last.filter(|n| *n != worker.name).and_then(|n| {
+        let why = match pool.iter().position(|v| v.worker.name == n) {
+            Some(j) => loads[j]
+                .busy
+                .clone()
+                .unwrap_or_else(|| "another place comes first".into()),
+            None => match views.iter().find(|v| v.worker.name == n) {
+                Some(v) if skip.contains(&v.worker.name) || !v.up() => "not answering".into(),
+                Some(_) => "drained or held".into(),
+                None => return None,
+            },
+        };
+        Some((n.to_string(), why))
+    });
+    Some(Placed {
+        busy: loads[i].busy.clone(),
+        worker,
+        left,
+    })
+}
+
+// ------------------------------------------------------------- the message
+
+/// A turn as the "thinking" message shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnState<'a> {
+    /// Waiting on that worker; why, when known.
+    Queued(Option<&'a str>),
+    /// Behind the chat's reply still running there.
+    Behind,
+    /// Handed over and taken (or its run started).
+    Running,
+}
+
+/// The "thinking" message for a turn on `worker`: queued (and why) or
+/// thinking, and where it moved from (`moved`: worker and why).
+pub fn state_text(
+    agent: &str,
+    worker: &str,
+    state: TurnState<'_>,
+    moved: Option<(&str, &str)>,
+) -> String {
+    let p = crate::telegram::INTERIM_PREFIX;
+    let head = match state {
+        TurnState::Running => format!("{p} {agent} is thinking… (worker {worker})"),
+        TurnState::Behind => format!("{p} queued behind the current reply on worker {worker}…"),
+        TurnState::Queued(Some(why)) => {
+            let why = why.trim();
+            let why = why.strip_prefix("waiting: ").unwrap_or(why);
+            format!("{p} queued on worker {worker}: {}", clip(why, 160))
+        }
+        TurnState::Queued(None) => format!("{p} queued on worker {worker}…"),
+    };
+    match moved {
+        Some((from, why)) => format!("{head}\nmoved from worker {from} ({})", clip(why, 160)),
+        None => head,
+    }
+}
+
+// ------------------------------------------------------------- tending
+
+/// A Telegram turn the hub placed and tends until its answer comes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    pub worker: String,
+    pub chat: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<i64>,
+    /// The message, to hand to another worker.
+    pub text: String,
+    /// When the message came (unix seconds).
+    pub first: i64,
+    /// When `worker` got it.
+    pub at: i64,
+    #[serde(default)]
+    pub moves: u32,
+    /// The worker it moved from, and why.
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub from_why: String,
+    /// What the "thinking" message says now.
+    #[serde(default)]
+    pub shown: String,
+    /// Its Cancel button, kept on the hub for `worker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markup: Option<Value>,
+    /// A move was refused (it started, or an older worker): stay.
+    #[serde(default)]
+    pub stay: bool,
+}
+
+impl Turn {
+    fn key(&self) -> String {
+        crate::telegram::tg_assistant_key(self.chat, self.thread)
+    }
+
+    fn meta_key(&self) -> String {
+        match self.thread.filter(|t| *t > 0) {
+            Some(t) => format!("{META_TURN}{}:t{t}", self.chat),
+            None => format!("{META_TURN}{}", self.chat),
+        }
+    }
+
+    fn moved(&self) -> Option<(&str, &str)> {
+        (!self.from.is_empty()).then_some((self.from.as_str(), self.from_why.as_str()))
+    }
+
+    fn save(&self, db: &crate::db::Db) {
+        if let Ok(s) = serde_json::to_string(self) {
+            let _ = db.meta_set(&self.meta_key(), &s);
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    now().as_second()
+}
+
+/// Hub side, from [`super::assistant::route`]: worker `w` took the chat's
+/// turn; `outs` is its answer for the hub's bot. Shows the turn's state on
+/// the "thinking" message (`busy`: why `w` is busy; `left`: the worker the
+/// chat left, and why) and keeps the turn to tend. Telegram only.
+pub fn took(
+    shared: &Shared,
+    w: &WorkerEntry,
+    req: &Request,
+    outs: &mut [Outgoing],
+    busy: Option<&str>,
+    left: Option<(String, String)>,
+) {
+    if req.slack.is_some() || req.kind != Kind::Chat {
+        return;
+    }
+    let Some(o) = outs.iter_mut().find(|o| {
+        o.text.starts_with(crate::telegram::INTERIM_PREFIX) && o.edit_message_id.is_none()
+    }) else {
+        return;
+    };
+    let state = if o.text == crate::telegram::INTERIM_QUEUED_TEXT {
+        TurnState::Behind
+    } else if let Some(why) = busy {
+        TurnState::Queued(Some(why))
+    } else {
+        TurnState::Running
+    };
+    let agent = crate::telegram::configured_agent_name(shared);
+    let (from, from_why) = left.unwrap_or_default();
+    let moved = (!from.is_empty()).then_some((from.as_str(), from_why.as_str()));
+    o.text = state_text(&agent, &w.name, state, moved);
+    let t = unix_now();
+    Turn {
+        worker: w.name.clone(),
+        chat: req.chat,
+        thread: req.thread,
+        text: req.text.clone(),
+        first: t,
+        at: t,
+        moves: 0,
+        shown: o.text.clone(),
+        markup: o.markup.clone(),
+        from,
+        from_why,
+        stay: false,
+    }
+    .save(&shared.db);
+}
+
+/// The turn's row on its worker's `/status`: its status and why it waits.
+fn row_of(status: &Value, key: &str) -> Option<(String, Option<String>)> {
+    let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+    let found = |r: &&Value| r.get("key").and_then(Value::as_str) == Some(key);
+    let state = status
+        .get("tasks")
+        .and_then(Value::as_array)
+        .and_then(|t| t.iter().find(found))
+        .and_then(|r| s(r, "status"))?;
+    let why = status
+        .get("groups")
+        .and_then(Value::as_object)
+        .and_then(|g| {
+            g.values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .find(found)
+                .and_then(|r| s(r, "why"))
+        })
+        .filter(|w| !w.trim().is_empty());
+    Some((state, why))
+}
+
+/// The worker's `/status` as the hub read it, read again when older than
+/// [`READ_EVERY_SECS`]. Blocking.
+fn fresh_view(shared: &Shared, w: &WorkerEntry) -> Option<View> {
+    let t = now();
+    let tried = shared
+        .hub_view
+        .snapshot()
+        .get(&w.name)
+        .and_then(|s| s.tried_at);
+    if tried.is_none_or(|at| t.duration_since(at).as_secs() >= READ_EVERY_SECS) {
+        let _ = crate::hub::fetch_worker(shared, w, Duration::from_secs(5));
+    }
+    let seen = shared.hub_view.snapshot();
+    let snap = seen.get(&w.name)?;
+    Some(View {
+        status: snap.status.clone(),
+        error: snap.error.clone(),
+        misses: snap.misses,
+        worker: w.clone(),
+    })
+}
+
+/// Hub side: look at every turn the hub tends once. Shows its state on its
+/// "thinking" message and moves one queued too long. Blocking.
+pub fn tend_turns(shared: &Shared) {
+    let cfg = shared.config.read().unwrap().clone();
+    let turns = shared.db.meta_with_prefix(META_TURN).unwrap_or_default();
+    for (id, raw) in turns {
+        let meta = format!("{META_TURN}{id}");
+        let Ok(mut turn) = serde_json::from_str::<Turn>(&raw) else {
+            let _ = shared.db.meta_delete(&meta);
+            continue;
+        };
+        let keep = !cfg.hub.assistant_hosts.is_empty() && tend(shared, &cfg, &mut turn);
+        if !keep {
+            let _ = shared.db.meta_delete(&meta);
+        }
+    }
+}
+
+/// One turn; false when it needs no more tending.
+fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
+    let t = unix_now();
+    if t - turn.first > KEEP_TURN_SECS {
+        return false;
+    }
+    // Its answer took the "thinking" message's place: done.
+    if crate::telegram::hub_interim(shared, turn.chat, turn.thread).is_none() {
+        return t - turn.at < SEND_GRACE_SECS;
+    }
+    let Some(w) = cfg
+        .workers
+        .iter()
+        .find(|w| w.enabled && !w.local && w.name == turn.worker)
+        .cloned()
+    else {
+        return false;
+    };
+    let Some(view) = fresh_view(shared, &w) else {
+        return true;
+    };
+    let key = turn.key();
+    let row = view.status.as_ref().and_then(|s| row_of(s, &key));
+    let agent = crate::telegram::configured_agent_name(shared);
+    match row {
+        Some((status, _)) if status == "running" => {
+            show(
+                shared,
+                turn,
+                state_text(&agent, &turn.worker, TurnState::Running, turn.moved()),
+            );
+            // Running: nothing left to move; its answer ends the message.
+            false
+        }
+        Some((status, why)) if status == "queued" => {
+            let busy = chat_load(&view, cfg.hub.placement_max_load).busy;
+            let why = why.or(busy);
+            let after = cfg.hub.assistant_move_after;
+            let due = !after.is_zero() && t - turn.at >= after.as_secs() as i64;
+            if due && !turn.stay && turn.moves < MAX_MOVES {
+                let reason = format!(
+                    "queued {}s: {}",
+                    t - turn.at,
+                    why.as_deref().unwrap_or("waiting for its turn")
+                );
+                if move_turn(shared, cfg, &w, turn, &reason) {
+                    turn.save(&shared.db);
+                    return true;
+                }
+            }
+            let text = state_text(
+                &agent,
+                &turn.worker,
+                TurnState::Queued(why.as_deref()),
+                turn.moved(),
+            );
+            show(shared, turn, text);
+            turn.save(&shared.db);
+            true
+        }
+        // Not listed yet, or over: its answer is on its way.
+        _ => true,
+    }
+}
+
+/// Edit the "thinking" message to `text` when it says something else.
+fn show(shared: &Shared, turn: &mut Turn, text: String) {
+    if text == turn.shown {
+        return;
+    }
+    if crate::telegram::edit_hub_interim(shared, turn.chat, turn.thread, &text, turn.markup.clone())
+    {
+        turn.shown = text;
+    }
+}
+
+/// Move a queued turn off `old` to a worker that is not busy. False when
+/// there is none or `old` would not let it go (then it stays there).
+fn move_turn(
+    shared: &Shared,
+    cfg: &crate::config::Config,
+    old: &WorkerEntry,
+    turn: &mut Turn,
+    why: &str,
+) -> bool {
+    let views = views(shared);
+    let mut skip = vec![old.name.clone()];
+    if !turn.from.is_empty() {
+        skip.push(turn.from.clone());
+    }
+    let Some(p) = place(
+        &views,
+        &cfg.hub.assistant_hosts,
+        None,
+        &skip,
+        cfg.hub.placement_max_load,
+    ) else {
+        return false;
+    };
+    if p.busy.is_some() {
+        return false;
+    }
+    let key = turn.key();
+    let drop = Request {
+        kind: Kind::Move,
+        chat: turn.chat,
+        text: String::new(),
+        key: key.clone(),
+        message_id: None,
+        slack: None,
+        thread: turn.thread,
+    };
+    if let Err(e) = send(shared, old, &drop) {
+        tracing::info!(worker = %old.name, task = %key, "hub: the assistant turn stays where it is: {e}");
+        turn.stay = true;
+        return false;
+    }
+    let new = p.worker;
+    let req = Request {
+        kind: Kind::Chat,
+        text: turn.text.clone(),
+        key: String::new(),
+        ..drop
+    };
+    match send(shared, &new, &req) {
+        Ok(outs) => {
+            let mut markup = None;
+            for mut o in answer(shared, &new, &req, outs) {
+                if o.text.starts_with(crate::telegram::INTERIM_PREFIX)
+                    && o.edit_message_id.is_none()
+                {
+                    markup = o.markup;
+                    continue;
+                }
+                o.thread_id = turn.thread;
+                crate::telegram::send_from_hub(shared, o);
+            }
+            let _ = shared.db.meta_set(META_PICK, &new.name);
+            tracing::info!(from = %old.name, to = %new.name, task = %key, "hub: moved a queued assistant turn ({why})");
+            turn.from = old.name.clone();
+            turn.from_why = why.to_string();
+            turn.worker = new.name.clone();
+            turn.at = unix_now();
+            turn.moves += 1;
+            if markup.is_some() {
+                turn.markup = markup;
+            }
+            let agent = crate::telegram::configured_agent_name(shared);
+            let text = state_text(&agent, &new.name, TurnState::Running, turn.moved());
+            show(shared, turn, text);
+            true
+        }
+        Err(e) => {
+            // Put it back where it was: it waits there again.
+            tracing::warn!(to = %new.name, task = %key, "hub: moving the assistant turn failed ({e}); handing it back to {}", old.name);
+            let _ = send(shared, old, &req);
+            turn.at = unix_now();
+            turn.stay = true;
+            false
+        }
+    }
+}
+
+/// Hub service: tend the turns it placed every few seconds.
+pub async fn tend_loop(shared: std::sync::Arc<Shared>) {
+    loop {
+        tokio::time::sleep(TEND_EVERY).await;
+        let on =
+            routes_here(&shared) && !shared.config.read().unwrap().hub.assistant_hosts.is_empty();
+        if !on {
+            continue;
+        }
+        let s = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || tend_turns(&s)).await;
+    }
+}
+
+// ------------------------------------------------------------- worker side
+
+/// Worker side of a move: drop this chat's assistant turn `key` while it
+/// has not started (its messages marked taken, the task back to waiting).
+/// The reason when it cannot.
+pub fn release_queued(shared: &Shared, key: &str) -> std::result::Result<(), String> {
+    // Under the in-flight lock: the scheduler registers a run there before
+    // it claims the task, so the turn is either started or dropped.
+    let inflight = crate::util::lock_or_recover(&shared.inflight);
+    if inflight.contains_key(key) {
+        return Err("its run has started".into());
+    }
+    let task = match shared.db.get_task(key) {
+        Ok(Some(t)) => t,
+        Ok(None) => return Err("no such turn here".into()),
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    if task.status != "queued" {
+        return Err(format!("it is {}, not queued", task.status));
+    }
+    let ids: Vec<i64> = shared
+        .db
+        .pending_messages(key)
+        .map_err(|e| format!("{e:#}"))?
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    if ids.is_empty() {
+        return Err("it has no message waiting".into());
+    }
+    // Run id 0: taken by no run here (the turn runs on another worker).
+    shared
+        .db
+        .mark_consumed(&ids, 0)
+        .and_then(|_| shared.db.set_status(key, "waiting"))
+        .map_err(|e| format!("{e:#}"))?;
+    drop(inflight);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

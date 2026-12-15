@@ -65,6 +65,10 @@ pub enum Kind {
     /// one of its commands ([`assistant_word`]), for the worker that runs
     /// the assistant. An older worker refuses it (400).
     Chat,
+    /// #525: the hub moves this chat's assistant turn (`key`) to another
+    /// worker: drop it here if it has not started. 409 when it has (or there
+    /// is none). An older worker refuses it (400), and the turn stays.
+    Move,
 }
 
 /// Where a Slack message came from, so the worker answers in Slack's form
@@ -1024,6 +1028,7 @@ fn what(req: &Request) -> &'static str {
         Kind::Message => " Nothing was sent.",
         Kind::Reply | Kind::Chat => " Your message was not sent.",
         Kind::Callback => " Nothing changed.",
+        Kind::Move => " The turn stays there.",
     }
 }
 
@@ -1236,6 +1241,21 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     {
         return err(400, "not a task key");
     }
+    if req.kind == Kind::Move {
+        if crate::telegram::chat_from_assistant_key(&req.key) != Some(req.chat) {
+            return err(400, "not this chat's assistant key");
+        }
+        return match placement::release_queued(shared, &req.key) {
+            Ok(()) => {
+                tracing::info!(task = %req.key, "worker chat: the hub moved a queued assistant turn to another worker");
+                Reply {
+                    code: 200,
+                    body: json!({"ok": true, "outgoing": []}),
+                }
+            }
+            Err(why) => err(409, &why),
+        };
+    }
     tracing::info!(kind = ?req.kind, slack = req.slack.is_some(), "worker chat: command from the hub's chat bot");
     match crate::telegram::run_forwarded(shared, &req) {
         Ok((outs, docs)) => {
@@ -1268,6 +1288,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
 
 pub mod assistant;
 pub mod fanout;
+pub mod placement;
 
 #[cfg(test)]
 mod tests;

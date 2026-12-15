@@ -54,17 +54,19 @@ use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,
 };
 pub use client::assistant_footer_html;
+pub use client::configured_agent_name;
 pub(crate) use client::send_alert_to_chat_once_timeout;
 pub use client::{
-    assistant_started, cancel_markup, doctor_markup, interim_done_text, interim_working_text,
-    provider_label, send_alert, send_alert_to_chat_once, INTERIM_PREFIX, INTERIM_QUEUED_TEXT,
+    assistant_started, cancel_markup, doctor_markup, edit_hub_interim, hub_interim,
+    interim_done_text, interim_working_text, is_working_text, provider_label, send_alert,
+    send_alert_to_chat_once, send_from_hub, INTERIM_PREFIX, INTERIM_QUEUED_TEXT,
 };
 #[cfg(test)]
 pub(crate) use client::{classify_status, classify_transport, retry_send, SendOutcome, SendPolicy};
 use client::{
-    configured_agent_name, current_thread, drafts_supported, finish_interim, inflight_provider,
-    send_all, send_chat_action, send_message_draft, send_one, send_one_markdown_footer,
-    send_outgoing, with_thread,
+    current_thread, drafts_supported, finish_interim, inflight_provider, send_all,
+    send_chat_action, send_message_draft, send_one, send_one_markdown_footer, send_outgoing,
+    with_thread,
 };
 pub use commands::handle_update;
 
@@ -196,6 +198,11 @@ pub(crate) fn end_hub_interim(
     with_thread(thread, || {
         let _ = finish_interim(shared, cfg, chat, None, true);
     });
+}
+
+/// #525: the assistant session key of Telegram chat `chat` (topic `thread`).
+pub(crate) fn tg_assistant_key(chat: i64, thread: Option<i64>) -> String {
+    with_thread(thread.filter(|t| *t > 0), || assistant_task_key(chat))
 }
 
 /// The Telegram private-chat topic of the message being handled, if any.

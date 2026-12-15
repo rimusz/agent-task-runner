@@ -2552,6 +2552,8 @@ On the hub:
 upgrade_hold = false          # true: hand out no upgrade slot (a release you roll out by hand)
 command_token_file = ""       # file with the key a worker's chat bot sends to POST /hub/command, and the hub's bot sends to a worker's POST /worker/chat; empty = both are off
 assistant_worker = ""         # the worker that runs the assistant for the hub's chat bot: a [[worker]] name, "hub-host" (the worker on this host), or empty = the hub picks one and keeps it
+assistant_hosts = []          # chat turn placement order, e.g. ["hub", "least_loaded"]: "hub" (the worker on this host), "least_loaded", or a [[worker]] name; empty = assistant_worker / the hub's kept pick
+assistant_move_after = "60s"  # with assistant_hosts: a turn still queued on a busy worker after this long moves to an idle one; 0 = never
 ```
 
 `command_token_file` (on the hub, and under `[hub_report]` on the worker that
@@ -2603,6 +2605,34 @@ command_token_file` key as a bearer token (to an `https://` or loopback
 `hub_url` only): with the key the hub keeps their buttons (Confirm, Retry,
 an item's replies), without it only their links. Details:
 [hub-and-workers.md](hub-and-workers.md#the-assistant-through-the-hub).
+
+`assistant_hosts` (#525) places every chat turn by load instead of keeping
+one worker. The hub tries the entries in order and takes the first worker
+that is not busy: `hub` (also `hub-host`) is the worker on the hub's own host
+(the hub service runs no turns itself), `least_loaded` is the lightest worker
+(lower load per core, then more available memory, then fewer tasks), and
+any other entry is a `[[worker]]` name. `least_loaded` keeps the chat on the
+worker it used last while that worker is not busy, so its session (and the
+provider's prompt cache) stays warm. A worker is busy when its host gate
+would hold a new turn (`/status` `host.waiting`: load, memory, pressure,
+swap, cooldown) or its load per core is over its `[host] max_load` (else
+`placement_max_load`). When every listed worker is busy, the lightest of them
+takes the turn; a drained or held worker only when no other is up. Each
+worker keeps its own conversation, memory, items and reminders, so a chat
+that moves starts a fresh session there. Empty (the default) keeps the
+behaviour above: `assistant_worker`, else the hub's kept pick;
+`assistant_hosts` wins when both are set.
+
+With `assistant_hosts` set, the hub's Telegram "thinking" message shows the
+turn's state, edited in place: `⏳ queued on worker <name>: <why>` while it
+waits, `⏳ <agent> is thinking… (worker <name>)` once it runs, and `moved
+from worker <name> (<why>)` after a move. `assistant_move_after` (default
+`60s`, `0` = never): a turn still queued after this long moves to a worker
+that is not busy. The old worker drops it only while it has not started (an
+older worker that does not know the move keeps it), and the new one gets the
+same message. A turn moves at most twice. Slack turns are placed the same way
+but their message does not change. Details:
+[hub-and-workers.md](hub-and-workers.md#chat-turns-on-the-least-loaded-worker).
 
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue
 of that repo is only ever assigned or moved to a worker in its list, and it

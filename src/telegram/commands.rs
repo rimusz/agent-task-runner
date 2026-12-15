@@ -433,6 +433,8 @@ pub(crate) fn run_forwarded(
                 )],
                 Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
                 Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
+                // #525: `hub_chat::receive` answers a move itself.
+                Kind::Move => Vec::new(),
                 // #447 part 3: chat with the assistant, as this worker's bot
                 // would take it. Its answer rides on this worker's reports.
                 Kind::Chat => {

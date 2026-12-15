@@ -510,9 +510,38 @@ Which host runs it is said in the chat: the first answer after the hub picked a 
 
 The answer, and everything else the assistant's worker sends to a chat on its own (watch cards, reminders, an item's question, a retry line), rides on that worker's reports to the hub, as a task's reply does ([above](#task-commands-through-the-hub)): the hub's bot sends it (Markdown as Telegram HTML; a long answer in up to 6 parts, the rest cut with a note) and takes down its "thinking" message. A Telegram private-chat topic keeps its own session on the worker (`tg<chat>_t<topic>`) and gets its answer in that topic. A report carries the worker's key (`[hub_report] command_token_file`, only to an `https://` or loopback `hub_url`); with it, the hub keeps the buttons of these messages (the assistant's Confirm, watch's Retry and Switch provider, an item's quick replies) so a tap goes back to that worker. A report without the key, or with another key, keeps only links. When the hub is down, the worker sends them itself after 10 minutes if it has a bot token (without buttons), else keeps them for a day.
 
+##### Chat turns on the least loaded worker
+
+A worker busy with builds holds a new assistant turn in its queue like any task (its `[host]` gate), so a chat on that worker waits for minutes while others sit idle. `[hub] assistant_hosts` (#525) places each turn again from the load and memory the workers report on `/status`:
+
+```toml
+[hub]
+assistant_hosts = ["hub", "least_loaded"]  # the worker on this host first, else the lightest
+assistant_move_after = "60s"               # a turn queued this long on a busy worker moves
+```
+
+| Entry | Worker |
+|---|---|
+| `hub` (or `hub-host`) | the worker on the hub's own host (a loopback `status_url`); the hub service itself runs no turns |
+| `least_loaded` | the lightest worker: lower load per core, then more available memory, then fewer tasks. The chat's last worker keeps the turn while it is not busy, so its warm session and prompt cache are used |
+| a `[[worker]]` name | that worker |
+
+The first entry with a worker that is not busy takes the turn. Busy means the worker's host gate would hold a new turn now (`/status` `host.waiting`: load, memory, pressure, swap or cooldown) or its load per core is over its `[host] max_load` (else the hub's `placement_max_load`). When every listed worker is busy, the lightest of them takes it. A drained or held worker only takes it when no other is up. Empty (the default) keeps the table above (`assistant_worker` or the hub's kept pick); `assistant_hosts` wins when both are set.
+
+The Telegram "thinking" message then shows the turn's state, edited in place every few seconds until the answer replaces it:
+
+| Message | Meaning |
+|---|---|
+| `⏳ <agent> is thinking… (worker <name>)` | the worker took the turn or started its run |
+| `⏳ queued on worker <name>: <why>` | it waits there; `<why>` is the worker's own reason (`CPU load 12.00 on 8 cores > 1.00 per core`, `available memory …`) |
+| `⏳ queued behind the current reply on worker <name>…` | the chat's previous turn still runs there |
+| `… moved from worker <name> (<why>)` | the turn left that worker, and why (`queued 61s: CPU load …`, or the worker was busy when the message came) |
+
+A turn still queued after `assistant_move_after` (default `60s`, `0` = never) moves to a worker that is not busy: the hub asks the old worker to drop it (`POST /worker/chat`, kind `move`; it does only while the turn has not started) and sends the same message to the new one. A turn that started, or a worker older than this release, keeps it. A turn moves at most twice and never back to the worker it left. Each worker keeps its own conversation, memory, items and reminders: a moved chat starts a fresh session on the new worker (a cold cache beats a four-minute wait). Slack turns are placed the same way; their message does not change.
+
 `/watch [on|off|status]` goes to every enabled worker: each one watches its own tasks and posts its cards to this chat through the hub; the reply lists what each worker said. A worker needs `[telegram.watch] enabled = true` (and the assistant on, for diagnoses) in its own config.
 
-On each worker that runs the assistant (`config.toml`): `[telegram] enabled = false` with `allowed_chat_ids` (and `[slack]` user ids for Slack), `[telegram.assistant] enabled = true` and its providers, `[hub_report] hub_url` and `command_token_file`. On the hub: `[hub] command_token_file`, and `assistant_worker` if you want to choose.
+On each worker that runs the assistant (`config.toml`): `[telegram] enabled = false` with `allowed_chat_ids` (and `[slack]` user ids for Slack), `[telegram.assistant] enabled = true` and its providers, `[hub_report] hub_url` and `command_token_file`. On the hub: `[hub] command_token_file`, and `assistant_worker` or `assistant_hosts` if you want to choose.
 
 | Reply | Meaning |
 |---|---|

@@ -305,6 +305,8 @@ bind = "127.0.0.1"
 # upgrade_hold = false            # true: hand no upgrade slot to workers that follow the hub ([upgrade] follow_hub)
 # command_token_file = ""         # file with the key a worker's chat bot sends for /drain, /undrain, /workers, /hosts, /hub cycles|reassign|reset, and the hub's bot sends with task commands to a worker; empty = off
 # assistant_worker = ""           # the worker that runs the assistant for the hub's chat bot: a [[worker]] name, "hub-host", or empty = the hub picks one and keeps it
+# assistant_hosts = []            # chat turn placement order, e.g. ["hub", "least_loaded"] or a [[worker]] name; empty = assistant_worker / the hub's kept pick
+# assistant_move_after = "60s"    # with assistant_hosts: a turn queued this long on a busy worker moves to an idle one; 0 = never
 #
 # One block per machine that runs tasks.
 # [[worker]]
