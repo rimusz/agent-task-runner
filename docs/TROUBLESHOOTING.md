@@ -95,7 +95,7 @@ The first line of `atr status` ends with `intake=on|paused  github=on|off|paused
 `intake=` is only the pause switch (`atr pause` / `atr resume`). `github=` is the
 label poller: `off` means GitHub intake is off in the config, and a second line
 gives the setting, for example `github intake: off  ([github] enabled = false)`.
-`atr run`, HTTP and MCP still take tasks then; labelled issues are not picked
+`atr add`, `atr submit`, HTTP and MCP still take tasks then; labelled issues are not picked
 up. `atr status --json` and `/status` carry the same as
 `github_intake` (`state`, `reason`), `atr doctor` has a `github intake` line,
 and the dashboard header shows `GitHub intake off`. The serve log has one INFO
