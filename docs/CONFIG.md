@@ -621,9 +621,11 @@ host_dir = "~/atr-ops"
 `events` filters task-lifecycle Telegram notifies (`start`, `finished`,
 `verify_retry`, `failed`, `needs_attention`, `stalled`, `cap_reached`,
 `fallback`, `cancelled`, `retry`, `held`, `planned`, `review`, `quota_skip`,
-`compare`, `hook`, `upgrade_done`, `upgrade_failed`, plus opt-in `cache_miss`). Empty sends every standard event
+`compare`, `hook`, `waiting_for_input`, `upgrade_done`, `upgrade_failed`,
+`human_prompt`, `login_health`, plus opt-in `cache_miss`). Empty sends every standard event
 (excluding opt-in `cache_miss`, which only fires when listed explicitly).
-`alerts = "failures"` keeps only `failed`, `needs_attention`, `held`, `waiting_for_input`, `upgrade_failed`, and
+`alerts = "failures"` keeps only `failed`, `needs_attention`, `held`,
+`waiting_for_input`, `upgrade_failed`, `human_prompt`, `login_health`, and
 run-time cap alerts with no resumes left (`all` is the default). A filter that
 lists `stalled` but not `cap_reached` still delivers cap alerts (the text is
 never stall / CLI hang / heartbeat). `daily_summary = "04:00 UTC"` sends a daily
@@ -2384,6 +2386,85 @@ memory_mb = 512
 
 `[hub.cost]` keys other than `coding`, `proof`, and `research`, a negative
 `cores`, or a negative `placement_max_load` are config errors.
+
+### Worker human-prompt and CLI login health checks (`[prompt_alert]`)
+
+Opt-in, per-worker checks (#510), off by default. Both flags are independent
+and can be turned on separately on the workers that need them. Results ride on
+the worker's `[hub_report]` reports to the hub; **only the hub notifies**
+(through its Telegram and Slack bot, text only). The worker never sends chat
+messages itself for this feature, even when the hub is unreachable.
+
+```toml
+[prompt_alert]
+enabled = false               # macOS workers only: check for prompts waiting on a human (ignored on non-macOS)
+interval = "5m"               # how often to check for prompts; 1m to 1h
+login_check = false           # macOS and Linux: daily CLI login health check for enabled providers
+login_interval = "24h"        # how often to check saved CLI logins; 1m to 7d
+login_warn_before = "72h"     # report logins expiring within this window; 1h to 30d
+```
+
+**macOS human prompts (`enabled = true`).** Every `interval`, a macOS worker
+checks for dialogs or states that wait on a person:
+
+- `auth_prompt` — password / authorization dialog (`SecurityAgent`, which also
+  draws keychain prompts; reported as `auth_prompt` because window titles are
+  never read)
+- `keychain_prompt` — dedicated keychain prompt UI (`Keychain Circle Notification`)
+- `permission_prompt` — TCC "would like to access" request (`UserNotificationCenter`,
+  confirmed by visible dialog window metadata when available; note that
+  `UserNotificationCenter` can also display other background-app dialogs)
+- `update_prompt` — software-update or restart popup (`SoftwareUpdateNotificationManager`,
+  `SoftwareUpdateLauncher`, `InstallAssistant`, confirmed by visible window
+  metadata when available)
+- `loginwindow` — no console user logged in at the desktop (`/dev/console`
+  owned by `root` or reported as `loginwindow`)
+
+**No screen capture and no extra macOS permissions.** There is no screenshot
+option, no screen-capture code, and no Screen Recording or Accessibility
+permission request anywhere in atr:
+
+- Process listing (`ps` / `sysctl KERN_PROC_ALL`) and `/dev/console` ownership
+  need no special permission.
+- Window metadata (`CGWindowListCopyWindowInfo`) reads only owning PID
+  (`kCGWindowOwnerPID`), window layer (`kCGWindowLayer`), and bounds
+  (`kCGWindowBounds`), resolving each PID against the process list. It never
+  reads window titles (`kCGWindowName`) and never depends on owner names
+  (`kCGWindowOwnerName`).
+- **Session context:** `CGWindowListCopyWindowInfo` returns `NULL` outside a
+  GUI security session (such as an SSH shell or a LaunchDaemon). Run the worker
+  in its Aqua LaunchAgent desktop session; if the window list is unavailable,
+  atr falls back to process-based detection and logs it once without alerting
+  about itself.
+- **Login window caveat:** Because atr's macOS LaunchAgent uses
+  `LimitLoadToSessionType = Aqua`, after a reboot with nobody logged in at the
+  desktop the worker service is not running yet and cannot report `loginwindow`
+  (the hub's stale-heartbeat view applies instead). `loginwindow` can only be
+  reported while the worker process is still running and the console has no
+  logged-in user.
+- On non-macOS workers, `enabled = true` is ignored and logged once at startup.
+
+**Daily CLI login health check (`login_check = true`).** Runs on both macOS and
+Linux workers every `login_interval` (default `24h`). Checks the saved logins
+of enabled `claude`, `grok`, `codex`, `cursor`, `agy` (Antigravity), and
+`opencode` providers (skipping local `spark` and `ollama` providers):
+
+- Reports each CLI as `ok`, `expiring` (within `login_warn_before`, default
+  `72h`, with expiry time in UTC), `expired`, `logged_out`, or `unknown`.
+- **No secret values:** only status and expiry timestamps are read; token,
+  refresh-token, and API-key values are never logged, stored, or sent.
+- **Unreadable status is `unknown`:** a locked macOS login keychain or an
+  unreadable credential file is reported as `unknown`, not `logged_out`, and
+  sends no alert.
+- **Interaction with the legacy daily auth probe:** atr also has a built-in
+  worker-side daily auth probe (`src/auth_probe.rs`) that warns 24 hours before
+  expiry from the worker itself when `login_check = false`. When a worker turns
+  on `[prompt_alert] login_check = true`, that older worker-sent daily alert is
+  suppressed so the hub sends the single alert without duplicates.
+
+Hub-side notification events (`human_prompt`, `login_health`), alert wording,
+deduplication, and restart persistence:
+[HUB.md](HUB.md#human-prompts-and-cli-login-health).
 
 ### Follow the hub's version (`[upgrade] follow_hub`)
 
