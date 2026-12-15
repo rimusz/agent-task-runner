@@ -305,6 +305,10 @@ bind = "127.0.0.1"
 # upgrade_hold = false            # true: hand no upgrade slot to workers that follow the hub ([upgrade] follow_hub)
 # command_token_file = ""         # file with the key a worker's chat bot sends for /drain, /undrain, /workers, /hosts, /hub cycles|reassign|reset, and the hub's bot sends with task commands to a worker; empty = off
 # assistant_worker = ""           # the worker that runs the assistant for the hub's chat bot: a [[worker]] name, "hub-host", or empty = the hub picks one and keeps it
+# pr_watch = false                # opt-in per-PR watch: queue one same-branch fix on merge conflict or red required check, ping repo owner on quiet items; [[repo]] pr_watch overrides per repo
+# pr_watch_interval = "5m"        # how often the hub checks open PRs when pr_watch is on
+# pr_watch_quiet_after = "120m"   # send one quiet ping to the repo owner after this long with no activity; 0 = off
+# pr_watch_max_tries = 2          # max automatic same-branch fix tries per PR before sending back to the repo owner
 #
 # One block per machine that runs tasks.
 # [[worker]]

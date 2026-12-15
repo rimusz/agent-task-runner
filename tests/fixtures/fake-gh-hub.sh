@@ -23,6 +23,13 @@
 #   fake-gh-hub.sh labels <owner/repo> <label[,label...]>   the repo's labels
 #   fake-gh-hub.sh head <owner/repo> <N> <sha>      make it a pull request whose
 #                                                    head is <sha> (or move it)
+#   fake-gh-hub.sh pr-meta <owner/repo> <N> <key> <val>
+#                                                    set PR watch metadata
+#                                                    (branch, base, mergeable,
+#                                                    merge_state, checks, threads,
+#                                                    updated_at, committed_at,
+#                                                    reviewed_at, commented_at, draft)
+#   fake-gh-hub.sh rate-limit on|off                 simulate GitHub rate limit
 #   fake-gh-hub.sh show
 #
 # Like gh, `issue list` returns open issues only, and `issue view` reports
@@ -89,11 +96,16 @@ state_of() {
   if [[ -f "$1/$2.state" ]]; then cat "$1/$2.state"; else printf 'OPEN'; fi
 }
 
+file_or() {
+  if [[ -f "$1" ]]; then cat "$1"; else printf '%s' "$2"; fi
+}
+
 issue_json() {
-  local dir="$1" n="$2" title="issue $2"
+  local dir="$1" n="$2" repo="${3:-}" title="issue $2" updated
   if [[ -f "$dir/$n.title" ]]; then title=$(cat "$dir/$n.title"); fi
-  printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","labels":%s}' \
-    "$n" "$title" "$(state_of "$dir" "$n")" "$(labels_json "$dir/$n.labels")"
+  updated=$(file_or "$dir/$n.updated_at" "2026-01-01T00:00:00Z")
+  printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","updatedAt":"%s","url":"https://github.com/%s/issues/%s","labels":%s}' \
+    "$n" "$title" "$(state_of "$dir" "$n")" "$updated" "$repo" "$n" "$(labels_json "$dir/$n.labels")"
 }
 
 # When a merged one merged. The fixture keeps no clock.
@@ -160,21 +172,54 @@ if [[ "$cmd" == "head" ]]; then
   exit 0
 fi
 
+if [[ "$cmd" == "pr-meta" ]]; then
+  dir=$(repo_dir "$2")
+  mkdir -p "$dir"
+  printf '%s' "$5" > "$dir/$3.$4"
+  exit 0
+fi
+
+if [[ "$cmd" == "rate-limit" ]]; then
+  if [[ "${2:-}" == "on" ]]; then
+    printf '%s' "${3:-http}" > "$STATE/RATE_LIMIT"
+  else
+    rm -f "$STATE/RATE_LIMIT"
+  fi
+  exit 0
+fi
+
+check_rate_limit() {
+  if [[ -f "$STATE/RATE_LIMIT" ]]; then
+    if [[ "$(cat "$STATE/RATE_LIMIT")" == "graphql" ]]; then
+      printf '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded"}]}\n'
+      exit 0
+    fi
+    echo "gh: API rate limit exceeded (HTTP 403)" >&2
+    exit 1
+  fi
+}
+
 pr_json() {
-  local dir="$1" n="$2" title="pr $2"
+  local dir="$1" n="$2" repo="${3:-}" title="pr $2" branch base updated draft
   if [[ -f "$dir/$n.title" ]]; then title=$(cat "$dir/$n.title"); fi
-  printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","headRefOid":"%s","labels":%s}' \
-    "$n" "$title" "$(state_of "$dir" "$n")" "$(cat "$dir/$n.head")" "$(labels_json "$dir/$n.labels")"
+  branch=$(file_or "$dir/$n.branch" "pr-$n")
+  base=$(file_or "$dir/$n.base" "main")
+  updated=$(file_or "$dir/$n.updated_at" "2026-01-01T00:00:00Z")
+  draft=$(file_or "$dir/$n.draft" "false")
+  printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","headRefOid":"%s","headRefName":"%s","baseRefName":"%s","updatedAt":"%s","isDraft":%s,"url":"https://github.com/%s/pull/%s","labels":%s}' \
+    "$n" "$title" "$(state_of "$dir" "$n")" "$(cat "$dir/$n.head")" "$branch" "$base" "$updated" "$draft" "$repo" "$n" "$(labels_json "$dir/$n.labels")"
 }
 
 if [[ "$cmd" == "pr" && ( "$sub" == "list" || "$sub" == "view" ) ]]; then
-  dir=$(repo_dir "$(flag --repo "$@")")
+  check_rate_limit
+  repo=$(flag --repo "$@")
+  dir=$(repo_dir "$repo")
   if [[ "$sub" == "view" ]]; then
     if [[ ! -f "$dir/$3.head" ]]; then
       echo "fake-gh-hub: no pull request $3" >&2
       exit 1
     fi
-    pr_json "$dir" "$3"
+    pr_json "$dir" "$3" "$repo"
     echo
     exit 0
   fi
@@ -185,8 +230,8 @@ if [[ "$cmd" == "pr" && ( "$sub" == "list" || "$sub" == "view" ) ]]; then
     n=$(basename "$f" .labels)
     [[ -f "$dir/$n.head" ]] || continue
     if [[ "$(state_of "$dir" "$n")" != "OPEN" ]]; then continue; fi
-    if has_label "$f" "$label"; then
-      out="$out${out:+,}$(pr_json "$dir" "$n")"
+    if [[ -z "$label" ]] || has_label "$f" "$label"; then
+      out="$out${out:+,}$(pr_json "$dir" "$n" "$repo")"
     fi
   done
   printf '[%s]\n' "$out"
@@ -204,7 +249,9 @@ if [[ "$cmd" == "show" ]]; then
 fi
 
 if [[ "$cmd" == "issue" && "$sub" == "list" ]]; then
-  dir=$(repo_dir "$(flag --repo "$@")")
+  check_rate_limit
+  repo=$(flag --repo "$@")
+  dir=$(repo_dir "$repo")
   label=$(flag --label "$@")
   out=""
   for f in "$dir"/*.labels; do
@@ -214,8 +261,8 @@ if [[ "$cmd" == "issue" && "$sub" == "list" ]]; then
     if [[ "$(state_of "$dir" "$n")" != "OPEN" ]]; then continue; fi
     # `gh issue list` does not return pull requests.
     if [[ -f "$dir/$n.head" ]]; then continue; fi
-    if has_label "$f" "$label"; then
-      out="$out${out:+,}$(issue_json "$dir" "$n")"
+    if [[ -z "$label" ]] || has_label "$f" "$label"; then
+      out="$out${out:+,}$(issue_json "$dir" "$n" "$repo")"
     fi
   done
   printf '[%s]\n' "$out"
@@ -223,12 +270,14 @@ if [[ "$cmd" == "issue" && "$sub" == "list" ]]; then
 fi
 
 if [[ "$cmd" == "issue" && "$sub" == "view" ]]; then
-  dir=$(repo_dir "$(flag --repo "$@")")
+  check_rate_limit
+  repo=$(flag --repo "$@")
+  dir=$(repo_dir "$repo")
   if [[ ! -f "$dir/$3.labels" ]]; then
     echo "fake-gh-hub: no issue $3" >&2
     exit 1
   fi
-  issue_json "$dir" "$3"
+  issue_json "$dir" "$3" "$repo"
   echo
   exit 0
 fi
@@ -272,6 +321,57 @@ fi
 
 if [[ "$cmd" == "issue" && "$sub" == "comment" ]]; then
   printf '%s#%s: %s\n' "$(flag --repo "$@")" "$3" "$(flag --body "$@")" >> "$STATE/comments.log"
+  exit 0
+fi
+
+# `gh api graphql` for per-PR watch (#511).
+if [[ "$cmd" == "api" && "$sub" == "graphql" ]]; then
+  check_rate_limit
+  owner=""; name=""; number=""
+  prev=""
+  for a in "${@:3}"; do
+    if [[ "$prev" == "-f" || "$prev" == "-F" || "$prev" == "--raw-field" || "$prev" == "--field" ]]; then
+      case "$a" in
+        owner=*) owner="${a#owner=}" ;;
+        name=*) name="${a#name=}" ;;
+        number=*) number="${a#number=}" ;;
+      esac
+    fi
+    prev="$a"
+  done
+  repo="$owner/$name"
+  dir=$(repo_dir "$repo")
+  if [[ -z "$number" || ! -f "$dir/$number.head" ]]; then
+    echo '{"data":{"repository":{"pullRequest":null}}}'
+    exit 0
+  fi
+  title="pr $number"
+  if [[ -f "$dir/$number.title" ]]; then title=$(cat "$dir/$number.title"); fi
+  state=$(state_of "$dir" "$number")
+  head=$(cat "$dir/$number.head")
+  branch=$(file_or "$dir/$number.branch" "pr-$number")
+  base=$(file_or "$dir/$number.base" "main")
+  mergeable=$(file_or "$dir/$number.mergeable" "MERGEABLE")
+  merge_state=$(file_or "$dir/$number.merge_state" "CLEAN")
+  updated=$(file_or "$dir/$number.updated_at" "2026-01-01T00:00:00Z")
+  committed=$(file_or "$dir/$number.committed_at" "$updated")
+  draft=$(file_or "$dir/$number.draft" "false")
+  checks=$(file_or "$dir/$number.checks" "[]")
+  threads=$(file_or "$dir/$number.threads" "[]")
+  reviews_json="[]"
+  if [[ -f "$dir/$number.reviewed_at" ]]; then
+    r_at=$(cat "$dir/$number.reviewed_at")
+    reviews_json="[{\"submittedAt\":\"$r_at\",\"updatedAt\":\"$r_at\"}]"
+  fi
+  comments_json="[]"
+  if [[ -f "$dir/$number.commented_at" ]]; then
+    c_at=$(cat "$dir/$number.commented_at")
+    comments_json="[{\"createdAt\":\"$c_at\",\"updatedAt\":\"$c_at\"}]"
+  fi
+  lbls="[]"
+  if [[ -f "$dir/$number.labels" ]]; then lbls=$(labels_json "$dir/$number.labels"); fi
+  printf '{"data":{"repository":{"pullRequest":{"number":%s,"title":"%s","url":"https://github.com/%s/pull/%s","state":"%s","isDraft":%s,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","mergeable":"%s","mergeStateStatus":"%s","updatedAt":"%s","labels":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","committedDate":"%s","statusCheckRollup":{"contexts":{"nodes":%s}}}}]},"reviewThreads":{"nodes":%s},"reviews":{"nodes":%s},"comments":{"nodes":%s}}}}}\n' \
+    "$number" "$title" "$repo" "$number" "$state" "$draft" "$branch" "$base" "$head" "$mergeable" "$merge_state" "$updated" "$lbls" "$head" "$committed" "$checks" "$threads" "$reviews_json" "$comments_json"
   exit 0
 fi
 

@@ -10,6 +10,7 @@ pub mod history;
 mod io;
 pub mod placement;
 mod policy;
+pub mod pr_watch;
 pub mod quota_trend;
 mod review_wake;
 pub mod router;
@@ -136,6 +137,18 @@ pub trait GhApi {
         state: &str,
         description: &str,
     ) -> Result<()>;
+    /// Open pull requests of `repo` for per-PR watch (#511).
+    fn list_open_prs(&self, _repo: &str) -> Result<Vec<pr_watch::PrListItem>> {
+        Ok(Vec::new())
+    }
+    /// Full per-PR watch snapshot in one GraphQL call (#511).
+    fn view_pr_watch(&self, _repo: &str, _number: i64) -> Result<Option<pr_watch::PrSnapshot>> {
+        Ok(None)
+    }
+    /// Open issues of `repo` for quiet-ping tracking (#511).
+    fn list_open_issues_for_quiet(&self, _repo: &str) -> Result<Vec<pr_watch::OpenIssueSnapshot>> {
+        Ok(Vec::new())
+    }
 }
 
 /// GitHub answers one [`Hub`] value has already read. A `Hub` is built for
@@ -171,6 +184,18 @@ pub trait Actions {
     /// Stop a task on this (the hub's own) worker for `/drain --cancel`.
     /// True when nothing is left to do.
     fn cancel_local(&self, key: &str) -> bool;
+    /// Queue a same-branch coding fix task on `worker` (#511). Returns the task key.
+    fn queue_branch_fix(
+        &self,
+        _worker: &WorkerEntry,
+        _req: &crate::hub_task::WorkerTaskRequest,
+    ) -> Result<String> {
+        anyhow::bail!("queue_branch_fix not configured")
+    }
+    /// Send a PR-watch sent-back or quiet ping to the repo owner via the `#424` route (#511).
+    fn notify_owner(&self, _id: &str, owner: &str, message: &str, urgent: bool) -> Result<()> {
+        self.wake(owner, message, urgent)
+    }
 }
 
 pub struct Env<'a> {
@@ -555,6 +580,16 @@ impl Hub<'_> {
             issues.sort_by_key(|i| i.number);
             for issue in issues {
                 seen.insert((repo.github.clone(), issue.number));
+                if self.cfg.hub_pr_watches(&repo)
+                    && pr_watch::has_active_fix(self.db, &repo.github, issue.number)
+                {
+                    tracing::debug!(
+                        repo = %repo.github,
+                        issue = issue.number,
+                        "hub: skipping intake claim while pr_watch fix task is active"
+                    );
+                    continue;
+                }
                 match self.claim(&repo.github, &issue, &statuses) {
                     Ok(true) => claimed += 1,
                     Ok(false) => {}
@@ -2804,12 +2839,14 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
     let mut last_intake: Option<Instant> = None;
     let mut last_outcome: Option<Instant> = None;
     let mut last_pushed: Option<Instant> = None;
+    let mut last_pr_watch: Option<Instant> = None;
     let mut announced = false;
     loop {
         let cfg = shared.config.read().unwrap().clone();
         if !cfg.hub.enabled {
             last_intake = None;
             last_outcome = None;
+            last_pr_watch = None;
             tokio::time::sleep(Duration::from_secs(60)).await;
             continue;
         }
@@ -2819,16 +2856,20 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
         }
         let due =
             |last: Option<Instant>, every: Duration| last.is_none_or(|t| t.elapsed() >= every);
-        let intake = due(last_intake, cfg.hub.poll_interval)
-            && !shared
-                .intake_paused
-                .load(std::sync::atomic::Ordering::Relaxed);
+        let intake_paused = shared
+            .intake_paused
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let intake = due(last_intake, cfg.hub.poll_interval) && !intake_paused;
         let outcome = due(last_outcome, cfg.hub.status_poll_interval);
+        let pr_watch = cfg.hub_pr_watch_any() && due(last_pr_watch, cfg.hub.pr_watch_interval);
         if intake {
             last_intake = Some(Instant::now());
         }
         if outcome {
             last_outcome = Some(Instant::now());
+        }
+        if pr_watch {
+            last_pr_watch = Some(Instant::now());
         }
         // A worker reported a task event. Leave the flag set until the gap
         // has passed, so a report is never dropped, only folded into one pass.
@@ -2842,7 +2883,7 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
         if pushed {
             last_pushed = Some(Instant::now());
         }
-        if intake || outcome || pushed {
+        if intake || outcome || pushed || pr_watch {
             let s = shared.clone();
             let c = cfg.clone();
             let res = tokio::task::spawn_blocking(move || {
@@ -2880,9 +2921,14 @@ pub async fn run_loop(shared: Arc<crate::app::Shared>) {
                     if intake {
                         hub.intake_tick()?;
                     }
+                    if pr_watch {
+                        if let Err(e) = hub.pr_watch_tick(None, intake_paused) {
+                            tracing::warn!("hub pr_watch tick failed: {e:#}");
+                        }
+                    }
                     // Usage history: 5 min cache per worker, so a call is cheap.
                     history::refresh(&s.db, &s.hub_view.history, &c);
-                    // #424: needs_attention a worker left to the hub.
+                    // #424: needs_attention a worker left to the hub (and pr_watch owner notices).
                     crate::hub_report::flush_sent_back(&c, &s.db);
                     anyhow::Ok(())
                 })();

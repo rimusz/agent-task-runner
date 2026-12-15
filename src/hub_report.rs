@@ -673,6 +673,44 @@ fn send_back(
     Ok((stored, refused))
 }
 
+/// Enqueue a hub-originated owner notice (e.g., per-PR watch sent-back or
+/// quiet ping, #511) into the `#424` durable outbox so [`flush_sent_back`]
+/// delivers it to `owner` over `[notify.tincan]` with the same dedupe and
+/// retry behaviour. Returns an error when `[notify.tincan]` is off or the
+/// owner name is invalid.
+pub fn enqueue_owner_notice(
+    cfg: &Config,
+    db: &crate::db::Db,
+    id: &str,
+    owner: &str,
+    message: &str,
+) -> Result<()> {
+    if !cfg.notify.tincan.enabled {
+        anyhow::bail!("[notify.tincan] is off on the hub");
+    }
+    let owner = crate::tincan::validate_agent("owner", owner)?;
+    if owner.is_empty() {
+        anyhow::bail!("owner agent is empty");
+    }
+    let id = clean(id);
+    if id.is_empty() {
+        anyhow::bail!("notice id is empty");
+    }
+    if db.meta_get(&format!("{SENT}{id}"))?.is_some()
+        || db.meta_get(&format!("{OUTBOX}{id}"))?.is_some()
+    {
+        return Ok(());
+    }
+    let out = Outgoing {
+        owner,
+        message: message.to_string(),
+        at: crate::db::now_rfc3339(),
+        tries: 0,
+        next: String::new(),
+    };
+    db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)
+}
+
 /// Send what the hub's outbox holds (#424). The hub loop calls it on every
 /// pass. A sent one leaves the outbox and is remembered (seven days); a
 /// failed one waits (five minutes per try, at most an hour) and is dropped,

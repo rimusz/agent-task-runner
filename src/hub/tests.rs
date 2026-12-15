@@ -5,6 +5,7 @@ use std::sync::Mutex;
 mod ack_prior;
 mod closed;
 mod delivery;
+mod pr_watch;
 mod proof_opt_out;
 mod reasons;
 mod review;

@@ -1,0 +1,786 @@
+//! Unit tests for hub per-PR watch (stage 1, #511).
+
+use super::*;
+use crate::hub::pr_watch::{self, CheckInfo, OpenIssueSnapshot, PrListItem, PrSnapshot};
+use crate::hub_task::WorkerTaskRequest;
+use std::sync::Mutex;
+
+const REPO: &str = "example/app-repo";
+const REPO2: &str = "example/other-repo";
+
+type PrViewMap = HashMap<(String, i64), Result<Option<PrSnapshot>, String>>;
+
+#[derive(Default)]
+struct MockPrGh {
+    calls: Mutex<Vec<String>>,
+    open_prs: Mutex<HashMap<String, Vec<PrListItem>>>,
+    pr_views: Mutex<PrViewMap>,
+    open_issues: Mutex<HashMap<String, Vec<OpenIssueSnapshot>>>,
+    list_err: Mutex<Option<String>>,
+}
+
+impl MockPrGh {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn set_pr(&self, repo: &str, pr: PrSnapshot) {
+        let item = PrListItem {
+            number: pr.number,
+            title: pr.title.clone(),
+            head_branch: pr.head_branch.clone(),
+            base_branch: pr.base_branch.clone(),
+            head_sha: pr.head_sha.clone(),
+            updated_at: pr.updated_at.clone(),
+            labels: pr.labels.clone(),
+            url: pr.url.clone(),
+            is_draft: pr.is_draft,
+        };
+        let mut list = self.open_prs.lock().unwrap();
+        let entry = list.entry(repo.to_string()).or_default();
+        entry.retain(|x| x.number != pr.number);
+        entry.push(item);
+        self.pr_views
+            .lock()
+            .unwrap()
+            .insert((repo.to_string(), pr.number), Ok(Some(pr)));
+    }
+}
+
+impl GhApi for MockPrGh {
+    fn list(&self, repo: &str, label: &str) -> Result<Vec<HubIssue>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("list:{repo}:{label}"));
+        Ok(Vec::new())
+    }
+    fn state(&self, repo: &str, issue: i64) -> Result<GhState> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("state:{repo}#{issue}"));
+        Ok(GhState::Open)
+    }
+    fn edit(&self, _repo: &str, _issue: i64, _add: &[String], _remove: &[String]) -> Result<()> {
+        Ok(())
+    }
+    fn comment(&self, _repo: &str, _issue: i64, _body: &str) -> Result<()> {
+        Ok(())
+    }
+    fn set_status(
+        &self,
+        _repo: &str,
+        _sha: &str,
+        _context: &str,
+        _state: &str,
+        _description: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn list_open_prs(&self, repo: &str) -> Result<Vec<PrListItem>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("list_open_prs:{repo}"));
+        if let Some(err) = self.list_err.lock().unwrap().as_ref() {
+            anyhow::bail!("{err}");
+        }
+        Ok(self
+            .open_prs
+            .lock()
+            .unwrap()
+            .get(repo)
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn view_pr_watch(&self, repo: &str, number: i64) -> Result<Option<PrSnapshot>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("view_pr_watch:{repo}#{number}"));
+        match self
+            .pr_views
+            .lock()
+            .unwrap()
+            .get(&(repo.to_string(), number))
+        {
+            Some(Ok(p)) => Ok(p.clone()),
+            Some(Err(e)) => anyhow::bail!("{e}"),
+            None => Ok(None),
+        }
+    }
+    fn list_open_issues_for_quiet(&self, repo: &str) -> Result<Vec<OpenIssueSnapshot>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("list_open_issues:{repo}"));
+        if let Some(err) = self.list_err.lock().unwrap().as_ref() {
+            anyhow::bail!("{err}");
+        }
+        Ok(self
+            .open_issues
+            .lock()
+            .unwrap()
+            .get(repo)
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+struct MockPrStatus {
+    status: Mutex<Value>,
+}
+
+impl Default for MockPrStatus {
+    fn default() -> Self {
+        Self {
+            status: Mutex::new(json!({
+                "ok": true,
+                "tasks": [],
+                "repos": [
+                    {"name": "app-repo", "github": REPO, "enabled": true, "mode": "normal"},
+                    {"name": "other-repo", "github": REPO2, "enabled": true, "mode": "normal"}
+                ],
+                "host": {"slots": {"coding": {"inflight": 0, "max": 2}, "testing": {"inflight": 0, "max": 2}, "research": {"inflight": 0, "max": 2}, "total": {"inflight": 0, "max": 4}}}
+            })),
+        }
+    }
+}
+
+impl StatusApi for MockPrStatus {
+    fn fetch(&self, _w: &WorkerEntry) -> Result<Value> {
+        Ok(self.status.lock().unwrap().clone())
+    }
+}
+
+struct MockPrActions {
+    now: Mutex<jiff::Timestamp>,
+    queued: Mutex<Vec<(String, WorkerTaskRequest)>>,
+    notices: Mutex<Vec<(String, String, String, bool)>>,
+}
+
+impl MockPrActions {
+    fn at(ts: &str) -> Self {
+        Self {
+            now: Mutex::new(crate::rfc3339::parse(ts).unwrap()),
+            queued: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
+        }
+    }
+    fn set_now(&self, ts: &str) {
+        *self.now.lock().unwrap() = crate::rfc3339::parse(ts).unwrap();
+    }
+    fn queued(&self) -> Vec<(String, WorkerTaskRequest)> {
+        self.queued.lock().unwrap().clone()
+    }
+    fn notices(&self) -> Vec<(String, String, String, bool)> {
+        self.notices.lock().unwrap().clone()
+    }
+}
+
+impl Actions for MockPrActions {
+    fn retry_local(&self, _key: &str) -> Result<()> {
+        Ok(())
+    }
+    fn wake(&self, _agent: &str, _message: &str, _urgent: bool) -> Result<()> {
+        Ok(())
+    }
+    fn now_hm(&self) -> (u32, u32) {
+        (12, 0)
+    }
+    fn now(&self) -> jiff::Timestamp {
+        *self.now.lock().unwrap()
+    }
+    fn cancel_local(&self, _key: &str) -> bool {
+        true
+    }
+    fn queue_branch_fix(&self, worker: &WorkerEntry, req: &WorkerTaskRequest) -> Result<String> {
+        let key = req.key.clone().unwrap_or_else(|| "fix-key".into());
+        self.queued
+            .lock()
+            .unwrap()
+            .push((worker.name.clone(), req.clone()));
+        Ok(key)
+    }
+    fn notify_owner(&self, id: &str, owner: &str, message: &str, urgent: bool) -> Result<()> {
+        self.notices.lock().unwrap().push((
+            id.to_string(),
+            owner.to_string(),
+            message.to_string(),
+            urgent,
+        ));
+        Ok(())
+    }
+}
+
+fn pr_watch_cfg(
+    dir: &std::path::Path,
+    hub_extra: &str,
+    repo1_extra: &str,
+    repo2_extra: &str,
+) -> Config {
+    let d = dir.display();
+    crate::config::parse_config_toml(&format!(
+        r#"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "app-repo"
+path = "{d}/app-repo"
+github = "{REPO}"
+owner = "app-owner"
+{repo1_extra}
+[[repo]]
+name = "other-repo"
+path = "{d}/other-repo"
+github = "{REPO2}"
+owner = "other-owner"
+{repo2_extra}
+[hub]
+enabled = true
+coding_class_label = "atr:code"
+{hub_extra}
+[[worker]]
+name = "host-a"
+label = "atr:host-a"
+local = true
+"#
+    ))
+    .unwrap()
+}
+
+fn base_pr(number: i64, sha: &str, updated_at: &str) -> PrSnapshot {
+    PrSnapshot {
+        number,
+        title: format!("PR {number}"),
+        url: format!("https://github.com/{REPO}/pull/{number}"),
+        state: "OPEN".into(),
+        is_draft: false,
+        head_branch: format!("feat/pr-{number}"),
+        base_branch: "main".into(),
+        head_sha: sha.into(),
+        mergeable: "MERGEABLE".into(),
+        merge_state_status: "CLEAN".into(),
+        updated_at: updated_at.into(),
+        labels: vec!["atr:code".into()],
+        last_commit_at: updated_at.into(),
+        last_review_at: String::new(),
+        last_comment_at: String::new(),
+        checks: vec![CheckInfo {
+            name: "ci".into(),
+            status: "COMPLETED".into(),
+            conclusion: "SUCCESS".into(),
+            is_required: Some(true),
+            is_status_context: false,
+        }],
+        unresolved_threads: 0,
+    }
+}
+
+fn run_tick(cfg: &Config, db: &Db, gh: &MockPrGh, status: &MockPrStatus, act: &MockPrActions) {
+    let memo = placement::Memo::default();
+    let rmemo = router::Memo::default();
+    let hub = Hub {
+        cfg,
+        db,
+        env: Env { gh, status, act },
+        memo: &memo,
+        router_memo: &rmemo,
+        gh_seen: GhSeen::default(),
+    };
+    hub.pr_watch_tick(None, false).unwrap();
+}
+
+#[test]
+fn feature_off_makes_zero_github_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "", "", "");
+    assert!(!cfg.hub.pr_watch);
+    assert!(!cfg.hub_pr_watch_any());
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    gh.set_pr(REPO, base_pr(1, "aaa1111", "2026-12-15T10:00:00Z"));
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(
+        gh.calls().is_empty(),
+        "expected zero gh calls, got {:?}",
+        gh.calls()
+    );
+    assert!(act.queued().is_empty());
+    assert!(act.notices().is_empty());
+}
+
+#[test]
+fn per_repo_opt_in_and_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    // Hub default off, repo 1 opted in -> only repo 1 is checked.
+    let cfg = pr_watch_cfg(dir.path(), "", "pr_watch = true", "");
+    assert!(cfg.hub_pr_watch_any());
+    let db = Db::open(&dir.path().join("s1.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let calls = gh.calls();
+    assert!(calls.iter().any(|c| c.contains(REPO)), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.contains(REPO2)), "{calls:?}");
+
+    // Hub default on, repo 2 opted out -> only repo 1 is checked.
+    let cfg2 = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db2 = Db::open(&dir.path().join("s2.db")).unwrap();
+    let gh2 = MockPrGh::default();
+    run_tick(&cfg2, &db2, &gh2, &status, &act);
+    let calls2 = gh2.calls();
+    assert!(calls2.iter().any(|c| c.contains(REPO)), "{calls2:?}");
+    assert!(!calls2.iter().any(|c| c.contains(REPO2)), "{calls2:?}");
+}
+
+#[test]
+fn clean_pr_takes_no_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    gh.set_pr(REPO, base_pr(10, "aaa1111", "2026-12-15T11:30:00Z"));
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(act.queued().is_empty());
+    assert!(act.notices().is_empty());
+    let rec = pr_watch::load_record(&db, REPO, 10).unwrap();
+    assert_eq!(rec.last_result, "clean");
+    assert_eq!(rec.tries_used, 0);
+    assert_eq!(rec.next_action, "none");
+}
+
+#[test]
+fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let mut pr = base_pr(12, "deadbeef1234", "2026-12-15T11:50:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    pr.merge_state_status = "DIRTY".into();
+    gh.set_pr(REPO, pr);
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let q = act.queued();
+    assert_eq!(q.len(), 1);
+    let (worker, req) = &q[0];
+    assert_eq!(worker, "host-a");
+    assert_eq!(req.branch, "feat/pr-12");
+    assert_eq!(req.labels, "atr:code");
+    assert!(
+        req.body.contains("merge `origin/main` into `feat/pr-12`"),
+        "{}",
+        req.body
+    );
+    assert!(req.body.contains("NEVER rebase"), "{}", req.body);
+    assert!(req.body.contains("NEVER force-push"), "{}", req.body);
+
+    // Same head polled again -> still only one task (deduped).
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(
+        act.queued().len(),
+        1,
+        "same head must never be queued twice"
+    );
+    let rec = pr_watch::load_record(&db, REPO, 12).unwrap();
+    assert_eq!(rec.tries_used, 1);
+    assert_eq!(rec.last_result, "conflict");
+}
+
+#[test]
+fn red_required_check_queues_one_fix_and_ignores_optional_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Optional check fails while required check passes -> clean, no task.
+    let mut pr_opt = base_pr(20, "aaa1111", "2026-12-15T11:50:00Z");
+    pr_opt.checks.push(CheckInfo {
+        name: "advisory-lint".into(),
+        status: "COMPLETED".into(),
+        conclusion: "FAILURE".into(),
+        is_required: Some(false),
+        is_status_context: false,
+    });
+    gh.set_pr(REPO, pr_opt);
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(
+        act.queued().is_empty(),
+        "optional failing check must not queue fix"
+    );
+
+    // Required check fails -> queues 1 fix naming the check.
+    let mut pr_req = base_pr(21, "bbb2222", "2026-12-15T11:50:00Z");
+    pr_req.checks = vec![CheckInfo {
+        name: "linux".into(),
+        status: "COMPLETED".into(),
+        conclusion: "FAILURE".into(),
+        is_required: Some(true),
+        is_status_context: false,
+    }];
+    gh.set_pr(REPO, pr_req);
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let q = act.queued();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].1.branch, "feat/pr-21");
+    assert!(q[0].1.body.contains("linux"), "{}", q[0].1.body);
+}
+
+#[test]
+fn two_failed_tries_send_back_to_owner_and_no_third_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    let failing_pr = |sha: &str| {
+        let mut p = base_pr(30, sha, "2026-12-15T11:55:00Z");
+        p.checks = vec![CheckInfo {
+            name: "linux".into(),
+            status: "COMPLETED".into(),
+            conclusion: "FAILURE".into(),
+            is_required: Some(true),
+            is_status_context: false,
+        }];
+        p
+    };
+
+    // Head 1 red -> Try 1 queued.
+    gh.set_pr(REPO, failing_pr("sha1111"));
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1);
+    assert!(act.notices().is_empty());
+
+    // Push produces Head 2, still red -> Try 2 queued (push does not reset tries).
+    act.set_now("2026-12-15T12:05:00Z");
+    gh.set_pr(REPO, failing_pr("sha2222"));
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 2);
+    assert!(act.notices().is_empty());
+
+    // Someone pushes Head 3 (or try 2 finishes with no progress), still red ->
+    // 2-try cap reached -> sent back to repo owner, NO 3rd task!
+    act.set_now("2026-12-15T12:10:00Z");
+    gh.set_pr(REPO, failing_pr("sha3333"));
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 2, "must never queue a 3rd task");
+    let notices = act.notices();
+    assert_eq!(
+        notices.len(),
+        1,
+        "expected one sent-back notice: {notices:?}"
+    );
+    assert_eq!(notices[0].1, "app-owner");
+    assert!(notices[0].2.contains(REPO), "{}", notices[0].2);
+    assert!(notices[0].2.contains("#30"), "{}", notices[0].2);
+    assert!(notices[0].2.contains("tries=2/2"), "{}", notices[0].2);
+
+    // Polling again after send-back -> no extra task and no duplicate send-back.
+    act.set_now("2026-12-15T12:15:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 2);
+    assert_eq!(act.notices().len(), 1);
+    let rec = pr_watch::load_record(&db, REPO, 30).unwrap();
+    assert!(rec.sent_back);
+    assert_eq!(rec.sent_back_to, "app-owner");
+    assert_eq!(rec.tries_used, 2);
+}
+
+#[test]
+fn open_cycle_on_pr_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.hub_replace_issue(
+        REPO,
+        40,
+        &[HubLane {
+            repo: REPO.into(),
+            issue: 40,
+            lane: "ios".into(),
+            intake: "atr:test".into(),
+            kind: "proof".into(),
+            worker: "host-a".into(),
+            label: "atr:host-a:ios".into(),
+            state: "assigned".into(),
+            ..HubLane::default()
+        }],
+    )
+    .unwrap();
+    let gh = MockPrGh::default();
+    let mut pr = base_pr(40, "ccc3333", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr);
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(act.queued().is_empty(), "open cycle must be skipped");
+    let rec = pr_watch::load_record(&db, REPO, 40).unwrap();
+    assert_eq!(rec.next_action, "skipped (cycle open)");
+}
+
+#[test]
+fn unresolved_review_threads_reported_not_auto_fixed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let mut pr = base_pr(50, "ddd4444", "2026-12-15T11:55:00Z");
+    pr.unresolved_threads = 2;
+    gh.set_pr(REPO, pr);
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(
+        act.queued().is_empty(),
+        "unresolved threads must not be auto-fixed"
+    );
+    let rec = pr_watch::load_record(&db, REPO, 50).unwrap();
+    assert_eq!(rec.last_result, "unresolved_threads");
+    assert_eq!(rec.unresolved_threads, 2);
+    assert!(
+        rec.last_detail.contains("2 unresolved review threads"),
+        "{}",
+        rec.last_detail
+    );
+}
+
+#[test]
+fn quiet_pr_pings_once_and_moving_pr_pings_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(
+        dir.path(),
+        "pr_watch = true\npr_watch_quiet_after = \"120m\"",
+        "",
+        "pr_watch = false",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T14:00:00Z");
+
+    // Quiet PR: last updated 3 hours ago, labelled -> ONE ping.
+    gh.set_pr(REPO, base_pr(60, "eee5555", "2026-12-15T11:00:00Z"));
+    // Moving PR: last updated 30 minutes ago -> NO ping.
+    gh.set_pr(REPO, base_pr(61, "fff6666", "2026-12-15T13:30:00Z"));
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let notices = act.notices();
+    assert_eq!(notices.len(), 1, "expected 1 quiet ping: {notices:?}");
+    assert_eq!(notices[0].1, "app-owner");
+    assert!(notices[0].2.contains(REPO), "{}", notices[0].2);
+    assert!(notices[0].2.contains("#60"), "{}", notices[0].2);
+    assert!(notices[0].2.contains("3h"), "{}", notices[0].2);
+    assert!(
+        notices[0].2.contains("last_state=clean"),
+        "{}",
+        notices[0].2
+    );
+
+    // Poll again 10 minutes later with no activity -> still ONE ping (deduped).
+    act.set_now("2026-12-15T14:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.notices().len(), 1, "must not repeat quiet ping");
+
+    // PR #60 moves again (new comment) -> NO "moving again" ping!
+    let mut moved = base_pr(60, "eee5555", "2026-12-15T14:15:00Z");
+    moved.last_comment_at = "2026-12-15T14:15:00Z".into();
+    gh.set_pr(REPO, moved);
+    act.set_now("2026-12-15T14:20:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.notices().len(), 1, "must not send moving-again ping");
+}
+
+#[test]
+fn quiet_labelled_issue_pings_once_and_passed_issue_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(
+        dir.path(),
+        "pr_watch = true\npr_watch_quiet_after = \"120m\"",
+        "",
+        "pr_watch = false",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    // Issue 71 already passed its hub cycle -> done, no quiet ping.
+    db.hub_replace_issue(
+        REPO,
+        71,
+        &[HubLane {
+            repo: REPO.into(),
+            issue: 71,
+            lane: String::new(),
+            intake: "atr:go".into(),
+            kind: "coding".into(),
+            worker: "host-a".into(),
+            label: "atr:host-a".into(),
+            state: "passed".into(),
+            ..HubLane::default()
+        }],
+    )
+    .unwrap();
+    let gh = MockPrGh::default();
+    gh.open_issues.lock().unwrap().insert(
+        REPO.into(),
+        vec![
+            OpenIssueSnapshot {
+                number: 70,
+                title: "Stuck issue".into(),
+                url: format!("https://github.com/{REPO}/issues/70"),
+                labels: vec!["atr:go".into()],
+                updated_at: "2026-12-15T10:00:00Z".into(),
+            },
+            OpenIssueSnapshot {
+                number: 71,
+                title: "Done issue".into(),
+                url: format!("https://github.com/{REPO}/issues/71"),
+                labels: vec!["atr:go".into()],
+                updated_at: "2026-12-15T10:00:00Z".into(),
+            },
+        ],
+    );
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T13:00:00Z");
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let notices = act.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].2.contains("#70"), "{}", notices[0].2);
+    assert!(!notices[0].2.contains("#71"), "{}", notices[0].2);
+
+    // Deduped on second poll.
+    act.set_now("2026-12-15T13:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.notices().len(), 1);
+}
+
+#[test]
+fn rate_limit_error_backs_off_and_causes_no_duplicate_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let mut pr = base_pr(80, "1234567", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr);
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Tick 1: queues fix for PR #80.
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1);
+
+    // Tick 2: GitHub returns HTTP 403 rate limit -> backoff stored.
+    *gh.list_err.lock().unwrap() = Some("gh: API rate limit exceeded (HTTP 403)".into());
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let bo = pr_watch::load_backoff(&db).expect("backoff must be recorded");
+    assert_eq!(bo.streak, 1);
+
+    // Tick 3 (during backoff window): ZERO GitHub calls made!
+    let calls_before = gh.calls().len();
+    act.set_now("2026-12-15T12:07:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(
+        gh.calls().len(),
+        calls_before,
+        "must make zero gh calls during backoff"
+    );
+
+    // Tick 4 (after backoff expires, rate limit cleared): resumes, clears backoff,
+    // and does NOT duplicate the task for head 1234567!
+    *gh.list_err.lock().unwrap() = None;
+    act.set_now("2026-12-15T12:15:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(
+        pr_watch::load_backoff(&db).is_none(),
+        "backoff cleared on clean tick"
+    );
+    assert_eq!(
+        act.queued().len(),
+        1,
+        "must not queue duplicate task after backoff"
+    );
+}
+
+#[test]
+fn graphql_parser_handles_checks_threads_and_rate_limit_errors() {
+    let raw = br#"{
+      "data": {
+        "repository": {
+          "pullRequest": {
+            "number": 9,
+            "title": "Fix bug",
+            "url": "https://github.com/example/app-repo/pull/9",
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feat/fix",
+            "baseRefName": "main",
+            "headRefOid": "abcdef123456",
+            "mergeable": "CONFLICTING",
+            "mergeStateStatus": "DIRTY",
+            "updatedAt": "2026-12-15T11:00:00Z",
+            "labels": { "nodes": [{ "name": "atr:code" }] },
+            "commits": {
+              "nodes": [{
+                "commit": {
+                  "oid": "abcdef123456",
+                  "committedDate": "2026-12-15T10:30:00Z",
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        { "__typename": "CheckRun", "name": "linux", "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": true },
+                        { "__typename": "StatusContext", "context": "atr/review-cli", "state": "FAILURE", "isRequired": false }
+                      ]
+                    }
+                  }
+                }
+              }]
+            },
+            "reviewThreads": {
+              "nodes": [
+                { "isResolved": false, "isOutdated": false },
+                { "isResolved": true, "isOutdated": false },
+                { "isResolved": false, "isOutdated": true }
+              ]
+            },
+            "reviews": { "nodes": [{ "submittedAt": "2026-12-15T10:45:00Z", "updatedAt": "2026-12-15T10:45:00Z" }] },
+            "comments": { "nodes": [] }
+          }
+        }
+      }
+    }"#;
+    let pr = pr_watch::parse_pr_graphql(raw).unwrap().unwrap();
+    assert_eq!(pr.number, 9);
+    assert_eq!(pr.head_branch, "feat/fix");
+    assert_eq!(pr.unresolved_threads, 2);
+    let outcome = pr_watch::classify_pr(&pr, "atr");
+    assert!(outcome.conflict);
+    assert_eq!(outcome.failing_checks, vec!["linux"]);
+    assert_eq!(outcome.last_result, "conflict_and_red_check");
+
+    let rl = br#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded"}]}"#;
+    let err = pr_watch::parse_pr_graphql(rl).unwrap_err();
+    assert!(pr_watch::is_rate_limit_error(&format!("{err:#}")));
+}

@@ -4147,3 +4147,57 @@ fn a_stale_lookup_cannot_overwrite_a_newer_answer_and_a_failed_one_is_asked_agai
         .unwrap();
     assert!(held.ttl < Duration::from_secs(60), "{:?}", held.ttl);
 }
+
+#[test]
+fn pr_watch_dashboard_view_is_absent_when_off_and_uses_plain_words_when_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+    let off_cfg = cfg("");
+    let when = When {
+        tz: &off_cfg.display_timezone,
+        now: now(),
+    };
+    assert!(
+        super::super::pr_watch::dashboard_view(&db, &off_cfg, now(), &|t| when.stamp(t)).is_none(),
+        "pr_watch must be absent while off and empty"
+    );
+
+    let mut on_cfg = cfg("");
+    on_cfg.hub.pr_watch = true;
+    crate::hub::pr_watch::save_record(
+        &db,
+        &crate::hub::pr_watch::PrWatchRecord {
+            repo: "acme/app-repo".into(),
+            number: 12,
+            item_kind: "pr".into(),
+            title: "Fix widget".into(),
+            url: "https://github.com/acme/app-repo/pull/12".into(),
+            head_branch: "feat/widget".into(),
+            base_branch: "main".into(),
+            head_sha: "abcdef123456".into(),
+            last_result: "conflict".into(),
+            last_detail: "merge conflict with main".into(),
+            tries_used: 1,
+            last_checked_at: "2026-12-03T11:00:00Z".into(),
+            next_action: "fix queued (app-repo-pr-12-fix-1)".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let view = super::super::pr_watch::dashboard_view(&db, &on_cfg, now(), &|t| when.stamp(t))
+        .expect("pr_watch view must appear when enabled");
+    assert_eq!(view["count"], 1);
+    let row = &view["rows"][0];
+    assert_eq!(row["status_label"], "Merge conflict");
+    assert_eq!(row["tries_text"], "1 of 2");
+    // Plain words only: no raw task key in main view.
+    assert_eq!(row["next_action"], "Automatic fix queued");
+    assert!(
+        !row["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("app-repo-pr-12-fix-1"),
+        "{row}"
+    );
+    assert!(row["checked"].as_str().unwrap().contains("UTC"), "{row}");
+}

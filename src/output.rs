@@ -2101,6 +2101,7 @@ cli = "/bin/true"
                 lessons: None,
                 notify_agent: String::new(),
                 owner: String::new(),
+                pr_watch: None,
                 shorthand: false,
             });
         let cfg = e.shared.config.read().unwrap().clone();

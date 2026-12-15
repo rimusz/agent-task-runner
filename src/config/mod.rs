@@ -2189,6 +2189,7 @@ impl Config {
                                     &r.owner,
                                 )?
                             },
+                            pr_watch: r.pr_watch,
                             shorthand: false,
                         })
                     })

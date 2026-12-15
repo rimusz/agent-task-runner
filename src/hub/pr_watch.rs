@@ -1,0 +1,1762 @@
+//! Per-PR hub watch (stage 1, #511): plain-code check on the hub, no LLM.
+//!
+//! Opt-in per hub (`[hub] pr_watch = true`) and per repo (`[[repo]] pr_watch`).
+//! With it off, nothing here runs and zero extra GitHub calls are made.
+//!
+//! On each timer tick (default 5 min):
+//! 1. List open PRs on each watched repo and inspect each PR in one GraphQL
+//!    call (mergeable state, status-check rollup, unresolved review threads,
+//!    latest activity timestamps). Honours per-owner token mapping and backs
+//!    off on rate-limit errors.
+//! 2. On a merge conflict or red required check, skip if a hub cycle is open
+//!    or a fix task is already in flight; otherwise queue ONE same-branch
+//!    coding task (`atr add --branch` path, merge base into PR branch, never
+//!    rebase, never force-push), deduped by `(repo, PR, head SHA, failure kind)`
+//!    and capped at `pr_watch_max_tries` (default 2) per PR (never reset by
+//!    pushes). After the last try fails or makes no progress, send the PR back
+//!    to the repo owner via the `#424` route and stop.
+//! 3. Report unresolved review threads without auto-fixing them.
+//! 4. On any open, labelled PR or active open labelled issue with no commit,
+//!    lane result, review, comment or label change for `pr_watch_quiet_after`
+//!    (default 120 min), send ONE ping to the repo owner (deduped per quiet
+//!    period; no "moving again" ping).
+
+use super::{decide, placement, Avail, Decision, Hub, Statuses};
+use crate::config::Config;
+use crate::db::Db;
+use crate::hub_config::{IntakeKind, WorkerEntry};
+use crate::hub_task::WorkerTaskRequest;
+use anyhow::{bail, Result};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::time::Duration;
+
+/// `meta` prefix for per-item PR watch records (`pr_watch:item:<repo>#<n>`).
+pub const META_ITEM_PREFIX: &str = "pr_watch:item:";
+/// `meta` key for rate-limit backoff state.
+pub const META_BACKOFF: &str = "pr_watch:backoff";
+/// Maximum backoff delay after repeated GitHub rate-limit errors (1 hour).
+const MAX_BACKOFF_SECS: u64 = 60 * 60;
+/// Minimum backoff delay after a GitHub rate-limit error (5 minutes).
+const MIN_BACKOFF_SECS: u64 = 5 * 60;
+
+/// Single GraphQL query fetching all PR watch fields in one API call per PR.
+pub(super) const PR_WATCH_GRAPHQL: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      title
+      url
+      state
+      isDraft
+      headRefName
+      baseRefName
+      headRefOid
+      mergeable
+      mergeStateStatus
+      updatedAt
+      labels(first: 50) { nodes { name } }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            committedDate
+            statusCheckRollup {
+              contexts(first: 100) {
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion isRequired(pullRequestNumber: $number) }
+                  ... on StatusContext { context state isRequired(pullRequestNumber: $number) }
+                }
+              }
+            }
+          }
+        }
+      }
+      reviewThreads(first: 100) { nodes { isResolved isOutdated } }
+      reviews(last: 1) { nodes { submittedAt updatedAt } }
+      comments(last: 1) { nodes { updatedAt createdAt } }
+    }
+  }
+}"#;
+
+fn default_item_kind() -> String {
+    "pr".into()
+}
+
+/// Summary row returned by `gh pr list --state open`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrListItem {
+    pub number: i64,
+    pub title: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub head_sha: String,
+    pub updated_at: String,
+    pub labels: Vec<String>,
+    pub url: String,
+    pub is_draft: bool,
+}
+
+/// One check run or commit status from a PR's `statusCheckRollup`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckInfo {
+    pub name: String,
+    /// For CheckRun: `QUEUED`, `IN_PROGRESS`, `COMPLETED`. For StatusContext: `PENDING`, `SUCCESS`, `FAILURE`, `ERROR`.
+    pub status: String,
+    /// For CheckRun: `SUCCESS`, `FAILURE`, `TIMED_OUT`, `ACTION_REQUIRED`, `STARTUP_FAILURE`, `CANCELLED`, `NEUTRAL`, `SKIPPED`, etc.
+    pub conclusion: String,
+    /// `Some(true)` when branch protection/rulesets require this check,
+    /// `Some(false)` when explicitly optional, `None` when unknown.
+    pub is_required: Option<bool>,
+    /// True for a legacy `StatusContext`, false for a `CheckRun`.
+    pub is_status_context: bool,
+}
+
+/// Full per-PR snapshot returned by one GraphQL call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrSnapshot {
+    pub number: i64,
+    pub title: String,
+    pub url: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub head_sha: String,
+    /// `MERGEABLE`, `CONFLICTING`, `UNKNOWN`
+    pub mergeable: String,
+    /// `CLEAN`, `DIRTY`, `BLOCKED`, `UNSTABLE`, `BEHIND`, `UNKNOWN`, `DRAFT`, `HAS_HOOKS`
+    pub merge_state_status: String,
+    pub updated_at: String,
+    pub labels: Vec<String>,
+    pub last_commit_at: String,
+    pub last_review_at: String,
+    pub last_comment_at: String,
+    pub checks: Vec<CheckInfo>,
+    pub unresolved_threads: usize,
+}
+
+/// Open issue summary for quiet-ping tracking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenIssueSnapshot {
+    pub number: i64,
+    pub title: String,
+    pub url: String,
+    pub labels: Vec<String>,
+    pub updated_at: String,
+}
+
+/// Auto-fixable failure kind on a PR head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    Conflict,
+    RedCheck,
+}
+
+impl FailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conflict => "conflict",
+            Self::RedCheck => "red_check",
+        }
+    }
+}
+
+/// Pure classification of one [`PrSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCheckOutcome {
+    pub conflict: bool,
+    pub failing_checks: Vec<String>,
+    pub unresolved_threads: usize,
+    pub failure_kind: Option<FailureKind>,
+    pub last_result: String,
+    pub detail: String,
+}
+
+/// Persistent state for one watched PR or issue stored in `meta`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrWatchRecord {
+    pub repo: String,
+    pub number: i64,
+    #[serde(default = "default_item_kind")]
+    pub item_kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub head_branch: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub labels_sig: String,
+    #[serde(default)]
+    pub last_result: String,
+    #[serde(default)]
+    pub last_detail: String,
+    #[serde(default)]
+    pub unresolved_threads: usize,
+    #[serde(default)]
+    pub failing_checks: Vec<String>,
+    #[serde(default)]
+    pub last_checked_at: String,
+    #[serde(default)]
+    pub tries_used: u32,
+    #[serde(default)]
+    pub seen_keys: Vec<String>,
+    #[serde(default)]
+    pub active_task_key: String,
+    #[serde(default)]
+    pub active_worker: String,
+    #[serde(default)]
+    pub active_head_sha: String,
+    #[serde(default)]
+    pub sent_back: bool,
+    #[serde(default)]
+    pub sent_back_to: String,
+    #[serde(default)]
+    pub last_activity_at: String,
+    #[serde(default)]
+    pub quiet_pinged_for: String,
+    #[serde(default)]
+    pub next_action: String,
+}
+
+/// Persistent rate-limit backoff state stored in `meta`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackoffState {
+    pub until: String,
+    pub streak: u32,
+    #[serde(default)]
+    pub last_error: String,
+}
+
+// ------------------------------------------------------------------ storage
+
+pub fn item_meta_key(repo: &str, number: i64) -> String {
+    format!("{META_ITEM_PREFIX}{repo}#{number}")
+}
+
+pub fn load_record(db: &Db, repo: &str, number: i64) -> Option<PrWatchRecord> {
+    let raw = db.meta_get(&item_meta_key(repo, number)).ok().flatten()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_record(db: &Db, rec: &PrWatchRecord) -> Result<()> {
+    db.meta_set(
+        &item_meta_key(&rec.repo, rec.number),
+        &serde_json::to_string(rec)?,
+    )
+}
+
+pub fn delete_record(db: &Db, repo: &str, number: i64) {
+    let _ = db.meta_delete(&item_meta_key(repo, number));
+}
+
+/// Load all persisted PR watch records, sorted by `(repo, number)`.
+pub fn load_records(db: &Db) -> Vec<PrWatchRecord> {
+    let mut out: Vec<PrWatchRecord> = db
+        .meta_with_prefix(META_ITEM_PREFIX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, raw)| serde_json::from_str::<PrWatchRecord>(&raw).ok())
+        .collect();
+    out.sort_by(|a, b| a.repo.cmp(&b.repo).then(a.number.cmp(&b.number)));
+    out
+}
+
+pub fn load_backoff(db: &Db) -> Option<BackoffState> {
+    let raw = db.meta_get(META_BACKOFF).ok().flatten()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_backoff(db: &Db, b: &BackoffState) {
+    if let Ok(raw) = serde_json::to_string(b) {
+        let _ = db.meta_set(META_BACKOFF, &raw);
+    }
+}
+
+fn clear_backoff(db: &Db) {
+    let _ = db.meta_delete(META_BACKOFF);
+}
+
+/// True when `pr_watch` currently tracks an in-flight same-branch fix task on
+/// `(repo, number)`, so hub intake will not start a competing cycle on it.
+pub fn has_active_fix(db: &Db, repo: &str, number: i64) -> bool {
+    load_record(db, repo, number).is_some_and(|r| !r.active_task_key.trim().is_empty())
+}
+
+// ------------------------------------------------------------------ pure helpers
+
+/// True when an error string from `gh` indicates a GitHub API rate-limit.
+pub fn is_rate_limit_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    [
+        "rate limit",
+        "rate_limited",
+        "secondary rate limit",
+        "too many requests",
+        "http 429",
+        "abuse detection",
+        "graphql_rate_limit",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+/// Exponential rate-limit backoff delay: `max(interval, 5m) * 2^(streak-1)`,
+/// capped at 60 minutes.
+pub fn backoff_duration(interval: Duration, streak: u32) -> Duration {
+    let base = interval.as_secs().max(MIN_BACKOFF_SECS);
+    let shift = streak.saturating_sub(1).min(4);
+    let secs = base.saturating_mul(1u64 << shift).min(MAX_BACKOFF_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Dedupe key: `repo#PR:head_sha:failure_kind`.
+pub fn dedupe_key(repo: &str, number: i64, head_sha: &str, kind: FailureKind) -> String {
+    format!("{repo}#{number}:{}:{}", head_sha.trim(), kind.as_str())
+}
+
+/// Sorted, lowercase, comma-joined labels for change detection.
+pub fn labels_sig(labels: &[String]) -> String {
+    let mut ls: Vec<String> = labels
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ls.sort();
+    ls.dedup();
+    ls.join(",")
+}
+
+/// Classify a PR snapshot into merge conflict, failing required checks,
+/// unresolved review threads, or clean.
+pub fn classify_pr(pr: &PrSnapshot, review_status_prefix: &str) -> PrCheckOutcome {
+    let conflict = pr.mergeable.eq_ignore_ascii_case("CONFLICTING")
+        || pr.merge_state_status.eq_ignore_ascii_case("DIRTY");
+
+    let review_cli = format!("{review_status_prefix}/review-cli");
+    let review_agy = format!("{review_status_prefix}/review-agy");
+
+    let any_required = pr.checks.iter().any(|c| c.is_required == Some(true));
+    let mut failing_checks: Vec<String> = Vec::new();
+    for c in &pr.checks {
+        // atr's own review status contexts are informational unless required.
+        let is_atr_review = c.is_status_context
+            && (c.name.eq_ignore_ascii_case(&review_cli)
+                || c.name.eq_ignore_ascii_case(&review_agy));
+        if is_atr_review && c.is_required != Some(true) {
+            continue;
+        }
+        // When branch protection / rulesets mark at least one check required,
+        // ignore optional checks.
+        if any_required && c.is_required != Some(true) {
+            continue;
+        }
+        let red = if c.is_status_context {
+            matches!(
+                c.status.trim().to_ascii_uppercase().as_str(),
+                "FAILURE" | "ERROR"
+            )
+        } else {
+            c.status.trim().eq_ignore_ascii_case("COMPLETED")
+                && matches!(
+                    c.conclusion.trim().to_ascii_uppercase().as_str(),
+                    "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+                )
+        };
+        if red && !c.name.trim().is_empty() {
+            let name = c.name.trim().to_string();
+            if !failing_checks.contains(&name) {
+                failing_checks.push(name);
+            }
+        }
+    }
+    failing_checks.sort();
+
+    let failure_kind = if conflict {
+        Some(FailureKind::Conflict)
+    } else if !failing_checks.is_empty() {
+        Some(FailureKind::RedCheck)
+    } else {
+        None
+    };
+
+    let last_result = if conflict && !failing_checks.is_empty() {
+        "conflict_and_red_check"
+    } else if conflict {
+        "conflict"
+    } else if !failing_checks.is_empty() {
+        "red_check"
+    } else if pr.unresolved_threads > 0 {
+        "unresolved_threads"
+    } else if pr.mergeable.eq_ignore_ascii_case("UNKNOWN") {
+        "unknown"
+    } else {
+        "clean"
+    }
+    .to_string();
+
+    let mut parts: Vec<String> = Vec::new();
+    if conflict {
+        parts.push(format!(
+            "merge conflict with {}",
+            if pr.base_branch.is_empty() {
+                "base"
+            } else {
+                pr.base_branch.as_str()
+            }
+        ));
+    }
+    if !failing_checks.is_empty() {
+        parts.push(format!("red checks: {}", failing_checks.join(", ")));
+    }
+    if pr.unresolved_threads > 0 {
+        let word = if pr.unresolved_threads == 1 {
+            "unresolved review thread"
+        } else {
+            "unresolved review threads"
+        };
+        parts.push(format!("{} {word}", pr.unresolved_threads));
+    }
+    let detail = parts.join("; ");
+
+    PrCheckOutcome {
+        conflict,
+        failing_checks,
+        unresolved_threads: pr.unresolved_threads,
+        failure_kind,
+        last_result,
+        detail,
+    }
+}
+
+/// Build the same-branch coding fix prompt.
+/// Always instructs: merge base into PR branch, resolve conflicts, fix red
+/// checks, push; NEVER rebase, NEVER force-push.
+pub fn build_fix_prompt(
+    repo: &str,
+    pr: &PrSnapshot,
+    kind: FailureKind,
+    failing_checks: &[String],
+) -> String {
+    let base = if pr.base_branch.trim().is_empty() {
+        "main"
+    } else {
+        pr.base_branch.trim()
+    };
+    let head = pr.head_branch.trim();
+    let short = &pr.head_sha[..pr.head_sha.len().min(7)];
+    let mut reasons = Vec::new();
+    if kind == FailureKind::Conflict || pr.mergeable.eq_ignore_ascii_case("CONFLICTING") {
+        reasons.push(format!(
+            "Merge conflict between `{head}` and base branch `{base}`."
+        ));
+    }
+    if !failing_checks.is_empty() {
+        reasons.push(format!(
+            "Red required check(s): {}.",
+            failing_checks.join(", ")
+        ));
+    }
+    if reasons.is_empty() {
+        reasons.push(format!("PR #{0} needs an automated fix.", pr.number));
+    }
+    let reason_lines = reasons
+        .iter()
+        .map(|r| format!("- {r}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Pull request #{} ({repo}) on branch `{head}` (base `{base}`, head `{short}`) needs a same-branch fix:\n\
+         {reason_lines}\n\n\
+         Instructions:\n\
+         1. Fetch `origin` and merge `origin/{base}` into `{head}`, resolving any merge conflicts cleanly.\n\
+         2. Fix any red checks and run the relevant local verification checks.\n\
+         3. Commit your changes and push to `{head}` (fast-forward push only).\n\n\
+         Rules:\n\
+         - NEVER rebase this branch.\n\
+         - NEVER force-push (`--force`, `--force-with-lease`, or `+refspec`). If a push would not fast-forward, fail closed and stop.\n\
+         - Keep changes minimal and scoped to resolving the conflict and/or fixing the red check.",
+        pr.number
+    )
+}
+
+/// Build a sanitized task key for a PR-watch fix attempt.
+pub fn fix_task_key(repo_name: &str, pr_number: i64, try_num: u32) -> String {
+    let prefix: String = repo_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let prefix = prefix.trim_matches('-');
+    let prefix = if prefix.is_empty() { "pr" } else { prefix };
+    format!("{prefix}-pr-{pr_number}-fix-{try_num}")
+}
+
+/// Repo owner for `#424` routing: `[[repo]] owner`, falling back to
+/// `hub_notify_agent` only when `[[repo]] owner` is unset.
+pub fn owner_for_repo(cfg: &Config, repo: &str) -> Option<String> {
+    cfg.repo_owner(repo).or_else(|| {
+        let a = cfg.hub_notify_agent(repo);
+        (!a.trim().is_empty()).then_some(a)
+    })
+}
+
+/// Format a human-readable duration such as `2h` or `2h15m` or `45m`.
+pub fn fmt_quiet_duration(secs: i64) -> String {
+    let secs = secs.max(0) as u64;
+    let mins = secs / 60;
+    if mins < 60 {
+        format!("{mins}m")
+    } else {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m}m")
+        }
+    }
+}
+
+/// Build the `#424` sent-back message after `tries_used` exhausted.
+pub fn format_sent_back(rec: &PrWatchRecord, max_tries: u32, owner: &str) -> String {
+    let short = &rec.head_sha[..rec.head_sha.len().min(7)];
+    let detail = if rec.last_detail.is_empty() {
+        rec.last_result.as_str()
+    } else {
+        rec.last_detail.as_str()
+    };
+    format!(
+        "atr pr_watch {}#{} sent back to {owner}\nrepo={}\npr={}\nbranch={}\nhead={short}\ntries={}/{max_tries}\nstate={detail}",
+        rec.repo, rec.number, rec.repo, rec.number, rec.head_branch, rec.tries_used
+    )
+}
+
+/// Build the `#424` quiet-ping message naming repo, number, quiet duration
+/// and last known state.
+pub fn format_quiet_ping(rec: &PrWatchRecord, quiet_secs: i64, owner: &str) -> String {
+    let kind = if rec.item_kind == "issue" {
+        "issue"
+    } else {
+        "PR"
+    };
+    let dur = fmt_quiet_duration(quiet_secs);
+    let state = if !rec.last_detail.is_empty() {
+        rec.last_detail.as_str()
+    } else if !rec.last_result.is_empty() {
+        rec.last_result.as_str()
+    } else {
+        "open"
+    };
+    format!(
+        "atr pr_watch quiet {kind} {}#{} (owner={owner})\nrepo={}\nnumber={}\nquiet_for={dur}\nlast_state={state}",
+        rec.repo, rec.number, rec.repo, rec.number
+    )
+}
+
+/// Compute the latest activity timestamp for an item across GitHub timestamps,
+/// hub lane/event timestamps, prior stored activity, and observed changes.
+pub fn compute_activity_at(
+    timestamps: &[&str],
+    prev_activity: Option<&str>,
+    changed_now: bool,
+    now: Timestamp,
+) -> Timestamp {
+    let mut best: Option<Timestamp> = None;
+    let mut consider = |s: &str| {
+        if let Some(t) = crate::rfc3339::parse(s) {
+            best = Some(match best {
+                Some(cur) if cur >= t => cur,
+                _ => t,
+            });
+        }
+    };
+    for s in timestamps {
+        consider(s);
+    }
+    if let Some(prev) = prev_activity {
+        consider(prev);
+    }
+    if changed_now {
+        best = Some(match best {
+            Some(cur) if cur >= now => cur,
+            _ => now,
+        });
+    }
+    best.unwrap_or(now)
+}
+
+// ------------------------------------------------------------------ gh parsing
+
+pub(super) fn gh_open_prs_args(repo: &str) -> Vec<String> {
+    [
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--state",
+        "open",
+        "--limit",
+        "50",
+        "--json",
+        "number,title,headRefName,baseRefName,headRefOid,updatedAt,labels,url,isDraft",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+pub(super) fn gh_open_issues_args(repo: &str) -> Vec<String> {
+    [
+        "issue",
+        "list",
+        "--repo",
+        repo,
+        "--state",
+        "open",
+        "--limit",
+        "50",
+        "--json",
+        "number,title,labels,updatedAt,url",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+pub(super) fn gh_pr_graphql_args(repo: &str, number: i64) -> Result<Vec<String>> {
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("invalid repo slug {repo:?}"))?;
+    Ok(vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("owner={owner}"),
+        "-f".into(),
+        format!("name={name}"),
+        "-F".into(),
+        format!("number={number}"),
+        "-f".into(),
+        format!("query={PR_WATCH_GRAPHQL}"),
+    ])
+}
+
+pub fn parse_open_prs(raw: &[u8]) -> Result<Vec<PrListItem>> {
+    #[derive(Deserialize)]
+    struct Lbl {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        number: i64,
+        #[serde(default)]
+        title: String,
+        #[serde(default, rename = "headRefName")]
+        head_branch: String,
+        #[serde(default, rename = "baseRefName")]
+        base_branch: String,
+        #[serde(default, rename = "headRefOid")]
+        head_sha: String,
+        #[serde(default, rename = "updatedAt")]
+        updated_at: String,
+        #[serde(default)]
+        labels: Vec<Lbl>,
+        #[serde(default)]
+        url: String,
+        #[serde(default, rename = "isDraft")]
+        is_draft: bool,
+    }
+    let rows: Vec<Row> = serde_json::from_slice(raw)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| PrListItem {
+            number: r.number,
+            title: r.title,
+            head_branch: r.head_branch,
+            base_branch: r.base_branch,
+            head_sha: r.head_sha,
+            updated_at: r.updated_at,
+            labels: r.labels.into_iter().map(|l| l.name).collect(),
+            url: r.url,
+            is_draft: r.is_draft,
+        })
+        .collect())
+}
+
+pub fn parse_open_issues(raw: &[u8]) -> Result<Vec<OpenIssueSnapshot>> {
+    #[derive(Deserialize)]
+    struct Lbl {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        number: i64,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        labels: Vec<Lbl>,
+        #[serde(default, rename = "updatedAt")]
+        updated_at: String,
+    }
+    let rows: Vec<Row> = serde_json::from_slice(raw)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| OpenIssueSnapshot {
+            number: r.number,
+            title: r.title,
+            url: r.url,
+            labels: r.labels.into_iter().map(|l| l.name).collect(),
+            updated_at: r.updated_at,
+        })
+        .collect())
+}
+
+pub fn parse_pr_graphql(raw: &[u8]) -> Result<Option<PrSnapshot>> {
+    let v: Value = serde_json::from_slice(raw)?;
+    if let Some(errs) = v.get("errors").and_then(Value::as_array) {
+        if !errs.is_empty() {
+            let msg = errs
+                .iter()
+                .filter_map(|e| {
+                    let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
+                    let m = e.get("message").and_then(Value::as_str).unwrap_or("");
+                    if ty.is_empty() && m.is_empty() {
+                        None
+                    } else if ty.is_empty() {
+                        Some(m.to_string())
+                    } else {
+                        Some(format!("{ty}: {m}"))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("graphql error: {msg}");
+        }
+    }
+    let Some(pr) = v
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .and_then(|r| r.get("pullRequest"))
+        .filter(|p| p.is_object())
+    else {
+        return Ok(None);
+    };
+    let s = |k: &str| {
+        pr.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let state = s("state");
+    if !state.is_empty() && !state.eq_ignore_ascii_case("OPEN") {
+        return Ok(None);
+    }
+    let number = pr.get("number").and_then(Value::as_i64).unwrap_or(0);
+    if number <= 0 {
+        return Ok(None);
+    }
+    let labels: Vec<String> = pr
+        .pointer("/labels/nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    let mut last_commit_at = String::new();
+    let mut head_sha = s("headRefOid");
+    let mut checks: Vec<CheckInfo> = Vec::new();
+    if let Some(commit) = pr
+        .pointer("/commits/nodes/0/commit")
+        .filter(|c| c.is_object())
+    {
+        if head_sha.is_empty() {
+            head_sha = commit
+                .get("oid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+        }
+        last_commit_at = commit
+            .get("committedDate")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(nodes) = commit
+            .pointer("/statusCheckRollup/contexts/nodes")
+            .and_then(Value::as_array)
+        {
+            for n in nodes {
+                let is_ctx = n
+                    .get("__typename")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "StatusContext")
+                    || n.get("context").is_some();
+                let is_required = n.get("isRequired").and_then(Value::as_bool);
+                if is_ctx {
+                    let name = n
+                        .get("context")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let status = n
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    checks.push(CheckInfo {
+                        name,
+                        status,
+                        conclusion: String::new(),
+                        is_required,
+                        is_status_context: true,
+                    });
+                } else {
+                    let name = n
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let status = n
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let conclusion = n
+                        .get("conclusion")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    checks.push(CheckInfo {
+                        name,
+                        status,
+                        conclusion,
+                        is_required,
+                        is_status_context: false,
+                    });
+                }
+            }
+        }
+    }
+
+    let unresolved_threads = pr
+        .pointer("/reviewThreads/nodes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|t| t.get("isResolved").and_then(Value::as_bool) != Some(true))
+        .count();
+
+    let last_review_at = pr
+        .pointer("/reviews/nodes/0")
+        .and_then(|r| {
+            r.get("updatedAt")
+                .or_else(|| r.get("submittedAt"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let last_comment_at = pr
+        .pointer("/comments/nodes/0")
+        .and_then(|c| {
+            c.get("updatedAt")
+                .or_else(|| c.get("createdAt"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
+
+    Ok(Some(PrSnapshot {
+        number,
+        title: s("title"),
+        url: s("url"),
+        state,
+        is_draft: pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        head_branch: s("headRefName"),
+        base_branch: s("baseRefName"),
+        head_sha,
+        mergeable: s("mergeable"),
+        merge_state_status: s("mergeStateStatus"),
+        updated_at: s("updatedAt"),
+        labels,
+        last_commit_at,
+        last_review_at,
+        last_comment_at,
+        checks,
+        unresolved_threads,
+    }))
+}
+
+// ------------------------------------------------------------------ hub tick
+
+impl Hub<'_> {
+    /// Enabled hub repos with per-PR watch turned on.
+    pub(super) fn pr_watch_repos(&self) -> Vec<crate::config::RepoEntry> {
+        self.cfg
+            .enabled_watch_repos()
+            .into_iter()
+            .filter(|r| self.cfg.hub_pr_watches(r))
+            .collect()
+    }
+
+    /// Run one per-PR watch pass across all opted-in hub repos (#511).
+    /// With `pr_watch` off on all repos, returns immediately with zero GitHub calls.
+    pub fn pr_watch_tick(
+        &self,
+        pre_statuses: Option<&Statuses>,
+        intake_paused: bool,
+    ) -> Result<()> {
+        let repos = self.pr_watch_repos();
+        if repos.is_empty() {
+            return Ok(());
+        }
+        let now = self.env.act.now();
+        if let Some(bo) = load_backoff(self.db) {
+            if crate::rfc3339::parse(&bo.until).is_some_and(|until| until > now) {
+                tracing::debug!(until = %bo.until, streak = bo.streak, "hub pr_watch: backing off after rate limit");
+                return Ok(());
+            }
+        }
+
+        let mut fetched_statuses: Option<Statuses> = None;
+        let mut rate_limited = false;
+
+        for repo in &repos {
+            let slug = repo.github.trim();
+            if slug.is_empty() {
+                continue;
+            }
+            let open_prs = match self.env.gh.list_open_prs(slug) {
+                Ok(list) => list,
+                Err(e) => {
+                    if self.maybe_backoff(&e, now) {
+                        rate_limited = true;
+                        break;
+                    }
+                    tracing::warn!(repo = %slug, "hub pr_watch: list open PRs failed: {e:#}");
+                    continue;
+                }
+            };
+
+            let mut seen_pr_nums: HashSet<i64> = HashSet::new();
+            let mut repo_complete = true;
+
+            for item in &open_prs {
+                let pr = match self.env.gh.view_pr_watch(slug, item.number) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        delete_record(self.db, slug, item.number);
+                        continue;
+                    }
+                    Err(e) => {
+                        if self.maybe_backoff(&e, now) {
+                            rate_limited = true;
+                            repo_complete = false;
+                            break;
+                        }
+                        tracing::warn!(repo = %slug, pr = item.number, "hub pr_watch: view PR failed: {e:#}");
+                        repo_complete = false;
+                        continue;
+                    }
+                };
+                seen_pr_nums.insert(pr.number);
+                self.handle_watched_pr(
+                    repo,
+                    &pr,
+                    pre_statuses,
+                    &mut fetched_statuses,
+                    intake_paused,
+                    now,
+                )?;
+            }
+
+            if rate_limited {
+                break;
+            }
+
+            if repo_complete {
+                // Prune closed/merged PR watch records for this repo.
+                for rec in load_records(self.db) {
+                    if rec.repo == slug
+                        && rec.item_kind == "pr"
+                        && !seen_pr_nums.contains(&rec.number)
+                    {
+                        delete_record(self.db, slug, rec.number);
+                    }
+                }
+            }
+
+            // Quiet ping check for open labelled issues (not PRs) when quiet_after > 0.
+            if !self.cfg.hub.pr_watch_quiet_after.is_zero() {
+                match self.env.gh.list_open_issues_for_quiet(slug) {
+                    Ok(issues) => {
+                        self.handle_quiet_issues(slug, &issues, now)?;
+                    }
+                    Err(e) => {
+                        if self.maybe_backoff(&e, now) {
+                            rate_limited = true;
+                            break;
+                        }
+                        tracing::warn!(repo = %slug, "hub pr_watch: list open issues failed: {e:#}");
+                    }
+                }
+            }
+        }
+
+        if !rate_limited {
+            clear_backoff(self.db);
+        }
+        Ok(())
+    }
+
+    fn maybe_backoff(&self, err: &anyhow::Error, now: Timestamp) -> bool {
+        let msg = format!("{err:#}");
+        if !is_rate_limit_error(&msg) {
+            return false;
+        }
+        let streak = load_backoff(self.db).map_or(1, |b| b.streak.saturating_add(1));
+        let delay = backoff_duration(self.cfg.hub.pr_watch_interval, streak);
+        let until = now + jiff::SignedDuration::from_secs(delay.as_secs() as i64);
+        let state = BackoffState {
+            until: crate::rfc3339::secs(until),
+            streak,
+            last_error: msg.chars().take(200).collect(),
+        };
+        tracing::warn!(
+            streak,
+            until = %state.until,
+            "hub pr_watch: GitHub rate limit hit; backing off"
+        );
+        save_backoff(self.db, &state);
+        true
+    }
+
+    fn handle_watched_pr(
+        &self,
+        repo: &crate::config::RepoEntry,
+        pr: &PrSnapshot,
+        pre_statuses: Option<&Statuses>,
+        fetched_statuses: &mut Option<Statuses>,
+        intake_paused: bool,
+        now: Timestamp,
+    ) -> Result<()> {
+        let slug = repo.github.trim();
+        let prev = load_record(self.db, slug, pr.number);
+        let mut rec = prev.clone().unwrap_or_else(|| PrWatchRecord {
+            repo: slug.to_string(),
+            number: pr.number,
+            item_kind: "pr".into(),
+            ..PrWatchRecord::default()
+        });
+
+        let new_labels_sig = labels_sig(&pr.labels);
+        let head_changed = prev.as_ref().is_some_and(|p| {
+            !p.head_sha.is_empty()
+                && !pr.head_sha.is_empty()
+                && !p.head_sha.eq_ignore_ascii_case(&pr.head_sha)
+        });
+        let labels_changed = prev
+            .as_ref()
+            .is_some_and(|p| p.labels_sig != new_labels_sig);
+
+        rec.item_kind = "pr".into();
+        rec.title = pr.title.clone();
+        rec.url = if pr.url.is_empty() {
+            format!("https://github.com/{slug}/pull/{}", pr.number)
+        } else {
+            pr.url.clone()
+        };
+        rec.head_branch = pr.head_branch.clone();
+        rec.base_branch = pr.base_branch.clone();
+        rec.head_sha = pr.head_sha.clone();
+        rec.labels_sig = new_labels_sig;
+        rec.last_checked_at = crate::rfc3339::secs(now);
+
+        let outcome = classify_pr(pr, &self.cfg.hub.review_status_prefix);
+        rec.last_result = outcome.last_result.clone();
+        rec.last_detail = outcome.detail.clone();
+        rec.unresolved_threads = outcome.unresolved_threads;
+        rec.failing_checks = outcome.failing_checks.clone();
+
+        // Check whether a previously queued PR-watch fix task is still active.
+        let mut fix_still_running = false;
+        if !rec.active_task_key.is_empty() {
+            if !rec.active_head_sha.is_empty()
+                && !pr.head_sha.is_empty()
+                && !rec.active_head_sha.eq_ignore_ascii_case(&pr.head_sha)
+            {
+                // Head moved: the previous fix attempt has landed (or been superseded).
+                rec.active_task_key.clear();
+                rec.active_worker.clear();
+                rec.active_head_sha.clear();
+            } else {
+                let statuses = match pre_statuses {
+                    Some(s) => s,
+                    None => fetched_statuses.get_or_insert_with(|| self.fetch_all()),
+                };
+                match task_running_on_worker(statuses, &rec.active_worker, &rec.active_task_key) {
+                    TaskFlight::Running | TaskFlight::Unknown => {
+                        fix_still_running = true;
+                    }
+                    TaskFlight::Finished => {
+                        rec.active_task_key.clear();
+                        rec.active_worker.clear();
+                        rec.active_head_sha.clear();
+                    }
+                }
+            }
+        }
+
+        // Check whether any hub cycle (proof, review, coding, research) is open.
+        let lanes = self.db.hub_lanes_for(slug, pr.number)?;
+        let cycle_open = !lanes.is_empty() && super::verdict(&lanes).is_none();
+        let max_tries = self.cfg.hub.pr_watch_max_tries;
+        let mut acted_now = false;
+
+        if let Some(kind) = outcome.failure_kind {
+            if cycle_open {
+                rec.next_action = "skipped (cycle open)".into();
+            } else if fix_still_running {
+                rec.next_action = format!("fix running ({})", rec.active_task_key);
+            } else if rec.sent_back {
+                let who = if rec.sent_back_to.is_empty() {
+                    "owner"
+                } else {
+                    rec.sent_back_to.as_str()
+                };
+                rec.next_action = format!("sent back to {who}");
+            } else if rec.tries_used >= max_tries {
+                self.send_pr_back(&mut rec, max_tries);
+                acted_now = true;
+            } else {
+                let dkey = dedupe_key(slug, pr.number, &pr.head_sha, kind);
+                if rec.seen_keys.contains(&dkey) {
+                    rec.next_action = "already tried on this head".into();
+                } else if pr.head_branch.trim().is_empty() {
+                    rec.next_action = "missing head branch".into();
+                } else if intake_paused {
+                    rec.next_action = "waiting (intake paused)".into();
+                } else {
+                    let statuses = match pre_statuses {
+                        Some(s) => s,
+                        None => fetched_statuses.get_or_insert_with(|| self.fetch_all()),
+                    };
+                    match self.pick_fix_worker(slug, &repo.name, statuses)? {
+                        None => {
+                            rec.next_action = "waiting for coding worker".into();
+                        }
+                        Some((worker, worker_repo)) => {
+                            let try_num = rec.tries_used + 1;
+                            let task_key = fix_task_key(&repo.name, pr.number, try_num);
+                            let prompt = build_fix_prompt(slug, pr, kind, &outcome.failing_checks);
+                            let title = match kind {
+                                FailureKind::Conflict => {
+                                    format!("Resolve merge conflict on PR #{}", pr.number)
+                                }
+                                FailureKind::RedCheck => {
+                                    format!("Fix red checks on PR #{}", pr.number)
+                                }
+                            };
+                            let req = WorkerTaskRequest {
+                                repo: worker_repo,
+                                key: Some(task_key.clone()),
+                                title,
+                                body: prompt,
+                                branch: pr.head_branch.clone(),
+                                pr: Some(pr.number as u64),
+                                labels: self.cfg.hub.coding_class_label.clone(),
+                                idempotency_key: format!("pr-watch:{dkey}"),
+                            };
+                            match self.env.act.queue_branch_fix(worker, &req) {
+                                Ok(queued_key) => {
+                                    rec.tries_used = try_num;
+                                    rec.seen_keys.push(dkey);
+                                    rec.active_task_key = queued_key.clone();
+                                    rec.active_worker = worker.name.clone();
+                                    rec.active_head_sha = pr.head_sha.clone();
+                                    rec.next_action = format!("fix queued ({queued_key})");
+                                    acted_now = true;
+                                    let _ = self.db.hub_record_event(
+                                        slug,
+                                        pr.number,
+                                        "",
+                                        "pr_watch_fix_queued",
+                                        &format!(
+                                            "try {try_num}/{max_tries} on {} ({}): {queued_key}",
+                                            worker.name,
+                                            kind.as_str()
+                                        ),
+                                    );
+                                    tracing::info!(
+                                        repo = %slug,
+                                        pr = pr.number,
+                                        worker = %worker.name,
+                                        task = %queued_key,
+                                        kind = kind.as_str(),
+                                        "hub pr_watch: queued same-branch fix"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        repo = %slug,
+                                        pr = pr.number,
+                                        worker = %worker.name,
+                                        "hub pr_watch: queue same-branch fix failed: {e:#}"
+                                    );
+                                    rec.next_action = format!("queue failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if outcome.unresolved_threads > 0 {
+            rec.next_action = "unresolved review threads (not auto-fixed)".into();
+        } else if cycle_open {
+            rec.next_action = "cycle open".into();
+        } else if fix_still_running {
+            rec.next_action = format!("fix running ({})", rec.active_task_key);
+        } else {
+            rec.next_action = "none".into();
+        }
+
+        // Quiet ping check for open, labelled PRs.
+        let lane_ts = self.latest_hub_activity_ts(slug, pr.number);
+        let ts_refs: Vec<&str> = [
+            pr.updated_at.as_str(),
+            pr.last_commit_at.as_str(),
+            pr.last_review_at.as_str(),
+            pr.last_comment_at.as_str(),
+            lane_ts.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+        let activity = compute_activity_at(
+            &ts_refs,
+            prev.as_ref().map(|p| p.last_activity_at.as_str()),
+            head_changed || labels_changed || acted_now,
+            now,
+        );
+        rec.last_activity_at = crate::rfc3339::secs(activity);
+
+        if !pr.labels.is_empty() && !self.cfg.hub.pr_watch_quiet_after.is_zero() {
+            self.maybe_send_quiet_ping(&mut rec, activity, now);
+        }
+
+        save_record(self.db, &rec)
+    }
+
+    fn send_pr_back(&self, rec: &mut PrWatchRecord, max_tries: u32) {
+        let Some(owner) = owner_for_repo(self.cfg, &rec.repo) else {
+            tracing::warn!(
+                repo = %rec.repo,
+                pr = rec.number,
+                "hub pr_watch: try cap reached, but no [[repo]] owner or notify_agent is configured"
+            );
+            rec.sent_back = true;
+            rec.next_action = "stopped (try cap reached; no owner configured)".into();
+            return;
+        };
+        let msg = format_sent_back(rec, max_tries, &owner);
+        let id = format!(
+            "pr_watch_sent_back:{}#{}:{}",
+            rec.repo, rec.number, rec.tries_used
+        );
+        match self.env.act.notify_owner(&id, &owner, &msg, true) {
+            Ok(()) => {
+                rec.sent_back = true;
+                rec.sent_back_to = owner.clone();
+                rec.next_action = format!("sent back to {owner}");
+                let _ = self.db.hub_record_event(
+                    &rec.repo,
+                    rec.number,
+                    "",
+                    "pr_watch_sent_back",
+                    &format!(
+                        "sent back to {owner} after {}/{max_tries} tries",
+                        rec.tries_used
+                    ),
+                );
+                tracing::info!(
+                    repo = %rec.repo,
+                    pr = rec.number,
+                    owner = %owner,
+                    "hub pr_watch: sent PR back to repo owner"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    repo = %rec.repo,
+                    pr = rec.number,
+                    owner = %owner,
+                    "hub pr_watch: failed to notify owner: {e:#}"
+                );
+                rec.next_action = format!("send-back pending ({owner}): {e}");
+            }
+        }
+    }
+
+    fn maybe_send_quiet_ping(&self, rec: &mut PrWatchRecord, activity: Timestamp, now: Timestamp) {
+        let quiet_secs = now.duration_since(activity).as_secs();
+        let threshold = self.cfg.hub.pr_watch_quiet_after.as_secs() as i64;
+        if quiet_secs < threshold {
+            return;
+        }
+        if rec.quiet_pinged_for == rec.last_activity_at {
+            return;
+        }
+        let Some(owner) = owner_for_repo(self.cfg, &rec.repo) else {
+            tracing::warn!(
+                repo = %rec.repo,
+                number = rec.number,
+                "hub pr_watch: item is quiet, but no [[repo]] owner or notify_agent is configured"
+            );
+            return;
+        };
+        let msg = format_quiet_ping(rec, quiet_secs, &owner);
+        let id = format!(
+            "pr_watch_quiet:{}#{}:{}",
+            rec.repo, rec.number, rec.last_activity_at
+        );
+        match self.env.act.notify_owner(&id, &owner, &msg, false) {
+            Ok(()) => {
+                rec.quiet_pinged_for = rec.last_activity_at.clone();
+                let _ = self.db.hub_record_event(
+                    &rec.repo,
+                    rec.number,
+                    "",
+                    "pr_watch_quiet_ping",
+                    &format!(
+                        "quiet for {} -> pinged {owner}",
+                        fmt_quiet_duration(quiet_secs)
+                    ),
+                );
+                tracing::info!(
+                    repo = %rec.repo,
+                    number = rec.number,
+                    owner = %owner,
+                    quiet_for = %fmt_quiet_duration(quiet_secs),
+                    "hub pr_watch: sent quiet ping to repo owner"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    repo = %rec.repo,
+                    number = rec.number,
+                    owner = %owner,
+                    "hub pr_watch: failed to send quiet ping: {e:#}"
+                );
+            }
+        }
+    }
+
+    /// Check open, labelled hub issues (non-PRs) for quietness before they are done.
+    fn handle_quiet_issues(
+        &self,
+        slug: &str,
+        issues: &[OpenIssueSnapshot],
+        now: Timestamp,
+    ) -> Result<()> {
+        let mut active_issue_nums: HashSet<i64> = HashSet::new();
+        for issue in issues {
+            if issue.labels.is_empty() {
+                continue;
+            }
+            let lanes = self.db.hub_lanes_for(slug, issue.number)?;
+            let verdict = super::verdict(&lanes);
+            let cycle_open = !lanes.is_empty() && verdict.is_none();
+            let has_hub_label = self.issue_has_hub_label(&issue.labels);
+            // Only watch issues that are actively in the hub workflow and not done ("passed").
+            if !cycle_open && (!has_hub_label || verdict == Some("passed")) {
+                continue;
+            }
+            active_issue_nums.insert(issue.number);
+
+            let prev = load_record(self.db, slug, issue.number);
+            let mut rec = prev.clone().unwrap_or_else(|| PrWatchRecord {
+                repo: slug.to_string(),
+                number: issue.number,
+                item_kind: "issue".into(),
+                ..PrWatchRecord::default()
+            });
+            let new_sig = labels_sig(&issue.labels);
+            let labels_changed = prev.as_ref().is_some_and(|p| p.labels_sig != new_sig);
+            rec.item_kind = "issue".into();
+            rec.title = issue.title.clone();
+            rec.url = if issue.url.is_empty() {
+                format!("https://github.com/{slug}/issues/{}", issue.number)
+            } else {
+                issue.url.clone()
+            };
+            rec.labels_sig = new_sig;
+            rec.last_checked_at = crate::rfc3339::secs(now);
+            rec.last_result = if cycle_open {
+                "cycle_open".into()
+            } else if let Some(v) = verdict {
+                v.into()
+            } else {
+                "labelled".into()
+            };
+            rec.last_detail = if cycle_open {
+                format!(
+                    "open cycle ({})",
+                    lanes
+                        .iter()
+                        .map(|l| format!(
+                            "{}:{}",
+                            if l.lane.is_empty() {
+                                "whole"
+                            } else {
+                                l.lane.as_str()
+                            },
+                            l.state
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                rec.last_result.clone()
+            };
+            rec.next_action = "none".into();
+
+            let lane_ts = self.latest_hub_activity_ts(slug, issue.number);
+            let ts_refs: Vec<&str> = [issue.updated_at.as_str(), lane_ts.as_deref().unwrap_or("")]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            let activity = compute_activity_at(
+                &ts_refs,
+                prev.as_ref().map(|p| p.last_activity_at.as_str()),
+                labels_changed,
+                now,
+            );
+            rec.last_activity_at = crate::rfc3339::secs(activity);
+            self.maybe_send_quiet_ping(&mut rec, activity, now);
+            save_record(self.db, &rec)?;
+        }
+
+        // Prune stored issue records that are closed or done.
+        for rec in load_records(self.db) {
+            if rec.repo == slug
+                && rec.item_kind == "issue"
+                && !active_issue_nums.contains(&rec.number)
+            {
+                delete_record(self.db, slug, rec.number);
+            }
+        }
+        Ok(())
+    }
+
+    fn issue_has_hub_label(&self, labels: &[String]) -> bool {
+        let hub = &self.cfg.hub;
+        let matches =
+            |want: &str| !want.is_empty() && labels.iter().any(|l| l.eq_ignore_ascii_case(want));
+        if hub.intake_labels.iter().any(|l| matches(l)) {
+            return true;
+        }
+        for c in [
+            &hub.proof_class_label,
+            &hub.coding_class_label,
+            &hub.research_class_label,
+            &hub.review_class_label,
+        ] {
+            if matches(c) {
+                return true;
+            }
+        }
+        for w in &self.cfg.workers {
+            if w.all_labels().iter().any(|l| matches(l)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn latest_hub_activity_ts(&self, repo: &str, number: i64) -> Option<String> {
+        let mut best: Option<(Timestamp, String)> = None;
+        let mut consider = |s: &str| {
+            if let Some(t) = crate::rfc3339::parse(s) {
+                if best.as_ref().is_none_or(|(cur, _)| t > *cur) {
+                    best = Some((t, s.to_string()));
+                }
+            }
+        };
+        if let Ok(lanes) = self.db.hub_lanes_for(repo, number) {
+            for l in &lanes {
+                consider(&l.created);
+            }
+        }
+        if let Ok(events) = self.db.hub_events_for(repo, number) {
+            for e in &events {
+                // Don't count our own quiet ping event as fresh activity!
+                if e.kind == "pr_watch_quiet_ping" {
+                    continue;
+                }
+                consider(&e.at);
+            }
+        }
+        best.map(|(_, s)| s)
+    }
+
+    /// Pick an available coding worker for a same-branch fix on `(repo_slug, repo_name)`,
+    /// returning `(worker, repo_identifier_for_worker)`.
+    fn pick_fix_worker(
+        &self,
+        repo_slug: &str,
+        repo_name: &str,
+        statuses: &Statuses,
+    ) -> Result<Option<(&WorkerEntry, String)>> {
+        // `POST /worker/task` does not rely on a worker's GitHub label poller,
+        // so `github_auth.level == "off"` (GitHub intake disabled) must not
+        // disqualify a worker that still has the repo and free coding slots.
+        // (`github_auth.level == "fail"` still blocks.)
+        let adjusted: Statuses = statuses
+            .iter()
+            .map(|(k, v)| {
+                let v2 = v.as_ref().map(|st| {
+                    if st.pointer("/github_auth/level").and_then(Value::as_str) == Some("off") {
+                        let mut copy = st.clone();
+                        if let Some(obj) =
+                            copy.get_mut("github_auth").and_then(Value::as_object_mut)
+                        {
+                            obj.insert("level".into(), Value::String("ok".into()));
+                        }
+                        copy
+                    } else {
+                        st.clone()
+                    }
+                });
+                (k.clone(), v2)
+            })
+            .collect();
+        let (ws, mut views) = self.views(&adjusted)?;
+        let names: Vec<&str> = ws.iter().map(|w| w.name.as_str()).collect();
+        placement::constrain(
+            &mut views,
+            &names,
+            repo_slug,
+            &IntakeKind::Coding,
+            &self.cfg.hub,
+        );
+
+        let mut worker_repos: Vec<String> = vec![repo_slug.to_string(); ws.len()];
+        for (i, (w, v)) in ws.iter().zip(views.iter_mut()).enumerate() {
+            if matches!(v.avail, Avail::Blocked(_)) {
+                continue;
+            }
+            if let Some(st) = statuses.get(&w.name).and_then(|s| s.as_ref()) {
+                if let Some(rows) = st.get("repos").and_then(Value::as_array) {
+                    let found = rows.iter().find_map(|r| {
+                        if r.get("enabled").and_then(Value::as_bool) == Some(false) {
+                            return None;
+                        }
+                        if r.get("mode").and_then(Value::as_str) == Some("shadow") {
+                            return None;
+                        }
+                        let gh = r.get("github").and_then(Value::as_str).unwrap_or("");
+                        let name = r.get("name").and_then(Value::as_str).unwrap_or("");
+                        if (!gh.is_empty() && gh.eq_ignore_ascii_case(repo_slug))
+                            || (!name.is_empty() && name.eq_ignore_ascii_case(repo_name))
+                        {
+                            Some(if !name.is_empty() {
+                                name.to_string()
+                            } else {
+                                repo_slug.to_string()
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    match found {
+                        Some(rname) => worker_repos[i] = rname,
+                        None if !rows.is_empty() => {
+                            v.avail = Avail::Blocked("does not watch this repo".into());
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+
+        match decide(&IntakeKind::Coding, &views) {
+            Decision::Assign(picks) => Ok(picks
+                .first()
+                .map(|p| (ws[p.worker], worker_repos[p.worker].clone()))),
+            Decision::Wait => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskFlight {
+    Running,
+    Finished,
+    Unknown,
+}
+
+fn task_running_on_worker(statuses: &Statuses, worker: &str, key: &str) -> TaskFlight {
+    let Some(Some(st)) = statuses.get(worker) else {
+        return TaskFlight::Unknown;
+    };
+    let Some(tasks) = st.get("tasks").and_then(Value::as_array) else {
+        return TaskFlight::Finished;
+    };
+    match tasks
+        .iter()
+        .find(|t| t.get("key").and_then(Value::as_str) == Some(key))
+    {
+        Some(t) => {
+            let status = t.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "running" | "queued" | "held") {
+                TaskFlight::Running
+            } else {
+                TaskFlight::Finished
+            }
+        }
+        None => TaskFlight::Finished,
+    }
+}
+
+// ------------------------------------------------------------------ dashboard view
+
+/// Plain-word status label and severity level for the hub dashboard.
+pub fn plain_status(rec: &PrWatchRecord) -> (&'static str, &'static str) {
+    match rec.last_result.as_str() {
+        "clean" => ("Clean", "ok"),
+        "conflict" => ("Merge conflict", "warn"),
+        "red_check" => ("Checks failing", "fail"),
+        "conflict_and_red_check" => ("Conflict and failing checks", "fail"),
+        "unresolved_threads" => ("Unresolved review threads", "warn"),
+        "cycle_open" => ("Cycle in progress", "info"),
+        "unknown" => ("Checking mergeability", "muted"),
+        "labelled" => ("Waiting", "info"),
+        "error" => ("Check error", "warn"),
+        _ => ("Watched", "muted"),
+    }
+}
+
+/// Plain-word next action for the hub dashboard (no raw task keys).
+pub fn plain_next_action(rec: &PrWatchRecord) -> String {
+    let raw = rec.next_action.trim();
+    if raw.is_empty() || raw == "none" {
+        return "None".into();
+    }
+    if raw.starts_with("fix queued") {
+        return "Automatic fix queued".into();
+    }
+    if raw.starts_with("fix running") {
+        return "Automatic fix running".into();
+    }
+    if raw.starts_with("skipped (cycle open)") {
+        return "Waiting for open cycle to finish".into();
+    }
+    if raw.starts_with("sent back to ") {
+        let who = raw.trim_start_matches("sent back to ");
+        return format!("Sent back to {who}");
+    }
+    if raw.starts_with("already tried") {
+        return "Already tried on this commit".into();
+    }
+    if raw.starts_with("waiting (intake paused)") {
+        return "Paused (intake paused)".into();
+    }
+    if raw.starts_with("waiting for coding worker") {
+        return "Waiting for a free coding machine".into();
+    }
+    if raw.starts_with("unresolved review threads") {
+        return "Needs review response".into();
+    }
+    if raw == "cycle open" {
+        return "Cycle in progress".into();
+    }
+    if raw.starts_with("stopped") {
+        return "Stopped (try cap reached)".into();
+    }
+    if raw.starts_with("queue failed") {
+        return "Could not queue fix".into();
+    }
+    if raw.starts_with("send-back pending") {
+        return "Waiting to notify owner".into();
+    }
+    raw.to_string()
+}
+
+/// Read-only dashboard model for `hub.json["pr_watch"]` (#511).
+/// Returns `None` when `pr_watch` is off for every repo and no records exist.
+pub fn dashboard_view(
+    db: &Db,
+    cfg: &Config,
+    now: Timestamp,
+    fmt_time: &dyn Fn(Timestamp) -> String,
+) -> Option<Value> {
+    let records = load_records(db);
+    let enabled = cfg.hub_pr_watch_any();
+    if !enabled && records.is_empty() {
+        return None;
+    }
+    let max_tries = cfg.hub.pr_watch_max_tries;
+    let backoff_until = load_backoff(db)
+        .and_then(|b| crate::rfc3339::parse(&b.until))
+        .filter(|t| *t > now)
+        .map(fmt_time);
+    let rows: Vec<Value> = records
+        .iter()
+        .map(|rec| {
+            let (status_label, level) = plain_status(rec);
+            let checked = crate::rfc3339::parse(&rec.last_checked_at)
+                .map(fmt_time)
+                .unwrap_or_default();
+            let tries_text = if rec.item_kind == "issue" {
+                "-".to_string()
+            } else {
+                format!("{} of {max_tries}", rec.tries_used)
+            };
+            let head = &rec.head_sha[..rec.head_sha.len().min(7)];
+            serde_json::json!({
+                "repo": rec.repo,
+                "number": rec.number,
+                "kind": if rec.item_kind == "issue" { "issue" } else { "pull request" },
+                "label": format!("{} #{}", rec.repo, rec.number),
+                "url": rec.url,
+                "title": rec.title,
+                "branch": rec.head_branch,
+                "head": head,
+                "status_label": status_label,
+                "level": level,
+                "tries_used": rec.tries_used,
+                "max_tries": max_tries,
+                "tries_text": tries_text,
+                "unresolved_threads": rec.unresolved_threads,
+                "next_action": plain_next_action(rec),
+                "checked": checked,
+                "detail": rec.last_detail,
+            })
+        })
+        .collect();
+    Some(serde_json::json!({
+        "enabled": enabled,
+        "max_tries": max_tries,
+        "count": rows.len(),
+        "backoff_until": backoff_until,
+        "rows": rows,
+    }))
+}
