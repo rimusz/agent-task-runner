@@ -1030,17 +1030,27 @@ impl Shared {
                 }
                 // #362: a proof lane says whether it proved anything on its
                 // last `VERDICT:` line. Null when it wrote none; the hub
-                // passes a proof lane only on `PASS`.
-                if crate::slots::is_proof_lane(&cfg, t) {
+                // passes a proof lane only on `PASS`. A code-lane task on an
+                // existing pull request (#512) also reports its verdict.
+                let is_proof = crate::slots::is_proof_lane(&cfg, t);
+                let is_pr_code = !is_proof
+                    && crate::target_branch::get(&self.db, &t.key)
+                        .is_some_and(|tb| tb.is_existing_pr());
+                if is_proof || is_pr_code {
                     let found = crate::lane_verdict::parse(&t.result_text);
                     // #504: flow runs carried over from an earlier run.
-                    let credit =
-                        crate::proof_credit::used(&self.db, &t.key).filter(|u| u.count > 0);
+                    let credit = is_proof
+                        .then(|| {
+                            crate::proof_credit::used(&self.db, &t.key).filter(|u| u.count > 0)
+                        })
+                        .flatten();
                     val["verdict"] = json!(found.as_ref().map(|(v, _)| v.as_str()));
                     val["verdict_line"] = json!(found.map(|(_, line)| {
                         crate::proof_credit::verdict_line_with(&line, credit.as_ref())
                     }));
-                    val["proof_credit"] = json!(credit.map(|u| u.note()));
+                    if is_proof {
+                        val["proof_credit"] = json!(credit.map(|u| u.note()));
+                    }
                 }
             }
             if let Some(v) = verdicts.get(&t.key) {

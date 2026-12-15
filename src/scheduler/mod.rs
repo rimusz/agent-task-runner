@@ -346,6 +346,7 @@ pub(super) fn record_cap_hit(
             "run wall-clock cap exceeded after {} (retries {n}/{max}); {next}",
             crate::duration::format_duration(policy.run_timeout)
         );
+        let model_text = crate::output::last_text(shared, key);
         let _ = shared.db.set_task_result(key, &msg, "", None);
         shared.db.set_status(key, "needs_attention")?;
         notify_run(
@@ -354,6 +355,19 @@ pub(super) fn record_cap_hit(
             notify::Event::CapReached,
             &cap_exhausted_text(key, n, max, &next),
             &task,
+        );
+        let branch = crate::target_branch::get(&shared.db, key)
+            .map(|t| t.branch)
+            .unwrap_or_default();
+        crate::output::maybe_post_code_pr_comment(
+            shared,
+            cfg,
+            key,
+            &crate::output::CodeEnding::NotDelivered {
+                branch,
+                reason: msg,
+                model_text,
+            },
         );
         Ok(StallFollowup::Done)
     }
@@ -428,6 +442,43 @@ pub(super) fn finish_waiting(
             .get_task(key)?
             .is_some_and(|t| crate::output::delivery_checked(&t));
     if checked {
+        let pr_target = crate::target_branch::get(&shared.db, key).filter(|t| t.is_existing_pr());
+        // #512: if the agent itself declared `VERDICT: FAIL` on an existing-PR
+        // code lane, do not push broken commits to the PR branch; park in
+        // `needs_attention` and post the PR comment with that verdict.
+        if let Some(t) = pr_target.as_ref() {
+            let text = crate::output::last_text(shared, key);
+            if matches!(
+                crate::lane_verdict::parse(&text),
+                Some((crate::lane_verdict::Verdict::Fail, _))
+            ) {
+                let task = shared.db.get_task(key)?.unwrap_or_default();
+                shared
+                    .db
+                    .set_task_result(key, &text, &task.result_diff, None)?;
+                shared.db.set_status(key, "needs_attention")?;
+                tracing::warn!(task = %key, provider, "code lane reported VERDICT: FAIL; not pushing");
+                notify_run_key(
+                    shared,
+                    cfg,
+                    notify::Event::NeedsAttention,
+                    &format!("needs_attention {key} (code lane VERDICT: FAIL)"),
+                    key,
+                    shadow,
+                );
+                crate::output::maybe_post_code_pr_comment(
+                    shared,
+                    cfg,
+                    key,
+                    &crate::output::CodeEnding::NotDelivered {
+                        branch: t.branch.clone(),
+                        reason: "agent reported VERDICT: FAIL; changes were not pushed".into(),
+                        model_text: text,
+                    },
+                );
+                return Ok(());
+            }
+        }
         let delivery_error = crate::output::finalize(shared, key).err().map(|e| {
             tracing::warn!(task = %key, "output delivery: {e:#}");
             format!("{e:#}")
@@ -453,9 +504,40 @@ pub(super) fn finish_waiting(
                 key,
                 shadow,
             );
+            if let Some(t) = pr_target.as_ref() {
+                let why = delivery_error.unwrap_or_else(|| gap.clone());
+                crate::output::maybe_post_code_pr_comment(
+                    shared,
+                    cfg,
+                    key,
+                    &crate::output::CodeEnding::PushRefused {
+                        branch: t.branch.clone(),
+                        reason: why,
+                        model_text: text,
+                    },
+                );
+            }
             return Ok(());
         }
         crate::output::note_undelivered(shared, key);
+        if let Some(t) = pr_target.as_ref() {
+            let text = crate::output::last_text(shared, key);
+            let head_sha = task
+                .worktree
+                .as_deref()
+                .filter(|w| !w.is_empty())
+                .and_then(|w| worktree::resolve_commit(std::path::Path::new(w), "HEAD"));
+            crate::output::maybe_post_code_pr_comment(
+                shared,
+                cfg,
+                key,
+                &crate::output::CodeEnding::Delivered {
+                    branch: t.branch.clone(),
+                    head_sha,
+                    model_text: text,
+                },
+            );
+        }
         // A follow-up that arrived while the work was being delivered.
         let more = !shared.db.pending_messages(key)?.is_empty();
         shared
@@ -598,14 +680,25 @@ pub(super) fn finish_plan(
 pub(crate) fn fail_claimed(shared: &Shared, key: &str, err: &anyhow::Error) {
     let reason = format!("{err:#}");
     tracing::error!(task = %key, "run failed: {reason}");
-    {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
-        crate::runnerlock::release_for_task(&cfg, key);
-    }
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    crate::runnerlock::release_for_task(&cfg, key);
     let _ = shared.db.release_pool_slots(key);
     if let Ok(Some(run_id)) = shared.db.open_run_for_task(key) {
         let _ = shared.db.finish_run(run_id, "failed", Some(-1));
     }
     let _ = shared.db.set_task_result(key, &reason, "", None);
     let _ = shared.db.set_status(key, "failed");
+    let branch = crate::target_branch::get(&shared.db, key)
+        .map(|t| t.branch)
+        .unwrap_or_default();
+    crate::output::maybe_post_code_pr_comment(
+        shared,
+        &cfg,
+        key,
+        &crate::output::CodeEnding::NotDelivered {
+            branch,
+            reason,
+            model_text: crate::output::last_text(shared, key),
+        },
+    );
 }

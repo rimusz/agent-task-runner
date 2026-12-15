@@ -92,6 +92,19 @@ pub(super) async fn handle_failover(
                 &format!("failed {key} ({why})"),
                 &task,
             );
+            let branch = crate::target_branch::get(&shared.db, key)
+                .map(|t| t.branch)
+                .unwrap_or_default();
+            crate::output::maybe_post_code_pr_comment(
+                shared,
+                cfg,
+                key,
+                &crate::output::CodeEnding::NotDelivered {
+                    branch,
+                    reason: why,
+                    model_text: crate::output::last_text(shared, key),
+                },
+            );
         }
     }
     Ok(())

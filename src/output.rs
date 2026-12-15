@@ -1388,7 +1388,11 @@ fn push_branch(shared: &Shared, task: &Task) -> Result<()> {
         anyhow::bail!("branch output needs a git worktree");
     }
     commit_for_delivery(shared, task, wt);
-    push_head(task, wt)
+    if let Some(target) = crate::target_branch::get(&shared.db, &task.key) {
+        push_target_branch(task, wt, &target)
+    } else {
+        push_head(task, wt)
+    }
 }
 
 /// The line of `git push` stderr that says why: the rejected ref, else a
@@ -1431,12 +1435,128 @@ fn push_head(task: &Task, wt: &Path) -> Result<()> {
     }
 }
 
+/// Fast-forward push to `target.branch` on `origin` (never force-push, #512).
+///
+/// When `origin/<branch>` moved forward while the task ran, atr fetches it,
+/// tries `git rebase --rebase-merges --onto origin/<branch> <start_rev>`, and
+/// retries the plain fast-forward push once. On a rebase conflict, atr runs
+/// `git rebase --abort` so the worktree keeps the task's commits intact and
+/// reports the conflict. On a rewritten/diverged head, fork PR, or protected
+/// branch refusal, atr reports clearly and never force-pushes.
+pub(crate) fn push_target_branch(
+    task: &Task,
+    wt: &Path,
+    target: &crate::target_branch::Target,
+) -> Result<()> {
+    if target.cross_repo {
+        anyhow::bail!(
+            "pull request is from a fork; atr cannot push to a fork branch and will not open a duplicate pull request"
+        );
+    }
+    let branch = target.branch.trim();
+    if branch.is_empty() {
+        anyhow::bail!(
+            "pull request has no target head branch; not opening a duplicate pull request"
+        );
+    }
+    if crate::worktree::current_branch(wt).as_deref() == Some(branch) && nothing_to_push(wt) {
+        tracing::info!(task = %task.key, branch, "nothing to push");
+        return Ok(());
+    }
+    let refspec = format!("HEAD:refs/heads/{branch}");
+    let run_push = || {
+        let mut cmd = crate::util::git_capture();
+        cmd.args(["push", "-u", "origin", &refspec]).current_dir(wt);
+        crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(120))
+    };
+    let first = run_push()?;
+    if first.status.success() {
+        return Ok(());
+    }
+    let first_why = push_error(&first.stderr);
+    // Check whether the remote branch moved while the task ran.
+    let fetch_spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let mut fetch_cmd = crate::util::git_capture();
+    fetch_cmd
+        .args(["fetch", "--quiet", "--no-tags", "origin", &fetch_spec])
+        .current_dir(wt);
+    let fetched =
+        crate::util::output_with_timeout(&mut fetch_cmd, std::time::Duration::from_secs(120));
+    let remote_tip = fetched.ok().filter(|o| o.status.success()).and_then(|_| {
+        crate::worktree::resolve_commit(wt, &format!("refs/remotes/origin/{branch}"))
+    });
+    let moved = remote_tip
+        .as_deref()
+        .is_some_and(|rt| !crate::worktree::is_merged_into(wt, rt, "HEAD"));
+    if moved {
+        let rt = remote_tip.as_deref().unwrap();
+        let start = crate::worktree::proof_start(wt, &task.key);
+        let can_rebase = start
+            .as_deref()
+            .is_some_and(|s| crate::worktree::is_merged_into(wt, s, rt));
+        if !can_rebase {
+            tracing::warn!(task = %task.key, branch, "remote branch diverged while task ran; not force-pushing");
+            anyhow::bail!("branch `{branch}` diverged while the task ran; not force-pushing");
+        }
+        let start = start.unwrap();
+        let mut rebase = crate::util::git_capture();
+        if git_out(wt, &["config", "user.email"]).is_none_or(|s| s.trim().is_empty()) {
+            rebase.args(["-c", "user.name=atr", "-c", "user.email=atr@localhost"]);
+        }
+        rebase
+            .args(["rebase", "--rebase-merges", "--onto", rt, &start])
+            .current_dir(wt);
+        let rebased =
+            crate::util::output_with_timeout(&mut rebase, std::time::Duration::from_secs(120));
+        match rebased {
+            Ok(o) if o.status.success() => {
+                let retry = run_push()?;
+                if retry.status.success() {
+                    tracing::info!(
+                        task = %task.key,
+                        branch,
+                        "rebased onto moved branch on origin and pushed fast-forward"
+                    );
+                    return Ok(());
+                }
+                let retry_why = push_error(&retry.stderr);
+                tracing::warn!(
+                    task = %task.key,
+                    branch,
+                    "git push failed after rebase ({}): {retry_why}",
+                    retry.status
+                );
+                anyhow::bail!(
+                    "git push to origin failed after rebase onto moved head (no force-push): {retry_why}"
+                );
+            }
+            _ => {
+                let _ = crate::util::git_capture()
+                    .args(["rebase", "--abort"])
+                    .current_dir(wt)
+                    .output();
+                tracing::warn!(
+                    task = %task.key,
+                    branch,
+                    "branch moved while task ran and rebase conflicted; aborted rebase and not force-pushing"
+                );
+                anyhow::bail!(
+                    "branch `{branch}` moved while the task ran and rebase conflicted; not force-pushing"
+                );
+            }
+        }
+    }
+    tracing::warn!(task = %task.key, branch, "git push failed ({}): {first_why}", first.status);
+    anyhow::bail!("git push to origin failed: {first_why}")
+}
+
 /// Push the task branch and open a PR. `Ok(Some(url))` when one was created,
 /// `Ok(None)` when there is no worktree; `Err` says why nothing was opened.
 ///
-/// A task on a named branch (`atr add --branch`, #302) updates the open pull
-/// request of that branch: the push is the update, and its address is
-/// recorded. A new one is opened only against the task's `--base`.
+/// A task on a named branch (`atr add --branch`, #302) or an existing PR
+/// (`atr:code` on a PR, #512) updates the open pull request of that branch:
+/// the push is the update, and its address is recorded. A new one is opened
+/// only against the task's `--base`, and never for an existing PR task.
 pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<Option<String>> {
     let cfg = shared.config.read().unwrap().clone();
     let Some(wt) = task.worktree.as_deref().map(Path::new) else {
@@ -1452,25 +1572,43 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
     if let Some(t) = target.as_ref() {
         // The push is the update of the pull request: without it nothing is
         // recorded, and `delivery_gap` still sees the unpushed commits.
-        push_head(task, wt)?;
+        push_target_branch(task, wt, t)?;
         let pr = crate::target_branch::open_pr(
             &cfg,
             &shared.config_path,
             wt,
             gh_repo.as_deref(),
             &t.branch,
-        )?;
-        if let Some(pr) = pr {
-            tracing::info!(task = %task.key, branch = %t.branch, pr = %pr.url, "pushed to the branch of an open pull request");
+        );
+        let resolved_url = match pr {
+            Ok(Some(pr)) => Some(pr.url),
+            Ok(None) if t.is_existing_pr() => {
+                if !t.pr_url.trim().is_empty() {
+                    Some(t.pr_url.trim().to_string())
+                } else {
+                    gh_repo
+                        .as_deref()
+                        .zip(t.pr_number)
+                        .map(|(r, n)| format!("https://github.com/{r}/pull/{n}"))
+                }
+            }
+            Ok(None) => None,
+            Err(_) if t.is_existing_pr() && !t.pr_url.trim().is_empty() => {
+                Some(t.pr_url.trim().to_string())
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(url) = resolved_url {
+            tracing::info!(task = %task.key, branch = %t.branch, pr = %url, "pushed to the branch of an open pull request");
             let _ = shared.db.set_task_result(
                 &task.key,
                 &task.result_text,
                 &task.result_diff,
-                Some(&pr.url),
+                Some(&url),
             );
-            return Ok(Some(pr.url));
+            return Ok(Some(url));
         }
-        if t.base.is_empty() {
+        if t.is_existing_pr() || t.base.is_empty() {
             anyhow::bail!(
                 "branch {} has no open pull request and the task names no base to open one against",
                 t.branch
@@ -1610,6 +1748,203 @@ fn issue_comment(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
         tracing::warn!(task = %task.key, "gh issue comment: {e:#}");
     }
     Ok(())
+}
+
+/// How every code-lane pull request verdict comment starts (#512). Workers
+/// skip such comments when ingesting GitHub comments, like `atr-hub:` and
+/// `atr review (`.
+pub const CODE_COMMENT_PREFIX: &str = "atr code (";
+
+/// How a code-lane task targeting an existing pull request ended (#512).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeEnding {
+    /// Commits were pushed fast-forward to the PR's head branch.
+    Delivered {
+        branch: String,
+        head_sha: Option<String>,
+        model_text: String,
+    },
+    /// Pushing to the PR's head branch was refused (fork PR, protected branch,
+    /// rebase conflict on moved head, diverged head, remote error).
+    PushRefused {
+        branch: String,
+        reason: String,
+        model_text: String,
+    },
+    /// Task ended without pushing (no-op, verify failed, agent `VERDICT: FAIL`,
+    /// missing/locked branch, cap exhausted, run failed).
+    NotDelivered {
+        branch: String,
+        reason: String,
+        model_text: String,
+    },
+}
+
+fn one_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Build the GitHub comment body for a code-lane task on an existing PR (#512).
+/// Always includes a parseable `VERDICT:` line and scrubs internal details
+/// through [`crate::triage::public_comment_body`].
+pub fn code_pr_comment_body(task_key: &str, ending: &CodeEnding) -> String {
+    let branch = match ending {
+        CodeEnding::Delivered { branch, .. }
+        | CodeEnding::PushRefused { branch, .. }
+        | CodeEnding::NotDelivered { branch, .. } => branch.trim(),
+    };
+    let head = if branch.is_empty() {
+        format!("{CODE_COMMENT_PREFIX}{task_key}):")
+    } else {
+        format!(
+            "{CODE_COMMENT_PREFIX}{task_key}, branch `{}`):",
+            branch.replace('`', "")
+        )
+    };
+    let (verdict_line, status_note, model_text) = match ending {
+        CodeEnding::Delivered {
+            branch,
+            head_sha,
+            model_text,
+        } => {
+            let verdict_line = match crate::lane_verdict::parse(model_text) {
+                Some((_, line)) => line,
+                None => "VERDICT: NOT PROVEN — agent output included no VERDICT line".into(),
+            };
+            let note = match head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sha) => format!(
+                    "Pushed fast-forward to `{}` (`{}`). No new pull request was opened.",
+                    branch.trim().replace('`', ""),
+                    short_rev(sha)
+                ),
+                None => format!(
+                    "Updated `{}`. No new pull request was opened.",
+                    branch.trim().replace('`', "")
+                ),
+            };
+            (verdict_line, note, model_text.as_str())
+        }
+        CodeEnding::PushRefused {
+            branch,
+            reason,
+            model_text,
+        } => {
+            let why_line = clip(&one_line(reason), 160);
+            let verdict_line = if why_line.is_empty() {
+                "VERDICT: NOT PROVEN — push refused".into()
+            } else {
+                format!("VERDICT: NOT PROVEN — push refused: {why_line}")
+            };
+            let target_desc = if branch.trim().is_empty() {
+                "the pull request head branch".to_string()
+            } else {
+                format!("`{}`", branch.trim().replace('`', ""))
+            };
+            let note = format!(
+                "Could not push to {target_desc}: {}\n\natr did not force-push and did not open a duplicate pull request.",
+                reason.trim()
+            );
+            (verdict_line, note, model_text.as_str())
+        }
+        CodeEnding::NotDelivered {
+            branch,
+            reason,
+            model_text,
+        } => {
+            let why_line = clip(&one_line(reason), 160);
+            let verdict_line = match crate::lane_verdict::parse(model_text) {
+                Some((v, line)) if v != crate::lane_verdict::Verdict::Pass => line,
+                _ => {
+                    if why_line.is_empty() {
+                        "VERDICT: NOT PROVEN — nothing was delivered".into()
+                    } else {
+                        format!("VERDICT: NOT PROVEN — {why_line}")
+                    }
+                }
+            };
+            let target_desc = if branch.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" to `{}`", branch.trim().replace('`', ""))
+            };
+            let note = format!(
+                "Nothing was pushed{target_desc}: {}\n\natr did not open a duplicate pull request.",
+                reason.trim()
+            );
+            (verdict_line, note, model_text.as_str())
+        }
+    };
+    let notes =
+        crate::public_text::scrub(&crate::triage::sanitize_comment_max(model_text, usize::MAX));
+    // Strip any agent VERDICT lines from the quoted summary so the comment
+    // carries exactly one authoritative VERDICT line (never a stale PASS
+    // underneath a push refusal or delivery failure).
+    let notes: String = notes
+        .lines()
+        .filter(|l| crate::lane_verdict::parse(l).is_none())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let notes = notes.trim();
+    let mut body = format!("{head}\n\n{status_note}");
+    if !notes.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(&clip(notes, 2500));
+    }
+    body.push_str("\n\n");
+    body.push_str(&verdict_line);
+    crate::triage::public_comment_body(&body, crate::triage::GITHUB_COMMENT_MAX_CHARS)
+}
+
+/// Post a code-lane verdict comment on an existing pull request when `key`
+/// targets one (#512). No-op for plain issues, CLI tasks, shadow runs, or dry
+/// runs. A posting error is logged and never fails the scheduler.
+pub fn maybe_post_code_pr_comment(
+    shared: &Shared,
+    cfg: &crate::config::Config,
+    key: &str,
+    ending: &CodeEnding,
+) {
+    if cfg.dry_run {
+        return;
+    }
+    let Some(target) = crate::target_branch::get(&shared.db, key).filter(|t| t.is_existing_pr())
+    else {
+        return;
+    };
+    let Some(pr_number) = target.pr_number else {
+        return;
+    };
+    let Some(task) = shared.db.get_task(key).ok().flatten() else {
+        return;
+    };
+    if task.shadow {
+        return;
+    }
+    let body = code_pr_comment_body(&task.key, ending);
+    let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
+        .unwrap_or_else(|_| PathBuf::from(&cfg.github.cli));
+    let repo = cfg
+        .repo_for_task(&task)
+        .map(|e| e.github)
+        .filter(|g| !g.is_empty());
+    if let Err(e) = crate::triage::post_comment_max_for(
+        &gh,
+        cfg,
+        Some(&shared.config_path),
+        repo.as_deref(),
+        pr_number,
+        "issue",
+        &body,
+        crate::triage::GITHUB_COMMENT_MAX_CHARS,
+    ) {
+        tracing::warn!(task = %task.key, pr = pr_number, "code lane PR comment: {e:#}");
+    } else {
+        tracing::info!(task = %task.key, pr = pr_number, "code lane PR verdict comment posted");
+    }
 }
 
 #[cfg(test)]
@@ -3599,5 +3934,96 @@ cli = "/bin/true"
             "remote PR branch checkout followed by git fetch origin main must stay clean: {:?}",
             check_only_changes_with_baseline(&repo, &baseline_407, &[])
         );
+    }
+
+    #[test]
+    fn code_pr_comment_body_always_has_verdict_and_scrubs_internal_data() {
+        use crate::lane_verdict::{parse, Verdict};
+
+        // Proven ending.
+        let proven = code_pr_comment_body(
+            "repo-42",
+            &CodeEnding::Delivered {
+                branch: "feature/x".into(),
+                head_sha: Some("1234567890abcdef".into()),
+                model_text: "Merged cleanly.\nVERDICT: PASS — all checks green".into(),
+            },
+        );
+        assert!(proven.starts_with(CODE_COMMENT_PREFIX), "{proven}");
+        assert_eq!(parse(&proven).map(|(v, _)| v), Some(Verdict::Pass));
+        assert!(proven.contains("feature/x") && proven.contains("12345678"));
+
+        // Delivered but agent wrote NOT PROVEN.
+        let not_proven = code_pr_comment_body(
+            "repo-42",
+            &CodeEnding::Delivered {
+                branch: "feature/x".into(),
+                head_sha: Some("1234567890abcdef".into()),
+                model_text: "Could not verify.\nVERDICT: NOT PROVEN — missing fixture".into(),
+            },
+        );
+        assert_eq!(parse(&not_proven).map(|(v, _)| v), Some(Verdict::NotProven));
+
+        // Delivered with NO verdict line in model output: still carries VERDICT: NOT PROVEN.
+        let missing = code_pr_comment_body(
+            "repo-42",
+            &CodeEnding::Delivered {
+                branch: "feature/x".into(),
+                head_sha: Some("1234567890abcdef".into()),
+                model_text: "Applied the merge commit.".into(),
+            },
+        );
+        assert_eq!(parse(&missing).map(|(v, _)| v), Some(Verdict::NotProven));
+        assert!(missing.contains("no VERDICT line"), "{missing}");
+
+        // Push refused overrides even a PASS in model text and mentions no force-push / no duplicate PR.
+        let refused = code_pr_comment_body(
+            "repo-42",
+            &CodeEnding::PushRefused {
+                branch: "feature/x".into(),
+                reason: "protected branch hook declined".into(),
+                model_text: "VERDICT: PASS".into(),
+            },
+        );
+        assert_eq!(parse(&refused).map(|(v, _)| v), Some(Verdict::NotProven));
+        assert!(refused.contains("push refused"), "{refused}");
+        assert!(refused.contains("did not force-push"), "{refused}");
+        assert!(refused.contains("duplicate pull request"), "{refused}");
+
+        // Not delivered preserves agent FAIL and overrides PASS.
+        let failed = code_pr_comment_body(
+            "repo-42",
+            &CodeEnding::NotDelivered {
+                branch: "feature/x".into(),
+                reason: "agent reported VERDICT: FAIL".into(),
+                model_text: "Tests broke.\nVERDICT: FAIL — parser panicked".into(),
+            },
+        );
+        assert_eq!(parse(&failed).map(|(v, _)| v), Some(Verdict::Fail));
+
+        let noop_with_pass = code_pr_comment_body(
+            "repo-42",
+            &CodeEnding::NotDelivered {
+                branch: "feature/x".into(),
+                reason: "no file changes in the worktree".into(),
+                model_text: "VERDICT: PASS".into(),
+            },
+        );
+        assert_eq!(
+            parse(&noop_with_pass).map(|(v, _)| v),
+            Some(Verdict::NotProven)
+        );
+
+        // Public hygiene scrubbing: tailnet addresses and names do not leak.
+        let leaky = code_pr_comment_body(
+            "repo-42",
+            &CodeEnding::PushRefused {
+                branch: "feature/x".into(),
+                reason: "host-a.tail1234.ts.net at 100.64.1.2 failed".into(),
+                model_text: "checked /Users/user/secret".into(),
+            },
+        );
+        assert!(!leaky.contains("tail1234.ts.net"), "{leaky}");
+        assert!(!leaky.contains("100.64.1.2"), "{leaky}");
     }
 }

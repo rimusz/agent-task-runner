@@ -516,6 +516,19 @@ pub(super) fn fail_strict(
     } else {
         fail_model_pin(shared, cfg, task, run_id, reason);
     }
+    let branch = crate::target_branch::get(&shared.db, &task.key)
+        .map(|t| t.branch)
+        .unwrap_or_default();
+    crate::output::maybe_post_code_pr_comment(
+        shared,
+        cfg,
+        &task.key,
+        &crate::output::CodeEnding::NotDelivered {
+            branch,
+            reason: reason.to_string(),
+            model_text: crate::output::last_text(shared, &task.key),
+        },
+    );
 }
 
 /// A task that set a model cannot continue on its named provider: fail it
