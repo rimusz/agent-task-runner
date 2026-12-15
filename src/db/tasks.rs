@@ -1012,6 +1012,39 @@ impl Db {
         Ok(())
     }
 
+    /// Run a multi-key `meta` read/write sequence inside one `BEGIN IMMEDIATE`
+    /// transaction so all updates commit or roll back atomically.
+    pub fn meta_tx<T>(&self, f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn tx_meta_get(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<Option<String>> {
+        let v = tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(v)
+    }
+
+    pub fn tx_meta_set(tx: &rusqlite::Transaction<'_>, key: &str, value: &str) -> Result<()> {
+        tx.execute(
+            r#"INSERT INTO meta (key, value) VALUES (?1, ?2)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value"#,
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn tx_meta_delete(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<()> {
+        tx.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn enabled_override(&self, name: &str) -> Result<Option<bool>> {
         let conn = self.lock();
         let v = conn

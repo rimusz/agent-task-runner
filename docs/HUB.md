@@ -421,8 +421,8 @@ Workers can opt into two checks under `[prompt_alert]` in their own `config.toml
 Rules:
 
 - Both `human_prompt` and `login_health` can be filtered with `[telegram] events` and `[slack] events` (included by default when `events = []` and under `alerts = "failures"`).
-- **Deduplication and hub restarts:** open prompts (`prompt_alert_open:<worker>`) and reported unhealthy logins (`login_health_state:<worker>`) are stored in the hub's SQLite `meta` table along with pending alert rows (`prompt_alert_outbox:*`). Repeated worker reports and hub restarts do not produce duplicate alerts.
-- **State transitions:** a login moving from `expiring` to `expired` sends one new alert; `unknown` never alerts and never clears a previously reported problem; all-healthy login reports are silent.
+- **Deduplication, atomic outbox, and hub restarts:** open prompts (`prompt_alert_open:<worker>`), reported unhealthy logins (`login_health_state:<worker>`), and pending alert rows (`prompt_alert_outbox:*`) are written together in one SQLite transaction. Outbox rows are removed only after synchronous delivery to eligible chat channels succeeds (retried with per-channel completion tracking for up to 24h on transient failures), so repeated reports and hub restarts neither duplicate nor lose alerts.
+- **State transitions:** a login moving from `expiring` to `expired` sends one new alert; `unknown` never alerts and never clears a previously reported problem; disabling a previously unhealthy CLI clears its hub state and sends one resolved message (`login fixed: <cli> (no longer enabled)`); all-healthy login reports are silent.
 - **Stale worker:** if a worker with an open prompt stops reporting, the hub leaves the prompt open and does not send "cleared" (the hub's existing stale-heartbeat handling applies).
 
 ### What a worker-only host still polls
