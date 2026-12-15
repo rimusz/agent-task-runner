@@ -3366,6 +3366,47 @@ status_url = "http://127.0.0.1:4/status"
     assert_eq!(p[2]["level"], "muted");
 }
 
+/// #527: a machine with no model set reports `-`; that is not a model, so
+/// the provider's models list only the real ones, and the page drops a `-`
+/// that a hub older than #527 still sends.
+#[test]
+fn a_dash_model_is_not_listed_as_a_model() {
+    let mut a = status(vec![]);
+    a["providers"] = json!([
+        {"name": "grok", "kind": "grok", "enabled": true, "inflight": 0, "max_parallel": 1, "model": "grok-test-1"},
+    ]);
+    let mut b = status(vec![]);
+    b["providers"] = json!([
+        {"name": "grok", "kind": "grok", "enabled": true, "inflight": 0, "max_parallel": 1, "model": "-"},
+    ]);
+    let v = Fix::new(
+        r#"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+[[worker]]
+name = "host-b"
+status_url = "http://127.0.0.1:4/status"
+"#,
+    )
+    .snap("host-a", up(a, 2))
+    .snap("host-b", up(b, 2))
+    .build();
+    let grok = &v["usage"]["providers"][0];
+    assert_eq!(grok["name"], "grok");
+    assert_eq!(grok["models"], json!(["grok-test-1"]), "{grok}");
+    assert_eq!(grok["machines"][1]["model"], "", "{grok}");
+    node_check(
+        "usage helpers",
+        r#"
+assert.strictEqual(modelLine(["grok-test-1", "-"]), "grok-test-1");
+assert.strictEqual(modelLine(["-"]), "");
+assert.strictEqual(modelLine(["", "a", "b"]), "a, b");
+assert.strictEqual(modelLine(undefined), "");
+"#,
+    );
+}
+
 #[test]
 fn class_places_read_as_ordinals() {
     let got: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111, 112]
