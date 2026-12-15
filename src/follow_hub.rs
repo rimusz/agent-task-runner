@@ -309,6 +309,11 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
         st.held_version.clear();
         st.held_reason.clear();
     }
+    // A failed try at a version this atr now runs (or is past) is over: its
+    // back-off must not hold the next release (#508).
+    if st.last.as_ref().is_some_and(|o| failure_is_over(o, i.own)) {
+        st.backoff_until.clear();
+    }
     match version_skew(i.own, &link.hub_version) {
         None => {
             st.busy_tries = 0;
@@ -978,6 +983,21 @@ pub fn wait_health(listen: &str, version: &str, limit: Duration) -> Result<Strin
 
 // ------------------------------------------------- status and doctor
 
+/// A failed upgrade that no longer matters (#508): this atr already runs
+/// that version or a later one (upgraded by hand, or a later try worked).
+fn failure_is_over(o: &Outcome, own: &str) -> bool {
+    o.kind == "failed"
+        && !o.version.is_empty()
+        && (release(own) == release(&o.version)
+            || version_skew(own, &o.version) == Some(Skew::Ahead))
+}
+
+/// The stored outcome as `atr status` and doctor show it: a failure this
+/// atr is already past is history, not news.
+fn shown_last<'a>(st: &'a State, own: &str) -> Option<&'a Outcome> {
+    st.last.as_ref().filter(|o| !failure_is_over(o, own))
+}
+
 /// `/status` `follow_hub`: `null` while following is off and nothing was
 /// ever recorded.
 pub fn status_json(cfg: &Config, db: &Db) -> Value {
@@ -985,15 +1005,29 @@ pub fn status_json(cfg: &Config, db: &Db) -> Value {
     if !cfg.upgrade.follow_hub && st == State::default() {
         return Value::Null;
     }
+    status_json_of(cfg.upgrade.follow_hub, &st, crate::VERSION)
+}
+
+fn status_json_of(enabled: bool, st: &State, own: &str) -> Value {
+    let last = shown_last(st, own);
+    // A back-off from a failure that is over is not a wait either.
+    let stale_fail = st.last.as_ref().is_some_and(|o| failure_is_over(o, own));
+    // The note the last tick wrote can still name that failure until the
+    // next tick (the back-off wait); do not repeat it.
+    let state = if stale_fail && st.note.contains("the last upgrade failed") {
+        "waiting for the next check"
+    } else {
+        st.note.as_str()
+    };
     json!({
-        "enabled": cfg.upgrade.follow_hub,
-        "state": st.note,
+        "enabled": enabled,
+        "state": state,
         "asking": st.ask,
         "running": st.running,
-        "backoff_until": st.backoff_until,
+        "backoff_until": if stale_fail { "" } else { st.backoff_until.as_str() },
         "held_version": st.held_version,
         "held_reason": st.held_reason,
-        "last": st.last,
+        "last": last,
     })
 }
 
@@ -1046,7 +1080,7 @@ pub fn doctor_line(
             Some("set [hub_report] hub_url and worker, or turn [upgrade] follow_hub off".into()),
         ));
     }
-    if let Some(o) = st.last.as_ref().filter(|o| o.kind == "failed") {
+    if let Some(o) = shown_last(&st, crate::VERSION).filter(|o| o.kind == "failed") {
         if after(&st.backoff_until, now) {
             return Some((
                 false,

@@ -616,19 +616,30 @@ by `atr doctor --live`. Details: [CONFIG.md](CONFIG.md#self-check-selfcheck).
 
 ## Host CPU / memory gate
 
-`[host]` (default on: 1-minute load / cores > 0.85, or free RAM < 512 MiB)
+`[host]` (default on: 1-minute load / cores > 0.85, or available RAM < 512 MiB)
 keeps new work queued while the Mac Mini (or Linux host) is busy. Status
 prints `host: load … — waiting: …`. While the gate is on, starts are one at
 a time with `settle` (default 30s) between them. Sampling uses `sysinfo` and
 fails open. Separate from per-provider `max_parallel`. `enabled = false` or
 thresholds of `0` turn the checks off.
 
-On top of the start gate (#185): `max_heavy` caps atr coding runs plus
+The line shows memory once, as available memory (macOS free + inactive +
+purgeable, Linux `MemAvailable`) of the installed RAM, `24.0 of 48 GB
+available (50%)`, and the macOS pressure tier as its own signal; the gates and
+the hub use that same figure.
+
+On top of the start gate (#185): `max_heavy` caps atr coding runs, proof
+lanes that boot a simulator or emulator, plus
 external heavy jobs that outside tools announce with pid marker files in
 `external_jobs_dir`; on a busy host agent CLIs and verify commands get
 `CARGO_BUILD_JOBS` / `RUST_TEST_THREADS` caps; verify waits up to
 `verify_wait` for headroom; and `nice` can lower the priority of those
-children. `dashboard.json` and `/status` are built on the blocking thread pool,
+children. `[host] adaptive` (opt-in) lets testing + coding go above
+`max_total` up to `max_total_adaptive` while load per core and available
+memory are under their thresholds and memory pressure is not warn/critical,
+and backs off to `max_total` otherwise; the host line says which and why
+(`total 1/6 (adaptive: load 0.15/core, 24.0 GB available)`).
+`dashboard.json` and `/status` are built on the blocking thread pool,
 so `/`, `/health`, and `/status` stay responsive while the host is saturated.
 In hub mode the hub projects each worker's load and memory after the task's
 estimated cost and assigns to the worker with the most headroom, or waits with

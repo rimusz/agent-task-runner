@@ -481,7 +481,7 @@ pub fn worker_sample(worker: &str, st: &Value, at: Timestamp) -> Option<HubWorke
     })
 }
 
-/// What a card draws: the last 24 h of load per core and memory free, at
+/// What a card draws: the last 24 h of load per core and memory available, at
 /// most `SERIES_POINTS` points (bucket averages), with the `max_load` gate.
 /// `Null` with fewer than two samples.
 pub fn card_series(samples: &[HubWorkerSample], now: Timestamp, max_load: Option<f64>) -> Value {
@@ -2265,8 +2265,8 @@ fn worker_recent_rows(i: &Input<'_>, when: &When<'_>, st: &Value) -> Vec<Value> 
     rows.into_iter().take(RECENT_CAP).map(|r| r.val).collect()
 }
 
-/// (`45%`, `21.0 of 48 GB free`) from the compute a worker reports; the
-/// memory is `21.0 GB free` from a worker that does not report its RAM.
+/// (`45%`, `21.0 of 48 GB available (43%)`) from the compute a worker reports; the
+/// memory is `21.0 GB available` from a worker that does not report its RAM.
 fn compute_texts(st: &Value) -> (Option<String>, Option<String>) {
     let Some(c) = compute_from_status(st) else {
         return (None, None);

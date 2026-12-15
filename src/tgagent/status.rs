@@ -19,7 +19,7 @@ pub struct PolledWorker {
     pub runner_lock: String,
     pub capabilities: String,
     pub why: String,
-    /// `13.1 of 48 GB free` (`13.1 GB free` from a worker that does not
+    /// `13.1 of 48 GB available (27%)` (`13.1 GB available` from a worker that does not
     /// report its RAM); `None` when it reports no memory (#484).
     pub memory: Option<String>,
 }
@@ -558,7 +558,7 @@ fn swarm_section(cfg: &Config) -> String {
 
 #[cfg(test)]
 mod caps_tests {
-    /// #484: `13.1 of 48 GB free` from a worker that reports its RAM, the
+    /// #484: `13.1 of 48 GB available (27%)` from a worker that reports its RAM, the
     /// short form from one that does not, nothing without memory.
     #[test]
     fn worker_memory_says_free_of_total_or_the_short_form() {
@@ -567,12 +567,12 @@ mod caps_tests {
             "available_memory_mb": 13414, "total_memory_mb": 49152}));
         assert_eq!(
             super::worker_memory(Some(&full)).as_deref(),
-            Some("13.1 of 48 GB free")
+            Some("13.1 of 48 GB available (27%)")
         );
         let old = st(serde_json::json!({"cores": 8, "load1": 1.0, "available_memory_mb": 10240}));
         assert_eq!(
             super::worker_memory(Some(&old)).as_deref(),
-            Some("10.0 GB free")
+            Some("10.0 GB available")
         );
         let none = st(serde_json::json!({"cores": 8, "load1": 1.0}));
         assert_eq!(super::worker_memory(Some(&none)), None);

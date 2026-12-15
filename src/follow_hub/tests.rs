@@ -660,6 +660,67 @@ fn status_shows_the_state_and_the_last_upgrade() {
     assert!(status_line(&json!({"follow_hub": null})).is_none());
 }
 
+/// #508: a failed try at the version this worker already runs is over:
+/// `atr status` and doctor stop naming it, and its back-off holds nothing.
+#[test]
+fn a_failure_at_the_running_version_is_not_shown() {
+    let mut st = State::default();
+    fail(&mut st, "0.1.89", "0.1.90", "health check failed", now());
+    st.note = "on the hub's version 0.1.90".into();
+    // Still behind it: the failure and its back-off show.
+    let v = json!({"follow_hub": status_json_of(true, &st, "0.1.89")});
+    assert!(
+        status_line(&v)
+            .unwrap()
+            .contains("last upgrade failed 0.1.90"),
+        "{v}"
+    );
+    assert_eq!(v["follow_hub"]["backoff_until"], "2026-12-10T18:00:00Z");
+    // On that version (upgraded by hand) or past it: gone.
+    for own in ["0.1.90", "0.1.90 (abc1234)", "0.1.91"] {
+        let v = json!({"follow_hub": status_json_of(true, &st, own)});
+        assert_eq!(
+            status_line(&v).unwrap(),
+            "follow hub: on the hub's version 0.1.90",
+            "{own}"
+        );
+        assert_eq!(v["follow_hub"]["backoff_until"], "", "{own}");
+    }
+    // A note from before the upgrade that still names the failure.
+    st.note =
+        "hub runs 0.1.90; the last upgrade failed, next try after 2026-12-10T18:00:00Z".into();
+    let v = json!({"follow_hub": status_json_of(true, &st, "0.1.90")});
+    assert_eq!(
+        status_line(&v).unwrap(),
+        "follow hub: waiting for the next check"
+    );
+    // A done upgrade is history worth showing on any version.
+    let mut done = State::default();
+    record_in(&mut done, "0.1.89", "0.1.90", "done", "ok", now());
+    let v = json!({"follow_hub": status_json_of(true, &done, "0.1.90")});
+    assert!(status_line(&v)
+        .unwrap()
+        .contains("last upgrade done 0.1.90"));
+}
+
+/// #508: the back-off of a failure this worker is past does not hold the
+/// next release.
+#[test]
+fn a_failure_that_is_over_does_not_back_off_the_next_release() {
+    let mut st = State::default();
+    fail(&mut st, "0.1.89", "0.1.90", "health check failed", now());
+    let l = answered(link("0.1.91", Some(false), ""), &stamp(now()));
+    let (step, after) = decide(&input("0.1.90", &l, None), &st);
+    assert!(matches!(step, Step::Ask(_)), "{step:?}");
+    assert!(after.backoff_until.is_empty());
+    // Still on the old version: the back-off holds.
+    let (step, _) = decide(&input("0.1.89", &l, None), &st);
+    assert!(
+        matches!(&step, Step::Wait(w) if w.contains("last upgrade failed")),
+        "{step:?}"
+    );
+}
+
 fn shared(dir: &std::path::Path, follow: bool) -> std::sync::Arc<Shared> {
     shared_with(dir, follow, "")
 }

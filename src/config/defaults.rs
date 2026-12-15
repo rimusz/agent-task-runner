@@ -156,6 +156,16 @@ pub(super) fn default_host_build_jobs_load() -> f64 {
     0.7
 }
 
+/// `[host] adaptive_max_load`: load per core under which `max_total_adaptive` applies.
+pub(super) fn default_host_adaptive_load() -> f64 {
+    0.5
+}
+
+/// `[host] adaptive_min_available_pct`.
+pub(super) fn default_host_adaptive_avail_pct() -> u8 {
+    30
+}
+
 pub(super) fn default_host_verify_wait() -> String {
     "5m".into()
 }

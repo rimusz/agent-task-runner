@@ -1061,13 +1061,16 @@ local = true
         assert_eq!(rows[0]["total_memory_mb"], 49152);
         let t = list_text(&c, &rows);
         assert!(
-            t.contains("[up, running 0, auth ok, 13.1 of 48 GB free"),
+            t.contains("[up, running 0, auth ok, 13.1 of 48 GB available (27%)"),
             "{t}"
         );
         let rows = list(&c, &|_| Ok(status(None)), true);
         assert!(rows[0]["total_memory_mb"].is_null());
         let t = list_text(&c, &rows);
-        assert!(t.contains("[up, running 0, auth ok, 13.1 GB free"), "{t}");
+        assert!(
+            t.contains("[up, running 0, auth ok, 13.1 GB available"),
+            "{t}"
+        );
         assert!(!t.contains(" of "), "{t}");
     }
 
