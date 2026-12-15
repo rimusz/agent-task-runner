@@ -996,6 +996,25 @@ async fn failover_stops_at_the_end_of_a_strict_list() {
     assert_eq!(after.tried.as_deref(), Some("grok"));
 }
 
+/// #527: a compare arm whose task has an empty provider records its
+/// `arm_unavailable` marker run under atr's own name, never an empty one.
+#[test]
+fn strict_arm_marker_run_never_has_an_empty_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(dir.path(), "");
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    let mut task = labelled(&shared.db, "arm-1", "atr:code");
+    task.provider = Some(String::new());
+    fail_strict_arm(&shared, &cfg, &task, None, "provider gone");
+    let runs = shared.db.list_runs(Some("arm-1")).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].provider, crate::providers::INTERNAL_PROVIDER);
+    assert_eq!(runs[0].outcome.as_deref(), Some("arm_unavailable"));
+    assert_eq!(dispatch::marker_provider(Some(" claude ")), "claude");
+    assert_eq!(dispatch::marker_provider(Some("  ")), "atr");
+    assert_eq!(dispatch::marker_provider(None), "atr");
+}
+
 #[test]
 fn order_runnable_starts_a_later_test_task_before_an_earlier_code_task() {
     let dir = tempfile::tempdir().unwrap();

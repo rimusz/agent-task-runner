@@ -969,6 +969,13 @@ pub fn daily_json(db: &crate::db::Db, cfg: &Config, days: u32, now: Timestamp) -
     }))
 }
 
+/// Runs under `provider` are atr's own marker runs (`task_timeout`,
+/// `arm_unavailable` of a task with no provider): no provider ran, so usage
+/// views leave them out (#527), unless a configured provider has that name.
+pub fn is_marker_provider(cfg: &Config, provider: &str) -> bool {
+    provider == crate::providers::INTERNAL_PROVIDER && cfg.provider(provider).is_none()
+}
+
 /// One row per (day, provider): usage sums plus run counts. `day` is an hour
 /// for [`hourly_json`].
 fn merge_daily_rows(
@@ -1001,6 +1008,9 @@ fn merge_daily_rows(
     }
 
     for r in run_rows {
+        if is_marker_provider(cfg, &r.provider) {
+            continue;
+        }
         let key = (r.day.clone(), r.provider.clone());
         let entry = by_key.entry(key).or_insert_with(|| DailyUsageRow {
             day: r.day,
@@ -1418,6 +1428,48 @@ mod tests {
         for bad in ["hours=0", "hours=49", "hours=x", "hours=", "hours"] {
             assert!(hourly_hours_from_query(Some(bad)).is_err(), "{bad}");
         }
+    }
+
+    /// #527: atr's own marker runs (`task_timeout`, `arm_unavailable` of a
+    /// task with no provider) are recorded under `atr`; no provider ran, so
+    /// `/usage/daily` (daily and hourly) has no `atr` row. A provider really
+    /// named `atr` in the config keeps its rows.
+    #[test]
+    fn daily_rows_leave_out_atr_marker_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let now = crate::clock::utc(2026, 10, 14, 15, 20, 0);
+        let at = crate::rfc3339::secs(crate::clock::utc(2026, 10, 14, 15, 5, 0));
+        db.upsert_task("u-1", "/tmp", None).unwrap();
+        for (provider, outcome) in [
+            ("claude", "success"),
+            ("atr", "task_timeout"),
+            ("atr", "arm_unavailable"),
+        ] {
+            let r = db.start_run("u-1", provider, "").unwrap();
+            db.finish_run(r, outcome, Some(0)).unwrap();
+            db.set_run_times(r, &at, &at).unwrap();
+        }
+        let names = |v: &Value| -> Vec<String> {
+            v["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["provider"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let cfg = empty_cfg();
+        let daily = daily_json(&db, &cfg, 7, now).unwrap();
+        assert_eq!(names(&daily), ["claude"], "{daily}");
+        assert_eq!(daily["rows"][0]["runs"], 1);
+        let hourly = hourly_json(&db, &cfg, 24, now).unwrap();
+        assert_eq!(names(&hourly), ["claude"], "{hourly}");
+
+        let mut named = cfg.clone();
+        named.providers[0].name = "atr".into();
+        let daily = daily_json(&db, &named, 7, now).unwrap();
+        assert_eq!(names(&daily), ["atr", "claude"], "{daily}");
+        assert_eq!(daily["rows"][0]["runs"], 2);
     }
 
     /// #338: `GET /usage/daily?hours=24` buckets usage and runs by UTC hour,

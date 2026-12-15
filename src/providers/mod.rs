@@ -36,6 +36,11 @@ pub use version::{
     VersionCheck,
 };
 
+/// The provider name atr records on its own marker runs (a `task_timeout` or
+/// `arm_unavailable` record for a task with no provider yet). No provider CLI
+/// ran, so usage views leave these out (#527).
+pub const INTERNAL_PROVIDER: &str = "atr";
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageNumbers {
     pub input: u64,
