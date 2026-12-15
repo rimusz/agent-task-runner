@@ -885,7 +885,7 @@ pub(super) async fn run_claimed_with_proof_timings(
     };
     let resume_delta = !new_session && session.is_some() && !switching && !cannot_resume;
     let repo_label = prompt::repo_label(entry.as_ref().map(|e| e.github.as_str()), &repo, &wt);
-    let has_slot = provider.kind == "codex" || !provider.system_prompt_flag.is_empty();
+    let has_slot = crate::providers::has_system_prompt_slot(&provider);
     // #310: a proof/test lane runs under a standing approval. Its first
     // prompt says so, and so does a resumed turn that brings a comment.
     // Credit carry-over (#504): what earlier runs on this head and Dev
@@ -2677,7 +2677,23 @@ pub(super) fn record_run_usage(
     result: &runner::RunResult,
     is_resume: bool,
 ) -> Result<Option<(crate::providers::UsageNumbers, Option<serde_json::Value>)>> {
-    let (u, raw_val, raw) = if let Some(raw) = result.usage_raw.last() {
+    let (u, raw_val, raw) = if provider.kind == "agy" {
+        // agy (#524): the last raw is the stream-json `result`, whose usage
+        // is the whole conversation's running total. This run's tokens are
+        // the finished steps the runner added up into `result.usage`; with
+        // no step, the total only when the conversation is this run.
+        let Some((u, record)) = crate::providers::agy_run_usage(&result.usage, &result.usage_raw)
+        else {
+            tracing::info!(
+                run_id,
+                provider = %provider.name,
+                "agy run has no step usage and a multi-turn conversation total; usage unknown"
+            );
+            return Ok(None);
+        };
+        let raw = record.to_string();
+        (u, Some(record), raw)
+    } else if let Some(raw) = result.usage_raw.last() {
         (
             extract_usage(&provider.kind, raw),
             Some(raw.clone()),

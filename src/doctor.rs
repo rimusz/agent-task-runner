@@ -1169,7 +1169,14 @@ pub async fn run_with_listen(
                 &mut checks,
                 "cache prefix",
                 Status::Ok,
-                "stable".into(),
+                format!(
+                    "stable; prefix in: {}",
+                    cfg.providers
+                        .iter()
+                        .map(|p| format!("{} {}", p.name, crate::app::prefix_place(p)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 None,
             );
         } else {

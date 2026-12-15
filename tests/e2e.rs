@@ -107,6 +107,9 @@ async fn each_provider_parses_its_usage_shape() {
                 assert!(usage_rows[0].cost_usd.is_none());
             }
             "agy" => {
+                // #524: the finished steps (60 + 20 input, 30 + 20 output,
+                // 20 cache reads), not the result's conversation total; agy
+                // input already leaves the cache reads out.
                 assert_eq!(usage_rows[0].input, 80, "agy stores uncached input");
                 assert_eq!(usage_rows[0].output, 50);
                 assert_eq!(usage_rows[0].cache_read, 20);
