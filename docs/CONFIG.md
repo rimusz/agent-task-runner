@@ -2484,8 +2484,10 @@ permission request anywhere in atr:
 - **Session context:** `CGWindowListCopyWindowInfo` returns `NULL` outside a
   GUI security session (such as an SSH shell or a LaunchDaemon). Run the worker
   in its Aqua LaunchAgent desktop session; if the window list is unavailable,
-  atr falls back to process-based detection and logs it once without alerting
-  about itself.
+  atr logs it once and falls back to `SecurityAgent` (`auth_prompt`) and
+  `/dev/console` (`loginwindow`) without counting long-lived
+  `UserNotificationCenter`, update, or keychain helper processes as open
+  prompts.
 - **Login window caveat:** Because atr's macOS LaunchAgent uses
   `LimitLoadToSessionType = Aqua`, after a reboot with nobody logged in at the
   desktop the worker service is not running yet and cannot report `loginwindow`
@@ -2501,8 +2503,12 @@ of enabled `claude`, `grok`, `codex`, `cursor`, `agy` (Antigravity), and
 
 - Reports each CLI as `ok`, `expiring` (within `login_warn_before`, default
   `72h`, with expiry time in UTC), `expired`, `logged_out`, or `unknown`.
-- **No secret values:** only status and expiry timestamps are read; token,
-  refresh-token, and API-key values are never logged, stored, or sent.
+- **No secret values and no keychain prompts:** only status and expiry
+  timestamps are read; token, refresh-token, and API-key values are never
+  logged, stored, or sent. macOS keychain checks (`cursor`, `agy`) are
+  presence-only (`security find-generic-password` without `-w` / `-g`, bounded
+  timeout) so they never block or raise a keychain dialog. On Linux, `cursor`
+  runs bounded `cursor-agent status`.
 - **Unreadable status is `unknown`:** a locked macOS login keychain or an
   unreadable credential file is reported as `unknown`, not `logged_out`, and
   sends no alert.
