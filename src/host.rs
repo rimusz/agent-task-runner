@@ -274,6 +274,14 @@ pub fn adaptive_total(cfg: &HostConfig, snap: &HostSnapshot) -> Option<AdaptiveT
     }
 }
 
+/// [`adaptive_total`] from a fresh sample, sampled only while adaptive
+/// admission is on. For callers that have no sample of their own.
+pub fn adaptive_now(cfg: &HostConfig) -> Option<AdaptiveTotal> {
+    adaptive_on(cfg)
+        .then(|| adaptive_total(cfg, &sample()))
+        .flatten()
+}
+
 /// A start above the fixed `max_total` (only `[host] adaptive` lets one
 /// through) waits one `settle` window after the last start, so the load
 /// average sees each new task before the next one is added. `None` = go.

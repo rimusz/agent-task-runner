@@ -191,10 +191,13 @@ pub fn project(
             return Err("projected memory below 0 MiB".into());
         }
     }
-    if heavy && c.max_heavy > 0 && c.heavy_used + pending.coding + n > c.max_heavy {
+    // Handed-over heavy work not started yet: coding, and proof lanes that
+    // boot a simulator or emulator (#508), as the worker counts them.
+    let pending_heavy = pending.coding + pending.proof;
+    if heavy && c.max_heavy > 0 && c.heavy_used + pending_heavy + n > c.max_heavy {
         return Err(format!(
             "heavy runs full ({}/{})",
-            c.heavy_used + pending.coding,
+            c.heavy_used + pending_heavy,
             c.max_heavy
         ));
     }
@@ -243,7 +246,8 @@ pub fn constrain(
             continue;
         };
         let cost = hub.costs.for_kind(kind);
-        let heavy = matches!(kind, IntakeKind::Coding);
+        // A proof lane boots a simulator or emulator: heavy on the worker too.
+        let heavy = matches!(kind, IntakeKind::Coding | IntakeKind::Proof);
         match project(
             &c,
             cost,
@@ -264,7 +268,7 @@ pub fn constrain(
                         2,
                         &v.pending,
                         &hub.costs,
-                        false,
+                        heavy,
                         hub.placement_max_load,
                     );
                     v.fits_two = two.is_ok();

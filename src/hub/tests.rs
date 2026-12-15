@@ -3118,6 +3118,31 @@ fn placement_counts_unstarted_hub_lanes_and_heavy_caps() {
         matches!(&v[0].avail, Avail::Blocked(r) if r.contains("heavy runs full (2/2)")),
         "{v:?}"
     );
+    // #508: a proof lane boots a simulator or emulator, so it is heavy too:
+    // a worker at the cap gets no proof, and not a second lane.
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Proof, &hub);
+    assert!(
+        matches!(&v[0].avail, Avail::Blocked(r) if r.contains("heavy runs full (2/2)")),
+        "{v:?}"
+    );
+    st["host"]["heavy"] = json!({"atr": 0, "external": 1});
+    let mut v = vec![view_for(&w, Some(&st), &[], (12, 0))];
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Proof, &hub);
+    assert!(!matches!(&v[0].avail, Avail::Blocked(_)), "{v:?}");
+    assert!(!v[0].fits_two, "one heavy slot left: {v:?}");
+    // An unstarted proof lane handed to it counts against the cap.
+    let proof = HubLane {
+        kind: "proof".into(),
+        lane: "ios".into(),
+        ..lane(3)
+    };
+    let mut v = vec![view_for(&w, Some(&st), &[proof], (12, 0))];
+    assert_eq!(v[0].pending.proof, 1);
+    placement::constrain(&mut v, &["a"], REPO, &IntakeKind::Coding, &hub);
+    assert!(
+        matches!(&v[0].avail, Avail::Blocked(r) if r.contains("heavy runs full (2/2)")),
+        "{v:?}"
+    );
 }
 
 #[test]

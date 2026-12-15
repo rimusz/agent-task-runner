@@ -1012,9 +1012,16 @@ fn status_json_of(enabled: bool, st: &State, own: &str) -> Value {
     let last = shown_last(st, own);
     // A back-off from a failure that is over is not a wait either.
     let stale_fail = st.last.as_ref().is_some_and(|o| failure_is_over(o, own));
+    // The note the last tick wrote can still name that failure until the
+    // next tick (the back-off wait); do not repeat it.
+    let state = if stale_fail && st.note.contains("the last upgrade failed") {
+        "waiting for the next check"
+    } else {
+        st.note.as_str()
+    };
     json!({
         "enabled": enabled,
-        "state": st.note,
+        "state": state,
         "asking": st.ask,
         "running": st.running,
         "backoff_until": if stale_fail { "" } else { st.backoff_until.as_str() },

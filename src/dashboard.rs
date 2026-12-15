@@ -251,6 +251,8 @@ pub fn snapshot_period(
         .get("waiting")
         .and_then(|w| w.as_str())
         .map(str::to_string);
+    let caps = crate::compute::caps_from_status(&cfg.host, &host);
+    let last_start = *crate::util::lock_or_recover(&shared.last_host_start);
 
     let latest_run_by_task = shared.db.latest_runs_by_task().unwrap_or_default();
 
@@ -293,6 +295,8 @@ pub fn snapshot_period(
                     host_wait.as_deref(),
                     &slot_holders,
                     external_heavy,
+                    &caps,
+                    last_start,
                 ) {
                     j["reason"] = json!(why);
                 }

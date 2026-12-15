@@ -378,15 +378,36 @@ pub fn host_status(input: HostStatusIn<'_>) -> (serde_json::Value, crate::slots:
     (host, holders, external.count)
 }
 
+/// The `[host]` caps a `/status` `host` object says apply now: the config
+/// with `max_total` set to `slots.total.max`, which [`host_status`] fills
+/// with the `[host] adaptive` limit (#508). The config as it is otherwise.
+pub fn caps_from_status(host: &HostConfig, status_host: &serde_json::Value) -> HostConfig {
+    let mut caps = host.clone();
+    if crate::host::adaptive_on(host) {
+        if let Some(max) = status_host
+            .pointer("/slots/total/max")
+            .and_then(serde_json::Value::as_u64)
+        {
+            caps.max_total = max as u32;
+        }
+    }
+    caps
+}
+
 /// Why a queued task would wait right now: the host gate or the heavy cap as
 /// `waiting: …`, a full slot as `waiting for a testing slot: 1 of 1 in use by
-/// <task>`. `host_wait` is the gate reason already computed for this view.
+/// <task>`. `host_wait` is the gate reason already computed for this view;
+/// `caps` the slot caps that apply now ([`caps_from_status`]: the adaptive
+/// total, as dispatch uses); `last_start` the last host start, for the
+/// adaptive settle gap.
 pub fn queued_wait_reason(
     cfg: &crate::config::Config,
     task: &crate::db::Task,
     host_wait: Option<&str>,
     holders: &crate::slots::SlotHolders,
     external: u32,
+    caps: &HostConfig,
+    last_start: Option<std::time::Instant>,
 ) -> Option<String> {
     let slot = crate::slots::classify(cfg, task);
     if slot == TaskSlot::Exempt {
@@ -395,8 +416,18 @@ pub fn queued_wait_reason(
     if let Some(r) = host_wait {
         return Some(format!("waiting: {r}"));
     }
-    if let Some(w) = crate::slots::slot_wait(&cfg.host, slot, holders) {
+    if let Some(w) = crate::slots::slot_wait(caps, slot, holders) {
         return Some(w.reason());
+    }
+    if matches!(slot, TaskSlot::Testing | TaskSlot::Coding) {
+        if let Some(w) = crate::host::adaptive_settle_wait(
+            &cfg.host,
+            holders.counts().total(),
+            last_start,
+            std::time::Instant::now(),
+        ) {
+            return Some(format!("waiting: {}", w.reason));
+        }
     }
     let heavy = slot == TaskSlot::Coding || crate::slots::boots_device(cfg, task);
     heavy_wait_reason(&cfg.host, heavy, holders.heavy(), external).map(|r| format!("waiting: {r}"))
@@ -468,6 +499,58 @@ mod tests {
         assert!(r.contains("2 external"), "{r}");
         // Research and a testing task that boots no device are not heavy.
         assert_eq!(heavy_wait_reason(&h, false, 5, 5), None);
+    }
+
+    /// #508 review: a queued task's why uses the caps that apply now, so
+    /// with the adaptive total open it does not name the fixed `max_total`.
+    #[test]
+    fn queued_why_uses_the_adaptive_total() {
+        let mut cfg = crate::config::parse_config_toml(
+            "repo_path = \"/tmp\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n",
+        )
+        .unwrap();
+        cfg.host.max_total = 3;
+        cfg.host.adaptive = true;
+        cfg.host.max_total_adaptive = 6;
+        let task = crate::db::Task {
+            key: "code-9".into(),
+            output_kind: "pr".into(),
+            workspace_kind: "git".into(),
+            ..crate::db::Task::default()
+        };
+        let holders = crate::slots::SlotHolders {
+            coding: vec!["c1".into(), "c2".into(), "c3".into()],
+            ..Default::default()
+        };
+        // The fixed caps: the total is full.
+        let why = queued_wait_reason(&cfg, &task, None, &holders, 0, &cfg.host, None).unwrap();
+        assert!(why.contains("3 of 3 in use"), "{why}");
+        // The status says the adaptive total 6 applies: no slot reason.
+        let status_host = serde_json::json!({"slots": {"total": {"max": 6}}});
+        let caps = caps_from_status(&cfg.host, &status_host);
+        assert_eq!(caps.max_total, 6);
+        assert_eq!(
+            queued_wait_reason(&cfg, &task, None, &holders, 0, &caps, None),
+            None
+        );
+        // Right after a start, above max_total: the settle gap is the why.
+        let why = queued_wait_reason(
+            &cfg,
+            &task,
+            None,
+            &holders,
+            0,
+            &caps,
+            Some(std::time::Instant::now()),
+        )
+        .unwrap();
+        assert!(
+            why.starts_with("waiting: adaptive start above max_total 3"),
+            "{why}"
+        );
+        // Adaptive off: the status max is not trusted over the config.
+        cfg.host.adaptive = false;
+        assert_eq!(caps_from_status(&cfg.host, &status_host).max_total, 3);
     }
 
     #[test]

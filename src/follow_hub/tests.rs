@@ -686,6 +686,14 @@ fn a_failure_at_the_running_version_is_not_shown() {
         );
         assert_eq!(v["follow_hub"]["backoff_until"], "", "{own}");
     }
+    // A note from before the upgrade that still names the failure.
+    st.note =
+        "hub runs 0.1.90; the last upgrade failed, next try after 2026-12-10T18:00:00Z".into();
+    let v = json!({"follow_hub": status_json_of(true, &st, "0.1.90")});
+    assert_eq!(
+        status_line(&v).unwrap(),
+        "follow hub: waiting for the next check"
+    );
     // A done upgrade is history worth showing on any version.
     let mut done = State::default();
     record_in(&mut done, "0.1.89", "0.1.90", "done", "ok", now());

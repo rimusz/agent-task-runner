@@ -1097,9 +1097,7 @@ fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
     running.sort();
     // With `[host] adaptive` on, the hub sees the total cap that applies
     // now (#508), so it does not hand over work the worker would hold.
-    let adaptive = crate::host::adaptive_on(&cfg.host)
-        .then(|| crate::host::adaptive_total(&cfg.host, &crate::host::sample()))
-        .flatten();
+    let adaptive = crate::host::adaptive_now(&cfg.host);
     let slots = crate::slots::live_counts(cfg, &shared.db, running.iter().map(String::as_str))
         .to_json(&crate::slots::effective_host(&cfg.host, adaptive.as_ref()));
     running.truncate(MAX_RUNNING_KEYS);

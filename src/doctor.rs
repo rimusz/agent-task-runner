@@ -2474,9 +2474,21 @@ fn host_slots_check(
     if !caps.none_set() {
         let mut detail = caps.summary();
         if crate::host::adaptive_on(h) {
+            let mut when = Vec::new();
+            if h.adaptive_max_load > 0.0 {
+                when.push(format!("load < {:.2}/core", h.adaptive_max_load));
+            }
+            if h.adaptive_min_available_pct > 0 {
+                when.push(format!(
+                    ">= {}% memory available",
+                    h.adaptive_min_available_pct
+                ));
+            }
+            when.push("memory pressure not warn/critical".into());
             detail.push_str(&format!(
-                "; adaptive total up to {} while load < {:.2}/core and >= {}% memory available",
-                h.max_total_adaptive, h.adaptive_max_load, h.adaptive_min_available_pct
+                "; adaptive total up to {} while {}",
+                h.max_total_adaptive,
+                when.join(" and ")
             ));
         }
         push(checks, "host slots", Status::Ok, detail, None);
@@ -4962,11 +4974,14 @@ window = "00:00-00:01"
         assert_eq!(c.status, Status::Ok);
         assert!(
             c.detail.ends_with(
-                "; adaptive total up to 6 while load < 0.50/core and >= 30% memory available"
+                "; adaptive total up to 6 while load < 0.50/core and >= 30% memory available and memory pressure not warn/critical"
             ),
             "{}",
             c.detail
         );
+        adaptive.host.adaptive_max_load = 0.0;
+        let c = line(&adaptive);
+        assert!(!c.detail.contains("load <"), "{}", c.detail);
         adaptive.host.max_total_adaptive = 3;
         let c = line(&adaptive);
         assert_eq!(c.status, Status::Warn);

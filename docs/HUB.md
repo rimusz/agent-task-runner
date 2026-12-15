@@ -136,8 +136,9 @@ Before an assignment (and before moving a lane) the hub, for each candidate:
    but has not started, and the same for memory;
 3. blocks it when the projection goes over the worker's own limits (load per
    core > `max_load`, or `[hub] placement_max_load` when it reports none;
-   memory below `min_memory_mb` or `min_memory_free_pct`; coding over
-   `max_heavy`);
+   memory below `min_memory_mb` or `min_memory_free_pct`; coding or a proof
+   lane over `max_heavy`, counting the coding and proof lanes it handed over
+   that have not started);
 4. ranks the rest by headroom (the smaller of CPU and memory headroom, in 5%
    steps), then by fewer running tasks, then config order. A proof issue puts
    both lanes on one host only when that host has room for two.

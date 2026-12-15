@@ -926,6 +926,8 @@ impl Shared {
             .get("waiting")
             .and_then(|w| w.as_str())
             .map(str::to_string);
+        let caps = crate::compute::caps_from_status(&cfg.host, &host);
+        let last_start = *crate::util::lock_or_recover(&self.last_host_start);
         let cutoff = opts.since.map(|d| {
             Timestamp::now()
                 - SignedDuration::try_from(d).unwrap_or(SignedDuration::from_hours(24 * 30))
@@ -1083,6 +1085,8 @@ impl Shared {
                     host_wait.as_deref(),
                     &slot_holders,
                     external_heavy,
+                    &caps,
+                    last_start,
                 ) {
                     why = reason;
                 }
@@ -1877,7 +1881,9 @@ fn task_slot_wait(shared: &Shared, cfg: &Config, t: &crate::db::Task) -> Option<
         let holders =
             crate::slots::view_holders(cfg, &shared.db, inflight.keys().map(String::as_str));
         let slot = crate::slots::classify(cfg, t);
-        if let Some(wait) = crate::slots::slot_wait(&cfg.host, slot, &holders) {
+        let adaptive = crate::host::adaptive_now(&cfg.host);
+        let caps = crate::slots::effective_host(&cfg.host, adaptive.as_ref());
+        if let Some(wait) = crate::slots::slot_wait(&caps, slot, &holders) {
             return Some(wait.reason());
         }
     }
