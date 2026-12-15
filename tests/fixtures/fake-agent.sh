@@ -304,9 +304,14 @@ EOF
       ;;
     agy)
       echo "{\"event\":\"init\",\"conversation_id\":\"${sid}\",\"init\":{\"cwd\":\"/wt\",\"permission_mode\":\"always-proceed\"}}"
-      echo '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"done"}}'
+      # Like agy 1.5 (#524): each finished model call carries its own usage
+      # (input without cache reads); the result holds the running total of
+      # the whole conversation, here as if an earlier run had come before.
+      echo '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"do"}}'
+      echo '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"ne","usage":{"input_tokens":60,"output_tokens":30,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":90}}}'
+      echo '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":20,"output_tokens":20,"thinking_tokens":0,"cache_read_tokens":20,"total_tokens":40}}}'
       cat <<EOF
-{"event":"result","result":{"conversation_id":"${sid}","status":"SUCCESS","response":"done\n","usage":{"input_tokens":100,"output_tokens":50,"thinking_tokens":0,"cache_read_tokens":20,"total_tokens":150}}}
+{"event":"result","result":{"conversation_id":"${sid}","status":"SUCCESS","response":"done\n","num_turns":2,"usage":{"input_tokens":1080,"output_tokens":550,"thinking_tokens":0,"cache_read_tokens":520,"total_tokens":1630}}}
 EOF
       ;;
     gemini)
