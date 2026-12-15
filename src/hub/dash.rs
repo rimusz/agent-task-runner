@@ -1144,7 +1144,7 @@ pub fn build(i: &Input<'_>) -> Value {
         })
         .collect();
     // The hub on a host of its own: the hub answered this request, so its card
-    // is up. It is not a worker, so it is not in the machine counts.
+    // is up. It is not a worker, so it is not in the machines-up summary.
     let hub_card = (!hub_shares_a_card).then(|| hub_only_card(i));
     json!({
         "ok": true,

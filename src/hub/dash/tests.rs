@@ -3245,6 +3245,9 @@ assert.deepStrictEqual(machineWarnings({state: "up", slow: "slow to answer: 1 of
 assert.strictEqual(machineRank({state: "up", level: "ok", slow: "slow to answer: 1 of 3 checks missed"}), 1);
 const down = {name: "mac", level: "fail"};
 assert.deepStrictEqual(orderMachines([up, hot, down]).map(w => w === up ? "up" : w === hot ? "hot" : "down"), ["down", "hot", "up"]);
+assert.strictEqual(machinesCount([]), 0);
+assert.strictEqual(machinesCount(null), 0);
+assert.strictEqual(machinesCount([up, {name: "hub-host", hub_only: true, state: "up", level: "ok"}]), 2);
 assert.deepStrictEqual(toggled(["b"], "a"), ["a", "b"]);
 assert.deepStrictEqual(toggled(["a", "b"], "a"), ["b"]);
 assert.deepStrictEqual(toggled(null, "a"), ["a"]);
@@ -4203,4 +4206,164 @@ fn pr_watch_dashboard_view_is_absent_when_off_and_uses_plain_words_when_on() {
         "{row}"
     );
     assert!(row["checked"].as_str().unwrap().contains("UTC"), "{row}");
+}
+
+/// Runs the real `hub_dashboard.html` script against one `/hub.json` payload
+/// under node and returns `(machines_count_text, rendered_card_count)`.
+fn render_machines_under_node(payload: &Value) -> Option<(String, usize)> {
+    let Ok(node) = std::process::Command::new("node").arg("--version").output() else {
+        assert!(std::env::var_os("CI").is_none(), "CI has no node");
+        eprintln!("node is not installed: skipping");
+        return None;
+    };
+    assert!(node.status.success());
+    let start = PAGE.find("<script>").unwrap() + "<script>".len();
+    let end = PAGE.rfind("</script>").unwrap();
+    let page_script = &PAGE[start..end];
+    let json_text = serde_json::to_string(payload).unwrap();
+    let harness = format!(
+        r#"
+const els = new Map();
+function makeEl(id) {{
+  if (!els.has(id)) {{
+    els.set(id, {{
+      id,
+      className: "",
+      textContent: "",
+      innerHTML: "",
+      value: id === "period" ? "24h" : "",
+      hidden: false,
+      style: {{}},
+      dataset: {{}},
+      classList: {{ remove() {{}}, add() {{}}, toggle() {{}} }},
+      addEventListener() {{}},
+      querySelector() {{ return null; }},
+      querySelectorAll() {{ return []; }},
+      setAttribute() {{}},
+      getAttribute() {{ return null; }},
+      focus() {{}},
+    }});
+  }}
+  return els.get(id);
+}}
+global.document = {{
+  title: "",
+  activeElement: null,
+  documentElement: {{ removeAttribute() {{}}, setAttribute() {{}} }},
+  getElementById: makeEl,
+  querySelector() {{ return {{ offsetHeight: 0 }}; }},
+  querySelectorAll() {{ return []; }},
+}};
+global.localStorage = {{ getItem() {{ return null; }}, setItem() {{}} }};
+global.window = {{ matchMedia() {{ return {{ matches: false }}; }} }};
+global.setTimeout = () => 0;
+global.clearTimeout = () => {{}};
+const payload = {json_text};
+global.fetch = async () => ({{ ok: true, status: 200, json: async () => payload }});
+{page_script}
+setImmediate(() => {{
+  const countText = makeEl("machines-count").textContent;
+  const html = makeEl("machines").innerHTML;
+  const cards = (html.match(/<section class="card machine /g) || []).length;
+  process.stdout.write(JSON.stringify({{ countText, cards }}));
+}});
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("paint.js");
+    std::fs::write(&file, harness).unwrap();
+    let out = std::process::Command::new("node")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    Some((
+        r["countText"].as_str().unwrap().to_string(),
+        r["cards"].as_u64().unwrap() as usize,
+    ))
+}
+
+/// #518: the Machines heading count matches the number of machine cards shown:
+/// workers plus the hub host card when the hub runs on its own host, and one
+/// card counted once when the hub and a worker share a host.
+#[test]
+fn machines_heading_count_matches_cards_for_separate_and_shared_hub() {
+    // Separate hub host + three remote workers => 4 cards, heading "Machines 4".
+    let extra_worker = r#"
+[[worker]]
+name = "m2"
+status_url = "https://m2.example.net/status"
+"#;
+    let separate = remote_workers(Fix::new(extra_worker))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5))
+        .snap("m2", up(status(vec![]), 5))
+        .build();
+    assert_eq!(separate["workers"].as_array().unwrap().len(), 4);
+    assert_eq!(card(&separate, "hub-host")["hub_only"], true);
+    assert_eq!(
+        separate["overall"]["summary"],
+        "3 of 3 machines up · 0 tasks running · 0 waiting · 0 stuck"
+    );
+    if let Some((count_text, cards)) = render_machines_under_node(&separate) {
+        assert_eq!(cards, 4);
+        assert_eq!(format!("Machines {count_text}"), "Machines 4");
+    }
+
+    // Hub and a worker share one host + two other workers => 3 cards, "Machines 3".
+    let mut shared_fix = remote_workers(Fix::new(extra_worker))
+        .snap("mhost", up(status(vec![]), 5))
+        .snap("m1", up(status(vec![]), 5))
+        .snap("m2", up(status(vec![]), 5));
+    shared_fix.cfg.workers[0].status_url = "http://127.0.0.1:7420/status".into();
+    let shared = shared_fix.build();
+    assert_eq!(shared["workers"].as_array().unwrap().len(), 3);
+    assert_eq!(card(&shared, "mhost")["roles"], json!(["hub", "worker"]));
+    assert!(shared["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["hub_only"].is_null()));
+    assert_eq!(
+        shared["overall"]["summary"],
+        "3 of 3 machines up · 0 tasks running · 0 waiting · 0 stuck"
+    );
+    if let Some((count_text, cards)) = render_machines_under_node(&shared) {
+        assert_eq!(cards, 3);
+        assert_eq!(format!("Machines {count_text}"), "Machines 3");
+    }
+
+    // Single host running both hub and worker => 1 card, counted once.
+    let mut one_host = Fix::new("").snap("mhost", up(status(vec![]), 5));
+    one_host.cfg.workers.truncate(1);
+    one_host.cfg.workers[0].local = true;
+    let one = one_host.build();
+    assert_eq!(one["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(card(&one, "mhost")["roles"], json!(["hub", "worker"]));
+    if let Some((count_text, cards)) = render_machines_under_node(&one) {
+        assert_eq!(cards, 1);
+        assert_eq!(format!("Machines {count_text}"), "Machines 1");
+    }
+
+    // Separate hub host with no workers configured => 1 hub card, heading "Machines 1",
+    // while the top-line summary still reports zero workers configured.
+    let mut hub_alone = Fix::new("");
+    hub_alone.cfg.workers.clear();
+    let alone = hub_alone.build();
+    assert_eq!(alone["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(card(&alone, "hub-host")["hub_only"], true);
+    assert_eq!(alone["overall"]["level"], "down");
+    assert!(alone["overall"]["summary"]
+        .as_str()
+        .unwrap()
+        .starts_with("0 of 0 machines up"));
+    if let Some((count_text, cards)) = render_machines_under_node(&alone) {
+        assert_eq!(cards, 1);
+        assert_eq!(format!("Machines {count_text}"), "Machines 1");
+    }
 }
