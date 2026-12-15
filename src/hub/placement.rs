@@ -36,7 +36,7 @@ pub struct Compute {
 }
 
 impl Compute {
-    /// `13.1 of 48 GB free`, or `13.1 GB free` from a worker that does not
+    /// `13.1 of 48 GB available (27%)`, or `13.1 GB available` from a worker that does not
     /// report its installed RAM (#484). `None` when memory is not reported.
     pub fn memory_text(&self) -> Option<String> {
         self.available_mb
@@ -182,7 +182,7 @@ pub fn project(
             let pct = after.max(0) * 100 / total as i64;
             if c.min_free_pct > 0 && pct < c.min_free_pct as i64 {
                 return Err(format!(
-                    "projected memory free {pct}% < {}%",
+                    "projected available memory {pct}% < {}%",
                     c.min_free_pct
                 ));
             }
@@ -191,10 +191,13 @@ pub fn project(
             return Err("projected memory below 0 MiB".into());
         }
     }
-    if heavy && c.max_heavy > 0 && c.heavy_used + pending.coding + n > c.max_heavy {
+    // Handed-over heavy work not started yet: coding, and proof lanes that
+    // boot a simulator or emulator (#508), as the worker counts them.
+    let pending_heavy = pending.coding + pending.proof;
+    if heavy && c.max_heavy > 0 && c.heavy_used + pending_heavy + n > c.max_heavy {
         return Err(format!(
             "heavy runs full ({}/{})",
-            c.heavy_used + pending.coding,
+            c.heavy_used + pending_heavy,
             c.max_heavy
         ));
     }
@@ -243,7 +246,8 @@ pub fn constrain(
             continue;
         };
         let cost = hub.costs.for_kind(kind);
-        let heavy = matches!(kind, IntakeKind::Coding);
+        // A proof lane boots a simulator or emulator: heavy on the worker too.
+        let heavy = matches!(kind, IntakeKind::Coding | IntakeKind::Proof);
         match project(
             &c,
             cost,
@@ -264,7 +268,7 @@ pub fn constrain(
                         2,
                         &v.pending,
                         &hub.costs,
-                        false,
+                        heavy,
                         hub.placement_max_load,
                     );
                     v.fits_two = two.is_ok();

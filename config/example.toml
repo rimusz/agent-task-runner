@@ -473,13 +473,22 @@ settle = "30s"
 # How many tasks run at once on this host, by kind. `0` = no cap (only the
 # load/memory gate above limits starts). A task over a cap stays queued.
 # `max_total` is testing + coding; research has its own cap. `max_heavy`
-# counts coding runs plus live external heavy-job markers. Set these on
-# every host that runs tasks; `atr doctor` shows them as `host slots`.
+# counts coding runs, proof lanes that boot a simulator or emulator, plus
+# live external heavy-job markers. Set these on every host that runs tasks;
+# `atr doctor` shows them as `host slots`.
 max_total = 0
 max_testing = 0
 max_coding = 0
 max_research = 0
 max_heavy = 0
+# Opt-in: on an idle host let testing + coding go above max_total, up to
+# max_total_adaptive, while load per core < adaptive_max_load and available
+# memory >= adaptive_min_available_pct of the RAM (and memory pressure is
+# not warn/critical). See docs/CONFIG.md, "Adaptive admission".
+# adaptive = false
+# max_total_adaptive = 0
+# adaptive_max_load = 0.5
+# adaptive_min_available_pct = 30
 
 [gc]
 # Local HH:MM in display_timezone. "" or "off" disables automatic gc in
