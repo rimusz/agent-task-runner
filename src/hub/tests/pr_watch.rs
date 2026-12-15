@@ -423,7 +423,16 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
         req.body
     );
     assert!(req.body.contains("NEVER rebase"), "{}", req.body);
-    assert!(req.body.contains("NEVER force-push"), "{}", req.body);
+    assert!(
+        req.body.contains("do NOT run `git push`") && req.body.contains("NEVER run `git push`"),
+        "{}",
+        req.body
+    );
+    assert!(
+        !req.body.contains("Commit your changes and push"),
+        "prompt must leave pushing to branch-output delivery: {}",
+        req.body
+    );
 
     // Same head polled again -> still only one task (deduped).
     run_tick(&cfg, &db, &gh, &status, &act);
@@ -1376,8 +1385,55 @@ local = true
     .unwrap();
     assert!(pr_watch::has_active_fix(&shared.db, REPO, 88));
 
+    let cycles = crate::hub_command::cycles_text(&shared);
+    assert!(cycles.contains("example/app-repo#88"), "{cycles}");
+
     let out = crate::hub_command::reset_text(&shared, REPO, 88, "telegram");
     assert!(out.contains("cleared PR-watch record"), "{out}");
     assert!(!pr_watch::has_active_fix(&shared.db, REPO, 88));
     assert!(pr_watch::load_record(&shared.db, REPO, 88).is_none());
+    assert_eq!(
+        crate::hub_command::cycles_text(&shared),
+        "no hub cycles recorded"
+    );
+}
+
+#[test]
+fn in_flight_fix_task_counts_as_activity_and_suppresses_quiet_ping() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(
+        dir.path(),
+        "pr_watch = true\npr_watch_quiet_after = \"120m\"",
+        "",
+        "pr_watch = false",
+    );
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Tick 1: conflicting PR #91 queues fix task.
+    let mut pr = base_pr(91, "aaaa1111bbbb2222", "2026-12-15T11:50:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr);
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let task_key = act.queued()[0].1.key.clone().unwrap();
+
+    // Three hours later (> 120m quiet_after), fix task is STILL running on worker:
+    // must NOT send a quiet ping while the fix is in flight.
+    *status.status.lock().unwrap() = json!({
+        "ok": true,
+        "tasks": [{"key": task_key, "status": "running"}],
+        "repos": [
+            {"name": "app-repo", "github": REPO, "enabled": true, "mode": "normal"}
+        ],
+        "host": {"slots": {"coding": {"inflight": 1, "max": 2}, "testing": {"inflight": 0, "max": 2}, "research": {"inflight": 0, "max": 2}, "total": {"inflight": 1, "max": 4}}}
+    });
+    act.set_now("2026-12-15T15:30:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(
+        act.notices().is_empty(),
+        "in-flight fix task must not trigger a quiet ping: {:?}",
+        act.notices()
+    );
 }

@@ -373,31 +373,59 @@ fn repo_slug(s: &str) -> Option<&str> {
     (part(owner) && part(name)).then_some(s)
 }
 
-/// `/hub cycles`: lanes the hub is following (not finished) with state and age.
+/// `/hub cycles`: lanes the hub is following (not finished) and any PR watch
+/// records, with state and tries.
 pub fn cycles_text(shared: &Shared) -> String {
     let lanes = match shared.db.hub_all_lanes() {
         Err(e) => return format!("failed: {e:#}"),
         Ok(l) => l,
     };
-    if lanes.is_empty() {
+    let watch = crate::hub::pr_watch::load_records(&shared.db);
+    if lanes.is_empty() && watch.is_empty() {
         return "no hub cycles recorded".into();
     }
-    let mut out = String::from("hub cycles (repo#issue lane → worker: state)\n");
-    for l in lanes.iter().rev().take(25) {
-        out.push_str(&format!(
-            "{}#{} {} → {}: {}{}{}\n",
-            l.repo,
-            l.issue,
-            if l.lane.is_empty() { "whole" } else { &l.lane },
-            l.worker,
-            l.state,
-            if l.tries > 0 { " (moved/retried)" } else { "" },
-            if l.detail.is_empty() {
-                String::new()
+    let mut out = String::new();
+    if !lanes.is_empty() {
+        out.push_str("hub cycles (repo#issue lane → worker: state)\n");
+        for l in lanes.iter().rev().take(25) {
+            out.push_str(&format!(
+                "{}#{} {} → {}: {}{}{}\n",
+                l.repo,
+                l.issue,
+                if l.lane.is_empty() { "whole" } else { &l.lane },
+                l.worker,
+                l.state,
+                if l.tries > 0 { " (moved/retried)" } else { "" },
+                if l.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", l.detail)
+                },
+            ));
+        }
+    }
+    if !watch.is_empty() {
+        let max_tries = shared.config.read().unwrap().hub.pr_watch_max_tries;
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("pr watch (repo#number: state, tries, next)\n");
+        for r in watch.iter().take(25) {
+            let res = if r.last_result.is_empty() {
+                "watched"
             } else {
-                format!(" — {}", l.detail)
-            },
-        ));
+                r.last_result.as_str()
+            };
+            let next = if r.next_action.is_empty() {
+                "none"
+            } else {
+                r.next_action.as_str()
+            };
+            out.push_str(&format!(
+                "{}#{} ({}): {} tries={}/{max_tries} next={}\n",
+                r.repo, r.number, r.item_kind, res, r.tries_used, next
+            ));
+        }
     }
     out
 }

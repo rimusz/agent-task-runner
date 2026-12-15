@@ -480,7 +480,8 @@ pub fn classify_pr(pr: &PrSnapshot, _review_status_prefix: &str) -> PrCheckOutco
 
 /// Build the same-branch coding fix prompt.
 /// Always instructs: merge base into PR branch, resolve conflicts, fix red
-/// checks, push; NEVER rebase, NEVER force-push.
+/// checks, and leave pushing to atr's branch-output delivery; NEVER rebase,
+/// NEVER run `git push` or force-push.
 pub fn build_fix_prompt(
     repo: &str,
     pr: &PrSnapshot,
@@ -498,8 +499,16 @@ pub fn build_fix_prompt(
     let short = sanitize_field(&pr.head_sha[..pr.head_sha.len().min(7)]);
     let clean_checks: Vec<String> = failing_checks
         .iter()
-        .map(|c| sanitize_field(c))
+        .map(|c| {
+            let s: String = sanitize_field(c)
+                .replace('`', "'")
+                .chars()
+                .take(120)
+                .collect();
+            s.trim().to_string()
+        })
         .filter(|c| !c.is_empty())
+        .map(|c| format!("`{c}`"))
         .collect();
     let mut reasons = Vec::new();
     if kind == FailureKind::Conflict || pr.mergeable.eq_ignore_ascii_case("CONFLICTING") {
@@ -525,12 +534,12 @@ pub fn build_fix_prompt(
         "Pull request #{} ({repo}) on branch `{head}` (base `{base}`, head `{short}`) needs a same-branch fix:\n\
          {reason_lines}\n\n\
          Instructions:\n\
-         1. Fetch `origin` and merge `origin/{base}` into `{head}`, resolving any merge conflicts cleanly.\n\
+         1. Fetch `origin` and merge `origin/{base}` into `{head}`, resolving any merge conflicts cleanly (complete the merge commit if git stops on conflicts).\n\
          2. Fix any red checks and run the relevant local verification checks.\n\
-         3. Commit your changes and push to `{head}` (fast-forward push only).\n\n\
+         3. Leave your changes in the worktree on `{head}` and do NOT run `git push` — atr commits any remaining changes and pushes `{head}` on delivery (fast-forward only).\n\n\
          Rules:\n\
          - NEVER rebase this branch.\n\
-         - NEVER force-push (`--force`, `--force-with-lease`, or `+refspec`). If a push would not fast-forward, fail closed and stop.\n\
+         - NEVER run `git push` or force-push (`--force`, `--force-with-lease`, or `+refspec`). atr performs a fast-forward-only push on delivery and fails closed if `origin/{head}` moved.\n\
          - Keep changes minimal and scoped to resolving the conflict and/or fixing the red check.",
         pr.number
     )
@@ -1479,12 +1488,15 @@ impl Hub<'_> {
         let activity = compute_activity_at(
             &ts_refs,
             prev.as_ref().map(|p| p.last_activity_at.as_str()),
-            head_changed || labels_changed || acted_now,
+            head_changed || labels_changed || acted_now || fix_still_running,
             now,
         );
         rec.last_activity_at = crate::rfc3339::secs(activity);
 
-        if !pr.labels.is_empty() && !self.cfg.hub.pr_watch_quiet_after.is_zero() {
+        if !pr.labels.is_empty()
+            && !fix_still_running
+            && !self.cfg.hub.pr_watch_quiet_after.is_zero()
+        {
             self.maybe_send_quiet_ping(&mut rec, activity, now);
         }
 
