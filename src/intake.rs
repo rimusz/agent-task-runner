@@ -72,6 +72,9 @@ pub struct CreateIn {
     pub branch: Option<String>,
     /// Base of a pull request atr opens for `branch` when it has none.
     pub base: Option<String>,
+    /// Expected commit SHA on `origin/<branch>` (#511): create, fetch, and push
+    /// refuse to proceed if `origin/<branch>` does not match.
+    pub expected_head: Option<String>,
     pub files: Vec<AttachFile>,
     pub idempotency_key: Option<String>,
     /// MCP uses the watch-repo name as the allocated-key prefix when that
@@ -459,6 +462,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             gh_repo.as_deref(),
             &t.branch,
             (!t.base.is_empty()).then_some(t.base.as_str()),
+            (!t.expected_head.is_empty()).then_some(t.expected_head.as_str()),
             output_kind == OutputKind::PullRequest,
         )
         .map_err(|e| CreateError::BadRequest(format!("{e:#}")))?;
@@ -785,6 +789,14 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     {
         put(&mut h, b"base", b.as_bytes());
     }
+    if let Some(sha) = spec
+        .expected_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        put(&mut h, b"expected_head", sha.as_bytes());
+    }
     for f in &spec.files {
         put(&mut h, b"file.name", f.name.as_bytes());
         put(
@@ -811,10 +823,19 @@ fn target_branch_of(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let (branch, base) = (named(&spec.branch), named(&spec.base));
+    let (branch, base, expected_head) = (
+        named(&spec.branch),
+        named(&spec.base),
+        named(&spec.expected_head),
+    );
     let Some(branch) = branch else {
         if base.is_some() {
             return Err(CreateError::BadRequest("base needs a branch".into()));
+        }
+        if expected_head.is_some() {
+            return Err(CreateError::BadRequest(
+                "expected_head needs a branch".into(),
+            ));
         }
         return Ok(None);
     };
@@ -832,6 +853,11 @@ fn target_branch_of(
         branch: crate::target_branch::check_name(&branch).map_err(bad)?,
         base: base
             .map(|b| crate::target_branch::check_name(&b))
+            .transpose()
+            .map_err(bad)?
+            .unwrap_or_default(),
+        expected_head: expected_head
+            .map(|sha| crate::target_branch::check_head_sha(&sha))
             .transpose()
             .map_err(bad)?
             .unwrap_or_default(),
@@ -971,6 +997,7 @@ cli = "/bin/true"
             Ok(Some(crate::target_branch::Target {
                 branch: "feature/x".into(),
                 base: "main".into(),
+                expected_head: String::new(),
             }))
         );
         assert!(with(git, OutputKind::Branch, "feature/x", "")

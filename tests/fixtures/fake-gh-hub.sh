@@ -25,10 +25,12 @@
 #                                                    head is <sha> (or move it)
 #   fake-gh-hub.sh pr-meta <owner/repo> <N> <key> <val>
 #                                                    set PR watch metadata
-#                                                    (branch, base, mergeable,
-#                                                    merge_state, checks, threads,
+#                                                    (branch, base, head_repo,
+#                                                    mergeable, merge_state,
+#                                                    checks, threads,
 #                                                    updated_at, committed_at,
-#                                                    reviewed_at, commented_at, draft)
+#                                                    reviewed_at, commented_at,
+#                                                    draft)
 #   fake-gh-hub.sh rate-limit on|off                 simulate GitHub rate limit
 #   fake-gh-hub.sh show
 #
@@ -351,6 +353,12 @@ if [[ "$cmd" == "api" && "$sub" == "graphql" ]]; then
   head=$(cat "$dir/$number.head")
   branch=$(file_or "$dir/$number.branch" "pr-$number")
   base=$(file_or "$dir/$number.base" "main")
+  head_repo=$(file_or "$dir/$number.head_repo" "$repo")
+  if [[ "$head_repo" == "null" || -z "$head_repo" ]]; then
+    head_repo_json="null"
+  else
+    head_repo_json="{\"nameWithOwner\":\"$head_repo\"}"
+  fi
   mergeable=$(file_or "$dir/$number.mergeable" "MERGEABLE")
   merge_state=$(file_or "$dir/$number.merge_state" "CLEAN")
   updated=$(file_or "$dir/$number.updated_at" "2026-01-01T00:00:00Z")
@@ -370,8 +378,8 @@ if [[ "$cmd" == "api" && "$sub" == "graphql" ]]; then
   fi
   lbls="[]"
   if [[ -f "$dir/$number.labels" ]]; then lbls=$(labels_json "$dir/$number.labels"); fi
-  printf '{"data":{"repository":{"pullRequest":{"number":%s,"title":"%s","url":"https://github.com/%s/pull/%s","state":"%s","isDraft":%s,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","mergeable":"%s","mergeStateStatus":"%s","updatedAt":"%s","labels":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","committedDate":"%s","statusCheckRollup":{"contexts":{"nodes":%s}}}}]},"reviewThreads":{"nodes":%s},"reviews":{"nodes":%s},"comments":{"nodes":%s}}}}}\n' \
-    "$number" "$title" "$repo" "$number" "$state" "$draft" "$branch" "$base" "$head" "$mergeable" "$merge_state" "$updated" "$lbls" "$head" "$committed" "$checks" "$threads" "$reviews_json" "$comments_json"
+  printf '{"data":{"repository":{"pullRequest":{"number":%s,"title":"%s","url":"https://github.com/%s/pull/%s","state":"%s","isDraft":%s,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","headRepository":%s,"mergeable":"%s","mergeStateStatus":"%s","updatedAt":"%s","labels":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","committedDate":"%s","statusCheckRollup":{"contexts":{"nodes":%s}}}}]},"reviewThreads":{"nodes":%s},"reviews":{"nodes":%s},"comments":{"nodes":%s}}}}}\n' \
+    "$number" "$title" "$repo" "$number" "$state" "$draft" "$branch" "$base" "$head" "$head_repo_json" "$mergeable" "$merge_state" "$updated" "$lbls" "$head" "$committed" "$checks" "$threads" "$reviews_json" "$comments_json"
   exit 0
 fi
 
@@ -457,9 +465,15 @@ if [[ "$cmd" == "api" ]]; then
             branch=$(file_or "$dir/$n.branch" "pr-$n")
             base=$(file_or "$dir/$n.base" "main")
             head=$(cat "$dir/$n.head")
+            head_repo=$(file_or "$dir/$n.head_repo" "$repo")
+            if [[ "$head_repo" == "null" || -z "$head_repo" ]]; then
+              rest_head_repo="null"
+            else
+              rest_head_repo="{\"full_name\":\"$head_repo\"}"
+            fi
             draft=$(file_or "$dir/$n.draft" "false")
-            item=$(printf '{"number":%s,"title":"%s","html_url":"https://github.com/%s/pull/%s","draft":%s,"updated_at":"%s","head":{"ref":"%s","sha":"%s"},"base":{"ref":"%s"},"labels":%s}' \
-              "$n" "$title" "$repo" "$n" "$draft" "$updated" "$branch" "$head" "$base" "$lbls")
+            item=$(printf '{"number":%s,"title":"%s","html_url":"https://github.com/%s/pull/%s","draft":%s,"updated_at":"%s","head":{"ref":"%s","sha":"%s","repo":%s},"base":{"ref":"%s"},"labels":%s}' \
+              "$n" "$title" "$repo" "$n" "$draft" "$updated" "$branch" "$head" "$rest_head_repo" "$base" "$lbls")
           else
             pr_field=""
             if [[ -f "$dir/$n.head" ]]; then pr_field=',"pull_request":{}'; fi

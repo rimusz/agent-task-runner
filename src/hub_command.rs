@@ -411,16 +411,27 @@ pub fn reassign_text(shared: &Shared, repo: &str, issue: i64) -> String {
     }
 }
 
-/// `/hub reset`: drop the hub's rows for the issue (labels stay).
+/// `/hub reset`: drop the hub's rows for the issue (labels stay) and any
+/// stored per-PR watch record (including an in-flight fix lock).
 pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> String {
     match shared.db.hub_reset_issue(repo, issue) {
         Ok(n) => {
-            if n > 0 {
+            let had_watch = crate::hub::pr_watch::load_record(&shared.db, repo, issue).is_some();
+            if had_watch {
+                crate::hub::pr_watch::delete_record(&shared.db, repo, issue);
+            }
+            if n > 0 || had_watch {
                 let _ = shared
                     .db
                     .hub_record_event(repo, issue, "", "cycle_reset", source);
             }
-            format!("{repo}#{issue}: dropped {n} hub row(s)")
+            if n == 0 && had_watch {
+                format!("{repo}#{issue}: cleared PR-watch record")
+            } else if had_watch {
+                format!("{repo}#{issue}: dropped {n} hub row(s) and cleared PR-watch record")
+            } else {
+                format!("{repo}#{issue}: dropped {n} hub row(s)")
+            }
         }
         Err(e) => format!("failed: {e:#}"),
     }

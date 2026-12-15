@@ -225,10 +225,16 @@ pub(super) async fn run_claimed_with_proof_timings(
             .flatten();
     let mut branch_tip: Option<String> = None;
     if let Some(t) = target.as_ref() {
-        let (r2, b2) = (repo.clone(), t.branch.clone());
-        let tip = tokio::task::spawn_blocking(move || crate::target_branch::fetch(&r2, &b2))
-            .await
-            .map_err(|e| anyhow::anyhow!("fetch task: {e}"))??;
+        let (r2, b2, exp) = (
+            repo.clone(),
+            t.branch.clone(),
+            (!t.expected_head.is_empty()).then(|| t.expected_head.clone()),
+        );
+        let tip = tokio::task::spawn_blocking(move || {
+            crate::target_branch::fetch_expected(&r2, &b2, exp.as_deref())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("fetch task: {e}"))??;
         start_rev = tip.clone();
         branch_tip = Some(tip);
     }

@@ -830,6 +830,7 @@ async fn create_task(
             liveness_paths: payload.liveness_paths,
             branch: payload.branch,
             base: payload.base,
+            expected_head: None,
             files,
             idempotency_key,
             repo_named_prefix: false,

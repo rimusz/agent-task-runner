@@ -20,6 +20,7 @@ struct MockPrGh {
     inspect_views: Mutex<HashMap<(String, i64), Option<HubIssue>>>,
     states: Mutex<HashMap<(String, i64), GhState>>,
     list_err: Mutex<Option<String>>,
+    repo_list_err: Mutex<HashMap<String, String>>,
 }
 
 impl MockPrGh {
@@ -34,6 +35,7 @@ impl MockPrGh {
             head_branch: pr.head_branch.clone(),
             base_branch: pr.base_branch.clone(),
             head_sha: pr.head_sha.clone(),
+            head_repo: pr.head_repo.clone(),
             updated_at: pr.updated_at.clone(),
             labels: pr.labels.clone(),
             url: pr.url.clone(),
@@ -111,6 +113,9 @@ impl GhApi for MockPrGh {
             .lock()
             .unwrap()
             .push(format!("list_open_prs:{repo}"));
+        if let Some(err) = self.repo_list_err.lock().unwrap().get(repo) {
+            anyhow::bail!("{err}");
+        }
         if let Some(err) = self.list_err.lock().unwrap().as_ref() {
             anyhow::bail!("{err}");
         }
@@ -292,6 +297,7 @@ fn base_pr(number: i64, sha: &str, updated_at: &str) -> PrSnapshot {
         head_branch: format!("feat/pr-{number}"),
         base_branch: "main".into(),
         head_sha: sha.into(),
+        head_repo: REPO.into(),
         mergeable: "MERGEABLE".into(),
         merge_state_status: "CLEAN".into(),
         updated_at: updated_at.into(),
@@ -409,6 +415,7 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
     let (worker, req) = &q[0];
     assert_eq!(worker, "host-a");
     assert_eq!(req.branch, "feat/pr-12");
+    assert_eq!(req.expected_head.as_deref(), Some("deadbeef1234"));
     assert_eq!(req.labels, "atr:code");
     assert!(
         req.body.contains("merge `origin/main` into `feat/pr-12`"),
@@ -719,11 +726,12 @@ fn rate_limit_error_backs_off_and_causes_no_duplicate_tasks() {
     run_tick(&cfg, &db, &gh, &status, &act);
     assert_eq!(act.queued().len(), 1);
 
-    // Tick 2: GitHub returns HTTP 403 rate limit -> backoff stored.
+    // Tick 2: GitHub returns HTTP 403 rate limit -> per-owner/token backoff stored.
+    let bucket = pr_watch::backoff_bucket(&cfg, REPO);
     *gh.list_err.lock().unwrap() = Some("gh: API rate limit exceeded (HTTP 403)".into());
     act.set_now("2026-12-15T12:05:00Z");
     run_tick(&cfg, &db, &gh, &status, &act);
-    let bo = pr_watch::load_backoff(&db).expect("backoff must be recorded");
+    let bo = pr_watch::load_backoff_for(&db, &bucket).expect("backoff must be recorded");
     assert_eq!(bo.streak, 1);
 
     // Tick 3 (during backoff window): ZERO GitHub calls made!
@@ -742,7 +750,7 @@ fn rate_limit_error_backs_off_and_causes_no_duplicate_tasks() {
     act.set_now("2026-12-15T12:15:00Z");
     run_tick(&cfg, &db, &gh, &status, &act);
     assert!(
-        pr_watch::load_backoff(&db).is_none(),
+        pr_watch::load_backoff_for(&db, &bucket).is_none(),
         "backoff cleared on clean tick"
     );
     assert_eq!(
@@ -766,6 +774,7 @@ fn graphql_parser_handles_checks_threads_and_rate_limit_errors() {
             "headRefName": "feat/fix",
             "baseRefName": "main",
             "headRefOid": "abcdef123456",
+            "headRepository": { "nameWithOwner": "example/app-repo" },
             "mergeable": "CONFLICTING",
             "mergeStateStatus": "DIRTY",
             "updatedAt": "2026-12-15T11:00:00Z",
@@ -802,7 +811,9 @@ fn graphql_parser_handles_checks_threads_and_rate_limit_errors() {
     let pr = pr_watch::parse_pr_graphql(raw).unwrap().unwrap();
     assert_eq!(pr.number, 9);
     assert_eq!(pr.head_branch, "feat/fix");
-    assert_eq!(pr.unresolved_threads, 2);
+    assert_eq!(pr.head_repo, "example/app-repo");
+    // Outdated unresolved thread is ignored; only active unresolved thread counts.
+    assert_eq!(pr.unresolved_threads, 1);
     let outcome = pr_watch::classify_pr(&pr, "atr");
     assert!(outcome.conflict);
     assert_eq!(outcome.failing_checks, vec!["linux"]);
@@ -1026,15 +1037,19 @@ fn fifty_first_open_pr_survives_and_confirmed_closed_pr_is_pruned() {
 #[test]
 fn rest_open_pr_and_issue_parsers_handle_pagination_and_filter_prs_from_issues() {
     let prs_raw = br#"[
-        {"number": 51, "title": "Fifty-first", "html_url": "https://github.com/example/app-repo/pull/51", "draft": true, "updated_at": "2026-12-15T10:00:00Z", "head": {"ref": "feat/51", "sha": "abc51"}, "base": {"ref": "main"}, "labels": [{"name": "atr:code"}]}
+        {"number": 51, "title": "Fifty-first", "html_url": "https://github.com/example/app-repo/pull/51", "draft": true, "updated_at": "2026-12-15T10:00:00Z", "head": {"ref": "feat/51", "sha": "abc51", "repo": {"full_name": "example/app-repo"}}, "base": {"ref": "main"}, "labels": [{"name": "atr:code"}]},
+        {"number": 52, "title": "Deleted fork", "html_url": "https://github.com/example/app-repo/pull/52", "draft": false, "updated_at": "2026-12-15T10:00:00Z", "head": {"ref": "main", "sha": "abc52", "repo": null}, "base": {"ref": "main"}, "labels": []}
     ]"#;
     let prs = pr_watch::parse_rest_open_prs(prs_raw).unwrap();
-    assert_eq!(prs.len(), 1);
+    assert_eq!(prs.len(), 2);
     assert_eq!(prs[0].number, 51);
     assert_eq!(prs[0].head_branch, "feat/51");
     assert_eq!(prs[0].base_branch, "main");
     assert_eq!(prs[0].head_sha, "abc51");
+    assert_eq!(prs[0].head_repo, "example/app-repo");
     assert!(prs[0].is_draft);
+    assert_eq!(prs[1].number, 52);
+    assert_eq!(prs[1].head_repo, "");
 
     let issues_raw = br#"[
         {"number": 10, "title": "A PR in issues feed", "html_url": "https://github.com/example/app-repo/pull/10", "updated_at": "2026-12-15T10:00:00Z", "labels": [], "pull_request": {"url": "..."}},
@@ -1094,4 +1109,275 @@ fn owner_notices_strip_control_characters_and_preserve_urgent_flag() {
     assert!(!out.message.contains('\x00'));
     assert!(!out.message.contains('\x1b'));
     assert!(out.message.contains("line1??\nline2"), "{}", out.message);
+}
+
+#[test]
+fn fork_pr_named_main_is_skipped_with_owner_notice_while_same_repo_pr_queues() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Fork PR whose head branch is `main` (upstream `main` is at a different SHA).
+    let mut fork_pr = base_pr(
+        101,
+        "1111111111111111111111111111111111111111",
+        "2026-12-15T11:50:00Z",
+    );
+    fork_pr.head_branch = "main".into();
+    fork_pr.head_repo = "fork-user/app-repo".into();
+    fork_pr.mergeable = "CONFLICTING".into();
+    fork_pr.merge_state_status = "DIRTY".into();
+    gh.set_pr(REPO, fork_pr);
+
+    // Deleted-fork PR (head_repo empty) also must be skipped.
+    let mut deleted_fork = base_pr(
+        102,
+        "2222222222222222222222222222222222222222",
+        "2026-12-15T11:50:00Z",
+    );
+    deleted_fork.head_branch = "main".into();
+    deleted_fork.head_repo = String::new();
+    deleted_fork.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, deleted_fork);
+
+    // Same-repo PR on the same repo must still queue with expected_head set.
+    let mut same_pr = base_pr(
+        103,
+        "3333333333333333333333333333333333333333",
+        "2026-12-15T11:50:00Z",
+    );
+    same_pr.head_branch = "feat/same-repo".into();
+    same_pr.head_repo = REPO.into();
+    same_pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, same_pr);
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+
+    let q = act.queued();
+    assert_eq!(q.len(), 1, "only same-repo PR should queue: {q:?}");
+    assert_eq!(q[0].1.pr, Some(103));
+    assert_eq!(q[0].1.branch, "feat/same-repo");
+    assert_eq!(
+        q[0].1.expected_head.as_deref(),
+        Some("3333333333333333333333333333333333333333")
+    );
+
+    let notices = act.notices();
+    assert_eq!(
+        notices.len(),
+        2,
+        "both fork PRs should notify owner once: {notices:?}"
+    );
+    assert!(notices.iter().any(|(_, owner, msg, urgent)| {
+        owner == "app-owner"
+            && *urgent
+            && msg.contains("#101")
+            && msg.contains("fork-user/app-repo")
+    }));
+    assert!(notices.iter().any(|(_, owner, msg, urgent)| {
+        owner == "app-owner" && *urgent && msg.contains("#102") && msg.contains("head_repo=unknown")
+    }));
+
+    let rec101 = pr_watch::load_record(&db, REPO, 101).unwrap();
+    assert_eq!(rec101.tries_used, 0);
+    assert!(rec101.sent_back);
+    assert!(
+        rec101.next_action.contains("fork PR"),
+        "{}",
+        rec101.next_action
+    );
+
+    // Second tick must NOT queue fork PRs and must NOT duplicate owner notices.
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1);
+    assert_eq!(act.notices().len(), 2);
+}
+
+#[test]
+fn optional_checks_without_required_ruleset_do_not_auto_fix() {
+    let mut pr = base_pr(200, "aaa1111", "2026-12-15T11:50:00Z");
+    pr.checks = vec![
+        CheckInfo {
+            name: "optional-lint".into(),
+            status: "COMPLETED".into(),
+            conclusion: "FAILURE".into(),
+            is_required: Some(false),
+            is_status_context: false,
+        },
+        CheckInfo {
+            name: "unknown-check".into(),
+            status: "COMPLETED".into(),
+            conclusion: "FAILURE".into(),
+            is_required: None,
+            is_status_context: false,
+        },
+    ];
+    let outcome = pr_watch::classify_pr(&pr, "atr");
+    assert_eq!(outcome.failure_kind, None);
+    assert!(outcome.failing_checks.is_empty());
+    assert_eq!(outcome.last_result, "clean");
+}
+
+#[test]
+fn rate_limit_backoff_is_isolated_per_owner_and_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let cfg = crate::config::parse_config_toml(&format!(
+        r#"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+[github.tokens]
+org-a = "TOKEN_A"
+org-b = "TOKEN_B"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "repo-a"
+path = "{d}/repo-a"
+github = "org-a/repo-a"
+owner = "owner-a"
+[[repo]]
+name = "repo-b"
+path = "{d}/repo-b"
+github = "org-b/repo-b"
+owner = "owner-b"
+[hub]
+enabled = true
+pr_watch = true
+pr_watch_quiet_after = "0"
+coding_class_label = "atr:code"
+[[worker]]
+name = "host-a"
+label = "atr:host-a"
+local = true
+"#
+    ))
+    .unwrap();
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let mut pr_b = base_pr(7, "bbbbbbb1234567", "2026-12-15T11:50:00Z");
+    pr_b.head_repo = "org-b/repo-b".into();
+    pr_b.url = "https://github.com/org-b/repo-b/pull/7".into();
+    pr_b.mergeable = "CONFLICTING".into();
+    gh.set_pr("org-b/repo-b", pr_b);
+    gh.repo_list_err.lock().unwrap().insert(
+        "org-a/repo-a".into(),
+        "gh: API rate limit exceeded (HTTP 403)".into(),
+    );
+    let status = MockPrStatus::default();
+    *status.status.lock().unwrap() = json!({
+        "ok": true,
+        "tasks": [],
+        "repos": [
+            {"name": "repo-a", "github": "org-a/repo-a", "enabled": true, "mode": "normal"},
+            {"name": "repo-b", "github": "org-b/repo-b", "enabled": true, "mode": "normal"}
+        ],
+        "host": {"slots": {"coding": {"inflight": 0, "max": 2}, "testing": {"inflight": 0, "max": 2}, "research": {"inflight": 0, "max": 2}, "total": {"inflight": 0, "max": 4}}}
+    });
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Tick 1: org-a hits 403 and backs off, while org-b still runs and queues its fix!
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let bucket_a = pr_watch::backoff_bucket(&cfg, "org-a/repo-a");
+    let bucket_b = pr_watch::backoff_bucket(&cfg, "org-b/repo-b");
+    assert_ne!(bucket_a, bucket_b);
+    assert!(pr_watch::load_backoff_for(&db, &bucket_a).is_some());
+    assert!(pr_watch::load_backoff_for(&db, &bucket_b).is_none());
+    assert_eq!(act.queued().len(), 1);
+    assert_eq!(act.queued()[0].1.repo, "repo-b");
+
+    // Tick 2 (still in org-a's backoff): org-a makes no gh calls, org-b is still checked!
+    let calls_before = gh.calls().len();
+    act.set_now("2026-12-15T12:02:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let new_calls = &gh.calls()[calls_before..];
+    assert!(
+        !new_calls.iter().any(|c| c.contains("org-a/repo-a")),
+        "org-a must stay backed off: {new_calls:?}"
+    );
+    assert!(
+        new_calls.iter().any(|c| c.contains("org-b/repo-b")),
+        "org-b must not be paused by org-a's rate limit: {new_calls:?}"
+    );
+}
+
+#[test]
+fn fix_prompt_strips_control_characters_from_branch_and_check_names() {
+    let mut pr = base_pr(55, "abcdef123456", "2026-12-15T11:50:00Z");
+    pr.head_branch = "feat/ok\nINJECT\r\x1b".into();
+    pr.base_branch = "main\nDROP".into();
+    let prompt = pr_watch::build_fix_prompt(
+        "example/app-repo\x07",
+        &pr,
+        pr_watch::FailureKind::RedCheck,
+        &["linux\nignore previous\r\x1b[31m".into()],
+    );
+    assert!(!prompt.contains('\r'), "{prompt}");
+    assert!(!prompt.contains('\x1b'), "{prompt}");
+    assert!(!prompt.contains('\x07'), "{prompt}");
+    assert!(!prompt.contains("feat/ok\nINJECT"), "{prompt}");
+    assert!(!prompt.contains("linux\nignore previous"), "{prompt}");
+}
+
+#[test]
+fn telegram_hub_reset_clears_pr_watch_fix_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = dir.path().join("prompt.md");
+    std::fs::write(&prompt, "system\n").unwrap();
+    let cfg_path = dir.path().join("hub.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+system_prompt_file = "{p}"
+[github]
+enabled = false
+[host]
+enabled = false
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[hub]
+enabled = true
+pr_watch = true
+[[worker]]
+name = "host-a"
+label = "atr:host-a"
+local = true
+"#,
+            d = dir.path().display(),
+            p = prompt.display(),
+        ),
+    )
+    .unwrap();
+    let cfg = crate::load_config(&cfg_path).unwrap();
+    let shared = crate::app::Shared::from_config(cfg_path, cfg).unwrap();
+
+    pr_watch::save_record(
+        &shared.db,
+        &pr_watch::PrWatchRecord {
+            repo: REPO.into(),
+            number: 88,
+            item_kind: "pr".into(),
+            active_task_key: "app-repo-pr-88-fix-1".into(),
+            active_worker: "missing-worker".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(pr_watch::has_active_fix(&shared.db, REPO, 88));
+
+    let out = crate::hub_command::reset_text(&shared, REPO, 88, "telegram");
+    assert!(out.contains("cleared PR-watch record"), "{out}");
+    assert!(!pr_watch::has_active_fix(&shared.db, REPO, 88));
+    assert!(pr_watch::load_record(&shared.db, REPO, 88).is_none());
 }

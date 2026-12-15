@@ -80,6 +80,7 @@ fn submit(h: &Harness, key: &str, output: &str, branch: &str, base: &str) {
                 target_branch: Some(atr::target_branch::Target {
                     branch: branch.into(),
                     base: base.into(),
+                    expected_head: String::new(),
                 }),
                 ..Default::default()
             },

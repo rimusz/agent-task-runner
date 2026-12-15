@@ -35,8 +35,9 @@ use std::time::Duration;
 
 /// `meta` prefix for per-item PR watch records (`pr_watch:item:<repo>#<n>`).
 pub const META_ITEM_PREFIX: &str = "pr_watch:item:";
-/// `meta` key for rate-limit backoff state.
-pub const META_BACKOFF: &str = "pr_watch:backoff";
+/// `meta` prefix for per-token/owner rate-limit backoff state
+/// (`pr_watch:backoff:<bucket>`).
+pub const META_BACKOFF_PREFIX: &str = "pr_watch:backoff:";
 /// Maximum backoff delay after repeated GitHub rate-limit errors (1 hour).
 const MAX_BACKOFF_SECS: u64 = 60 * 60;
 /// Minimum backoff delay after a GitHub rate-limit error (5 minutes).
@@ -58,6 +59,7 @@ pub(super) const PR_WATCH_GRAPHQL: &str = r#"query($owner: String!, $name: Strin
       headRefName
       baseRefName
       headRefOid
+      headRepository { nameWithOwner }
       mergeable
       mergeStateStatus
       updatedAt
@@ -98,6 +100,8 @@ pub struct PrListItem {
     pub head_branch: String,
     pub base_branch: String,
     pub head_sha: String,
+    /// `owner/repo` that owns the head branch (empty when deleted/unknown).
+    pub head_repo: String,
     pub updated_at: String,
     pub labels: Vec<String>,
     pub url: String,
@@ -130,6 +134,9 @@ pub struct PrSnapshot {
     pub head_branch: String,
     pub base_branch: String,
     pub head_sha: String,
+    /// `owner/repo` that owns the head branch (`headRepository.nameWithOwner`;
+    /// empty when the fork was deleted or absent).
+    pub head_repo: String,
     /// `MERGEABLE`, `CONFLICTING`, `UNKNOWN`
     pub mergeable: String,
     /// `CLEAN`, `DIRTY`, `BLOCKED`, `UNSTABLE`, `BEHIND`, `UNKNOWN`, `DRAFT`, `HAS_HOOKS`
@@ -274,19 +281,57 @@ pub fn load_records(db: &Db) -> Vec<PrWatchRecord> {
     out
 }
 
-pub fn load_backoff(db: &Db) -> Option<BackoffState> {
-    let raw = db.meta_get(META_BACKOFF).ok().flatten()?;
+/// Rate-limit backoff bucket for `repo`: the mapped `[github.tokens]` env var
+/// name when configured (never the token value), otherwise the lowercased
+/// repository owner, or `"default"` if `repo` has no owner segment.
+pub fn backoff_bucket(cfg: &Config, repo: &str) -> String {
+    let owner = crate::gh_token::repo_owner(repo);
+    if let Some(env_name) = crate::gh_token::owner_key(&cfg.github.tokens, owner) {
+        return format!("token:{}", env_name.to_ascii_lowercase());
+    }
+    if !owner.is_empty() {
+        return format!("owner:{}", owner.to_ascii_lowercase());
+    }
+    "default".into()
+}
+
+pub fn backoff_meta_key(bucket: &str) -> String {
+    format!("{META_BACKOFF_PREFIX}{bucket}")
+}
+
+pub fn load_backoff_for(db: &Db, bucket: &str) -> Option<BackoffState> {
+    let raw = db.meta_get(&backoff_meta_key(bucket)).ok().flatten()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn save_backoff(db: &Db, b: &BackoffState) {
+pub fn load_all_backoffs(db: &Db) -> Vec<(String, BackoffState)> {
+    db.meta_with_prefix(META_BACKOFF_PREFIX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, raw)| {
+            let bucket = k.strip_prefix(META_BACKOFF_PREFIX)?.to_string();
+            let state = serde_json::from_str::<BackoffState>(&raw).ok()?;
+            Some((bucket, state))
+        })
+        .collect()
+}
+
+fn save_backoff_for(db: &Db, bucket: &str, b: &BackoffState) {
     if let Ok(raw) = serde_json::to_string(b) {
-        let _ = db.meta_set(META_BACKOFF, &raw);
+        let _ = db.meta_set(&backoff_meta_key(bucket), &raw);
     }
 }
 
-fn clear_backoff(db: &Db) {
-    let _ = db.meta_delete(META_BACKOFF);
+fn clear_backoff_for(db: &Db, bucket: &str) {
+    let _ = db.meta_delete(&backoff_meta_key(bucket));
+}
+
+/// True when `head_repo` names the same repository as `repo` (case-insensitive).
+/// Missing/empty `head_repo` (deleted fork or unknown) returns `false`.
+pub fn is_same_repo_pr(repo: &str, head_repo: &str) -> bool {
+    let repo = repo.trim();
+    let head_repo = head_repo.trim();
+    !repo.is_empty() && !head_repo.is_empty() && repo.eq_ignore_ascii_case(head_repo)
 }
 
 /// True when `pr_watch` currently tracks an in-flight same-branch fix task on
@@ -341,26 +386,18 @@ pub fn labels_sig(labels: &[String]) -> String {
 
 /// Classify a PR snapshot into merge conflict, failing required checks,
 /// unresolved review threads, or clean.
-pub fn classify_pr(pr: &PrSnapshot, review_status_prefix: &str) -> PrCheckOutcome {
+/// Only checks explicitly marked `isRequired: true` by branch protection or
+/// rulesets trigger an automatic red-check fix; optional (`false`) and unknown
+/// (`None`) checks are ignored.
+pub fn classify_pr(pr: &PrSnapshot, _review_status_prefix: &str) -> PrCheckOutcome {
     let conflict = pr.mergeable.eq_ignore_ascii_case("CONFLICTING")
         || pr.merge_state_status.eq_ignore_ascii_case("DIRTY");
 
-    let review_cli = format!("{review_status_prefix}/review-cli");
-    let review_agy = format!("{review_status_prefix}/review-agy");
-
-    let any_required = pr.checks.iter().any(|c| c.is_required == Some(true));
     let mut failing_checks: Vec<String> = Vec::new();
     for c in &pr.checks {
-        // atr's own review status contexts are informational unless required.
-        let is_atr_review = c.is_status_context
-            && (c.name.eq_ignore_ascii_case(&review_cli)
-                || c.name.eq_ignore_ascii_case(&review_agy));
-        if is_atr_review && c.is_required != Some(true) {
-            continue;
-        }
-        // When branch protection / rulesets mark at least one check required,
-        // ignore optional checks.
-        if any_required && c.is_required != Some(true) {
+        // Only checks marked required by branch protection / rulesets trigger
+        // an automatic red-check fix. Optional and unknown checks are skipped.
+        if c.is_required != Some(true) {
             continue;
         }
         let red = if c.is_status_context {
@@ -450,23 +487,30 @@ pub fn build_fix_prompt(
     kind: FailureKind,
     failing_checks: &[String],
 ) -> String {
-    let base = if pr.base_branch.trim().is_empty() {
+    let repo = sanitize_field(repo);
+    let base_clean = sanitize_field(&pr.base_branch);
+    let base = if base_clean.is_empty() {
         "main"
     } else {
-        pr.base_branch.trim()
+        base_clean.as_str()
     };
-    let head = pr.head_branch.trim();
-    let short = &pr.head_sha[..pr.head_sha.len().min(7)];
+    let head = sanitize_field(&pr.head_branch);
+    let short = sanitize_field(&pr.head_sha[..pr.head_sha.len().min(7)]);
+    let clean_checks: Vec<String> = failing_checks
+        .iter()
+        .map(|c| sanitize_field(c))
+        .filter(|c| !c.is_empty())
+        .collect();
     let mut reasons = Vec::new();
     if kind == FailureKind::Conflict || pr.mergeable.eq_ignore_ascii_case("CONFLICTING") {
         reasons.push(format!(
             "Merge conflict between `{head}` and base branch `{base}`."
         ));
     }
-    if !failing_checks.is_empty() {
+    if !clean_checks.is_empty() {
         reasons.push(format!(
             "Red required check(s): {}.",
-            failing_checks.join(", ")
+            clean_checks.join(", ")
         ));
     }
     if reasons.is_empty() {
@@ -544,6 +588,30 @@ fn sanitize_field(s: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Build the `#424` notice when a fork / cross-repo PR needs a fix that
+/// `pr_watch` cannot push to the base repository's `origin`.
+pub fn format_fork_pr_skipped(rec: &PrWatchRecord, head_repo: &str, owner: &str) -> String {
+    let repo = sanitize_field(&rec.repo);
+    let owner = sanitize_field(owner);
+    let head_repo_clean = sanitize_field(head_repo);
+    let source = if head_repo_clean.is_empty() {
+        "unknown"
+    } else {
+        head_repo_clean.as_str()
+    };
+    let branch = sanitize_field(&rec.head_branch);
+    let short = sanitize_field(&rec.head_sha[..rec.head_sha.len().min(7)]);
+    let detail = sanitize_field(if rec.last_detail.is_empty() {
+        rec.last_result.as_str()
+    } else {
+        rec.last_detail.as_str()
+    });
+    format!(
+        "atr pr_watch {repo}#{} skipped fork PR (owner={owner})\nrepo={repo}\npr={}\nhead_repo={source}\nbranch={branch}\nhead={short}\nstate={detail}",
+        rec.number, rec.number
+    )
 }
 
 /// Build the `#424` sent-back message after `tries_used` exhausted.
@@ -641,11 +709,18 @@ pub fn parse_rest_open_prs(raw: &[u8]) -> Result<Vec<PrListItem>> {
         name: String,
     }
     #[derive(Deserialize, Default)]
+    struct RepoObj {
+        #[serde(default)]
+        full_name: String,
+    }
+    #[derive(Deserialize, Default)]
     struct RefObj {
         #[serde(default, rename = "ref")]
         branch: String,
         #[serde(default)]
         sha: String,
+        #[serde(default)]
+        repo: Option<RepoObj>,
     }
     #[derive(Deserialize)]
     struct Row {
@@ -674,6 +749,7 @@ pub fn parse_rest_open_prs(raw: &[u8]) -> Result<Vec<PrListItem>> {
             head_branch: r.head.branch,
             base_branch: r.base.branch,
             head_sha: r.head.sha,
+            head_repo: r.head.repo.map(|repo| repo.full_name).unwrap_or_default(),
             updated_at: r.updated_at,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
             url: r.html_url,
@@ -744,6 +820,11 @@ pub fn parse_open_prs(raw: &[u8]) -> Result<Vec<PrListItem>> {
     struct Lbl {
         name: String,
     }
+    #[derive(Deserialize, Default)]
+    struct HeadRepo {
+        #[serde(default, rename = "nameWithOwner")]
+        name_with_owner: String,
+    }
     #[derive(Deserialize)]
     struct Row {
         number: i64,
@@ -755,6 +836,8 @@ pub fn parse_open_prs(raw: &[u8]) -> Result<Vec<PrListItem>> {
         base_branch: String,
         #[serde(default, rename = "headRefOid")]
         head_sha: String,
+        #[serde(default, rename = "headRepository")]
+        head_repo: Option<HeadRepo>,
         #[serde(default, rename = "updatedAt")]
         updated_at: String,
         #[serde(default)]
@@ -773,6 +856,7 @@ pub fn parse_open_prs(raw: &[u8]) -> Result<Vec<PrListItem>> {
             head_branch: r.head_branch,
             base_branch: r.base_branch,
             head_sha: r.head_sha,
+            head_repo: r.head_repo.map(|hr| hr.name_with_owner).unwrap_or_default(),
             updated_at: r.updated_at,
             labels: r.labels.into_iter().map(|l| l.name).collect(),
             url: r.url,
@@ -945,8 +1029,18 @@ pub fn parse_pr_graphql(raw: &[u8]) -> Result<Option<PrSnapshot>> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|t| t.get("isResolved").and_then(Value::as_bool) != Some(true))
+        .filter(|t| {
+            t.get("isResolved").and_then(Value::as_bool) != Some(true)
+                && t.get("isOutdated").and_then(Value::as_bool) != Some(true)
+        })
         .count();
+
+    let head_repo = pr
+        .pointer("/headRepository/nameWithOwner")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
 
     let last_review_at = pr
         .pointer("/reviews/nodes/0")
@@ -977,6 +1071,7 @@ pub fn parse_pr_graphql(raw: &[u8]) -> Result<Option<PrSnapshot>> {
         head_branch: s("headRefName"),
         base_branch: s("baseRefName"),
         head_sha,
+        head_repo,
         mergeable: s("mergeable"),
         merge_state_status: s("mergeStateStatus"),
         updated_at: s("updatedAt"),
@@ -1013,35 +1108,48 @@ impl Hub<'_> {
             return Ok(());
         }
         let now = self.env.act.now();
-        if let Some(bo) = load_backoff(self.db) {
-            if crate::rfc3339::parse(&bo.until).is_some_and(|until| until > now) {
-                tracing::debug!(until = %bo.until, streak = bo.streak, "hub pr_watch: backing off after rate limit");
-                return Ok(());
-            }
-        }
-
         let mut fetched_statuses: Option<Statuses> = None;
-        let mut rate_limited = false;
+        let mut ran_buckets: HashSet<String> = HashSet::new();
+        let mut rate_limited_buckets: HashSet<String> = HashSet::new();
 
         for repo in &repos {
             let slug = repo.github.trim();
             if slug.is_empty() {
                 continue;
             }
+            let bucket = backoff_bucket(self.cfg, slug);
+            if rate_limited_buckets.contains(&bucket) {
+                continue;
+            }
+            if let Some(bo) = load_backoff_for(self.db, &bucket) {
+                if crate::rfc3339::parse(&bo.until).is_some_and(|until| until > now) {
+                    tracing::debug!(
+                        repo = %slug,
+                        bucket = %bucket,
+                        until = %bo.until,
+                        streak = bo.streak,
+                        "hub pr_watch: backing off after rate limit"
+                    );
+                    continue;
+                }
+            }
+            ran_buckets.insert(bucket.clone());
+
             let open_prs = match self.env.gh.list_open_prs(slug) {
                 Ok(list) => list,
                 Err(e) => {
-                    if self.maybe_backoff(&e, now) {
-                        rate_limited = true;
-                        break;
+                    if self.maybe_backoff(&bucket, &e, now) {
+                        rate_limited_buckets.insert(bucket);
+                    } else {
+                        tracing::warn!(repo = %slug, "hub pr_watch: list open PRs failed: {e:#}");
                     }
-                    tracing::warn!(repo = %slug, "hub pr_watch: list open PRs failed: {e:#}");
                     continue;
                 }
             };
 
             let mut seen_pr_nums: HashSet<i64> = HashSet::new();
             let mut repo_complete = true;
+            let mut repo_rate_limited = false;
 
             for item in &open_prs {
                 let pr = match self.env.gh.view_pr_watch(slug, item.number) {
@@ -1051,8 +1159,9 @@ impl Hub<'_> {
                         continue;
                     }
                     Err(e) => {
-                        if self.maybe_backoff(&e, now) {
-                            rate_limited = true;
+                        if self.maybe_backoff(&bucket, &e, now) {
+                            rate_limited_buckets.insert(bucket.clone());
+                            repo_rate_limited = true;
                             repo_complete = false;
                             break;
                         }
@@ -1072,8 +1181,8 @@ impl Hub<'_> {
                 )?;
             }
 
-            if rate_limited {
-                break;
+            if repo_rate_limited {
+                continue;
             }
 
             if repo_complete {
@@ -1091,8 +1200,9 @@ impl Hub<'_> {
                             }
                             Ok(GhState::Open) => {}
                             Err(e) => {
-                                if self.maybe_backoff(&e, now) {
-                                    rate_limited = true;
+                                if self.maybe_backoff(&bucket, &e, now) {
+                                    rate_limited_buckets.insert(bucket.clone());
+                                    repo_rate_limited = true;
                                     break;
                                 }
                             }
@@ -1100,23 +1210,23 @@ impl Hub<'_> {
                     }
                 }
             }
-            if rate_limited {
-                break;
+            if repo_rate_limited {
+                continue;
             }
 
             // Quiet ping check for open labelled issues (not PRs) when quiet_after > 0.
             if !self.cfg.hub.pr_watch_quiet_after.is_zero() {
                 match self.env.gh.list_open_issues_for_quiet(slug) {
                     Ok(issues) => {
-                        if self.handle_quiet_issues(slug, &issues, now)? {
-                            rate_limited = true;
-                            break;
+                        if self.handle_quiet_issues(slug, &bucket, &issues, now)? {
+                            rate_limited_buckets.insert(bucket);
+                            continue;
                         }
                     }
                     Err(e) => {
-                        if self.maybe_backoff(&e, now) {
-                            rate_limited = true;
-                            break;
+                        if self.maybe_backoff(&bucket, &e, now) {
+                            rate_limited_buckets.insert(bucket);
+                            continue;
                         }
                         tracing::warn!(repo = %slug, "hub pr_watch: list open issues failed: {e:#}");
                     }
@@ -1124,18 +1234,20 @@ impl Hub<'_> {
             }
         }
 
-        if !rate_limited {
-            clear_backoff(self.db);
+        for bucket in ran_buckets {
+            if !rate_limited_buckets.contains(&bucket) {
+                clear_backoff_for(self.db, &bucket);
+            }
         }
         Ok(())
     }
 
-    fn maybe_backoff(&self, err: &anyhow::Error, now: Timestamp) -> bool {
+    fn maybe_backoff(&self, bucket: &str, err: &anyhow::Error, now: Timestamp) -> bool {
         let msg = format!("{err:#}");
         if !is_rate_limit_error(&msg) {
             return false;
         }
-        let streak = load_backoff(self.db).map_or(1, |b| b.streak.saturating_add(1));
+        let streak = load_backoff_for(self.db, bucket).map_or(1, |b| b.streak.saturating_add(1));
         let delay = backoff_duration(self.cfg.hub.pr_watch_interval, streak);
         let until = now + jiff::SignedDuration::from_secs(delay.as_secs() as i64);
         let state = BackoffState {
@@ -1144,11 +1256,12 @@ impl Hub<'_> {
             last_error: msg.chars().take(200).collect(),
         };
         tracing::warn!(
+            bucket = %bucket,
             streak,
             until = %state.until,
             "hub pr_watch: GitHub rate limit hit; backing off"
         );
-        save_backoff(self.db, &state);
+        save_backoff_for(self.db, bucket, &state);
         true
     }
 
@@ -1232,6 +1345,15 @@ impl Hub<'_> {
                 rec.next_action = "skipped (cycle open)".into();
             } else if fix_still_running {
                 rec.next_action = format!("fix running ({})", rec.active_task_key);
+            } else if !is_same_repo_pr(slug, &pr.head_repo) {
+                if !rec.sent_back {
+                    self.notify_fork_pr(&mut rec, &pr.head_repo);
+                    acted_now = true;
+                } else if rec.sent_back_to.is_empty() {
+                    rec.next_action = "skipped (fork PR)".into();
+                } else {
+                    rec.next_action = format!("skipped (fork PR; notified {})", rec.sent_back_to);
+                }
             } else if rec.sent_back {
                 let who = if rec.sent_back_to.is_empty() {
                     "owner"
@@ -1246,8 +1368,15 @@ impl Hub<'_> {
                 let dkey = dedupe_key(slug, pr.number, &pr.head_sha, kind);
                 if rec.seen_keys.contains(&dkey) {
                     rec.next_action = "already tried on this head".into();
-                } else if pr.head_branch.trim().is_empty() {
-                    rec.next_action = "missing head branch".into();
+                } else if pr.head_branch.trim().is_empty()
+                    || pr
+                        .head_branch
+                        .trim()
+                        .eq_ignore_ascii_case(pr.base_branch.trim())
+                {
+                    rec.next_action = "missing or invalid head branch".into();
+                } else if pr.head_sha.trim().is_empty() {
+                    rec.next_action = "missing head SHA".into();
                 } else if intake_paused {
                     rec.next_action = "waiting (intake paused)".into();
                 } else {
@@ -1277,6 +1406,7 @@ impl Hub<'_> {
                                 title,
                                 body: prompt,
                                 branch: pr.head_branch.clone(),
+                                expected_head: Some(pr.head_sha.clone()),
                                 pr: Some(pr.number as u64),
                                 labels: self.cfg.hub.coding_class_label.clone(),
                                 idempotency_key: format!("pr-watch:{dkey}"),
@@ -1359,6 +1489,55 @@ impl Hub<'_> {
         }
 
         save_record(self.db, &rec)
+    }
+
+    fn notify_fork_pr(&self, rec: &mut PrWatchRecord, head_repo: &str) {
+        let Some(owner) = owner_for_repo(self.cfg, &rec.repo) else {
+            tracing::info!(
+                repo = %rec.repo,
+                pr = rec.number,
+                head_repo = %head_repo,
+                "hub pr_watch: skipped fork PR (no [[repo]] owner or notify_agent configured)"
+            );
+            rec.sent_back = true;
+            rec.next_action = "skipped (fork PR; no owner configured)".into();
+            return;
+        };
+        let msg = format_fork_pr_skipped(rec, head_repo, &owner);
+        let id = format!("pr_watch_fork:{}#{}", rec.repo, rec.number);
+        match self.env.act.notify_owner(&id, &owner, &msg, true) {
+            Ok(()) => {
+                rec.sent_back = true;
+                rec.sent_back_to = owner.clone();
+                rec.next_action = format!("skipped (fork PR; notified {owner})");
+                let _ = self.db.hub_record_event(
+                    &rec.repo,
+                    rec.number,
+                    "",
+                    "pr_watch_fork_skipped",
+                    &format!(
+                        "fork PR from {} -> notified {owner}",
+                        sanitize_field(head_repo)
+                    ),
+                );
+                tracing::info!(
+                    repo = %rec.repo,
+                    pr = rec.number,
+                    head_repo = %head_repo,
+                    owner = %owner,
+                    "hub pr_watch: skipped fork PR and notified repo owner"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    repo = %rec.repo,
+                    pr = rec.number,
+                    owner = %owner,
+                    "hub pr_watch: failed to notify owner of fork PR: {e:#}"
+                );
+                rec.next_action = format!("skipped (fork PR; notify pending: {e})");
+            }
+        }
     }
 
     fn send_pr_back(&self, rec: &mut PrWatchRecord, max_tries: u32) {
@@ -1470,6 +1649,7 @@ impl Hub<'_> {
     fn handle_quiet_issues(
         &self,
         slug: &str,
+        bucket: &str,
         issues: &[OpenIssueSnapshot],
         now: Timestamp,
     ) -> Result<bool> {
@@ -1569,7 +1749,7 @@ impl Hub<'_> {
                         }
                         Ok(GhState::Open) => {}
                         Err(e) => {
-                            if self.maybe_backoff(&e, now) {
+                            if self.maybe_backoff(bucket, &e, now) {
                                 return Ok(true);
                             }
                         }
@@ -1783,6 +1963,9 @@ pub fn plain_next_action(rec: &PrWatchRecord) -> String {
     if raw.starts_with("skipped (cycle open)") {
         return "Waiting for open cycle to finish".into();
     }
+    if raw.starts_with("skipped (fork PR") {
+        return "Skipped (fork pull request)".into();
+    }
     if raw.starts_with("sent back to ") {
         let who = raw.trim_start_matches("sent back to ");
         return format!("Sent back to {who}");
@@ -1828,9 +2011,11 @@ pub fn dashboard_view(
         return None;
     }
     let max_tries = cfg.hub.pr_watch_max_tries;
-    let backoff_until = load_backoff(db)
-        .and_then(|b| crate::rfc3339::parse(&b.until))
+    let backoff_until = load_all_backoffs(db)
+        .into_iter()
+        .filter_map(|(_, b)| crate::rfc3339::parse(&b.until))
         .filter(|t| *t > now)
+        .max()
         .map(fmt_time);
     let rows: Vec<Value> = records
         .iter()

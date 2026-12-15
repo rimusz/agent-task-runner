@@ -1388,7 +1388,8 @@ fn push_branch(shared: &Shared, task: &Task) -> Result<()> {
         anyhow::bail!("branch output needs a git worktree");
     }
     commit_for_delivery(shared, task, wt);
-    push_head(task, wt)
+    let target = crate::target_branch::get(&shared.db, &task.key);
+    push_head(task, wt, target.as_ref())
 }
 
 /// The line of `git push` stderr that says why: the rejected ref, else a
@@ -1408,10 +1409,25 @@ fn push_error(stderr: &[u8]) -> String {
 }
 
 /// `git push -u origin HEAD`. `Err` says why origin was not updated.
-fn push_head(task: &Task, wt: &Path) -> Result<()> {
+/// When `target` carries `expected_head` (#511), verifies both that the
+/// worktree is on `target.branch` and that `origin/<target.branch>` is still
+/// at `expected_head` before running a strictly non-force push.
+fn push_head(task: &Task, wt: &Path, target: Option<&crate::target_branch::Target>) -> Result<()> {
     if nothing_to_push(wt) {
         tracing::info!(task = %task.key, "nothing to push");
         return Ok(());
+    }
+    if let Some(t) = target.filter(|t| !t.expected_head.is_empty()) {
+        let cur = git_out(wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if cur != t.branch {
+            anyhow::bail!(
+                "refusing push: worktree HEAD is on `{cur}`, expected branch `{}`",
+                t.branch
+            );
+        }
+        crate::target_branch::verify_remote_tip(wt, &t.branch, Some(&t.expected_head))?;
     }
     let out = crate::util::git_capture()
         .args(["push", "-u", "origin", "HEAD"])
@@ -1452,7 +1468,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
     if let Some(t) = target.as_ref() {
         // The push is the update of the pull request: without it nothing is
         // recorded, and `delivery_gap` still sees the unpushed commits.
-        push_head(task, wt)?;
+        push_head(task, wt, target.as_ref())?;
         let pr = crate::target_branch::open_pr(
             &cfg,
             &shared.config_path,
@@ -1481,7 +1497,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
     if commits_ahead(wt, &base) == 0 {
         anyhow::bail!("no commits past {base}; nothing to open a PR for");
     }
-    let _ = push_head(task, wt);
+    let _ = push_head(task, wt, None);
     let title = pr_title(task);
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let diffstat = git_out(wt, &["diff", "--stat", &format!("{base}...HEAD")]).unwrap_or_default();
@@ -2459,6 +2475,76 @@ cli = "/bin/true"
         // No worktree: error, not a panic.
         let t = Task::default();
         assert!(push_branch(&e.shared, &t).is_err());
+    }
+
+    #[test]
+    fn branch_output_refuses_push_when_origin_differs_from_expected_head() {
+        let e = env();
+        let remote = e.dir.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare", &remote.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["remote", "add", "origin", &remote.display().to_string()])
+            .current_dir(&e.repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["push", "-q", "-u", "origin", "main"])
+            .current_dir(&e.repo)
+            .status()
+            .unwrap()
+            .success());
+        let orig_tip = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&e.repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Make a local edit in the worktree to deliver.
+        std::fs::write(e.repo.join("README.md"), "local-fix\n").unwrap();
+        task(&e, "o-exp", "branch", "", "cli", "x");
+        // Set an expected_head that does NOT match origin/main -> push must be refused.
+        crate::target_branch::set(
+            &e.shared.db,
+            "o-exp",
+            &crate::target_branch::Target {
+                branch: "main".into(),
+                base: String::new(),
+                expected_head: "0000000000000000000000000000000000000000".into(),
+            },
+        )
+        .unwrap();
+        let t = e.shared.db.get_task("o-exp").unwrap().unwrap();
+        let err = push_branch(&e.shared, &t).unwrap_err().to_string();
+        assert!(err.contains("expected"), "{err}");
+        // Verify remote main was NOT updated.
+        let remote_tip = crate::target_branch::remote_tip(&e.repo, "main").unwrap();
+        assert_eq!(remote_tip, orig_tip);
+
+        // Now set expected_head to actual origin/main -> push succeeds.
+        crate::target_branch::set(
+            &e.shared.db,
+            "o-exp",
+            &crate::target_branch::Target {
+                branch: "main".into(),
+                base: String::new(),
+                expected_head: orig_tip.clone(),
+            },
+        )
+        .unwrap();
+        push_branch(&e.shared, &t).unwrap();
+        let new_tip = crate::target_branch::remote_tip(&e.repo, "main").unwrap();
+        assert_ne!(new_tip, orig_tip);
     }
 
     #[test]

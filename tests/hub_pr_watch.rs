@@ -213,7 +213,7 @@ async fn forced_conflict_pr_is_fixed_by_one_same_branch_task_with_no_bot_turn() 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let gh = FakeGh::install(root);
-    let (tincan_bin, _tincan_log) = install_fake_tincan(root);
+    let (tincan_bin, tincan_log) = install_fake_tincan(root);
     let claude_bin = install_conflict_resolver_cli(root);
     let key_file = root.join("hub.key");
     std::fs::write(&key_file, "test-shared-hub-key-0123456789\n").unwrap();
@@ -331,7 +331,7 @@ status_url = "http://{addr}/status"
     let hub_cfg = atr::load_config(&hub_cfg_path).unwrap();
     let hub = Shared::from_config(hub_cfg_path, hub_cfg).unwrap();
 
-    // Seed PR #12 with real forced conflict in fake-gh-hub.sh.
+    // Seed same-repo PR #12 with real forced conflict in fake-gh-hub.sh.
     gh.run(&["seed", REPO, "12", "atr:code", "Conflicting PR"]);
     gh.run(&["head", REPO, "12", &pr_tip]);
     gh.run(&["pr-meta", REPO, "12", "branch", branch]);
@@ -339,9 +339,46 @@ status_url = "http://{addr}/status"
     gh.run(&["pr-meta", REPO, "12", "mergeable", "CONFLICTING"]);
     gh.run(&["pr-meta", REPO, "12", "merge_state", "DIRTY"]);
 
+    // Also seed a conflicting FORK PR #13 whose head branch is `main` at a
+    // different SHA than upstream `main`. It must NEVER queue a task and must
+    // NEVER touch upstream `main`, while notifying the repo owner once.
+    gh.run(&["seed", REPO, "13", "atr:code", "Fork PR on main"]);
+    gh.run(&[
+        "head",
+        REPO,
+        "13",
+        "9999999999999999999999999999999999999999",
+    ]);
+    gh.run(&["pr-meta", REPO, "13", "branch", "main"]);
+    gh.run(&["pr-meta", REPO, "13", "base", "main"]);
+    gh.run(&["pr-meta", REPO, "13", "head_repo", "fork-owner/app-repo"]);
+    gh.run(&["pr-meta", REPO, "13", "mergeable", "CONFLICTING"]);
+    gh.run(&["pr-meta", REPO, "13", "merge_state", "DIRTY"]);
+
     let memos = (placement::Memo::default(), router::Memo::default());
     // Tick 1: hub detects conflict and queues ONE same-branch fix task to worker with NO bot turn.
     run_pr_watch_tick(&hub, &memos, &gh).await;
+
+    // Fork PR #13 must NOT have queued any task and must have notified owner once.
+    assert!(
+        worker
+            .db
+            .get_task("app-repo-pr-13-fix-1")
+            .unwrap()
+            .is_none(),
+        "fork PR named main must never queue a fix task"
+    );
+    let fork_rec = pr_watch::load_record(&hub.db, REPO, 13).unwrap();
+    assert_eq!(fork_rec.tries_used, 0);
+    assert!(fork_rec.sent_back);
+    assert!(
+        fork_rec.next_action.contains("fork PR"),
+        "{}",
+        fork_rec.next_action
+    );
+    let fork_tincan = std::fs::read_to_string(&tincan_log).expect("tincan fork notice");
+    assert!(fork_tincan.contains("#13"), "{fork_tincan}");
+    assert!(fork_tincan.contains("fork-owner/app-repo"), "{fork_tincan}");
 
     let key = "app-repo-pr-12-fix-1";
     let rec_now = pr_watch::load_record(&hub.db, REPO, 12);
@@ -354,6 +391,7 @@ status_url = "http://{addr}/status"
     assert_eq!(queued.output_kind, "branch");
     let target = atr::target_branch::get(&worker.db, key).expect("target_branch must be stored");
     assert_eq!(target.branch, branch);
+    assert_eq!(target.expected_head, pr_tip);
 
     // Wait for worker scheduler to resolve the conflict and push back to origin.
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -372,7 +410,13 @@ status_url = "http://{addr}/status"
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Verify origin's PR branch now has a non-force-push merge commit with BOTH parents!
+    // Verify origin's PR branch now has a non-force-push merge commit with BOTH parents,
+    // and upstream `main` was NEVER modified by the fork PR!
+    assert_eq!(
+        git(&origin, &["rev-parse", "refs/heads/main"]),
+        main_tip,
+        "upstream main must remain untouched"
+    );
     let new_tip = git(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
     assert_ne!(new_tip, pr_tip, "PR branch must have advanced on origin");
     let parents = git(&origin, &["rev-list", "--parents", "-n", "1", &new_tip]);
@@ -422,7 +466,7 @@ async fn red_check_cap_sends_back_via_tincan_and_off_makes_zero_gh_calls() {
     std::fs::write(&prompt_file, "system\n").unwrap();
 
     let branch = "feat/red";
-    let (_origin, worker_repo, _main_tip, pr_tip) = setup_forced_conflict_repo(root, branch);
+    let (origin, worker_repo, _main_tip, pr_tip) = setup_forced_conflict_repo(root, branch);
 
     // Worker node (HTTP only; no scheduler so tasks stay deterministically inspected).
     let worker_dir = root.join("worker");
@@ -573,10 +617,11 @@ status_url = "http://{addr}/status"
         .unwrap()
         .is_none());
 
-    // Rate-limit on -> tick backs off, and the following tick makes zero gh calls.
+    // Rate-limit on -> tick backs off (per owner/token), and the following tick makes zero gh calls.
+    let bucket = pr_watch::backoff_bucket(&hub_off.config.read().unwrap(), REPO);
     gh.run(&["rate-limit", "on"]);
     run_pr_watch_tick(&hub_off, &memos, &gh).await;
-    assert!(pr_watch::load_backoff(&hub_off.db).is_some());
+    assert!(pr_watch::load_backoff_for(&hub_off.db, &bucket).is_some());
     gh.clear_log();
     run_pr_watch_tick(&hub_off, &memos, &gh).await;
     assert!(
@@ -585,15 +630,21 @@ status_url = "http://{addr}/status"
         gh.gh_log()
     );
 
-    // Clear rate limit & backoff, move head to sha2 (still red) -> queues try 2.
+    // Clear rate limit & backoff, advance origin/feat/red to a real second commit -> queues try 2.
     gh.run(&["rate-limit", "off"]);
-    hub_off.db.meta_delete(pr_watch::META_BACKOFF).unwrap();
-    gh.run(&[
-        "head",
-        REPO,
-        "20",
-        "2222222222222222222222222222222222222222",
-    ]);
+    hub_off
+        .db
+        .meta_delete(&pr_watch::backoff_meta_key(&bucket))
+        .unwrap();
+    let seed = root.join("seed");
+    git(&seed, &["checkout", "-q", branch]);
+    std::fs::write(seed.join("retry.txt"), "try-2\n").unwrap();
+    git(&seed, &["add", "retry.txt"]);
+    git(&seed, &["commit", "-q", "-m", "second attempt"]);
+    let pr_tip2 = git(&seed, &["rev-parse", "HEAD"]);
+    let origin_str = origin.to_string_lossy().to_string();
+    git(&seed, &["push", "-q", &origin_str, branch]);
+    gh.run(&["head", REPO, "20", &pr_tip2]);
     run_pr_watch_tick(&hub_off, &memos, &gh).await;
     assert!(worker
         .db

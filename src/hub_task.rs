@@ -35,6 +35,10 @@ pub struct WorkerTaskRequest {
     pub body: String,
     /// Existing branch on `origin` to commit and push to (no rebase/force-push).
     pub branch: String,
+    /// Expected commit SHA on `origin/<branch>` (#511): worker refuses create,
+    /// fetch, and push unless `origin/<branch>` points to this commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<String>,
     /// Pull request number for context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
@@ -71,6 +75,7 @@ fn to_create_in(req: &WorkerTaskRequest) -> crate::intake::CreateIn {
         pr: req.pr,
         labels: req.labels.clone(),
         branch: Some(req.branch.clone()),
+        expected_head: req.expected_head.clone(),
         idempotency_key: Some(req.idempotency_key.clone()),
         ..crate::intake::CreateIn::default()
     }
@@ -265,6 +270,7 @@ github = "example/app-repo"
             title: "Fix PR #1".into(),
             body: "Fix conflict".into(),
             branch: "feat/fix".into(),
+            expected_head: Some("deadbeef0123456789abcdef0123456789abcdef".into()),
             pr: Some(1),
             labels: String::new(),
             idempotency_key: "pr-watch:example/app-repo#1:abc:conflict".into(),
@@ -329,6 +335,7 @@ github = "example/app-repo"
             title: "t".into(),
             body: "b".into(),
             branch: String::new(),
+            expected_head: None,
             pr: None,
             labels: String::new(),
             idempotency_key: "k".into(),
