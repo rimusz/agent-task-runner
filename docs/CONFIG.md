@@ -319,11 +319,14 @@ used (streaming input drops it). Resume is `--conversation <id>` from
 `conversation_id`. `--model` takes an `agy models` slug. Token usage is the
 sum of the finished `step_update` usages (one per model call); `input_tokens`
 already leave out `cache_read_tokens`. The terminal `result.usage` is the
-running total of the whole conversation and is not stored (#524). With
-`--output-format json` in `args` there are no steps, and a resumed run
-records that conversation total. agy has no system-prompt slot, so the stable
-prefix stays in the prompt and `system_prompt_flag` is ignored.
-There is no dollar cost. Plan quota is unknown (`/usage` is interactive).
+running total of the whole conversation and is not stored (#524). A run
+with no finished step (`--output-format json` in `args`, an older CLI, or a
+failure before the first model call) stores that total only when the
+conversation has one turn (`num_turns` 1); on a resumed conversation its
+tokens are not known, so it gets no usage row and counts as `unknown`, out of
+every hit rate. agy has no system-prompt slot, so the stable prefix stays in
+the prompt and `system_prompt_flag` is ignored. There is no dollar cost.
+Plan quota comes from `agy usage --json` ([Plan usage](#plan-usage-read-only)).
 Sign in by running `agy` (SSH prints a Google URL). Doctor does not start
 that flow. When a run ends on a Gemini (or later family) quota limit, atr
 cools only that model and retries the same task on the next

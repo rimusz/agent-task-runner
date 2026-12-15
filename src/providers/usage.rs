@@ -206,6 +206,58 @@ pub fn extract_usage(kind: &str, value: &Value) -> UsageNumbers {
     }
 }
 
+/// A raw agy event that is one step (a model call), not the terminal result.
+fn is_agy_step(v: &Value) -> bool {
+    v.get("step_type").is_some() || v.get("step_index").is_some()
+}
+
+/// What to store for one agy run (#524), from the runner's summed usage and
+/// the raw usage events, as (numbers, raw record). The record's `usage` is the
+/// stored numbers, so re-reading it with `extract_usage("agy", ..)` gives the
+/// same columns.
+///
+/// - Finished steps were seen: their sum is the run.
+/// - No step, only the final result (an older CLI, a run that failed before
+///   its first finished step, or `--output-format json`): its usage is the
+///   conversation's running total, which is this run only when the
+///   conversation has one turn (`num_turns` 1 or absent).
+/// - Otherwise `None`: the run's tokens are not known. It gets no usage row,
+///   so it is `unknown` for the cache classifier and left out of hit rates
+///   instead of counting as a measured run with zero tokens.
+pub fn agy_run_usage(summed: &UsageNumbers, usage_raw: &[Value]) -> Option<(UsageNumbers, Value)> {
+    let steps = usage_raw.iter().any(is_agy_step);
+    let terminal = usage_raw
+        .iter()
+        .rev()
+        .find(|v| !is_agy_step(v) && v.get("usage").is_some_and(|u| u.is_object()));
+    if steps || terminal.is_none() {
+        if !steps && *summed == UsageNumbers::default() {
+            return None;
+        }
+        let mut record = serde_json::json!({
+            "source": "agy steps",
+            "usage": {
+                "input_tokens": summed.input,
+                "output_tokens": summed.output,
+                "cache_read_tokens": summed.cache_read,
+            },
+        });
+        if let Some(t) = terminal {
+            record["result"] = t.clone();
+        }
+        return Some((summed.clone(), record));
+    }
+    let terminal = terminal?;
+    let turns = terminal
+        .get("num_turns")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    if turns > 1 {
+        return None;
+    }
+    Some((extract_usage("agy", terminal), terminal.clone()))
+}
+
 /// Cache-hit ratio. `input` is uncached for every kind (Codex is normalized
 /// at extract; agy reports it uncached, so agy hit = cache_read / (input +
 /// cache_read) with no cache_write). Claude-style: cache_read / (input +

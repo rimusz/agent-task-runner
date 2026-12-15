@@ -73,7 +73,7 @@ fn record_run_usage_agy_stores_the_summed_steps_not_the_conversation_total() {
             cost_usd: None,
         },
         usage_raw: vec![
-            serde_json::json!({"state":"DONE","usage":{"input_tokens":2290,"output_tokens":22,"cache_read_tokens":19895}}),
+            serde_json::json!({"step_index":4,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2290,"output_tokens":22,"cache_read_tokens":19895}}),
             serde_json::json!({"status":"SUCCESS","num_turns":2,"usage":{"input_tokens":24242,"output_tokens":45,"cache_read_tokens":19895}}),
         ],
         snippet: String::new(),
@@ -92,6 +92,60 @@ fn record_run_usage_agy_stores_the_summed_steps_not_the_conversation_total() {
         (2290, 22, 19895)
     );
     assert_eq!(rows[0].cost_kind.as_deref(), Some("plan"));
+    // The stored raw reads back as the same columns, not the conversation
+    // total (a repair that re-derives columns from raw_json must agree).
+    let back = extract_usage("agy", raw.as_ref().unwrap());
+    assert_eq!(
+        (back.input, back.output, back.cache_read),
+        (2290, 22, 19895)
+    );
+}
+
+/// Review note on #524: a stream-json agy run with no finished step must not
+/// be stored as a measured run with zero tokens.
+#[test]
+fn record_run_usage_agy_without_steps_uses_a_one_turn_total_or_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-z", "/repo", None).unwrap();
+    let agy = stub_provider("agy", "--conversation");
+    let run_with = |raw: serde_json::Value| runner::RunResult {
+        outcome: "success".into(),
+        exit_code: Some(0),
+        session_id: Some("s".into()),
+        // What the runner sums when only the result arrived: nothing.
+        usage: crate::providers::UsageNumbers::default(),
+        usage_raw: vec![raw],
+        snippet: String::new(),
+        classified: None,
+        stderr: String::new(),
+    };
+
+    // A resumed conversation: the total holds earlier runs too. Unknown.
+    let run = db.start_run("acme-z", "agy", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    let resumed = run_with(
+        serde_json::json!({"status":"SUCCESS","num_turns":2,"usage":{"input_tokens":24242,"output_tokens":45,"cache_read_tokens":19895}}),
+    );
+    assert!(record_run_usage(&db, run, Some(1), &agy, &resumed, true)
+        .unwrap()
+        .is_none());
+    assert!(db.list_usage_for_run(run).unwrap().is_empty());
+    // No usage row: the scheduler then classifies the run with
+    // `reports_cache = false`, i.e. `unknown`, out of every hit rate.
+
+    // A one-turn conversation: the total is this run.
+    let run = db.start_run("acme-z", "agy", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    let first = run_with(
+        serde_json::json!({"status":"SUCCESS","num_turns":1,"usage":{"input_tokens":21952,"output_tokens":23,"cache_read_tokens":0}}),
+    );
+    let (u, _) = record_run_usage(&db, run, Some(1), &agy, &first, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!((u.input, u.output, u.cache_read), (21952, 23, 0));
+    let rows = db.list_usage_for_run(run).unwrap();
+    assert_eq!((rows[0].input, rows[0].output), (21952, 23));
 }
 
 #[test]

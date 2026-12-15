@@ -466,6 +466,54 @@ fn agy_multi_step_run_adds_every_finished_step_once() {
     assert!((0.4..0.6).contains(&h), "{h}");
 }
 
+/// The runner's view of a run: summed usage and every usage event's raw.
+fn agy_run_from(text: &str) -> Option<(UsageNumbers, Value)> {
+    let mut summed = UsageNumbers::default();
+    let mut raws = Vec::new();
+    for ev in parse_blob("agy", text) {
+        if let ParsedEvent::Usage { usage, raw, .. } = ev {
+            summed.merge(&usage);
+            raws.push(raw);
+        }
+    }
+    agy_run_usage(&summed, &raws)
+}
+
+#[test]
+fn agy_run_usage_steps_first_then_a_one_turn_total_else_unknown() {
+    // Steps seen: their sum, and the record reads back as the same numbers.
+    let (u, record) = agy_run_from(AGY_RESUME).unwrap();
+    assert_eq!((u.input, u.output, u.cache_read), (2290, 22, 19895));
+    let back = extract_usage("agy", &record);
+    assert_eq!(
+        (back.input, back.output, back.cache_read),
+        (2290, 22, 19895)
+    );
+    assert_eq!(record["result"]["num_turns"], 2);
+    // `--output-format json`, one turn: the object is this run.
+    let (u, _) = agy_run_from(AGY_FIRST_JSON).unwrap();
+    assert_eq!((u.input, u.cache_read), (21952, 0));
+    // A stream with no finished step (only the result).
+    let no_steps: String = AGY_RESUME
+        .lines()
+        .filter(|l| !l.contains("\"usage\"") || l.contains("\"event\":\"result\""))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_eq!(sum_blob_usage("agy", &no_steps), UsageNumbers::default());
+    // ... on a resumed conversation (num_turns 2): unknown, not zeros.
+    assert!(agy_run_from(&no_steps).is_none());
+    // ... on a one-turn conversation: the result's total.
+    let one_turn = no_steps.replace("\"num_turns\":2", "\"num_turns\":1");
+    let (u, _) = agy_run_from(&one_turn).unwrap();
+    assert_eq!((u.input, u.output, u.cache_read), (24242, 45, 19895));
+    // A json-mode object of a resumed conversation: unknown as well.
+    let resumed_json = AGY_FIRST_JSON.replace("\"num_turns\":1", "\"num_turns\":3");
+    assert!(agy_run_from(&resumed_json).is_none());
+    // A step with usage but no `state` is not counted (its DONE may follow).
+    let no_state = r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","usage":{"input_tokens":5,"output_tokens":1,"cache_read_tokens":0}}}"#;
+    assert_eq!(parse_line("agy", no_state), Some(ParsedEvent::Heartbeat));
+}
+
 #[test]
 fn agy_has_no_system_prompt_slot_even_with_a_flag() {
     let mut p = stub("agy");

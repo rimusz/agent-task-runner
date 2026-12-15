@@ -28,7 +28,7 @@ pub use parse::sum_blob_usage;
 pub use parse::{parse_blob, parse_line, parse_value, session_id, supports_resume};
 use parse::{type_is, value_to_string};
 pub use usage::{
-    cache_hit_ratio, extract_usage, hit_ratio_from_sums, is_grok_usage_record,
+    agy_run_usage, cache_hit_ratio, extract_usage, hit_ratio_from_sums, is_grok_usage_record,
     parse_grok_usage_cli, GROK_TICKS_PER_USD,
 };
 pub use version::{

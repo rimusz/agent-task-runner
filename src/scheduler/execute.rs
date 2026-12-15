@@ -2671,16 +2671,28 @@ pub(super) fn record_run_usage(
     result: &runner::RunResult,
     is_resume: bool,
 ) -> Result<Option<(crate::providers::UsageNumbers, Option<serde_json::Value>)>> {
-    let (u, raw_val, raw) = if let Some(raw) = result.usage_raw.last() {
+    let (u, raw_val, raw) = if provider.kind == "agy" {
         // agy (#524): the last raw is the stream-json `result`, whose usage
         // is the whole conversation's running total. This run's tokens are
-        // the finished steps the runner added up into `result.usage`.
-        let u = if provider.kind == "agy" {
-            result.usage.clone()
-        } else {
-            extract_usage(&provider.kind, raw)
+        // the finished steps the runner added up into `result.usage`; with
+        // no step, the total only when the conversation is this run.
+        let Some((u, record)) = crate::providers::agy_run_usage(&result.usage, &result.usage_raw)
+        else {
+            tracing::info!(
+                run_id,
+                provider = %provider.name,
+                "agy run has no step usage and a multi-turn conversation total; usage unknown"
+            );
+            return Ok(None);
         };
-        (u, Some(raw.clone()), raw.to_string())
+        let raw = record.to_string();
+        (u, Some(record), raw)
+    } else if let Some(raw) = result.usage_raw.last() {
+        (
+            extract_usage(&provider.kind, raw),
+            Some(raw.clone()),
+            raw.to_string(),
+        )
     } else if result.usage.input
         + result.usage.output
         + result.usage.cache_read

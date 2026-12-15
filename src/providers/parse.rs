@@ -168,11 +168,12 @@ pub(super) fn parse_agy_event(value: &Value) -> Option<ParsedEvent> {
     }
 }
 
-/// Usage of one finished agy step (a model call). An `ACTIVE` step is still
-/// streaming and never counted, so a step is added once.
+/// Usage of one finished agy step (a model call). Only an explicit `DONE`
+/// counts: an `ACTIVE` step (or one with no `state`) may be followed by its
+/// `DONE` update, so a step is added once.
 pub(super) fn agy_step_usage(step: &Value) -> Option<ParsedEvent> {
     step.get("usage").filter(|u| u.is_object())?;
-    let state = step.get("state").and_then(|v| v.as_str()).unwrap_or("DONE");
+    let state = step.get("state").and_then(|v| v.as_str())?;
     if !state.eq_ignore_ascii_case("DONE") {
         return None;
     }
