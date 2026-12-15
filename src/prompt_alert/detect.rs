@@ -205,6 +205,7 @@ fn matches_with_window_fallback(
 }
 
 /// Parse `ps -axo pid=,comm=` output into [`ProcessInfo`] rows.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_ps_output(output: &str) -> Vec<ProcessInfo> {
     let mut out = Vec::new();
     for line in output.lines() {
