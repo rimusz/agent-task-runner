@@ -20,9 +20,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) use alert::post_alert_once_timeout;
 pub use alert::{
-    allows_event, deliver_task_reply, maybe_daily, notify_alert, notify_event, post_alert_sync,
-    send_unfiltered_alert, should_deliver,
+    allows_event, deliver_task_reply, maybe_daily, notify_alert, notify_event, post_alert_once,
+    post_alert_sync, send_unfiltered_alert, should_deliver,
 };
 pub use health::status_json as health_status_json;
 

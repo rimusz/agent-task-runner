@@ -247,7 +247,11 @@ fn a_down_or_older_worker_stops_only_its_own_commands() {
     );
 
     // m2 is back, on an older atr without the hub's chat route.
-    let old = serve(axum::Router::new());
+    // Drain the POST body before replying 404 so macOS does not RST ureq mid-read.
+    let old = serve(
+        axum::Router::new()
+            .fallback(|_body: axum::body::Bytes| async { axum::http::StatusCode::NOT_FOUND }),
+    );
     m.hub.config.write().unwrap().workers[1].status_url = format!("{old}/status");
     let out = say(&m.hub, &tg_msg("/watch off")).remove(0).text;
     assert!(

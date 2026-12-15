@@ -624,6 +624,11 @@ function machineRank(w) {
 function orderMachines(list) {
   return (list || []).map((w, i) => [machineRank(w), i, w]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]);
 }
+// Heading count for the Machines box: every card shown (includes the hub host
+// card when the hub runs on its own host; a shared hub+worker host is one card).
+function machinesCount(list) {
+  return (list || []).length;
+}
 // The open names after a click on `name`, sorted so the saved list is stable.
 function toggled(open, name) {
   const s = new Set(open || []);
@@ -1319,9 +1324,9 @@ function paint(d) {
   const provNames = ((d.usage || {}).providers || []).map(p => p.name)
     .concat(((d.history || {}).providers || []).map(p => p.name));
   if (provNames.length) openProviders = keepKnown(openProviders, provNames, "atr-hub-open-providers");
-  // The count only: how many are up is in the headline already.
-  // The hub-only card is not a worker: the count is the machines the headline counts.
-  const machineCount = workers.filter(w => !w.hub_only).length;
+  // Match the cards shown in the Machines box (including the hub host card
+  // when the hub runs on its own host; a shared host is one card).
+  const machineCount = machinesCount(workers);
   $("machines-count").textContent = machineCount ? String(machineCount) : "";
   keepFocus(() => setHtml($("machines"), workers.map(machine).join("") ||
     '<section class="card empty-card">No machines yet. Add one with <code>atr worker add</code>.</section>'));

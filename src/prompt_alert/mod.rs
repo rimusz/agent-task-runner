@@ -363,7 +363,7 @@ impl WorkerController {
         if res.windows_unavailable {
             if !self.logged_windows_unavailable {
                 tracing::info!(
-                    "[prompt_alert] window list unavailable (outside GUI session?); falling back to process-based prompt detection"
+                    "[prompt_alert] window list unavailable (outside GUI session?); falling back to process/console checks (auth_prompt, loginwindow)"
                 );
                 self.logged_windows_unavailable = true;
             }

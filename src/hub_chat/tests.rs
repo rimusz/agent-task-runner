@@ -324,8 +324,12 @@ fn key_trouble_and_an_older_worker_change_nothing() {
         .command_token_file = Some(other);
     let out = say(&m.hub, &tg_msg("/retry app-1")).remove(0).text;
     assert!(out.contains("refused the key"), "{out}");
-    // An older worker has no /worker/chat.
-    let old = serve(axum::Router::new());
+    // An older worker has no /worker/chat. Drain the POST body before replying
+    // 404 so macOS does not RST ureq mid-read.
+    let old = serve(
+        axum::Router::new()
+            .fallback(|_body: axum::body::Bytes| async { axum::http::StatusCode::NOT_FOUND }),
+    );
     m.hub.config.write().unwrap().workers[0].status_url = format!("{old}/status");
     let out = say(&m.hub, &tg_msg("/retry app-1")).remove(0).text;
     assert!(out.contains("an older atr"), "{out}");

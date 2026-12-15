@@ -121,18 +121,18 @@ pub fn detect_prompts(source: &dyn DesktopSource) -> DetectResult {
         active.push(PromptKind::AuthPrompt);
     }
 
-    // 2. keychain_prompt: dedicated keychain helper process (confirmed by
-    //    visible window when the window list is available; falls back to
-    //    process presence when unavailable).
-    if matches_with_window_fallback(&pid_names, KEYCHAIN_PROMPT_PROCESSES, visible_pids.as_ref()) {
+    // 2. keychain_prompt: dedicated keychain helper process, confirmed by a
+    //    visible dialog window. When the window list is unavailable (NULL
+    //    outside a GUI session), do not count long-lived background processes
+    //    as open prompts.
+    if matches_with_visible_window(&pid_names, KEYCHAIN_PROMPT_PROCESSES, visible_pids.as_ref()) {
         active.push(PromptKind::KeychainPrompt);
     }
 
-    // 3. permission_prompt: UserNotificationCenter (confirmed by visible window
-    //    when window list is available, reducing false positives when the
-    //    process idles with no window; falls back to process presence when
-    //    window list is unavailable).
-    if matches_with_window_fallback(
+    // 3. permission_prompt: UserNotificationCenter confirmed by a visible
+    //    dialog window (reduces false positives when the process idles with no
+    //    window or when the window list is unavailable outside a GUI session).
+    if matches_with_visible_window(
         &pid_names,
         PERMISSION_PROMPT_PROCESSES,
         visible_pids.as_ref(),
@@ -141,9 +141,9 @@ pub fn detect_prompts(source: &dyn DesktopSource) -> DetectResult {
     }
 
     // 4. update_prompt: SoftwareUpdateNotificationManager / update UI processes
-    //    (confirmed by visible window when available; falls back to process
-    //    presence when unavailable).
-    if matches_with_window_fallback(&pid_names, UPDATE_PROMPT_PROCESSES, visible_pids.as_ref()) {
+    //    confirmed by a visible dialog window (not counted when the window
+    //    list is unavailable outside a GUI session).
+    if matches_with_visible_window(&pid_names, UPDATE_PROMPT_PROCESSES, visible_pids.as_ref()) {
         active.push(PromptKind::UpdatePrompt);
     }
 
@@ -185,23 +185,20 @@ fn any_process_matches(pid_names: &HashMap<u32, Vec<String>>, targets: &[&str]) 
         .any(|names| process_matches(names, targets))
 }
 
-fn matches_with_window_fallback(
+fn matches_with_visible_window(
     pid_names: &HashMap<u32, Vec<String>>,
     targets: &[&str],
     visible_pids: Option<&HashSet<u32>>,
 ) -> bool {
-    let matching_pids: Vec<u32> = pid_names
-        .iter()
-        .filter(|(_, names)| process_matches(names, targets))
-        .map(|(pid, _)| *pid)
-        .collect();
-    if matching_pids.is_empty() {
+    let Some(vis) = visible_pids else {
+        // Window list unavailable (e.g. CGWindowListCopyWindowInfo returned
+        // NULL outside a GUI session): do not count long-lived helper
+        // processes as open prompts.
         return false;
-    }
-    match visible_pids {
-        Some(vis) => matching_pids.iter().any(|pid| vis.contains(pid)),
-        None => true,
-    }
+    };
+    pid_names
+        .iter()
+        .any(|(pid, names)| process_matches(names, targets) && vis.contains(pid))
 }
 
 /// Parse `ps -axo pid=,comm=` output into [`ProcessInfo`] rows.

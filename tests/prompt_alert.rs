@@ -434,3 +434,551 @@ async fn hub_events_filter_blocks_human_prompt_and_login_health_when_excluded() 
         "filtered events must not reach Telegram"
     );
 }
+
+#[tokio::test]
+async fn hub_outbox_survives_telegram_outage_and_delivers_once_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+
+    // Fake Telegram returns 500 until flipped to 200; single-shot send does NOT
+    // sleep/retry in-call, so flush 1 retains the outbox row and flush 2 (after
+    // backoff) delivers once and removes it.
+    let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let outage = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let app = Router::new().route(
+        "/botTESTTOKEN/sendMessage",
+        post({
+            let sent = sent.clone();
+            let outage = outage.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let sent = sent.clone();
+                let outage = outage.clone();
+                async move {
+                    if outage.load(std::sync::atomic::Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({"ok": false, "description": "temporary"})),
+                        );
+                    }
+                    if let Some(t) = body.get("text").and_then(|v| v.as_str()) {
+                        sent.lock().unwrap().push(t.to_string());
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _tg_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let tg_base = format!("http://{addr}");
+
+    let hub = build_hub(&hub_dir, &tg_base, "events = []");
+    let t0 = atr::rfc3339::parse("2026-12-15T14:21:00Z").unwrap();
+    let p_auth = vec![atr::prompt_alert::PromptState {
+        kind: "auth_prompt".into(),
+        first_seen: "2026-12-15T14:21:00Z".into(),
+    }];
+    assert_eq!(
+        atr::prompt_alert::take_report(&hub.db, "host-a", Some(&p_auth), None, t0).unwrap(),
+        1
+    );
+
+    // Flush 1 during outage: 0 delivered, outbox row kept for retry.
+    let h = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t0, None);
+    })
+    .await
+    .unwrap();
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(
+        hub.db
+            .meta_with_prefix("prompt_alert_outbox:")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Telegram recovers; flush 2 after backoff delivers once and clears outbox.
+    outage.store(false, std::sync::atomic::Ordering::SeqCst);
+    let h = hub.clone();
+    let t1 = t0 + SignedDuration::from_mins(2);
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
+    })
+    .await
+    .unwrap();
+
+    let msgs = sent.lock().unwrap();
+    assert_eq!(msgs.len(), 1, "expected 1 delivered alert, got {msgs:?}");
+    assert!(msgs[0].contains("worker host-a is waiting on a human: auth_prompt"));
+    assert!(hub
+        .db
+        .meta_with_prefix("prompt_alert_outbox:")
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn hub_outbox_two_chats_persists_per_chat_progress_without_resending_first_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+
+    // Chat 111 always returns 200.
+    // Chat 222 returns 403 on alert 1 (permanent -> settle, no retry), and
+    // returns 500 then 200 on alert 2 (retryable -> retry ONLY chat 222).
+    let posts: Arc<Mutex<Vec<(i64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let chat222_mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=403, 1=500, 2=200
+    let app = Router::new().route(
+        "/botTESTTOKEN/sendMessage",
+        post({
+            let posts = posts.clone();
+            let chat222_mode = chat222_mode.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let posts = posts.clone();
+                let chat222_mode = chat222_mode.clone();
+                async move {
+                    let chat = body["chat_id"].as_i64().unwrap();
+                    let text = body["text"].as_str().unwrap_or("").to_string();
+                    posts.lock().unwrap().push((chat, text));
+                    if chat == 222 {
+                        match chat222_mode.load(std::sync::atomic::Ordering::SeqCst) {
+                            0 => {
+                                return (
+                                    axum::http::StatusCode::FORBIDDEN,
+                                    Json(serde_json::json!({"ok": false, "description": "Forbidden"})),
+                                );
+                            }
+                            1 => {
+                                return (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({"ok": false, "description": "retryable"})),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _tg_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let token_file = hub_dir.join("tg.token");
+    std::fs::write(&token_file, "TESTTOKEN\n").unwrap();
+    let cfg_path = hub_dir.join("hub.toml");
+    let d = hub_dir.display();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/hub.db"
+worktree_root = "{d}/hub-wt"
+[hub]
+enabled = true
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:1/status"
+[telegram]
+enabled = false
+token_file = "{}"
+allowed_chat_ids = [111, 222]
+api_base = "http://{addr}"
+events = []
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+        token_file.display()
+    );
+    let cfg = atr::config::parse_config_toml(&toml).unwrap();
+    let hub = Shared::from_config(cfg_path, cfg).unwrap();
+    let _ = hub.role.set(atr::app::Role::Hub);
+
+    // Case A: permanent 403 on second chat -> first chat gets 1 post, second gets 1 attempt,
+    // outbox is cleared (no retry, no duplicate to chat 111).
+    let t0 = atr::rfc3339::parse("2026-12-15T14:21:00Z").unwrap();
+    let p_auth = vec![atr::prompt_alert::PromptState {
+        kind: "auth_prompt".into(),
+        first_seen: "2026-12-15T14:21:00Z".into(),
+    }];
+    assert_eq!(
+        atr::prompt_alert::take_report(&hub.db, "host-a", Some(&p_auth), None, t0).unwrap(),
+        1
+    );
+    for tick_t in [t0, t0 + SignedDuration::from_mins(5)] {
+        let h = hub.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = h.config.read().unwrap().clone();
+            atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, tick_t, None);
+        })
+        .await
+        .unwrap();
+    }
+    assert!(hub
+        .db
+        .meta_with_prefix("prompt_alert_outbox:")
+        .unwrap()
+        .is_empty());
+    {
+        let p = posts.lock().unwrap();
+        assert_eq!(p.iter().filter(|(c, _)| *c == 111).count(), 1, "{p:?}");
+        assert_eq!(p.iter().filter(|(c, _)| *c == 222).count(), 1, "{p:?}");
+    }
+
+    // Case B: retryable 500 on second chat -> chat 111 persisted in tg_chats_done,
+    // retry after recovery sends ONLY to chat 222 (chat 111 still has only 1 post for this alert).
+    posts.lock().unwrap().clear();
+    chat222_mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    let t1 = t0 + SignedDuration::from_mins(10);
+    assert_eq!(
+        atr::prompt_alert::take_report(&hub.db, "host-a", Some(&[]), None, t1).unwrap(),
+        1
+    );
+    let h = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
+    })
+    .await
+    .unwrap();
+    // Outbox kept for chat 222, with chat 111 already persisted as done.
+    assert_eq!(
+        hub.db
+            .meta_with_prefix("prompt_alert_outbox:")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    chat222_mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let h = hub.clone();
+    let t2 = t1 + SignedDuration::from_mins(2);
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t2, None);
+    })
+    .await
+    .unwrap();
+    assert!(hub
+        .db
+        .meta_with_prefix("prompt_alert_outbox:")
+        .unwrap()
+        .is_empty());
+    {
+        let p = posts.lock().unwrap();
+        assert_eq!(p.iter().filter(|(c, _)| *c == 111).count(), 1, "{p:?}");
+        assert_eq!(p.iter().filter(|(c, _)| *c == 222).count(), 2, "{p:?}");
+    }
+}
+
+#[tokio::test]
+async fn hub_outbox_does_not_retry_ambiguous_send_message_timeout_after_accept() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+
+    // Fake Telegram accepts the POST, records it, and hangs past the client's
+    // read timeout (200ms) before replying. Delivery is ambiguous and must NOT
+    // be retried (server must see exactly 1 POST).
+    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/botTESTTOKEN/sendMessage",
+        post({
+            let received = received.clone();
+            move |Json(_body): Json<serde_json::Value>| {
+                let received = received.clone();
+                async move {
+                    received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _tg_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let hub = build_hub(&hub_dir, &format!("http://{addr}"), "events = []");
+    let t0 = atr::rfc3339::parse("2026-12-15T14:21:00Z").unwrap();
+    let p_auth = vec![atr::prompt_alert::PromptState {
+        kind: "auth_prompt".into(),
+        first_seen: "2026-12-15T14:21:00Z".into(),
+    }];
+    assert_eq!(
+        atr::prompt_alert::take_report(&hub.db, "host-a", Some(&p_auth), None, t0).unwrap(),
+        1
+    );
+
+    // Flush 1 hits the 200ms read timeout after server accepted the POST.
+    let h = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
+            &h,
+            &c,
+            t0,
+            Some(Duration::from_millis(200)),
+        );
+    })
+    .await
+    .unwrap();
+
+    // Outbox row must be cleared (ambiguous delivery is NOT retried).
+    assert!(hub
+        .db
+        .meta_with_prefix("prompt_alert_outbox:")
+        .unwrap()
+        .is_empty());
+
+    // Subsequent flush does nothing; server saw exactly 1 POST.
+    let h = hub.clone();
+    let t1 = t0 + SignedDuration::from_mins(5);
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
+            &h,
+            &c,
+            t1,
+            Some(Duration::from_millis(200)),
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        received.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "ambiguous read timeout must never be retried"
+    );
+}
+
+#[tokio::test]
+async fn hub_outbox_persists_telegram_done_before_slack_retry_and_does_not_retry_slack_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+
+    let tg_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sl_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // 0 = HTTP 200 {"ok":false,"error":"service_unavailable"} (retryable),
+    // 1 = HTTP 200 {"ok":true},
+    // 2 = hang past timeout (ambiguous, not retried),
+    // 3 = HTTP 200 {"ok":false,"error":"internal_error"} (ambiguous, not retried)
+    let sl_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+
+    let app = Router::new()
+        .route(
+            "/botTESTTOKEN/sendMessage",
+            post({
+                let tg_count = tg_count.clone();
+                move |Json(_body): Json<serde_json::Value>| {
+                    let tg_count = tg_count.clone();
+                    async move {
+                        tg_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/chat.postMessage",
+            post({
+                let sl_count = sl_count.clone();
+                let sl_mode = sl_mode.clone();
+                move |Json(_body): Json<serde_json::Value>| {
+                    let sl_count = sl_count.clone();
+                    let sl_mode = sl_mode.clone();
+                    async move {
+                        sl_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        match sl_mode.load(std::sync::atomic::Ordering::SeqCst) {
+                            0 => (
+                                axum::http::StatusCode::OK,
+                                Json(serde_json::json!({"ok": false, "error": "service_unavailable"})),
+                            ),
+                            2 => {
+                                tokio::time::sleep(Duration::from_millis(600)).await;
+                                (
+                                    axum::http::StatusCode::OK,
+                                    Json(serde_json::json!({"ok": true})),
+                                )
+                            }
+                            3 => (
+                                axum::http::StatusCode::OK,
+                                Json(serde_json::json!({"ok": false, "error": "internal_error"})),
+                            ),
+                            _ => (
+                                axum::http::StatusCode::OK,
+                                Json(serde_json::json!({"ok": true})),
+                            ),
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    std::env::set_var("ATR_TEST_SLACK_PROMPT_TOKEN", "xoxb-test-token");
+    let token_file = hub_dir.join("tg.token");
+    std::fs::write(&token_file, "TESTTOKEN\n").unwrap();
+    let cfg_path = hub_dir.join("hub.toml");
+    let d = hub_dir.display();
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/hub.db"
+worktree_root = "{d}/hub-wt"
+[hub]
+enabled = true
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:1/status"
+[telegram]
+enabled = false
+token_file = "{}"
+allowed_chat_ids = [12345]
+api_base = "http://{addr}"
+events = []
+[slack]
+enabled = true
+bot_token_env = "ATR_TEST_SLACK_PROMPT_TOKEN"
+api_base = "http://{addr}"
+events = []
+[slack.alerts]
+channel = "C12345"
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+        token_file.display()
+    );
+    let cfg = atr::config::parse_config_toml(&toml).unwrap();
+    let hub = Shared::from_config(cfg_path, cfg).unwrap();
+    let _ = hub.role.set(atr::app::Role::Hub);
+
+    // 1. Telegram succeeds, Slack returns 503 -> tg_done persisted, retry only retries Slack.
+    let t0 = atr::rfc3339::parse("2026-12-15T14:21:00Z").unwrap();
+    let p_auth = vec![atr::prompt_alert::PromptState {
+        kind: "auth_prompt".into(),
+        first_seen: "2026-12-15T14:21:00Z".into(),
+    }];
+    assert_eq!(
+        atr::prompt_alert::take_report(&hub.db, "host-a", Some(&p_auth), None, t0).unwrap(),
+        1
+    );
+    let h = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t0, None);
+    })
+    .await
+    .unwrap();
+    assert_eq!(tg_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(sl_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        hub.db
+            .meta_with_prefix("prompt_alert_outbox:")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    sl_mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    let h = hub.clone();
+    let t1 = t0 + SignedDuration::from_mins(2);
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        tg_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Telegram must not be retried once tg_done was persisted"
+    );
+    assert_eq!(sl_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(hub
+        .db
+        .meta_with_prefix("prompt_alert_outbox:")
+        .unwrap()
+        .is_empty());
+
+    // 2. Slack read timeout is ambiguous -> NOT retried.
+    sl_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    sl_mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let t2 = t1 + SignedDuration::from_mins(5);
+    assert_eq!(
+        atr::prompt_alert::take_report(&hub.db, "host-a", Some(&[]), None, t2).unwrap(),
+        1
+    );
+    let h = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
+            &h,
+            &c,
+            t2,
+            Some(Duration::from_millis(200)),
+        );
+    })
+    .await
+    .unwrap();
+    assert!(hub
+        .db
+        .meta_with_prefix("prompt_alert_outbox:")
+        .unwrap()
+        .is_empty());
+    assert_eq!(sl_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 3. Slack HTTP 200 {"ok":false,"error":"internal_error"} is ambiguous -> NOT retried.
+    sl_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    sl_mode.store(3, std::sync::atomic::Ordering::SeqCst);
+    let t3 = t2 + SignedDuration::from_mins(5);
+    assert_eq!(
+        atr::prompt_alert::take_report(&hub.db, "host-a", Some(&p_auth), None, t3).unwrap(),
+        1
+    );
+    let h = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t3, None);
+    })
+    .await
+    .unwrap();
+    assert!(hub
+        .db
+        .meta_with_prefix("prompt_alert_outbox:")
+        .unwrap()
+        .is_empty());
+    assert_eq!(sl_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
