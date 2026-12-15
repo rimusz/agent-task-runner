@@ -250,7 +250,7 @@ Another task may take the slot meanwhile; it saves leftovers before its usual
 reset, the released task then forgets that directory (its next turn is
 allocated and reset the normal way), and the work stays in the leftover ref. The check runs once a minute in
 `atr serve` (worker role). A running task, a queued one, a task with a live
-run (an open session turn) are never released, and neither are TUI and Telegram
+run (an open session turn) are never released, and neither are TUI and chat (Telegram, Slack)
 assistant sessions unless `held_slot_idle_release` is set (below). Default `24h`; `off` (or `0s`) never releases a slot, and then
 `atr doctor` warns (`held slot age`) about a slot held longer than 24 hours.
 Each release logs `auto-released held worktree slot` with the task, the slot,
@@ -265,14 +265,14 @@ delivered is never held, so it needs no timeout. Set it with
 `atr config set worktree.held_slot_release_after 12h` (or `off`).
 
 `held_slot_idle_release` (default absent = `off`) is the same release for an
-idle TUI (`atr tui`, `atr ask`) or Telegram assistant session that holds a slot
+idle TUI (`atr tui`, `atr ask`) or chat assistant session (Telegram `tg…` or Slack `sl_…` keys) that holds a slot
 with undelivered work: once its last turn ended this long ago, the once-a-minute
 check saves the work under `refs/atr/leftover/<slot>-<unix-ts>` and frees the
 slot, exactly like `atr slots release <task>`; the files and the session stay.
 A session with a turn running, a queued one, or one whose last turn ended
 inside the window is kept. Every automatic release (tasks and sessions) logs
 `auto-released held worktree slot` and sends one `held` notification:
-`released idle slot claude-0 (held by cli-default, waiting for 1d 1h
+`released idle slot claude-0 (held by cli-default, idle for 1d 1h
 (held_slot_idle_release 1d)); work saved at refs/atr/leftover/claude-0-<ts>`.
 `atr status` shows the policy per slot (`auto-release in 5h`) instead of
 `no auto-release (session; [worktree] held_slot_idle_release is off)`.

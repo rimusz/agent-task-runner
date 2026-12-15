@@ -372,19 +372,31 @@ pub(crate) fn held_slot_age_check_with_db(
     let Ok(held) = crate::poolslots::held(cfg, db, now) else {
         return;
     };
-    let limit = cfg
+    let task_limit = cfg
         .worktree
         .held_slot_release_after
         .unwrap_or(crate::config::HELD_SLOT_RELEASE_AFTER_DEFAULT);
+    // A session's slot ages by its own opt-in key; with that off it is never
+    // released and never warned about here.
+    let limit_of = |h: &crate::poolslots::HeldSlot| {
+        if crate::poolslots::is_session_key(&h.holder.task) {
+            cfg.worktree.held_slot_idle_release
+        } else {
+            Some(task_limit)
+        }
+    };
     let over: Vec<String> = held
         .iter()
         .filter(|h| match h.release {
-            crate::poolslots::AutoRelease::Off => h.held_for(now).is_some_and(|d| d > limit),
+            crate::poolslots::AutoRelease::Off => {
+                limit_of(h).is_some_and(|l| h.held_for(now).is_some_and(|d| d > l))
+            }
             // atr serve releases a due slot within a minute: only one left
             // well past its time is news.
-            crate::poolslots::AutoRelease::Due => h
-                .held_for(now)
-                .is_some_and(|d| d > limit + std::time::Duration::from_secs(600)),
+            crate::poolslots::AutoRelease::Due => limit_of(h).is_some_and(|l| {
+                h.held_for(now)
+                    .is_some_and(|d| d > l + std::time::Duration::from_secs(600))
+            }),
             _ => false,
         })
         .map(|h| {
@@ -402,7 +414,13 @@ pub(crate) fn held_slot_age_check_with_db(
     if over.is_empty() {
         return;
     }
-    let hint = if cfg.worktree.held_slot_release_after.is_none() {
+    let sessions_over = held.iter().any(|h| {
+        crate::poolslots::is_session_key(&h.holder.task)
+            && matches!(h.release, crate::poolslots::AutoRelease::Due)
+    });
+    let hint = if sessions_over {
+        "past `[worktree] held_slot_idle_release`: a running `atr serve` releases an idle session's slot within a minute; if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`"
+    } else if cfg.worktree.held_slot_release_after.is_none() {
         "auto-release is off: set `[worktree] held_slot_release_after` (`atr config set worktree.held_slot_release_after 24h`), or free one with `atr slots release <task>` (the work is saved under refs/atr/leftover/...)"
     } else {
         "past `[worktree] held_slot_release_after`: a running `atr serve` releases it within a minute; if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`"

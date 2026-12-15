@@ -4250,8 +4250,9 @@ fn a_stated_quota_reset_holds_even_the_task_whose_session_is_on_that_provider() 
     assert!(why.contains(", grok until "), "{why}");
 }
 
-/// #364: a Telegram assistant chat never loses its slot; `atr doctor` warns
-/// about a due slot only once serve had time to release it.
+/// #364: a TUI or chat assistant session keeps its slot unless `[worktree]
+/// held_slot_idle_release` is set; `atr doctor` warns about a due slot only
+/// once serve had time to release it.
 #[test]
 fn assistant_keys_and_the_doctor_grace_for_a_due_slot() {
     use crate::poolslots::{auto_release_decision as decide, AutoRelease};
@@ -4418,4 +4419,89 @@ fn idle_session_release_is_off_by_default() {
             .len(),
         1
     );
+}
+
+/// A stub Telegram API that counts the `sendMessage` calls it gets.
+fn count_telegram_sends() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (c, st) = (count.clone(), stop.clone());
+    std::thread::spawn(move || {
+        while let Ok((mut s, _)) = listener.accept() {
+            if st.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+            }
+            c.fetch_add(1, Ordering::SeqCst);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            );
+        }
+    });
+    (base, count, stop)
+}
+
+/// The release of a held slot notifies once (`held`, naming the slot and the
+/// saved ref); a shadow task's release sends nothing.
+fn release_and_count_notifies(shadow: bool) -> (usize, Vec<crate::poolslots::AutoReleased>) {
+    use std::sync::atomic::Ordering;
+    let (base, count, stop) = count_telegram_sends();
+    std::env::set_var("ATR_HELD_NOTIFY_TEST_TOKEN", "tok");
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[worktree]\nheld_slot_release_after = \"24h\"\n[telegram]\nenabled = false\nbot_token_env = \"ATR_HELD_NOTIFY_TEST_TOKEN\"\nallowed_chat_ids = [42]\napi_base = \"{base}\"\n"
+    );
+    let (shared, _repo, _wt) = held_slot_fixture(dir.path(), &extra, "needs_attention");
+    if shadow {
+        shared.db.mark_shadow("gh-1").unwrap();
+    }
+    let done = crate::poolslots::auto_release(&shared, hours_from_now(25));
+    let n = count.load(Ordering::SeqCst);
+    // A second pass has nothing left to release or notify.
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(26)).is_empty());
+    assert_eq!(count.load(Ordering::SeqCst), n);
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+    (n, done)
+}
+
+#[test]
+fn a_slot_release_notifies_once_and_a_shadow_release_does_not() {
+    let (n, done) = release_and_count_notifies(false);
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(n, 1, "one notification for one release");
+
+    let (n, done) = release_and_count_notifies(true);
+    assert_eq!(done.len(), 1, "the shadow slot is still released: {done:?}");
+    assert_eq!(n, 0, "a shadow task sends nothing");
 }

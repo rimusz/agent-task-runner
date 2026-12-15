@@ -701,7 +701,7 @@ pub fn auto_release(shared: &Shared, now: Timestamp) -> Vec<AutoReleased> {
                     leftover = released.saved.as_deref().unwrap_or("-"),
                     "auto-released held worktree slot"
                 );
-                notify_released(&cfg, &released, &reason);
+                notify_released(&cfg, &shared.db, &released, &reason);
                 out.push(AutoReleased { released, reason });
             }
             Err(e) => tracing::warn!(
@@ -717,8 +717,10 @@ pub fn auto_release(shared: &Shared, now: Timestamp) -> Vec<AutoReleased> {
 /// The one notification of an automatic release: `released idle slot
 /// claude-0 (held by tg42, needs_attention for 1d 1h (...)); work saved at
 /// refs/atr/leftover/claude-0-1700000000`. Sent once, because the slot is
-/// no longer held afterwards.
-fn notify_released(cfg: &Config, released: &Released, reason: &str) {
+/// no longer held afterwards. A shadow task sends nothing, and the Tincan
+/// line names the task.
+fn notify_released(cfg: &Config, db: &Db, released: &Released, reason: &str) {
+    let task = db.get_task(&released.task).ok().flatten();
     let saved = released
         .saved
         .as_deref()
@@ -728,5 +730,12 @@ fn notify_released(cfg: &Config, released: &Released, reason: &str) {
         "released idle slot {} (held by {}, {reason}); {saved}",
         released.slot, released.task
     ));
-    crate::notify::emit(cfg, crate::notify::Event::Held, &body, false, None);
+    let shadow = task.as_ref().is_some_and(|t| t.shadow);
+    crate::notify::emit(
+        cfg,
+        crate::notify::Event::Held,
+        &body,
+        shadow,
+        task.as_ref(),
+    );
 }
