@@ -179,7 +179,7 @@ With several machines, [hub mode](docs/hub-and-workers.md) gives one dashboard f
 
 ## Prompt caching and token savings
 
-atr stores the session for Claude, Grok, Cursor, Codex and OpenCode and resumes it on the next turn. A resume sends only the new text, so the CLI can reuse its prompt cache. On the first turn, standing instructions go in that CLI's system-prompt slot (Claude, Grok, Codex and OpenCode). Cursor has no slot, so they are part of the prompt. A retry of a no-shell model, and a retry of a planning run, starts a fresh session.
+atr stores the session for Claude, Grok, Cursor, Codex and OpenCode and resumes it on the next turn. A resume sends only the new text, so the CLI can reuse its prompt cache. On the first turn, standing instructions go in that CLI's system-prompt slot (Claude, Grok, Codex and OpenCode). Cursor, Gemini and Antigravity (`agy`) have no slot, so they are part of the prompt. A retry of a no-shell model, and a retry of a planning run, starts a fresh session.
 
 `atr usage` and `atr status` print cache hit %. The dashboard shows that hit % and tokens saved (tokens read back from the cache). The TUI status line shows the last turn's cache hit %.
 

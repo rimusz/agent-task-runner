@@ -18,14 +18,17 @@ use tokio::process::Command;
 #[cfg(test)]
 use cmd::grok_rules_arg_limit;
 pub use cmd::{
-    apply_dir_confinement, build_command, build_command_opts, opencode_config_content,
-    opencode_major, parse_opencode_major, CommandSpec, CODEX_INSTRUCTIONS_KEY, OPENCODE_V2_DENY,
+    apply_dir_confinement, build_command, build_command_opts, has_system_prompt_slot,
+    opencode_config_content, opencode_major, parse_opencode_major, CommandSpec,
+    CODEX_INSTRUCTIONS_KEY, OPENCODE_V2_DENY,
 };
 pub use errors::{classify_error_value, looks_like_keychain_lock, stderr_quota_line};
+#[cfg(test)]
+pub use parse::sum_blob_usage;
 pub use parse::{parse_blob, parse_line, parse_value, session_id, supports_resume};
 use parse::{type_is, value_to_string};
 pub use usage::{
-    cache_hit_ratio, extract_usage, hit_ratio_from_sums, is_grok_usage_record,
+    agy_run_usage, cache_hit_ratio, extract_usage, hit_ratio_from_sums, is_grok_usage_record,
     parse_grok_usage_cli, GROK_TICKS_PER_USD,
 };
 pub use version::{
