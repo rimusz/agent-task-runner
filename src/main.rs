@@ -1678,7 +1678,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let db = atr::db::Db::open(&cfg.state_db)?;
             match cmd {
                 HubCmd::Cycles { all, json } => {
-                    let rows = atr::hub_cmd::cycles(&db, all)?;
+                    let rows =
+                        atr::hub_cmd::cycles_with_max_tries(&db, all, cfg.hub.pr_watch_max_tries)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&rows)?);
                     } else {

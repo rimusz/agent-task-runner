@@ -353,6 +353,9 @@ pub struct RawRepo {
     /// Agent that owns this repo's needs-attention tasks (#424); empty = off.
     #[serde(default)]
     pub owner: String,
+    /// Per-repo opt-in/opt-out for hub per-PR watch (#511); omitted = `[hub] pr_watch`.
+    #[serde(default)]
+    pub pr_watch: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

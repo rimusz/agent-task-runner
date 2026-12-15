@@ -66,6 +66,16 @@ fn resolve_repo_slug(cfg: &Config, db: &Db, repo_part: &str) -> Result<String> {
             matches.push(l.repo);
         }
     }
+    for r in crate::hub::pr_watch::load_records(db) {
+        if r.repo
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case(repo_part))
+            && !matches.contains(&r.repo)
+        {
+            matches.push(r.repo);
+        }
+    }
     match matches.len() {
         1 => Ok(matches.remove(0)),
         0 => bail!("unknown repo {repo_part:?}; pass <owner/repo>#<issue>"),
@@ -76,10 +86,35 @@ fn resolve_repo_slug(cfg: &Config, db: &Db, repo_part: &str) -> Result<String> {
     }
 }
 
-/// Group `hub_lanes` by `(repo, issue)` into cycle snapshots.
+fn pr_watch_json(rec: &crate::hub::pr_watch::PrWatchRecord, max_tries: u32) -> Value {
+    json!({
+        "item_kind": rec.item_kind,
+        "head_branch": rec.head_branch,
+        "head_sha": rec.head_sha,
+        "last_result": rec.last_result,
+        "last_detail": rec.last_detail,
+        "tries_used": rec.tries_used,
+        "max_tries": max_tries,
+        "unresolved_threads": rec.unresolved_threads,
+        "failing_checks": rec.failing_checks,
+        "next_action": rec.next_action,
+        "sent_back": rec.sent_back,
+        "sent_back_to": rec.sent_back_to,
+        "last_checked_at": rec.last_checked_at,
+    })
+}
+
+/// Group `hub_lanes` by `(repo, issue)` into cycle snapshots, enriched with
+/// any per-PR watch state (#511).
 /// Returns open cycles only unless `include_all` is true.
 pub fn cycles(db: &Db, include_all: bool) -> Result<Vec<Value>> {
+    cycles_with_max_tries(db, include_all, 2)
+}
+
+/// Same as [`cycles`] with the configured `pr_watch_max_tries` for display.
+pub fn cycles_with_max_tries(db: &Db, include_all: bool, max_tries: u32) -> Result<Vec<Value>> {
     let lanes = db.hub_all_lanes()?;
+    let pr_records = crate::hub::pr_watch::load_records(db);
     let now = jiff::Timestamp::now();
     let mut groups: Vec<((String, i64), Vec<HubLane>)> = Vec::new();
     for l in lanes {
@@ -92,6 +127,7 @@ pub fn cycles(db: &Db, include_all: bool) -> Result<Vec<Value>> {
             groups.push(((l.repo.clone(), l.issue), vec![l]));
         }
     }
+    let mut seen_pr: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for ((repo, issue), list) in groups {
         let v = crate::hub::verdict(&list);
@@ -132,7 +168,7 @@ pub fn cycles(db: &Db, include_all: bool) -> Result<Vec<Value>> {
                 })
             })
             .collect();
-        out.push(json!({
+        let mut row = json!({
             "repo": repo,
             "issue": issue,
             "open": open,
@@ -142,6 +178,32 @@ pub fn cycles(db: &Db, include_all: bool) -> Result<Vec<Value>> {
             "head_sha": head_sha,
             "labels_sig": labels_sig,
             "lanes": lane_rows,
+        });
+        if let Some(rec) = pr_records
+            .iter()
+            .find(|r| r.repo == repo && r.number == issue)
+        {
+            seen_pr.insert((repo.clone(), issue));
+            row["pr_watch"] = pr_watch_json(rec, max_tries);
+        }
+        out.push(row);
+    }
+    for rec in &pr_records {
+        if seen_pr.contains(&(rec.repo.clone(), rec.number)) {
+            continue;
+        }
+        // PR watch rows are observation/retry state, not open hub cycles (#511):
+        // keep `"open": false` so `split::open_cycles` and `atr service install`
+        // do not treat them as blocking open cycles.
+        out.push(json!({
+            "kind": "pr_watch",
+            "repo": rec.repo,
+            "issue": rec.number,
+            "open": false,
+            "verdict": Value::Null,
+            "head_sha": rec.head_sha,
+            "lanes": [],
+            "pr_watch": pr_watch_json(rec, max_tries),
         }));
     }
     Ok(out)
@@ -164,6 +226,9 @@ fn fmt_age(secs: u64) -> String {
 }
 
 pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
+    let has_cycle = rows
+        .iter()
+        .any(|r| r.get("kind").and_then(|v| v.as_str()) != Some("pr_watch"));
     if rows.is_empty() {
         return if include_all {
             "no hub cycles recorded\n".to_string()
@@ -172,20 +237,51 @@ pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
         };
     }
     let mut out = String::new();
+    if !has_cycle {
+        out.push_str(if include_all {
+            "no hub cycles recorded\n"
+        } else {
+            "no open hub cycles\n"
+        });
+    }
     for r in rows {
         let repo = r.get("repo").and_then(|v| v.as_str()).unwrap_or("");
         let issue = r.get("issue").and_then(|v| v.as_i64()).unwrap_or(0);
+        let sha = r
+            .get("head_sha")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" sha={}", crate::hub::pr_watch::short_sha(s)))
+            .unwrap_or_default();
+        if r.get("kind").and_then(|v| v.as_str()) == Some("pr_watch") {
+            if let Some(pw) = r.get("pr_watch") {
+                let res = pw
+                    .get("last_result")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("watched");
+                let tries = pw.get("tries_used").and_then(|v| v.as_u64()).unwrap_or(0);
+                let max = pw.get("max_tries").and_then(|v| v.as_u64()).unwrap_or(2);
+                let next = pw
+                    .get("next_action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none");
+                let detail = pw
+                    .get("last_detail")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|d| format!(" — {d}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{repo}#{issue} [pr-watch: {res}]{sha} tries={tries}/{max} next={next}{detail}\n"
+                ));
+            }
+            continue;
+        }
         let status = r.get("verdict").and_then(|v| v.as_str()).unwrap_or("open");
         let age = r
             .get("age_secs")
             .and_then(|v| v.as_u64())
             .map(|s| format!(" age={}", fmt_age(s)))
-            .unwrap_or_default();
-        let sha = r
-            .get("head_sha")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(" sha={}", &s[..s.len().min(7)]))
             .unwrap_or_default();
         out.push_str(&format!("{repo}#{issue} [{status}]{age}{sha}\n"));
         if let Some(lanes) = r.get("lanes").and_then(|v| v.as_array()) {
@@ -213,12 +309,34 @@ pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
                 ));
             }
         }
+        if let Some(pw) = r.get("pr_watch") {
+            let res = pw
+                .get("last_result")
+                .and_then(|v| v.as_str())
+                .unwrap_or("watched");
+            let tries = pw.get("tries_used").and_then(|v| v.as_u64()).unwrap_or(0);
+            let max = pw.get("max_tries").and_then(|v| v.as_u64()).unwrap_or(2);
+            let next = pw
+                .get("next_action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            let detail = pw
+                .get("last_detail")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|d| format!(" — {d}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  pr-watch: {res} tries={tries}/{max} next={next}{detail}\n"
+            ));
+        }
     }
     out
 }
 
-/// Close a hub cycle by dropping its `hub_lanes` / `hub_wakes` rows and
-/// recording a `cycle_reset` event in `hub_events`.
+/// Close a hub cycle by dropping its `hub_lanes` / `hub_wakes` rows (and any
+/// stored per-PR watch record for that repo/number) and recording a
+/// `cycle_reset` event in `hub_events`.
 pub fn reset(
     cfg: &Config,
     db: &Db,
@@ -228,7 +346,11 @@ pub fn reset(
 ) -> Result<String> {
     let (repo, issue) = parse_target(cfg, db, target, issue_arg)?;
     let n = db.hub_reset_issue(&repo, issue)?;
-    if n == 0 {
+    let had_watch = crate::hub::pr_watch::load_record(db, &repo, issue).is_some();
+    if had_watch {
+        crate::hub::pr_watch::delete_record(db, &repo, issue);
+    }
+    if n == 0 && !had_watch {
         return Ok(format!("{repo}#{issue}: no hub cycle found\n"));
     }
     let why = reason
@@ -236,9 +358,17 @@ pub fn reset(
         .filter(|s| !s.is_empty())
         .unwrap_or("manual reset");
     let _ = db.hub_record_event(&repo, issue, "", "cycle_reset", why);
-    Ok(format!(
-        "closed hub cycle {repo}#{issue} (dropped {n} lane row(s))\n"
-    ))
+    if n == 0 {
+        Ok(format!("cleared PR watch record for {repo}#{issue}\n"))
+    } else if had_watch {
+        Ok(format!(
+            "closed hub cycle {repo}#{issue} (dropped {n} lane row(s) and cleared PR watch record)\n"
+        ))
+    } else {
+        Ok(format!(
+            "closed hub cycle {repo}#{issue} (dropped {n} lane row(s))\n"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -356,5 +486,60 @@ github = "ExampleOrg/app-repo"
 
         let again = reset(&cfg, &db, "ExampleOrg/app-repo#350", None, None).unwrap();
         assert!(again.contains("no hub cycle found"), "{again}");
+    }
+
+    #[test]
+    fn cycles_shows_pr_watch_state_tries_and_next_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+
+        crate::hub::pr_watch::save_record(
+            &db,
+            &crate::hub::pr_watch::PrWatchRecord {
+                repo: "ExampleOrg/app-repo".into(),
+                number: 42,
+                item_kind: "pr".into(),
+                head_branch: "feat/fix".into(),
+                base_branch: "main".into(),
+                head_sha: "abcdef123456".into(),
+                last_result: "red_check".into(),
+                last_detail: "red checks: linux".into(),
+                tries_used: 1,
+                next_action: "fix queued (app-repo-pr-42-fix-1)".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let rows = cycles_with_max_tries(&db, false, 2).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["kind"], "pr_watch");
+        assert_eq!(rows[0]["open"], false);
+        assert_eq!(rows[0]["pr_watch"]["last_result"], "red_check");
+        assert_eq!(rows[0]["pr_watch"]["tries_used"], 1);
+        assert_eq!(rows[0]["pr_watch"]["max_tries"], 2);
+        let text = cycles_text(&rows, false);
+        assert!(text.contains("no open hub cycles"), "{text}");
+        assert!(text.contains("ExampleOrg/app-repo#42"), "{text}");
+        assert!(text.contains("[pr-watch: red_check]"), "{text}");
+        assert!(text.contains("tries=1/2"), "{text}");
+        assert!(
+            text.contains("next=fix queued (app-repo-pr-42-fix-1)"),
+            "{text}"
+        );
+        assert!(text.contains("red checks: linux"), "{text}");
+
+        // `atr hub reset` clears the stored PR watch record too.
+        let cleared = reset(&cfg, &db, "app-repo#42", None, Some("clear watch")).unwrap();
+        assert!(
+            cleared.contains("cleared PR watch record for ExampleOrg/app-repo#42"),
+            "{cleared}"
+        );
+        assert!(crate::hub::pr_watch::load_record(&db, "ExampleOrg/app-repo", 42).is_none());
+        assert_eq!(
+            cycles_text(&cycles_with_max_tries(&db, false, 2).unwrap(), false),
+            "no open hub cycles\n"
+        );
     }
 }

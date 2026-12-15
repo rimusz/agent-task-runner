@@ -36,6 +36,10 @@ pub struct Target {
     /// Empty: the branch's open pull request is updated, none is opened.
     #[serde(default)]
     pub base: String,
+    /// When non-empty, `origin/<branch>` must point to this exact commit SHA
+    /// before creating, fetching, or pushing the branch (#511).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expected_head: String,
     /// Pull request number when this task was created from a label on an
     /// existing pull request (#512).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +69,7 @@ impl Target {
         Self {
             branch: head_branch.trim().to_string(),
             base: String::new(),
+            expected_head: String::new(),
             pr_number: Some(number),
             pr_url: pr_url.trim().to_string(),
             cross_repo,
@@ -122,6 +127,20 @@ pub fn is_valid_ref(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Validate a GitHub `headRefName` verbatim (trimmed, validated with
+/// [`is_valid_ref`], never stripping a literal `origin/` or `refs/heads/`
+/// prefix, matching [`Target::for_pr`]).
+pub fn check_verbatim_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("branch name is empty");
+    }
+    if !is_valid_ref(name) {
+        bail!("`{name}` is not a valid branch name");
+    }
+    Ok(name.to_string())
+}
+
 /// A branch name git accepts. Trimmed; `refs/heads/` and `origin/` in front
 /// are dropped, since both name the same branch on the remote.
 pub fn check_name(name: &str) -> Result<String> {
@@ -138,6 +157,15 @@ pub fn check_name(name: &str) -> Result<String> {
         bail!("`{name}` is not a valid branch name");
     }
     Ok(name.to_string())
+}
+
+/// Validate a git commit SHA expected on `origin/<branch>` (7..=64 hex chars).
+pub fn check_head_sha(sha: &str) -> Result<String> {
+    let s = sha.trim();
+    if s.len() < 7 || s.len() > 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("`{s}` is not a valid commit SHA");
+    }
+    Ok(s.to_ascii_lowercase())
 }
 
 /// What git printed, cut to one line without secrets.
@@ -187,14 +215,33 @@ fn parse_ls_remote(text: &str, refname: &str) -> Option<String> {
     })
 }
 
+/// Check `origin/<branch>` exists and, when `expected_head` is set, points to
+/// that exact commit SHA. Returns the remote tip SHA.
+pub fn verify_remote_tip(repo: &Path, branch: &str, expected_head: Option<&str>) -> Result<String> {
+    let tip = remote_tip(repo, branch)?;
+    if let Some(want) = expected_head.map(str::trim).filter(|s| !s.is_empty()) {
+        if !tip.eq_ignore_ascii_case(want) {
+            bail!("origin/{branch} is at {tip}, expected {want}");
+        }
+    }
+    Ok(tip)
+}
+
 /// Fetch `branch` from `origin` into `refs/remotes/origin/<branch>` and give
 /// its commit. A branch that is not on the remote (any more) is an error.
 pub fn fetch(repo: &Path, branch: &str) -> Result<String> {
+    fetch_expected(repo, branch, None)
+}
+
+/// Fetch `branch` from `origin` into `refs/remotes/origin/<branch>` and verify
+/// both before and after fetch that it points to `expected_head` when set.
+pub fn fetch_expected(repo: &Path, branch: &str, expected_head: Option<&str>) -> Result<String> {
     // Two tasks on one branch start together: one fetch at a time, or the
     // second fails on git's lock of `refs/remotes/origin/<branch>`.
     static FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = FETCH.lock().unwrap_or_else(|e| e.into_inner());
-    remote_tip(repo, branch)?;
+    let expected = expected_head.map(str::trim).filter(|s| !s.is_empty());
+    verify_remote_tip(repo, branch, expected)?;
     let spec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
     let mut cmd = crate::util::git_capture();
     cmd.current_dir(repo)
@@ -207,8 +254,16 @@ pub fn fetch(repo: &Path, branch: &str) -> Result<String> {
             first_line(&out.stderr)
         );
     }
-    crate::worktree::resolve_commit(repo, &format!("refs/remotes/origin/{branch}"))
-        .ok_or_else(|| anyhow::anyhow!("origin/{branch} is not in {} after fetch", repo.display()))
+    let fetched = crate::worktree::resolve_commit(repo, &format!("refs/remotes/origin/{branch}"))
+        .ok_or_else(|| {
+        anyhow::anyhow!("origin/{branch} is not in {} after fetch", repo.display())
+    })?;
+    if let Some(want) = expected {
+        if !fetched.eq_ignore_ascii_case(want) {
+            bail!("fetched origin/{branch} at {fetched}, expected {want}");
+        }
+    }
+    Ok(fetched)
 }
 
 /// The open pull request whose head is `branch`, if any. `gh_repo` is the
@@ -290,6 +345,7 @@ pub fn decide(
     Ok(Target {
         branch: branch.to_string(),
         base: base.unwrap_or_default().to_string(),
+        expected_head: String::new(),
         ..Default::default()
     })
 }
@@ -314,14 +370,17 @@ pub fn check_for_add(
         gh_repo,
         &branch,
         base.as_deref(),
+        None,
         wants_pr,
     )
 }
 
 /// The checks every way in runs before a task on a named branch is created
-/// (`atr add`, `POST /tasks`, MCP `add_task`): the branch is on `origin` of
-/// `repo`, and for a `pr` task [`decide`] with its open pull request.
-/// `branch` and `base` are already [`check_name`]d.
+/// (`atr add`, `POST /tasks`, MCP `add_task`, hub PR watch): the branch is on
+/// `origin` of `repo` (and matches `expected_head` when set), and for a `pr`
+/// task [`decide`] with its open pull request. `branch` and `base` are already
+/// [`check_name`]d.
+#[allow(clippy::too_many_arguments)]
 pub fn check_on_origin(
     cfg: &Config,
     config_path: &Path,
@@ -329,15 +388,19 @@ pub fn check_on_origin(
     gh_repo: Option<&str>,
     branch: &str,
     base: Option<&str>,
+    expected_head: Option<&str>,
     wants_pr: bool,
 ) -> Result<(Target, Option<OpenPr>)> {
-    remote_tip(repo, branch)?;
+    verify_remote_tip(repo, branch, expected_head)?;
     let pr = if wants_pr {
         open_pr(cfg, config_path, repo, gh_repo, branch)?
     } else {
         None
     };
-    let target = decide(branch, base, wants_pr, pr.as_ref())?;
+    let mut target = decide(branch, base, wants_pr, pr.as_ref())?;
+    if let Some(want) = expected_head.map(str::trim).filter(|s| !s.is_empty()) {
+        target.expected_head = want.to_ascii_lowercase();
+    }
     Ok((target, pr))
 }
 
@@ -556,11 +619,46 @@ mod tests {
         let t = Target {
             branch: "annie/app-repo-381".into(),
             base: String::new(),
+            expected_head: "deadbeef0123456789abcdef0123456789abcdef".into(),
             ..Default::default()
         };
         set(&db, "k", &t).unwrap();
         assert_eq!(get(&db, "k"), Some(t));
         assert_eq!(get(&db, "other"), None);
+    }
+
+    #[test]
+    fn expected_head_refuses_mismatched_origin_tip_on_verify_and_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = clone_with_origin(dir.path());
+        let main_tip = remote_tip(&work, "main").unwrap();
+        let feat_tip = remote_tip(&work, "feature/x").unwrap();
+        assert_ne!(main_tip, feat_tip);
+
+        // Matching expected head succeeds.
+        assert_eq!(
+            verify_remote_tip(&work, "feature/x", Some(&feat_tip)).unwrap(),
+            feat_tip
+        );
+        assert_eq!(
+            fetch_expected(&work, "feature/x", Some(&feat_tip)).unwrap(),
+            feat_tip
+        );
+
+        // Mismatched expected head (e.g. fork PR named `main` pointing at a different SHA) fails.
+        let wrong = "0000000000000000000000000000000000000000";
+        let err = verify_remote_tip(&work, "main", Some(wrong))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expected"), "{err}");
+        let err = fetch_expected(&work, "main", Some(wrong))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expected"), "{err}");
+
+        assert!(check_head_sha(&feat_tip).is_ok());
+        assert!(check_head_sha("not-a-sha!").is_err());
+        assert!(check_head_sha("abc").is_err());
     }
 
     #[test]
