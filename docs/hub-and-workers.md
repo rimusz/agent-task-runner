@@ -157,6 +157,7 @@ Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
 | worker to hub: heartbeat (running tasks, slots, version) | push, same route | every `[hub_report] heartbeat_interval` (30s) |
 | worker to hub: task alert cards, when the hub's chat bot sends them | push, same route (`alerts`) | with the next report, until the hub stored them (see [The chat bot in the hub service](#the-chat-bot-in-the-hub-service)) |
 | worker to hub: the reply to the chat that started a task, when the hub's bot sends those | push, same route (`alerts` with `reply_to`) | with the next report, until the hub stored it (see [Task commands through the hub](#task-commands-through-the-hub)) |
+| worker to hub: macOS human prompts and daily CLI login health (opt-in `[prompt_alert]`) | push, same route (`prompt_state`, `login_health`) | when changed and on heartbeats; only the hub notifies (`human_prompt`, `login_health` events; see [HUB.md](HUB.md#human-prompts-and-cli-login-health)) |
 | hub to worker: a task command from the hub's chat bot | `POST <worker>/worker/chat`, with the key | when the command arrives |
 | hub to worker: outcomes | `GET /status` | at once after a task report, and every `[hub] status_poll_interval` (2m) as the safety net |
 | hub to worker: hand-over | a GitHub label | the worker's own poller, every `[github] poll_interval` |

@@ -141,6 +141,10 @@ pub struct RawConfig {
     /// (`docs/HUB.md`). Off unless `hub_url` is set.
     #[serde(default)]
     pub hub_report: crate::hub_report::RawHubReport,
+    /// Opt-in per-worker check for macOS prompts waiting on a human and daily
+    /// CLI login health (#510). Off by default; only the hub notifies.
+    #[serde(default)]
+    pub prompt_alert: crate::prompt_alert::RawPromptAlert,
     /// Hub worker list (`[[worker]]`).
     #[serde(rename = "worker", default)]
     pub workers: Vec<crate::hub_config::RawWorker>,

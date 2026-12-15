@@ -59,21 +59,35 @@ pub fn ssh_session() -> bool {
     std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some()
 }
 
+/// Whether `auth_probe::daily_loop` should send its own worker-side chat alert.
+/// When `[prompt_alert] login_check` is enabled, the worker reports login
+/// health to the hub and only the hub notifies (#510), so the older
+/// worker-sent daily alert does not also fire.
+pub fn should_send_worker_alert(cfg: &crate::config::Config) -> bool {
+    !cfg.prompt_alert.login_check
+}
+
 pub async fn daily_loop(shared: std::sync::Arc<crate::app::Shared>) {
     loop {
         let cfg = shared.config.read().unwrap().clone();
-        let providers = cfg.providers.clone();
-        let notes = tokio::task::spawn_blocking(move || probe_providers(&providers))
-            .await
-            .unwrap_or_default();
-        if let Some(text) = alert_text(&notes) {
-            tracing::warn!("{text}");
-            crate::slack::send_unfiltered_alert(&cfg, &text);
-            let tg = cfg.telegram.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || telegram::send_alert(&tg, &text, true)).await;
-        } else if !notes.is_empty() {
-            tracing::info!(n = notes.len(), "auth probe ok");
+        if should_send_worker_alert(&cfg) {
+            let providers = cfg.providers.clone();
+            let notes = tokio::task::spawn_blocking(move || probe_providers(&providers))
+                .await
+                .unwrap_or_default();
+            if let Some(text) = alert_text(&notes) {
+                tracing::warn!("{text}");
+                crate::slack::send_unfiltered_alert(&cfg, &text);
+                let tg = cfg.telegram.clone();
+                let _ = tokio::task::spawn_blocking(move || telegram::send_alert(&tg, &text, true))
+                    .await;
+            } else if !notes.is_empty() {
+                tracing::info!(n = notes.len(), "auth probe ok");
+            }
+        } else {
+            tracing::debug!(
+                "auth probe worker alert suppressed: [prompt_alert] login_check is enabled"
+            );
         }
         tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
     }
@@ -182,7 +196,7 @@ fn claude_with(home: &Path, now: Timestamp, env_set: bool) -> (Status, String) {
     }
 }
 
-fn claude_expiry(oauth: &Value) -> Option<Timestamp> {
+pub(crate) fn claude_expiry(oauth: &Value) -> Option<Timestamp> {
     for key in ["expiresAt", "expiresAtMs"] {
         if let Some(n) = oauth.get(key).and_then(num_i64) {
             let secs = if n > 10_000_000_000 { n / 1000 } else { n };
@@ -257,7 +271,7 @@ fn grok(home: &Path, now: Timestamp) -> (Status, String) {
 
 /// The object that holds grok's token fields: the file itself, or its only
 /// nested object (keyed by account id) that has one of them.
-fn grok_token_object(v: &Value) -> &Value {
+pub(crate) fn grok_token_object(v: &Value) -> &Value {
     const FIELDS: [&str; 3] = ["refresh_token", "access_token", "expires_at"];
     if FIELDS.iter().any(|f| v.get(f).is_some()) {
         return v;
@@ -272,14 +286,14 @@ fn grok_token_object(v: &Value) -> &Value {
     v
 }
 
-fn has_access(v: &Value) -> bool {
+pub(crate) fn has_access(v: &Value) -> bool {
     v.get("access_token")
         .or_else(|| v.pointer("/tokens/access_token"))
         .and_then(|t| t.as_str())
         .is_some_and(|t| !t.trim().is_empty())
 }
 
-fn grok_expiry(v: &Value) -> Option<Timestamp> {
+pub(crate) fn grok_expiry(v: &Value) -> Option<Timestamp> {
     let raw = v.get("expires_at")?;
     if let Some(n) = num_i64(raw) {
         let secs = if n > 10_000_000_000 { n / 1000 } else { n };
@@ -322,14 +336,14 @@ fn cursor(now: Timestamp, ssh: bool) -> (Status, String) {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-enum CursorKey {
+pub(crate) enum CursorKey {
     Usable { expires: Option<Timestamp> },
     Refreshable,
     Locked,
     Missing,
 }
 
-fn cursor_keychain(now: Timestamp) -> CursorKey {
+pub(crate) fn cursor_keychain(now: Timestamp) -> CursorKey {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = now;
@@ -486,7 +500,7 @@ fn host_port(raw: &str) -> Option<String> {
     }
 }
 
-fn num_i64(v: &Value) -> Option<i64> {
+pub(crate) fn num_i64(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
         .or_else(|| v.as_f64().map(|f| f as i64))
