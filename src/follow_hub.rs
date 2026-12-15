@@ -998,6 +998,18 @@ fn shown_last<'a>(st: &'a State, own: &str) -> Option<&'a Outcome> {
     st.last.as_ref().filter(|o| !failure_is_over(o, own))
 }
 
+/// The stored state note as `atr status` and doctor show it. The note the
+/// last tick wrote can still name a failure that is over until the next
+/// tick (the back-off wait); that one is not repeated.
+fn shown_note<'a>(st: &'a State, own: &str) -> &'a str {
+    let stale_fail = st.last.as_ref().is_some_and(|o| failure_is_over(o, own));
+    if stale_fail && st.note.contains("the last upgrade failed") {
+        "waiting for the next check"
+    } else {
+        st.note.as_str()
+    }
+}
+
 /// `/status` `follow_hub`: `null` while following is off and nothing was
 /// ever recorded.
 pub fn status_json(cfg: &Config, db: &Db) -> Value {
@@ -1012,16 +1024,9 @@ fn status_json_of(enabled: bool, st: &State, own: &str) -> Value {
     let last = shown_last(st, own);
     // A back-off from a failure that is over is not a wait either.
     let stale_fail = st.last.as_ref().is_some_and(|o| failure_is_over(o, own));
-    // The note the last tick wrote can still name that failure until the
-    // next tick (the back-off wait); do not repeat it.
-    let state = if stale_fail && st.note.contains("the last upgrade failed") {
-        "waiting for the next check"
-    } else {
-        st.note.as_str()
-    };
     json!({
         "enabled": enabled,
-        "state": state,
+        "state": shown_note(st, own),
         "asking": st.ask,
         "running": st.running,
         "backoff_until": if stale_fail { "" } else { st.backoff_until.as_str() },
@@ -1063,6 +1068,15 @@ pub fn doctor_line(
     db: &Db,
     now: Timestamp,
 ) -> Option<(bool, String, Option<String>)> {
+    doctor_line_of(cfg, db, now, crate::VERSION)
+}
+
+fn doctor_line_of(
+    cfg: &Config,
+    db: &Db,
+    now: Timestamp,
+    own: &str,
+) -> Option<(bool, String, Option<String>)> {
     let st = load(db);
     if !cfg.upgrade.follow_hub && st == State::default() {
         return None;
@@ -1080,7 +1094,7 @@ pub fn doctor_line(
             Some("set [hub_report] hub_url and worker, or turn [upgrade] follow_hub off".into()),
         ));
     }
-    if let Some(o) = shown_last(&st, crate::VERSION).filter(|o| o.kind == "failed") {
+    if let Some(o) = shown_last(&st, own).filter(|o| o.kind == "failed") {
         if after(&st.backoff_until, now) {
             return Some((
                 false,
@@ -1092,11 +1106,7 @@ pub fn doctor_line(
             ));
         }
     }
-    if held_now(
-        &st,
-        crate::hub_report::delivery(cfg, db).as_ref(),
-        crate::VERSION,
-    ) {
+    if held_now(&st, crate::hub_report::delivery(cfg, db).as_ref(), own) {
         return Some((
             false,
             format!("{} held: {}", st.held_version, st.held_reason),
@@ -1106,10 +1116,9 @@ pub fn doctor_line(
             )),
         ));
     }
-    let note = if st.note.is_empty() {
-        "on; no check yet".to_string()
-    } else {
-        st.note.clone()
+    let note = match shown_note(&st, own) {
+        "" => "on; no check yet".to_string(),
+        n => n.to_string(),
     };
     Some((true, note, None))
 }

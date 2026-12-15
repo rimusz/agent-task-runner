@@ -280,6 +280,16 @@ pub fn live_counts<'a>(
     live_holders(cfg, db, inflight_keys).counts()
 }
 
+/// Heavy runs live on this host right now (coding plus device lanes, at
+/// least 1 for the run being started): the count the build/test parallelism
+/// cap reads, in the runner, in verify and in the `compute.build_jobs`
+/// status figure alike (#508 review).
+pub fn live_heavy(cfg: &Config, db: &Db) -> u32 {
+    live_holders(cfg, db, std::iter::empty::<&str>())
+        .heavy()
+        .max(1)
+}
+
 /// Which live tasks take a slot: this process's in-flight tasks plus the
 /// open runs of every owner that is still alive.
 pub fn live_holders<'a>(
@@ -956,6 +966,11 @@ kind = "claude"
             ]
         );
         assert_eq!(holders.heavy(), 3, "1 coding + 2 device lanes");
+        // The runner and verify cap build parallelism on the same count
+        // `compute.build_jobs` publishes, device lanes included.
+        assert_eq!(live_heavy(&cfg, &db), 3);
+        let empty = crate::db::Db::open(&dir.path().join("e.db")).unwrap();
+        assert_eq!(live_heavy(&cfg, &empty), 1, "the run being started");
         let ios = db.get_task("app-repo-7-ios").unwrap().unwrap();
         assert!(boots_device(&cfg, &ios));
         let check = db.get_task("check-1").unwrap().unwrap();
