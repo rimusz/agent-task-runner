@@ -520,7 +520,7 @@ function spark(h) {
   // The figures now are on the gauges; the caption only says what the lines are.
   return '<div class="spark">' + svg + '<div class="cap"><span>Load per core, last 24 hours' +
     (h.max_load > 0 ? " (dashed: limit " + h.max_load + ")" : "") + "</span>" +
-    (h.memory && h.memory.length ? "<span>shaded: memory free</span>" : "") + "</div></div>";
+    (h.memory && h.memory.length ? "<span>shaded: memory available</span>" : "") + "</div></div>";
 }
 
 function gauge(label, pct, lvl, fig, title, gatePct) {
@@ -589,14 +589,17 @@ function machineDoing(w) {
   if (w.state === "up") return w.note || "idle";
   return w.note || String(w.word || "").toLowerCase();
 }
-// "load 16% · 21.0 of 48 GB free · slots 1/2": live numbers only. A worker
-// that does not report its installed RAM says "21.0 GB free".
+// "load 16% · 21.0 of 48 GB available (43%) · slots 1/2": live numbers only.
+// A worker that does not report its installed RAM says "21.0 GB available".
+// The same words as crate::host::memory_free_text (#508).
 function machineMemory(c) {
   if (!c || c.mem_avail_mb == null) return "";
-  const free = (c.mem_avail_mb / 1024).toFixed(1);
-  return Number(c.mem_total_mb) > 0
-    ? free + " of " + (c.mem_total_mb / 1024).toFixed(0) + " GB free"
-    : free + " GB free";
+  const avail = (c.mem_avail_mb / 1024).toFixed(1);
+  const total = Number(c.mem_total_mb);
+  return total > 0
+    ? avail + " of " + (total / 1024).toFixed(0) + " GB available (" +
+      Math.min(100, Math.floor(c.mem_avail_mb * 100 / total)) + "%)"
+    : avail + " GB available";
 }
 function machineCapacity(w) {
   const c = w.compute, parts = [];

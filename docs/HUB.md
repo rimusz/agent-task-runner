@@ -136,8 +136,9 @@ Before an assignment (and before moving a lane) the hub, for each candidate:
    but has not started, and the same for memory;
 3. blocks it when the projection goes over the worker's own limits (load per
    core > `max_load`, or `[hub] placement_max_load` when it reports none;
-   memory below `min_memory_mb` or `min_memory_free_pct`; coding over
-   `max_heavy`);
+   memory below `min_memory_mb` or `min_memory_free_pct`; coding or a proof
+   lane over `max_heavy`, counting the coding and proof lanes it handed over
+   that have not started);
 4. ranks the rest by headroom (the smaller of CPU and memory headroom, in 5%
    steps), then by fewer running tasks, then config order. A proof issue puts
    both lanes on one host only when that host has room for two.
@@ -155,8 +156,8 @@ The hub's `/status` and `dashboard.json` carry
 **Waiting**, and the hub's log has a `hub: waiting` line with the reason (see below).
 `atr status` on the hub prints them as `hub workers: …` and
 `hub waiting: owner/repo#N — …` lines. Each worker on the `hub workers:` line
-says its load and its memory as `13.1 of 48 GB free` (available memory of the
-installed RAM; `13.1 GB free` from a worker that does not report its RAM); the
+says its load and its memory as `13.1 of 48 GB available (27%)` (available memory of the
+installed RAM; `13.1 GB available` from a worker that does not report its RAM); the
 machine cards of the hub dashboard, the worker lines of `/hosts` and
 `atr worker list` say it the same way. It reads them from the running hub (they exist only in its memory), so with the hub stopped it prints `hub workers: unknown (atr serve does not answer on <listen>: …)` instead. A worker that reports no compute (older atr)
 is not projected. `placement = false` turns projection off; allowed-worker

@@ -493,7 +493,7 @@ local = true
         runner_lock: "held".into(),
         capabilities: "ios".into(),
         why: String::new(),
-        memory: Some("13.1 of 48 GB free".into()),
+        memory: Some("13.1 of 48 GB available (27%)".into()),
     };
     let at = Timestamp::now()
         .checked_sub(SignedDuration::from_mins(6))
@@ -516,7 +516,10 @@ local = true
             .join("\n");
         assert!(text.contains("🟡 mhost"), "{text}");
         assert!(text.contains("job1</code> (grok)"), "{text}");
-        assert!(text.contains("lock held · 13.1 of 48 GB free"), "{text}");
+        assert!(
+            text.contains("lock held · 13.1 of 48 GB available (27%)"),
+            "{text}"
+        );
         assert!(text.contains("older than 5 min"), "{text}");
         let live = status::live_block(&shared);
         assert!(

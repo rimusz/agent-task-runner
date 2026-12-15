@@ -252,7 +252,7 @@ status_url = "http://127.0.0.1:3/status"
     assert_eq!(h["word"], "Up");
     assert_eq!(h["version"], "0.1.90");
     assert_eq!(h["cpu"], "42%");
-    assert_eq!(h["memory"], "21.0 of 48 GB free");
+    assert_eq!(h["memory"], "21.0 of 48 GB available (43%)");
     assert_eq!(h["slots"]["text"], "3 of 3 slots free");
     // A configured machine that does not answer is a card too, and counts.
     assert_eq!(card(&v, "host-z")["state"], "down");
@@ -534,7 +534,7 @@ fn all_good_when_every_machine_answers_and_nothing_is_stuck() {
     assert_eq!(mhost["heartbeat"]["at"], "11:04 UTC (15:04 Dubai)");
     assert_eq!(mhost["slots"]["text"], "2 of 3 slots free");
     assert_eq!(mhost["cpu"], "42%");
-    assert_eq!(mhost["memory"], "21.0 of 48 GB free");
+    assert_eq!(mhost["memory"], "21.0 of 48 GB available (43%)");
     assert_eq!(mhost["running"][0]["title"], "Fix the thing in #363");
     assert_eq!(
         mhost["running"][0]["url"],
@@ -2589,7 +2589,10 @@ fn wide_card_capacity_identity_and_work_fields() {
     assert_eq!(mhost["version"], "0.1.75");
     assert_eq!(mhost["version_behind"], false);
     assert_eq!(mhost["compute"]["load_text"], "4.20 · 42%");
-    assert_eq!(mhost["compute"]["mem_text"], "21.0 of 48 GB free");
+    assert_eq!(
+        mhost["compute"]["mem_text"],
+        "21.0 of 48 GB available (43%)"
+    );
     assert_eq!(mhost["compute"]["mem_used_pct"], 56);
     assert_eq!(
         mhost["compute"]["mem_note"],
@@ -3214,10 +3217,10 @@ assert.strictEqual(machineDoing(Object.assign({}, up, {running: []})), "idle");
 assert.strictEqual(machineDoing({state: "down", word: "Down", note: "not answering; last answered 1 h ago"}), "not answering; last answered 1 h ago");
 // #484: the installed RAM next to the free amount; a worker that does not
 // report it (no mem_total_mb) keeps the short form.
-assert.strictEqual(machineCapacity(up), "load 16% · 21.0 GB free · slots 1/2");
+assert.strictEqual(machineCapacity(up), "load 16% · 21.0 GB available · slots 1/2");
 const sized = Object.assign({}, up, {compute: Object.assign({}, up.compute, {mem_total_mb: 49152})});
-assert.strictEqual(machineCapacity(sized), "load 16% · 21.0 of 48 GB free · slots 1/2");
-assert.strictEqual(machineCapacity(Object.assign({}, up, {compute: Object.assign({}, up.compute, {mem_total_mb: 0})})), "load 16% · 21.0 GB free · slots 1/2");
+assert.strictEqual(machineCapacity(sized), "load 16% · 21.0 of 48 GB available (43%) · slots 1/2");
+assert.strictEqual(machineCapacity(Object.assign({}, up, {compute: Object.assign({}, up.compute, {mem_total_mb: 0})})), "load 16% · 21.0 GB available · slots 1/2");
 // A down machine has no live numbers; last known slots are not "now".
 assert.strictEqual(machineCapacity({slots: {last_known: true, rows: [{name: "total", used: 0, max: 3}]}}), "");
 assert.deepStrictEqual(machineWarnings(up), []);
