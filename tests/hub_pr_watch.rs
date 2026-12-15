@@ -202,6 +202,11 @@ async fn run_pr_watch_tick(
             gh_seen: GhSeen::default(),
         };
         h.pr_watch_tick(None, false).unwrap();
+        // `flush_sent_back` uses a process-wide BUSY guard to avoid concurrent
+        // flushes in production; serialize calls across parallel tests here so
+        // one test's flush never skips another test's outbox.
+        static FLUSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         atr::hub_report::flush_sent_back(&c, &s.db);
     })
     .await

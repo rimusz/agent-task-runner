@@ -251,7 +251,7 @@ pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
             .get("head_sha")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(|s| format!(" sha={}", &s[..s.len().min(7)]))
+            .map(|s| format!(" sha={}", crate::hub::pr_watch::short_sha(s)))
             .unwrap_or_default();
         if r.get("kind").and_then(|v| v.as_str()) == Some("pr_watch") {
             if let Some(pw) = r.get("pr_watch") {

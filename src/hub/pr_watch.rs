@@ -496,7 +496,7 @@ pub fn build_fix_prompt(
         base_clean.as_str()
     };
     let head = sanitize_field(&pr.head_branch);
-    let short = sanitize_field(&pr.head_sha[..pr.head_sha.len().min(7)]);
+    let short = sanitize_field(&short_sha(&pr.head_sha));
     let clean_checks: Vec<String> = failing_checks
         .iter()
         .map(|c| {
@@ -588,6 +588,11 @@ pub fn fmt_quiet_duration(secs: i64) -> String {
     }
 }
 
+/// First up to 7 Unicode scalar values of a SHA/revision string (char-safe).
+pub fn short_sha(sha: &str) -> String {
+    sha.trim().chars().take(7).collect()
+}
+
 /// Replace control characters (including newlines and carriage returns) in one
 /// structured notice field so an untrusted check name, branch or title cannot
 /// inject extra lines into a Tincan message.
@@ -611,7 +616,7 @@ pub fn format_fork_pr_skipped(rec: &PrWatchRecord, head_repo: &str, owner: &str)
         head_repo_clean.as_str()
     };
     let branch = sanitize_field(&rec.head_branch);
-    let short = sanitize_field(&rec.head_sha[..rec.head_sha.len().min(7)]);
+    let short = sanitize_field(&short_sha(&rec.head_sha));
     let detail = sanitize_field(if rec.last_detail.is_empty() {
         rec.last_result.as_str()
     } else {
@@ -628,7 +633,7 @@ pub fn format_sent_back(rec: &PrWatchRecord, max_tries: u32, owner: &str) -> Str
     let repo = sanitize_field(&rec.repo);
     let owner = sanitize_field(owner);
     let branch = sanitize_field(&rec.head_branch);
-    let short = sanitize_field(&rec.head_sha[..rec.head_sha.len().min(7)]);
+    let short = sanitize_field(&short_sha(&rec.head_sha));
     let detail = sanitize_field(if rec.last_detail.is_empty() {
         rec.last_result.as_str()
     } else {
@@ -1354,6 +1359,8 @@ impl Hub<'_> {
                 rec.next_action = "skipped (cycle open)".into();
             } else if fix_still_running {
                 rec.next_action = format!("fix running ({})", rec.active_task_key);
+            } else if pr.head_repo.trim().is_empty() {
+                rec.next_action = "skipped (head repo unknown)".into();
             } else if !is_same_repo_pr(slug, &pr.head_repo) {
                 if !rec.sent_back {
                     self.notify_fork_pr(&mut rec, &pr.head_repo);
@@ -1450,13 +1457,32 @@ impl Hub<'_> {
                                     );
                                 }
                                 Err(e) => {
+                                    rec.tries_used = try_num;
+                                    acted_now = true;
                                     tracing::warn!(
                                         repo = %slug,
                                         pr = pr.number,
                                         worker = %worker.name,
+                                        tries = try_num,
+                                        max_tries,
                                         "hub pr_watch: queue same-branch fix failed: {e:#}"
                                     );
-                                    rec.next_action = format!("queue failed: {e}");
+                                    let _ = self.db.hub_record_event(
+                                        slug,
+                                        pr.number,
+                                        "",
+                                        "pr_watch_queue_failed",
+                                        &format!(
+                                            "try {try_num}/{max_tries} on {} ({}): {e}",
+                                            worker.name,
+                                            kind.as_str()
+                                        ),
+                                    );
+                                    if rec.tries_used >= max_tries {
+                                        self.send_pr_back(&mut rec, max_tries);
+                                    } else {
+                                        rec.next_action = format!("queue failed: {e}");
+                                    }
                                 }
                             }
                         }
@@ -1924,8 +1950,11 @@ fn task_running_on_worker(statuses: &Statuses, worker: &str, key: &str) -> TaskF
         return TaskFlight::Unknown;
     };
     let Some(tasks) = st.get("tasks").and_then(Value::as_array) else {
-        return TaskFlight::Finished;
+        return TaskFlight::Unknown;
     };
+    if tasks.is_empty() {
+        return TaskFlight::Unknown;
+    }
     match tasks
         .iter()
         .find(|t| t.get("key").and_then(Value::as_str) == Some(key))
@@ -1977,6 +2006,9 @@ pub fn plain_next_action(rec: &PrWatchRecord) -> String {
     }
     if raw.starts_with("skipped (fork PR") {
         return "Skipped (fork pull request)".into();
+    }
+    if raw.starts_with("skipped (head repo unknown)") {
+        return "Skipped (head repository unknown)".into();
     }
     if raw.starts_with("sent back to ") {
         let who = raw.trim_start_matches("sent back to ");
@@ -2041,7 +2073,7 @@ pub fn dashboard_view(
             } else {
                 format!("{} of {max_tries}", rec.tries_used)
             };
-            let head = &rec.head_sha[..rec.head_sha.len().min(7)];
+            let head = short_sha(&rec.head_sha);
             serde_json::json!({
                 "repo": rec.repo,
                 "number": rec.number,

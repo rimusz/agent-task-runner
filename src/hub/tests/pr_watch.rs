@@ -191,6 +191,7 @@ struct MockPrActions {
     now: Mutex<jiff::Timestamp>,
     queued: Mutex<Vec<(String, WorkerTaskRequest)>>,
     notices: Mutex<Vec<(String, String, String, bool)>>,
+    queue_err: Mutex<Option<String>>,
 }
 
 impl MockPrActions {
@@ -199,6 +200,7 @@ impl MockPrActions {
             now: Mutex::new(crate::rfc3339::parse(ts).unwrap()),
             queued: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
+            queue_err: Mutex::new(None),
         }
     }
     fn set_now(&self, ts: &str) {
@@ -229,6 +231,9 @@ impl Actions for MockPrActions {
         true
     }
     fn queue_branch_fix(&self, worker: &WorkerEntry, req: &WorkerTaskRequest) -> Result<String> {
+        if let Some(err) = self.queue_err.lock().unwrap().as_ref() {
+            anyhow::bail!("{err}");
+        }
         let key = req.key.clone().unwrap_or_else(|| "fix-key".into());
         self.queued
             .lock()
@@ -515,15 +520,21 @@ fn two_failed_tries_send_back_to_owner_and_no_third_task() {
     assert_eq!(act.queued().len(), 1);
     assert!(act.notices().is_empty());
 
-    // Push produces Head 2, still red -> Try 2 queued (push does not reset tries).
+    // Mark Try 1 finished on worker status; push produces Head 2, still red ->
+    // Try 2 queued (push does not reset tries).
+    let key1 = act.queued()[0].1.key.clone().unwrap();
+    status.status.lock().unwrap()["tasks"] = json!([{"key": key1, "status": "failed"}]);
     act.set_now("2026-12-15T12:05:00Z");
     gh.set_pr(REPO, failing_pr("sha2222"));
     run_tick(&cfg, &db, &gh, &status, &act);
     assert_eq!(act.queued().len(), 2);
     assert!(act.notices().is_empty());
 
-    // Someone pushes Head 3 (or try 2 finishes with no progress), still red ->
+    // Mark Try 2 finished on worker status; Head 3 still red ->
     // 2-try cap reached -> sent back to repo owner, NO 3rd task!
+    let key2 = act.queued()[1].1.key.clone().unwrap();
+    status.status.lock().unwrap()["tasks"] =
+        json!([{"key": key1, "status": "failed"}, {"key": key2, "status": "failed"}]);
     act.set_now("2026-12-15T12:10:00Z");
     gh.set_pr(REPO, failing_pr("sha3333"));
     run_tick(&cfg, &db, &gh, &status, &act);
@@ -1141,16 +1152,17 @@ fn fork_pr_named_main_is_skipped_with_owner_notice_while_same_repo_pr_queues() {
     fork_pr.merge_state_status = "DIRTY".into();
     gh.set_pr(REPO, fork_pr);
 
-    // Deleted-fork PR (head_repo empty) also must be skipped.
-    let mut deleted_fork = base_pr(
+    // Missing/empty headRepository is treated as unknown (not permanently marked
+    // sent_back as a fork), so a later tick with headRepository populated can fix it.
+    let mut unknown_repo = base_pr(
         102,
         "2222222222222222222222222222222222222222",
         "2026-12-15T11:50:00Z",
     );
-    deleted_fork.head_branch = "main".into();
-    deleted_fork.head_repo = String::new();
-    deleted_fork.mergeable = "CONFLICTING".into();
-    gh.set_pr(REPO, deleted_fork);
+    unknown_repo.head_branch = "feat/unknown-head".into();
+    unknown_repo.head_repo = String::new();
+    unknown_repo.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, unknown_repo);
 
     // Same-repo PR on the same repo must still queue with expected_head set.
     let mut same_pr = base_pr(
@@ -1177,17 +1189,14 @@ fn fork_pr_named_main_is_skipped_with_owner_notice_while_same_repo_pr_queues() {
     let notices = act.notices();
     assert_eq!(
         notices.len(),
-        2,
-        "both fork PRs should notify owner once: {notices:?}"
+        1,
+        "only confirmed fork PR should send fork notice: {notices:?}"
     );
     assert!(notices.iter().any(|(_, owner, msg, urgent)| {
         owner == "app-owner"
             && *urgent
             && msg.contains("#101")
             && msg.contains("fork-user/app-repo")
-    }));
-    assert!(notices.iter().any(|(_, owner, msg, urgent)| {
-        owner == "app-owner" && *urgent && msg.contains("#102") && msg.contains("head_repo=unknown")
     }));
 
     let rec101 = pr_watch::load_record(&db, REPO, 101).unwrap();
@@ -1199,11 +1208,34 @@ fn fork_pr_named_main_is_skipped_with_owner_notice_while_same_repo_pr_queues() {
         rec101.next_action
     );
 
-    // Second tick must NOT queue fork PRs and must NOT duplicate owner notices.
+    let rec102 = pr_watch::load_record(&db, REPO, 102).unwrap();
+    assert_eq!(rec102.tries_used, 0);
+    assert!(
+        !rec102.sent_back,
+        "empty headRepository must not permanently set sent_back"
+    );
+    assert_eq!(rec102.next_action, "skipped (head repo unknown)");
+
+    // Second tick: fork PR #101 stays skipped without duplicate notice; PR #102
+    // now reports same head_repo and CAN be auto-fixed!
+    let mut known_102 = base_pr(
+        102,
+        "2222222222222222222222222222222222222222",
+        "2026-12-15T12:04:00Z",
+    );
+    known_102.head_branch = "feat/unknown-head".into();
+    known_102.head_repo = REPO.into();
+    known_102.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, known_102);
     act.set_now("2026-12-15T12:05:00Z");
     run_tick(&cfg, &db, &gh, &status, &act);
-    assert_eq!(act.queued().len(), 1);
-    assert_eq!(act.notices().len(), 2);
+    assert_eq!(
+        act.queued().len(),
+        2,
+        "PR #102 should queue once head_repo is known"
+    );
+    assert_eq!(act.queued()[1].1.pr, Some(102));
+    assert_eq!(act.notices().len(), 1);
 }
 
 #[test]
@@ -1436,4 +1468,141 @@ fn in_flight_fix_task_counts_as_activity_and_suppresses_quiet_ping() {
         "in-flight fix task must not trigger a quiet ping: {:?}",
         act.notices()
     );
+}
+
+#[test]
+fn empty_or_missing_tasks_array_keeps_active_fix_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Tick 1: queue fix task #1 on sha1.
+    let mut pr1 = base_pr(95, "1111aaaa", "2026-12-15T11:55:00Z");
+    pr1.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr1);
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1);
+    assert!(pr_watch::has_active_fix(&db, REPO, 95));
+
+    // Head moves to sha2 while worker status returns an EMPTY tasks array ->
+    // lock must stay held and NO second fix task may be queued.
+    let mut pr2 = base_pr(95, "2222bbbb", "2026-12-15T12:02:00Z");
+    pr2.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr2);
+    status.status.lock().unwrap()["tasks"] = json!([]);
+    act.set_now("2026-12-15T12:03:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(
+        act.queued().len(),
+        1,
+        "empty tasks array must not clear fix lock"
+    );
+    assert!(pr_watch::has_active_fix(&db, REPO, 95));
+
+    // Missing `tasks` field in worker status -> lock must also stay held.
+    status
+        .status
+        .lock()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("tasks");
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(
+        act.queued().len(),
+        1,
+        "missing tasks field must not clear fix lock"
+    );
+    assert!(pr_watch::has_active_fix(&db, REPO, 95));
+}
+
+#[test]
+fn queue_errors_count_toward_tries_used_and_send_back_at_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+    *act.queue_err.lock().unwrap() = Some("worker rejected task (409): duplicate key".into());
+
+    let mut pr = base_pr(96, "aaaa1111", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr);
+
+    // Tick 1: queue fails -> tries_used = 1, no send-back yet.
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec1 = pr_watch::load_record(&db, REPO, 96).unwrap();
+    assert_eq!(rec1.tries_used, 1);
+    assert!(!rec1.sent_back);
+    assert!(
+        rec1.next_action.contains("queue failed"),
+        "{}",
+        rec1.next_action
+    );
+    assert!(act.notices().is_empty());
+
+    // Tick 2: queue fails again -> tries_used = 2 == cap -> sent back to owner!
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec2 = pr_watch::load_record(&db, REPO, 96).unwrap();
+    assert_eq!(rec2.tries_used, 2);
+    assert!(rec2.sent_back);
+    assert_eq!(act.notices().len(), 1);
+    assert!(
+        act.notices()[0].2.contains("tries=2/2"),
+        "{}",
+        act.notices()[0].2
+    );
+
+    // Tick 3: even if queue errors clear, sent_back stops further retries.
+    *act.queue_err.lock().unwrap() = None;
+    act.set_now("2026-12-15T12:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert!(act.queued().is_empty());
+    assert_eq!(act.notices().len(), 1);
+}
+
+#[test]
+fn short_sha_handles_multibyte_utf8_without_panicking() {
+    // 3 ASCII bytes + 4-byte emoji = byte index 7 splits the second emoji.
+    let weird = "abc🔥🔥🔥tail";
+    assert_eq!(pr_watch::short_sha(weird), "abc🔥🔥🔥t");
+
+    let mut pr = base_pr(97, weird, "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    let prompt = pr_watch::build_fix_prompt(REPO, &pr, pr_watch::FailureKind::Conflict, &[]);
+    assert!(prompt.contains("abc🔥🔥🔥t"), "{prompt}");
+
+    let rec = pr_watch::PrWatchRecord {
+        repo: REPO.into(),
+        number: 97,
+        item_kind: "pr".into(),
+        head_branch: "feat/utf8".into(),
+        head_sha: weird.into(),
+        last_result: "conflict".into(),
+        tries_used: 2,
+        ..Default::default()
+    };
+    let sb = pr_watch::format_sent_back(&rec, 2, "app-owner");
+    assert!(sb.contains("head=abc🔥🔥🔥t"), "{sb}");
+    let fk = pr_watch::format_fork_pr_skipped(&rec, "fork/app-repo", "app-owner");
+    assert!(fk.contains("head=abc🔥🔥🔥t"), "{fk}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    pr_watch::save_record(&db, &rec).unwrap();
+    let view = pr_watch::dashboard_view(
+        &db,
+        &cfg,
+        crate::rfc3339::parse("2026-12-15T12:00:00Z").unwrap(),
+        &|_| "12:00".into(),
+    )
+    .unwrap();
+    assert_eq!(view["rows"][0]["head"], "abc🔥🔥🔥t");
 }
