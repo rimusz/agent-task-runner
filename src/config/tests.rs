@@ -547,6 +547,10 @@ fn known_field_names_cover_nested_tables() {
         "max_coding",
         "max_research",
         "max_heavy",
+        "adaptive",
+        "max_total_adaptive",
+        "adaptive_max_load",
+        "adaptive_min_available_pct",
         "external_jobs_dir",
         "external_job_ttl",
         "build_jobs",
@@ -630,6 +634,10 @@ kind = "claude"
     assert_eq!(cfg.host.max_testing, 0);
     assert_eq!(cfg.host.max_coding, 0);
     assert_eq!(cfg.host.max_research, 0);
+    assert!(!cfg.host.adaptive);
+    assert_eq!(cfg.host.max_total_adaptive, 0);
+    assert!((cfg.host.adaptive_max_load - 0.5).abs() < f64::EPSILON);
+    assert_eq!(cfg.host.adaptive_min_available_pct, 30);
     assert!(cfg.selfheal.enabled);
     assert!(cfg.selfheal.reap);
     assert!(cfg.selfheal.settle);
@@ -714,6 +722,41 @@ min_memory_free_pct = 20
             .all(|k| k.path != "host.max_memory_pressure" && k.path != "host.min_memory_free_pct"),
         "{known:?}"
     );
+}
+
+#[test]
+fn host_adaptive_keys_parse_and_reject_bad_values() {
+    let cfg = parse_config_toml(
+        r#"
+repo_path = "/tmp"
+[host]
+max_total = 3
+adaptive = true
+max_total_adaptive = 6
+adaptive_max_load = 0.4
+adaptive_min_available_pct = 25
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+    )
+    .unwrap();
+    assert!(cfg.host.adaptive);
+    assert_eq!(cfg.host.max_total_adaptive, 6);
+    assert!((cfg.host.adaptive_max_load - 0.4).abs() < f64::EPSILON);
+    assert_eq!(cfg.host.adaptive_min_available_pct, 25);
+    assert!(crate::host::adaptive_on(&cfg.host));
+    for (key, bad) in [
+        ("adaptive_min_available_pct", "101"),
+        ("adaptive_max_load", "-1.0"),
+    ] {
+        let err = parse_config_toml(&format!(
+            "repo_path = \"/tmp\"\n[host]\n{key} = {bad}\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(key), "{err}");
+    }
 }
 
 #[test]

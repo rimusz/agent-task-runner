@@ -165,10 +165,10 @@ Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
 
 So a **worker-only host still polls GitHub** for its own labels (`atr:<name>`, `:ios`, `:android`) on its `[[repo]]` list, with its own token. That is how a task starts and how follow-up comments arrive. It never polls intake labels and never polls the hub. A report only makes the hub read `/status` sooner: the verdict always comes from `/status`. Details: [HUB.md](HUB.md#worker-reports-and-heartbeats).
 
-`atr worker list` (and `/workers`) on the hub shows each worker's memory (`13.1 of 48 GB free`, or `13.1 GB free` from a worker that does not report its RAM), atr release (with `(behind the hub)` or `(ahead of the hub)` when it is not the hub's), heartbeat age and last report:
+`atr worker list` (and `/workers`) on the hub shows each worker's memory (`13.1 of 48 GB available (27%)`, or `13.1 GB available` from a worker that does not report its RAM), atr release (with `(behind the hub)` or `(ahead of the hub)` when it is not the hub's), heartbeat age and last report:
 
 ```
-m1         atr:m1       remote ios+android [up, running 1, auth ok, 13.1 of 48 GB free, atr 0.1.80 (behind the hub)] · heartbeat 12s ago, last report start app-repo-12-ios 40s ago
+m1         atr:m1       remote ios+android [up, running 1, auth ok, 13.1 of 48 GB available (27%), atr 0.1.80 (behind the hub)] · heartbeat 12s ago, last report start app-repo-12-ios 40s ago
 ```
 
 `heartbeat LATE 9m ago` means three intervals were missed (at least 90 seconds). `no heartbeat yet` means that worker has never reported (no `[hub_report]`, an older atr, or the hub URL is wrong on it).
@@ -229,7 +229,7 @@ Then check:
 ```sh
 atr doctor            # no `hub allowed_workers` or `hub repo …` warning
 atr worker list       # allowed: rimusz/agent-task-runner -> rhost
-atr status            # hub workers: host-a free load 0.20/0.85 per core, 13.1 of 48 GB free  /  hub waiting: owner/repo#N — <reason per worker>
+atr status            # hub workers: host-a free load 0.20/0.85 per core, 13.1 of 48 GB available (27%)  /  hub waiting: owner/repo#N — <reason per worker>
                       # hub versions: all hosts on 0.1.82  (or: 1 host not on 0.1.82: host-b atr 0.1.81 (behind the hub))
 atr hub cycles        # which worker each lane is on
 ```
