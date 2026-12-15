@@ -413,6 +413,73 @@ fn gemini_command_uses_stdin_not_argv_prompt() {
     assert_eq!(spec.cwd, PathBuf::from("/wt"));
 }
 
+/// Real `agy` 1.5.31 output (#524), ids and paths made neutral.
+const AGY_FIRST_JSON: &str = include_str!("../../tests/fixtures/usage/agy-first.json");
+const AGY_RESUME: &str = include_str!("../../tests/fixtures/usage/agy-resume.jsonl");
+const AGY_TOOLS: &str = include_str!("../../tests/fixtures/usage/agy-tools.jsonl");
+
+fn hit(kind: &str, u: &UsageNumbers) -> f64 {
+    cache_hit_ratio(kind, u).unwrap()
+}
+
+#[test]
+fn agy_first_run_has_no_cache_and_keeps_all_input() {
+    // `--output-format json`, a new conversation: the one object is the turn.
+    let u = sum_blob_usage("agy", AGY_FIRST_JSON);
+    assert_eq!((u.input, u.output, u.cache_read), (21952, 23, 0));
+    assert_eq!(hit("agy", &u), 0.0);
+}
+
+#[test]
+fn agy_resumed_run_counts_its_steps_not_the_conversation_total() {
+    // `--conversation <id>` on the conversation above. The step: input 2290,
+    // cache_read 19895. The result: the conversation total, input 24242
+    // (21952 + 2290), output 45 (23 + 22).
+    let u = sum_blob_usage("agy", AGY_RESUME);
+    assert_eq!((u.input, u.output, u.cache_read), (2290, 22, 19895));
+    // cache_read far above a small input no longer clamps input to 0.
+    assert!(u.cache_read > u.input && u.input > 0);
+    let h = hit("agy", &u);
+    assert!((h - 19895.0 / (2290.0 + 19895.0)).abs() < 1e-9, "{h}");
+    assert!(h < 1.0);
+}
+
+#[test]
+fn agy_multi_step_run_adds_every_finished_step_once() {
+    // A new conversation with two tool calls: three model calls, and their sum
+    // equals the result's total (the conversation is this run alone).
+    let u = sum_blob_usage("agy", AGY_TOOLS);
+    assert_eq!(
+        (u.input, u.output, u.cache_read),
+        (9494 + 2445 + 2150, 174 + 63 + 56, 7264 + 7660)
+    );
+    let total = AGY_TOOLS
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["event"] == "result")
+        .unwrap();
+    let total = &total["result"]["usage"];
+    assert_eq!(total["input_tokens"], u.input);
+    assert_eq!(total["output_tokens"], u.output);
+    assert_eq!(total["cache_read_tokens"], u.cache_read);
+    let h = hit("agy", &u);
+    assert!((0.4..0.6).contains(&h), "{h}");
+}
+
+#[test]
+fn agy_has_no_system_prompt_slot_even_with_a_flag() {
+    let mut p = stub("agy");
+    assert!(!has_system_prompt_slot(&p));
+    p.system_prompt_flag = "--append-system-prompt-file".into();
+    assert!(!has_system_prompt_slot(&p), "build_agy ignores the flag");
+    assert!(has_system_prompt_slot(&stub("codex")));
+    let mut claude = stub("claude");
+    claude.system_prompt_flag = "--append-system-prompt-file".into();
+    assert!(has_system_prompt_slot(&claude));
+    claude.system_prompt_flag.clear();
+    assert!(!has_system_prompt_slot(&claude));
+}
+
 #[test]
 fn agy_stream_json_and_stdin_user_event() {
     let init = r#"{"event":"init","conversation_id":"c3b66b04-872b-4fbe-a3a4-058a026ef20a","init":{"cwd":"/wt","permission_mode":"always-proceed"}}"#;
@@ -423,7 +490,22 @@ fn agy_stream_json_and_stdin_user_event() {
         other => panic!("{other:?}"),
     }
     let step = r#"{"event":"step_update","step_update":{"conversation_id":"c3b66b04-872b-4fbe-a3a4-058a026ef20a","state":"DONE","step_type":"agent_response","usage":{"input_tokens":10,"output_tokens":2,"cache_read_tokens":1,"total_tokens":12}}}"#;
-    assert_eq!(parse_line("agy", step), Some(ParsedEvent::Heartbeat));
+    match parse_line("agy", step).unwrap() {
+        ParsedEvent::Usage {
+            usage,
+            result_text,
+            is_error,
+            ..
+        } => {
+            // #524: agy input already leaves the cache reads out.
+            assert_eq!((usage.input, usage.output, usage.cache_read), (10, 2, 1));
+            assert!(result_text.is_none());
+            assert!(!is_error);
+        }
+        other => panic!("{other:?}"),
+    }
+    let active = r#"{"event":"step_update","step_update":{"conversation_id":"c3b66b04-872b-4fbe-a3a4-058a026ef20a","state":"ACTIVE","step_type":"agent_response","text_delta":"po"}}"#;
+    assert_eq!(parse_line("agy", active), Some(ParsedEvent::Heartbeat));
     let result = r#"{"event":"result","result":{"conversation_id":"c3b66b04-872b-4fbe-a3a4-058a026ef20a","status":"SUCCESS","response":"pong\n","usage":{"input_tokens":10415,"output_tokens":657,"thinking_tokens":616,"cache_read_tokens":8113,"total_tokens":11072}}}"#;
     match parse_line("agy", result).unwrap() {
         ParsedEvent::Usage {
@@ -432,10 +514,8 @@ fn agy_stream_json_and_stdin_user_event() {
             is_error,
             ..
         } => {
-            assert_eq!(usage.input, 10415 - 8113);
-            assert_eq!(usage.output, 657);
-            assert_eq!(usage.cache_read, 8113);
-            assert!(usage.cost_usd.is_none());
+            // The conversation total: the steps carry this run's tokens.
+            assert_eq!(usage, UsageNumbers::default());
             assert!(!is_error);
             assert_eq!(result_text.as_deref(), Some("pong\n"));
         }

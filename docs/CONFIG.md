@@ -316,8 +316,13 @@ than `--rules` or `--append-system-prompt` is still passed the path.
 `agy --output-format stream-json --input-format stream-json --dangerously-skip-permissions`
 with one stdin line `{"event":"user","message":{"content":...}}`. `-p` is not
 used (streaming input drops it). Resume is `--conversation <id>` from
-`conversation_id`. `--model` takes an `agy models` slug. Token usage comes
-from the terminal `result.usage` (`input_tokens` minus `cache_read_tokens`).
+`conversation_id`. `--model` takes an `agy models` slug. Token usage is the
+sum of the finished `step_update` usages (one per model call); `input_tokens`
+already leave out `cache_read_tokens`. The terminal `result.usage` is the
+running total of the whole conversation and is not stored (#524). With
+`--output-format json` in `args` there are no steps, and a resumed run
+records that conversation total. agy has no system-prompt slot, so the stable
+prefix stays in the prompt and `system_prompt_flag` is ignored.
 There is no dollar cost. Plan quota is unknown (`/usage` is interactive).
 Sign in by running `agy` (SSH prints a Google URL). Doctor does not start
 that flow. When a run ends on a Gemini (or later family) quota limit, atr

@@ -189,9 +189,12 @@ pub fn extract_usage(kind: &str, value: &Value) -> UsageNumbers {
     // already includes cached tokens (and cache_write). Store uncached so
     // totals match Claude/Grok/Cursor. Codex hit = cache_read / original
     // input (= input + cache_read after this subtract); do not add write.
-    // Codex and Antigravity report input that already includes cache reads.
-    // https://antigravity.google/docs/cli/headless (usage.input_tokens / cache_read_tokens)
-    if kind == "codex" || kind == "agy" {
+    // Antigravity (`agy`) is not normalised here: its `input_tokens` already
+    // leave the cache reads out (#524). Recorded runs (tests/fixtures/usage/
+    // agy-*.json*): a resumed step reports `input_tokens` 2290 and
+    // `cache_read_tokens` 19895 for a ~22k-token prompt, and `total_tokens`
+    // is input + output. Subtracting clamped every agy run to 0 input.
+    if kind == "codex" {
         input = input.saturating_sub(cache_read);
     }
     UsageNumbers {
@@ -204,7 +207,9 @@ pub fn extract_usage(kind: &str, value: &Value) -> UsageNumbers {
 }
 
 /// Cache-hit ratio. `input` is uncached for every kind (Codex is normalized
-/// at extract). Claude-style: cache_read / (input + cache_read + cache_write).
+/// at extract; agy reports it uncached, so agy hit = cache_read / (input +
+/// cache_read) with no cache_write). Claude-style: cache_read / (input +
+/// cache_read + cache_write).
 /// Codex-kind: cache_write is already inside the original input, so
 /// hit = cache_read / (input + cache_read).
 pub fn cache_hit_ratio(kind: &str, u: &UsageNumbers) -> Option<f64> {

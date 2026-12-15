@@ -779,7 +779,7 @@ pub(super) async fn run_claimed_with_proof_timings(
     };
     let resume_delta = !new_session && session.is_some() && !switching && !cannot_resume;
     let repo_label = prompt::repo_label(entry.as_ref().map(|e| e.github.as_str()), &repo, &wt);
-    let has_slot = provider.kind == "codex" || !provider.system_prompt_flag.is_empty();
+    let has_slot = crate::providers::has_system_prompt_slot(&provider);
     // #310: a proof/test lane runs under a standing approval. Its first
     // prompt says so, and so does a resumed turn that brings a comment.
     // Credit carry-over (#504): what earlier runs on this head and Dev
@@ -2441,11 +2441,15 @@ pub(super) fn record_run_usage(
     is_resume: bool,
 ) -> Result<Option<(crate::providers::UsageNumbers, Option<serde_json::Value>)>> {
     let (u, raw_val, raw) = if let Some(raw) = result.usage_raw.last() {
-        (
-            extract_usage(&provider.kind, raw),
-            Some(raw.clone()),
-            raw.to_string(),
-        )
+        // agy (#524): the last raw is the stream-json `result`, whose usage
+        // is the whole conversation's running total. This run's tokens are
+        // the finished steps the runner added up into `result.usage`.
+        let u = if provider.kind == "agy" {
+            result.usage.clone()
+        } else {
+            extract_usage(&provider.kind, raw)
+        };
+        (u, Some(raw.clone()), raw.to_string())
     } else if result.usage.input
         + result.usage.output
         + result.usage.cache_read

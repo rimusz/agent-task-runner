@@ -1249,6 +1249,76 @@ mod tests {
         assert_eq!(repo_from_query(Some("period=today")), None);
     }
 
+    /// #524: `atr usage` over the recorded agy runs (a cold first run, a
+    /// resume, a multi-step run) shows a real hit rate, not 100% with 0 input.
+    #[test]
+    fn agy_fixture_runs_give_a_plausible_hit_rate() {
+        let runs = [
+            (
+                include_str!("../tests/fixtures/usage/agy-first.json"),
+                false,
+            ),
+            (
+                include_str!("../tests/fixtures/usage/agy-resume.jsonl"),
+                true,
+            ),
+            (
+                include_str!("../tests/fixtures/usage/agy-tools.jsonl"),
+                false,
+            ),
+        ];
+        let details: Vec<_> = runs
+            .iter()
+            .map(|(text, is_resume)| {
+                let u = crate::providers::sum_blob_usage("agy", text);
+                crate::db::UsageDetail {
+                    provider: "agy".into(),
+                    input: u.input as i64,
+                    output: u.output as i64,
+                    cache_read: u.cache_read as i64,
+                    cache_write: 0,
+                    cost_usd: 0.0,
+                    is_resume: *is_resume,
+                }
+            })
+            .collect();
+        let day = UsageDay {
+            provider: "agy".into(),
+            day: "2026-12-15".into(),
+            input: details.iter().map(|d| d.input).sum(),
+            output: details.iter().map(|d| d.output).sum(),
+            cache_read: details.iter().map(|d| d.cache_read).sum(),
+            cache_write: 0,
+            cost_usd: 0.0,
+            runs: 3,
+        };
+        assert_eq!(day.input, 21952 + 2290 + 14089);
+        assert_eq!(day.cache_read, 19895 + 14924);
+        // The fixtures are small prompts: count them all in the headline.
+        let mut cfg = empty_cfg();
+        cfg.cache.headline_min_input = 0;
+        let mut r = report_from_days(
+            &cfg,
+            &Period::Hours(24),
+            parse_ymd("2026-12-15").unwrap(),
+            parse_ymd("2026-12-15").unwrap(),
+            std::slice::from_ref(&day),
+        );
+        apply_cache_splits(&cfg, &mut r, &details);
+        let agy = r.by_provider.iter().find(|p| p.provider == "agy").unwrap();
+        assert_eq!(agy.kind, "agy");
+        let hit = agy.hit.unwrap();
+        let want = 34819.0 / (38331.0 + 34819.0);
+        assert!((hit - want).abs() < 1e-9, "{hit}");
+        assert!((0.4..0.6).contains(&hit), "{hit}");
+        assert_eq!(r.first_run.runs, 2);
+        assert_eq!(r.resume.runs, 1);
+        assert!(r.resume.hit.unwrap() > 0.85 && r.resume.hit.unwrap() < 1.0);
+        let text = format_table(&r, GroupBy::Provider);
+        assert!(text.contains("agy"), "{text}");
+        assert!(!text.contains("100%"), "{text}");
+    }
+
     #[test]
     fn headline_excludes_short_and_splits_first_vs_resume() {
         let cfg = empty_cfg();

@@ -27,6 +27,19 @@ pub fn parse_blob(kind: &str, text: &str) -> Vec<ParsedEvent> {
     out
 }
 
+/// A run's tokens from its stdout, added up the way the runner does
+/// (`runner::apply_event` merges every `Usage` event). Tests only.
+#[cfg(test)]
+pub fn sum_blob_usage(kind: &str, text: &str) -> UsageNumbers {
+    let mut total = UsageNumbers::default();
+    for ev in parse_blob(kind, text) {
+        if let ParsedEvent::Usage { usage, .. } = ev {
+            total.merge(&usage);
+        }
+    }
+    total
+}
+
 pub fn parse_value(kind: &str, value: &Value) -> Option<ParsedEvent> {
     if kind == "agy" {
         if let Some(ev) = parse_agy_event(value) {
@@ -122,8 +135,17 @@ pub fn parse_value(kind: &str, value: &Value) -> Option<ParsedEvent> {
 }
 
 /// Antigravity stream-json: `event` is `init`, `step_update`, or `result`.
-/// Per-step usage is not stored (the terminal `result.usage` is the turn total).
 /// https://antigravity.google/docs/cli/headless
+///
+/// Tokens come from the finished `step_update`s, one per model call; the
+/// runner adds them up for the run. The terminal `result.usage` is not used
+/// here: it is the running total of the whole conversation, so after a
+/// resume (`--conversation`) it also holds every earlier run (#524,
+/// `tests/fixtures/usage/agy-resume.jsonl`: step input 2290, result input
+/// 24242 = the first run's 21952 + 2290). The plain `--output-format json`
+/// object has no `event` key and goes through the generic path, which reads
+/// its `usage` (right for a new conversation, the conversation total on a
+/// resume; atr runs agy with stream-json unless `args` say otherwise).
 pub(super) fn parse_agy_event(value: &Value) -> Option<ParsedEvent> {
     let event = value.get("event").and_then(|v| v.as_str())?;
     match event {
@@ -131,7 +153,13 @@ pub(super) fn parse_agy_event(value: &Value) -> Option<ParsedEvent> {
             Some(id) => ParsedEvent::Session(id),
             None => ParsedEvent::Heartbeat,
         }),
-        "step_update" | "user" => Some(ParsedEvent::Heartbeat),
+        "step_update" => Some(
+            value
+                .get("step_update")
+                .and_then(agy_step_usage)
+                .unwrap_or(ParsedEvent::Heartbeat),
+        ),
+        "user" => Some(ParsedEvent::Heartbeat),
         "result" => {
             let inner = value.get("result").unwrap_or(value);
             Some(agy_terminal(inner))
@@ -140,6 +168,25 @@ pub(super) fn parse_agy_event(value: &Value) -> Option<ParsedEvent> {
     }
 }
 
+/// Usage of one finished agy step (a model call). An `ACTIVE` step is still
+/// streaming and never counted, so a step is added once.
+pub(super) fn agy_step_usage(step: &Value) -> Option<ParsedEvent> {
+    step.get("usage").filter(|u| u.is_object())?;
+    let state = step.get("state").and_then(|v| v.as_str()).unwrap_or("DONE");
+    if !state.eq_ignore_ascii_case("DONE") {
+        return None;
+    }
+    Some(ParsedEvent::Usage {
+        usage: extract_usage("agy", step),
+        raw: step.clone(),
+        result_text: None,
+        is_error: false,
+    })
+}
+
+/// The stream-json `result` event: status, response text and errors. Its
+/// usage is the conversation total, so it adds no tokens (the finished steps
+/// already carry this run's); the raw object keeps it for the record.
 pub(super) fn agy_terminal(value: &Value) -> ParsedEvent {
     let status = value
         .get("status")
@@ -154,13 +201,12 @@ pub(super) fn agy_terminal(value: &Value) -> ParsedEvent {
             .unwrap_or_else(|| status.to_string());
         return ParsedEvent::Failed(msg);
     }
-    let usage = extract_usage("agy", value);
     let result_text = value
         .get("response")
         .or_else(|| value.get("error"))
         .map(value_to_string);
     ParsedEvent::Usage {
-        usage,
+        usage: UsageNumbers::default(),
         raw: value.clone(),
         result_text,
         is_error: failed || value.get("error").is_some_and(|e| !e.is_null()),

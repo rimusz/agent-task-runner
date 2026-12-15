@@ -51,6 +51,50 @@ fn record_run_usage_last_event_wins_and_is_idempotent() {
 }
 
 #[test]
+fn record_run_usage_agy_stores_the_summed_steps_not_the_conversation_total() {
+    // #524: the last raw of an agy run is the stream-json `result`, whose usage
+    // is the running total of the whole conversation. The run's own tokens are
+    // the finished steps the runner added up.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-a", "/repo", None).unwrap();
+    let run = db.start_run("acme-a", "agy", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    let agy = stub_provider("agy", "--conversation");
+    let result = runner::RunResult {
+        outcome: "success".into(),
+        exit_code: Some(0),
+        session_id: Some("s".into()),
+        usage: crate::providers::UsageNumbers {
+            input: 2290,
+            output: 22,
+            cache_read: 19895,
+            cache_write: 0,
+            cost_usd: None,
+        },
+        usage_raw: vec![
+            serde_json::json!({"state":"DONE","usage":{"input_tokens":2290,"output_tokens":22,"cache_read_tokens":19895}}),
+            serde_json::json!({"status":"SUCCESS","num_turns":2,"usage":{"input_tokens":24242,"output_tokens":45,"cache_read_tokens":19895}}),
+        ],
+        snippet: String::new(),
+        classified: None,
+        stderr: String::new(),
+    };
+    let (u, raw) = record_run_usage(&db, run, Some(1), &agy, &result, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!((u.input, u.output, u.cache_read), (2290, 22, 19895));
+    assert!(crate::cache_miss::usage_has_cache_numbers(&u, raw.as_ref()));
+    let rows = db.list_usage_for_run(run).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].input, rows[0].output, rows[0].cache_read),
+        (2290, 22, 19895)
+    );
+    assert_eq!(rows[0].cost_kind.as_deref(), Some("plan"));
+}
+
+#[test]
 fn record_run_usage_plan_when_subscription_has_no_cost() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("s.db")).unwrap();
