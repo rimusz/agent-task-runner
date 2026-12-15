@@ -592,6 +592,9 @@ pub struct Config {
     /// `[hub_report]`: where this worker pushes its task reports and
     /// heartbeat. Off (empty `hub_url`) by default.
     pub hub_report: crate::hub_report::Settings,
+    /// `[prompt_alert]`: opt-in worker check for macOS human prompts and daily
+    /// CLI login health (#510). Off by default.
+    pub prompt_alert: crate::prompt_alert::Settings,
     /// `[hub]`: off by default.
     pub hub: crate::hub_config::HubConfig,
     /// `[[worker]]` entries (used only when the hub is enabled).
@@ -2135,6 +2138,7 @@ impl Config {
                 resume: raw.restart.resume,
             },
             hub_report: crate::hub_report::parse_settings(raw.hub_report)?,
+            prompt_alert: crate::prompt_alert::parse_settings(raw.prompt_alert)?,
             host: parse_host(raw.host)?,
             workers: crate::hub_config::parse_workers(raw.workers, &hub)?,
             hub,
