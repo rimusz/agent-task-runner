@@ -452,7 +452,7 @@ pub fn record_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db:
         .provider
         .clone()
         .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "atr".into());
+        .unwrap_or_else(|| crate::providers::INTERNAL_PROVIDER.into());
     let first = shared.db.wall_clock_started(key).ok().flatten();
     let runs = shared.db.list_runs(Some(key)).map(|r| r.len()).unwrap_or(0);
     let run_id = match shared.db.start_run(key, &provider, "") {
@@ -604,7 +604,10 @@ pub fn fail_strict_arm(
             let _ = shared.db.insert_event(id, "arm_unavailable", &detail);
         }
         None => {
-            let provider = task.provider.clone().unwrap_or_else(|| "atr".into());
+            let provider = task
+                .provider
+                .clone()
+                .unwrap_or_else(|| crate::providers::INTERNAL_PROVIDER.into());
             if let Ok(id) = shared.db.start_run(key, &provider, "") {
                 let _ = shared.db.insert_event(id, "arm_unavailable", &detail);
                 let _ = shared.db.finish_run(id, "arm_unavailable", None);

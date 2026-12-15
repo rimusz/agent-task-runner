@@ -518,6 +518,17 @@ pub fn build(db: &Db, cfg: &Config, cache: &HistoryCache, now: Timestamp) -> Val
     build_range(db, cfg, cache, now, &range)
 }
 
+/// A row of atr's own marker runs (`task_timeout`, `arm_unavailable`) that a
+/// worker older than #527 still reports under the provider `atr`: runs but no
+/// tokens, as no provider CLI ran. Not a provider of the Providers box.
+fn is_marker_row(r: &HubUsageDay) -> bool {
+    r.provider == crate::providers::INTERNAL_PROVIDER
+        && r.input == 0
+        && r.cached == 0
+        && r.cache_write == 0
+        && r.output == 0
+}
+
 /// The `history` object for `/hub.json` (#338): `days[]` (the buckets, UTC,
 /// oldest first: days, or hours when `unit` is `hour`),
 /// `providers[{name, kind, by_day[], by_worker{}}]` aligned to `days`,
@@ -576,6 +587,9 @@ pub fn build_range(
         let Some(&i) = index.get(r.day.as_str()) else {
             continue;
         };
+        if is_marker_row(r) {
+            continue;
+        }
         let p = provs.entry(r.provider.clone()).or_insert_with(|| {
             (
                 String::new(),
@@ -774,6 +788,45 @@ status_url = "http://127.0.0.1:2/status"
         assert!(p["by_worker"]["m1"][28]["input"] == 0);
         assert!(h["missing"].as_array().unwrap().is_empty());
         assert_eq!(h["workers"][0]["state"], "ok");
+    }
+
+    /// #527: fake worker reports with atr's own marker runs (provider `atr`,
+    /// runs but no tokens) next to real providers: the Providers box lists
+    /// only the real ones, and their totals do not change.
+    #[test]
+    fn marker_runs_named_atr_are_not_a_provider() {
+        let (_d, db) = db();
+        let cache = HistoryCache::default();
+        let cfg = cfg();
+        let marker = |day: &str| {
+            json!({"day": day, "provider": "atr", "kind": "", "runs": 3,
+                   "successes": 0, "input": 0, "cached": 0, "cache_write": 0,
+                   "output": 0, "cost_usd": null})
+        };
+        refresh_with(&db, &cache, &cfg.workers, now(), INTERVAL, &|w| {
+            Ok(match w.name.as_str() {
+                "mhost" => body(vec![
+                    row("2026-12-07", "claude", 100, Some(1.5)),
+                    marker("2026-12-07"),
+                ]),
+                _ => body(vec![
+                    row("2026-12-06", "grok", 50, None),
+                    marker("2026-12-06"),
+                ]),
+            })
+        });
+        let h = build(&db, &cfg, &cache, now());
+        let names: Vec<&str> = h["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["claude", "grok"], "{h}");
+        assert_eq!(h["providers"][0]["totals"]["runs"], 2);
+        assert_eq!(h["providers"][1]["totals"]["runs"], 2);
+        assert_eq!(h["totals"]["runs"], 4);
+        assert_eq!(h["totals"]["input"], 150);
     }
 
     #[test]
