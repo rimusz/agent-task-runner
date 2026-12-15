@@ -2623,7 +2623,9 @@ provider's prompt cache) stays warm. A worker is busy when its host gate
 would hold a new turn (`/status` `host.waiting`: load, memory, pressure,
 swap, cooldown) or its load per core is over its `[host] max_load` (else
 `placement_max_load`). When every listed worker is busy, the lightest of them
-takes the turn; a drained or held worker only when no other is up. Each
+takes the turn; a drained or held worker only when no other is up. An entry
+that names no worker that is up is skipped; when no entry matches one, the
+lightest worker takes the turn. Each
 worker keeps its own conversation, memory, items and reminders, so a chat
 that moves starts a fresh session there. Empty (the default) keeps the
 behaviour above: `assistant_worker`, else the hub's kept pick;
@@ -2636,8 +2638,9 @@ from worker <name> (<why>)` after a move. `assistant_move_after` (default
 `60s`, `0` = never): a turn still queued after this long moves to a worker
 that is not busy. The old worker drops it only while it has not started (an
 older worker that does not know the move keeps it), and the new one gets the
-same messages (a follow-up sent while the turn waits joins it on the same
-worker, and a move carries all of them, in order). A turn waiting behind the
+turn's messages, in order, as one message in one request; when that request
+fails they go back to the old worker. A follow-up sent while the turn waits
+or runs stays on the same worker and joins it. A turn waiting behind the
 chat's reply still running there is tended until that reply ends; its own
 wait starts then. A turn moves at most twice. Slack turns are placed the same
 way, but their message does not change and they are never moved. Details:

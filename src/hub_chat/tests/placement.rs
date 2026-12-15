@@ -39,6 +39,7 @@ fn age_turn(m: &Mesh, secs: i64) {
     let mut t = turn(m).expect("a turn the hub tends");
     t.at -= secs;
     t.first -= secs;
+    t.posted -= secs;
     m.hub
         .db
         .meta_set("hub_assistant_turn:42", &serde_json::to_string(&t).unwrap())
@@ -134,8 +135,8 @@ fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
         Some("m2")
     );
 
-    // Its run starts on m2: the message says it is thinking there, and the
-    // hub stops tending it.
+    // Its run starts on m2: the message says it is thinking there. The hub
+    // tends it until the answer takes the message's place.
     seen(
         &m,
         "m2",
@@ -148,6 +149,10 @@ fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
     );
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(hub_sent(&m, "is thinking… (worker m2)"));
+    assert_eq!(turn(&m).unwrap().worker, "m2");
+    let hcfg = m.hub.config.read().unwrap().telegram.clone();
+    crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
+    crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(turn(&m).is_none());
 }
 
@@ -273,7 +278,7 @@ fn a_follow_up_joins_the_queued_turn_and_a_move_carries_both() {
     assert_eq!(bodies(&m.worker), ["first message", "second message"]);
     assert!(bodies(&m2.shared).is_empty());
     assert_eq!(turn(&m).unwrap().worker, "m1");
-    // m1 gets busy; the turn moves with both messages, in order.
+    // m1 gets busy; the turn moves with both messages, in order, as one.
     seen(
         &m,
         "m1",
@@ -288,7 +293,7 @@ fn a_follow_up_joins_the_queued_turn_and_a_move_carries_both() {
     age_turn(&m, 90);
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert_eq!(turn(&m).unwrap().worker, "m2");
-    assert_eq!(bodies(&m2.shared), ["first message", "second message"]);
+    assert_eq!(bodies(&m2.shared), ["first message\n\nsecond message"]);
     assert!(bodies(&m.worker).is_empty(), "none stranded on m1");
 }
 
@@ -351,5 +356,89 @@ fn a_follow_up_behind_a_running_reply_stays_behind_then_moves() {
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert_eq!(turn(&m).unwrap().worker, "m2");
-    assert!(bodies(&m2.shared).contains(&"second".to_string()));
+    assert_eq!(bodies(&m2.shared), ["first\n\nsecond"]);
+}
+
+#[test]
+fn a_follow_up_during_a_running_reply_stays_on_that_busy_worker() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first")));
+    // The reply runs on m1, which is busy now; m2 is idle. The hub has seen
+    // it running a few times.
+    running_on(&m.worker);
+    seen(
+        &m,
+        "m1",
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "running"}]),
+            json!({}),
+        ),
+    );
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert_eq!(turn(&m).expect("tended while running").worker, "m1");
+    // A follow-up joins the reply in progress on m1, not a fresh session.
+    let outs = say(&m.hub, &tg_msg("second"));
+    assert!(
+        outs.iter()
+            .any(|o| o.text == "⏳ queued behind the current reply on worker m1…"),
+        "{outs:?}"
+    );
+    send_all(&m, outs);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.behind && t.worker == "m1", "{t:?}");
+    assert!(m2.shared.db.get_task("tg42").unwrap().is_none());
+}
+
+#[test]
+fn a_move_the_new_worker_refuses_goes_back_whole() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    send_all(&m, say(&m.hub, &tg_msg("second message")));
+    // m2 now holds another key: it refuses the turn.
+    let key = m2
+        .shared
+        .config
+        .read()
+        .unwrap()
+        .hub_report
+        .command_token_file
+        .clone()
+        .expect("m2 key file");
+    std::fs::write(&key, "another-key-0123456789\n").unwrap();
+    seen(
+        &m,
+        "m1",
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "queued"}]),
+            json!({}),
+        ),
+    );
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    age_turn(&m, 90);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.worker == "m1" && t.stay && t.moves == 0, "{t:?}");
+    // One request was refused: nothing on m2, every message back on m1 in
+    // order, waiting there again.
+    assert!(bodies(&m2.shared).is_empty());
+    assert_eq!(bodies(&m.worker), ["first message", "second message"]);
+    assert_eq!(
+        m.worker.db.get_task("tg42").unwrap().unwrap().status,
+        "queued"
+    );
 }

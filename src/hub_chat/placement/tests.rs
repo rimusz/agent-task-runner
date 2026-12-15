@@ -317,3 +317,19 @@ fn assistant_hosts_parse_and_check() {
     assert!(load("assistant_hosts = [\" \"]").is_err());
     assert!(load("assistant_move_after = \"soon\"").is_err());
 }
+
+#[test]
+fn a_lost_answer_is_read_again_before_anything_moves() {
+    assert!(ambiguous(
+        "no answer from worker m1 at http://x (timed out); it may or may not have done it. Check /status before trying again."
+    ));
+    assert!(!ambiguous(
+        "worker m1 refused it (its run has started). The turn stays there."
+    ));
+    // After a lost drop answer: the old worker still lists it queued or
+    // running, so it kept it; waiting, or gone, means it let go.
+    assert!(!let_go(Some("queued")));
+    assert!(!let_go(Some("running")));
+    assert!(let_go(Some("waiting")));
+    assert!(let_go(None));
+}
