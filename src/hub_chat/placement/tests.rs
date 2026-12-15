@@ -344,3 +344,21 @@ fn a_lost_answer_is_read_again_before_anything_moves() {
     assert_eq!(took_it(Some(None), sent), Some(false));
     assert_eq!(took_it(None, sent), None);
 }
+
+#[test]
+fn a_drop_refusal_keeps_the_turn_only_when_it_ran_or_the_worker_is_older() {
+    assert!(stays(
+        "worker m1 refused it (its run has started). The turn stays there."
+    ));
+    assert!(stays(
+        "worker m1 refused it (it already ran). The turn stays there."
+    ));
+    assert!(stays(
+        "worker m1 refused it (bad request: unknown variant `move`). The turn stays there."
+    ));
+    // A blip or a key problem: tried again after another wait.
+    assert!(!stays(
+        "worker m1 is not reachable at http://x (connection refused). The turn stays there."
+    ));
+    assert!(!stays("worker m1 refused the key: …"));
+}

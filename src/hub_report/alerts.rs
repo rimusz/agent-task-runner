@@ -620,6 +620,7 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
             let _ = db.meta_delete(&format!("{SENT}{id}"));
         }
     }
+    let mut kept = std::collections::HashSet::new();
     for (id, raw) in db.meta_with_prefix(OUTBOX).unwrap_or_default() {
         let key = format!("{OUTBOX}{id}");
         let sent = db.meta_get(&format!("{SENT}{id}")).ok().flatten().is_some();
@@ -644,7 +645,12 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
                 let assistant = crate::telegram::is_assistant_key(&a.task);
                 if assistant {
                     if let Some((chat, thread)) = crate::telegram::parse_tg_target(&a.reply_to) {
-                        crate::telegram::end_hub_interim(shared, &cfg.telegram, chat, thread);
+                        // #525: kept for a follow-up that waited behind it.
+                        if crate::hub_chat::placement::answer_ends_interim(
+                            shared, chat, thread, &mut kept,
+                        ) {
+                            crate::telegram::end_hub_interim(shared, &cfg.telegram, chat, thread);
+                        }
                     }
                 }
                 let task_ref = if a.task.is_empty() || assistant {

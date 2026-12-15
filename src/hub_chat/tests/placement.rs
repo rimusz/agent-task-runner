@@ -641,3 +641,67 @@ fn a_follow_up_behind_a_reply_shows_thinking_when_its_own_run_starts() {
     assert!(!t.behind, "{t:?}");
     assert!(t.shown.ends_with("is thinking… (worker m1)"), "{}", t.shown);
 }
+
+#[test]
+fn the_first_answer_keeps_the_message_for_a_follow_up_that_then_moves() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    report_once(&m);
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    // A long first message (alone near the request limit) runs on m1.
+    let long = "x".repeat(4000);
+    send_all(&m, say(&m.hub, &tg_msg(&long)));
+    running_on(&m.worker);
+    // The follow-up edits the one "thinking" message, not a second one.
+    let outs = say(&m.hub, &tg_msg("short follow-up"));
+    let bubble = outs
+        .iter()
+        .find(|o| o.text.starts_with("⏳ queued behind"))
+        .unwrap_or_else(|| panic!("{outs:?}"));
+    assert_eq!(bubble.edit_message_id, Some(501));
+    send_all(&m, outs);
+    // The first reply's answer comes back through the hub's bot.
+    m.worker.inflight.lock().unwrap().clear();
+    let first: Vec<i64> = m
+        .worker
+        .db
+        .pending_messages("tg42")
+        .unwrap()
+        .iter()
+        .filter(|x| x.body == long)
+        .map(|x| x.id)
+        .collect();
+    let run = m.worker.db.start_run("tg42", "claude", "opus").unwrap();
+    m.worker.db.mark_consumed(&first, run).unwrap();
+    m.worker
+        .db
+        .insert_event(
+            run,
+            "assistant",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"FIRST-ANSWER"}]}}"#,
+        )
+        .unwrap();
+    m.worker.db.finish_run(run, "success", Some(0)).unwrap();
+    m.worker.db.set_status("tg42", "queued").unwrap();
+    crate::telegram::deliver_assistant_result(&m.worker, "tg42", run, "success");
+    report_once(&m);
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert!(hub_sent(&m, "FIRST-ANSWER"));
+    // The message stays up for the follow-up, whose own wait starts now.
+    assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_some());
+    let t = turn(&m).expect("the follow-up is still tended");
+    assert!(!t.behind && t.worker == "m1", "{t:?}");
+    // Queued on a busy m1 past the limit: it moves. The hub's copy is over
+    // one request, but only the waiting message moves, and it fits.
+    seen(&m, "m1", busy_queued());
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    age_turn(&m, 90);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.worker == "m2" && !t.stay, "{t:?}");
+    assert_eq!(bodies(&m2.shared), ["short follow-up"]);
+    assert!(bodies(&m.worker).is_empty());
+}

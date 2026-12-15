@@ -37,11 +37,15 @@ const META_CHAT_PICK: &str = "hub_assistant_chat_worker:";
 const META_TURN: &str = "hub_assistant_turn:";
 /// A turn moves at most this many times.
 const MAX_MOVES: u32 = 2;
-/// A turn is tended at most this long after its message came.
+/// A turn is tended at most this long after its last message, move or
+/// running read.
 const KEEP_TURN_SECS: i64 = 30 * 60;
 /// The "thinking" message may not be up yet this long after the turn was
 /// handed over (the bot sends it after the route returns).
 const SEND_GRACE_SECS: i64 = 20;
+/// A turn whose row is over (not queued or running) while its message is
+/// still up is ended this long after.
+const IDLE_END_SECS: i64 = 90;
 /// How often the hub looks at the turns it tends.
 const TEND_EVERY: Duration = Duration::from_secs(5);
 /// A turn's worker is read again when its last read is this old.
@@ -253,8 +257,8 @@ pub struct Turn {
     pub thread: Option<i64>,
     /// The latest message.
     pub text: String,
-    /// Every message of the turn, oldest first: the hub's copy, moved when
-    /// the old worker's own list is lost.
+    /// Every message of the turn, oldest first (a move sends what the
+    /// worker hands over, not this).
     #[serde(default)]
     pub texts: Vec<String>,
     /// When the message came (unix seconds).
@@ -296,6 +300,9 @@ pub struct Turn {
     /// turn.
     #[serde(default)]
     pub seen_up: bool,
+    /// When its row was first seen over (not queued or running); 0 = not.
+    #[serde(default)]
+    pub idle_since: i64,
 }
 
 impl Turn {
@@ -426,9 +433,15 @@ pub fn took(
     let behind = o.text == crate::telegram::INTERIM_QUEUED_TEXT;
     // A follow-up to a turn the hub tends on this worker ([`holder`]) joins
     // it: the wait, the moves and where it came from carry on.
+    let up = crate::telegram::hub_interim(shared, req.chat, req.thread);
     let earlier = tended(&shared.db, req.chat, req.thread)
         .filter(|t| t.worker == w.name)
-        .filter(|_| crate::telegram::hub_interim(shared, req.chat, req.thread).is_some());
+        .filter(|_| up.is_some());
+    // A follow-up shows on the turn's one "thinking" message (edited), not
+    // a second one the earlier answer would take down.
+    if earlier.is_some() {
+        o.edit_message_id = up.map(|(id, _)| id);
+    }
     let state = if behind {
         TurnState::Behind
     } else if let Some(why) = busy {
@@ -458,12 +471,43 @@ pub fn took(
     turn.text = req.text.clone();
     turn.texts.push(req.text.clone());
     turn.posted = t;
-    turn.seen_up = false;
     turn.shown = o.text.clone();
     turn.markup = o.markup.clone();
     turn.behind = behind;
     turn.behind_run.clear();
     turn.save(&shared.db);
+}
+
+/// Hub side, from `hub_report::flush_chat_alerts`: an assistant answer for
+/// `chat` (topic `thread`) arrived. False when the hub keeps the "thinking"
+/// message: the answer is for the reply a tended follow-up waited behind,
+/// and that follow-up's own wait starts now. `kept`: chats this flush
+/// already kept it for (the parts of one answer).
+pub fn answer_ends_interim(
+    shared: &Shared,
+    chat: i64,
+    thread: Option<i64>,
+    kept: &mut std::collections::HashSet<String>,
+) -> bool {
+    let id = chat_id(chat, thread);
+    if kept.contains(&id) {
+        return false;
+    }
+    let lock = chat_lock(chat, thread);
+    let _held = crate::util::lock_or_recover(&lock);
+    let Some(mut turn) = tended(&shared.db, chat, thread).filter(|t| t.behind) else {
+        return true;
+    };
+    turn.behind = false;
+    turn.behind_run.clear();
+    turn.at = unix_now();
+    turn.idle_since = 0;
+    let agent = crate::telegram::configured_agent_name(shared);
+    let text = state_text(&agent, &turn.worker, TurnState::Queued(None), turn.moved());
+    show(shared, &mut turn, text);
+    turn.save(&shared.db);
+    kept.insert(id);
+    false
 }
 
 /// The turn's row on its worker's `/status`: its status and why it waits.
@@ -538,7 +582,7 @@ pub fn tend_turns(shared: &Shared) {
 /// One turn; false when it needs no more tending.
 fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     let t = unix_now();
-    if t - turn.first > KEEP_TURN_SECS {
+    if t - turn.at.max(turn.posted) > KEEP_TURN_SECS {
         return false;
     }
     // Its answer took the "thinking" message's place: done. Not up yet,
@@ -560,6 +604,12 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     };
     let key = turn.key();
     let row = view.status.as_ref().and_then(|s| row_of(s, &key));
+    if row
+        .as_ref()
+        .is_some_and(|(s, _)| matches!(s.as_str(), "queued" | "running"))
+    {
+        turn.idle_since = 0;
+    }
     let agent = crate::telegram::configured_agent_name(shared);
     match row {
         // The chat's earlier reply still runs: this turn waits behind it.
@@ -620,7 +670,21 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
             turn.save(&shared.db);
             true
         }
-        // Not listed yet, or over: its answer is on its way.
+        // Over there and its message still up a minute later (its answer
+        // went by while the hub kept the message for a follow-up): done.
+        Some(_) if turn.idle_since > 0 && t - turn.idle_since > IDLE_END_SECS => {
+            let cfg_tg = cfg.telegram.clone();
+            crate::telegram::end_hub_interim(shared, &cfg_tg, turn.chat, turn.thread);
+            false
+        }
+        Some(_) => {
+            if turn.idle_since == 0 {
+                turn.idle_since = t;
+                turn.save(&shared.db);
+            }
+            true
+        }
+        // Not listed yet: its answer is on its way.
         _ => true,
     }
 }
@@ -673,6 +737,20 @@ fn ambiguous(e: &str) -> bool {
     e.contains("may or may not")
 }
 
+/// A drop refusal after which the turn stays where it is for good: it ran
+/// or runs there, or that worker is older than the move.
+fn stays(e: &str) -> bool {
+    [
+        "run has started",
+        "already ran",
+        "not queued",
+        "no such turn",
+        "unknown variant",
+    ]
+    .iter()
+    .any(|w| e.contains(w))
+}
+
 /// After a chat request whose answer was lost: does the worker have the
 /// turn? `row`: its row as read again (`None`: the read failed; `Some(None)`:
 /// not listed) with its status and `run_started_at`; `sent`: when the hub
@@ -703,13 +781,6 @@ fn move_turn(
     why: &str,
 ) -> bool {
     let joined = |bodies: &[String]| bodies.join("\n\n");
-    // Longer than one chat request can carry: it stays (unless a drop may
-    // have gone through; that one is settled first).
-    if joined(&turn.texts).len() > MAX_TEXT && !turn.dropping {
-        tracing::info!(worker = %old.name, "hub: the assistant turn is too long to move in one request; it stays");
-        turn.stay = true;
-        return false;
-    }
     let views = views(shared);
     let mut skip = vec![old.name.clone()];
     if !turn.from.is_empty() {
@@ -754,9 +825,13 @@ fn move_turn(
             turn.dropping = true;
             return false;
         }
+        // It ran (or runs) there, or an older worker without the move:
+        // it stays. Anything else (not reachable, a key problem) is tried
+        // again after another `assistant_move_after`.
         Err(e) => {
             tracing::info!(worker = %old.name, task = %key, "hub: the assistant turn stays where it is: {e}");
-            turn.stay = true;
+            turn.stay = stays(&e);
+            turn.at = unix_now();
             turn.dropping = false;
             return false;
         }
@@ -784,6 +859,11 @@ fn move_turn(
     };
     if target.name == old.name {
         hand_back(turn, "no other worker is up");
+        return false;
+    }
+    // Longer than one chat request can carry: it stays.
+    if joined(&bodies).len() > MAX_TEXT {
+        hand_back(turn, "too long to move in one request");
         return false;
     }
     let new = target;
