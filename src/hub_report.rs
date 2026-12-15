@@ -334,6 +334,14 @@ pub struct Report {
     /// `chat_alerts`, so it gets none), an older worker never sends it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts: Vec<ChatAlert>,
+    /// Active macOS prompts waiting on a human (`[prompt_alert] enabled`, #510).
+    /// `None` when disabled, non-macOS, or before the first check completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_state: Option<Vec<crate::prompt_alert::PromptState>>,
+    /// Checked CLI login health (`[prompt_alert] login_check`, #510).
+    /// `None` when disabled or before the first check completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_health: Option<Vec<crate::prompt_alert::LoginStatus>>,
 }
 
 /// What the worker says about itself in every report.
@@ -926,6 +934,8 @@ pub struct Reporter {
     held_in_flight: Vec<(String, String)>,
     /// Ids of the task alert cards the report in flight carries (#447).
     alerts_in_flight: Vec<String>,
+    /// Revision of `shared.prompt_alert` last sent (#510).
+    prompt_alert_rev: u64,
 }
 
 /// The one warning of an outage, written at the first failed report. It
@@ -997,10 +1007,17 @@ impl Reporter {
         let interval = cfg.hub_report.heartbeat_interval;
         let retry = interval.min(RETRY_MAX);
         let upgrade_to = crate::follow_hub::asking(&shared.db);
+        let (prompt_state, login_health, prompt_alert_rev) = shared.prompt_alert.snapshot();
         let due = match (self.last_attempt, self.last_ok) {
             (None, _) => true,
-            // A new ask for the upgrade slot (or giving it back) goes now.
-            (Some(_), Some(_)) if self.failures == 0 && upgrade_to != self.asked => true,
+            // A new ask for the upgrade slot (or giving it back), or a
+            // prompt/login health update, goes now.
+            (Some(_), Some(_))
+                if self.failures == 0
+                    && (upgrade_to != self.asked || prompt_alert_rev != self.prompt_alert_rev) =>
+            {
+                true
+            }
             // The last report failed: wait `retry`, whatever is queued.
             (Some(at), _) if self.failures > 0 => at.elapsed() >= retry,
             (Some(_), Some(ok)) => {
@@ -1015,6 +1032,7 @@ impl Reporter {
         }
         self.last_attempt = Some(Instant::now());
         self.asked = upgrade_to.clone();
+        self.prompt_alert_rev = prompt_alert_rev;
         // #424: the needs_attention events held for the hub ride on every
         // report, after the queue, until the hub says it stored them.
         let held = if matches!(target, Target::Http { .. }) {
@@ -1045,6 +1063,8 @@ impl Reporter {
             cancelled: self.cancel_acks.clone(),
             upgrade_to,
             alerts,
+            prompt_state,
+            login_health,
         })
     }
 
@@ -1618,9 +1638,24 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
             return refuse(500, "the hub could not store the report");
         }
     };
+    // #510: worker-reported macOS human prompts and daily CLI login health.
+    // Stored in the hub's state db before answering; flushed by hub::run_loop.
+    let pa_alerts = match crate::prompt_alert::take_report(
+        &shared.db,
+        &worker.name,
+        report.prompt_state.as_deref(),
+        report.login_health.as_deref(),
+        Timestamp::now(),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(worker = %worker.name, "hub: prompt/login alert state not stored: {e:#}");
+            return refuse(500, "the hub could not store the report");
+        }
+    };
     // The hub loop hands stored cards to the bot on its next pass; the push
     // makes that pass now. Not here: a send must not hold up the answer.
-    let poll = !events.is_empty() || report.boot || !alerts_stored.is_empty();
+    let poll = !events.is_empty() || report.boot || !alerts_stored.is_empty() || pa_alerts > 0;
     if poll {
         shared.hub_link.push();
     } else {

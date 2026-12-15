@@ -65,6 +65,7 @@ pub mod poolslots;
 pub mod presets;
 pub mod probe;
 pub mod prompt;
+pub mod prompt_alert;
 pub mod proof_credit;
 pub mod proof_evidence;
 pub mod proof_preflight;

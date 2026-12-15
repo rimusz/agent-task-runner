@@ -384,6 +384,16 @@ bind = "127.0.0.1"
 # heartbeat_interval = "30s"          # 5s to 10m
 # command_token_file = ""             # same key as the hub's [hub] command_token_file: chat /drain, /undrain, /workers, /hosts, /hub cycles|reassign|reset go to the hub, a bot in the hub service hands task commands and assistant chat here, and reports carry it
 #
+# Opt-in per-worker checks for macOS prompts waiting on a human (text only;
+# no screen capture) and daily CLI login health. Both default to off and
+# report to the hub over [hub_report]; only the hub sends chat alerts.
+# [prompt_alert]
+# enabled = false                     # macOS workers only; ignored on non-macOS
+# interval = "5m"                     # 1m to 1h
+# login_check = false                 # daily CLI login health check (macOS and Linux)
+# login_interval = "24h"              # 1m to 7d
+# login_warn_before = "72h"           # 1h to 30d; report logins expiring within this window
+#
 # Upgrade this worker to the hub's exact atr version by itself, when idle,
 # one worker at a time (needs [hub_report] hub_url). Off by default.
 # [upgrade]
