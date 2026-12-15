@@ -202,9 +202,10 @@ pub struct RawWorktree {
     /// releases one. Absent means `24h`.
     #[serde(default)]
     pub held_slot_release_after: Option<String>,
-    /// Release the pool slot of an idle TUI or Telegram assistant session
-    /// after this long without a turn (same save-then-release path). Absent
-    /// or `off` (the default) never releases a session's slot.
+    /// Release the pool slot of an idle TUI or chat assistant session
+    /// (Telegram or Slack) after this long without a turn (same
+    /// save-then-release path). Absent or `off` (the default) never releases
+    /// a session's slot.
     #[serde(default)]
     pub held_slot_idle_release: Option<String>,
 }

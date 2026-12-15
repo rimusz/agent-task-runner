@@ -825,7 +825,7 @@ pub(crate) async fn run_cli_with_options(
     }
     // Busy host: cap cargo build/test parallelism for this agent's builds.
     {
-        let heavy = crate::slots::live_counts(cfg, db, std::iter::empty::<&str>()).coding;
+        let heavy = crate::slots::live_heavy(cfg, db);
         let busy = crate::compute::build_env(&cfg.host, &crate::host::sample(), heavy, &spec.env);
         if !busy.is_empty() {
             tracing::info!(task = %task_key, env = ?busy, "host busy: capping build parallelism");
