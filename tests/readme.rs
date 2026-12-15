@@ -746,3 +746,235 @@ fn hub_examples_in_the_example_config_load_when_uncommented() {
     assert_eq!(worker.shared_config.hub_url, "http://127.0.0.1:7421");
     assert!(atr::config::unknown_keys(&worker_text).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// #507: every backticked or shell-fenced `atr <word>` across README.md,
+// docs/ and skills/ names a real subcommand in `atr --help`.
+
+/// Backticked phrases that start with `atr <word>` but are prose, output text,
+/// or an explicit "this command does not exist" note rather than a CLI call.
+fn is_non_command_atr_span(span: &str) -> bool {
+    matches!(
+        span,
+        "atr on PATH"
+            | "atr behind the hub"
+            | "atr newer than the hub"
+            | "atr assistant"
+            | "atr unlock"
+    ) || span.starts_with("atr is not running")
+        || span.starts_with("atr review (")
+}
+
+fn is_subcommand_word(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_lowercase())
+        && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    tok.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+fn subcommand_from_segment(seg: &str) -> Option<&str> {
+    let mut it = seg.split_whitespace().peekable();
+    while it.peek().is_some_and(|t| is_env_assignment(t)) {
+        it.next();
+    }
+    if it.next()? != "atr" {
+        return None;
+    }
+    while let Some(&tok) = it.peek() {
+        if tok == "--allow-newer-db" || tok.starts_with("--config=") {
+            it.next();
+        } else if tok == "--config" {
+            it.next();
+            it.next()?;
+        } else {
+            break;
+        }
+    }
+    let word = it.next()?;
+    is_subcommand_word(word).then_some(word)
+}
+
+fn split_shell_segments(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep_len = if bytes[i..].starts_with(b"&&") || bytes[i..].starts_with(b"||") {
+            2
+        } else if bytes[i] == b';' {
+            1
+        } else if bytes[i..].starts_with(b" | ") {
+            3
+        } else {
+            0
+        };
+        if sep_len > 0 {
+            out.push(&s[start..i]);
+            i += sep_len;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn is_shell_fence_lang(lang: &str) -> bool {
+    matches!(lang, "" | "sh" | "bash" | "zsh" | "shell" | "console")
+}
+
+/// Extract `(1-based line, subcommand, raw snippet)` for every `atr <word>`
+/// command in inline backticks or shell code fences.
+fn doc_atr_subcommands(text: &str) -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut shell_fence = false;
+    for (idx, line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_fence {
+                in_fence = true;
+                let lang = rest.split_whitespace().next().unwrap_or("");
+                shell_fence = is_shell_fence_lang(lang);
+            } else {
+                in_fence = false;
+                shell_fence = false;
+            }
+            continue;
+        }
+        if in_fence {
+            if !shell_fence || trimmed.starts_with('#') {
+                continue;
+            }
+            let code = trimmed
+                .split_once(" #")
+                .map_or(trimmed, |(before, _)| before)
+                .trim();
+            for seg in split_shell_segments(code) {
+                if let Some(word) = subcommand_from_segment(seg) {
+                    out.push((lineno, word.to_string(), seg.trim().to_string()));
+                }
+            }
+            continue;
+        }
+        let mut buf = line;
+        while let Some(start) = buf.find('`') {
+            let rest = &buf[start + 1..];
+            let Some(end) = rest.find('`') else {
+                break;
+            };
+            let inner = rest[..end].trim();
+            if !is_non_command_atr_span(inner) {
+                for seg in split_shell_segments(inner) {
+                    if let Some(word) = subcommand_from_segment(seg) {
+                        out.push((lineno, word.to_string(), inner.to_string()));
+                    }
+                }
+            }
+            buf = &rest[end + 1..];
+        }
+    }
+    out
+}
+
+fn collect_md_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .map(|e| e.expect("read_dir entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_md_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn doc_atr_subcommands_catches_unknown_and_skips_non_commands() {
+    let sample = r#"
+Use `atr tasks <key>`, `atr show <key>`, `atr run`, `ATR_CONFIG=hub.toml atr bogus`,
+`atr --allow-newer-db bogus`, `atr --config /tmp/c.toml bogus`, `atr review <key>`,
+`echo hi | atr piped`.
+Ignore `atr --version`, `atr --repo .`, `atr <command>`, `atr 0.1.81`,
+`atr hub: more than one class label`, `atr on PATH`, `atr behind the hub`,
+`atr newer than the hub`, `atr assistant`, `atr is not running at …`,
+`atr review (cli) <sha>: PASS|CHANGES`, and `atr unlock`.
+```sh
+# atr commented
+atr service restart && atr fake-shell
+```
+```toml
+atr = ["rhost"]
+```
+"#;
+    let words: Vec<String> = doc_atr_subcommands(sample)
+        .into_iter()
+        .map(|(_, w, _)| w)
+        .collect();
+    assert_eq!(
+        words,
+        vec![
+            "tasks",
+            "show",
+            "run",
+            "bogus",
+            "bogus",
+            "bogus",
+            "review",
+            "piped",
+            "service",
+            "fake-shell",
+        ]
+    );
+}
+
+#[test]
+fn all_docs_and_skills_atr_commands_exist_in_help() {
+    let top_help = help(&[]);
+    let top = section_commands(&top_help, "Commands:");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![root.join("README.md")];
+    collect_md_files(&root.join("docs"), &mut files);
+    collect_md_files(&root.join("skills"), &mut files);
+    collect_md_files(&root.join("plugins"), &mut files);
+    assert!(
+        files.len() >= 15,
+        "expected docs and skills files, got {}",
+        files.len()
+    );
+
+    let mut checked = 0usize;
+    let mut unknown = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let text =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", rel.display()));
+        for (lineno, word, snippet) in doc_atr_subcommands(&text) {
+            checked += 1;
+            if !top.contains(&word) {
+                unknown.push(format!(
+                    "{}:{lineno}: `{word}` in `{snippet}`",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    assert!(checked >= 100, "expected many atr commands, got {checked}");
+    assert!(
+        unknown.is_empty(),
+        "unknown `atr` subcommand(s) in docs/skills (not in `atr --help`):\n{}",
+        unknown.join("\n")
+    );
+}
