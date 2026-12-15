@@ -328,7 +328,8 @@ fn release_holder(shared: &Shared, holder: &SlotHolder, name: &str) -> Result<Re
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoRelease {
     /// The holder is not a finished task (running, queued, a live session
-    /// turn, a TUI or Telegram assistant session): never.
+    /// turn), or it is a TUI or chat assistant session and `[worktree]
+    /// held_slot_idle_release` is off: never.
     Never,
     /// `[worktree] held_slot_release_after` is off.
     Off,

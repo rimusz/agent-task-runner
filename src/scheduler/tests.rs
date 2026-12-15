@@ -4426,6 +4426,7 @@ fn count_telegram_sends() -> (
     String,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4434,6 +4435,8 @@ fn count_telegram_sends() -> (
     let count = std::sync::Arc::new(AtomicUsize::new(0));
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (c, st) = (count.clone(), stop.clone());
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bodies = sent.clone();
     std::thread::spawn(move || {
         while let Ok((mut s, _)) = listener.accept() {
             if st.load(Ordering::SeqCst) {
@@ -4462,20 +4465,26 @@ fn count_telegram_sends() -> (
                     }
                 }
             }
+            bodies
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).to_string());
             c.fetch_add(1, Ordering::SeqCst);
             let _ = s.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
             );
         }
     });
-    (base, count, stop)
+    (base, count, stop, sent)
 }
 
 /// The release of a held slot notifies once (`held`, naming the slot and the
 /// saved ref); a shadow task's release sends nothing.
-fn release_and_count_notifies(shadow: bool) -> (usize, Vec<crate::poolslots::AutoReleased>) {
+fn release_and_count_notifies(
+    shadow: bool,
+) -> (usize, Vec<crate::poolslots::AutoReleased>, Vec<String>) {
     use std::sync::atomic::Ordering;
-    let (base, count, stop) = count_telegram_sends();
+    let (base, count, stop, sent) = count_telegram_sends();
     std::env::set_var("ATR_HELD_NOTIFY_TEST_TOKEN", "tok");
     let dir = tempfile::tempdir().unwrap();
     let extra = format!(
@@ -4492,16 +4501,111 @@ fn release_and_count_notifies(shadow: bool) -> (usize, Vec<crate::poolslots::Aut
     assert_eq!(count.load(Ordering::SeqCst), n);
     stop.store(true, Ordering::SeqCst);
     let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
-    (n, done)
+    let bodies = sent.lock().unwrap().clone();
+    (n, done, bodies)
 }
 
 #[test]
 fn a_slot_release_notifies_once_and_a_shadow_release_does_not() {
-    let (n, done) = release_and_count_notifies(false);
+    let (n, done, bodies) = release_and_count_notifies(false);
     assert_eq!(done.len(), 1, "{done:?}");
     assert_eq!(n, 1, "one notification for one release");
+    let saved = done[0].released.saved.clone().unwrap();
+    assert!(
+        bodies[0].contains("released idle slot claude-0"),
+        "{}",
+        bodies[0]
+    );
+    assert!(
+        bodies[0].contains(&format!("work saved at {saved}")),
+        "{}",
+        bodies[0]
+    );
 
-    let (n, done) = release_and_count_notifies(true);
+    let (n, done, _) = release_and_count_notifies(true);
     assert_eq!(done.len(), 1, "the shadow slot is still released: {done:?}");
     assert_eq!(n, 0, "a shadow task sends nothing");
+}
+
+/// `atr doctor` ages a session slot by `held_slot_idle_release` and words its
+/// hint from the rows it warns about (not from rows inside the grace).
+#[test]
+fn doctor_held_slot_age_follows_the_session_key_and_the_warned_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"off\"\nheld_slot_idle_release = \"6h\"\n";
+    let (shared, _repo) = idle_session_fixture(dir.path(), extra);
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let mut checks = Vec::new();
+    // Due for 5 minutes: inside the grace, no warning.
+    let inside = jiff::Timestamp::now() + SignedDuration::from_mins(6 * 60 + 5);
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, inside);
+    assert!(checks.is_empty(), "{:?}", checks.first().map(|c| &c.detail));
+    // Past the grace: warned, with the session hint and no "auto-release is off".
+    let past = jiff::Timestamp::now() + SignedDuration::from_hours(8);
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, past);
+    assert_eq!(checks.len(), 1);
+    let hint = checks[0].hint.as_deref().unwrap();
+    assert!(hint.contains("held_slot_idle_release"), "{hint}");
+    assert!(!hint.contains("auto-release is off"), "{hint}");
+    // With the session key off the session is never warned about.
+    let off = "[worktree]\nheld_slot_release_after = \"off\"\n";
+    let dir2 = tempfile::tempdir().unwrap();
+    let (shared2, _r) = idle_session_fixture(dir2.path(), off);
+    let cfg2 = crate::util::read_or_recover(&shared2.config).clone();
+    let mut none = Vec::new();
+    crate::doctor::held_slot_age_check_with_db(&mut none, &cfg2, &shared2.db, hours_from_now(99));
+    assert!(none.is_empty());
+}
+
+/// A task held with auto-release off is warned with the "set the key" hint
+/// even while a session slot has only just become due (inside the grace).
+#[test]
+fn doctor_hint_for_a_task_is_not_replaced_by_a_session_inside_the_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_release_after = \"off\"\nheld_slot_idle_release = \"24h\"\n";
+    let shared =
+        Shared::from_config(dir.path().join("c.toml"), slot_cfg(dir.path(), extra)).unwrap();
+    let repo = dir.path().join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+    for key in ["gh-1", "cli-default"] {
+        shared
+            .db
+            .upsert_task(key, &repo.display().to_string(), None)
+            .unwrap();
+        shared.db.set_status(key, "running").unwrap();
+        let (slot, _dest) =
+            prepare_pool_slot(&shared.db, dir.path(), &repo, "claude", key, None, 2, &[])
+                .unwrap()
+                .expect("free slot");
+        let wt = worktree::acquire_pool_worktree(
+            &repo,
+            dir.path(),
+            "claude",
+            slot,
+            key,
+            "atr",
+            "main",
+            true,
+            false,
+        )
+        .unwrap();
+        shared
+            .db
+            .set_worktree(key, &wt.display().to_string())
+            .unwrap();
+        std::fs::write(wt.join("README.md"), "undelivered edit\n").unwrap();
+        shared.db.set_status(key, "waiting").unwrap();
+    }
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let mut checks = Vec::new();
+    // The session is 5 minutes past its 24h (inside the grace); the task
+    // (release off) is older than 24h and warned.
+    let at = jiff::Timestamp::now() + SignedDuration::from_mins(24 * 60 + 5);
+    crate::doctor::held_slot_age_check_with_db(&mut checks, &cfg, &shared.db, at);
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert!(checks[0].detail.contains("gh-1"), "{}", checks[0].detail);
+    assert!(!checks[0].detail.contains("cli-default"));
+    let hint = checks[0].hint.as_deref().unwrap();
+    assert!(hint.contains("auto-release is off"), "{hint}");
+    assert!(!hint.contains("held_slot_idle_release"), "{hint}");
 }

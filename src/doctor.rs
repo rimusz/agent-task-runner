@@ -385,7 +385,9 @@ pub(crate) fn held_slot_age_check_with_db(
             Some(task_limit)
         }
     };
-    let over: Vec<String> = held
+    // Only the rows that pass the filter are warned about, and the hint
+    // follows those rows.
+    let warned: Vec<&crate::poolslots::HeldSlot> = held
         .iter()
         .filter(|h| match h.release {
             crate::poolslots::AutoRelease::Off => {
@@ -399,6 +401,12 @@ pub(crate) fn held_slot_age_check_with_db(
             }),
             _ => false,
         })
+        .collect();
+    if warned.is_empty() {
+        return;
+    }
+    let over: Vec<String> = warned
+        .iter()
         .map(|h| {
             format!(
                 "{} ({}) held by {} for {}",
@@ -411,26 +419,32 @@ pub(crate) fn held_slot_age_check_with_db(
             )
         })
         .collect();
-    if over.is_empty() {
-        return;
+    let session =
+        |h: &&&crate::poolslots::HeldSlot| crate::poolslots::is_session_key(&h.holder.task);
+    let stuck = "if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`";
+    let mut hints: Vec<String> = Vec::new();
+    if warned
+        .iter()
+        .any(|h| !session(&h) && matches!(h.release, crate::poolslots::AutoRelease::Off))
+    {
+        hints.push("auto-release is off: set `[worktree] held_slot_release_after` (`atr config set worktree.held_slot_release_after 24h`), or free one with `atr slots release <task>` (the work is saved under refs/atr/leftover/...)".into());
     }
-    let sessions_over = held.iter().any(|h| {
-        crate::poolslots::is_session_key(&h.holder.task)
-            && matches!(h.release, crate::poolslots::AutoRelease::Due)
-    });
-    let hint = if sessions_over {
-        "past `[worktree] held_slot_idle_release`: a running `atr serve` releases an idle session's slot within a minute; if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`"
-    } else if cfg.worktree.held_slot_release_after.is_none() {
-        "auto-release is off: set `[worktree] held_slot_release_after` (`atr config set worktree.held_slot_release_after 24h`), or free one with `atr slots release <task>` (the work is saved under refs/atr/leftover/...)"
-    } else {
-        "past `[worktree] held_slot_release_after`: a running `atr serve` releases it within a minute; if it stays, look for `held slot auto-release skipped` in the serve log, or free it with `atr slots release <task>`"
-    };
+    if warned
+        .iter()
+        .any(|h| !session(&h) && matches!(h.release, crate::poolslots::AutoRelease::Due))
+    {
+        hints.push(format!("past `[worktree] held_slot_release_after`: a running `atr serve` releases it within a minute; {stuck}"));
+    }
+    if warned.iter().any(|h| session(&h)) {
+        hints.push(format!("a session slot is past `[worktree] held_slot_idle_release`: a running `atr serve` releases it within a minute; {stuck}"));
+    }
+    let hint = hints.join(" ");
     push(
         checks,
         "held slot age",
         Status::Warn,
         over.join("; "),
-        Some(hint.into()),
+        Some(hint),
     );
 }
 
