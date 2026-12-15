@@ -1096,7 +1096,7 @@ fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
         .collect();
     running.sort();
     // With `[host] adaptive` on, the hub sees the total cap that applies
-    // now (#HOSTCAP), so it does not hand over work the worker would hold.
+    // now (#508), so it does not hand over work the worker would hold.
     let adaptive = crate::host::adaptive_on(&cfg.host)
         .then(|| crate::host::adaptive_total(&cfg.host, &crate::host::sample()))
         .flatten();

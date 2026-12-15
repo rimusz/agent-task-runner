@@ -310,7 +310,7 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
         st.held_reason.clear();
     }
     // A failed try at a version this atr now runs (or is past) is over: its
-    // back-off must not hold the next release (#HOSTCAP).
+    // back-off must not hold the next release (#508).
     if st.last.as_ref().is_some_and(|o| failure_is_over(o, i.own)) {
         st.backoff_until.clear();
     }
@@ -983,7 +983,7 @@ pub fn wait_health(listen: &str, version: &str, limit: Duration) -> Result<Strin
 
 // ------------------------------------------------- status and doctor
 
-/// A failed upgrade that no longer matters (#HOSTCAP): this atr already runs
+/// A failed upgrade that no longer matters (#508): this atr already runs
 /// that version or a later one (upgraded by hand, or a later try worked).
 fn failure_is_over(o: &Outcome, own: &str) -> bool {
     o.kind == "failed"

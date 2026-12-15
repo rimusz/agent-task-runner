@@ -154,7 +154,7 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         }
         // Host CPU/memory/pressure gate. Holds queued tasks; never fails them.
         // Separate from per-provider max_parallel. Task-type slots are not here.
-        // The same sample decides `[host] adaptive` below (#HOSTCAP).
+        // The same sample decides `[host] adaptive` below (#508).
         let snap = crate::host::sample();
         {
             let host = &cfg.host;
@@ -201,7 +201,7 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             crate::slots::live_holders(&cfg, &shared.db, inflight.keys().map(String::as_str));
         let slot_counts = slot_holders.counts();
         let slot = crate::slots::classify(&cfg, &task);
-        // `[host] adaptive` (#HOSTCAP): `max_total` may rise to
+        // `[host] adaptive` (#508): `max_total` may rise to
         // `max_total_adaptive` while load and memory are under its thresholds.
         let adaptive = crate::host::adaptive_total(&cfg.host, &snap);
         let caps = crate::slots::effective_host(&cfg.host, adaptive.as_ref());

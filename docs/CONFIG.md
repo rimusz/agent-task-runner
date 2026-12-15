@@ -2246,7 +2246,7 @@ cannot be read). macOS memory comes from `host_statistics64` as free
 hand out without paging, without subtracting compressed pages (before v0.1.40
 that subtraction often read 0 MiB and held every queued task). macOS also
 reads `kern.memorystatus_vm_pressure_level` (`normal` / `warn` / `critical`),
-a separate signal, and `vm.swapusage`. Before #HOSTCAP the line also showed
+a separate signal, and `vm.swapusage`. Before #508 the line also showed
 `kern.memorystatus_level` as `% memory free`, a different measure that
 contradicted the GB figure; atr no longer reads it.
 A missing reading fails open: available memory of 0 counts as unknown, and an

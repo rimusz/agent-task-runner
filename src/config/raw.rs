@@ -1223,7 +1223,7 @@ pub struct RawHost {
     /// (default) does not cap.
     #[serde(default)]
     pub max_heavy: u32,
-    /// Opt-in load/memory-aware admission (#HOSTCAP). `false` (default) = the
+    /// Opt-in load/memory-aware admission (#508). `false` (default) = the
     /// fixed caps only, as before.
     #[serde(default)]
     pub adaptive: bool,

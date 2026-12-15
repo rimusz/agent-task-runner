@@ -105,7 +105,7 @@ impl SlotCounts {
 }
 
 /// The `[host]` caps that apply right now: `max_total` is the adaptive
-/// limit while `[host] adaptive` has its room open (#HOSTCAP), else the config
+/// limit while `[host] adaptive` has its room open (#508), else the config
 /// as it is. Every other cap stays the fixed one.
 pub fn effective_host<'a>(
     host: &'a HostConfig,
@@ -181,7 +181,7 @@ pub(crate) fn is_review_lane(task: &Task) -> bool {
 }
 
 /// A testing task that boots a simulator or emulator: a proof lane on the
-/// iOS or Android lane. It counts as a heavy run (`[host] max_heavy`, #HOSTCAP)
+/// iOS or Android lane. It counts as a heavy run (`[host] max_heavy`, #508)
 /// next to coding runs.
 pub fn boots_device(cfg: &Config, task: &Task) -> bool {
     is_proof_lane(cfg, task) && crate::devidle::lane_of(task).is_some()
@@ -863,7 +863,7 @@ kind = "claude"
         );
     }
 
-    /// #HOSTCAP: with `[host] adaptive` open the total cap is the higher one,
+    /// #508: with `[host] adaptive` open the total cap is the higher one,
     /// and the line says why; every other cap stays fixed.
     #[test]
     fn adaptive_raises_only_the_total_and_says_why() {
@@ -913,7 +913,7 @@ kind = "claude"
         assert_eq!(effective_host(&host, None).max_total, 3);
     }
 
-    /// #HOSTCAP: a proof lane on the iOS or Android lane boots a simulator or
+    /// #508: a proof lane on the iOS or Android lane boots a simulator or
     /// emulator, so it is a heavy run next to the coding runs.
     #[test]
     fn a_device_lane_is_a_heavy_run() {

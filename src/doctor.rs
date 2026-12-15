@@ -4952,7 +4952,7 @@ window = "00:00-00:01"
         ] {
             assert!(hint.contains(key), "{hint}");
         }
-        // #HOSTCAP: adaptive on names its ceiling and thresholds; on but with
+        // #508: adaptive on names its ceiling and thresholds; on but with
         // nothing to raise is a warning.
         let mut adaptive = hub_cfg("");
         adaptive.host.max_total = 3;

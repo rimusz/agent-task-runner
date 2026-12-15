@@ -917,7 +917,7 @@ pub struct HostConfig {
     /// Concurrent heavy runs (atr coding runs, proof lanes that boot a
     /// simulator or emulator, and live external markers). `0` does not cap.
     pub max_heavy: u32,
-    /// Opt-in load/memory-aware admission (#HOSTCAP). Off = fixed caps only.
+    /// Opt-in load/memory-aware admission (#508). Off = fixed caps only.
     pub adaptive: bool,
     /// Testing + coding cap while the host is idle enough. Only above
     /// `max_total`; `0` (or not above it) leaves adaptive admission off.

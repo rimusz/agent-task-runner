@@ -208,7 +208,7 @@ pub fn adaptive_on(cfg: &HostConfig) -> bool {
     cfg.adaptive && cfg.max_total > 0 && cfg.max_total_adaptive > cfg.max_total
 }
 
-/// What `[host] adaptive` allows right now (#HOSTCAP).
+/// What `[host] adaptive` allows right now (#508).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptiveTotal {
     /// The testing + coding cap that applies now: `max_total_adaptive` while
@@ -325,7 +325,7 @@ fn read_sysinfo() -> Option<HostSnapshot> {
         .map(|n| n.get() as u32)
         .unwrap_or(1)
         .max(1);
-    // One memory figure (#HOSTCAP): available memory, and its percent of the
+    // One memory figure (#508): available memory, and its percent of the
     // installed RAM computed from it. macOS `kern.memorystatus_level` is a
     // different measure and is no longer read; the pressure tier stays as
     // its own signal.
@@ -450,7 +450,7 @@ pub struct VmPages {
 /// macOS available memory in MiB: `free + inactive + purgeable` pages times
 /// the page size. The kernel's `free_count` already holds the speculative
 /// (read-ahead) pages, which `vm_stat` prints apart as "speculative"; they are
-/// reclaimable, so they count (#HOSTCAP). `None` when the sample adds up to 0,
+/// reclaimable, so they count (#508). `None` when the sample adds up to 0,
 /// which a live host never reports, so callers treat it as unknown and fail
 /// open.
 pub fn macos_available_mb(p: &VmPages) -> Option<u64> {
@@ -566,7 +566,7 @@ pub fn sample_with(take: impl FnOnce() -> Option<HostSnapshot>) -> HostSnapshot 
     take().unwrap_or_else(|| HostSnapshot::unknown_rest(0.0, 1, MEMORY_UNKNOWN))
 }
 
-/// Available memory as people read it (#484, #HOSTCAP): `13.1 of 48 GB available
+/// Available memory as people read it (#484, #508): `13.1 of 48 GB available
 /// (27%)` when the installed RAM is known, else `13.1 GB available` (an older
 /// worker that does not report it). Available is free plus reclaimable
 /// (macOS free + inactive + purgeable, Linux `MemAvailable`): the one memory
@@ -675,7 +675,7 @@ mod tests {
         HostSnapshot::unknown_rest(load, cores, available_memory_mb)
     }
 
-    /// The 14-core, 48 GB host from #HOSTCAP with `max_total = 3`,
+    /// The 14-core, 48 GB host from #508 with `max_total = 3`,
     /// `max_total_adaptive = 6` and the default thresholds.
     fn adaptive_cfg() -> HostConfig {
         HostConfig {
@@ -860,7 +860,7 @@ mod tests {
 
     #[test]
     fn macos_available_is_free_plus_inactive_purgeable() {
-        // free_count holds the speculative pages already (#HOSTCAP):
+        // free_count holds the speculative pages already (#508):
         // 800 + 3000 + 296 = 4096 pages * 16 KiB = 64 MiB, whatever
         // speculative is.
         let p = pages(800, 200, 3000, 296, 0);
@@ -1088,7 +1088,7 @@ SwapFree:       1048576 kB
         };
         let line = format_line(&cfg(), &known);
         assert!(line.contains(", 13.1 of 48 GB available (27%),"), "{line}");
-        // #HOSTCAP: one memory figure, no second "% memory free" measure.
+        // #508: one memory figure, no second "% memory free" measure.
         assert!(!line.contains("free"), "{line}");
         let v = status_value(&cfg(), &known, None, Instant::now());
         assert_eq!(v["total_memory_mb"], 49_152);

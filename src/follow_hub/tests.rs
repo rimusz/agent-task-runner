@@ -660,7 +660,7 @@ fn status_shows_the_state_and_the_last_upgrade() {
     assert!(status_line(&json!({"follow_hub": null})).is_none());
 }
 
-/// #HOSTCAP: a failed try at the version this worker already runs is over:
+/// #508: a failed try at the version this worker already runs is over:
 /// `atr status` and doctor stop naming it, and its back-off holds nothing.
 #[test]
 fn a_failure_at_the_running_version_is_not_shown() {
@@ -695,7 +695,7 @@ fn a_failure_at_the_running_version_is_not_shown() {
         .contains("last upgrade done 0.1.90"));
 }
 
-/// #HOSTCAP: the back-off of a failure this worker is past does not hold the
+/// #508: the back-off of a failure this worker is past does not hold the
 /// next release.
 #[test]
 fn a_failure_that_is_over_does_not_back_off_the_next_release() {
