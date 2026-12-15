@@ -455,6 +455,16 @@ pub(super) fn repo_inflight_count(
         .count() as u32
 }
 
+/// The provider a marker run (no CLI ran) is recorded under: the task's
+/// provider, else atr's own name, never an empty one (#527).
+pub(crate) fn marker_provider(provider: Option<&str>) -> String {
+    provider
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or(crate::providers::INTERNAL_PROVIDER)
+        .to_string()
+}
+
 /// The per-task wall clock was hit: leave a durable record (a finished run
 /// with outcome `task_timeout` plus a `task_timeout` event) and capture the
 /// result/diff, so the failure survives log rotation and can be learned from.
@@ -464,11 +474,7 @@ pub fn record_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db:
     // directory may already be gone; release still stops pids recorded
     // while the run was alive.
     crate::runnerlock::release_for_task(cfg, key);
-    let provider = task
-        .provider
-        .clone()
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| crate::providers::INTERNAL_PROVIDER.into());
+    let provider = marker_provider(task.provider.as_deref());
     let first = shared.db.wall_clock_started(key).ok().flatten();
     let runs = shared.db.list_runs(Some(key)).map(|r| r.len()).unwrap_or(0);
     let run_id = match shared.db.start_run(key, &provider, "") {
@@ -596,7 +602,8 @@ pub(super) fn fail_model_pin(
             let _ = shared.db.insert_event(id, MODEL_PIN_EVENT, &detail);
         }
         None => {
-            if let Ok(id) = shared.db.start_run(key, &task.provider_hint, "") {
+            let provider = marker_provider(Some(&task.provider_hint));
+            if let Ok(id) = shared.db.start_run(key, &provider, "") {
                 let _ = shared.db.insert_event(id, MODEL_PIN_EVENT, &detail);
                 let _ = shared.db.finish_run(id, MODEL_PIN_EVENT, None);
             }
@@ -633,10 +640,7 @@ pub fn fail_strict_arm(
             let _ = shared.db.insert_event(id, "arm_unavailable", &detail);
         }
         None => {
-            let provider = task
-                .provider
-                .clone()
-                .unwrap_or_else(|| crate::providers::INTERNAL_PROVIDER.into());
+            let provider = marker_provider(task.provider.as_deref());
             if let Ok(id) = shared.db.start_run(key, &provider, "") {
                 let _ = shared.db.insert_event(id, "arm_unavailable", &detail);
                 let _ = shared.db.finish_run(id, "arm_unavailable", None);

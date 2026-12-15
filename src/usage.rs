@@ -969,6 +969,13 @@ pub fn daily_json(db: &crate::db::Db, cfg: &Config, days: u32, now: Timestamp) -
     }))
 }
 
+/// Runs under `provider` are atr's own marker runs (`task_timeout`,
+/// `arm_unavailable` of a task with no provider): no provider ran, so usage
+/// views leave them out (#527), unless a configured provider has that name.
+pub fn is_marker_provider(cfg: &Config, provider: &str) -> bool {
+    provider == crate::providers::INTERNAL_PROVIDER && cfg.provider(provider).is_none()
+}
+
 /// One row per (day, provider): usage sums plus run counts. `day` is an hour
 /// for [`hourly_json`].
 fn merge_daily_rows(
@@ -1000,12 +1007,8 @@ fn merge_daily_rows(
         entry.cost_usd = cost_usd;
     }
 
-    // atr's own marker runs ran no provider: not a provider row (#527),
-    // unless a configured provider really has that name.
-    let internal = crate::providers::INTERNAL_PROVIDER;
-    let keep_internal = cfg.provider(internal).is_some();
     for r in run_rows {
-        if r.provider == internal && !keep_internal {
+        if is_marker_provider(cfg, &r.provider) {
             continue;
         }
         let key = (r.day.clone(), r.provider.clone());
