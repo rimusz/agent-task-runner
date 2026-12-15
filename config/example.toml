@@ -307,6 +307,10 @@ bind = "127.0.0.1"
 # assistant_worker = ""           # the worker that runs the assistant for the hub's chat bot: a [[worker]] name, "hub-host", or empty = the hub picks one and keeps it
 # assistant_hosts = []            # chat turn placement order, e.g. ["hub", "least_loaded"] or a [[worker]] name; empty = assistant_worker / the hub's kept pick
 # assistant_move_after = "60s"    # with assistant_hosts: a turn queued this long on a busy worker moves to an idle one; 0 = never
+# pr_watch = false                # opt-in per-PR watch: queue one same-branch fix on merge conflict or red required check, ping repo owner on quiet items; [[repo]] pr_watch overrides per repo
+# pr_watch_interval = "5m"        # how often the hub checks open PRs when pr_watch is on
+# pr_watch_quiet_after = "120m"   # send one quiet ping to the repo owner after this long with no activity; 0 = off
+# pr_watch_max_tries = 2          # max automatic same-branch fix tries per PR before sending back to the repo owner
 #
 # One block per machine that runs tasks.
 # [[worker]]

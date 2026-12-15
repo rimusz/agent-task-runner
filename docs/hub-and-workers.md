@@ -600,6 +600,10 @@ Opt-in, off by default (#418): with `[upgrade] follow_hub = true` on a worker th
 
 Where to see it: `atr status` on the worker (`follow hub: hub runs 0.1.90; busy (1 running (app-12)), next check in 2 min`, `…; last upgrade done 0.1.90 at …`), `/status` `follow_hub`, and `atr doctor` (`follow hub`: a warning while a failed upgrade backs off or a release is held). On the hub, the log says `hub: upgrade slot given`. A hub older than this answers no `upgrade_slot`, so a following worker waits and says so.
 
+### Per-PR watch
+
+Per-PR watch ([HUB.md](HUB.md#per-pr-watch)) is off by default. To enable it for one repo first, add `pr_watch = true` and `owner = "<agent>"` under its `[[repo]]` in `hub.toml` (or set `[hub] pr_watch = true` for all hub repos and `pr_watch = false` on any repo to exclude). Remote workers also need `[hub] command_token_file` on the hub and `[hub_report] command_token_file` on each worker (the same shared key as chat commands) so the hub can queue same-branch fix tasks over `POST /worker/task`. Inspect live state without reading logs via `ATR_CONFIG=~/.config/atr/hub.toml atr hub cycles` or the **Pull request watch** section of the hub dashboard.
+
 ### Rehearse before a release
 
 To try a version that is not released yet with the whole chain (a hub, workers on several real machines, placement, a hub restart in the middle of a task, a drained worker, a hub that is down), run the [pre-release hub rehearsal](runbooks/PRE-RELEASE-HUB-REHEARSAL.md). It uses temporary atr processes under `/tmp` on reserved ports, a fake GitHub and fake agents, and never touches the installed atr or its services. It ends with a GO / NO-GO list.

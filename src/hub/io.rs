@@ -291,6 +291,55 @@ impl GhApi for RealGh<'_> {
         )
         .map(|_| ())
     }
+
+    fn list_open_prs(&self, repo: &str) -> Result<Vec<pr_watch::PrListItem>> {
+        let mut all: Vec<pr_watch::PrListItem> = Vec::new();
+        for page in 1..=pr_watch::MAX_LIST_PAGES {
+            let out = self.run(
+                repo,
+                &pr_watch::gh_open_prs_page_args(repo, pr_watch::LIST_PAGE_SIZE, page),
+            )?;
+            let batch =
+                pr_watch::parse_rest_open_prs(&out).context("parse gh api pulls (pr_watch)")?;
+            let raw_len = batch.len();
+            for item in batch {
+                if !all.iter().any(|x| x.number == item.number) {
+                    all.push(item);
+                }
+            }
+            if raw_len < pr_watch::LIST_PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    fn view_pr_watch(&self, repo: &str, number: i64) -> Result<Option<pr_watch::PrSnapshot>> {
+        let args = pr_watch::gh_pr_graphql_args(repo, number)?;
+        let out = self.run(repo, &args)?;
+        pr_watch::parse_pr_graphql(&out).context("parse gh api graphql (pr_watch)")
+    }
+
+    fn list_open_issues_for_quiet(&self, repo: &str) -> Result<Vec<pr_watch::OpenIssueSnapshot>> {
+        let mut all: Vec<pr_watch::OpenIssueSnapshot> = Vec::new();
+        for page in 1..=pr_watch::MAX_LIST_PAGES {
+            let out = self.run(
+                repo,
+                &pr_watch::gh_open_issues_page_args(repo, pr_watch::LIST_PAGE_SIZE, page),
+            )?;
+            let (batch, raw_len) =
+                pr_watch::parse_rest_open_issues(&out).context("parse gh api issues (pr_watch)")?;
+            for item in batch {
+                if !all.iter().any(|x| x.number == item.number) {
+                    all.push(item);
+                }
+            }
+            if raw_len < pr_watch::LIST_PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(all)
+    }
 }
 
 /// `gh api repos/<repo>/statuses/<sha>` with the state, context and a
@@ -397,5 +446,24 @@ impl Actions for RealActions {
 
     fn cancel_local(&self, key: &str) -> bool {
         crate::hub_report::cancel_for_hub(&self.shared, key)
+    }
+
+    fn queue_branch_fix(
+        &self,
+        worker: &WorkerEntry,
+        req: &crate::hub_task::WorkerTaskRequest,
+    ) -> Result<String> {
+        crate::hub_task::submit_to_worker(&self.shared, &self.cfg, worker, req)
+    }
+
+    fn notify_owner(&self, id: &str, owner: &str, message: &str, urgent: bool) -> Result<()> {
+        crate::hub_report::enqueue_owner_notice(
+            &self.cfg,
+            &self.shared.db,
+            id,
+            owner,
+            message,
+            urgent,
+        )
     }
 }

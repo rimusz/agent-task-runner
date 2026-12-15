@@ -165,6 +165,23 @@ pub struct RawHub {
     /// this long moves to another one (`0` = never). Default `60s`.
     #[serde(default = "default_assistant_move_after")]
     pub assistant_move_after: String,
+    /// Opt-in per-PR watch on the hub (#511): checks open pull requests for
+    /// merge conflicts, red required checks and unresolved review threads,
+    /// queues at most one same-branch coding fix per head SHA, and pings the
+    /// repo owner when a labelled PR or issue goes quiet. Default off.
+    #[serde(default)]
+    pub pr_watch: bool,
+    /// How often the hub runs the per-PR watch pass. Default `5m`.
+    #[serde(default = "default_pr_watch_interval")]
+    pub pr_watch_interval: String,
+    /// How long an open, labelled PR or issue may sit without activity before
+    /// one quiet ping goes to the repo owner. Default `120m`; `0` = off.
+    #[serde(default = "default_pr_watch_quiet_after")]
+    pub pr_watch_quiet_after: String,
+    /// Maximum automatic same-branch fix tries per pull request before sending
+    /// it back to the repo owner. Default `2`.
+    #[serde(default = "default_pr_watch_max_tries")]
+    pub pr_watch_max_tries: u32,
 }
 
 /// `[hub.router]`.
@@ -337,6 +354,18 @@ impl TaskCosts {
     }
 }
 
+fn default_pr_watch_interval() -> String {
+    "5m".into()
+}
+
+fn default_pr_watch_quiet_after() -> String {
+    "120m".into()
+}
+
+fn default_pr_watch_max_tries() -> u32 {
+    2
+}
+
 fn default_ack_timeout() -> String {
     "3m".into()
 }
@@ -383,6 +412,10 @@ impl Default for RawHub {
             assistant_worker: String::new(),
             assistant_hosts: Vec::new(),
             assistant_move_after: default_assistant_move_after(),
+            pr_watch: false,
+            pr_watch_interval: default_pr_watch_interval(),
+            pr_watch_quiet_after: default_pr_watch_quiet_after(),
+            pr_watch_max_tries: default_pr_watch_max_tries(),
         }
     }
 }
@@ -503,6 +536,15 @@ pub struct HubConfig {
     pub assistant_hosts: Vec<String>,
     /// `[hub] assistant_move_after` (#525). Zero = never move a queued turn.
     pub assistant_move_after: Duration,
+    /// `[hub] pr_watch` (#511): default off. Per-repo `[[repo]] pr_watch`
+    /// overrides this for individual repos.
+    pub pr_watch: bool,
+    /// `[hub] pr_watch_interval` (#511): default 5m.
+    pub pr_watch_interval: Duration,
+    /// `[hub] pr_watch_quiet_after` (#511): default 120m; zero = quiet ping off.
+    pub pr_watch_quiet_after: Duration,
+    /// `[hub] pr_watch_max_tries` (#511): default 2.
+    pub pr_watch_max_tries: u32,
 }
 
 impl Default for HubConfig {
@@ -539,6 +581,10 @@ impl Default for HubConfig {
             assistant_worker: String::new(),
             assistant_hosts: Vec::new(),
             assistant_move_after: Duration::from_secs(60),
+            pr_watch: false,
+            pr_watch_interval: Duration::from_secs(5 * 60),
+            pr_watch_quiet_after: Duration::from_secs(120 * 60),
+            pr_watch_max_tries: default_pr_watch_max_tries(),
         }
     }
 }
@@ -617,6 +663,22 @@ impl crate::config::Config {
         self.hub.enabled
             && !r.github.trim().is_empty()
             && (self.hub.repos.is_empty() || self.hub.repos.contains(&r.name))
+    }
+
+    /// True when the hub's per-PR watch (#511) is active on `r`: the hub
+    /// watches `r` and `[[repo]] pr_watch` (or `[hub] pr_watch` when omitted)
+    /// is true.
+    pub fn hub_pr_watches(&self, r: &crate::config::RepoEntry) -> bool {
+        self.hub_watches(r) && r.pr_watch.unwrap_or(self.hub.pr_watch)
+    }
+
+    /// True when at least one enabled hub repo has per-PR watch on (#511).
+    pub fn hub_pr_watch_any(&self) -> bool {
+        self.hub.enabled
+            && self
+                .enabled_watch_repos()
+                .iter()
+                .any(|r| self.hub_pr_watches(r))
     }
 
     /// The labels this host's own GitHub poller watches on `r`: its
@@ -1106,6 +1168,28 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     } else {
         parse_duration(cycle_max_raw).context("[hub] cycle_max_age")?
     };
+    let pr_watch_interval = parse_duration(if raw.pr_watch_interval.trim().is_empty() {
+        "5m"
+    } else {
+        &raw.pr_watch_interval
+    })
+    .context("[hub] pr_watch_interval")?;
+    if pr_watch_interval < Duration::from_secs(5) {
+        bail!("[hub] pr_watch_interval must be at least 5s");
+    }
+    let quiet_raw = raw.pr_watch_quiet_after.trim();
+    let pr_watch_quiet_after = if quiet_raw.is_empty() {
+        Duration::from_secs(120 * 60)
+    } else if quiet_raw == "0" {
+        Duration::ZERO
+    } else {
+        parse_duration(quiet_raw).context("[hub] pr_watch_quiet_after")?
+    };
+    let pr_watch_max_tries = if raw.pr_watch_max_tries == 0 {
+        bail!("[hub] pr_watch_max_tries must be at least 1");
+    } else {
+        raw.pr_watch_max_tries
+    };
     Ok(HubConfig {
         enabled: raw.enabled,
         intake_labels: intake,
@@ -1143,6 +1227,10 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         assistant_worker: raw.assistant_worker.trim().to_string(),
         assistant_hosts,
         assistant_move_after,
+        pr_watch: raw.pr_watch,
+        pr_watch_interval,
+        pr_watch_quiet_after,
+        pr_watch_max_tries,
     })
 }
 

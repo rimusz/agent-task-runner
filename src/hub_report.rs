@@ -606,6 +606,9 @@ pub struct Outgoing {
     /// RFC 3339: no try before this; empty = now.
     #[serde(default)]
     pub next: String,
+    /// Explicit urgency override (`None` = `[notify.tincan] urgent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgent: Option<bool>,
 }
 
 /// The hub's half of [`crate::notify::left_to_hub`] (#424): each
@@ -674,11 +677,66 @@ fn send_back(
             at: crate::db::now_rfc3339(),
             tries: 0,
             next: String::new(),
+            urgent: None,
         };
         db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
         stored.push(answer);
     }
     Ok((stored, refused))
+}
+
+/// Enqueue a hub-originated owner notice (e.g., per-PR watch sent-back or
+/// quiet ping, #511) into the `#424` durable outbox so [`flush_sent_back`]
+/// delivers it to `owner` over `[notify.tincan]` with the same dedupe and
+/// retry behaviour. Control characters (other than `\n` line breaks between
+/// structured fields) are replaced with `?`, and `urgent` is preserved when
+/// sending. Returns an error when `[notify.tincan]` is off or the owner name
+/// is invalid.
+pub fn enqueue_owner_notice(
+    cfg: &Config,
+    db: &crate::db::Db,
+    id: &str,
+    owner: &str,
+    message: &str,
+    urgent: bool,
+) -> Result<()> {
+    if !cfg.notify.tincan.enabled {
+        anyhow::bail!("[notify.tincan] is off on the hub");
+    }
+    let owner = crate::tincan::validate_agent("owner", owner)?;
+    if owner.is_empty() {
+        anyhow::bail!("owner agent is empty");
+    }
+    let id = clean(id);
+    if id.is_empty() {
+        anyhow::bail!("notice id is empty");
+    }
+    if db.meta_get(&format!("{SENT}{id}"))?.is_some()
+        || db.meta_get(&format!("{OUTBOX}{id}"))?.is_some()
+    {
+        return Ok(());
+    }
+    let sanitized: String = crate::util::truncate_utf8(message.trim(), 2 * MAX_NOTE_BYTES)
+        .chars()
+        .map(|c| {
+            if c == '\n' {
+                '\n'
+            } else if c.is_control() {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let out = Outgoing {
+        owner,
+        message: sanitized,
+        at: crate::db::now_rfc3339(),
+        tries: 0,
+        next: String::new(),
+        urgent: Some(urgent),
+    };
+    db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)
 }
 
 /// Send what the hub's outbox holds (#424). The hub loop calls it on every
@@ -719,7 +777,8 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
             let _ = db.meta_delete(&key);
             continue;
         }
-        match crate::tincan::send_message(cfg, &out.owner, &out.message, cfg.notify.tincan.urgent) {
+        let urgent = out.urgent.unwrap_or(cfg.notify.tincan.urgent);
+        match crate::tincan::send_message(cfg, &out.owner, &out.message, urgent) {
             Ok(()) => {
                 tracing::info!(owner = %out.owner, id = %id, "hub: needs_attention sent back to the repo owner");
                 let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());

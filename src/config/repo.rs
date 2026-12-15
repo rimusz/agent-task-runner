@@ -27,6 +27,8 @@ pub struct RepoEntry {
     /// `[[repo]] owner`: agent that gets this repo's needs-attention tasks
     /// (#424). Empty = route as before (`[labels.*]` / `default_agent`).
     pub owner: String,
+    /// `[[repo]] pr_watch` (#511); `None` = follow `[hub] pr_watch`.
+    pub pr_watch: Option<bool>,
     /// True when synthesized from top-level `repo_path` + `[github]` (no `[[repo]]`).
     pub shorthand: bool,
 }
@@ -412,6 +414,7 @@ impl Config {
             lessons: None,
             notify_agent: String::new(),
             owner: String::new(),
+            pr_watch: None,
             shorthand: true,
         }
     }

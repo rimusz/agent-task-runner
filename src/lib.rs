@@ -39,6 +39,7 @@ pub mod hub_cmd;
 pub mod hub_command;
 pub mod hub_config;
 pub mod hub_report;
+pub mod hub_task;
 pub mod idle;
 pub mod inbox;
 pub mod init;

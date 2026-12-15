@@ -1377,8 +1377,10 @@ Optional per-repo: `branch_prefix`, `base`, `system_prompt_file`, `max_parallel`
 `lessons` (`true`/`false`, overrides `[lessons] enabled` for that repo),
 `notify_agent` (hub mode only: the Tincan agent that gets the end-wake for
 issues of this repo; empty = `[hub] notify_agent`), `owner` (the Tincan agent
-a `needs_attention` task of this repo is sent back to; empty = off, see
-[Tincan task pings](#tincan-task-pings-notifytincan)).
+a `needs_attention` task or per-PR watch hand-back/quiet ping of this repo goes
+to; empty = off, see [Tincan task pings](#tincan-task-pings-notifytincan)),
+`pr_watch` (`true`/`false`, hub mode only: opt this repo into or out of
+[per-PR watch](HUB.md#per-pr-watch); omitted = follow `[hub] pr_watch`).
 
 ```bash
 atr repos list
@@ -2564,11 +2566,17 @@ On the hub:
 ```toml
 [hub]
 upgrade_hold = false          # true: hand out no upgrade slot (a release you roll out by hand)
-command_token_file = ""       # file with the key a worker's chat bot sends to POST /hub/command, and the hub's bot sends to a worker's POST /worker/chat; empty = both are off
+command_token_file = ""       # file with the key a worker's chat bot sends to POST /hub/command, and the hub sends to a worker's POST /worker/chat and POST /worker/task; empty = off
 assistant_worker = ""         # the worker that runs the assistant for the hub's chat bot: a [[worker]] name, "hub-host" (the worker on this host), or empty = the hub picks one and keeps it
 assistant_hosts = []          # chat turn placement order, e.g. ["hub", "least_loaded"]: "hub" (the worker on this host), "least_loaded", or a [[worker]] name; empty = assistant_worker / the hub's kept pick
 assistant_move_after = "60s"  # with assistant_hosts: a turn still queued on a busy worker after this long moves to an idle one; 0 = never
+pr_watch = false              # opt-in per-PR watch (#511): default off; [[repo]] pr_watch overrides per repo
+pr_watch_interval = "5m"      # how often the hub checks open pull requests (min 5s)
+pr_watch_quiet_after = "120m" # quiet threshold for one owner ping on open labelled PRs/issues; 0 = off
+pr_watch_max_tries = 2        # max automatic same-branch fix tries per PR before sending back to the repo owner
 ```
+
+**Per-PR watch** (`[hub] pr_watch`, off by default; `[[repo]] pr_watch` opts individual repos in or out): plain-code hub check with no LLM turn. On `pr_watch_interval`, the hub checks open pull requests on opted-in repos (one GraphQL call per PR, honouring per-owner GitHub tokens and backing off on rate limits). On a merge conflict or red required check, it queues one same-branch coding task via `POST /worker/task` (using `[hub] command_token_file` / `[hub_report] command_token_file`, or in process for `local = true`), deduped by `(repo, PR, head SHA, failure kind)` and capped at `pr_watch_max_tries` (default `2`) per PR; after the cap it sends the PR back to `[[repo]] owner` through the `[notify.tincan]` sent-back outbox. Open hub cycles are skipped, unresolved review threads are reported without auto-fixing, and open labelled PRs or active labelled issues quiet for `pr_watch_quiet_after` receive one owner ping per quiet period. Rules: [HUB.md](HUB.md#per-pr-watch).
 
 `command_token_file` (on the hub, and under `[hub_report]` on the worker that
 runs the chat bot) lets `/drain`, `/undrain`, `/workers`, `/hosts` (`/hub`,

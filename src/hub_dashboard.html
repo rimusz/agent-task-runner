@@ -426,6 +426,9 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
   <h2 id="items-h" hidden>Items<span class="count" id="items-count"></span></h2>
   <section class="card work" id="items" hidden></section>
 
+  <h2 id="pr-watch-h" hidden>Pull request watch<span class="count" id="pr-watch-count"></span></h2>
+  <section class="card work" id="pr-watch" hidden></section>
+
   <h2>Machines<span class="count" id="machines-count"></span></h2>
   <div class="machines" id="machines"></div>
 
@@ -897,6 +900,34 @@ function itemsBox(it) {
 }
 // END items helpers
 
+// BEGIN pr_watch helpers (#511)
+function prWatchRow(r) {
+  const cell = (label, v, cls) => '<td data-label="' + label + '"' + (cls ? ' class="' + cls + '"' : "") + ">" + v + "</td>";
+  const prLink = link({url: r.url, text: r.label});
+  const title = r.title ? '<div class="small muted">' + esc(r.title) + "</div>" : "";
+  const status = '<span class="state">' + mark(r.level) + esc(r.status_label) + "</span>" +
+    (r.detail ? '<div class="small muted">' + esc(r.detail) + "</div>" : "");
+  return "<tr>" +
+    cell("Pull request", prLink + title, "title") +
+    cell("Status", status) +
+    cell("Tries", esc(r.tries_text || "-"), "nowrap") +
+    cell("Next action", esc(r.next_action || "None")) +
+    cell("Checked", esc(r.checked || ""), "nowrap") +
+    "</tr>";
+}
+function prWatchBox(pw) {
+  const rows = pw.rows || [];
+  const note = pw.backoff_until ? "Rate-limit pause until " + pw.backoff_until : "Up to " + (pw.max_tries || 2) + " automatic fix tries per pull request";
+  const head = '<div class="bar"><span>' + esc(rows.length ? rows.length + " watched" : "No open pull requests") + "</span>" +
+    '<span class="filters muted small">' + esc(note) + "</span></div>";
+  if (!rows.length) {
+    return head + '<div class="empty">No watched pull requests yet.</div>';
+  }
+  return head + '<div class="scroll"><table><thead><tr><th>Pull request</th><th>Status</th><th>Tries</th><th>Next action</th><th>Checked</th></tr></thead><tbody>' +
+    rows.map(prWatchRow).join("") + "</tbody></table></div>";
+}
+// END pr_watch helpers
+
 // BEGIN usage helpers (pure; tested under node by src/hub/dash/tests.rs)
 const PALETTE = ["#2a78d6", "#e08a1e", "#1aa37a", "#9a5bd1", "#d03b6e", "#5f6b7a", "#b0a21b", "#2aa5b8"];
 // Everything read, by the provider kind's rule (as `usage::prompt_tokens`):
@@ -1342,6 +1373,14 @@ function paint(d) {
   if (it) {
     $("items-count").textContent = it.open ? String(it.open) : "";
     setHtml($("items"), itemsBox(it));
+  }
+  // Per-PR watch (#511): absent while off and empty.
+  const pw = d.pr_watch;
+  $("pr-watch-h").hidden = !pw;
+  $("pr-watch").hidden = !pw;
+  if (pw) {
+    $("pr-watch-count").textContent = pw.count ? String(pw.count) : "";
+    setHtml($("pr-watch"), prWatchBox(pw));
   }
   paintRange();
   setHtml($("behind"), behind(d));
