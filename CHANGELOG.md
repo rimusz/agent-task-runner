@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Opt-in idle release for session slots: `[worktree] held_slot_idle_release` (default off). A TUI or Telegram assistant session that holds a worktree pool slot with undelivered work was never released (`atr status` said `no auto-release`). With the key set (`"24h"`), a session whose last turn ended that long ago is released through the same save-then-release path as `atr slots release` (work saved under `refs/atr/leftover/<slot>-<unix-ts>`); a running, queued or recently active session is kept, and with the key unset nothing changes. Every automatic slot release (this one and `held_slot_release_after`) now also sends one `held` notification naming the slot and the saved ref. `atr status` shows the policy per session slot. LOCKSTEP: none (new config key; `/status` `held_slots[].note` wording only).
+
 ## v0.1.92 (2026-12-14)
 
 - Hub dashboard wording: a task that ended `needs_attention` reads `needs a look` (was `needs you`; `needed a look` once its pull request or issue ended), and the summary line reads `N tasks needed a look in the last 24 hours` (was `asked for you`) (#502). The Items box and the chat bots keep their own `needs you` status. LOCKSTEP: none (display text only).

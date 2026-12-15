@@ -303,7 +303,9 @@ To free a held slot:
   (#364). `atr status` shows each held slot's age and when it is released
   (`held slot claude-0 (app): app-repo-359 needs_attention; held 26h 3m;
   auto-release due now`). With the setting `off`, `atr doctor` warns
-  (`held slot age`) about a slot held longer than 24 hours.
+  (`held slot age`) about a slot held longer than 24 hours. An idle TUI or
+  assistant session's slot is released only with `[worktree]
+  held_slot_idle_release` set (default off).
 - `atr cancel <key>` also releases it (the next task saves any uncommitted
   leftovers before reusing the slot).
 - Raising `max_parallel` for the provider adds slots.

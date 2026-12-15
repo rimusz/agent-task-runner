@@ -3841,39 +3841,39 @@ fn auto_release_decision_by_age_and_state() {
     let day = Some(std::time::Duration::from_secs(24 * 3600));
     let ago = |h: i64| Some(now - SignedDuration::from_hours(h));
     assert_eq!(
-        decide(true, "needs_attention", "gh-1", ago(25), day, now),
+        decide(true, "needs_attention", "gh-1", ago(25), day, None, now),
         AutoRelease::Due
     );
     assert_eq!(
-        decide(true, "waiting", "gh-1", ago(24), day, now),
+        decide(true, "waiting", "gh-1", ago(24), day, None, now),
         AutoRelease::Due
     );
     assert_eq!(
-        decide(true, "needs_attention", "gh-1", ago(1), day, now),
+        decide(true, "needs_attention", "gh-1", ago(1), day, None, now),
         AutoRelease::At(now + SignedDuration::from_hours(23))
     );
     assert_eq!(
-        decide(true, "needs_attention", "gh-1", ago(99), None, now),
+        decide(true, "needs_attention", "gh-1", ago(99), None, None, now),
         AutoRelease::Off
     );
     // A rest time atr cannot read starts the clock now.
     assert_eq!(
-        decide(true, "waiting", "gh-1", None, day, now),
+        decide(true, "waiting", "gh-1", None, day, None, now),
         AutoRelease::At(now + SignedDuration::from_hours(24))
     );
     for status in ["running", "queued", "held", "done", "failed", "cancelled"] {
         assert_eq!(
-            decide(true, status, "gh-1", ago(99), day, now),
+            decide(true, status, "gh-1", ago(99), day, None, now),
             AutoRelease::Never,
             "{status}"
         );
     }
     assert_eq!(
-        decide(false, "needs_attention", "gh-1", ago(99), day, now),
+        decide(false, "needs_attention", "gh-1", ago(99), day, None, now),
         AutoRelease::Never
     );
     assert_eq!(
-        decide(true, "waiting", "cli-default", ago(99), day, now),
+        decide(true, "waiting", "cli-default", ago(99), day, None, now),
         AutoRelease::Never
     );
 }
@@ -4261,7 +4261,7 @@ fn assistant_keys_and_the_doctor_grace_for_a_due_slot() {
     let day = Some(std::time::Duration::from_secs(24 * 3600));
     let old = Some(now - SignedDuration::from_hours(99));
     assert_eq!(
-        decide(true, "waiting", &key, old, day, now),
+        decide(true, "waiting", &key, old, day, None, now),
         AutoRelease::Never
     );
 
@@ -4320,4 +4320,102 @@ fn a_soft_model_applies_on_its_provider_only_and_never_while_cooling() {
         .unwrap();
     let mut p = stub_provider("claude", "");
     assert!(super::apply_soft_model(&mut p, &task, &db));
+}
+
+/// A TUI session slot (`cli-default`) idle with undelivered work.
+fn idle_session_fixture(
+    dir: &std::path::Path,
+    extra: &str,
+) -> (std::sync::Arc<Shared>, std::path::PathBuf) {
+    let shared = Shared::from_config(dir.join("c.toml"), slot_cfg(dir, extra)).unwrap();
+    let repo = dir.join("app");
+    worktree::init_sample_repo(&repo).unwrap();
+    park_with_edit(&shared, dir, &repo, "cli-default", "waiting");
+    (shared, repo)
+}
+
+/// `[worktree] held_slot_idle_release`: a session idle past the window is
+/// released through the same save-then-release path, the work saved under
+/// `refs/atr/leftover/...`; one active within the window is kept.
+#[test]
+fn idle_session_past_the_window_is_released_and_an_active_one_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "[worktree]\nheld_slot_idle_release = \"24h\"\n";
+    let (shared, repo) = idle_session_fixture(dir.path(), extra);
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    assert_eq!(
+        cfg.worktree.held_slot_idle_release,
+        Some(std::time::Duration::from_secs(24 * 3600))
+    );
+
+    // Active within the window: the status shows the policy, nothing happens.
+    let now = jiff::Timestamp::now();
+    let held = crate::poolslots::held(&cfg, &shared.db, now).unwrap();
+    assert_eq!(held.len(), 1);
+    assert!(matches!(
+        held[0].release,
+        crate::poolslots::AutoRelease::At(_)
+    ));
+    let note = crate::poolslots::held_note(&held[0], now);
+    assert!(note.contains("auto-release in 23h"), "{note}");
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(23)).is_empty());
+    assert_eq!(
+        crate::poolslots::held(&cfg, &shared.db, now).unwrap().len(),
+        1
+    );
+
+    // A session with a turn running is not held at all, whatever the age.
+    shared.db.set_status("cli-default", "running").unwrap();
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(99)).is_empty());
+    shared.db.set_status("cli-default", "waiting").unwrap();
+
+    // Idle past the window: released, work saved, status kept.
+    let done = crate::poolslots::auto_release(&shared, hours_from_now(25));
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].released.task, "cli-default");
+    assert!(
+        done[0].reason.contains("(held_slot_idle_release 1d)"),
+        "{}",
+        done[0].reason
+    );
+    let saved = done[0].released.saved.clone().expect("the edit is saved");
+    assert!(saved.starts_with("refs/atr/leftover/claude-0-"), "{saved}");
+    let out = std::process::Command::new("git")
+        .args(["show", &format!("{saved}:README.md")])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "undelivered edit\n");
+    assert_eq!(
+        shared.db.get_task("cli-default").unwrap().unwrap().status,
+        "waiting"
+    );
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(99)).is_empty());
+}
+
+/// Off by default: an idle session keeps its slot however old, and the
+/// default config has no idle policy.
+#[test]
+fn idle_session_release_is_off_by_default() {
+    assert_eq!(
+        crate::config::WorktreeConfig::default().held_slot_idle_release,
+        None
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (shared, _repo) = idle_session_fixture(dir.path(), "");
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    assert_eq!(cfg.worktree.held_slot_idle_release, None);
+    let held = crate::poolslots::held(&cfg, &shared.db, jiff::Timestamp::now()).unwrap();
+    assert_eq!(held[0].release, crate::poolslots::AutoRelease::Never);
+    assert!(
+        crate::poolslots::held_note(&held[0], jiff::Timestamp::now())
+            .contains("held_slot_idle_release is off")
+    );
+    assert!(crate::poolslots::auto_release(&shared, hours_from_now(1000)).is_empty());
+    assert_eq!(
+        crate::poolslots::held(&cfg, &shared.db, hours_from_now(1000))
+            .unwrap()
+            .len(),
+        1
+    );
 }
