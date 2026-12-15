@@ -412,9 +412,7 @@ async fn admit_verify(cfg: &Config, db: &Db, key: &str) -> ChildOpts {
             snap = crate::host::sample();
         }
     }
-    let heavy = crate::slots::live_counts(cfg, db, std::iter::empty::<&str>())
-        .coding
-        .max(1);
+    let heavy = crate::slots::live_heavy(cfg, db);
     ChildOpts {
         env: crate::compute::build_env(host, &snap, heavy, &[]),
         nice: host.nice,
