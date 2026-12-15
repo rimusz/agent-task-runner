@@ -125,6 +125,31 @@ pub fn send_alert(cfg: &TelegramConfig, text: &str, doctor_button: bool) -> bool
     true
 }
 
+/// Synchronously deliver a single alert line to every allowed Telegram chat
+/// without buffering in the in-memory batch. Returns `Ok(true)` once every
+/// allowed chat accepted the HTTP request, `Ok(false)` when Telegram is not
+/// configured, or `Err` on delivery failure so callers can keep the outbox row
+/// and retry safely.
+pub fn send_alert_sync(cfg: &TelegramConfig, text: &str) -> std::result::Result<bool, String> {
+    let Some(token) = bot_token(cfg) else {
+        return Ok(false);
+    };
+    let chats = allowed_chats(cfg);
+    if chats.is_empty() {
+        return Ok(false);
+    }
+    let prefix = if cfg.prefix.is_empty() {
+        "atr:"
+    } else {
+        cfg.prefix.as_str()
+    };
+    let body = sanitize(&format!("{prefix} {text}"), &[&token]);
+    for chat in chats {
+        send_message_mode(cfg, &token, chat, &body, None, None)?;
+    }
+    Ok(true)
+}
+
 pub fn doctor_markup() -> Value {
     json!({"inline_keyboard": [[{"text": "Run doctor", "callback_data": "doctor"}]]})
 }

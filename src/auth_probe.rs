@@ -336,14 +336,14 @@ fn cursor(now: Timestamp, ssh: bool) -> (Status, String) {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) enum CursorKey {
+enum CursorKey {
     Usable { expires: Option<Timestamp> },
     Refreshable,
     Locked,
     Missing,
 }
 
-pub(crate) fn cursor_keychain(now: Timestamp) -> CursorKey {
+fn cursor_keychain(now: Timestamp) -> CursorKey {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = now;

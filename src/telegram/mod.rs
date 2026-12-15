@@ -56,7 +56,7 @@ use assistant::{
 pub use client::assistant_footer_html;
 pub use client::{
     assistant_started, cancel_markup, doctor_markup, interim_done_text, interim_working_text,
-    provider_label, send_alert, INTERIM_PREFIX, INTERIM_QUEUED_TEXT,
+    provider_label, send_alert, send_alert_sync, INTERIM_PREFIX, INTERIM_QUEUED_TEXT,
 };
 #[cfg(test)]
 pub(crate) use client::{classify_status, classify_transport, retry_send, SendOutcome, SendPolicy};

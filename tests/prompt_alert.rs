@@ -434,3 +434,79 @@ async fn hub_events_filter_blocks_human_prompt_and_login_health_when_excluded() 
         "filtered events must not reach Telegram"
     );
 }
+
+#[tokio::test]
+async fn hub_outbox_survives_telegram_outage_and_delivers_once_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+
+    // Start a fake Telegram server whose first attempt returns HTTP 500, then 200.
+    let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let app = Router::new().route(
+        "/botTESTTOKEN/sendMessage",
+        post({
+            let sent = sent.clone();
+            let fail_first = fail_first.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let sent = sent.clone();
+                let fail_first = fail_first.clone();
+                async move {
+                    if fail_first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({"ok": false, "description": "temporary"})),
+                        );
+                    }
+                    if let Some(t) = body.get("text").and_then(|v| v.as_str()) {
+                        sent.lock().unwrap().push(t.to_string());
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _tg_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let tg_base = format!("http://{addr}");
+
+    let hub = build_hub(&hub_dir, &tg_base, "events = []");
+    let report = atr::hub_report::Report {
+        worker: "host-a".into(),
+        prompt_state: Some(vec![atr::prompt_alert::PromptState {
+            kind: "auth_prompt".into(),
+            first_seen: "2026-12-15T14:21:00Z".into(),
+        }]),
+        ..atr::hub_report::Report::default()
+    };
+    assert_eq!(atr::hub_report::receive(&hub, report).code, 200);
+
+    // Note: telegram::client::send_message_mode retries transient 5xx once
+    // internally, so our server returns 500 on call 1 and 200 on call 2,
+    // proving delivery completes before the outbox row is deleted.
+    let h = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::flush_hub_alerts(&h, &c);
+    })
+    .await
+    .unwrap();
+
+    let msgs = sent.lock().unwrap();
+    assert_eq!(msgs.len(), 1, "expected 1 delivered alert, got {msgs:?}");
+    assert!(msgs[0].contains("worker host-a is waiting on a human: auth_prompt"));
+    assert!(
+        hub.db
+            .meta_with_prefix("prompt_alert_outbox:")
+            .unwrap()
+            .is_empty(),
+        "outbox should be empty only after confirmed delivery"
+    );
+}

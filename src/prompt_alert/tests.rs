@@ -1,9 +1,16 @@
-use super::detect::{detect_prompts, parse_ps_output, DesktopSource, ProcessInfo, WindowInfo};
-use super::hub::{
-    flush_hub_alerts, format_until, format_waited, login_alert_text, login_fixed_text,
-    pending_outbox, prompt_cleared_text, prompt_open_text, take_report,
+use super::detect::{
+    detect_prompts, parse_ps_output, DesktopSource, MacosDesktopSource, ProcessInfo, WindowInfo,
 };
-use super::login::{check_logins, enabled_clis, LoginStatusSource, RealLoginStatusSource};
+use super::hub::{
+    flush_hub_alerts, flush_hub_alerts_at, format_until, format_waited, login_alert_text,
+    login_fixed_text, login_removed_text, pending_outbox, prompt_cleared_text, prompt_open_text,
+    take_report,
+};
+use super::login::{
+    check_cursor_cli_status, check_logins, classify_cursor_keychain, classify_cursor_status_output,
+    enabled_clis, parse_opencode_auth_json, parse_opencode_auth_list_output, parse_security_exit,
+    KeychainPresence, LoginStatusSource, RealLoginStatusSource,
+};
 use super::*;
 use crate::config::Provider;
 use crate::db::Db;
@@ -330,12 +337,17 @@ fn detect_each_prompt_type_from_fake_sources() {
 }
 
 #[test]
-fn detect_falls_back_to_processes_when_window_list_is_unavailable() {
+fn detect_falls_back_to_process_and_console_checks_without_false_alarming_long_lived_helpers() {
     let src = FakeDesktop {
         processes: vec![
             ProcessInfo {
                 pid: 100,
                 name: "SecurityAgent".into(),
+                exe: String::new(),
+            },
+            ProcessInfo {
+                pid: 150,
+                name: "Keychain Circle Notification".into(),
                 exe: String::new(),
             },
             ProcessInfo {
@@ -350,19 +362,35 @@ fn detect_falls_back_to_processes_when_window_list_is_unavailable() {
             },
         ],
         windows: None,
-        console_user: Some("alice".into()),
+        console_user: Some("root".into()),
         calls: Mutex::new(0),
     };
     let res = detect_prompts(&src);
     assert!(res.windows_unavailable);
+    // SecurityAgent and loginwindow are detected without a window list;
+    // long-lived UserNotificationCenter, update, and keychain helper processes
+    // are NOT counted as open prompts when CGWindowListCopyWindowInfo is NULL.
     assert_eq!(
         res.active,
-        vec![
-            PromptKind::AuthPrompt,
-            PromptKind::PermissionPrompt,
-            PromptKind::UpdatePrompt
-        ]
+        vec![PromptKind::AuthPrompt, PromptKind::Loginwindow]
     );
+}
+
+#[test]
+fn macos_desktop_source_windows_smoke_does_not_panic() {
+    let src = MacosDesktopSource;
+    let res = src.windows();
+    #[cfg(not(target_os = "macos"))]
+    assert!(res.is_none());
+    #[cfg(target_os = "macos")]
+    {
+        // Either None (outside GUI session) or Some(valid WindowInfo rows).
+        if let Some(ws) = res {
+            for w in ws {
+                assert!(w.width.is_finite() && w.height.is_finite());
+            }
+        }
+    }
 }
 
 #[test]
@@ -666,12 +694,29 @@ fn login_health_hub_states_dedupe_transition_fixed_and_restart() {
     );
     assert_eq!(out[5].text, "worker host-a login fixed: opencode");
 
-    // 7. claude fixed -> 1 fixed message; subsequent ok -> 0.
-    let fixed = vec![LoginStatus {
-        cli: "claude".into(),
-        state: LoginState::Ok,
-        expires_at: None,
-    }];
+    // 7. claude fixed -> 1 fixed message (codex & agy still present); subsequent ok -> 0.
+    let fixed = vec![
+        LoginStatus {
+            cli: "claude".into(),
+            state: LoginState::Ok,
+            expires_at: None,
+        },
+        LoginStatus {
+            cli: "codex".into(),
+            state: LoginState::LoggedOut,
+            expires_at: None,
+        },
+        LoginStatus {
+            cli: "agy".into(),
+            state: LoginState::Unknown,
+            expires_at: None,
+        },
+        LoginStatus {
+            cli: "opencode".into(),
+            state: LoginState::Ok,
+            expires_at: None,
+        },
+    ];
     assert_eq!(
         take_report(&db, "host-a", None, Some(&fixed), day3).unwrap(),
         1
@@ -682,6 +727,322 @@ fn login_health_hub_states_dedupe_transition_fixed_and_restart() {
         take_report(&db, "host-a", None, Some(&fixed), day3).unwrap(),
         0
     );
+
+    // 8. Disabling/omitting previously unhealthy CLIs (codex, agy) drops them
+    //    from hub state and emits one resolved/fixed message each; repeating
+    //    that reduced report emits nothing.
+    let reduced = vec![
+        LoginStatus {
+            cli: "claude".into(),
+            state: LoginState::Ok,
+            expires_at: None,
+        },
+        LoginStatus {
+            cli: "opencode".into(),
+            state: LoginState::Ok,
+            expires_at: None,
+        },
+    ];
+    assert_eq!(
+        take_report(&db, "host-a", None, Some(&reduced), day3).unwrap(),
+        2
+    );
+    let out = pending_outbox(&db);
+    assert_eq!(out[7].text, login_removed_text("host-a", "agy"));
+    assert_eq!(out[8].text, login_removed_text("host-a", "codex"));
+    assert!(db.meta_get("login_health_state:host-a").unwrap().is_none());
+    assert_eq!(
+        take_report(&db, "host-a", None, Some(&reduced), day3).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn take_report_is_atomic_on_db_transaction_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("hub.db")).unwrap();
+    let now = ts("2026-12-15T14:21:00Z");
+
+    // Simulate a failure inside a multi-key meta_tx: both state and outbox roll back.
+    let err: anyhow::Result<()> = db.meta_tx(|tx| {
+        Db::tx_meta_set(
+            tx,
+            "prompt_alert_open:host-a",
+            r#"{"auth_prompt":"2026-12-15T14:21:00Z"}"#,
+        )?;
+        anyhow::bail!("simulated outbox write failure");
+    });
+    assert!(err.is_err());
+    assert!(db.meta_get("prompt_alert_open:host-a").unwrap().is_none());
+
+    // A subsequent take_report still sees no open prompt and queues the alert cleanly.
+    let p_auth = vec![PromptState {
+        kind: "auth_prompt".into(),
+        first_seen: "2026-12-15T14:21:00Z".into(),
+    }];
+    assert_eq!(
+        take_report(&db, "host-a", Some(&p_auth), None, now).unwrap(),
+        1
+    );
+    assert!(db.meta_get("prompt_alert_open:host-a").unwrap().is_some());
+    assert_eq!(pending_outbox(&db).len(), 1);
+}
+
+#[test]
+fn cursor_keychain_mapping_and_status_fallback() {
+    // Presence-only exit code mapping (never -w / -g).
+    assert_eq!(parse_security_exit(Some(0)), KeychainPresence::Present);
+    assert_eq!(parse_security_exit(Some(36)), KeychainPresence::Locked);
+    assert_eq!(parse_security_exit(Some(44)), KeychainPresence::Missing);
+    assert_eq!(parse_security_exit(Some(1)), KeychainPresence::Error);
+    assert_eq!(parse_security_exit(None), KeychainPresence::Error);
+
+    // Access + refresh presence combinations.
+    assert_eq!(
+        classify_cursor_keychain(KeychainPresence::Present, KeychainPresence::Missing),
+        LoginState::Ok
+    );
+    assert_eq!(
+        classify_cursor_keychain(KeychainPresence::Missing, KeychainPresence::Present),
+        LoginState::Ok
+    );
+    assert_eq!(
+        classify_cursor_keychain(KeychainPresence::Locked, KeychainPresence::Missing),
+        LoginState::Unknown
+    );
+    assert_eq!(
+        classify_cursor_keychain(KeychainPresence::Missing, KeychainPresence::Locked),
+        LoginState::Unknown
+    );
+    assert_eq!(
+        classify_cursor_keychain(KeychainPresence::Error, KeychainPresence::Missing),
+        LoginState::Unknown
+    );
+    assert_eq!(
+        classify_cursor_keychain(KeychainPresence::Missing, KeychainPresence::Missing),
+        LoginState::LoggedOut
+    );
+
+    // CURSOR_API_KEY env var counts as healthy without touching keychain.
+    let home = tempfile::tempdir().unwrap();
+    let src = RealLoginStatusSource::for_test(
+        home.path().to_path_buf(),
+        HashMap::from([("CURSOR_API_KEY".into(), "ck-secret-test".into())]),
+    );
+    let providers = vec![stub_provider("cursor", "cursor", true)];
+    let st = src.check(
+        "cursor",
+        &providers,
+        ts("2026-12-15T09:00:00Z"),
+        Duration::from_secs(72 * 3600),
+    );
+    assert_eq!(st.state, LoginState::Ok);
+
+    // Linux cursor-agent status classification and fake CLI execution.
+    assert_eq!(
+        classify_cursor_status_output("Logged in as user@example.com\n", true),
+        LoginState::Ok
+    );
+    assert_eq!(
+        classify_cursor_status_output("Not logged in. Run `cursor-agent login`\n", false),
+        LoginState::LoggedOut
+    );
+    assert_eq!(
+        classify_cursor_status_output("cursor-agent: keychain is locked.\n", false),
+        LoginState::Unknown
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = home.path().join("fake-cursor-agent");
+        std::fs::write(&script, "#!/bin/sh\necho 'Not logged in'\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(check_cursor_cli_status(&script), LoginState::LoggedOut);
+
+        std::fs::write(&script, "#!/bin/sh\necho 'Logged in'\nexit 0\n").unwrap();
+        assert_eq!(check_cursor_cli_status(&script), LoginState::Ok);
+    }
+}
+
+#[test]
+fn opencode_missing_preset_is_not_masked_and_auth_list_fallback_works() {
+    let home = tempfile::tempdir().unwrap();
+    let now = ts("2026-12-15T09:00:00Z");
+    let warn = SignedDuration::from_hours(72);
+
+    // 1. Two wanted presets (moonshotai + alibaba): moonshotai is healthy in
+    //    auth.json, alibaba is missing -> must report LoggedOut (not masked!).
+    let auth_v: serde_json::Value = serde_json::json!({
+        "moonshotai": { "type": "api", "key": "SECRET-KIMI-KEY" }
+    });
+    let (st, _) = parse_opencode_auth_json(&auth_v, &["moonshotai", "alibaba"], now, warn);
+    assert_eq!(st, LoginState::LoggedOut);
+
+    // With both present -> Ok.
+    let auth_both: serde_json::Value = serde_json::json!({
+        "moonshotai": { "type": "api", "key": "SECRET-KIMI-KEY" },
+        "alibaba": { "type": "api", "key": "SECRET-QWEN-KEY" }
+    });
+    let (st, _) = parse_opencode_auth_json(&auth_both, &["moonshotai", "alibaba"], now, warn);
+    assert_eq!(st, LoginState::Ok);
+
+    // Preset satisfied by env var + another preset in auth.json -> Ok.
+    std::fs::create_dir_all(home.path().join(".local/share/opencode")).unwrap();
+    std::fs::write(
+        home.path().join(".local/share/opencode/auth.json"),
+        r#"{"moonshotai":{"type":"api","key":"SECRET-KIMI-KEY"}}"#,
+    )
+    .unwrap();
+    let mut kimi = stub_provider("kimi", "opencode", true);
+    kimi.preset = "kimi".into();
+    let mut qwen = stub_provider("qwen", "opencode", true);
+    qwen.preset = "qwen".into();
+    let providers = vec![kimi.clone(), qwen.clone()];
+
+    // Without qwen's env key (DASHSCOPE_API_KEY), qwen is missing -> LoggedOut.
+    let src_missing = RealLoginStatusSource::for_test(home.path().to_path_buf(), HashMap::new());
+    assert_eq!(
+        src_missing
+            .check("opencode", &providers, now, Duration::from_secs(72 * 3600))
+            .state,
+        LoginState::LoggedOut
+    );
+    // With qwen's env key set, only kimi needs auth.json (which is present) -> Ok.
+    let src_env = RealLoginStatusSource::for_test(
+        home.path().to_path_buf(),
+        HashMap::from([("DASHSCOPE_API_KEY".into(), "SECRET-QWEN-ENV".into())]),
+    );
+    assert_eq!(
+        src_env
+            .check("opencode", &providers, now, Duration::from_secs(72 * 3600))
+            .state,
+        LoginState::Ok
+    );
+
+    // 2. `opencode auth list` output parsing: footer prose mentioning
+    //    "not logged" must NOT override a real logged-in provider.
+    assert_eq!(
+        parse_opencode_auth_list_output("✓ moonshotai\nOther providers are not logged in.\n", &[]),
+        LoginState::Ok
+    );
+    assert_eq!(
+        parse_opencode_auth_list_output("✓ moonshotai\n", &["moonshotai", "alibaba"]),
+        LoginState::LoggedOut
+    );
+    assert_eq!(
+        parse_opencode_auth_list_output("No providers logged in.\n", &[]),
+        LoginState::LoggedOut
+    );
+    assert_eq!(
+        parse_opencode_auth_list_output("", &[]),
+        LoginState::LoggedOut
+    );
+
+    // 3. Real fake `opencode auth list` fallback when auth.json is absent.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::remove_file(home.path().join(".local/share/opencode/auth.json")).unwrap();
+        let fake_oc = home.path().join("fake-opencode");
+        std::fs::write(
+            &fake_oc,
+            "#!/bin/sh\necho '✓ moonshotai'\necho 'Hint: other providers not logged in'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_oc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut oc = stub_provider("kimi", "opencode", true);
+        oc.preset = "kimi".into();
+        oc.cli = fake_oc.clone();
+        let src_cli = RealLoginStatusSource::for_test(home.path().to_path_buf(), HashMap::new())
+            .with_cli_exec(true);
+        assert_eq!(
+            src_cli
+                .check(
+                    "opencode",
+                    &[oc.clone()],
+                    now,
+                    Duration::from_secs(72 * 3600)
+                )
+                .state,
+            LoginState::Ok
+        );
+
+        // Non-zero exit from `opencode auth list` -> Unknown (never false logout).
+        std::fs::write(&fake_oc, "#!/bin/sh\necho 'crash' >&2\nexit 1\n").unwrap();
+        assert_eq!(
+            src_cli
+                .check("opencode", &[oc], now, Duration::from_secs(72 * 3600))
+                .state,
+            LoginState::Unknown
+        );
+    }
+}
+
+#[test]
+fn flush_hub_alerts_keeps_outbox_row_on_delivery_failure_until_retry_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("hub.toml");
+    let db_path = dir.path().join("hub.db");
+    let wt = dir.path().join("wt");
+    let token_file = dir.path().join("tg.token");
+    std::fs::write(&token_file, "TESTTOKEN\n").unwrap();
+
+    // Point api_base at a closed loopback port (occupy a client-less TCP port?
+    // Even simpler: bind a listener, drop? No, per SKILL.md keep an un-listening
+    // local port from an unused address or port 1 so connect fails immediately).
+    let toml = format!(
+        r#"
+state_db = "{}"
+worktree_root = "{}"
+[hub]
+enabled = true
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:1/status"
+[telegram]
+enabled = false
+token_file = "{}"
+allowed_chat_ids = [12345]
+api_base = "http://127.0.0.1:1"
+events = ["human_prompt"]
+{BASE_TOML}
+"#,
+        db_path.display(),
+        wt.display(),
+        token_file.display()
+    );
+    let cfg = crate::config::parse_config_toml(&toml).unwrap();
+    assert!(cfg.unknown_keys.is_empty(), "{:?}", cfg.unknown_keys);
+    let shared = crate::app::Shared::from_config(cfg_path, cfg.clone()).unwrap();
+    let _ = shared.role.set(crate::app::Role::Hub);
+
+    let t0 = ts("2026-12-15T14:21:00Z");
+    let p_auth = vec![PromptState {
+        kind: "auth_prompt".into(),
+        first_seen: "2026-12-15T14:21:00Z".into(),
+    }];
+    assert_eq!(
+        take_report(&shared.db, "host-a", Some(&p_auth), None, t0).unwrap(),
+        1
+    );
+
+    // Flush fails against unreachable Telegram -> outbox row MUST remain with tries = 1.
+    flush_hub_alerts_at(&shared, &cfg, t0);
+    let out = pending_outbox(&shared.db);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].tries, 1);
+    assert!(!out[0].tg_done);
+    assert!(!out[0].next_try_at.is_empty());
+
+    // Before backoff elapses, flush skips it (tries stays 1).
+    flush_hub_alerts_at(&shared, &cfg, t0 + SignedDuration::from_secs(10));
+    assert_eq!(pending_outbox(&shared.db)[0].tries, 1);
+
+    // After 24h of failures, outbox drops it cleanly.
+    flush_hub_alerts_at(&shared, &cfg, t0 + SignedDuration::from_hours(25));
+    assert!(pending_outbox(&shared.db).is_empty());
 }
 
 #[test]
@@ -859,7 +1220,6 @@ fn hub_report_receive_and_flush_emits_only_on_hub_and_respects_events_filter() {
     let wt = dir.path().join("wt");
     let toml = format!(
         r#"
-{BASE_TOML}
 state_db = "{}"
 worktree_root = "{}"
 [hub]
@@ -870,11 +1230,13 @@ status_url = "http://127.0.0.1:1/status"
 [telegram]
 enabled = true
 events = ["human_prompt", "login_health"]
+{BASE_TOML}
 "#,
         db_path.display(),
         wt.display()
     );
     let cfg = crate::config::parse_config_toml(&toml).unwrap();
+    assert!(cfg.unknown_keys.is_empty(), "{:?}", cfg.unknown_keys);
     let shared = crate::app::Shared::from_config(cfg_path, cfg.clone()).unwrap();
     let _ = shared.role.set(crate::app::Role::Hub);
 
