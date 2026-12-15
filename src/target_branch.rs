@@ -24,6 +24,10 @@ const META: &str = "target_branch:";
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// The branch a task commits on, and the base of a pull request atr opens
 /// for it when it has none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +36,54 @@ pub struct Target {
     /// Empty: the branch's open pull request is updated, none is opened.
     #[serde(default)]
     pub base: String,
+    /// Pull request number when this task was created from a label on an
+    /// existing pull request (#512).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i64>,
+    /// Pull request URL when known from intake (#512).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pr_url: String,
+    /// True when the existing pull request comes from a fork (cross-repository):
+    /// its head branch is not on `origin`, so atr refuses instead of pushing to
+    /// `origin` or opening a duplicate pull request (#512).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cross_repo: bool,
+}
+
+impl Target {
+    /// True when this task targets an existing pull request created via PR
+    /// label intake (#512).
+    pub fn is_existing_pr(&self) -> bool {
+        self.pr_number.is_some()
+    }
+
+    /// Build a target for an existing pull request (#512). `base` is always
+    /// empty so atr updates the existing pull request in place and never opens
+    /// a duplicate one. GitHub's `headRefName` is kept verbatim (never stripping
+    /// a literal `origin/` prefix).
+    pub fn for_pr(number: i64, head_branch: &str, pr_url: &str, cross_repo: bool) -> Self {
+        Self {
+            branch: head_branch.trim().to_string(),
+            base: String::new(),
+            pr_number: Some(number),
+            pr_url: pr_url.trim().to_string(),
+            cross_repo,
+        }
+    }
+}
+
+/// What GitHub's pull-request API says about an existing PR's head branch (#512).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrLookup {
+    /// Open pull request with its head branch name, URL, and whether it comes
+    /// from a fork (`cross_repo`).
+    Open {
+        branch: String,
+        url: String,
+        cross_repo: bool,
+    },
+    /// Already merged or closed.
+    Gone { merged: bool },
 }
 
 /// An open pull request whose head is the target branch.
@@ -50,11 +102,24 @@ pub fn get(db: &Db, key: &str) -> Option<Target> {
     let raw = db.meta_get(&meta_key(key)).ok().flatten()?;
     serde_json::from_str::<Target>(&raw)
         .ok()
-        .filter(|t| !t.branch.is_empty())
+        .filter(|t| !t.branch.is_empty() || t.pr_number.is_some())
 }
 
 pub fn set(db: &Db, key: &str, target: &Target) -> Result<()> {
     db.meta_set(&meta_key(key), &serde_json::to_string(target)?)
+}
+
+/// True when `name` is a valid git branch ref name verbatim (without stripping
+/// `origin/` or `refs/heads/`).
+pub fn is_valid_ref(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('-') {
+        return false;
+    }
+    crate::util::git_command()
+        .args(["check-ref-format", &format!("refs/heads/{name}")])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// A branch name git accepts. Trimmed; `refs/heads/` and `origin/` in front
@@ -69,11 +134,7 @@ pub fn check_name(name: &str) -> Result<String> {
     if name.starts_with('-') {
         bail!("`{name}` is not a branch name");
     }
-    let ok = crate::util::git_command()
-        .args(["check-ref-format", &format!("refs/heads/{name}")])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
+    if !is_valid_ref(name) {
         bail!("`{name}` is not a valid branch name");
     }
     Ok(name.to_string())
@@ -229,6 +290,7 @@ pub fn decide(
     Ok(Target {
         branch: branch.to_string(),
         base: base.unwrap_or_default().to_string(),
+        ..Default::default()
     })
 }
 
@@ -277,6 +339,92 @@ pub fn check_on_origin(
     };
     let target = decide(branch, base, wants_pr, pr.as_ref())?;
     Ok((target, pr))
+}
+
+#[derive(Debug, Deserialize)]
+struct PullMetaJson {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    head: Option<PullRefJson>,
+    #[serde(default)]
+    base: Option<PullRefJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRefJson {
+    #[serde(rename = "ref", default)]
+    ref_name: String,
+    #[serde(default)]
+    repo: Option<PullRepoJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRepoJson {
+    #[serde(default)]
+    full_name: String,
+}
+
+/// Parse `gh api repos/<slug>/pulls/<n>` into the PR's head branch and fork
+/// status (#512).
+pub(crate) fn parse_pull_meta(stdout: &[u8]) -> Result<PrLookup> {
+    let pr: PullMetaJson = serde_json::from_slice(stdout)
+        .map_err(|e| anyhow::anyhow!("gh api pulls printed unreadable JSON: {e}"))?;
+    if pr.merged {
+        return Ok(PrLookup::Gone { merged: true });
+    }
+    match pr.state.trim().to_ascii_lowercase().as_str() {
+        "closed" => return Ok(PrLookup::Gone { merged: false }),
+        "open" => {}
+        other => bail!("unknown pull request state `{other}`"),
+    }
+    let head = pr
+        .head
+        .ok_or_else(|| anyhow::anyhow!("pull request answer has no head ref"))?;
+    let branch = head.ref_name.trim().to_string();
+    if branch.is_empty() {
+        bail!("pull request answer has an empty head ref");
+    }
+    let head_repo = head
+        .repo
+        .map(|r| r.full_name.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let base_repo = pr
+        .base
+        .and_then(|b| b.repo)
+        .map(|r| r.full_name.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cross_repo = match (&head_repo, &base_repo) {
+        (Some(h), Some(b)) => !h.eq_ignore_ascii_case(b),
+        // Head repository deleted (fork removed) while base is known: treat as cross-repo.
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    Ok(PrLookup::Open {
+        branch,
+        url: pr.html_url.trim().to_string(),
+        cross_repo,
+    })
+}
+
+/// Ask GitHub for an existing pull request's head branch and whether it is from
+/// a fork (`gh api repos/<slug>/pulls/<number>`, #512).
+pub fn lookup_pr(cfg: &Config, config_path: &Path, slug: &str, number: i64) -> Result<PrLookup> {
+    let cli = crate::shadow::resolve_github_cli(&cfg.github.cli)
+        .unwrap_or_else(|_| std::path::PathBuf::from(&cfg.github.cli));
+    let path = format!("repos/{slug}/pulls/{number}");
+    let mut cmd = std::process::Command::new(&cli);
+    crate::gh_token::apply_std(&mut cmd, cfg, Some(config_path), Some(slug));
+    cmd.args(["api", &path]).stdin(Stdio::null());
+    let out = crate::util::output_with_timeout(&mut cmd, GH_TIMEOUT)?;
+    if !out.status.success() {
+        bail!("gh api {path} failed: {}", first_line(&out.stderr));
+    }
+    parse_pull_meta(&out.stdout)
 }
 
 #[cfg(test)]
@@ -408,9 +556,95 @@ mod tests {
         let t = Target {
             branch: "annie/app-repo-381".into(),
             base: String::new(),
+            ..Default::default()
         };
         set(&db, "k", &t).unwrap();
         assert_eq!(get(&db, "k"), Some(t));
         assert_eq!(get(&db, "other"), None);
+    }
+
+    #[test]
+    fn pr_target_keeps_pr_metadata_and_reads_legacy_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        // Legacy JSON written before #512 (no pr_number / pr_url / cross_repo).
+        db.meta_set(&meta_key("legacy"), r#"{"branch":"feature/x","base":""}"#)
+            .unwrap();
+        let legacy = get(&db, "legacy").unwrap();
+        assert_eq!(legacy.branch, "feature/x");
+        assert!(!legacy.is_existing_pr());
+        assert!(!legacy.cross_repo);
+
+        let pr = Target::for_pr(
+            42,
+            "feature/x",
+            "https://github.com/example/repo/pull/42",
+            false,
+        );
+        assert!(pr.is_existing_pr());
+        assert_eq!(pr.branch, "feature/x");
+        assert_eq!(pr.base, "");
+        assert_eq!(pr.pr_number, Some(42));
+        set(&db, "pr42", &pr).unwrap();
+        assert_eq!(get(&db, "pr42"), Some(pr));
+
+        // A literal `origin/release` headRefName from GitHub is kept verbatim.
+        let lit = Target::for_pr(
+            44,
+            "origin/release",
+            "https://github.com/example/repo/pull/44",
+            false,
+        );
+        assert_eq!(lit.branch, "origin/release");
+        assert!(is_valid_ref(&lit.branch));
+        assert!(!is_valid_ref("bad..name"));
+
+        // A fork PR with no local branch name is still returned by `get`.
+        let fork = Target::for_pr(43, "", "https://github.com/example/repo/pull/43", true);
+        set(&db, "pr43", &fork).unwrap();
+        let loaded = get(&db, "pr43").unwrap();
+        assert!(loaded.is_existing_pr());
+        assert!(loaded.cross_repo);
+    }
+
+    #[test]
+    fn parse_pull_meta_detects_same_repo_fork_and_closed_prs() {
+        let same = br#"{"state":"open","merged":false,"html_url":"https://github.com/o/r/pull/9","head":{"ref":"feature/x","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        assert_eq!(
+            parse_pull_meta(same).unwrap(),
+            PrLookup::Open {
+                branch: "feature/x".into(),
+                url: "https://github.com/o/r/pull/9".into(),
+                cross_repo: false,
+            }
+        );
+        let fork = br#"{"state":"open","merged":false,"html_url":"https://github.com/o/r/pull/10","head":{"ref":"main","repo":{"full_name":"contrib/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        assert_eq!(
+            parse_pull_meta(fork).unwrap(),
+            PrLookup::Open {
+                branch: "main".into(),
+                url: "https://github.com/o/r/pull/10".into(),
+                cross_repo: true,
+            }
+        );
+        let deleted_fork = br#"{"state":"open","merged":false,"html_url":"https://github.com/o/r/pull/11","head":{"ref":"fix","repo":null},"base":{"ref":"main","repo":{"full_name":"o/r"}}}"#;
+        assert_eq!(
+            parse_pull_meta(deleted_fork).unwrap(),
+            PrLookup::Open {
+                branch: "fix".into(),
+                url: "https://github.com/o/r/pull/11".into(),
+                cross_repo: true,
+            }
+        );
+        let merged = br#"{"state":"closed","merged":true}"#;
+        assert_eq!(
+            parse_pull_meta(merged).unwrap(),
+            PrLookup::Gone { merged: true }
+        );
+        let closed = br#"{"state":"closed","merged":false}"#;
+        assert_eq!(
+            parse_pull_meta(closed).unwrap(),
+            PrLookup::Gone { merged: false }
+        );
     }
 }

@@ -1400,9 +1400,15 @@ output = "pr"
 Order: a lane-scoped proof task (`atr:<worker>:ios|android`) always gets
 `reply`; else the first `[labels.<name>] output` on the issue; else a proof
 label (`[hub] proof_labels` / `proof_class_label`) gives `reply`; else a coding
-label gives `coding_output`; else `reply` (as before). With `pr` atr commits,
-pushes the task branch, and opens the pull request (`Closes #<issue>`); with
-`branch` it commits and pushes only. `reply` posts nothing on its own for a
+label gives `coding_output`; else `reply` (as before). With `pr` on a plain
+issue atr commits, pushes the task branch, and opens the pull request
+(`Fixes #<issue>`); with `branch` it commits and pushes only. When a coding
+label is placed on an **existing pull request** with `pr` or `branch` output
+(#512), atr targets that pull request's head branch (fast-forward push only,
+rebasing on a clean move, never force-pushing, never opening a duplicate PR;
+fork PRs and protected head branches are reported clearly) and always posts an
+`atr code (` comment on the pull request with a `VERDICT:` line (proven, not
+proven, or push refused). `reply` posts nothing on its own for a
 GitHub source, so a coding run with `reply` stays `waiting` (idle) with its diff
 in the worktree. The worker shows what is left there as `tasks[].undelivered`
 in `/status`, and a hub reads a coding lane with such a task as failed (`passed
