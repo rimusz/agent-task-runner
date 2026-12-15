@@ -955,6 +955,16 @@ fn opencode_missing_preset_is_not_masked_and_auth_list_fallback_works() {
         LoginState::LoggedOut
     );
     assert_eq!(
+        parse_opencode_auth_list_output("No providers logged in.\n", &["moonshotai"]),
+        LoginState::LoggedOut
+    );
+    // Unrecognized exit-0 stdout with no parsed provider IDs must map to
+    // Unknown even when wanted_providers is non-empty (never false logout).
+    assert_eq!(
+        parse_opencode_auth_list_output("Some unexpected banner output\n", &["moonshotai"]),
+        LoginState::Unknown
+    );
+    assert_eq!(
         parse_opencode_auth_list_output("", &[]),
         LoginState::LoggedOut
     );

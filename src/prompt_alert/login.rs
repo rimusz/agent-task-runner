@@ -552,14 +552,21 @@ fn state_severity(s: LoginState) -> u8 {
     }
 }
 
-/// Classify `opencode auth list` stdout/stderr using the structured provider
-/// parser (`detect::parse_auth_providers`), so footer hints mentioning
-/// "not logged" do not override real logged-in providers, and missing wanted
-/// presets are not masked by another healthy provider.
+/// Classify `opencode auth list` stdout/stderr.
+///
+/// Only structured provider rows (`✓ <id>`, single-token `<id>`, `<id> oauth|api`,
+/// or `Logged in to <id>`) count as parsed providers. If at least one provider
+/// is parsed, any missing wanted preset reports [`LoginState::LoggedOut`]. If no
+/// provider is parsed, explicit logout phrases or empty output report
+/// [`LoginState::LoggedOut`] and unrecognized output reports
+/// [`LoginState::Unknown`] so unexpected banners never page a false logout.
 pub(crate) fn parse_opencode_auth_list_output(text: &str, wanted_providers: &[&str]) -> LoginState {
     let clean = crate::detect::strip_ansi(text);
-    let found = crate::detect::parse_auth_providers(&clean);
-    if !wanted_providers.is_empty() {
+    let found = extract_opencode_auth_providers(&clean);
+    if !found.is_empty() {
+        if wanted_providers.is_empty() {
+            return LoginState::Ok;
+        }
         let all_present = wanted_providers
             .iter()
             .all(|w| found.iter().any(|f| f.eq_ignore_ascii_case(w)));
@@ -568,9 +575,6 @@ pub(crate) fn parse_opencode_auth_list_output(text: &str, wanted_providers: &[&s
         } else {
             LoginState::LoggedOut
         };
-    }
-    if !found.is_empty() {
-        return LoginState::Ok;
     }
     let low = clean.to_ascii_lowercase();
     if clean.trim().is_empty()
@@ -582,6 +586,70 @@ pub(crate) fn parse_opencode_auth_list_output(text: &str, wanted_providers: &[&s
     } else {
         LoginState::Unknown
     }
+}
+
+fn extract_opencode_auth_providers(clean: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains('`') {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.contains("unknown command")
+            || low.contains("unrecognized")
+            || low.contains("log in again")
+            || low.contains("usage:")
+            || low.contains("no provider")
+            || low.contains("not logged")
+        {
+            continue;
+        }
+        let bulleted = trimmed.starts_with(['✓', '✔', '•', '-', '*']);
+        let body = trimmed.trim_start_matches(['✓', '✔', '•', '-', '*']).trim();
+        let body_low = body.to_ascii_lowercase();
+
+        let candidate = if let Some(rest) = body_low
+            .strip_prefix("logged in to ")
+            .or_else(|| body_low.strip_prefix("signed in to "))
+        {
+            rest.split_whitespace().next()
+        } else {
+            let mut parts = body.split_whitespace();
+            let first = parts.next();
+            let second = parts.next();
+            let third = parts.next();
+            match (bulleted, first, second, third) {
+                // `✓ moonshotai` or `✓ moonshotai (oauth)` or `moonshotai`
+                (true, Some(id), _, _) => Some(id),
+                (false, Some(id), None, None) => Some(id),
+                // `moonshotai oauth` / `moonshotai api` / `moonshotai (oauth)`
+                (false, Some(id), Some(kind), None)
+                    if matches!(
+                        kind.trim_matches(['(', ')']).to_ascii_lowercase().as_str(),
+                        "oauth" | "api" | "token" | "key" | "env" | "wellknown"
+                    ) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            }
+        };
+
+        if let Some(id) = candidate {
+            // Confirm via detect::parse_auth_providers on the isolated token so
+            // stopwords and invalid ids stay filtered out consistently.
+            for p in crate::detect::parse_auth_providers(id) {
+                if !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&p))
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn check_opencode_cli(cli: &Path, wanted_providers: &[&str]) -> LoginState {

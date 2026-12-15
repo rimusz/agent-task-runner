@@ -783,7 +783,10 @@ async fn hub_outbox_persists_telegram_done_before_slack_retry_and_does_not_retry
 
     let tg_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sl_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // 0 = 503 retryable, 1 = 200 ok, 2 = hang past timeout (ambiguous)
+    // 0 = HTTP 200 {"ok":false,"error":"service_unavailable"} (retryable),
+    // 1 = HTTP 200 {"ok":true},
+    // 2 = hang past timeout (ambiguous, not retried),
+    // 3 = HTTP 200 {"ok":false,"error":"internal_error"} (ambiguous, not retried)
     let sl_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
 
     let app = Router::new()
@@ -815,7 +818,7 @@ async fn hub_outbox_persists_telegram_done_before_slack_retry_and_does_not_retry
                         sl_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         match sl_mode.load(std::sync::atomic::Ordering::SeqCst) {
                             0 => (
-                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::http::StatusCode::OK,
                                 Json(serde_json::json!({"ok": false, "error": "service_unavailable"})),
                             ),
                             2 => {
@@ -825,6 +828,10 @@ async fn hub_outbox_persists_telegram_done_before_slack_retry_and_does_not_retry
                                     Json(serde_json::json!({"ok": true})),
                                 )
                             }
+                            3 => (
+                                axum::http::StatusCode::OK,
+                                Json(serde_json::json!({"ok": false, "error": "internal_error"})),
+                            ),
                             _ => (
                                 axum::http::StatusCode::OK,
                                 Json(serde_json::json!({"ok": true})),
@@ -943,6 +950,28 @@ kind = "claude"
             t2,
             Some(Duration::from_millis(200)),
         );
+    })
+    .await
+    .unwrap();
+    assert!(hub
+        .db
+        .meta_with_prefix("prompt_alert_outbox:")
+        .unwrap()
+        .is_empty());
+    assert_eq!(sl_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 3. Slack HTTP 200 {"ok":false,"error":"internal_error"} is ambiguous -> NOT retried.
+    sl_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    sl_mode.store(3, std::sync::atomic::Ordering::SeqCst);
+    let t3 = t2 + SignedDuration::from_mins(5);
+    assert_eq!(
+        atr::prompt_alert::take_report(&hub.db, "host-a", Some(&p_auth), None, t3).unwrap(),
+        1
+    );
+    let h = hub.clone();
+    tokio::task::spawn_blocking(move || {
+        let c = h.config.read().unwrap().clone();
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t3, None);
     })
     .await
     .unwrap();

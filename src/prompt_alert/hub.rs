@@ -150,15 +150,33 @@ pub fn flush_hub_alerts_with_timeout(
             let _ = shared.db.meta_delete(&key);
             continue;
         };
-        if crate::rfc3339::parse(&alert.next_try_at).is_some_and(|t| t > now) {
-            continue;
-        }
-
         let persist = |a: &HubAlert| {
             if let Ok(text) = serde_json::to_string(a) {
                 let _ = shared.db.meta_set(&key, &text);
             }
         };
+
+        // Stamp missing created_at (legacy outbox row) and enforce the 24h drop
+        // cap before checking next_try_at so a large Retry-After cannot keep a
+        // row alive past 24 hours.
+        if alert.created_at.trim().is_empty() {
+            alert.created_at = crate::rfc3339::secs(now);
+            persist(&alert);
+        } else if crate::rfc3339::parse(&alert.created_at)
+            .is_some_and(|t| now.duration_since(t).as_secs() > OUTBOX_GIVE_UP_SECS)
+        {
+            tracing::warn!(
+                event = event.as_str(),
+                key = %alert.task_key,
+                "hub: prompt/login alert dropped after 24h in outbox"
+            );
+            let _ = shared.db.meta_delete(&key);
+            continue;
+        }
+
+        if crate::rfc3339::parse(&alert.next_try_at).is_some_and(|t| t > now) {
+            continue;
+        }
 
         let mut retry_errs: Vec<String> = Vec::new();
         let mut max_retry_after: u64 = 0;
@@ -289,8 +307,10 @@ pub fn flush_hub_alerts_with_timeout(
                 let _ = shared.db.meta_delete(&key);
             } else {
                 alert.tries = alert.tries.saturating_add(1);
-                let base_wait = (60 * i64::from(alert.tries)).min(15 * 60);
-                let wait = base_wait.max(max_retry_after as i64);
+                let max_backoff: i64 = 15 * 60;
+                let base_wait = (60 * i64::from(alert.tries)).min(max_backoff);
+                let retry_after = (max_retry_after as i64).min(max_backoff);
+                let wait = base_wait.max(retry_after);
                 alert.next_try_at = crate::rfc3339::secs(now + SignedDuration::from_secs(wait));
                 tracing::warn!(
                     event = event.as_str(),
