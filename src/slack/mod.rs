@@ -622,8 +622,13 @@ pub fn deliver_assistant_result(
         return;
     }
     if let Some(token) = bot_token(&cfg) {
-        for o in &outs {
-            let slack_out = in_thread(format::outgoing_to_slack(o, channel, None, &refs), &thread);
+        for (i, o) in outs.iter().enumerate() {
+            let mut o = o.clone();
+            if i == 0 && outcome == "success" {
+                // The answer is Markdown; Slack wants mrkdwn (#526).
+                o.text = format::assistant_markdown_to_mrkdwn(&o.text);
+            }
+            let slack_out = in_thread(format::outgoing_to_slack(&o, channel, None, &refs), &thread);
             client::send_outgoing(&cfg, &token, &slack_out);
         }
     }

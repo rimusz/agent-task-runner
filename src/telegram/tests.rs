@@ -1631,6 +1631,35 @@ fn parse_atr_commands_only_driveable() {
 }
 
 #[test]
+fn assistant_reply_turns_tables_into_list_lines() {
+    let shared = harness_shared();
+    shared.db.upsert_task("tg42", "/repo", None).unwrap();
+    let run = shared.db.start_run("tg42", "claude", "opus").unwrap();
+    let text = "## Providers\n| Provider | Slots |\n|---|---|\n| claude | 0/2 |\n| grok | 1/1 |";
+    let ev =
+        serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+    shared
+        .db
+        .insert_event(run, "assistant", &ev.to_string())
+        .unwrap();
+    let outs = assistant_reply(&shared, "tg42", run, "success");
+    assert_eq!(
+        outs[0].text,
+        "**Providers**\n**Provider — Slots**\n• claude — 0/2\n• grok — 1/1"
+    );
+    let slack = crate::slack::format::assistant_markdown_to_mrkdwn(&outs[0].text);
+    assert_eq!(
+        slack,
+        "*Providers*\n*Provider — Slots*\n• claude — 0/2\n• grok — 1/1"
+    );
+}
+
+#[test]
+fn assistant_prompt_says_the_chat_has_no_tables() {
+    assert!(assistant_stable_suffix().contains("no Markdown tables"));
+}
+
+#[test]
 fn assistant_reply_confirm_old_to_new() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();

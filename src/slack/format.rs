@@ -83,6 +83,14 @@ pub fn telegram_html_to_slack_mrkdwn(input: &str) -> String {
     out
 }
 
+/// An assistant answer (Markdown, already flattened for chat, #526) as Slack
+/// mrkdwn: `**bold**` and headings become `*bold*`, links `<url|label>`,
+/// fences stay fences. Same path Telegram uses, so both read alike.
+pub fn assistant_markdown_to_mrkdwn(md: &str) -> String {
+    let html = crate::telegram::markdown_to_telegram_html(md);
+    telegram_html_to_slack_mrkdwn(&format!("{}{html}", crate::telegram::HTML_MARK))
+}
+
 fn decode_html_entities(s: &str) -> String {
     s.replace("&quot;", "\"")
         .replace("&#39;", "'")
