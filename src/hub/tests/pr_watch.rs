@@ -439,7 +439,10 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
         req.body
     );
 
-    // Same head polled again -> still only one task (deduped).
+    // Mark task finished on worker status and poll same head again -> still
+    // only one task (deduped on head SHA, not merely held by the lock).
+    let key1 = req.key.clone().unwrap();
+    status.status.lock().unwrap()["tasks"] = json!([{"key": key1, "status": "waiting"}]);
     run_tick(&cfg, &db, &gh, &status, &act);
     assert_eq!(
         act.queued().len(),
@@ -449,6 +452,8 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
     let rec = pr_watch::load_record(&db, REPO, 12).unwrap();
     assert_eq!(rec.tries_used, 1);
     assert_eq!(rec.last_result, "conflict");
+    assert_eq!(rec.next_action, "already tried on this head");
+    assert!(!pr_watch::has_active_fix(&db, REPO, 12));
 }
 
 #[test]
@@ -1528,7 +1533,7 @@ fn queue_errors_count_toward_tries_used_and_send_back_at_cap() {
     let gh = MockPrGh::default();
     let status = MockPrStatus::default();
     let act = MockPrActions::at("2026-12-15T12:00:00Z");
-    *act.queue_err.lock().unwrap() = Some("worker rejected task (409): duplicate key".into());
+    *act.queue_err.lock().unwrap() = Some("worker rejected task (500): internal error".into());
 
     let mut pr = base_pr(96, "aaaa1111", "2026-12-15T11:55:00Z");
     pr.mergeable = "CONFLICTING".into();
@@ -1605,4 +1610,116 @@ fn short_sha_handles_multibyte_utf8_without_panicking() {
     )
     .unwrap();
     assert_eq!(view["rows"][0]["head"], "abc🔥🔥🔥t");
+}
+
+#[test]
+fn timeout_or_transport_error_adopts_created_task_without_409_or_second_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Simulate worker creating `app-repo-pr-98-fix-1` before the hub HTTP
+    // client timed out.
+    *act.queue_err.lock().unwrap() =
+        Some("worker host-a is not reachable at http://127.0.0.1:9/worker/task: timed out".into());
+    let mut pr = base_pr(98, "cafe1234beef5678", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr);
+
+    // Tick 1: hub sees timeout -> holds lock on the attempted key, does NOT
+    // send back, does NOT bump tries_used yet.
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec1 = pr_watch::load_record(&db, REPO, 98).unwrap();
+    assert_eq!(rec1.active_task_key, "app-repo-pr-98-fix-1");
+    assert_eq!(rec1.tries_used, 0);
+    assert!(!rec1.sent_back);
+    assert!(pr_watch::has_active_fix(&db, REPO, 98));
+    assert!(act.notices().is_empty());
+
+    // Hub intake must skip PR #98 while the unconfirmed fix lock is held.
+    gh.intake_issues.lock().unwrap().insert(
+        (REPO.into(), "atr:go".into()),
+        vec![HubIssue {
+            number: 98,
+            title: "PR 98".into(),
+            labels: vec!["atr:go".into()],
+            head_sha: "cafe1234beef5678".into(),
+            author: String::new(),
+        }],
+    );
+    let memo = placement::Memo::default();
+    let rmemo = router::Memo::default();
+    let hub = Hub {
+        cfg: &cfg,
+        db: &db,
+        env: Env {
+            gh: &gh,
+            status: &status,
+            act: &act,
+        },
+        memo: &memo,
+        router_memo: &rmemo,
+        gh_seen: GhSeen::default(),
+    };
+    assert_eq!(
+        hub.intake_tick().unwrap(),
+        0,
+        "intake must stay skipped after timeout while task may be in flight"
+    );
+
+    // Tick 2: worker `/status` lists `app-repo-pr-98-fix-1` as running ->
+    // hub adopts it (tries_used = 1, seen_keys populated), makes NO retry/409,
+    // does NOT send back, and keeps intake skipped!
+    *act.queue_err.lock().unwrap() = None;
+    status.status.lock().unwrap()["tasks"] =
+        json!([{"key": "app-repo-pr-98-fix-1", "status": "running"}]);
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec2 = pr_watch::load_record(&db, REPO, 98).unwrap();
+    assert_eq!(rec2.tries_used, 1);
+    assert!(!rec2.sent_back);
+    assert!(pr_watch::has_active_fix(&db, REPO, 98));
+    assert!(act.queued().is_empty(), "must not queue a duplicate task");
+    assert!(act.notices().is_empty(), "must not send PR back");
+    assert_eq!(hub.intake_tick().unwrap(), 0);
+
+    // Tick 3: worker finishes `app-repo-pr-98-fix-1` on same head -> lock clears,
+    // dedupe stops re-queueing, still no duplicate task or send-back.
+    status.status.lock().unwrap()["tasks"] =
+        json!([{"key": "app-repo-pr-98-fix-1", "status": "waiting"}]);
+    act.set_now("2026-12-15T12:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec3 = pr_watch::load_record(&db, REPO, 98).unwrap();
+    assert!(!pr_watch::has_active_fix(&db, REPO, 98));
+    assert_eq!(rec3.tries_used, 1);
+    assert_eq!(rec3.next_action, "already tried on this head");
+    assert!(act.queued().is_empty());
+    assert!(act.notices().is_empty());
+}
+
+#[test]
+fn conflict_409_adopts_existing_task_instead_of_sending_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    *act.queue_err.lock().unwrap() =
+        Some("worker host-a rejected task (409): idempotency conflict".into());
+    let mut pr = base_pr(99, "1234abcd5678ef90", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr);
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec = pr_watch::load_record(&db, REPO, 99).unwrap();
+    assert_eq!(rec.active_task_key, "app-repo-pr-99-fix-1");
+    assert_eq!(rec.tries_used, 0);
+    assert!(!rec.sent_back);
+    assert!(pr_watch::has_active_fix(&db, REPO, 99));
+    assert!(act.notices().is_empty());
 }

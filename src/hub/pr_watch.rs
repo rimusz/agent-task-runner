@@ -227,6 +227,8 @@ pub struct PrWatchRecord {
     #[serde(default)]
     pub active_head_sha: String,
     #[serde(default)]
+    pub active_dkey: String,
+    #[serde(default)]
     pub sent_back: bool,
     #[serde(default)]
     pub sent_back_to: String,
@@ -1337,13 +1339,31 @@ impl Hub<'_> {
                 None => fetched_statuses.get_or_insert_with(|| self.fetch_all()),
             };
             match task_running_on_worker(statuses, &rec.active_worker, &rec.active_task_key) {
-                TaskFlight::Running | TaskFlight::Unknown => {
+                TaskFlight::Running => {
+                    if !rec.active_dkey.is_empty() && !rec.seen_keys.contains(&rec.active_dkey) {
+                        rec.tries_used = rec.tries_used.saturating_add(1);
+                        rec.seen_keys.push(rec.active_dkey.clone());
+                    }
                     fix_still_running = true;
                 }
-                TaskFlight::Finished => {
+                TaskFlight::Unknown => {
+                    fix_still_running = true;
+                }
+                TaskFlight::FinishedListed => {
+                    if !rec.active_dkey.is_empty() && !rec.seen_keys.contains(&rec.active_dkey) {
+                        rec.tries_used = rec.tries_used.saturating_add(1);
+                        rec.seen_keys.push(rec.active_dkey.clone());
+                    }
                     rec.active_task_key.clear();
                     rec.active_worker.clear();
                     rec.active_head_sha.clear();
+                    rec.active_dkey.clear();
+                }
+                TaskFlight::Missing => {
+                    rec.active_task_key.clear();
+                    rec.active_worker.clear();
+                    rec.active_head_sha.clear();
+                    rec.active_dkey.clear();
                 }
             }
         }
@@ -1425,15 +1445,16 @@ impl Hub<'_> {
                                 expected_head: Some(pr.head_sha.clone()),
                                 pr: Some(pr.number as u64),
                                 labels: self.cfg.hub.coding_class_label.clone(),
-                                idempotency_key: format!("pr-watch:{dkey}"),
+                                idempotency_key: format!("pr-watch:{dkey}:try-{try_num}"),
                             };
                             match self.env.act.queue_branch_fix(worker, &req) {
                                 Ok(queued_key) => {
                                     rec.tries_used = try_num;
-                                    rec.seen_keys.push(dkey);
+                                    rec.seen_keys.push(dkey.clone());
                                     rec.active_task_key = queued_key.clone();
                                     rec.active_worker = worker.name.clone();
                                     rec.active_head_sha = pr.head_sha.clone();
+                                    rec.active_dkey = dkey;
                                     rec.next_action = format!("fix queued ({queued_key})");
                                     acted_now = true;
                                     let _ = self.db.hub_record_event(
@@ -1454,6 +1475,30 @@ impl Hub<'_> {
                                         task = %queued_key,
                                         kind = kind.as_str(),
                                         "hub pr_watch: queued same-branch fix"
+                                    );
+                                }
+                                Err(e)
+                                    if is_ambiguous_queue_error(&e)
+                                        || is_conflict_queue_error(&e) =>
+                                {
+                                    // The worker may already have created `task_key` (timeout /
+                                    // transport drop after POST, or 409 on existing key). Keep the
+                                    // fix lock on `task_key` without burning a try or sending back;
+                                    // the next tick checks worker `/status` to adopt or retry with
+                                    // the exact same key and idempotency key.
+                                    rec.active_task_key = task_key.clone();
+                                    rec.active_worker = worker.name.clone();
+                                    rec.active_head_sha = pr.head_sha.clone();
+                                    rec.active_dkey = dkey;
+                                    rec.next_action =
+                                        format!("fix pending confirmation ({task_key})");
+                                    acted_now = true;
+                                    tracing::warn!(
+                                        repo = %slug,
+                                        pr = pr.number,
+                                        worker = %worker.name,
+                                        task = %task_key,
+                                        "hub pr_watch: queue outcome uncertain/conflict; holding lock to check worker status: {e:#}"
                                     );
                                 }
                                 Err(e) => {
@@ -1938,10 +1983,27 @@ impl Hub<'_> {
     }
 }
 
+fn is_conflict_queue_error(err: &anyhow::Error) -> bool {
+    let low = format!("{err:#}").to_ascii_lowercase();
+    low.contains("(409)") || low.contains("idempotency") || low.contains("conflict")
+}
+
+fn is_ambiguous_queue_error(err: &anyhow::Error) -> bool {
+    let low = format!("{err:#}").to_ascii_lowercase();
+    low.contains("is not reachable")
+        || low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+        || low.contains("unexpected eof")
+        || low.contains("decode worker task reply")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskFlight {
     Running,
-    Finished,
+    FinishedListed,
+    Missing,
     Unknown,
 }
 
@@ -1964,10 +2026,10 @@ fn task_running_on_worker(statuses: &Statuses, worker: &str, key: &str) -> TaskF
             if matches!(status, "running" | "queued" | "held") {
                 TaskFlight::Running
             } else {
-                TaskFlight::Finished
+                TaskFlight::FinishedListed
             }
         }
-        None => TaskFlight::Finished,
+        None => TaskFlight::Missing,
     }
 }
 
@@ -2000,6 +2062,9 @@ pub fn plain_next_action(rec: &PrWatchRecord) -> String {
     }
     if raw.starts_with("fix running") {
         return "Automatic fix running".into();
+    }
+    if raw.starts_with("fix pending confirmation") {
+        return "Checking worker for queued fix".into();
     }
     if raw.starts_with("skipped (cycle open)") {
         return "Waiting for open cycle to finish".into();
