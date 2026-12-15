@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Hub dashboard: the Machines box heading count now equals the number of machine cards shown, including the hub host card when the hub runs on its own host (a host shared by the hub and a worker stays one card and counts once) (#518). The top-line `N of N machines up` summary still counts expected workers answering the hub. LOCKSTEP: none (page rendering only).
 - Opt-in idle release for session slots: `[worktree] held_slot_idle_release` (default off). A TUI, Telegram or Slack assistant session that holds a worktree pool slot with undelivered work was never released (`atr status` said `no auto-release`). With the key set (`"24h"`), a session whose last turn ended that long ago is released through the same save-then-release path as `atr slots release` (work saved under `refs/atr/leftover/<slot>-<unix-ts>`); a running, queued or recently active session is kept, and with the key unset nothing changes. Every automatic slot release (this one and `held_slot_release_after`) now also sends one `held` notification naming the slot and the saved ref. `atr status` shows the policy per session slot. LOCKSTEP: none (new config key; `/status` `held_slots[].note` wording only).
 
 ## v0.1.92 (2026-12-14)
