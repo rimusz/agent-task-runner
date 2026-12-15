@@ -2617,8 +2617,8 @@ one worker. The hub tries the entries in order and takes the first worker
 that is not busy: `hub` (also `hub-host`) is the worker on the hub's own host
 (the hub service runs no turns itself), `least_loaded` is the lightest worker
 (lower load per core, then more available memory, then fewer tasks), and
-any other entry is a `[[worker]]` name. `least_loaded` keeps the chat on the
-worker it used last while that worker is not busy, so its session (and the
+any other entry is a `[[worker]]` name. `least_loaded` keeps each chat (and
+topic) on the worker it used last while that worker is not busy, so its session (and the
 provider's prompt cache) stays warm. A worker is busy when its host gate
 would hold a new turn (`/status` `host.waiting`: load, memory, pressure,
 swap, cooldown) or its load per core is over its `[host] max_load` (else
@@ -2643,7 +2643,9 @@ fails they go back to the old worker. A follow-up sent while the turn waits
 or runs stays on the same worker and joins it. A turn waiting behind the
 chat's reply still running there is tended until that reply ends; its own
 wait starts then. A turn moves at most twice. Slack turns are placed the same
-way, but their message does not change and they are never moved. Details:
+way, but their message does not change, they are never moved, and a Slack
+follow-up is placed again on its own. A turn longer than one chat request
+(4096 bytes) stays where it is. Details:
 [hub-and-workers.md](hub-and-workers.md#chat-turns-on-the-least-loaded-worker).
 
 `[hub.allowed_workers]` keeps a repo (or a class) on named workers: an issue

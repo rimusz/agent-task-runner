@@ -328,8 +328,22 @@ fn a_lost_answer_is_read_again_before_anything_moves() {
     ));
     // After a lost drop answer: the old worker still lists it queued or
     // running, so it kept it; waiting, or gone, means it let go.
-    assert!(!let_go(Some("queued")));
-    assert!(!let_go(Some("running")));
-    assert!(let_go(Some("waiting")));
-    assert!(let_go(None));
+    assert!(!let_go(Some(Some("queued"))));
+    assert!(!let_go(Some(Some("running"))));
+    assert!(let_go(Some(Some("waiting"))));
+    assert!(let_go(Some(None)));
+    // The read failed: not known, so it did not let go (yet).
+    assert!(!let_go(None));
+    assert!(has_it(Some(Some("queued"))));
+    assert!(!has_it(Some(Some("waiting"))) && !has_it(None));
+    // A refusal after a lost drop: that drop went through, unless it started.
+    assert!(released_before(
+        "worker m1 refused it (it is waiting, not queued)."
+    ));
+    assert!(released_before(
+        "worker m1 refused it (it has no message waiting)."
+    ));
+    assert!(!released_before(
+        "worker m1 refused it (its run has started)."
+    ));
 }

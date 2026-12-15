@@ -64,6 +64,16 @@ impl Choice {
 /// new pick (#500: `/providers` reads it too). `skip`: workers that did not
 /// take the connection just now. The error says why there is none.
 pub fn choose(shared: &Shared, skip: &[String]) -> std::result::Result<Choice, String> {
+    choose_for(shared, None, skip)
+}
+
+/// [`choose`] for a turn of `chat`: `[hub] assistant_hosts` keeps the worker
+/// that chat (and topic) last ran on, not another chat's.
+fn choose_for(
+    shared: &Shared,
+    chat: Option<i64>,
+    skip: &[String],
+) -> std::result::Result<Choice, String> {
     let cfg = shared.config.read().unwrap().clone();
     let remote: Vec<&WorkerEntry> = cfg
         .workers
@@ -84,10 +94,18 @@ pub fn choose(shared: &Shared, skip: &[String]) -> std::result::Result<Choice, S
     // #525: `[hub] assistant_hosts` places every turn by load.
     if !cfg.hub.assistant_hosts.is_empty() {
         let views = views(shared);
+        let last = match chat {
+            Some(c) => super::placement::last_for(
+                &shared.db,
+                c,
+                super::placement::telegram_topic().flatten(),
+            ),
+            None => last(),
+        };
         return super::placement::place(
             &views,
             &cfg.hub.assistant_hosts,
-            last().as_deref(),
+            last.as_deref(),
             skip,
             cfg.hub.placement_max_load,
         )
@@ -203,13 +221,16 @@ fn pick_turn(
         };
         return Ok((w, None, Some(p)));
     }
-    let (worker, last) = match choose(shared, skip) {
+    let (worker, last) = match choose_for(shared, chat, skip) {
         Err(why) => return Err(format!("{why}, so your message was not sent.")),
         Ok(Choice::Set(w) | Choice::Kept(w)) => return Ok((w, None, None)),
         // The chat's last worker follows the turn: `least_loaded` keeps it
         // while it is not busy. The "thinking" message says where it runs.
         Ok(Choice::Placed(p)) => {
-            let _ = shared.db.meta_set(META_PICK, &p.worker.name);
+            if let Some(c) = chat {
+                let topic = super::placement::telegram_topic().flatten();
+                super::placement::keep_for(&shared.db, c, topic, &p.worker.name);
+            }
             return Ok((p.worker.clone(), None, Some(p)));
         }
         Ok(Choice::New { worker, last }) => (worker, last),
@@ -258,6 +279,13 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
         let cfg = shared.config.read().unwrap();
         cfg.hub.assistant_worker.trim().is_empty() || !cfg.hub.assistant_hosts.is_empty()
     };
+    // #525: a Telegram turn the hub places is routed under its chat's lock,
+    // so it never overlaps the tending (or a move) of that chat's turn.
+    let placing = !shared.config.read().unwrap().hub.assistant_hosts.is_empty();
+    let lock = super::placement::telegram_topic()
+        .filter(|_| placing)
+        .map(|topic| super::placement::chat_lock(chat, topic));
+    let _held = lock.as_ref().map(|l| crate::util::lock_or_recover(l));
     let mut skip: Vec<String> = Vec::new();
     loop {
         let (w, note, placed) = match pick_turn(shared, Some(chat), &skip) {

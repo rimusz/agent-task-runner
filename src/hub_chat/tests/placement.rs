@@ -442,3 +442,126 @@ fn a_move_the_new_worker_refuses_goes_back_whole() {
         "queued"
     );
 }
+
+fn set_turn(m: &Mesh, f: impl FnOnce(&mut crate::hub_chat::placement::Turn)) {
+    let mut t = turn(m).unwrap();
+    f(&mut t);
+    m.hub
+        .db
+        .meta_set("hub_assistant_turn:42", &serde_json::to_string(&t).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn a_lost_drop_answer_moves_the_hubs_copy_once_the_worker_let_go() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    send_all(&m, say(&m.hub, &tg_msg("second message")));
+    // The drop went through on m1 but its answer was lost; the hub's view
+    // of m1 is the old one (still queued).
+    crate::hub_chat::placement::release_queued(&m.worker, "tg42").unwrap();
+    set_turn(&m, |t| t.dropping = true);
+    seen(
+        &m,
+        "m1",
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "queued"}]),
+            json!({}),
+        ),
+    );
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    age_turn(&m, 90);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    // m1 says the turn is no longer queued: that drop went through, so the
+    // hub's own copy goes to m2. Nothing is lost or left on m1.
+    let t = turn(&m).unwrap();
+    assert!(t.worker == "m2" && !t.dropping && !t.stay, "{t:?}");
+    assert_eq!(bodies(&m2.shared), ["first message\n\nsecond message"]);
+    assert!(bodies(&m.worker).is_empty());
+}
+
+#[test]
+fn a_follow_up_waits_for_a_move_and_goes_where_the_turn_went() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    // While the chat's lock is held (a move under way), a message waits.
+    let lock = crate::hub_chat::placement::chat_lock(42, None);
+    let held = lock.lock().unwrap();
+    let hub = m.hub.clone();
+    let waiting = std::thread::spawn(move || say(&hub, &tg_msg("while moving")));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!waiting.is_finished(), "routed during the move");
+    drop(held);
+    send_all(&m, waiting.join().unwrap());
+    // The turn moves to m2; a later follow-up joins it there.
+    seen(
+        &m,
+        "m1",
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "queued"}]),
+            json!({}),
+        ),
+    );
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    age_turn(&m, 90);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert_eq!(turn(&m).unwrap().worker, "m2");
+    seen(&m, "m1", report(0.1, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("after the move")));
+    assert_eq!(turn(&m).unwrap().worker, "m2");
+    assert!(bodies(&m.worker).is_empty());
+    assert_eq!(
+        bodies(&m2.shared),
+        ["first message\n\nwhile moving", "after the move"]
+    );
+    // The chat's own last worker, kept per chat.
+    assert_eq!(
+        crate::hub_chat::placement::last_for(&m.hub.db, 42, None).as_deref(),
+        Some("m2")
+    );
+    assert_eq!(
+        crate::hub_chat::placement::last_for(&m.hub.db, 7, None),
+        None
+    );
+}
+
+#[test]
+fn a_follow_up_behind_a_reply_shows_thinking_when_its_own_run_starts() {
+    let m = mesh_with(ASSISTANT);
+    let _m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first")));
+    running_on(&m.worker);
+    send_all(&m, say(&m.hub, &tg_msg("second")));
+    let run = |started: &str| {
+        report(
+            0.5,
+            None,
+            json!([{"key": "tg42", "status": "running", "run_started_at": started}]),
+            json!({}),
+        )
+    };
+    seen(&m, "m1", run("2026-12-15T10:00:00Z"));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(turn(&m).unwrap().behind);
+    // Another run: the follow-up's own, started before the hub saw it queued.
+    seen(&m, "m1", run("2026-12-15T10:00:30Z"));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.behind, "{t:?}");
+    assert!(t.shown.ends_with("is thinking… (worker m1)"), "{}", t.shown);
+}

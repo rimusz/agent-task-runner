@@ -30,6 +30,9 @@ pub const LEAST_LOADED: &str = "least_loaded";
 /// `messages.consumed_by_run` of a turn moved to another worker: no run
 /// id (they count up from 1), so no `unconsume_run` puts it back.
 const MOVED_RUN: i64 = -1;
+/// `meta` key prefix: the worker a chat (and topic) last ran on, for
+/// `least_loaded` to keep while it is not busy.
+const META_CHAT_PICK: &str = "hub_assistant_chat_worker:";
 /// `meta` key prefix: a turn the hub tends, per chat and topic.
 const META_TURN: &str = "hub_assistant_turn:";
 /// A turn moves at most this many times.
@@ -281,6 +284,14 @@ pub struct Turn {
     /// row is that reply, not this turn.
     #[serde(default)]
     pub behind: bool,
+    /// `run_started_at` of the reply it waits behind: another one is this
+    /// turn's own run.
+    #[serde(default)]
+    pub behind_run: String,
+    /// A drop whose answer was lost: the old worker may have let go of the
+    /// turn already, so its "not queued" means the hub's copy moves.
+    #[serde(default)]
+    pub dropping: bool,
 }
 
 impl Turn {
@@ -307,11 +318,56 @@ fn unix_now() -> i64 {
     now().as_second()
 }
 
-fn meta_key(chat: i64, thread: Option<i64>) -> String {
+fn chat_id(chat: i64, thread: Option<i64>) -> String {
     match thread.filter(|t| *t > 0) {
-        Some(t) => format!("{META_TURN}{chat}:t{t}"),
-        None => format!("{META_TURN}{chat}"),
+        Some(t) => format!("{chat}:t{t}"),
+        None => chat.to_string(),
     }
+}
+
+fn meta_key(chat: i64, thread: Option<i64>) -> String {
+    format!("{META_TURN}{}", chat_id(chat, thread))
+}
+
+/// The Telegram topic of the chat being handled (`Some(None)`: no topic);
+/// `None` on Slack, whose turns the hub does not tend.
+pub fn telegram_topic() -> Option<Option<i64>> {
+    matches!(
+        crate::telegram::current_transport(),
+        crate::telegram::Transport::Telegram
+    )
+    .then(crate::telegram::current_topic)
+}
+
+/// The worker `chat` (topic `thread`) last ran on.
+pub fn last_for(db: &crate::db::Db, chat: i64, thread: Option<i64>) -> Option<String> {
+    db.meta_get(&format!("{META_CHAT_PICK}{}", chat_id(chat, thread)))
+        .ok()
+        .flatten()
+        .filter(|n| !n.is_empty())
+}
+
+/// Remember `worker` as the one `chat` (topic `thread`) runs on, and as the
+/// hub's last pick.
+pub fn keep_for(db: &crate::db::Db, chat: i64, thread: Option<i64>, worker: &str) {
+    let _ = db.meta_set(
+        &format!("{META_CHAT_PICK}{}", chat_id(chat, thread)),
+        worker,
+    );
+    let _ = db.meta_set(META_PICK, worker);
+}
+
+/// One lock per chat and topic: a message routed to a worker, and the
+/// tending (and moving) of that chat's turn, never overlap. A follow-up
+/// sent while a move is under way waits, then goes where the turn went.
+pub fn chat_lock(chat: i64, thread: Option<i64>) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    crate::util::lock_or_recover(&LOCKS)
+        .entry(chat_id(chat, thread))
+        .or_default()
+        .clone()
 }
 
 /// The turn the hub tends for `chat` (topic `thread`), if any.
@@ -327,13 +383,7 @@ fn tended(db: &crate::db::Db, chat: i64, thread: Option<i64>) -> Option<Turn> {
 /// there too, so the chat stays one session and a move carries both.
 /// `skip`: workers that did not take the connection just now.
 pub fn holder(shared: &Shared, chat: i64, skip: &[String]) -> Option<WorkerEntry> {
-    if !matches!(
-        crate::telegram::current_transport(),
-        crate::telegram::Transport::Telegram
-    ) {
-        return None;
-    }
-    let thread = crate::telegram::current_topic();
+    let thread = telegram_topic()?;
     let turn = tended(&shared.db, chat, thread)?;
     crate::telegram::hub_interim(shared, chat, thread)?;
     if skip.contains(&turn.worker) {
@@ -405,6 +455,7 @@ pub fn took(
     turn.shown = o.text.clone();
     turn.markup = o.markup.clone();
     turn.behind = behind;
+    turn.behind_run.clear();
     turn.save(&shared.db);
 }
 
@@ -460,8 +511,14 @@ pub fn tend_turns(shared: &Shared) {
     let turns = shared.db.meta_with_prefix(META_TURN).unwrap_or_default();
     for (id, raw) in turns {
         let meta = format!("{META_TURN}{id}");
-        let Ok(mut turn) = serde_json::from_str::<Turn>(&raw) else {
+        let Ok(turn) = serde_json::from_str::<Turn>(&raw) else {
             let _ = shared.db.meta_delete(&meta);
+            continue;
+        };
+        // Under the chat's lock, as it is now (a message may have joined it).
+        let lock = chat_lock(turn.chat, turn.thread);
+        let _held = crate::util::lock_or_recover(&lock);
+        let Some(mut turn) = tended(&shared.db, turn.chat, turn.thread) else {
             continue;
         };
         let keep = !cfg.hub.assistant_hosts.is_empty() && tend(shared, &cfg, &mut turn);
@@ -497,7 +554,7 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     let agent = crate::telegram::configured_agent_name(shared);
     match row {
         // The chat's earlier reply still runs: this turn waits behind it.
-        Some((status, _)) if status == "running" && turn.behind => {
+        Some((status, _)) if status == "running" && turn.behind && !own_run(turn, &view, &key) => {
             let text = state_text(&agent, &turn.worker, TurnState::Behind, turn.moved());
             show(shared, turn, text);
             turn.save(&shared.db);
@@ -544,9 +601,48 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
             turn.save(&shared.db);
             true
         }
+        // A drop whose answer was lost, and the old worker no longer has it
+        // queued: move the hub's copy of the turn.
+        Some((status, _)) if turn.dropping && status != "running" => {
+            let why = format!("queued {}s, then let go", t - turn.at);
+            move_turn(shared, cfg, &w, turn, &why);
+            turn.save(&shared.db);
+            true
+        }
         // Not listed yet, or over: its answer is on its way.
         _ => true,
     }
+}
+
+/// A `running` row of a turn that waits behind a reply: is it this turn's
+/// own run (another `run_started_at` than the reply's)? The first one seen
+/// is taken as the reply's.
+fn own_run(turn: &mut Turn, view: &View, key: &str) -> bool {
+    let started = view
+        .status
+        .as_ref()
+        .and_then(|s| s.get("tasks"))
+        .and_then(Value::as_array)
+        .and_then(|t| {
+            t.iter()
+                .find(|r| r.get("key").and_then(Value::as_str) == Some(key))
+        })
+        .and_then(|r| r.get("run_started_at"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if started.is_empty() {
+        return false;
+    }
+    if turn.behind_run.is_empty() {
+        turn.behind_run = started;
+        return false;
+    }
+    if turn.behind_run != started {
+        turn.behind = false;
+        return true;
+    }
+    false
 }
 
 /// Edit the "thinking" message to `text` when it says something else.
@@ -566,11 +662,26 @@ fn ambiguous(e: &str) -> bool {
     e.contains("may or may not")
 }
 
-/// After a drop the hub could not read the answer of: did the old worker let
-/// go of the turn? Its row as read again: still `queued` or `running` there
-/// means no.
-fn let_go(row: Option<&str>) -> bool {
-    !matches!(row, Some("queued" | "running"))
+/// After a request the hub could not read the answer of: does the worker
+/// no longer have the turn? Its row as read again (`None`: the read failed,
+/// so it is not known; `Some(None)`: not listed): still `queued` or
+/// `running` there, or not known, means no.
+fn let_go(row: Option<Option<&str>>) -> bool {
+    matches!(row, Some(r) if !matches!(r, Some("queued" | "running")))
+}
+
+/// The worker has the turn, as read again: listed `queued` or `running`.
+fn has_it(row: Option<Option<&str>>) -> bool {
+    matches!(row, Some(Some("queued" | "running")))
+}
+
+/// A refused drop after one whose answer was lost: the turn is no longer
+/// queued there, so that drop went through ([`release_queued`]'s reasons).
+fn released_before(e: &str) -> bool {
+    !e.contains("its run has started")
+        && ["not queued", "no such turn", "no message waiting"]
+            .iter()
+            .any(|w| e.contains(w))
 }
 
 /// Move a queued turn off `old` to a worker that is not busy, as one
@@ -587,6 +698,7 @@ fn move_turn(
     let joined = |bodies: &[String]| bodies.join("\n\n");
     // Longer than one chat request can carry: it stays.
     if joined(&turn.texts).len() > MAX_TEXT {
+        tracing::info!(worker = %old.name, "hub: the assistant turn is too long to move in one request; it stays");
         turn.stay = true;
         return false;
     }
@@ -617,11 +729,12 @@ fn move_turn(
         slack: None,
         thread: turn.thread,
     };
-    let row_on = |w: &WorkerEntry| {
-        fresh_view(shared, w, 0)
-            .and_then(|v| v.status)
-            .and_then(|st| row_of(&st, &key))
-            .map(|(status, _)| status)
+    // A failed read keeps the last good `/status`: not known then.
+    let row_on = |w: &WorkerEntry| -> Option<Option<String>> {
+        let st = fresh_view(shared, w, 0)
+            .filter(|v| v.error.is_empty())
+            .and_then(|v| v.status)?;
+        Some(row_of(&st, &key).map(|(status, _)| status))
     };
     // The old worker answers with every message of the turn it dropped,
     // oldest first (one per `outgoing` entry).
@@ -633,16 +746,29 @@ fn move_turn(
             .collect(),
         // The answer was lost: it let go when its row is no longer queued
         // or running; the hub's own copy of the messages goes on.
-        Err(e) if ambiguous(&e) && let_go(row_on(old).as_deref()) => {
+        Err(e) if ambiguous(&e) && let_go(row_on(old).as_ref().map(|r| r.as_deref())) => {
             tracing::info!(worker = %old.name, task = %key, "hub: the drop answer was lost ({e}); moving the hub's copy of the turn");
+            Vec::new()
+        }
+        // Lost, and the worker still looks as before (or did not answer):
+        // try again later; a "not queued" then means it did let go.
+        Err(e) if ambiguous(&e) => {
+            tracing::info!(worker = %old.name, task = %key, "hub: the drop answer was lost ({e}); checking again");
+            turn.dropping = true;
+            return false;
+        }
+        Err(e) if turn.dropping && released_before(&e) => {
+            tracing::info!(worker = %old.name, task = %key, "hub: the earlier drop went through; moving the hub's copy of the turn");
             Vec::new()
         }
         Err(e) => {
             tracing::info!(worker = %old.name, task = %key, "hub: the assistant turn stays where it is: {e}");
-            turn.stay = !ambiguous(&e);
+            turn.stay = true;
+            turn.dropping = false;
             return false;
         }
     };
+    turn.dropping = false;
     let bodies = if bodies.is_empty() {
         turn.texts.clone()
     } else {
@@ -659,7 +785,9 @@ fn move_turn(
     let took = match send(shared, &new, &req) {
         Ok(outs) => Ok(outs),
         // No answer: it took the turn when its row is there now.
-        Err(e) if ambiguous(&e) && !let_go(row_on(&new).as_deref()) => Ok(Vec::new()),
+        Err(e) if ambiguous(&e) && has_it(row_on(&new).as_ref().map(|r| r.as_deref())) => {
+            Ok(Vec::new())
+        }
         Err(e) => Err(e),
     };
     match took {
@@ -675,7 +803,7 @@ fn move_turn(
                 o.thread_id = turn.thread;
                 crate::telegram::send_from_hub(shared, o);
             }
-            let _ = shared.db.meta_set(META_PICK, &new.name);
+            keep_for(&shared.db, turn.chat, turn.thread, &new.name);
             tracing::info!(from = %old.name, to = %new.name, task = %key, "hub: moved a queued assistant turn ({why})");
             turn.from = old.name.clone();
             turn.from_why = why.to_string();
