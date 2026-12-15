@@ -416,6 +416,64 @@ if [[ "$cmd" == "api" ]]; then
     printf '[%s]\n' "$(awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$file" | paste -sd, -)"
     exit 0
   fi
+  if [[ "$path" =~ ^repos/([^/]+/[^/]+)/(pulls|issues)(\?(.*))?$ ]]; then
+    check_rate_limit
+    repo="${BASH_REMATCH[1]}"
+    what="${BASH_REMATCH[2]}"
+    qs="${BASH_REMATCH[4]:-}"
+    dir=$(repo_dir "$repo")
+    per_page=100
+    page=1
+    IFS='&' read -r -a pairs <<< "$qs"
+    for kv in "${pairs[@]:-}"; do
+      case "$kv" in
+        per_page=*) per_page="${kv#per_page=}" ;;
+        page=*) page="${kv#page=}" ;;
+      esac
+    done
+    start=$(( (page - 1) * per_page ))
+    end=$(( start + per_page ))
+    idx=0
+    out=""
+    # Numeric sort so pagination is deterministic.
+    nums=()
+    for f in "$dir"/*.labels; do
+      [[ -e "$f" ]] || continue
+      nums+=("$(basename "$f" .labels)")
+    done
+    if [[ "${#nums[@]}" -gt 0 ]]; then
+      while IFS= read -r n; do
+        [[ -z "$n" ]] && continue
+        if [[ "$(state_of "$dir" "$n")" != "OPEN" ]]; then continue; fi
+        if [[ "$what" == "pulls" ]]; then
+          [[ -f "$dir/$n.head" ]] || continue
+        fi
+        if [[ "$idx" -ge "$start" && "$idx" -lt "$end" ]]; then
+          title="$what $n"
+          if [[ -f "$dir/$n.title" ]]; then title=$(cat "$dir/$n.title"); fi
+          updated=$(file_or "$dir/$n.updated_at" "2026-01-01T00:00:00Z")
+          lbls=$(labels_json "$dir/$n.labels")
+          if [[ "$what" == "pulls" ]]; then
+            branch=$(file_or "$dir/$n.branch" "pr-$n")
+            base=$(file_or "$dir/$n.base" "main")
+            head=$(cat "$dir/$n.head")
+            draft=$(file_or "$dir/$n.draft" "false")
+            item=$(printf '{"number":%s,"title":"%s","html_url":"https://github.com/%s/pull/%s","draft":%s,"updated_at":"%s","head":{"ref":"%s","sha":"%s"},"base":{"ref":"%s"},"labels":%s}' \
+              "$n" "$title" "$repo" "$n" "$draft" "$updated" "$branch" "$head" "$base" "$lbls")
+          else
+            pr_field=""
+            if [[ -f "$dir/$n.head" ]]; then pr_field=',"pull_request":{}'; fi
+            item=$(printf '{"number":%s,"title":"%s","html_url":"https://github.com/%s/issues/%s","updated_at":"%s","labels":%s%s}' \
+              "$n" "$title" "$repo" "$n" "$updated" "$lbls" "$pr_field")
+          fi
+          out="$out${out:+,}$item"
+        fi
+        idx=$(( idx + 1 ))
+      done < <(printf '%s\n' "${nums[@]}" | sort -n)
+    fi
+    printf '[%s]\n' "$out"
+    exit 0
+  fi
   if [[ "$path" =~ ^repos/([^/]+/[^/]+)/(issues|pulls)/([0-9]+)$ ]]; then
     dir=$(repo_dir "${BASH_REMATCH[1]}")
     what="${BASH_REMATCH[2]}"

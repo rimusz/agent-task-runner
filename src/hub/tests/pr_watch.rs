@@ -16,6 +16,9 @@ struct MockPrGh {
     open_prs: Mutex<HashMap<String, Vec<PrListItem>>>,
     pr_views: Mutex<PrViewMap>,
     open_issues: Mutex<HashMap<String, Vec<OpenIssueSnapshot>>>,
+    intake_issues: Mutex<HashMap<(String, String), Vec<HubIssue>>>,
+    inspect_views: Mutex<HashMap<(String, i64), Option<HubIssue>>>,
+    states: Mutex<HashMap<(String, i64), GhState>>,
     list_err: Mutex<Option<String>>,
 }
 
@@ -53,14 +56,39 @@ impl GhApi for MockPrGh {
             .lock()
             .unwrap()
             .push(format!("list:{repo}:{label}"));
-        Ok(Vec::new())
+        Ok(self
+            .intake_issues
+            .lock()
+            .unwrap()
+            .get(&(repo.to_string(), label.to_string()))
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn inspect(&self, repo: &str, issue: i64) -> Result<Option<HubIssue>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("inspect:{repo}#{issue}"));
+        Ok(self
+            .inspect_views
+            .lock()
+            .unwrap()
+            .get(&(repo.to_string(), issue))
+            .cloned()
+            .flatten())
     }
     fn state(&self, repo: &str, issue: i64) -> Result<GhState> {
         self.calls
             .lock()
             .unwrap()
             .push(format!("state:{repo}#{issue}"));
-        Ok(GhState::Open)
+        Ok(self
+            .states
+            .lock()
+            .unwrap()
+            .get(&(repo.to_string(), issue))
+            .copied()
+            .unwrap_or(GhState::Open))
     }
     fn edit(&self, _repo: &str, _issue: i64, _add: &[String], _remove: &[String]) -> Result<()> {
         Ok(())
@@ -783,4 +811,287 @@ fn graphql_parser_handles_checks_threads_and_rate_limit_errors() {
     let rl = br#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded"}]}"#;
     let err = pr_watch::parse_pr_graphql(rl).unwrap_err();
     assert!(pr_watch::is_rate_limit_error(&format!("{err:#}")));
+}
+
+#[test]
+fn running_fix_task_blocks_second_task_and_intake_even_after_head_sha_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Tick 1: conflicting PR #45 on sha1 -> queues fix task #1.
+    let mut pr1 = base_pr(45, "sha1111", "2026-12-15T11:55:00Z");
+    pr1.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr1);
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1);
+    let task_key = act.queued()[0].1.key.clone().unwrap();
+    assert!(pr_watch::has_active_fix(&db, REPO, 45));
+
+    // Worker status reports the fix task is STILL running while the PR head
+    // moves to sha2 (still conflicting).
+    *status.status.lock().unwrap() = json!({
+        "ok": true,
+        "tasks": [{"key": task_key, "status": "running"}],
+        "repos": [
+            {"name": "app-repo", "github": REPO, "enabled": true, "mode": "normal", "label": "atr:host-a"}
+        ],
+        "host": {"slots": {"coding": {"inflight": 0, "max": 2}, "testing": {"inflight": 0, "max": 2}, "research": {"inflight": 0, "max": 2}, "total": {"inflight": 0, "max": 4}}}
+    });
+    let mut pr2 = base_pr(45, "sha2222", "2026-12-15T12:01:00Z");
+    pr2.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr2);
+
+    // Tick 2: must NOT clear active_* and must NOT queue a second fix task!
+    act.set_now("2026-12-15T12:02:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(
+        act.queued().len(),
+        1,
+        "running fix task must block second task even after head SHA changes"
+    );
+    assert!(pr_watch::has_active_fix(&db, REPO, 45));
+    let rec = pr_watch::load_record(&db, REPO, 45).unwrap();
+    assert_eq!(rec.active_task_key, task_key);
+    assert!(
+        rec.next_action.contains("fix running"),
+        "{}",
+        rec.next_action
+    );
+
+    // Pass 1 of hub intake sees PR #45 with intake label `atr:go`: must skip!
+    gh.intake_issues.lock().unwrap().insert(
+        (REPO.into(), "atr:go".into()),
+        vec![HubIssue {
+            number: 45,
+            title: "PR 45".into(),
+            labels: vec!["atr:go".into()],
+            head_sha: "sha2222".into(),
+            author: String::new(),
+        }],
+    );
+    let memo = placement::Memo::default();
+    let rmemo = router::Memo::default();
+    let hub = Hub {
+        cfg: &cfg,
+        db: &db,
+        env: Env {
+            gh: &gh,
+            status: &status,
+            act: &act,
+        },
+        memo: &memo,
+        router_memo: &rmemo,
+        gh_seen: GhSeen::default(),
+    };
+    assert_eq!(
+        hub.intake_tick().unwrap(),
+        0,
+        "Pass 1 intake must not claim PR while pr_watch fix is active"
+    );
+
+    // Pass 2 (open-cycle follow-up re-claim on new head SHA) must also skip
+    // while `has_active_fix` is true!
+    gh.intake_issues.lock().unwrap().clear();
+    db.hub_replace_issue(
+        REPO,
+        45,
+        &[HubLane {
+            repo: REPO.into(),
+            issue: 45,
+            lane: String::new(),
+            intake: "atr:go".into(),
+            kind: "coding".into(),
+            worker: "host-a".into(),
+            label: "atr:host-a".into(),
+            state: "assigned".into(),
+            head_sha: "sha1111".into(),
+            ..HubLane::default()
+        }],
+    )
+    .unwrap();
+    gh.inspect_views.lock().unwrap().insert(
+        (REPO.into(), 45),
+        Some(HubIssue {
+            number: 45,
+            title: "PR 45".into(),
+            labels: vec!["atr:host-a".into()],
+            head_sha: "sha2222".into(),
+            author: String::new(),
+        }),
+    );
+    assert_eq!(
+        hub.intake_tick().unwrap(),
+        0,
+        "Pass 2 open-cycle re-claim must not claim PR while pr_watch fix is active"
+    );
+
+    // Clear the mock open cycle and mark the fix task finished on worker status:
+    // now active_* clears and try 2 queues on sha2222.
+    db.hub_reset_issue(REPO, 45).unwrap();
+    *status.status.lock().unwrap() = json!({
+        "ok": true,
+        "tasks": [{"key": task_key, "status": "waiting"}],
+        "repos": [
+            {"name": "app-repo", "github": REPO, "enabled": true, "mode": "normal", "label": "atr:host-a"}
+        ],
+        "host": {"slots": {"coding": {"inflight": 0, "max": 2}, "testing": {"inflight": 0, "max": 2}, "research": {"inflight": 0, "max": 2}, "total": {"inflight": 0, "max": 4}}}
+    });
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(
+        act.queued().len(),
+        2,
+        "once finished, try 2 may queue on sha2222"
+    );
+}
+
+#[test]
+fn fifty_first_open_pr_survives_and_confirmed_closed_pr_is_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+
+    // Seed 50 open PRs (#1..=#50) returned by list_open_prs.
+    for n in 1..=50 {
+        gh.set_pr(
+            REPO,
+            base_pr(n, &format!("sha{n:04}"), "2026-12-15T11:55:00Z"),
+        );
+    }
+    // Pre-existing 51st open PR record (capped + active fix) omitted from that
+    // page: gh.state returns Open, so it MUST survive!
+    pr_watch::save_record(
+        &db,
+        &pr_watch::PrWatchRecord {
+            repo: REPO.into(),
+            number: 51,
+            item_kind: "pr".into(),
+            head_sha: "sha0051".into(),
+            tries_used: 2,
+            seen_keys: vec![
+                format!("{REPO}#51:sha0050:conflict"),
+                format!("{REPO}#51:sha0051:conflict"),
+            ],
+            active_task_key: "app-repo-pr-51-fix-2".into(),
+            active_worker: "host-a".into(),
+            sent_back: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Pre-existing 52nd PR record whose state IS confirmed Merged -> pruned.
+    pr_watch::save_record(
+        &db,
+        &pr_watch::PrWatchRecord {
+            repo: REPO.into(),
+            number: 52,
+            item_kind: "pr".into(),
+            head_sha: "sha0052".into(),
+            tries_used: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    gh.states
+        .lock()
+        .unwrap()
+        .insert((REPO.into(), 51), GhState::Open);
+    gh.states
+        .lock()
+        .unwrap()
+        .insert((REPO.into(), 52), GhState::Merged);
+
+    run_tick(&cfg, &db, &gh, &status, &act);
+
+    let kept = pr_watch::load_record(&db, REPO, 51)
+        .expect("51st open PR record must survive even when omitted from a page");
+    assert_eq!(kept.tries_used, 2);
+    assert_eq!(kept.seen_keys.len(), 2);
+    assert_eq!(kept.active_task_key, "app-repo-pr-51-fix-2");
+    assert!(kept.sent_back);
+
+    assert!(
+        pr_watch::load_record(&db, REPO, 52).is_none(),
+        "PR confirmed merged by GitHub must be pruned"
+    );
+}
+
+#[test]
+fn rest_open_pr_and_issue_parsers_handle_pagination_and_filter_prs_from_issues() {
+    let prs_raw = br#"[
+        {"number": 51, "title": "Fifty-first", "html_url": "https://github.com/example/app-repo/pull/51", "draft": true, "updated_at": "2026-12-15T10:00:00Z", "head": {"ref": "feat/51", "sha": "abc51"}, "base": {"ref": "main"}, "labels": [{"name": "atr:code"}]}
+    ]"#;
+    let prs = pr_watch::parse_rest_open_prs(prs_raw).unwrap();
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0].number, 51);
+    assert_eq!(prs[0].head_branch, "feat/51");
+    assert_eq!(prs[0].base_branch, "main");
+    assert_eq!(prs[0].head_sha, "abc51");
+    assert!(prs[0].is_draft);
+
+    let issues_raw = br#"[
+        {"number": 10, "title": "A PR in issues feed", "html_url": "https://github.com/example/app-repo/pull/10", "updated_at": "2026-12-15T10:00:00Z", "labels": [], "pull_request": {"url": "..."}},
+        {"number": 11, "title": "Real issue", "html_url": "https://github.com/example/app-repo/issues/11", "updated_at": "2026-12-15T10:00:00Z", "labels": [{"name": "atr:go"}]}
+    ]"#;
+    let (issues, raw_len) = pr_watch::parse_rest_open_issues(issues_raw).unwrap();
+    assert_eq!(raw_len, 2, "raw page length must count PR entries too");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 11);
+}
+
+#[test]
+fn owner_notices_strip_control_characters_and_preserve_urgent_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    cfg.notify.tincan.enabled = true;
+    cfg.notify.tincan.urgent = false;
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+
+    let rec = pr_watch::PrWatchRecord {
+        repo: REPO.into(),
+        number: 99,
+        item_kind: "pr".into(),
+        head_branch: "feat/bad\nbranch\r\x07".into(),
+        head_sha: "abcdef123456".into(),
+        last_detail: "red checks: evil\ninjected=1\x1b[31m".into(),
+        tries_used: 2,
+        ..Default::default()
+    };
+    let sb = pr_watch::format_sent_back(&rec, 2, "app-owner");
+    assert!(!sb.contains("injected=1\n"), "{sb}");
+    assert!(!sb.contains('\r'), "{sb}");
+    assert!(!sb.contains('\x07'), "{sb}");
+    assert!(!sb.contains('\x1b'), "{sb}");
+    assert_eq!(sb.lines().count(), 7, "no extra injected lines: {sb}");
+
+    let qp = pr_watch::format_quiet_ping(&rec, 7200, "app-owner");
+    assert!(!qp.contains('\r'), "{qp}");
+    assert!(!qp.contains('\x1b'), "{qp}");
+    assert_eq!(qp.lines().count(), 5, "no extra injected lines: {qp}");
+
+    crate::hub_report::enqueue_owner_notice(
+        &cfg,
+        &db,
+        "notice-urgent",
+        "app-owner",
+        "line1\x00\x1b\nline2",
+        true,
+    )
+    .unwrap();
+    let raw = db
+        .meta_get("sent_back_outbox:notice-urgent")
+        .unwrap()
+        .unwrap();
+    let out: crate::hub_report::Outgoing = serde_json::from_str(&raw).unwrap();
+    assert_eq!(out.urgent, Some(true));
+    assert!(!out.message.contains('\x00'));
+    assert!(!out.message.contains('\x1b'));
+    assert!(out.message.contains("line1??\nline2"), "{}", out.message);
 }

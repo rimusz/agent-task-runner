@@ -641,3 +641,56 @@ status_url = "http://{addr}/status"
 
     http_task.abort();
 }
+
+#[test]
+fn rest_pagination_fetches_past_100_open_prs_through_fake_gh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let gh = FakeGh::install(root);
+    let repo_dir = root.join("gh-state/example__app-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    // Seed 105 open PRs directly into fake-gh-hub state to keep setup instant.
+    for n in 1..=105 {
+        std::fs::write(repo_dir.join(format!("{n}.labels")), "atr:code\n").unwrap();
+        std::fs::write(repo_dir.join(format!("{n}.head")), format!("sha{n:04}")).unwrap();
+    }
+    let prompt_file = root.join("prompt.md");
+    std::fs::write(&prompt_file, "system\n").unwrap();
+    let cfg_path = root.join("hub.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+system_prompt_file = "{p}"
+[github]
+enabled = false
+cli = "{gh}"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+            d = root.display(),
+            p = prompt_file.display(),
+            gh = gh.bin.display(),
+        ),
+    )
+    .unwrap();
+    let cfg = atr::load_config(&cfg_path).unwrap();
+    let real_gh = RealGh {
+        cfg: &cfg,
+        config_path: &cfg_path,
+        gh: gh.bin.display().to_string(),
+    };
+    use atr::hub::GhApi;
+    let prs = real_gh.list_open_prs(REPO).unwrap();
+    assert_eq!(prs.len(), 105, "must paginate past 100 open PRs");
+    assert!(prs.iter().any(|p| p.number == 1));
+    assert!(prs.iter().any(|p| p.number == 51));
+    assert!(prs.iter().any(|p| p.number == 105));
+    let log = gh.gh_log();
+    assert!(log.contains("page=1"), "{log}");
+    assert!(log.contains("page=2"), "{log}");
+}

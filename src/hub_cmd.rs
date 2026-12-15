@@ -66,6 +66,16 @@ fn resolve_repo_slug(cfg: &Config, db: &Db, repo_part: &str) -> Result<String> {
             matches.push(l.repo);
         }
     }
+    for r in crate::hub::pr_watch::load_records(db) {
+        if r.repo
+            .rsplit('/')
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case(repo_part))
+            && !matches.contains(&r.repo)
+        {
+            matches.push(r.repo);
+        }
+    }
     match matches.len() {
         1 => Ok(matches.remove(0)),
         0 => bail!("unknown repo {repo_part:?}; pass <owner/repo>#<issue>"),
@@ -182,11 +192,14 @@ pub fn cycles_with_max_tries(db: &Db, include_all: bool, max_tries: u32) -> Resu
         if seen_pr.contains(&(rec.repo.clone(), rec.number)) {
             continue;
         }
+        // PR watch rows are observation/retry state, not open hub cycles (#511):
+        // keep `"open": false` so `split::open_cycles` and `atr service install`
+        // do not treat them as blocking open cycles.
         out.push(json!({
             "kind": "pr_watch",
             "repo": rec.repo,
             "issue": rec.number,
-            "open": true,
+            "open": false,
             "verdict": Value::Null,
             "head_sha": rec.head_sha,
             "lanes": [],
@@ -213,6 +226,9 @@ fn fmt_age(secs: u64) -> String {
 }
 
 pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
+    let has_cycle = rows
+        .iter()
+        .any(|r| r.get("kind").and_then(|v| v.as_str()) != Some("pr_watch"));
     if rows.is_empty() {
         return if include_all {
             "no hub cycles recorded\n".to_string()
@@ -221,6 +237,13 @@ pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
         };
     }
     let mut out = String::new();
+    if !has_cycle {
+        out.push_str(if include_all {
+            "no hub cycles recorded\n"
+        } else {
+            "no open hub cycles\n"
+        });
+    }
     for r in rows {
         let repo = r.get("repo").and_then(|v| v.as_str()).unwrap_or("");
         let issue = r.get("issue").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -311,8 +334,9 @@ pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
     out
 }
 
-/// Close a hub cycle by dropping its `hub_lanes` / `hub_wakes` rows and
-/// recording a `cycle_reset` event in `hub_events`.
+/// Close a hub cycle by dropping its `hub_lanes` / `hub_wakes` rows (and any
+/// stored per-PR watch record for that repo/number) and recording a
+/// `cycle_reset` event in `hub_events`.
 pub fn reset(
     cfg: &Config,
     db: &Db,
@@ -322,7 +346,11 @@ pub fn reset(
 ) -> Result<String> {
     let (repo, issue) = parse_target(cfg, db, target, issue_arg)?;
     let n = db.hub_reset_issue(&repo, issue)?;
-    if n == 0 {
+    let had_watch = crate::hub::pr_watch::load_record(db, &repo, issue).is_some();
+    if had_watch {
+        crate::hub::pr_watch::delete_record(db, &repo, issue);
+    }
+    if n == 0 && !had_watch {
         return Ok(format!("{repo}#{issue}: no hub cycle found\n"));
     }
     let why = reason
@@ -330,9 +358,17 @@ pub fn reset(
         .filter(|s| !s.is_empty())
         .unwrap_or("manual reset");
     let _ = db.hub_record_event(&repo, issue, "", "cycle_reset", why);
-    Ok(format!(
-        "closed hub cycle {repo}#{issue} (dropped {n} lane row(s))\n"
-    ))
+    if n == 0 {
+        Ok(format!("cleared PR watch record for {repo}#{issue}\n"))
+    } else if had_watch {
+        Ok(format!(
+            "closed hub cycle {repo}#{issue} (dropped {n} lane row(s) and cleared PR watch record)\n"
+        ))
+    } else {
+        Ok(format!(
+            "closed hub cycle {repo}#{issue} (dropped {n} lane row(s))\n"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -455,6 +491,7 @@ github = "ExampleOrg/app-repo"
     #[test]
     fn cycles_shows_pr_watch_state_tries_and_next_action() {
         let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
         let db = Db::open(&dir.path().join("s.db")).unwrap();
 
         crate::hub::pr_watch::save_record(
@@ -478,10 +515,12 @@ github = "ExampleOrg/app-repo"
         let rows = cycles_with_max_tries(&db, false, 2).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["kind"], "pr_watch");
+        assert_eq!(rows[0]["open"], false);
         assert_eq!(rows[0]["pr_watch"]["last_result"], "red_check");
         assert_eq!(rows[0]["pr_watch"]["tries_used"], 1);
         assert_eq!(rows[0]["pr_watch"]["max_tries"], 2);
         let text = cycles_text(&rows, false);
+        assert!(text.contains("no open hub cycles"), "{text}");
         assert!(text.contains("ExampleOrg/app-repo#42"), "{text}");
         assert!(text.contains("[pr-watch: red_check]"), "{text}");
         assert!(text.contains("tries=1/2"), "{text}");
@@ -490,5 +529,17 @@ github = "ExampleOrg/app-repo"
             "{text}"
         );
         assert!(text.contains("red checks: linux"), "{text}");
+
+        // `atr hub reset` clears the stored PR watch record too.
+        let cleared = reset(&cfg, &db, "app-repo#42", None, Some("clear watch")).unwrap();
+        assert!(
+            cleared.contains("cleared PR watch record for ExampleOrg/app-repo#42"),
+            "{cleared}"
+        );
+        assert!(crate::hub::pr_watch::load_record(&db, "ExampleOrg/app-repo", 42).is_none());
+        assert_eq!(
+            cycles_text(&cycles_with_max_tries(&db, false, 2).unwrap(), false),
+            "no open hub cycles\n"
+        );
     }
 }

@@ -385,9 +385,15 @@ pub fn plan(pair: &Pair, port_free: impl Fn(&str) -> bool) -> Result<Plan> {
 }
 
 /// Hub cycles the single process still follows, as `owner/repo#n` strings.
+/// Ignores `pr_watch` rows (`kind == "pr_watch"`, `"open": false`), which are
+/// observation state rather than open hub cycles (#511).
 pub fn open_cycles(db: &Db) -> Result<Vec<String>> {
     Ok(crate::hub_cmd::cycles(db, false)?
         .iter()
+        .filter(|r| {
+            r.get("kind").and_then(|v| v.as_str()) != Some("pr_watch")
+                && r.get("open").and_then(|v| v.as_bool()) != Some(false)
+        })
         .map(|r| {
             format!(
                 "{}#{}",
@@ -1461,5 +1467,54 @@ label = "atr:go"
             .unwrap_err()
             .to_string();
         assert!(err.contains("same listen"), "{err}");
+    }
+
+    #[test]
+    fn pr_watch_records_do_not_count_as_open_cycles_or_block_install() {
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47531", BOTH);
+        let cfg = load_config(&pair.worker_cfg).unwrap();
+        let db = Db::open(&cfg.state_db).unwrap();
+        // Clean PR, sent-back PR, and quiet issue watch records must not block split install.
+        for rec in [
+            crate::hub::pr_watch::PrWatchRecord {
+                repo: "example/app-repo".into(),
+                number: 10,
+                item_kind: "pr".into(),
+                last_result: "clean".into(),
+                next_action: "none".into(),
+                ..Default::default()
+            },
+            crate::hub::pr_watch::PrWatchRecord {
+                repo: "example/app-repo".into(),
+                number: 11,
+                item_kind: "pr".into(),
+                last_result: "red_check".into(),
+                tries_used: 2,
+                sent_back: true,
+                sent_back_to: "app-owner".into(),
+                next_action: "sent back to app-owner".into(),
+                ..Default::default()
+            },
+            crate::hub::pr_watch::PrWatchRecord {
+                repo: "example/app-repo".into(),
+                number: 12,
+                item_kind: "issue".into(),
+                last_result: "labelled".into(),
+                next_action: "none".into(),
+                ..Default::default()
+            },
+        ] {
+            crate::hub::pr_watch::save_record(&db, &rec).unwrap();
+        }
+        assert!(
+            open_cycles(&db).unwrap().is_empty(),
+            "pr_watch records must never appear in open_cycles"
+        );
+        drop(db);
+
+        let ops = RecOps::default();
+        install_with_ops(&pair, &split_opts(), Path::new(BIN), &ops)
+            .expect("pr_watch records must not block split install");
     }
 }

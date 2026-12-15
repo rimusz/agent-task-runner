@@ -21,7 +21,7 @@
 //!    (default 120 min), send ONE ping to the repo owner (deduped per quiet
 //!    period; no "moving again" ping).
 
-use super::{decide, placement, Avail, Decision, Hub, Statuses};
+use super::{decide, placement, Avail, Decision, GhState, Hub, Statuses};
 use crate::config::Config;
 use crate::db::Db;
 use crate::hub_config::{IntakeKind, WorkerEntry};
@@ -41,6 +41,10 @@ pub const META_BACKOFF: &str = "pr_watch:backoff";
 const MAX_BACKOFF_SECS: u64 = 60 * 60;
 /// Minimum backoff delay after a GitHub rate-limit error (5 minutes).
 const MIN_BACKOFF_SECS: u64 = 5 * 60;
+/// Page size for paginated REST open-PR and open-issue listing (`per_page=100`).
+pub(super) const LIST_PAGE_SIZE: usize = 100;
+/// Upper bound on REST list pages per repo per tick (2,000 items).
+pub(super) const MAX_LIST_PAGES: usize = 20;
 
 /// Single GraphQL query fetching all PR watch fields in one API call per PR.
 pub(super) const PR_WATCH_GRAPHQL: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
@@ -531,17 +535,31 @@ pub fn fmt_quiet_duration(secs: i64) -> String {
     }
 }
 
+/// Replace control characters (including newlines and carriage returns) in one
+/// structured notice field so an untrusted check name, branch or title cannot
+/// inject extra lines into a Tincan message.
+fn sanitize_field(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Build the `#424` sent-back message after `tries_used` exhausted.
 pub fn format_sent_back(rec: &PrWatchRecord, max_tries: u32, owner: &str) -> String {
-    let short = &rec.head_sha[..rec.head_sha.len().min(7)];
-    let detail = if rec.last_detail.is_empty() {
+    let repo = sanitize_field(&rec.repo);
+    let owner = sanitize_field(owner);
+    let branch = sanitize_field(&rec.head_branch);
+    let short = sanitize_field(&rec.head_sha[..rec.head_sha.len().min(7)]);
+    let detail = sanitize_field(if rec.last_detail.is_empty() {
         rec.last_result.as_str()
     } else {
         rec.last_detail.as_str()
-    };
+    });
     format!(
-        "atr pr_watch {}#{} sent back to {owner}\nrepo={}\npr={}\nbranch={}\nhead={short}\ntries={}/{max_tries}\nstate={detail}",
-        rec.repo, rec.number, rec.repo, rec.number, rec.head_branch, rec.tries_used
+        "atr pr_watch {repo}#{} sent back to {owner}\nrepo={repo}\npr={}\nbranch={branch}\nhead={short}\ntries={}/{max_tries}\nstate={detail}",
+        rec.number, rec.number, rec.tries_used
     )
 }
 
@@ -553,17 +571,19 @@ pub fn format_quiet_ping(rec: &PrWatchRecord, quiet_secs: i64, owner: &str) -> S
     } else {
         "PR"
     };
+    let repo = sanitize_field(&rec.repo);
+    let owner = sanitize_field(owner);
     let dur = fmt_quiet_duration(quiet_secs);
-    let state = if !rec.last_detail.is_empty() {
+    let state = sanitize_field(if !rec.last_detail.is_empty() {
         rec.last_detail.as_str()
     } else if !rec.last_result.is_empty() {
         rec.last_result.as_str()
     } else {
         "open"
-    };
+    });
     format!(
-        "atr pr_watch quiet {kind} {}#{} (owner={owner})\nrepo={}\nnumber={}\nquiet_for={dur}\nlast_state={state}",
-        rec.repo, rec.number, rec.repo, rec.number
+        "atr pr_watch quiet {kind} {repo}#{} (owner={owner})\nrepo={repo}\nnumber={}\nquiet_for={dur}\nlast_state={state}",
+        rec.number, rec.number
     )
 }
 
@@ -601,40 +621,104 @@ pub fn compute_activity_at(
 
 // ------------------------------------------------------------------ gh parsing
 
-pub(super) fn gh_open_prs_args(repo: &str) -> Vec<String> {
-    [
-        "pr",
-        "list",
-        "--repo",
-        repo,
-        "--state",
-        "open",
-        "--limit",
-        "50",
-        "--json",
-        "number,title,headRefName,baseRefName,headRefOid,updatedAt,labels,url,isDraft",
+pub(super) fn gh_open_prs_page_args(repo: &str, per_page: usize, page: usize) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{repo}/pulls?state=open&per_page={per_page}&page={page}"),
     ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect()
 }
 
-pub(super) fn gh_open_issues_args(repo: &str) -> Vec<String> {
-    [
-        "issue",
-        "list",
-        "--repo",
-        repo,
-        "--state",
-        "open",
-        "--limit",
-        "50",
-        "--json",
-        "number,title,labels,updatedAt,url",
+pub(super) fn gh_open_issues_page_args(repo: &str, per_page: usize, page: usize) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!("repos/{repo}/issues?state=open&per_page={per_page}&page={page}"),
     ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect()
+}
+
+pub fn parse_rest_open_prs(raw: &[u8]) -> Result<Vec<PrListItem>> {
+    #[derive(Deserialize)]
+    struct Lbl {
+        name: String,
+    }
+    #[derive(Deserialize, Default)]
+    struct RefObj {
+        #[serde(default, rename = "ref")]
+        branch: String,
+        #[serde(default)]
+        sha: String,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        number: i64,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        head: RefObj,
+        #[serde(default)]
+        base: RefObj,
+        #[serde(default)]
+        updated_at: String,
+        #[serde(default)]
+        labels: Vec<Lbl>,
+        #[serde(default)]
+        html_url: String,
+        #[serde(default)]
+        draft: bool,
+    }
+    let rows: Vec<Row> = serde_json::from_slice(raw)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| PrListItem {
+            number: r.number,
+            title: r.title,
+            head_branch: r.head.branch,
+            base_branch: r.base.branch,
+            head_sha: r.head.sha,
+            updated_at: r.updated_at,
+            labels: r.labels.into_iter().map(|l| l.name).collect(),
+            url: r.html_url,
+            is_draft: r.draft,
+        })
+        .collect())
+}
+
+/// Parse one page of GitHub REST `repos/<repo>/issues?state=open`.
+/// Returns `(plain_issues, raw_page_len)`: PR entries (those with a
+/// `pull_request` object) are filtered out, while `raw_page_len` counts every
+/// element returned by the page so callers can stop paging accurately.
+pub fn parse_rest_open_issues(raw: &[u8]) -> Result<(Vec<OpenIssueSnapshot>, usize)> {
+    #[derive(Deserialize)]
+    struct Lbl {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        number: i64,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        html_url: String,
+        #[serde(default)]
+        labels: Vec<Lbl>,
+        #[serde(default)]
+        updated_at: String,
+        #[serde(default)]
+        pull_request: Option<Value>,
+    }
+    let rows: Vec<Row> = serde_json::from_slice(raw)?;
+    let raw_len = rows.len();
+    let issues = rows
+        .into_iter()
+        .filter(|r| r.pull_request.is_none())
+        .map(|r| OpenIssueSnapshot {
+            number: r.number,
+            title: r.title,
+            url: r.html_url,
+            labels: r.labels.into_iter().map(|l| l.name).collect(),
+            updated_at: r.updated_at,
+        })
+        .collect();
+    Ok((issues, raw_len))
 }
 
 pub(super) fn gh_pr_graphql_args(repo: &str, number: i64) -> Result<Vec<String>> {
@@ -993,22 +1077,41 @@ impl Hub<'_> {
             }
 
             if repo_complete {
-                // Prune closed/merged PR watch records for this repo.
+                // Prune only PR records confirmed closed or merged by GitHub so
+                // an open PR omitted from a capped/shifted page never loses its
+                // try cap, dedupe keys or active fix lock.
                 for rec in load_records(self.db) {
                     if rec.repo == slug
                         && rec.item_kind == "pr"
                         && !seen_pr_nums.contains(&rec.number)
                     {
-                        delete_record(self.db, slug, rec.number);
+                        match self.env.gh.state(slug, rec.number) {
+                            Ok(GhState::Closed | GhState::Merged) => {
+                                delete_record(self.db, slug, rec.number);
+                            }
+                            Ok(GhState::Open) => {}
+                            Err(e) => {
+                                if self.maybe_backoff(&e, now) {
+                                    rate_limited = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            if rate_limited {
+                break;
             }
 
             // Quiet ping check for open labelled issues (not PRs) when quiet_after > 0.
             if !self.cfg.hub.pr_watch_quiet_after.is_zero() {
                 match self.env.gh.list_open_issues_for_quiet(slug) {
                     Ok(issues) => {
-                        self.handle_quiet_issues(slug, &issues, now)?;
+                        if self.handle_quiet_issues(slug, &issues, now)? {
+                            rate_limited = true;
+                            break;
+                        }
                     }
                     Err(e) => {
                         if self.maybe_backoff(&e, now) {
@@ -1097,30 +1200,23 @@ impl Hub<'_> {
         rec.failing_checks = outcome.failing_checks.clone();
 
         // Check whether a previously queued PR-watch fix task is still active.
+        // Always check worker status before clearing the lock — never clear it
+        // merely because the head SHA changed, or a second writer (or hub
+        // intake) could start while the first fix task is still running.
         let mut fix_still_running = false;
         if !rec.active_task_key.is_empty() {
-            if !rec.active_head_sha.is_empty()
-                && !pr.head_sha.is_empty()
-                && !rec.active_head_sha.eq_ignore_ascii_case(&pr.head_sha)
-            {
-                // Head moved: the previous fix attempt has landed (or been superseded).
-                rec.active_task_key.clear();
-                rec.active_worker.clear();
-                rec.active_head_sha.clear();
-            } else {
-                let statuses = match pre_statuses {
-                    Some(s) => s,
-                    None => fetched_statuses.get_or_insert_with(|| self.fetch_all()),
-                };
-                match task_running_on_worker(statuses, &rec.active_worker, &rec.active_task_key) {
-                    TaskFlight::Running | TaskFlight::Unknown => {
-                        fix_still_running = true;
-                    }
-                    TaskFlight::Finished => {
-                        rec.active_task_key.clear();
-                        rec.active_worker.clear();
-                        rec.active_head_sha.clear();
-                    }
+            let statuses = match pre_statuses {
+                Some(s) => s,
+                None => fetched_statuses.get_or_insert_with(|| self.fetch_all()),
+            };
+            match task_running_on_worker(statuses, &rec.active_worker, &rec.active_task_key) {
+                TaskFlight::Running | TaskFlight::Unknown => {
+                    fix_still_running = true;
+                }
+                TaskFlight::Finished => {
+                    rec.active_task_key.clear();
+                    rec.active_worker.clear();
+                    rec.active_head_sha.clear();
                 }
             }
         }
@@ -1370,12 +1466,14 @@ impl Hub<'_> {
     }
 
     /// Check open, labelled hub issues (non-PRs) for quietness before they are done.
+    /// Returns `Ok(true)` if a rate-limit error triggered backoff during state checks.
     fn handle_quiet_issues(
         &self,
         slug: &str,
         issues: &[OpenIssueSnapshot],
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let listed_issue_nums: HashSet<i64> = issues.iter().map(|i| i.number).collect();
         let mut active_issue_nums: HashSet<i64> = HashSet::new();
         for issue in issues {
             if issue.labels.is_empty() {
@@ -1454,16 +1552,32 @@ impl Hub<'_> {
             save_record(self.db, &rec)?;
         }
 
-        // Prune stored issue records that are closed or done.
+        // Prune stored issue records that were seen as done/unlabelled in the
+        // open list, or confirmed closed/merged by GitHub. Never drop an open
+        // issue merely because it was absent from a list page.
         for rec in load_records(self.db) {
             if rec.repo == slug
                 && rec.item_kind == "issue"
                 && !active_issue_nums.contains(&rec.number)
             {
-                delete_record(self.db, slug, rec.number);
+                if listed_issue_nums.contains(&rec.number) {
+                    delete_record(self.db, slug, rec.number);
+                } else {
+                    match self.env.gh.state(slug, rec.number) {
+                        Ok(GhState::Closed | GhState::Merged) => {
+                            delete_record(self.db, slug, rec.number);
+                        }
+                        Ok(GhState::Open) => {}
+                        Err(e) => {
+                            if self.maybe_backoff(&e, now) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn issue_has_hub_label(&self, labels: &[String]) -> bool {

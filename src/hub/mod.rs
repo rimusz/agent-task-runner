@@ -612,6 +612,21 @@ impl Hub<'_> {
             }
         }
         for (repo, issue_num) in open_cycles {
+            if self
+                .cfg
+                .enabled_watch_repos()
+                .iter()
+                .find(|r| r.github.eq_ignore_ascii_case(&repo))
+                .is_some_and(|r| self.cfg.hub_pr_watches(r))
+                && pr_watch::has_active_fix(self.db, &repo, issue_num)
+            {
+                tracing::debug!(
+                    %repo,
+                    issue = issue_num,
+                    "hub: skipping open-cycle re-claim while pr_watch fix task is active"
+                );
+                continue;
+            }
             let lanes = self.db.hub_lanes_for(&repo, issue_num)?;
             if lanes.is_empty()
                 || verdict(&lanes).is_some()

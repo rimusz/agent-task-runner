@@ -207,3 +207,174 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn test_worker(dir: &std::path::Path, key_file: Option<&std::path::Path>) -> Arc<Shared> {
+        let repo = dir.join("app-repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        let prompt = dir.join("prompt.md");
+        std::fs::write(&prompt, "system\n").unwrap();
+        let key_line = match key_file {
+            Some(p) => format!("command_token_file = \"{}\"\n", p.display()),
+            None => String::new(),
+        };
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+system_prompt_file = "{p}"
+[github]
+enabled = false
+[host]
+enabled = false
+[hub_report]
+hub_url = "http://127.0.0.1:1"
+worker = "host-a"
+{key_line}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[repo]]
+name = "app-repo"
+path = "{r}"
+github = "example/app-repo"
+"#,
+                d = dir.display(),
+                p = prompt.display(),
+                r = repo.display(),
+            ),
+        )
+        .unwrap();
+        let cfg = crate::load_config(&cfg_path).unwrap();
+        Shared::from_config(cfg_path, cfg).unwrap()
+    }
+
+    fn sample_body() -> Vec<u8> {
+        serde_json::to_vec(&WorkerTaskRequest {
+            repo: "example/app-repo".into(),
+            key: Some("app-repo-pr-1-fix-1".into()),
+            title: "Fix PR #1".into(),
+            body: "Fix conflict".into(),
+            branch: "feat/fix".into(),
+            pr: Some(1),
+            labels: String::new(),
+            idempotency_key: "pr-watch:example/app-repo#1:abc:conflict".into(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn worker_task_auth_refuses_unset_empty_missing_and_wrong_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = sample_body();
+
+        // Unset command_token_file -> 503.
+        let s_unset = test_worker(&dir.path().join("unset"), None);
+        let r = receive(&s_unset, Some("Bearer secret"), &body);
+        assert_eq!(r.code, 503, "{r:?}");
+        assert!(
+            r.body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("command_token_file is not set"),
+            "{r:?}"
+        );
+
+        // Empty command_token_file -> 503.
+        let empty_dir = dir.path().join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_key = empty_dir.join("empty.key");
+        std::fs::write(&empty_key, "   \n").unwrap();
+        let s_empty = test_worker(&empty_dir, Some(&empty_key));
+        let r = receive(&s_empty, Some("Bearer secret"), &body);
+        assert_eq!(r.code, 503, "{r:?}");
+        assert!(
+            r.body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("cannot read"),
+            "{r:?}"
+        );
+
+        // Valid key file configured:
+        let ok_dir = dir.path().join("ok");
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        let key_file = ok_dir.join("hub.key");
+        std::fs::write(&key_file, "correct-horse-battery-staple\n").unwrap();
+        let s = test_worker(&ok_dir, Some(&key_file));
+
+        // Missing Authorization header -> 401.
+        let r = receive(&s, None, &body);
+        assert_eq!(r.code, 401, "{r:?}");
+        assert_eq!(r.body["error"], "missing key");
+
+        // Wrong key -> 401.
+        let r = receive(&s, Some("Bearer wrong-key"), &body);
+        assert_eq!(r.code, 401, "{r:?}");
+        assert_eq!(r.body["error"], "invalid key");
+
+        // Missing required fields with valid key -> 400.
+        let bad = serde_json::to_vec(&WorkerTaskRequest {
+            repo: "example/app-repo".into(),
+            key: None,
+            title: "t".into(),
+            body: "b".into(),
+            branch: String::new(),
+            pr: None,
+            labels: String::new(),
+            idempotency_key: "k".into(),
+        })
+        .unwrap();
+        let r = receive(&s, Some("Bearer correct-horse-battery-staple"), &bad);
+        assert_eq!(r.code, 400, "{r:?}");
+
+        // Hub-only role refuses tasks -> 409.
+        let mut hub_cfg = s.config.read().unwrap().clone();
+        hub_cfg.hub.enabled = true;
+        let s_hub = Shared::from_config(s.config_path.clone(), hub_cfg).unwrap();
+        s_hub.role.set(crate::app::Role::Hub).unwrap();
+        let r = receive(&s_hub, Some("Bearer correct-horse-battery-staple"), &body);
+        assert_eq!(r.code, 409, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn worker_task_http_route_refuses_foreign_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("hub.key");
+        std::fs::write(&key_file, "correct-key\n").unwrap();
+        let s = test_worker(dir.path(), Some(&key_file));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::http::router(s)).await;
+        });
+
+        let url = format!("http://{addr}{ROUTE}");
+        let body = sample_body();
+        let status = tokio::task::spawn_blocking(move || {
+            match ureq::post(&url)
+                .set("Origin", "https://evil.example")
+                .set("Authorization", "Bearer correct-key")
+                .set("Content-Type", "application/json")
+                .send_bytes(&body)
+            {
+                Ok(r) => r.status(),
+                Err(ureq::Error::Status(code, _)) => code,
+                Err(e) => panic!("unexpected transport error: {e}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 403);
+        srv.abort();
+    }
+}
