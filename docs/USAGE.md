@@ -747,10 +747,12 @@ Telegram and Slack have no tables, so an assistant answer is flattened before
 it is sent: a Markdown table becomes one line per row (`claude — 0/2 · opus`,
 under a bold `Provider — Slots · Model` line), or, when a row is too long for
 a phone, the first cell as a bullet with each other cell on its own
-`Label: value` line. Headings become bold lines, list items `•` bullets and
-nested items one indented `◦` level; text inside a code fence is left as
-written. The assistant's prompt also asks it to answer with short lists, not
-tables. Slack (directly or through the hub's bot) gets the same lines as mrkdwn (`*bold*`, `<url|label>` links).
+`Label: value` line. Headings become bold lines, `-`/`*`/`+` items `•`
+bullets (numbered items keep their numbers) and nested items, space- or
+tab-indented, one indented `◦` level; ``` and `~~~` fences and indented code
+blocks are left as written. The assistant's prompt also asks it to answer with short lists, not
+tables. Slack (directly or through the hub's bot) gets the same lines as mrkdwn (`*bold*`, `~strike~`, `>` quotes,
+`<url|label>` links).
 
 Reachability: a getUpdates timeout is logged at debug; WARN after 3 failures
 in a row; INFO when it recovers. Unreachable for 15+ minutes fires the

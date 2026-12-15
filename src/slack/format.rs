@@ -26,6 +26,8 @@ pub fn telegram_html_to_slack_mrkdwn(input: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     let mut in_pre = false;
+    // Where the open blockquote's text starts in `out` (#526).
+    let mut quote_start: Option<usize> = None;
     while !rest.is_empty() {
         if let Some(pos) = rest.find('<') {
             if pos > 0 {
@@ -43,6 +45,11 @@ pub fn telegram_html_to_slack_mrkdwn(input: &str) -> String {
                 out.push('*');
             } else if lower == "i" || lower == "/i" || lower == "em" || lower == "/em" {
                 out.push('_');
+            } else if matches!(
+                lower.as_str(),
+                "s" | "/s" | "strike" | "/strike" | "del" | "/del"
+            ) {
+                out.push('~');
             } else if lower == "pre" {
                 in_pre = true;
                 out.push_str("```\n");
@@ -64,16 +71,29 @@ pub fn telegram_html_to_slack_mrkdwn(input: &str) -> String {
                     match href {
                         Some(url) if !url.is_empty() => {
                             out.push('<');
-                            out.push_str(&url);
+                            out.push_str(&url.replace('|', "%7C").replace('>', "%3E"));
                             out.push('|');
-                            out.push_str(&label);
+                            out.push_str(&link_label(&label));
                             out.push('>');
                         }
                         _ => out.push_str(&label),
                     }
                 }
-            } else if lower.starts_with("blockquote") || lower == "/blockquote" {
-                // Keep inner content cleanly without raw tags.
+            } else if lower.starts_with("blockquote") {
+                quote_start = Some(out.len());
+            } else if lower == "/blockquote" {
+                // A quote keeps its `>` markers; one that wraps a code block
+                // (a diff or log card) stays as the code block alone.
+                if let Some(start) = quote_start.take() {
+                    let inner = out.split_off(start);
+                    if inner.contains("```") {
+                        out.push_str(&inner);
+                    } else {
+                        let quoted: Vec<String> =
+                            inner.split('\n').map(|l| format!("> {l}")).collect();
+                        out.push_str(&quoted.join("\n"));
+                    }
+                }
             }
         } else {
             out.push_str(&decode_html_entities(rest));
@@ -89,6 +109,16 @@ pub fn telegram_html_to_slack_mrkdwn(input: &str) -> String {
 pub fn assistant_markdown_to_mrkdwn(md: &str) -> String {
     let html = crate::telegram::markdown_to_telegram_html(md);
     telegram_html_to_slack_mrkdwn(&format!("{}{html}", crate::telegram::HTML_MARK))
+}
+
+/// A link label inside Slack's `<url|label>`: `|` would end the URL part
+/// early and `<`/`>` would end the token, so they are swapped or escaped.
+fn link_label(label: &str) -> String {
+    label
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "∣")
 }
 
 fn decode_html_entities(s: &str) -> String {

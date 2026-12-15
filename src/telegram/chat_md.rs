@@ -1,8 +1,9 @@
 //! Chat-safe Markdown (#526). Telegram and Slack have no tables, nested
 //! lists or headings, so an assistant answer is flattened before it is
 //! rendered: a Markdown table becomes one list line per row, headings become
-//! bold lines, list items become simple bullets and rules are dropped. Text
-//! inside ``` fences is left exactly as written.
+//! bold lines, `-`/`*`/`+` items become simple bullets (numbered items keep
+//! their numbers) and rules are dropped. Text inside ``` or ~~~ fences and
+//! indented code blocks is left exactly as written.
 
 /// A compact row longer than this (in chars) switches the whole table to the
 /// wrapped form: the first cell as the bullet, each other cell on its own
@@ -13,37 +14,98 @@ const ROW_WIDTH: usize = 64;
 pub(crate) fn flatten_for_chat(md: &str) -> String {
     let lines: Vec<&str> = md.split('\n').collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut in_fence = false;
+    // The open fence: its char (`` ` `` or `~`) and length.
+    let mut fence: Option<(char, usize)> = None;
+    // Inside an indented (4+ columns) code block.
+    let mut in_indented = false;
+    // The last non-blank line was a list item or belongs to one, so an
+    // indented line is a nested item, not code.
+    let mut in_list = false;
+    let mut prev_blank = true;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        let blank = trimmed.is_empty();
+        if let Some((c, n)) = fence {
+            if fence_marker(trimmed).is_some_and(|(c2, n2)| c2 == c && n2 >= n)
+                && trimmed.trim_start_matches(c).trim().is_empty()
+            {
+                fence = None;
+            }
             out.push(line.to_string());
+            prev_blank = false;
             i += 1;
             continue;
         }
-        if in_fence {
+        let width = indent_width(line);
+        if in_indented && (blank || width >= 4) {
             out.push(line.to_string());
+            prev_blank = blank;
+            i += 1;
+            continue;
+        }
+        in_indented = false;
+        if blank {
+            out.push(line.to_string());
+            prev_blank = true;
+            i += 1;
+            continue;
+        }
+        if width >= 4 && prev_blank && !in_list {
+            in_indented = true;
+            out.push(line.to_string());
+            prev_blank = false;
+            i += 1;
+            continue;
+        }
+        if let Some(m) = fence_marker(trimmed) {
+            fence = Some(m);
+            in_list = false;
+            out.push(line.to_string());
+            prev_blank = false;
             i += 1;
             continue;
         }
         if let Some(end) = table_end(&lines, i) {
             out.extend(table_to_list(&lines[i..end]));
+            in_list = false;
+            prev_blank = false;
             i = end;
             continue;
         }
+        let item = list_item(trimmed);
+        in_list = item || (in_list && width >= 2);
         out.push(flatten_line(line));
+        prev_blank = false;
         i += 1;
     }
     out.join("\n")
 }
 
+/// A code fence opener/closer: three or more `` ` `` or `~`.
+fn fence_marker(trimmed: &str) -> Option<(char, usize)> {
+    let c = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = trimmed.chars().take_while(|x| *x == c).count();
+    (n >= 3).then_some((c, n))
+}
+
+/// Leading whitespace in columns (a tab counts as 4).
+fn indent_width(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| c.is_whitespace())
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn list_item(trimmed: &str) -> bool {
+    ["- ", "* ", "+ "].iter().any(|m| trimmed.starts_with(m)) || ordered_item(trimmed)
+}
+
 /// One non-table, non-fence line: headings, rules and list markers.
 fn flatten_line(line: &str) -> String {
     let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
+    let indent = indent_width(line);
     let hashes = trimmed.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
         let text = trimmed[hashes..].trim().trim_end_matches('#').trim();
@@ -132,17 +194,17 @@ fn table_end(lines: &[&str], i: usize) -> Option<usize> {
     }
     let row_continues = |l: &str| {
         let t = l.trim();
-        !t.is_empty() && t.contains('|') && !t.starts_with("```")
+        !t.is_empty() && t.contains('|') && fence_marker(t).is_none()
     };
-    // Header + delimiter row (GFM). A later line is a row when it is piped
-    // (`| … |`) or has as many cell breaks as the header, so prose with one
-    // `|` right under a wide table stays prose.
+    // Header + delimiter row (GFM). A later line is a row when it starts
+    // with `|`, or has at least two cell breaks and as many as the header,
+    // so prose with one `|` right under a table stays prose.
     if lines.get(i + 1).is_some_and(|l| is_separator(l)) {
-        let breaks = split_cells(first).len().saturating_sub(1);
+        let breaks = split_cells(first).len().saturating_sub(1).max(2);
         let mut end = i + 2;
         while end < lines.len()
             && row_continues(lines[end])
-            && (is_piped_row(lines[end]) || split_cells(lines[end]).len() > breaks)
+            && (lines[end].trim_start().starts_with('|') || split_cells(lines[end]).len() > breaks)
         {
             end += 1;
         }
@@ -153,8 +215,12 @@ fn table_end(lines: &[&str], i: usize) -> Option<usize> {
     if !is_piped_row(first) {
         return None;
     }
+    // A piped line with a delimiter row under it starts the next table.
     let mut end = i + 1;
-    while end < lines.len() && (is_piped_row(lines[end]) || is_separator(lines[end])) {
+    while end < lines.len()
+        && is_piped_row(lines[end])
+        && !lines.get(end + 1).is_some_and(|l| is_separator(l))
+    {
         end += 1;
     }
     (end - i >= 2).then_some(end)
@@ -323,6 +389,52 @@ mod tests {
             flatten_for_chat(md),
             "**a — b · c**\n• 1 — 2 · 3\nlimits 5h | 7d"
         );
+    }
+
+    #[test]
+    fn one_pipe_line_after_a_two_column_table_is_prose() {
+        let md = "| a | b |\n|---|---|\n| 1 | 2 |\nlimits 5h | 7d\nx | y | z";
+        assert_eq!(
+            flatten_for_chat(md),
+            "**a — b**\n• 1 — 2\nlimits 5h | 7d\nx | y | z"
+        );
+        // Two breaks still continue a two-column table (GFM rows without
+        // outer pipes), and a row that starts with `|` always does.
+        let md = "| a | b |\n|---|---|\n1 | 2 | 3\n| 4 | 5";
+        assert_eq!(flatten_for_chat(md), "**a — b**\n• 1 — 2 · 3\n• 4 — 5");
+    }
+
+    #[test]
+    fn piped_rows_do_not_swallow_a_later_table() {
+        let md = "| x | 1 |\n| y | 2 |\n| Name | Value |\n|---|---|\n| z | 3 |";
+        assert_eq!(
+            flatten_for_chat(md),
+            "• x — 1\n• y — 2\n**Name — Value**\n• z — 3"
+        );
+    }
+
+    #[test]
+    fn tab_indented_sub_items_nest() {
+        let md = "- top\n\t- sub\n\t\t- deeper\n\t1. step";
+        assert_eq!(
+            flatten_for_chat(md),
+            "• top\n  ◦ sub\n  ◦ deeper\n  1. step"
+        );
+    }
+
+    #[test]
+    fn indented_code_and_tilde_fences_are_left_alone() {
+        let md = "Run this:\n\n    - not a bullet\n    | a | b |\n    |---|---|\n\n# After\n~~~\n## kept\n| a | b |\n|---|---|\n```\n- kept\n~~~\n- now a bullet";
+        assert_eq!(
+            flatten_for_chat(md),
+            "Run this:\n\n    - not a bullet\n    | a | b |\n    |---|---|\n\n**After**\n~~~\n## kept\n| a | b |\n|---|---|\n```\n- kept\n~~~\n• now a bullet"
+        );
+    }
+
+    #[test]
+    fn a_list_continuation_after_a_blank_line_is_not_code() {
+        let md = "- item\n\n    - nested after a blank";
+        assert_eq!(flatten_for_chat(md), "• item\n\n  ◦ nested after a blank");
     }
 
     #[test]
