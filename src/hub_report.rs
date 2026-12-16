@@ -1124,6 +1124,10 @@ impl Reporter {
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);
+                // A full report left rows behind: the next one goes now (#540).
+                if self.alerts_in_flight.len() >= alerts::MAX_PER_REPORT {
+                    shared.hub_link.reply_held();
+                }
                 alerts::settle_alerts(shared, &std::mem::take(&mut self.alerts_in_flight), reply);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
                 // The acks went out with this report; the hub forgot them
@@ -1477,6 +1481,21 @@ pub struct Runtime {
     /// last looked, and the wake for that loop (#540).
     reply: AtomicBool,
     reply_wake: tokio::sync::Notify,
+    /// Worker side: answers being held row by row ([`Self::hold_batch`]).
+    holding: std::sync::atomic::AtomicUsize,
+}
+
+/// While alive, a held chat reply does not wake the report loop; dropping
+/// it wakes the loop once if a reply was held meanwhile (#540).
+pub struct HoldBatch<'a>(&'a Runtime);
+
+impl Drop for HoldBatch<'_> {
+    fn drop(&mut self) {
+        if self.0.holding.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.reply.load(Ordering::SeqCst)
+        {
+            self.0.reply_wake.notify_one();
+        }
+    }
 }
 
 /// Who holds the upgrade slot, for which version, until when (RFC 3339).
@@ -1597,12 +1616,22 @@ impl Runtime {
     /// sends it at once.
     pub fn reply_held(&self) {
         self.reply.store(true, Ordering::SeqCst);
-        self.reply_wake.notify_one();
+        if self.holding.load(Ordering::SeqCst) == 0 {
+            self.reply_wake.notify_one();
+        }
     }
 
-    /// True once per [`Self::reply_held`] (several fold into one).
+    /// Hold the rows of one answer (its parts, its Confirm card) and wake
+    /// the report loop once, when the guard drops, so they go together.
+    pub fn hold_batch(&self) -> HoldBatch<'_> {
+        self.holding.fetch_add(1, Ordering::SeqCst);
+        HoldBatch(self)
+    }
+
+    /// True once per [`Self::reply_held`] (several fold into one); false
+    /// while an answer is still being held.
     pub fn take_reply(&self) -> bool {
-        self.reply.swap(false, Ordering::SeqCst)
+        self.holding.load(Ordering::SeqCst) == 0 && self.reply.swap(false, Ordering::SeqCst)
     }
 
     /// Resolves at the next [`Self::reply_held`] (or at once if one is

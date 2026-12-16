@@ -870,6 +870,8 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
     if !crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
         return false;
     }
+    // #540: every row of this answer is held before the report loop wakes.
+    let batch = shared.hub_link.hold_batch();
     let put = |k: &str, text: &str, markup: Option<&Value>| {
         if !crate::hub_report::leave_chat_to_hub(shared, &full, k, &to, text, markup) {
             send_one(&full.telegram, chat, text, markup.cloned());
@@ -906,6 +908,8 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
             put(key, &o.text, o.markup.as_ref());
         }
     }
+    // The answer is held: it goes now, before any `/diag` run below.
+    drop(batch);
     crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
     // `/diag` (#400): a line for the chat; a queued follow-up answers later.
     let (line, _queued) = run_diag_followup(shared, key, run_id, outcome);

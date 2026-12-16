@@ -97,12 +97,16 @@ pub(super) async fn run_claimed_with_proof_timings(
     if assistant && provider.reported_usage == "grok_billing" {
         // A chat turn does not wait for the billing probe (up to 20 s when
         // due, #540): it runs beside the turn and the next one reads it.
-        let (s, p) = (shared.clone(), provider.clone());
-        tokio::spawn(async move {
-            crate::reported::refresh_grok_billing(&s.db, &p, &Clock::system())
-                .await
-                .ok();
-        });
+        // One probe per provider at a time.
+        if let Some(guard) = BillingProbe::start(&provider.name) {
+            let (s, p) = (shared.clone(), provider.clone());
+            tokio::spawn(async move {
+                let _guard = guard;
+                crate::reported::refresh_grok_billing(&s.db, &p, &Clock::system())
+                    .await
+                    .ok();
+            });
+        }
     } else if !assistant {
         crate::reported::refresh_grok_billing(&shared.db, &provider, &Clock::system())
             .await
@@ -2800,4 +2804,29 @@ pub(super) fn should_warn_low_cache(db: &Db, key: &str, session: Option<&str>) -
         return Ok(false);
     };
     Ok(db.successful_session_runs(key, sid)? > 0)
+}
+
+/// A background grok billing probe under way for one provider (#540);
+/// dropping it (the probe ended, or its task was dropped) frees the name.
+struct BillingProbe(String);
+
+impl BillingProbe {
+    fn running() -> &'static Mutex<std::collections::HashSet<String>> {
+        static R: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        R.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+    }
+
+    /// `None` while a probe for `provider` is under way.
+    fn start(provider: &str) -> Option<Self> {
+        crate::util::lock_or_recover(Self::running())
+            .insert(provider.to_string())
+            .then(|| BillingProbe(provider.to_string()))
+    }
+}
+
+impl Drop for BillingProbe {
+    fn drop(&mut self) {
+        crate::util::lock_or_recover(Self::running()).remove(&self.0);
+    }
 }

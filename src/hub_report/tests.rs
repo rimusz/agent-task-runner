@@ -550,6 +550,19 @@ fn a_held_chat_reply_makes_the_next_report_due_at_once() {
     );
     rep.settle(&s, 0, &Ok(Value::Null));
     assert!(rep.step(&s, &cfg, &tgt).is_none(), "once per held reply");
+    // The rows of one answer: no wake and nothing due until all are held.
+    {
+        let _batch = s.hub_link.hold_batch();
+        s.hub_link.reply_held();
+        s.hub_link.reply_held();
+        assert!(rep.step(&s, &cfg, &tgt).is_none(), "not while holding");
+    }
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), s.hub_link.reply_wake())
+            .await
+            .expect("woken once the answer is held");
+    });
+    assert!(rep.step(&s, &cfg, &tgt).is_some(), "due once held");
 }
 
 #[test]

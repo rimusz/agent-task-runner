@@ -58,6 +58,7 @@ use assistant::{
 pub use client::assistant_footer_html;
 pub use client::configured_agent_name;
 pub(crate) use client::send_alert_to_chat_once_timeout;
+pub use client::Delivery;
 pub use client::{
     assistant_started, cancel_markup, doctor_markup, edit_hub_interim, hub_interim,
     interim_done_text, interim_working_text, is_working_text, provider_label, send_alert,
@@ -202,11 +203,37 @@ pub(crate) fn end_hub_interim(
         // The answer beat the "thinking" message (#540): the turn was
         // handed to a worker and no message is up yet. That message, when it
         // goes out, is not sent.
-        if client::interim_get(shared, chat).is_none() && client::turn_awaits_interim(shared, chat)
-        {
-            client::note_answer_before_interim(shared, chat);
+        if client::interim_get(shared, chat).is_none() {
+            if let Some(turn) = client::routed_turn(shared, chat) {
+                client::note_answer_before_interim(shared, chat, &turn);
+            }
         }
         let _ = finish_interim(shared, cfg, chat, None, true);
+    });
+}
+
+/// What the hub's "thinking" message says when the answer could not be
+/// delivered (#540).
+pub(crate) const UNDELIVERED_TEXT: &str =
+    "⚠️ The answer could not be delivered to this chat. Ask again.";
+
+/// #540, hub side: the answer for this "thinking" message could not be
+/// delivered: the message says so instead of being removed.
+pub(crate) fn fail_hub_interim(
+    shared: &Shared,
+    cfg: &TelegramConfig,
+    chat: i64,
+    thread: Option<i64>,
+) {
+    with_thread(thread, || {
+        disarm_typing(chat);
+        let Some((id, _, _)) = client::interim_get(shared, chat) else {
+            return;
+        };
+        let _ = shared.db.meta_set(&client::interim_meta_key(chat), "");
+        if let Some(token) = bot_token(cfg) {
+            client::edit_message(cfg, &token, chat, id, UNDELIVERED_TEXT, None, None);
+        }
     });
 }
 

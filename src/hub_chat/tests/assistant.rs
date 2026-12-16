@@ -283,15 +283,20 @@ fn an_answer_telegram_refuses_is_tried_again_then_dropped() {
     assert!(sent_by_hub(&m, "MARK-RETRY").is_some());
     assert_eq!(outbox(&m), 0);
     assert!(!interim_up(&m));
-    // One that never gets through is dropped after three tries.
+    // One that never gets through (Telegram answers 503 to every send) is
+    // dropped after three tries, and the "thinking" message says so.
     thinking_up(&m, "still there?");
     answer_on_worker(&m, "MARK-NEVER no");
     report_once(&m);
-    m.hub.config.write().unwrap().telegram.api_base = "http://127.0.0.1:1".into();
+    let (api, got) = telegram_answering(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    m.hub.config.write().unwrap().telegram.api_base = api;
     let hcfg = m.hub.config.read().unwrap().clone();
-    for _ in 0..3 {
-        crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
-    }
+    assert!(crate::hub_report::flush_chat_alerts(&m.hub, &hcfg), "kept");
+    assert!(crate::hub_report::flush_chat_alerts(&m.hub, &hcfg), "kept");
+    assert!(
+        !crate::hub_report::flush_chat_alerts(&m.hub, &hcfg),
+        "given up"
+    );
     assert_eq!(outbox(&m), 0, "dropped after three tries");
     assert!(m
         .hub
@@ -299,6 +304,120 @@ fn an_answer_telegram_refuses_is_tried_again_then_dropped() {
         .meta_with_prefix("chat_outbox_tries:")
         .unwrap()
         .is_empty());
+    assert!(!interim_up(&m));
+    let edits = got.lock().unwrap().clone();
+    assert!(
+        edits
+            .iter()
+            .any(|(path, body)| path.ends_with("/editMessageText")
+                && body.contains("could not be delivered")),
+        "{edits:?}"
+    );
+}
+
+/// A fake Telegram that answers `status` to every `sendMessage` and ok to
+/// anything else; every (path, body) it got.
+#[allow(clippy::type_complexity)]
+fn telegram_answering(
+    status: axum::http::StatusCode,
+) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let g = got.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let g = g.clone();
+        async move {
+            let path = uri.path().to_string();
+            g.lock()
+                .unwrap()
+                .push((path.clone(), String::from_utf8_lossy(&body).to_string()));
+            if path.ends_with("/sendMessage") {
+                (
+                    status,
+                    axum::Json(json!({"ok": false, "description": "no"})),
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({"ok": true, "result": true})),
+                )
+            }
+        }
+    });
+    (serve(app), got)
+}
+
+/// #540: an answer Telegram refused (HTTP 400, plain text too) is not sent
+/// again. A send whose delivery is unknown is treated the same way, so it
+/// cannot post twice.
+#[test]
+fn an_answer_telegram_refuses_for_good_is_not_sent_again() {
+    let m = assistant_mesh();
+    report_once(&m);
+    thinking_up(&m, "one more");
+    answer_on_worker(&m, "MARK-REFUSED nope");
+    report_once(&m);
+    let (api, got) = telegram_answering(axum::http::StatusCode::BAD_REQUEST);
+    m.hub.config.write().unwrap().telegram.api_base = api;
+    let hcfg = m.hub.config.read().unwrap().clone();
+    assert!(!crate::hub_report::flush_chat_alerts(&m.hub, &hcfg));
+    assert!(m
+        .hub
+        .db
+        .meta_with_prefix("chat_outbox:")
+        .unwrap()
+        .is_empty());
+    let sends = |g: &Arc<Mutex<Vec<(String, String)>>>| {
+        g.lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, b)| p.ends_with("/sendMessage") && b.contains("MARK-REFUSED"))
+            .count()
+    };
+    let n = sends(&got);
+    assert!(n >= 1);
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert_eq!(sends(&got), n, "not sent again");
+}
+
+/// #540: an answer that lands while the "thinking" message for its turn is
+/// being sent: the message is taken down again as soon as it is up.
+#[test]
+fn an_answer_during_the_thinking_send_takes_the_message_down() {
+    let m = assistant_mesh();
+    report_once(&m);
+    let outs = say(&m.hub, &tg_msg("race me"));
+    // A Telegram that, while it takes the "thinking" message, sees the
+    // turn's answer go out (the hub ends the turn's interim meanwhile).
+    let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let (g, hub) = (got.clone(), m.hub.clone());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let (g, hub) = (g.clone(), hub.clone());
+        async move {
+            let path = uri.path().to_string();
+            let text = String::from_utf8_lossy(&body).to_string();
+            if path.ends_with("/sendMessage") && text.contains(crate::telegram::INTERIM_PREFIX) {
+                tokio::task::spawn_blocking(move || {
+                    let cfg = hub.config.read().unwrap().telegram.clone();
+                    crate::telegram::end_hub_interim(&hub, &cfg, 42, None);
+                })
+                .await
+                .unwrap();
+            }
+            g.lock().unwrap().push((path, text));
+            axum::Json(json!({"ok": true, "result": {"message_id": 777}}))
+        }
+    });
+    m.hub.config.write().unwrap().telegram.api_base = serve(app);
+    for o in outs {
+        crate::telegram::send_outgoing_for_test(&m.hub, o);
+    }
+    assert!(!interim_up(&m), "not left up");
+    let seen = got.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(p, b)| p.ends_with("/deleteMessage") && b.contains("777")),
+        "{seen:?}"
+    );
 }
 
 /// #540: an answer that reaches the chat before the hub's bot posted the

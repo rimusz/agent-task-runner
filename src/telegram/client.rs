@@ -444,54 +444,46 @@ fn routed_meta_key(chat: i64) -> String {
     format!("{}:routed", interim_meta_key(chat))
 }
 
-/// Hub side (#540): a turn of `chat` goes to a worker now.
+/// Hub side (#540): a turn of `chat` goes to a worker now. The marker is
+/// `<unix secs>:<n>`, its own value per turn.
 pub(super) fn note_turn_routed(shared: &Shared, chat: i64) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let now = Timestamp::now().as_second();
-    let _ = shared.db.meta_set(&routed_meta_key(chat), &now.to_string());
+    let _ = shared
+        .db
+        .meta_set(&routed_meta_key(chat), &format!("{now}:{n}"));
 }
 
 pub(super) fn clear_turn_routed(shared: &Shared, chat: i64) {
     let _ = shared.db.meta_delete(&routed_meta_key(chat));
 }
 
-/// A turn of `chat` was handed to a worker within [`ANSWER_FIRST_SECS`] and
-/// its "thinking" message has not gone out.
-pub(super) fn turn_awaits_interim(shared: &Shared, chat: i64) -> bool {
-    shared
-        .db
-        .meta_get(&routed_meta_key(chat))
-        .ok()
-        .flatten()
-        .and_then(|t| t.parse::<i64>().ok())
-        .is_some_and(|at| Timestamp::now().as_second() - at <= ANSWER_FIRST_SECS)
+/// The turn of `chat` handed to a worker within [`ANSWER_FIRST_SECS`] whose
+/// "thinking" message has not gone out, if any.
+pub(super) fn routed_turn(shared: &Shared, chat: i64) -> Option<String> {
+    let v = shared.db.meta_get(&routed_meta_key(chat)).ok().flatten()?;
+    let at: i64 = v.split(':').next()?.parse().ok()?;
+    (Timestamp::now().as_second() - at <= ANSWER_FIRST_SECS).then_some(v)
 }
 
 /// How long an answer that came first stops a late "thinking" message.
 const ANSWER_FIRST_SECS: i64 = 60;
 
-/// Hub side (#540): an assistant answer went out before the "thinking"
-/// message for its turn was recorded. That message is not sent.
-pub(super) fn note_answer_before_interim(shared: &Shared, chat: i64) {
-    let now = Timestamp::now().as_second();
-    let _ = shared
-        .db
-        .meta_set(&answered_meta_key(chat), &now.to_string());
+/// Hub side (#540): the answer of the routed turn `turn` went out before
+/// the "thinking" message for it was recorded. That message is not left up.
+pub(super) fn note_answer_before_interim(shared: &Shared, chat: i64, turn: &str) {
+    let _ = shared.db.meta_set(&answered_meta_key(chat), turn);
 }
 
-/// True (once) when an answer came first within [`ANSWER_FIRST_SECS`].
-fn answer_came_first(shared: &Shared, chat: i64) -> bool {
+/// True (once) when the answer of turn `turn` came first.
+fn answer_came_first(shared: &Shared, chat: i64, turn: &str) -> bool {
     let key = answered_meta_key(chat);
-    let Some(at) = shared
-        .db
-        .meta_get(&key)
-        .ok()
-        .flatten()
-        .and_then(|t| t.parse::<i64>().ok())
-    else {
-        return false;
-    };
-    let _ = shared.db.meta_delete(&key);
-    Timestamp::now().as_second() - at <= ANSWER_FIRST_SECS
+    let hit = shared.db.meta_get(&key).ok().flatten().as_deref() == Some(turn);
+    if hit {
+        let _ = shared.db.meta_delete(&key);
+    }
+    hit
 }
 
 pub(super) fn interim_meta_key(chat: i64) -> String {
@@ -558,15 +550,37 @@ pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
 
 /// Send an outgoing message; interim assistant messages are tracked so they
 /// can be edited when a provider is chosen and when the reply arrives.
-/// True when Telegram took it (sent or edited).
-pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> bool {
+pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> Delivery {
     let thread = o.thread_id;
     with_thread(thread, || send_outgoing_inner(shared, cfg, o))
 }
 
-fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> bool {
+/// What became of one message sent to a chat (#540).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Telegram took it.
+    Sent,
+    /// It never reached Telegram (DNS, connect, 429 or 5xx after the
+    /// in-call retries): sending it again cannot post it twice.
+    NotDelivered,
+    /// Refused for good, no bot token, or unknown (a read timeout after the
+    /// request went out): sending it again could post it twice.
+    Unknown,
+}
+
+impl Delivery {
+    fn of(r: &std::result::Result<Option<i64>, String>) -> Self {
+        match r {
+            Ok(_) => Delivery::Sent,
+            Err(e) if e.starts_with(NOT_DELIVERED) => Delivery::NotDelivered,
+            Err(_) => Delivery::Unknown,
+        }
+    }
+}
+
+fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> Delivery {
     let Some(token) = bot_token(cfg) else {
-        return false;
+        return Delivery::Unknown;
     };
     let mut text = o.text;
     let interim = text.starts_with(INTERIM_PREFIX);
@@ -599,7 +613,15 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> bo
         if let (true, Some(key)) = (edited, o.task_key.as_deref()) {
             bind_task_message(shared, o.chat_id, mid, key);
         }
-        return edited;
+        if interim {
+            // A "thinking" message is up (edited): no turn waits for one.
+            clear_turn_routed(shared, o.chat_id);
+        }
+        return if edited {
+            Delivery::Sent
+        } else {
+            Delivery::Unknown
+        };
     }
     if let Some(html) = text.strip_prefix(HTML_MARK) {
         let body = sanitize_full(html, &[&token]);
@@ -621,15 +643,20 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> bo
         if let (Some(key), Ok(Some(id))) = (o.task_key.as_deref(), &mid) {
             bind_task_message(shared, o.chat_id, *id, key);
         }
-        return mid.is_ok();
+        return Delivery::of(&mid);
     }
-    if interim {
-        let first = answer_came_first(shared, o.chat_id);
-        clear_turn_routed(shared, o.chat_id);
-        if first {
+    // The turn this "thinking" message is for, when the hub routed one.
+    let turn = if interim {
+        routed_turn(shared, o.chat_id)
+    } else {
+        None
+    };
+    if let Some(t) = turn.as_deref() {
+        if answer_came_first(shared, o.chat_id, t) {
             // Its answer is already in the chat: no "thinking" under it.
+            clear_turn_routed(shared, o.chat_id);
             disarm_typing(o.chat_id);
-            return true;
+            return Delivery::Sent;
         }
     }
     let body = sanitize(&text, &[&token]);
@@ -653,9 +680,22 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> bo
             let _ = shared
                 .db
                 .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
+            clear_turn_routed(shared, o.chat_id);
+            // The answer may have landed while this was being sent: take
+            // the message down again.
+            if turn
+                .as_deref()
+                .is_some_and(|t| answer_came_first(shared, o.chat_id, t))
+            {
+                let _ = shared.db.meta_set(&interim_meta_key(o.chat_id), "");
+                disarm_typing(o.chat_id);
+                delete_message(cfg, &token, o.chat_id, id);
+            }
+        } else {
+            clear_turn_routed(shared, o.chat_id);
         }
     }
-    mid.is_ok()
+    Delivery::of(&mid)
 }
 
 /// The plain interim line, `⏳ <name> is thinking…`, with any agent name.
@@ -700,7 +740,7 @@ pub fn edit_hub_interim(
 /// #525, hub side: send a message a worker answered outside a chat update.
 pub fn send_from_hub(shared: &Shared, o: Outgoing) {
     let cfg = shared.config.read().unwrap().telegram.clone();
-    let _ = send_outgoing(shared, &cfg, o);
+    send_outgoing(shared, &cfg, o);
 }
 
 pub(super) fn interim_get(shared: &Shared, chat: i64) -> Option<(i64, i64, String)> {
@@ -801,6 +841,10 @@ impl Default for SendPolicy {
     }
 }
 
+/// Start of the error of a send that never reached Telegram after its
+/// retries ([`Delivery::NotDelivered`]).
+pub(crate) const NOT_DELIVERED: &str = "not delivered: ";
+
 #[derive(Debug)]
 pub(crate) enum SendOutcome {
     Sent,
@@ -890,7 +934,7 @@ pub(crate) fn retry_send(
                 let delay = after.unwrap_or(backoff);
                 if n >= policy.max_attempts || slept + delay > policy.max_total_sleep {
                     tracing::warn!("telegram send failed after {n} attempt(s): {m}");
-                    return Err(m);
+                    return Err(format!("{NOT_DELIVERED}{m}"));
                 }
                 tracing::warn!(
                     "telegram send attempt {n}/{} failed: {m}; retrying in {:?}",
