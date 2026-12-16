@@ -37,7 +37,8 @@ mod tests;
 
 pub use alerts::{
     emit_task_alert, flush_chat_alerts, hub_sends_alerts, hub_sends_replies, hub_takes_alerts,
-    leave_alert_to_hub, leave_chat_to_hub, leave_reply_to_hub, ChatAlert,
+    leave_alert_to_hub, leave_chat_to_hub, leave_reply_to_hub, leave_watch_to_hub,
+    requeue_worker_card, ChatAlert,
 };
 
 /// `hub_notes` kind of a task a chat `/drain <worker> --cancel` asked that
@@ -362,6 +363,11 @@ pub struct Beat {
     /// The worker's `/status` `host.slots` object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<Value>,
+    /// #513: this worker runs `[telegram.watch]` itself (on, with a chat to
+    /// tell). The hub's own watch then leaves this worker's incidents to it,
+    /// so one incident is never told twice. An older hub ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +408,29 @@ pub struct TaskEvent {
     /// One line for the owner: what happened and where the work is.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// #513: on the `fail` of a `failed` task, the outcome of its last run
+    /// (`failed`, `unavailable`, `limit`, …). The hub's watch reads the
+    /// likely cause from it and [`Self::error`]. Empty for everything else.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub outcome: String,
+    /// #513: on the `fail` of a `failed` task, the end of what it said (the
+    /// CLI's error first), at most [`MAX_ERROR_BYTES`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// Longest failure text a `fail` report carries (#513). An event carries a
+/// note (needs_attention) or an error (failed), never both.
+pub const MAX_ERROR_BYTES: usize = 200;
+
+/// The last [`MAX_ERROR_BYTES`] (at most) of `text`, cut on a char boundary.
+fn error_tail(text: &str) -> String {
+    let t = text.trim();
+    let mut start = t.len().saturating_sub(MAX_ERROR_BYTES);
+    while !t.is_char_boundary(start) {
+        start += 1;
+    }
+    t[start..].to_string()
 }
 
 /// The verdict a `finish` report carries for `key` (#362), see
@@ -505,6 +534,7 @@ fn held_events(shared: &Shared, cfg: &Config) -> Vec<TaskEvent> {
             verdict: String::new(),
             owner,
             note: crate::util::truncate_utf8(&note, MAX_NOTE_BYTES).to_string(),
+            ..TaskEvent::default()
         });
         if out.len() >= MAX_HELD_PER_REPORT {
             break;
@@ -887,6 +917,7 @@ pub fn diff(
                     verdict: String::new(),
                     owner: String::new(),
                     note: String::new(),
+                    ..TaskEvent::default()
                 });
             }
         }
@@ -990,6 +1021,18 @@ impl Reporter {
         for e in events.iter_mut().filter(|e| e.kind == "finish") {
             if let Ok(Some(t)) = shared.db.get_task(&e.task) {
                 e.verdict = finish_verdict(cfg, &t);
+            }
+        }
+        // #513: what a failed task said, so the hub's watch can tell a flake
+        // from a code failure without the worker running watch.
+        for e in events
+            .iter_mut()
+            .filter(|e| e.kind == "fail" && e.status == "failed")
+        {
+            if let Ok(Some(t)) = shared.db.get_task(&e.task) {
+                let (text, outcome) = crate::telegram::watch::failure_text(shared, &t);
+                e.error = error_tail(&text);
+                e.outcome = clip(outcome.as_deref().unwrap_or(""));
             }
         }
         self.queue.extend(events);
@@ -1205,6 +1248,8 @@ fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
         held: count("held"),
         intake_paused: shared.intake_paused.load(Ordering::Relaxed),
         slots: Some(slots),
+        watch: crate::telegram::watch::enabled(shared, cfg)
+            && crate::telegram::watch::target(shared, cfg).is_some(),
     }
 }
 
@@ -1624,23 +1669,25 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
             return refuse(500, "the hub could not store the report");
         }
     };
+    // #513: the hub's watch reads the report (cheap writes; it tells on the
+    // hub loop's next pass) and takes the cards it speaks for.
+    crate::hub_watch::note_report(shared, &cfg, worker, &report.heartbeat, &events, keyed);
+    let (watch_took, cards) =
+        crate::hub_watch::take_cards(shared, &cfg, worker, &report.alerts, keyed);
     // #447: task alert cards for this hub's chat bot, stored before the
     // answer like the needs_attention above, then handed to the bot.
     let takes_alerts = alerts::hub_takes_alerts(shared, &cfg);
-    let (alerts_stored, alerts_refused) = match alerts::take_alerts(
-        takes_alerts,
-        &cfg,
-        &shared.db,
-        worker,
-        &report.alerts,
-        keyed,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(worker = %worker.name, "hub: task alert outbox not stored: {e:#}");
-            return refuse(500, "the hub could not store the report");
-        }
-    };
+    let (alerts_stored, alerts_refused) =
+        match alerts::take_alerts(takes_alerts, &cfg, &shared.db, worker, &cards, keyed) {
+            Ok((mut stored, refused)) => {
+                stored.extend(watch_took);
+                (stored, refused)
+            }
+            Err(e) => {
+                tracing::warn!(worker = %worker.name, "hub: task alert outbox not stored: {e:#}");
+                return refuse(500, "the hub could not store the report");
+            }
+        };
     // #510: worker-reported macOS human prompts and daily CLI login health.
     // Stored in the hub's state db before answering; flushed by hub::run_loop.
     let pa_alerts = match crate::prompt_alert::take_report(
