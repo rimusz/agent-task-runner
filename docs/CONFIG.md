@@ -981,7 +981,8 @@ need no watch config: a worker's `fail` report of a `failed` or
 error) and its alert cards for `failed`, `needs_attention` and a limit
 fallback (the incident takes the card's place); a worker task `running` or
 `queued` past `stuck_after` (from the worker's `/status` rows, else from the
-time of its `start` / `queue` report); a worker task's pull request (`pr_url`
+time of its `start` / `queue` report, counted only in a report with the hub's
+key); a worker task's pull request (`pr_url`
 in `/status`) that is ready to merge. Incidents are keyed `<worker>/<task>`,
 told once, held during `quiet_hours`, and plain cards (the hub runs no
 assistant turn). Their Retry / Switch provider / Cancel / Show log buttons go
@@ -989,8 +990,10 @@ to the worker that ran the task. `retry_flake` sends `/retry <task>` to that
 worker over `POST /worker/chat` (the key of chat `/retry`, `[hub]
 command_token_file`) and taps its Confirm, once per task (counted only when
 the worker answers `retried <task>`), and only for a failure from a report that
-carried the hub's key (`[hub_report] command_token_file` on the worker); a
-second flake of the same task is reported, not retried. A worker that runs
+carried the hub's key (`[hub_report] command_token_file` on the worker),
+never for a proof/test lane; while the worker still holds the failed run it
+waits up to 15 minutes and tries again. A second flake of the same task is
+reported, not retried. A worker that runs
 watch itself says so in its heartbeat (counted only in a report with the hub's
 key) and the hub leaves its incidents to it, so one incident is told once.
 With watch off on the hub nothing changes. See
@@ -2602,7 +2605,7 @@ pr_watch_quiet_after = "120m" # quiet threshold for one owner ping on open label
 pr_watch_max_tries = 2        # max automatic same-branch fix tries per PR before sending back to the repo owner
 ```
 
-**Per-PR watch** (`[hub] pr_watch`, off by default; `[[repo]] pr_watch` opts individual repos in or out): plain-code hub check with no LLM turn. On `pr_watch_interval`, the hub checks open pull requests on opted-in repos (one GraphQL call per PR, honouring per-owner GitHub tokens and backing off on rate limits). On a merge conflict or red required check, it queues one same-branch coding task via `POST /worker/task` (using `[hub] command_token_file` / `[hub_report] command_token_file`, or in process for `local = true`), deduped by `(repo, PR, head SHA, failure kind)` and capped at `pr_watch_max_tries` (default `2`) per PR; after the cap it sends the PR back to `[[repo]] owner` through the `[notify.tincan]` sent-back outbox. Open hub cycles are skipped, unresolved review threads are reported without auto-fixing, and open labelled PRs or active labelled issues quiet for `pr_watch_quiet_after` receive one owner ping per quiet period. Rules: [HUB.md](HUB.md#per-pr-watch).
+**Per-PR watch** (`[hub] pr_watch`, off by default; `[[repo]] pr_watch` opts individual repos in or out): plain-code hub check with no LLM turn. On `pr_watch_interval`, the hub checks open pull requests on opted-in repos (one GraphQL call per PR, honouring per-owner GitHub tokens and backing off on rate limits). On a merge conflict or red required check, it queues one same-branch coding task via `POST /worker/task` (using `[hub] command_token_file` / `[hub_report] command_token_file`, or in process for `local = true`), deduped by `(repo, PR, head SHA, failure kind)` and capped at `pr_watch_max_tries` (default `2`) per PR; after the cap it sends the PR back to `[[repo]] owner` (a try that finished without moving the PR head tells that owner once for the head) through the `[notify.tincan]` sent-back outbox. Open hub cycles are skipped, unresolved review threads are reported without auto-fixing, and open labelled PRs or active labelled issues quiet for `pr_watch_quiet_after` receive one owner ping per quiet period. Rules: [HUB.md](HUB.md#per-pr-watch).
 
 `command_token_file` (on the hub, and under `[hub_report]` on the worker that
 runs the chat bot) lets `/drain`, `/undrain`, `/hosts` (`/hub`,

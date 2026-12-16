@@ -434,23 +434,41 @@ pub fn reassign_text(shared: &Shared, repo: &str, issue: i64) -> String {
 }
 
 /// `/hub reset`: drop the hub's rows for the issue (labels stay) and any
-/// stored per-PR watch record (including an in-flight fix lock).
+/// stored per-PR watch record. A PR-watch fix task still in flight keeps
+/// its lock, so no second fix starts on the branch while it runs.
 pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> String {
+    use crate::hub::pr_watch::WatchReset;
     match shared.db.hub_reset_issue(repo, issue) {
         Ok(n) => {
-            let had_watch = crate::hub::pr_watch::load_record(&shared.db, repo, issue).is_some();
-            if had_watch {
-                crate::hub::pr_watch::delete_record(&shared.db, repo, issue);
-            }
+            let watch = match crate::hub::pr_watch::reset_record(&shared.db, repo, issue) {
+                Ok(w) => w,
+                Err(e) => {
+                    if n > 0 {
+                        let _ = shared
+                            .db
+                            .hub_record_event(repo, issue, "", "cycle_reset", source);
+                    }
+                    return format!(
+                        "{repo}#{issue}: dropped {n} hub row(s); PR-watch record not cleared: {e:#}"
+                    );
+                }
+            };
+            let had_watch = watch != WatchReset::None;
             if n > 0 || had_watch {
                 let _ = shared
                     .db
                     .hub_record_event(repo, issue, "", "cycle_reset", source);
             }
+            let cleared = match &watch {
+                WatchReset::KeptLock(key) => format!(
+                    "cleared PR-watch record; kept the lock on fix {key} until the worker says it finished"
+                ),
+                _ => "cleared PR-watch record".to_string(),
+            };
             if n == 0 && had_watch {
-                format!("{repo}#{issue}: cleared PR-watch record")
+                format!("{repo}#{issue}: {cleared}")
             } else if had_watch {
-                format!("{repo}#{issue}: dropped {n} hub row(s) and cleared PR-watch record")
+                format!("{repo}#{issue}: dropped {n} hub row(s) and {cleared}")
             } else {
                 format!("{repo}#{issue}: dropped {n} hub row(s)")
             }

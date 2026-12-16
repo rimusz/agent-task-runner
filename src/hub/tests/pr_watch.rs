@@ -440,7 +440,9 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
     );
 
     // Mark task finished on worker status and poll same head again -> still
-    // only one task (deduped on head SHA, not merely held by the lock).
+    // only one task (deduped on head SHA, not merely held by the lock). The
+    // try left the head where it was: no progress, so the owner is told once
+    // now instead of the PR waiting in silence (#535); the watch goes on.
     let key1 = req.key.clone().unwrap();
     status.status.lock().unwrap()["tasks"] = json!([{"key": key1, "status": "waiting"}]);
     run_tick(&cfg, &db, &gh, &status, &act);
@@ -452,8 +454,37 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
     let rec = pr_watch::load_record(&db, REPO, 12).unwrap();
     assert_eq!(rec.tries_used, 1);
     assert_eq!(rec.last_result, "conflict");
-    assert_eq!(rec.next_action, "already tried on this head");
+    assert!(
+        !rec.sent_back,
+        "a new head still gets the tries left: {rec:?}"
+    );
+    assert_eq!(rec.no_progress_head, "deadbeef1234");
+    assert_eq!(rec.no_progress_told, "deadbeef1234");
+    let notices = act.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].1, "app-owner");
+    assert!(notices[0].2.contains("tries=1/2"), "{}", notices[0].2);
+    assert!(notices[0].2.contains("head unchanged"), "{}", notices[0].2);
+    assert!(
+        notices[0]
+            .2
+            .starts_with("atr pr_watch example/app-repo#12: fix try made no progress"),
+        "{}",
+        notices[0].2
+    );
+    assert!(!notices[0].2.contains("sent back"), "{}", notices[0].2);
+    let rec = pr_watch::load_record(&db, REPO, 12).unwrap();
+    assert_eq!(rec.next_action, "told app-owner (no progress on this head)");
+    assert_eq!(
+        pr_watch::plain_next_action(&rec),
+        "Told app-owner (no progress on this head)"
+    );
     assert!(!pr_watch::has_active_fix(&db, REPO, 12));
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1);
+    assert_eq!(act.notices().len(), 1, "told once per head");
+    let rec = pr_watch::load_record(&db, REPO, 12).unwrap();
+    assert_eq!(rec.next_action, "already tried on this head (owner told)");
 }
 
 #[test]
@@ -1425,14 +1456,66 @@ local = true
     let cycles = crate::hub_command::cycles_text(&shared);
     assert!(cycles.contains("example/app-repo#88"), "{cycles}");
 
+    // #535: the reset starts the watch over but keeps the in-flight fix's
+    // lock, so the next tick cannot queue a second fix on the same branch.
     let out = crate::hub_command::reset_text(&shared, REPO, 88, "telegram");
     assert!(out.contains("cleared PR-watch record"), "{out}");
-    assert!(!pr_watch::has_active_fix(&shared.db, REPO, 88));
+    assert!(
+        out.contains("kept the lock on fix app-repo-pr-88-fix-1"),
+        "{out}"
+    );
+    assert!(pr_watch::has_active_fix(&shared.db, REPO, 88));
+    let rec = pr_watch::load_record(&shared.db, REPO, 88).unwrap();
+    assert_eq!(rec.tries_used, 0);
+    assert!(rec.seen_keys.is_empty());
+    assert!(!rec.sent_back);
+
+    // Without a fix in flight the record is gone.
+    pr_watch::save_record(
+        &shared.db,
+        &pr_watch::PrWatchRecord {
+            repo: REPO.into(),
+            number: 88,
+            item_kind: "pr".into(),
+            tries_used: 2,
+            sent_back: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let out = crate::hub_command::reset_text(&shared, REPO, 88, "telegram");
+    assert!(out.contains("cleared PR-watch record"), "{out}");
+    assert!(!out.contains("kept the lock"), "{out}");
     assert!(pr_watch::load_record(&shared.db, REPO, 88).is_none());
     assert_eq!(
         crate::hub_command::cycles_text(&shared),
         "no hub cycles recorded"
     );
+}
+
+#[test]
+fn reset_keeps_a_running_fix_lock_so_no_second_fix_is_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+    let mut pr = base_pr(61, "abc6161", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr);
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let key = act.queued()[0].1.key.clone().unwrap();
+    status.status.lock().unwrap()["tasks"] = json!([{"key": key, "status": "running"}]);
+
+    let out = crate::hub_cmd::reset(&cfg, &db, "example/app-repo#61", None, None).unwrap();
+    assert!(out.contains("kept the lock"), "{out}");
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1, "no second fix while the first runs");
+    let rec = pr_watch::load_record(&db, REPO, 61).unwrap();
+    assert_eq!(rec.active_task_key, key);
+    assert_eq!(rec.tries_used, 1, "the running try counts once after reset");
 }
 
 #[test]
@@ -1754,7 +1837,8 @@ fn timeout_or_transport_error_adopts_created_task_without_409_or_second_writer()
     assert_eq!(hub.intake_tick().unwrap(), 0);
 
     // Tick 3: worker finishes `app-repo-pr-98-fix-1` on same head -> lock clears,
-    // dedupe stops re-queueing, still no duplicate task or send-back.
+    // dedupe stops re-queueing, no duplicate task; the try made no progress,
+    // so the owner is told once (#535).
     status.status.lock().unwrap()["tasks"] =
         json!([{"key": "app-repo-pr-98-fix-1", "status": "waiting"}]);
     act.set_now("2026-12-15T12:10:00Z");
@@ -1762,9 +1846,9 @@ fn timeout_or_transport_error_adopts_created_task_without_409_or_second_writer()
     let rec3 = pr_watch::load_record(&db, REPO, 98).unwrap();
     assert!(!pr_watch::has_active_fix(&db, REPO, 98));
     assert_eq!(rec3.tries_used, 1);
-    assert_eq!(rec3.next_action, "already tried on this head");
+    assert!(!rec3.sent_back, "{rec3:?}");
     assert!(act.queued().is_empty());
-    assert!(act.notices().is_empty());
+    assert_eq!(act.notices().len(), 1);
 }
 
 #[test]
@@ -1846,4 +1930,38 @@ fn role_refusal_409_and_definite_errors_with_conflict_text_count_tries_and_send_
     assert!(!pr_watch::has_active_fix(&db, REPO, 105));
     assert!(r4.sent_back);
     assert_eq!(act.notices().len(), 2);
+}
+
+#[test]
+fn a_confirmed_try_gone_from_the_workers_list_on_the_same_head_tells_the_owner_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+    let mut pr = base_pr(62, "abc6262", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr.clone());
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1);
+    // The worker lists other tasks but no longer this one (it was purged).
+    status.status.lock().unwrap()["tasks"] = json!([{"key": "other-1", "status": "waiting"}]);
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec = pr_watch::load_record(&db, REPO, 62).unwrap();
+    assert!(!pr_watch::has_active_fix(&db, REPO, 62));
+    assert_eq!(rec.tries_used, 1);
+    assert_eq!(rec.no_progress_told, "abc6262");
+    assert!(!rec.sent_back);
+    assert_eq!(act.notices().len(), 1);
+    assert_eq!(act.queued().len(), 1, "the same head is never tried twice");
+
+    // A new head (anyone's push) still gets the try left under the cap.
+    pr.head_sha = "def6262".into();
+    gh.set_pr(REPO, pr);
+    act.set_now("2026-12-15T12:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 2);
+    assert_eq!(act.notices().len(), 1);
 }
