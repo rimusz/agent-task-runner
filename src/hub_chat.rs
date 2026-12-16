@@ -1413,13 +1413,12 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                 body: json!({"ok": true, "outgoing": []}),
             };
         }
-        if let Err(e) = shared.db.meta_set(meta, &now.to_string()) {
-            return err(503, &format!("cannot record the message id: {e:#}"));
-        }
     }
     let ran = crate::telegram::run_forwarded(shared, &req);
-    if let (Err(_), Some(meta)) = (&ran, &once) {
-        let _ = shared.db.meta_delete(meta);
+    // Recorded once it is taken: a stop in between can at worst take a
+    // repeat again, never lose the message.
+    if let (Ok(_), Some(meta)) = (&ran, &once) {
+        let _ = shared.db.meta_set(meta, &now().as_second().to_string());
     }
     match ran {
         Ok((outs, docs)) => {

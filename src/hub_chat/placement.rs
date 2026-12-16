@@ -1215,13 +1215,16 @@ fn move_turn(
                 } else {
                     bodies.clone()
                 };
-                turn.held.clear();
+                let kept = std::mem::take(&mut turn.held);
                 turn.stay = true;
                 for (i, body) in parts.iter().enumerate() {
                     match send(shared, old, &chat(body.clone())) {
                         Ok(_) => {}
+                        // Nothing went: the drop is asked again, and the
+                        // messages kept on the hub stay kept to go with it.
                         Err(e) if i == 0 && !ambiguous(&e) => {
                             tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; tried again: {e}");
+                            turn.held = kept;
                             turn.dropping = true;
                             turn.stay = false;
                             return;

@@ -1678,3 +1678,31 @@ fn an_older_worker_gets_the_parts_it_refused_on_the_next_pass() {
     assert_eq!(got.len(), 2, "{}", got.len());
     assert!(got[0].starts_with("part-a") && got[1].starts_with("part-b"));
 }
+
+/// #538 review: an older worker that refuses the whole hand-back keeps the
+/// messages the hub held; they go with the turn when the drop is asked
+/// again.
+#[test]
+fn an_older_worker_refusing_the_hand_back_keeps_the_held_messages() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    behind_proxy(
+        &m,
+        Proxy {
+            older: true,
+            refuse_chat: Some(1),
+            ..Proxy::default()
+        },
+        &["follow-up"],
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.dropping && t.held == ["follow-up"], "{t:?}");
+    seen(&m, "m1", busy_queued());
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.dropping && t.held.is_empty(), "{t:?}");
+    assert_eq!(bodies(&m.worker), ["first message\n\nfollow-up"]);
+}
