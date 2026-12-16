@@ -1039,6 +1039,17 @@ impl Shared {
             // moves, so the hub can tell a run of its own cycle from one that
             // began before the lane was handed over.
             val["run_started_at"] = json!(latest_by_key.get(&t.key).map(|r| r.started.as_str()));
+            // When that run ended, null while it is open (or never ran): the
+            // hub's watch does not time a task claimed again from a run that
+            // is over (#537).
+            val["run_ended_at"] = json!(latest_by_key
+                .get(&t.key)
+                .and_then(|r| r.ended.as_deref())
+                .filter(|e| !e.is_empty()));
+            let is_proof = crate::slots::is_proof_lane(&cfg, t);
+            // A proof/test lane, by its label or its key: the hub's watch
+            // never retries one automatically (#537).
+            val["proof"] = json!(is_proof);
             if matches!(t.status.as_str(), "waiting" | "done") {
                 if let Some(left) = undelivered.get(&t.key) {
                     val["undelivered"] = json!(left);
@@ -1047,7 +1058,6 @@ impl Shared {
                 // last `VERDICT:` line. Null when it wrote none; the hub
                 // passes a proof lane only on `PASS`. A code-lane task on an
                 // existing pull request (#512) also reports its verdict.
-                let is_proof = crate::slots::is_proof_lane(&cfg, t);
                 let is_pr_code = !is_proof
                     && crate::target_branch::get(&self.db, &t.key)
                         .is_some_and(|tb| tb.is_existing_pr());
@@ -4480,6 +4490,11 @@ owner = "app-bot"
         .unwrap();
         db.set_status("queued-1", "queued").unwrap();
 
+        // 7. A proof lane by its label only (#537): its key has no lane suffix.
+        db.upsert_task("label-proof", "/repo", None).unwrap();
+        db.set_task_labels("label-proof", "proof").unwrap();
+        db.set_status("label-proof", "failed").unwrap();
+
         let v = shared.status_json();
         let find_group = |bucket: &str, key: &str| {
             v["groups"][bucket]
@@ -4554,6 +4569,13 @@ owner = "app-bot"
         // Queued again after a run: that run's start, which the hub reads as
         // older than any lane handed over since.
         assert!(row("queued-1")["run_started_at"].is_string());
+        // #537: when that run ended, null while it is open or never ran.
+        assert_eq!(row("done-full")["run_ended_at"], "2026-12-03T09:15:30Z");
+        assert_eq!(row("queued-1")["run_ended_at"], "2026-12-03T07:01:00Z");
+        assert!(row("running-1")["run_ended_at"].is_null());
+        assert!(row("done-norun")["run_ended_at"].is_null());
+        assert_eq!(row("done-full")["proof"], false);
+        assert_eq!(row("label-proof")["proof"], true);
         std::mem::forget(dir);
     }
 }

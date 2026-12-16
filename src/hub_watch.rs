@@ -68,6 +68,10 @@ const AUTORETRY_KEEP_SECS: i64 = 30 * 86_400;
 /// An incident that waited longer than this (a hub that was stopped through
 /// quiet hours and a day) is old news.
 const PENDING_MAX_SECS: i64 = 86_400;
+/// How long an automatic retry waits for the worker's run to let go of the
+/// task (the worker answers `task <key> is running`) before the card says
+/// it was not done.
+const RETRY_WAIT_SECS: i64 = 15 * 60;
 /// Characters of a task's text on a card.
 const CARD_TAIL: usize = 400;
 
@@ -251,7 +255,10 @@ pub fn note_report(
         }
         let since_key = format!("{SINCE}{}/{task}", worker.name);
         match e.kind.as_str() {
-            "queue" | "start" => {
+            // The stuck clock moves only on a report with the hub's key: a
+            // forged one could otherwise raise a false stuck card or hold a
+            // real one back. Without the key the `/status` read is the clock.
+            "queue" | "start" if keyed => {
                 let s = Since {
                     worker: worker.name.clone(),
                     task: task.clone(),
@@ -267,11 +274,13 @@ pub fn note_report(
                     let _ = shared.db.meta_set(&since_key, &json);
                 }
             }
-            "finish" => {
+            "finish" if keyed => {
                 let _ = shared.db.meta_delete(&since_key);
             }
             "fail" => {
-                let _ = shared.db.meta_delete(&since_key);
+                if keyed {
+                    let _ = shared.db.meta_delete(&since_key);
+                }
                 let kind = match e.status.as_str() {
                     "failed" => Kind::Failed,
                     "needs_attention" => Kind::NeedsAttention,
@@ -603,7 +612,16 @@ fn raise(
                 tracing::info!(worker = %p.worker, task = %p.task, "hub watch: retried an infrastructure flake on the worker");
                 return Outcome::AutoRetried;
             }
-            Err(why) => {
+            // The failure is reported from inside its run, which can still
+            // hold the task's in-flight slot (the worker refuses a retry
+            // then): the incident waits for a later pass, as the local
+            // watch's `RetryPending` does, for at most `RETRY_WAIT_SECS`.
+            Err(NotRetried::Busy(why)) if age(&p.got).is_some_and(|a| a < RETRY_WAIT_SECS) => {
+                tracing::info!(worker = %p.worker, task = %p.task, "hub watch: automatic retry waits for the run to let go: {why}");
+                pend(shared, p.clone());
+                return Outcome::RetryPending;
+            }
+            Err(NotRetried::Busy(why) | NotRetried::No(why)) => {
                 tracing::warn!(worker = %p.worker, task = %p.task, "hub watch: automatic retry not done: {why}");
                 not_retried = Some(why);
             }
@@ -672,6 +690,22 @@ fn auto_retry_allowed(p: &Pending, row: Option<&Value>) -> bool {
         && watched_row(row)
         && !s(row, "source").starts_with("github")
         && !crate::hub::is_proof_key(&p.task)
+        // The worker's word (`proof` on `/status`): a proof lane by its
+        // label whose key has no lane suffix.
+        && row.get("proof").and_then(Value::as_bool) != Some(true)
+}
+
+/// Why [`retry_on_worker`] did not retry: `Busy` while the worker says the
+/// task is still running (its run holds the in-flight slot), else `No`.
+enum NotRetried {
+    Busy(String),
+    No(String),
+}
+
+impl From<String> for NotRetried {
+    fn from(why: String) -> Self {
+        NotRetried::No(why)
+    }
 }
 
 /// `/retry <task>` on the worker that ran it, through `POST /worker/chat`
@@ -682,7 +716,7 @@ fn retry_on_worker(
     target: &Target,
     worker: &str,
     task: &str,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), NotRetried> {
     let w = crate::hub_config::find_worker(&cfg.workers, worker)
         .ok()
         .filter(|w| w.enabled && !w.local)
@@ -715,25 +749,36 @@ fn retry_on_worker(
         )
     };
     let Some(yes) = yes else {
-        return Err(format!("worker {worker} answered: {}", said(&asked)));
+        return Err(format!("worker {worker} answered: {}", said(&asked)).into());
     };
     let done = crate::hub_chat::command(shared, &w, target, K::Callback, &yes)?;
     if done
         .iter()
         .any(|o| o.text.contains(&format!("retried {task}")))
     {
-        Ok(())
+        return Ok(());
+    }
+    let why = format!("worker {worker} answered: {}", said(&done));
+    // `Shared::retry` refuses a task whose run still holds its slot.
+    if done
+        .iter()
+        .any(|o| o.text.contains(&format!("task {task} is running")))
+    {
+        Err(NotRetried::Busy(why))
     } else {
-        Err(format!("worker {worker} answered: {}", said(&done)))
+        Err(NotRetried::No(why))
     }
 }
 
 /// Retry · Switch provider · Cancel · Show log, kept on the hub for
 /// `worker` so a tap is sent to it (the worker's own task card actions).
 fn markup(shared: &Shared, worker: &str, task: &str, with_retry: bool) -> Option<Value> {
+    // No 64-byte limit here: [`crate::hub_chat::keep_markup`] puts a short
+    // `hw:<id>` on the message and keeps the full data on the hub, so a long
+    // key still gets its buttons.
     let b = |text: &str, prefix: &str| {
         let d = format!("{prefix}:{task}");
-        (d.len() <= 64 && !task.starts_with('#')).then(|| json!({"text": text, "callback_data": d}))
+        (!task.starts_with('#')).then(|| json!({"text": text, "callback_data": d}))
     };
     let mut row = Vec::new();
     if with_retry {
@@ -834,8 +879,16 @@ fn stuck_check(
             // `run_started_at` is the latest run's start, also after that
             // run ended: a task claimed again is `running` before its new run
             // opens, and its newer `start` report is the better time then.
+            // A run the row says has ended (`run_ended_at`) never counts, as
+            // in the local watch: the claim is timed from its report or the
+            // row's last change.
+            let open_run = if s(row, "run_ended_at").is_empty() {
+                crate::rfc3339::parse(s(row, "run_started_at"))
+            } else {
+                None
+            };
             let since = if status == "running" {
-                match (crate::rfc3339::parse(s(row, "run_started_at")), reported) {
+                match (open_run, reported) {
                     (Some(run), Some(rep)) => Some(run.max(rep)),
                     (run, rep) => run.or(rep),
                 }

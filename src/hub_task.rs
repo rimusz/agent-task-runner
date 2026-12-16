@@ -114,13 +114,25 @@ pub fn submit_to_worker(
     }
     let url = format!("{base}{ROUTE}");
     let body = serde_json::to_vec(req).context("encode worker task request")?;
+    // No redirects: the command key goes to the worker's own URL only, as on
+    // the hub's other keyed POSTs (#535).
     let resp = crate::hub_chat::worker_agent(TIMEOUT)
+        .redirects(0)
         .build()
         .post(&url)
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
         .send_bytes(&body);
     match resp {
+        // A redirect is a definite refusal, not an unclear outcome: the
+        // request never reached a worker that could create the task.
+        Ok(r) if (300..400).contains(&r.status()) => {
+            bail!(
+                "worker {} rejected task ({}): redirect not followed",
+                worker.name,
+                r.status()
+            )
+        }
         Ok(r) => {
             let v: Value = r.into_json().context("decode worker task reply")?;
             let task_key = v
@@ -384,5 +396,74 @@ github = "example/app-repo"
         .unwrap();
         assert_eq!(status, 403);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hub_submit_does_not_follow_a_redirect_with_the_key() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("hub.key");
+        std::fs::write(&key_file, "correct-key\n").unwrap();
+        // Where a redirect would lead: it must never see the key.
+        let reached = Arc::new(AtomicBool::new(false));
+        let hit = reached.clone();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_url = format!("http://{}", other.local_addr().unwrap());
+        let other_srv = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let hit = hit.clone();
+                async move {
+                    hit.store(true, Ordering::SeqCst);
+                    axum::Json(json!({"key": "stolen"}))
+                }
+            });
+            let _ = axum::serve(other, app).await;
+        });
+        // The worker's URL answers with a redirect to the other host.
+        let to = format!("{other_url}{ROUTE}");
+        let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_url = format!("http://{}", redirector.local_addr().unwrap());
+        let red_srv = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let to = to.clone();
+                async move { axum::response::Redirect::temporary(&to) }
+            });
+            let _ = axum::serve(redirector, app).await;
+        });
+        let cfg = crate::config::parse_config_toml(&format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+[host]
+enabled = false
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[hub]
+enabled = true
+command_token_file = "{k}"
+[[worker]]
+name = "host-b"
+status_url = "{worker_url}/status"
+"#,
+            d = dir.path().display(),
+            k = key_file.display(),
+        ))
+        .unwrap();
+        let shared = Shared::from_config(dir.path().join("hub.toml"), cfg.clone()).unwrap();
+        let req: WorkerTaskRequest = serde_json::from_slice(&sample_body()).unwrap();
+        let err = tokio::task::spawn_blocking(move || {
+            submit_to_worker(&shared, &cfg, &cfg.workers[0], &req).unwrap_err()
+        })
+        .await
+        .unwrap();
+        let msg = format!("{err:#}");
+        // A definite refusal (`rejected task (NNN)`), never an unclear one.
+        assert!(msg.contains("rejected task (307)"), "{msg}");
+        assert!(!reached.load(Ordering::SeqCst), "the redirect was followed");
+        red_srv.abort();
+        other_srv.abort();
     }
 }

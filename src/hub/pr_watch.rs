@@ -234,6 +234,11 @@ pub struct PrWatchRecord {
     pub active_dkey: String,
     #[serde(default)]
     pub active_unknown_ticks: u32,
+    /// The head SHA a fix try finished on without moving it: that try made
+    /// no progress, and the same head is never tried twice, so the PR goes
+    /// back to its owner instead of waiting for a new head (#535).
+    #[serde(default)]
+    pub no_progress_head: String,
     #[serde(default)]
     pub sent_back: bool,
     #[serde(default)]
@@ -275,6 +280,48 @@ pub fn save_record(db: &Db, rec: &PrWatchRecord) -> Result<()> {
 
 pub fn delete_record(db: &Db, repo: &str, number: i64) {
     let _ = db.meta_delete(&item_meta_key(repo, number));
+}
+
+/// What [`reset_record`] did with a PR's watch record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchReset {
+    /// There was no record.
+    None,
+    /// The record is gone.
+    Cleared,
+    /// The record was cleared except the lock on this in-flight fix task.
+    KeptLock(String),
+}
+
+/// `atr hub reset` / `/hub reset`: start the PR's watch over (tries, dedupe
+/// keys, send-back). A fix task still in flight keeps its lock (#535): the
+/// next tick releases it the usual way (the worker says it finished, or its
+/// status stays unknown), so a reset never lets a second fix onto the same
+/// branch while the first one runs.
+pub fn reset_record(db: &Db, repo: &str, number: i64) -> WatchReset {
+    let Some(rec) = load_record(db, repo, number) else {
+        return WatchReset::None;
+    };
+    if rec.active_task_key.is_empty() {
+        delete_record(db, repo, number);
+        return WatchReset::Cleared;
+    }
+    let key = rec.active_task_key.clone();
+    let kept = PrWatchRecord {
+        next_action: format!("fix running ({key})"),
+        repo: rec.repo,
+        number: rec.number,
+        item_kind: rec.item_kind,
+        active_task_key: rec.active_task_key,
+        active_worker: rec.active_worker,
+        active_head_sha: rec.active_head_sha,
+        active_dkey: rec.active_dkey,
+        active_unknown_ticks: rec.active_unknown_ticks,
+        ..PrWatchRecord::default()
+    };
+    // A failed write leaves the old record, lock included.
+    let _ = save_record(db, &kept);
+    WatchReset::KeptLock(key)
 }
 
 /// Load all persisted PR watch records, sorted by `(repo, number)`.
@@ -1395,6 +1442,13 @@ impl Hub<'_> {
                         rec.tries_used = rec.tries_used.saturating_add(1);
                         rec.seen_keys.push(rec.active_dkey.clone());
                     }
+                    // A branch fix pushes before its task rests: a head that
+                    // did not move means the try made no progress.
+                    if !rec.active_head_sha.is_empty()
+                        && rec.active_head_sha.eq_ignore_ascii_case(&pr.head_sha)
+                    {
+                        rec.no_progress_head = pr.head_sha.clone();
+                    }
                     rec.active_task_key.clear();
                     rec.active_worker.clear();
                     rec.active_head_sha.clear();
@@ -1404,6 +1458,13 @@ impl Hub<'_> {
                 TaskFlight::Missing => {
                     if !rec.active_dkey.is_empty() && !rec.seen_keys.contains(&rec.active_dkey) {
                         rec.tries_used = rec.tries_used.saturating_add(1);
+                    } else if !rec.active_dkey.is_empty()
+                        && !rec.active_head_sha.is_empty()
+                        && rec.active_head_sha.eq_ignore_ascii_case(&pr.head_sha)
+                    {
+                        // A confirmed try that is gone from the worker's
+                        // list left the head as it was: no progress either.
+                        rec.no_progress_head = pr.head_sha.clone();
                     }
                     rec.active_task_key.clear();
                     rec.active_worker.clear();
@@ -1448,7 +1509,21 @@ impl Hub<'_> {
                 acted_now = true;
             } else {
                 let dkey = dedupe_key(slug, pr.number, &pr.head_sha, kind);
-                if rec.seen_keys.contains(&dkey) {
+                let no_progress = !rec.no_progress_head.is_empty()
+                    && rec.no_progress_head.eq_ignore_ascii_case(&pr.head_sha);
+                if rec.seen_keys.contains(&dkey) && no_progress {
+                    // The try on this head finished and left it as it was:
+                    // it is never tried again, so waiting for a new head
+                    // would leave the PR stuck short of the try cap.
+                    tracing::info!(
+                        repo = %slug,
+                        pr = pr.number,
+                        tries = rec.tries_used,
+                        "hub pr_watch: fix try made no progress; sending the PR back"
+                    );
+                    self.send_pr_back(&mut rec, max_tries);
+                    acted_now = true;
+                } else if rec.seen_keys.contains(&dkey) {
                     rec.next_action = "already tried on this head".into();
                 } else if pr.head_branch.trim().is_empty()
                     || pr
@@ -1676,10 +1751,10 @@ impl Hub<'_> {
             tracing::warn!(
                 repo = %rec.repo,
                 pr = rec.number,
-                "hub pr_watch: try cap reached, but no [[repo]] owner or notify_agent is configured"
+                "hub pr_watch: PR is sent back, but no [[repo]] owner or notify_agent is configured"
             );
             rec.sent_back = true;
-            rec.next_action = "stopped (try cap reached; no owner configured)".into();
+            rec.next_action = "stopped (no owner configured)".into();
             return;
         };
         let msg = format_sent_back(rec, max_tries, &owner);
@@ -2155,7 +2230,7 @@ pub fn plain_next_action(rec: &PrWatchRecord) -> String {
         return "Cycle in progress".into();
     }
     if raw.starts_with("stopped") {
-        return "Stopped (try cap reached)".into();
+        return "Stopped (no owner to send back to)".into();
     }
     if raw.starts_with("queue failed") {
         return "Could not queue fix".into();
