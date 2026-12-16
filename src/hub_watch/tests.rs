@@ -854,6 +854,8 @@ fn retry_flake_waits_while_the_workers_run_holds_the_task() {
         "kept for the next pass"
     );
     assert!(meta(&h.shared, &format!("{AUTORETRY}w1/app-47")).is_none());
+    h.tick();
+    assert!(sent().is_empty(), "still waiting");
     // The run lets go: the next pass retries it.
     h.worker.inflight.lock().unwrap().remove("app-47");
     h.tick();
@@ -884,4 +886,48 @@ fn a_long_task_key_keeps_its_card_buttons() {
     let (w, data) = crate::hub_chat::kept_callback(&h.shared.db, &b[0]).unwrap();
     assert_eq!(w, "w1");
     assert_eq!(data, format!("rt:{key}"));
+}
+
+#[test]
+fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
+    let _g = lock();
+    let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
+    let flake = "curl: (6) Could not resolve host: github.com";
+    worker_failed(&h.worker, "app-48");
+    let run = h.worker.db.list_runs(Some("app-48")).unwrap()[0].id;
+    h.worker.inflight.lock().unwrap().insert(
+        "app-48".into(),
+        crate::app::InFlight {
+            provider: "claude".into(),
+            pid: 0,
+            run_id: run,
+            kill: Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    h.status(json!([{"key": "app-48", "status": "failed", "source": "cli"}]));
+    h.report(report(vec![fail("app-48", flake)], vec![], false));
+    h.tick();
+    assert!(sent().is_empty(), "waits for the slot");
+    // The incident has waited past the bound: the plain card with the reason.
+    let key = format!("{PENDING}w1/app-48|failed");
+    let mut p: Pending = serde_json::from_str(&meta(&h.shared, &key).unwrap()).unwrap();
+    p.got = ago(RETRY_WAIT_SECS + 60);
+    h.shared
+        .db
+        .meta_set(&key, &serde_json::to_string(&p).unwrap())
+        .unwrap();
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("w1/app-48 failed"), "{}", got[0].1);
+    assert!(
+        got[0].1.contains("Automatic retry not done"),
+        "{}",
+        got[0].1
+    );
+    assert!(got[0].1.contains("is running"), "{}", got[0].1);
+    assert!(meta(&h.shared, &key).is_none());
+    assert_eq!(worker_status(&h.worker, "app-48"), "failed");
+    h.worker.inflight.lock().unwrap().remove("app-48");
 }

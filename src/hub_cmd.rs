@@ -347,7 +347,7 @@ pub fn reset(
     use crate::hub::pr_watch::WatchReset;
     let (repo, issue) = parse_target(cfg, db, target, issue_arg)?;
     let n = db.hub_reset_issue(&repo, issue)?;
-    let watch = crate::hub::pr_watch::reset_record(db, &repo, issue);
+    let watch = crate::hub::pr_watch::reset_record(db, &repo, issue)?;
     let had_watch = watch != WatchReset::None;
     if n == 0 && !had_watch {
         return Ok(format!("{repo}#{issue}: no hub cycle found\n"));

@@ -446,7 +446,19 @@ pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> Stri
     use crate::hub::pr_watch::WatchReset;
     match shared.db.hub_reset_issue(repo, issue) {
         Ok(n) => {
-            let watch = crate::hub::pr_watch::reset_record(&shared.db, repo, issue);
+            let watch = match crate::hub::pr_watch::reset_record(&shared.db, repo, issue) {
+                Ok(w) => w,
+                Err(e) => {
+                    if n > 0 {
+                        let _ = shared
+                            .db
+                            .hub_record_event(repo, issue, "", "cycle_reset", source);
+                    }
+                    return format!(
+                        "{repo}#{issue}: dropped {n} hub row(s); PR-watch record not cleared: {e:#}"
+                    );
+                }
+            };
             let had_watch = watch != WatchReset::None;
             if n > 0 || had_watch {
                 let _ = shared

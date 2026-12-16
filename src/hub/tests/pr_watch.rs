@@ -1917,3 +1917,37 @@ fn role_refusal_409_and_definite_errors_with_conflict_text_count_tries_and_send_
     assert!(r4.sent_back);
     assert_eq!(act.notices().len(), 2);
 }
+
+#[test]
+fn a_confirmed_try_gone_from_the_workers_list_on_the_same_head_tells_the_owner_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = pr_watch_cfg(dir.path(), "pr_watch = true", "", "pr_watch = false");
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    let gh = MockPrGh::default();
+    let status = MockPrStatus::default();
+    let act = MockPrActions::at("2026-12-15T12:00:00Z");
+    let mut pr = base_pr(62, "abc6262", "2026-12-15T11:55:00Z");
+    pr.mergeable = "CONFLICTING".into();
+    gh.set_pr(REPO, pr.clone());
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 1);
+    // The worker lists other tasks but no longer this one (it was purged).
+    status.status.lock().unwrap()["tasks"] = json!([{"key": "other-1", "status": "waiting"}]);
+    act.set_now("2026-12-15T12:05:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    let rec = pr_watch::load_record(&db, REPO, 62).unwrap();
+    assert!(!pr_watch::has_active_fix(&db, REPO, 62));
+    assert_eq!(rec.tries_used, 1);
+    assert_eq!(rec.no_progress_told, "abc6262");
+    assert!(!rec.sent_back);
+    assert_eq!(act.notices().len(), 1);
+    assert_eq!(act.queued().len(), 1, "the same head is never tried twice");
+
+    // A new head (anyone's push) still gets the try left under the cap.
+    pr.head_sha = "def6262".into();
+    gh.set_pr(REPO, pr);
+    act.set_now("2026-12-15T12:10:00Z");
+    run_tick(&cfg, &db, &gh, &status, &act);
+    assert_eq!(act.queued().len(), 2);
+    assert_eq!(act.notices().len(), 1);
+}

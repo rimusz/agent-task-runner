@@ -301,13 +301,13 @@ pub enum WatchReset {
 /// next tick releases it the usual way (the worker says it finished, or its
 /// status stays unknown), so a reset never lets a second fix onto the same
 /// branch while the first one runs.
-pub fn reset_record(db: &Db, repo: &str, number: i64) -> WatchReset {
+pub fn reset_record(db: &Db, repo: &str, number: i64) -> Result<WatchReset> {
     let Some(rec) = load_record(db, repo, number) else {
-        return WatchReset::None;
+        return Ok(WatchReset::None);
     };
     if rec.active_task_key.is_empty() {
-        delete_record(db, repo, number);
-        return WatchReset::Cleared;
+        db.meta_delete(&item_meta_key(repo, number))?;
+        return Ok(WatchReset::Cleared);
     }
     let key = rec.active_task_key.clone();
     let kept = PrWatchRecord {
@@ -322,9 +322,9 @@ pub fn reset_record(db: &Db, repo: &str, number: i64) -> WatchReset {
         active_unknown_ticks: rec.active_unknown_ticks,
         ..PrWatchRecord::default()
     };
-    // A failed write leaves the old record, lock included.
-    let _ = save_record(db, &kept);
-    WatchReset::KeptLock(key)
+    // A failed write leaves the old record as it was and says so.
+    save_record(db, &kept)?;
+    Ok(WatchReset::KeptLock(key))
 }
 
 /// Load all persisted PR watch records, sorted by `(repo, number)`.
