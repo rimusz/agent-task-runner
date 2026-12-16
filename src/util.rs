@@ -932,10 +932,13 @@ mod tests {
         let (base, accepted) = super::keepalive_server_for_test();
         let t = std::time::Duration::from_secs(7);
         for _ in 0..3 {
+            // A connection goes back to the pool once its body is read, as
+            // every caller does.
             let r = super::ureq_agent(t)
                 .post(&format!("{base}/x"))
-                .send_string("{}");
-            assert!(r.is_ok(), "{r:?}");
+                .send_string("{}")
+                .unwrap();
+            assert_eq!(r.into_string().unwrap(), r#"{"ok":true}"#);
         }
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
