@@ -490,3 +490,28 @@ fn a_private_chat_topic_keeps_its_own_session_and_gets_its_answer() {
     assert_eq!(crate::telegram::parse_tg_target("tg:42/tx"), None);
     assert_eq!(crate::telegram::tg_target(42, Some(7)), "tg:42/t7");
 }
+
+/// #513: a worker's watch card rides to the hub with the incident it is
+/// about, so a hub that runs watch too can keep to one message.
+#[test]
+fn a_watch_card_rides_to_the_hub_with_its_incident() {
+    let m = assistant_mesh();
+    report_once(&m);
+    let wcfg = m.worker.config.read().unwrap().clone();
+    assert!(crate::hub_report::leave_watch_to_hub(
+        &m.worker,
+        &wcfg,
+        "tg:42",
+        "⚠️ app-9 failed (provider claude).",
+        None,
+        "app-9|failed",
+    ));
+    report_once(&m);
+    let outbox = m.hub.db.meta_with_prefix("chat_outbox:").unwrap();
+    assert!(
+        outbox
+            .iter()
+            .any(|(_, v)| v.contains("\"incident\":\"app-9|failed\"")),
+        "{outbox:?}"
+    );
+}

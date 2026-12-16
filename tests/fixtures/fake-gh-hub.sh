@@ -46,7 +46,8 @@
 # -f description=…` stores a commit status, and `api
 # repos/<owner>/<repo>/commits/<sha>/statuses` lists them newest first, as
 # GitHub does (#356). A pull request (`head` above) is listed by `pr list`
-# with its `headRefOid` and answers `pr view`; `issue list` leaves it out.
+# with its `headRefOid` and answers `pr view` (by number with `--repo`, or by
+# URL), whose `statusCheckRollup` is its `checks`; `issue list` leaves it out.
 # Every other `api` path (comments, files) answers `[]`.
 #
 # `label list` answers the repo's LABELS file like `gh label list --json name`
@@ -202,14 +203,15 @@ check_rate_limit() {
 }
 
 pr_json() {
-  local dir="$1" n="$2" repo="${3:-}" title="pr $2" branch base updated draft
+  local dir="$1" n="$2" repo="${3:-}" rollup="${4:-}" title="pr $2" branch base updated draft extra=
   if [[ -f "$dir/$n.title" ]]; then title=$(cat "$dir/$n.title"); fi
   branch=$(file_or "$dir/$n.branch" "pr-$n")
   base=$(file_or "$dir/$n.base" "main")
   updated=$(file_or "$dir/$n.updated_at" "2026-01-01T00:00:00Z")
   draft=$(file_or "$dir/$n.draft" "false")
-  printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","headRefOid":"%s","headRefName":"%s","baseRefName":"%s","updatedAt":"%s","isDraft":%s,"url":"https://github.com/%s/pull/%s","labels":%s}' \
-    "$n" "$title" "$(state_of "$dir" "$n")" "$(cat "$dir/$n.head")" "$branch" "$base" "$updated" "$draft" "$repo" "$n" "$(labels_json "$dir/$n.labels")"
+  if [[ -n "$rollup" ]]; then extra=",\"statusCheckRollup\":$rollup"; fi
+  printf '{"number":%s,"title":"%s","body":"dummy task","state":"%s","headRefOid":"%s","headRefName":"%s","baseRefName":"%s","updatedAt":"%s","isDraft":%s,"url":"https://github.com/%s/pull/%s","labels":%s%s}' \
+    "$n" "$title" "$(state_of "$dir" "$n")" "$(cat "$dir/$n.head")" "$branch" "$base" "$updated" "$draft" "$repo" "$n" "$(labels_json "$dir/$n.labels")" "$extra"
 }
 
 if [[ "$cmd" == "pr" && ( "$sub" == "list" || "$sub" == "view" ) ]]; then
@@ -217,11 +219,20 @@ if [[ "$cmd" == "pr" && ( "$sub" == "list" || "$sub" == "view" ) ]]; then
   repo=$(flag --repo "$@")
   dir=$(repo_dir "$repo")
   if [[ "$sub" == "view" ]]; then
-    if [[ ! -f "$dir/$3.head" ]]; then
-      echo "fake-gh-hub: no pull request $3" >&2
+    n="$3"
+    # `pr view https://github.com/<owner>/<repo>/pull/<N>` (watch's ready
+    # check) names the repo in the URL.
+    if [[ "$n" =~ ^https://github\.com/([^/]+/[^/]+)/pull/([0-9]+)$ ]]; then
+      repo="${BASH_REMATCH[1]}"
+      n="${BASH_REMATCH[2]}"
+      dir=$(repo_dir "$repo")
+    fi
+    if [[ ! -f "$dir/$n.head" ]]; then
+      echo "fake-gh-hub: no pull request $n" >&2
       exit 1
     fi
-    pr_json "$dir" "$3" "$repo"
+    # `statusCheckRollup` is the `checks` pr-meta (GraphQL check nodes).
+    pr_json "$dir" "$n" "$repo" "$(file_or "$dir/$n.checks" "[]")"
     echo
     exit 0
   fi

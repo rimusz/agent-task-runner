@@ -18,7 +18,7 @@ use crate::notify::Event;
 /// Message source of a watch turn in the assistant chat.
 pub const WATCH_SOURCE: &str = "watch";
 /// At most one message per task within this window.
-const PER_TASK_GAP_SECS: i64 = 3600;
+pub(crate) const PER_TASK_GAP_SECS: i64 = 3600;
 /// Characters of the task's output given to the assistant.
 const OUTPUT_TAIL_CHARS: usize = 1500;
 
@@ -40,7 +40,19 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn words(&self) -> String {
+    /// The incident's kind in one word, for the `<task>|<kind>` tag a
+    /// worker's watch card carries to the hub (#513).
+    pub(crate) fn tag(&self) -> &'static str {
+        match self {
+            Kind::Failed => "failed",
+            Kind::NeedsAttention => "needs_attention",
+            Kind::Stuck(_) => "stuck",
+            Kind::Limit => "limit",
+            Kind::ReadyToMerge { .. } => "ready",
+        }
+    }
+
+    pub(crate) fn words(&self) -> String {
         match self {
             Kind::Failed => "failed".into(),
             Kind::NeedsAttention => "needs attention".into(),
@@ -187,7 +199,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    fn words(self) -> &'static str {
+    pub(crate) fn words(self) -> &'static str {
         match self {
             Cause::Quota => "provider quota or usage limit",
             Cause::Infra => "infrastructure flake (network, runner, service)",
@@ -257,6 +269,18 @@ fn task_text(shared: &Shared, task: &Task) -> String {
     }
 }
 
+/// What a failed task said, for its `fail` report to the hub (#513): the
+/// CLI's error when there is one, else the run's own text, and the outcome
+/// of its last run. The hub's watch reads the likely cause from it.
+pub(crate) fn failure_text(shared: &Shared, task: &Task) -> (String, Option<String>) {
+    let run = last_run(shared, &task.key);
+    let error = run
+        .as_ref()
+        .and_then(|r| last_error_text(&shared.db.events_for_run(r.id).unwrap_or_default()));
+    let text = error.unwrap_or_else(|| task_text(shared, task));
+    (text, run.and_then(|r| r.outcome))
+}
+
 /// The text of the run's last error event: a `result` with `is_error`
 /// (Claude, Grok) or a failed turn (`turn.failed`, Codex).
 fn last_error_text(events: &[crate::db::EventRow]) -> Option<String> {
@@ -282,7 +306,7 @@ fn last_run(shared: &Shared, key: &str) -> Option<crate::db::RunRow> {
     shared.db.list_runs(Some(key)).ok()?.into_iter().last()
 }
 
-fn tail(s: &str, n: usize) -> String {
+pub(crate) fn tail(s: &str, n: usize) -> String {
     let c = s.chars().count();
     if c <= n {
         return s.trim().to_string();
@@ -311,7 +335,7 @@ pub fn in_quiet_hours(spec: &str, now: (u32, u32)) -> bool {
     }
 }
 
-fn quiet_now(cfg: &Config) -> bool {
+pub(crate) fn quiet_now(cfg: &Config) -> bool {
     let spec = cfg.telegram.watch.quiet_hours.trim();
     if spec.is_empty() {
         return false;
@@ -402,6 +426,7 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
             &target,
             format!("✅ {} is ready to merge: {url}\n{summary}", task.key),
             None,
+            &format!("{}|{}", task.key, kind.tag()),
         );
         // Recorded only once it is sent: a held one is not "told" yet.
         let _ = shared.db.meta_set(&ready_key(url), sha);
@@ -449,6 +474,7 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
         &target,
         fallback_text(shared, task, &kind, cause),
         incident_markup(shared, &task.key, true),
+        &format!("{}|{}", task.key, kind.tag()),
     );
     Outcome::Posted
 }
@@ -515,6 +541,7 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
             &target,
             fallback_text(shared, &t, &Kind::Failed, cause),
             incident_markup(shared, &t.key, true),
+            &format!("{}|{}", t.key, Kind::Failed.tag()),
         );
     }
 }
@@ -602,6 +629,7 @@ fn auto_retry(shared: &Shared, cfg: &Config, target: &Target, task: &Task, outpu
             tail(output, 300)
         ),
         incident_markup(shared, &task.key, false),
+        &format!("{}|{}", task.key, Kind::Failed.tag()),
     );
     true
 }
@@ -781,7 +809,17 @@ pub fn next_provider(shared: &Shared, cfg: &Config, key: &str) -> Option<String>
         .map(|p| p.name.clone())
 }
 
-fn post(shared: &Shared, cfg: &Config, target: &Target, text: String, markup: Option<Value>) {
+/// Send one watch message. `incident`: `<task>|<kind>` of the incident it
+/// is about (empty for none); a card that rides to the hub carries it, so
+/// the hub's own watch never sends a second one for it (#513).
+pub(crate) fn post(
+    shared: &Shared,
+    cfg: &Config,
+    target: &Target,
+    text: String,
+    markup: Option<Value>,
+    incident: &str,
+) {
     let o = Outgoing {
         chat_id: match target {
             Target::Telegram(c) => *c,
@@ -797,13 +835,13 @@ fn post(shared: &Shared, cfg: &Config, target: &Target, text: String, markup: Op
     sent_for_test(target, &o);
     // #447 part 3: this worker's chat comes through the hub's bot; the card
     // rides on its reports (its buttons come back here with the hub's key).
-    if crate::hub_report::leave_chat_to_hub(
+    if crate::hub_report::leave_watch_to_hub(
         shared,
         cfg,
-        "",
         &target.encode(),
         &o.text,
         o.markup.as_ref(),
+        incident,
     ) {
         return;
     }
@@ -826,6 +864,11 @@ fn post(shared: &Shared, cfg: &Config, target: &Target, text: String, markup: Op
         }
     }
 }
+
+/// Tests that read [`take_sent_for_test`] share its capture (here and the
+/// hub's watch, #513): they run one at a time.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 static SENT: std::sync::Mutex<Vec<(String, String, Option<Value>)>> =
@@ -953,7 +996,7 @@ fn ready_to_merge_tick(shared: &Shared, cfg: &Config) {
     }
 }
 
-fn pr_ready(cfg: &Config, config_path: &std::path::Path, url: &str) -> Option<Ready> {
+pub(crate) fn pr_ready(cfg: &Config, config_path: &std::path::Path, url: &str) -> Option<Ready> {
     let slug = url
         .strip_prefix("https://github.com/")?
         .split("/pull/")
@@ -1120,8 +1163,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// Tests share the SENT capture: run them one at a time.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::TEST_LOCK as LOCK;
 
     fn shared_with(watch: &str, assistant: bool) -> Arc<Shared> {
         let dir = tempfile::tempdir().unwrap();
