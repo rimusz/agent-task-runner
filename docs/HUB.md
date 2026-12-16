@@ -327,7 +327,7 @@ A claimed lane matches the watch repo's name and issue number and a key ending `
 | Worker state | Hub reads |
 |---|---|
 | `done`, `waiting` (parked after success) with a non-failing last outcome | passed |
-| the same on a **proof** lane (`ios`, `android`, or a whole-issue lane of kind `proof`), or a **coding** lane whose task targets an existing pull request and so shows a `verdict` field (#528), whose `tasks[].verdict` is not `PASS` | `NOT PROVEN`, `FLAKY`, null (no verdict line) or no field (a worker older than #362): `not_proven`; `FAIL`: failed. The lane's reason is the verdict line (`VERDICT: NOT PROVEN — fixtures not reset`). Final: no retry and no move |
+| the same on a **proof** lane (`ios`, `android`, or a whole-issue lane of kind `proof`), or a **coding** lane whose task targets an existing pull request and so shows a `verdict` field (#528; its `FAIL` never rests green: the worker parks it `needs_attention`, read as failed below), whose `tasks[].verdict` is not `PASS` | `NOT PROVEN`, `FLAKY`, null (no verdict line) or no field (a worker older than #362): `not_proven`; `FAIL`: failed. The lane's reason is the verdict line (`VERDICT: NOT PROVEN — fixtures not reset`). Final: no retry and no move |
 | the same on a **coding** lane, when the task reports `undelivered` work in its worktree and has no `pr_url` (and is not check-only) | failed (`passed with nothing delivered: 3 uncommitted files in the worktree (the task's output is reply)`) |
 | `failed`, `needs_attention`, `cancelled`, or a parked task whose last outcome is `failed`, `stalled`, `error`, `task_timeout`, `unavailable`, `interrupted`, `reaped`, `cancelled` | failed |
 | `queued`, `running`, `held`, an automatic transient retry pending, or no task yet | pending |
