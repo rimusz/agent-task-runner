@@ -258,6 +258,19 @@ pub(super) async fn run_claimed_with_proof_timings(
                         let why =
                             format!("Not started: pull request {slug}#{pr_num} is already {how}.");
                         refuse_finished_proof(&shared, &cfg, &key, &task, &why)?;
+                        // #528: every PR code-lane ending comments its
+                        // verdict, a finished PR too (the task is
+                        // cancelled, so no needs-attention notify).
+                        crate::output::maybe_post_code_pr_comment(
+                            &shared,
+                            &cfg,
+                            &key,
+                            &crate::output::CodeEnding::NotDelivered {
+                                branch: resolved.branch.clone(),
+                                reason: why,
+                                model_text: String::new(),
+                            },
+                        );
                         return Ok(());
                     }
                     Ok(crate::target_branch::PrLookup::Open {

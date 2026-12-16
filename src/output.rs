@@ -1566,7 +1566,8 @@ pub(crate) fn abort_rebase_cleanly(
     anyhow::bail!("git rebase --abort failed ({abort_err}); cleaned up mid-rebase state")
 }
 
-/// Fast-forward push to `target.branch` on `origin` (never force-push, #512).
+/// Fast-forward push to `target.branch` on `origin` (never force-push, #512),
+/// for an existing-PR task and for a named `atr add --branch` task alike.
 ///
 /// When `origin/<branch>` moved forward while the task ran, atr fetches it,
 /// tries `git rebase --rebase-merges --onto origin/<branch> <start_rev>`, and
