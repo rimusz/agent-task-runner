@@ -63,6 +63,8 @@ const WORKER_WATCH: &str = "hub_watch.worker_watch.";
 const PR_CHECK_AT: &str = "hub_watch.pr_check_at";
 /// Markers older than this are dropped.
 const KEEP_SECS: i64 = 7 * 86_400;
+/// The once-per-task retry mark is kept longer than the other markers.
+const AUTORETRY_KEEP_SECS: i64 = 30 * 86_400;
 /// An incident that waited longer than this (a hub that was stopped through
 /// quiet hours and a day) is old news.
 const PENDING_MAX_SECS: i64 = 86_400;
@@ -175,7 +177,24 @@ fn worker_time(at: &str) -> String {
 /// from the worker's card is one: the newer fills in what the older lacks.
 fn pend(shared: &Shared, mut p: Pending) {
     let key = p.meta_key();
-    if let Some(old) = meta(shared, &key).and_then(|s| serde_json::from_str::<Pending>(&s).ok()) {
+    if let Some(mut old) = meta(shared, &key).and_then(|s| serde_json::from_str::<Pending>(&s).ok())
+    {
+        // `keyed` lets the automatic retry run, and the cause comes from the
+        // text and outcome: a report without the hub's key never changes
+        // those of one that came with it, and never lends them to it.
+        if old.keyed && !p.keyed {
+            if old.card.is_none() {
+                old.card = p.card;
+            }
+            if let Ok(json) = serde_json::to_string(&old) {
+                let _ = shared.db.meta_set(&key, &json);
+            }
+            return;
+        }
+        if p.keyed && !old.keyed {
+            old.text.clear();
+            old.outcome.clear();
+        }
         // The report's error is the run's own text; the card is a summary
         // of it (#513 review): the error wins whichever came first.
         let old_is_report = old.card.is_none() && !old.text.trim().is_empty();
@@ -214,11 +233,15 @@ pub fn note_report(
     if worker.local || !active(shared, cfg) {
         return;
     }
-    let _ = shared.db.meta_set(
-        &format!("{WORKER_WATCH}{}", worker.name),
-        if beat.watch { "1" } else { "" },
-    );
-    if beat.watch {
+    // Only a report with the hub's key says whether the worker runs watch
+    // itself: an unkeyed one could otherwise silence the hub's watch.
+    if keyed {
+        let _ = shared.db.meta_set(
+            &format!("{WORKER_WATCH}{}", worker.name),
+            if beat.watch { "1" } else { "" },
+        );
+    }
+    if worker_watches(shared, &worker.name) {
         return;
     }
     for e in events {
@@ -307,9 +330,10 @@ fn fallback_is_limit(text: &str) -> bool {
 ///
 /// With the hub's watch off every card goes on as it came. With it on:
 ///
-/// - A worker watch card (`incident` set) for an incident the hub told
-///   within the hour is dropped; any other is sent, and keeps the hub's
-///   watch quiet for that incident.
+/// - A worker watch card (`incident` set, in a report with the hub's key)
+///   for an incident the hub told within the hour is dropped; any other is
+///   sent, and keeps the hub's watch quiet for that incident. Without the
+///   key `incident` is ignored (it could silence the hub's watch).
 /// - From a worker that does not run watch itself, a
 ///   `failed`, `needs_attention` or limit fallback card: the card becomes
 ///   an incident (kept with it, so it still goes out if watch is turned off
@@ -318,7 +342,6 @@ pub fn take_cards(
     shared: &Shared,
     cfg: &Config,
     worker: &WorkerEntry,
-    worker_watch: bool,
     alerts: &[ChatAlert],
     keyed: bool,
 ) -> (Vec<String>, Vec<ChatAlert>) {
@@ -327,10 +350,11 @@ pub fn take_cards(
     if worker.local || !active(shared, cfg) {
         return (taken, alerts.to_vec());
     }
-    let on = !worker_watch;
+    // [`note_report`] ran first: the marker is this report's word if keyed.
+    let on = !worker_watches(shared, &worker.name);
     for a in alerts {
         let task = clean(&a.task);
-        if !a.incident.is_empty() {
+        if keyed && !a.incident.is_empty() {
             let told = format!("{TOLD}{}/{}", worker.name, clean(&a.incident));
             let hub_told = meta(shared, &told).is_some_and(|v| {
                 v.starts_with("hub ") && age(&v).is_some_and(|s| s < watch::PER_TASK_GAP_SECS)
@@ -482,8 +506,14 @@ pub fn tick(shared: &Shared, cfg: &Config) {
 /// Drop markers older than [`KEEP_SECS`].
 fn prune(shared: &Shared) {
     for prefix in [LAST, TOLD, STUCK, AUTORETRY] {
+        // The one retry per task is kept for a month, the rest for a week.
+        let keep = if prefix == AUTORETRY {
+            AUTORETRY_KEEP_SECS
+        } else {
+            KEEP_SECS
+        };
         for (k, v) in shared.db.meta_with_prefix(prefix).unwrap_or_default() {
-            if age(&v).is_none_or(|a| a > KEEP_SECS) {
+            if age(&v).is_none_or(|a| a > keep) {
                 let _ = shared.db.meta_delete(&format!("{prefix}{k}"));
             }
         }
@@ -637,7 +667,11 @@ fn auto_retry_allowed(p: &Pending, row: Option<&Value>) -> bool {
         return false;
     };
     let issue = p.issue.or_else(|| row.get("issue").and_then(Value::as_i64));
-    issue.is_none() && !s(row, "source").starts_with("github") && !crate::hub::is_proof_key(&p.task)
+    // `watched_row`: no compare arm or helper (`role`, `parent`), no shadow.
+    issue.is_none()
+        && watched_row(row)
+        && !s(row, "source").starts_with("github")
+        && !crate::hub::is_proof_key(&p.task)
 }
 
 /// `/retry <task>` on the worker that ran it, through `POST /worker/chat`

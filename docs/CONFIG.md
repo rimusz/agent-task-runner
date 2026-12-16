@@ -990,8 +990,9 @@ command_token_file`) and taps its Confirm, once per task (counted only when
 the worker answers `retried <task>`), and only for a failure from a report that
 carried the hub's key (`[hub_report] command_token_file` on the worker); a
 second flake of the same task is reported, not retried. A worker that runs
-watch itself says so in its heartbeat and the hub leaves its incidents to it,
-so one incident is told once. With watch off on the hub nothing changes. See
+watch itself says so in its heartbeat (counted only in a report with the hub's
+key) and the hub leaves its incidents to it, so one incident is told once.
+With watch off on the hub nothing changes. See
 [HUB.md](HUB.md#watch-on-worker-tasks).
 
 The assistant's items (`[telegram.items]`, #402). Off by default: with

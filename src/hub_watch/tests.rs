@@ -651,3 +651,88 @@ fn with_watch_off_on_the_hub_nothing_changes() {
     assert_eq!(outbox.len(), 1, "{outbox:?}");
     assert!(outbox[0].1.contains("app-24"));
 }
+
+/// A quiet-hours range around now with an hour of margin each side.
+fn quiet_around_now(h: &Hub) -> String {
+    let (hour, _) = h.cfg().display_timezone.now_local_hm();
+    format!("{:02}:00-{:02}:00", (hour + 23) % 24, (hour + 2) % 24)
+}
+
+fn forged_fail(task: &str) -> TaskEvent {
+    TaskEvent {
+        outcome: "unavailable".into(),
+        ..fail(task, "curl: (6) Could not resolve host: github.com")
+    }
+}
+
+#[test]
+fn a_report_without_the_key_never_sets_off_the_retry_of_a_keyed_failure() {
+    let _g = lock();
+    let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
+    for k in ["app-30", "app-31"] {
+        worker_failed(&h.worker, k);
+    }
+    h.status(json!([
+        {"key": "app-30", "status": "failed", "source": "cli"},
+        {"key": "app-31", "status": "failed", "source": "cli"},
+    ]));
+    // Keyed code failure, held through quiet hours; a forged flake report
+    // for the same task arrives meanwhile.
+    h.shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_around_now(&h);
+    h.report(report(
+        vec![fail("app-30", "assertion failed: 1 == 2")],
+        vec![],
+        false,
+    ));
+    h.tick();
+    h.report_keyed(report(vec![forged_fail("app-30")], vec![], false), false);
+    h.tick();
+    assert!(sent().is_empty(), "held for quiet hours");
+    h.shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+    h.tick();
+    assert_eq!(worker_status(&h.worker, "app-30"), "failed", "not retried");
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("the task itself"), "{}", got[0].1);
+    assert!(got[0].1.contains("assertion failed"), "{}", got[0].1);
+    // A forged flake report first, then the worker's keyed card: the forged
+    // text is not lent to the keyed incident.
+    h.report_keyed(report(vec![forged_fail("app-31")], vec![], false), false);
+    h.report(report(
+        vec![],
+        vec![card(
+            "app-31",
+            "failed",
+            "❌ app-31: Failed\nWhy: assertion failed",
+        )],
+        false,
+    ));
+    h.tick();
+    assert_eq!(worker_status(&h.worker, "app-31"), "failed", "not retried");
+    let got = sent();
+    assert!(got[0].1.contains("the task itself"), "{}", got[0].1);
+}
+
+#[test]
+fn a_report_without_the_key_cannot_silence_the_hubs_watch() {
+    let _g = lock();
+    let h = hub();
+    // An unkeyed heartbeat that says the worker runs watch is not believed.
+    h.report_keyed(report(vec![fail("app-32", "boom")], vec![], true), false);
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("w1/app-32 failed"));
+    // An unkeyed card's `incident` neither marks the incident told nor is
+    // dropped as a duplicate.
+    let mut wc = card("app-33", "finished", "⚠️ app-33 failed (provider claude).");
+    wc.reply_to = "tg:42".into();
+    wc.incident = "app-33|failed".into();
+    h.report_keyed(report(vec![], vec![wc], false), false);
+    assert_eq!(h.outbox().len(), 1, "sent as an ordinary reply");
+    h.report(report(vec![fail("app-33", "boom")], vec![], false));
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("w1/app-33 failed"));
+}
