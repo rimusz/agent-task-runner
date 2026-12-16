@@ -148,7 +148,51 @@ impl Db {
     /// `finished_at` when the task arrives at it and leaves the stamp alone
     /// when it is set again; any other status clears it (#246).
     pub fn set_status(&self, key: &str, status: &str) -> Result<()> {
-        let conn = self.lock();
+        set_status_on(&self.lock(), key, status)
+    }
+
+    /// #525: a chat turn the hub moves off this worker: messages `ids` taken
+    /// by `mark` (a sentinel, not a run) and the task back to `waiting`, in
+    /// one transaction, so a failure never leaves them taken with the task
+    /// still `queued` (#538).
+    pub fn release_messages(&self, key: &str, ids: &[i64], mark: i64) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for id in ids {
+            tx.execute(
+                "UPDATE messages SET consumed_by_run = ?1 WHERE id = ?2",
+                params![mark, id],
+            )?;
+        }
+        set_status_on(&tx, key, "waiting")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// #538: undo [`Self::release_messages`]: `key`'s messages taken by
+    /// `mark` are pending again and the task is queued (unless a run of it
+    /// is live; that run's end picks them up). Idempotent: asked again, it
+    /// finds none. The number of messages put back.
+    pub fn restore_marked(&self, key: &str, mark: i64) -> Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE messages SET consumed_by_run = NULL WHERE task_key = ?1 AND consumed_by_run = ?2",
+            params![key, mark],
+        )?;
+        if n > 0 {
+            tx.execute(
+                "UPDATE tasks SET status = 'queued', updated = ?1, finished_at = '' WHERE key = ?2 AND status != 'running'",
+                params![now_rfc3339(), key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+}
+
+fn set_status_on(conn: &Connection, key: &str, status: &str) -> Result<()> {
+    {
         if status == "running" {
             let owner = crate::owner::current();
             conn.execute(
@@ -174,9 +218,11 @@ impl Db {
                 params![status, now_rfc3339(), key],
             )?;
         }
-        Ok(())
     }
+    Ok(())
+}
 
+impl Db {
     /// Queue a task unless it is running, in one statement. A separate read
     /// then `set_status` races the scheduler's `claim_task` and can flip a
     /// task it just claimed back to `queued` while its run is live.

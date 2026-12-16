@@ -204,6 +204,91 @@ pub(crate) fn end_hub_interim(
     });
 }
 
+/// #541, hub side: how long a "thinking" message waits for its answer
+/// before it says none came (seconds).
+pub(crate) const NO_ANSWER_SECS: i64 = 60 * 60;
+
+/// What the hub's "thinking" message says after [`NO_ANSWER_SECS`].
+pub(crate) const NO_ANSWER_TEXT: &str =
+    "⚠️ No answer came from the worker within an hour. It may still come; ask again if it does not.";
+
+/// #541, hub side: every "thinking" message up longer than
+/// [`NO_ANSWER_SECS`] (its worker went away, or its answer never reached
+/// the hub) says so instead of "thinking" for good. A late answer is still
+/// sent; it finds no message to end. The number of messages changed.
+pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i64) -> usize {
+    let prefix = "telegram_interim:";
+    let mut n = 0;
+    for (rest, raw) in shared.db.meta_with_prefix(prefix).unwrap_or_default() {
+        // A record an answer already ended: nothing to keep.
+        if raw.is_empty() {
+            let _ = shared.db.meta_delete(&format!("{prefix}{rest}"));
+            continue;
+        }
+        let mut it = raw.splitn(3, ':');
+        let (Some(Ok(id)), Some(Ok(t))) = (
+            it.next().map(str::parse::<i64>),
+            it.next().map(str::parse::<i64>),
+        ) else {
+            continue;
+        };
+        if now - t <= NO_ANSWER_SECS {
+            continue;
+        }
+        // A turn the hub still tends (queued, or a long run) keeps its
+        // message: the tending ends it, and a follow-up must still find
+        // that turn's worker. Only one no one tends any more is expired.
+        if crate::hub_chat::placement::tends(&shared.db, &rest) {
+            continue;
+        }
+        let mut parts = rest.split(':');
+        let Ok(chat) = parts.next().unwrap_or("").parse::<i64>() else {
+            continue;
+        };
+        let thread = parts
+            .next()
+            .and_then(|t| t.strip_prefix('t'))
+            .and_then(|t| t.parse::<i64>().ok());
+        let token = bot_token(cfg);
+        // The message says so, without its Cancel button (nothing is left
+        // to cancel here).
+        let mut told = token.as_deref().is_some_and(|token| {
+            let clear = json!({"inline_keyboard": []});
+            client::edit_message(cfg, token, chat, id, NO_ANSWER_TEXT, Some(clear), None)
+        });
+        // An edit that keeps failing (the message is gone, or cannot be
+        // edited) for another hour: take it down and say so in a new
+        // message, never leave the "thinking" text silently.
+        if !told && now - t > 2 * NO_ANSWER_SECS {
+            if let Some(token) = token.as_deref() {
+                client::delete_message(cfg, token, chat, id);
+                told = with_thread(thread, || {
+                    client::send_message_mode(cfg, token, chat, NO_ANSWER_TEXT, None, None).is_ok()
+                });
+            }
+        }
+        if !told {
+            if now - t <= 24 * 3600 {
+                continue;
+            }
+            tracing::error!(
+                chat,
+                "hub: a \"thinking\" message with no answer could not be changed for a day; let go"
+            );
+        }
+        let _ = shared.db.meta_delete(&format!("{prefix}{rest}"));
+        disarm_typing(chat);
+        if told {
+            tracing::warn!(
+                chat,
+                "hub: no answer came for a chat turn within an hour; the chat is told so"
+            );
+            n += 1;
+        }
+    }
+    n
+}
+
 /// What the hub's "thinking" message says when the answer could not be
 /// delivered (#540).
 pub(crate) const UNDELIVERED_TEXT: &str =

@@ -373,9 +373,9 @@ pub struct RealStatus {
 
 /// GET a worker's `/status` (no token; tailnet only). Blocking.
 pub fn http_status(url: &str, timeout: Duration) -> Result<Value> {
-    let resp = crate::hub_chat::worker_agent(timeout)
-        .build()
+    let resp = crate::hub_chat::worker_agent(true)
         .get(url)
+        .timeout(timeout)
         .call()
         .map_err(|e| anyhow::anyhow!("GET {url}: {e}"))?;
     Ok(resp.into_json()?)

@@ -76,6 +76,7 @@ pub async fn run(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn grok agent stdio ({})", provider.name))?;
+    let spawned = Instant::now();
     let pid = child.id().unwrap_or(0);
     if pid > 0 {
         db.set_run_pid(run_id, pid)?;
@@ -104,6 +105,7 @@ pub async fn run(
     let mut classified = None;
     let mut saw_error = false;
     let started = Instant::now();
+    let mut saw_output = false;
 
     loop {
         if started.elapsed() > run_timeout {
@@ -118,7 +120,21 @@ pub async fn run(
             ));
         }
         let line = match tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await {
-            Ok(Ok(Some(l))) => l,
+            Ok(Ok(Some(l))) => {
+                if !saw_output {
+                    saw_output = true;
+                    // #540/#543: the same timing line as a CLI the runner
+                    // reads itself.
+                    tracing::info!(
+                        task = %task_key,
+                        provider = %provider.name,
+                        run_id,
+                        ms = spawned.elapsed().as_millis() as u64,
+                        "first output from the CLI"
+                    );
+                }
+                l
+            }
             Ok(Ok(None)) => break,
             Ok(Err(_)) => break,
             Err(_) => continue,
@@ -274,6 +290,26 @@ echo 'not json'
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"text":"hi"}}'
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{"totalTokens":42}}}'
 "#;
+
+    /// #543: a fresh grok session through the stdio plugin logs when the CLI
+    /// first answered, as a CLI the runner reads itself does.
+    #[test]
+    fn stdio_logs_the_first_output() {
+        let (dir, p, db, run_id) = setup(OK);
+        let (r, logs) = crate::util::logs_of(tracing::Level::INFO, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(go(&dir, &p, &db, run_id))
+        });
+        assert_eq!(r.outcome, "success");
+        assert_eq!(
+            logs.matches("first output from the CLI").count(),
+            1,
+            "{logs}"
+        );
+    }
 
     #[tokio::test]
     async fn stdio_success_records_session_usage_and_args() {

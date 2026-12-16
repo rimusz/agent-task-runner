@@ -2662,7 +2662,8 @@ one worker. The hub tries the entries in order and takes the first worker
 that is not busy: `hub` (also `hub-host`) is the worker on the hub's own host
 (the hub service runs no turns itself), `least_loaded` is the lightest worker
 (lower load per core, then more available memory, then fewer tasks), and
-any other entry is a `[[worker]]` name. `least_loaded` keeps each chat (and
+any other entry is a `[[worker]]` name (so a worker named `hub`, `hub-host`
+or `least_loaded` cannot be listed by name). `least_loaded` keeps each chat (and
 topic) on the worker it used last while that worker is not busy, so its session (and the
 provider's prompt cache) stays warm. A worker is busy when its host gate
 would hold a new turn (`/status` `host.waiting`: load, memory, pressure,
@@ -2684,7 +2685,12 @@ from worker <name> (<why>)` after a move. `assistant_move_after` (default
 that is not busy. The old worker drops it only while it has not started (an
 older worker that does not know the move keeps it), and the new one gets the
 turn's messages, in order, as one message in one request; when that request
-fails they go back to the old worker. A follow-up sent while the turn waits
+fails the old worker takes them back as they were (by the drop's mark, so
+nothing is sent twice), and a hand-back whose answer is lost is asked again.
+A worker where the chat already has a turn queued or running is never moved
+to. The hub reads the workers' `/status` every 30 seconds while
+`assistant_hosts` is set, so placing a turn uses that read instead of
+reading inside the turn. A follow-up sent while the turn waits
 or runs stays on the same worker and joins it. A turn waiting behind the
 chat's reply still running there is tended until that reply ends; its own
 wait starts then. A turn moves at most twice. Slack turns are placed the same

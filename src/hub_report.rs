@@ -35,6 +35,7 @@ mod alerts;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use alerts::MAX_REPLY_BYTES;
 pub use alerts::{
     emit_task_alert, flush_chat_alerts, hub_sends_alerts, hub_sends_replies, hub_takes_alerts,
     leave_alert_to_hub, leave_chat_to_hub, leave_reply_to_hub, leave_watch_to_hub,
@@ -1268,11 +1269,14 @@ pub fn post(url: &str, report: &Report) -> Result<Value> {
 /// [`post`] with the worker's key as a bearer token (#447 part 3), so the
 /// hub keeps the buttons of the assistant's messages in it.
 pub fn post_keyed(url: &str, report: &Report, key: Option<&str>) -> Result<Value> {
-    let mut req = ureq::AgentBuilder::new()
-        .timeout(SEND_TIMEOUT)
-        .redirects(0)
-        .build()
-        .post(url);
+    // One client per process, so the connection to the hub is reused (#541).
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::AgentBuilder::new()
+            .timeout(SEND_TIMEOUT)
+            .redirects(0)
+            .build()
+    });
+    let mut req = AGENT.post(url);
     if let Some(k) = key {
         req = req.set("Authorization", &format!("Bearer {k}"));
     }

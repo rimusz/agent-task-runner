@@ -598,11 +598,6 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
     } else {
         o.markup
     };
-    if interim {
-        arm_typing(o.chat_id);
-        let _ = send_chat_action(cfg, &token, o.chat_id, "typing");
-        mark_typing_sent(o.chat_id, Instant::now());
-    }
     let mid = send_message_mode(cfg, &token, o.chat_id, &body, markup, None);
     if let (Some(key), Ok(Some(id))) = (o.task_key.as_deref(), &mid) {
         bind_task_message(shared, o.chat_id, *id, key);
@@ -613,6 +608,15 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
             let _ = shared
                 .db
                 .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
+        }
+        // #541: the "thinking" message first, then "typing": the chat sees
+        // it one round trip sooner (and a message sent clears "typing").
+        // Not when its answer already took it down.
+        let up = matches!(mid, Ok(Some(id)) if interim_get(shared, o.chat_id).map(|(i, _, _)| i) == Some(id));
+        if up || !matches!(mid, Ok(Some(_))) {
+            arm_typing(o.chat_id);
+            let _ = send_chat_action(cfg, &token, o.chat_id, "typing");
+            mark_typing_sent(o.chat_id, Instant::now());
         }
     }
     Delivery::of(&mid)

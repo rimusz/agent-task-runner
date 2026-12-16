@@ -105,12 +105,19 @@ cli = "/bin/true"
 /// A running atr: its state, and the tasks that serve it (HTTP plus one loop).
 struct Node {
     shared: Arc<Shared>,
+    /// Stops the HTTP server and closes its open connections: a peer's
+    /// client keeps an idle connection for reuse, and its task holds the
+    /// node's state (a killed process closes them).
+    stop: tokio::sync::oneshot::Sender<()>,
+    http: JoinHandle<()>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Node {
     /// Stop serving and drop every handle on the state db, like a killed process.
     async fn kill(self) {
+        let _ = self.stop.send(());
+        let _ = self.http.await;
         for t in &self.tasks {
             t.abort();
         }
@@ -142,14 +149,21 @@ where
 {
     let cfg = atr::load_config(cfg_path).unwrap();
     let shared = Shared::from_config(cfg_path.to_path_buf(), cfg).unwrap();
-    let http = shared.clone();
-    let serve = tokio::spawn(async move {
-        let _ = axum::serve(listener, atr::http::router(http)).await;
+    let app = shared.clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let http = tokio::spawn(async move {
+        let _ = axum::serve(listener, atr::http::router(app))
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await;
     });
     let bg = tokio::spawn(background(shared.clone()));
     Node {
         shared,
-        tasks: vec![serve, bg],
+        stop,
+        http,
+        tasks: vec![bg],
     }
 }
 

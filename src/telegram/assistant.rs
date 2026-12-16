@@ -827,6 +827,52 @@ const HUB_MAX_PARTS: usize = 6;
 /// Markdown bytes of one part (its HTML stays under the hub's 3500 bytes).
 const HUB_PART_BYTES: usize = 2800;
 
+/// The note on the last part of an answer cut at [`HUB_MAX_PARTS`].
+const HUB_CUT_NOTE: &str = "\n\n(cut: the answer was longer than a chat message can carry)";
+
+/// The parts of answer `body` (Markdown) for the hub's bot, as Telegram
+/// HTML: the last ends with `footer`, at most [`HUB_MAX_PARTS`]. Each part
+/// is sized on its HTML (#541): with [`HTML_MARK`] it fits in one report
+/// row ([`crate::hub_report::MAX_REPLY_BYTES`]), so it is never cut inside
+/// a tag. Markup can make HTML much longer than its Markdown (escapes,
+/// links), so a part whose HTML is too long is split again.
+pub(crate) fn hub_html_parts(body: &str, footer: &str) -> Vec<String> {
+    let room = crate::hub_report::MAX_REPLY_BYTES
+        .saturating_sub(HTML_MARK.len() + footer.len() + 1 + HUB_CUT_NOTE.len());
+    fn fit(md: &str, budget: usize, room: usize, out: &mut Vec<String>) {
+        let html = markdown_to_telegram_html(md);
+        // At 64 bytes of Markdown (the smallest split, long lines cut too)
+        // the HTML always fits.
+        if html.len() <= room || budget <= 64 {
+            out.push(html);
+            return;
+        }
+        let parts = crate::telegram_health::split_markdown(md, budget / 2);
+        if parts.len() < 2 {
+            out.push(html);
+            return;
+        }
+        for p in parts {
+            fit(&p, budget / 2, room, out);
+        }
+    }
+    let mut out = Vec::new();
+    for part in crate::telegram_health::split_markdown(body, HUB_PART_BYTES) {
+        fit(&part, HUB_PART_BYTES, room, &mut out);
+    }
+    if out.len() > HUB_MAX_PARTS {
+        out.truncate(HUB_MAX_PARTS);
+        if let Some(last) = out.last_mut() {
+            last.push_str(HUB_CUT_NOTE);
+        }
+    }
+    match out.last_mut() {
+        Some(last) => last.push_str(&format!("\n{footer}")),
+        None => out.push(footer.to_string()),
+    }
+    out
+}
+
 /// The footer of an answer sent through the hub's bot (#447 part 3): the
 /// provider, how long the run took, and the worker that ran it.
 fn hub_footer_html(shared: &Shared, cfg: &Config, run_id: i64) -> String {
@@ -886,21 +932,11 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
             let secrets = snapshot_secrets(&full);
             let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
             let body = sanitize_full(&o.text, &refs);
-            let mut parts = crate::telegram_health::split_markdown(&body, HUB_PART_BYTES);
-            if parts.len() > HUB_MAX_PARTS {
-                parts.truncate(HUB_MAX_PARTS);
-                if let Some(last) = parts.last_mut() {
-                    last.push_str("\n\n(cut: the answer was longer than a chat message can carry)");
-                }
-            }
             let footer = hub_footer_html(shared, &full, run_id);
+            let parts = hub_html_parts(&body, &footer);
             let n = parts.len();
-            for (j, part) in parts.into_iter().enumerate() {
+            for (j, html) in parts.into_iter().enumerate() {
                 let last = j + 1 == n;
-                let mut html = markdown_to_telegram_html(&part);
-                if last {
-                    html = format!("{html}\n{footer}");
-                }
                 let markup = if last { o.markup.as_ref() } else { None };
                 put(key, &format!("{HTML_MARK}{html}"), markup);
             }
@@ -924,29 +960,24 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
         return;
     }
     let cfg = shared.config.read().unwrap().telegram.clone();
-    let footer = if let Some(chat) = chat_from_assistant_key(key) {
-        // The scheduler drops the in-flight entry before delivering, so the
-        // run row names the provider (the footer said "assistant", #400).
-        let provider = inflight_provider(shared, key).or_else(|| {
-            shared
-                .db
-                .run_by_id(run_id)
-                .ok()
-                .flatten()
-                .map(|r| r.provider)
-                .filter(|p| !p.is_empty())
-        });
-        finish_interim(
-            shared,
-            &cfg,
-            chat,
-            provider.as_deref(),
-            outcome == "success",
-        )
-        .map(|(provider, secs)| assistant_footer_html(&provider, secs))
-    } else {
-        None
-    };
+    // The scheduler drops the in-flight entry before delivering, so the
+    // run row names the provider (the footer said "assistant", #400).
+    let provider = inflight_provider(shared, key).or_else(|| {
+        shared
+            .db
+            .run_by_id(run_id)
+            .ok()
+            .flatten()
+            .map(|r| r.provider)
+            .filter(|p| !p.is_empty())
+    });
+    // The footer times the "thinking" message, which stays up until the
+    // answer is out (#543): the chat is never left with neither.
+    let up = chat_from_assistant_key(key).and_then(|chat| super::client::interim_get(shared, chat));
+    let footer = up.as_ref().map(|(_, t, _)| {
+        let secs = (Timestamp::now().as_second() - t).max(0) as u64;
+        assistant_footer_html(provider.as_deref().unwrap_or("assistant"), secs)
+    });
     for (i, o) in assistant_reply(shared, key, run_id, outcome)
         .into_iter()
         .enumerate()
@@ -955,6 +986,29 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
             send_one_markdown_footer(&cfg, o.chat_id, &o.text, o.markup, footer.as_deref());
         } else {
             send_one(&cfg, o.chat_id, &o.text, o.markup);
+        }
+    }
+    if let Some(chat) = chat_from_assistant_key(key) {
+        let now = super::client::interim_get(shared, chat).map(|(id, _, _)| id);
+        match up.map(|(id, _, _)| id) {
+            // A message that came while the answer went out put up its own
+            // "thinking" message: only the one this answer ends goes.
+            Some(id) if now != Some(id) => {
+                if let Some(token) = bot_token(&cfg) {
+                    super::client::delete_message(&cfg, &token, chat, id);
+                }
+            }
+            // None was up for this answer: one up now is the next turn's.
+            None if now.is_some() => {}
+            _ => {
+                finish_interim(
+                    shared,
+                    &cfg,
+                    chat,
+                    provider.as_deref(),
+                    outcome == "success",
+                );
+            }
         }
     }
     // telegram agent: turn log + terminal task lines (no-op when the agent is off).
@@ -1110,6 +1164,31 @@ fn doctor_test_delays() -> &'static Mutex<HashMap<PathBuf, Duration>> {
     D.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The delay the last background doctor run of each config waited first.
+#[cfg(test)]
+fn doctor_delays_asked() -> &'static Mutex<HashMap<PathBuf, Duration>> {
+    static D: OnceLock<Mutex<HashMap<PathBuf, Duration>>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The delay the last background doctor run for `config_path` waited.
+#[cfg(test)]
+pub(crate) fn doctor_delay_asked(config_path: &Path) -> Option<Duration> {
+    doctor_delays_asked()
+        .lock()
+        .unwrap()
+        .get(config_path)
+        .copied()
+}
+
+/// Make the cached doctor report of `config_path` `secs` older.
+#[cfg(test)]
+pub(crate) fn age_doctor_report(config_path: &Path, secs: u64) {
+    if let Some(r) = crate::util::lock_or_recover(doctor_reports()).get_mut(config_path) {
+        r.at = r.at.checked_sub(Duration::from_secs(secs)).unwrap_or(r.at);
+    }
+}
+
 #[cfg(test)]
 fn doctor_test_delay(config_path: &Path) -> Option<Duration> {
     doctor_test_delays()
@@ -1129,18 +1208,28 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Start a doctor run in the background unless one is under way. The
-/// handle when this call started it.
-fn refresh_doctor(shared: &Shared) -> Option<tokio::task::JoinHandle<()>> {
+/// How long a background doctor run for a stale report waits first, so it
+/// does not start beside the turn's own CLI (#543).
+const DOCTOR_STALE_DELAY: Duration = Duration::from_secs(5);
+
+/// Start a doctor run in the background (after `delay`) unless one is
+/// under way. The handle when this call started it.
+fn refresh_doctor(shared: &Shared, delay: Duration) -> Option<tokio::task::JoinHandle<()>> {
     let path = shared.config_path.clone();
     if !crate::util::lock_or_recover(doctor_running()).insert(path.clone()) {
         return None;
     }
     let guard = RunningGuard(path.clone());
+    #[cfg(test)]
+    doctor_delays_asked()
+        .lock()
+        .unwrap()
+        .insert(path.clone(), delay);
     let cfg = shared.config.read().unwrap().clone();
     let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
     Some(tokio::spawn(async move {
         let _guard = guard;
+        tokio::time::sleep(delay).await;
         let started = Instant::now();
         #[cfg(test)]
         if let Some(d) = doctor_test_delay(&path) {
@@ -1177,7 +1266,7 @@ async fn snapshot_doctor(shared: &Shared) -> (String, String, &'static str) {
     match cached() {
         Some((age, _, text)) if age < DOCTOR_FRESH => (String::new(), text, "cached"),
         Some((age, checked, text)) => {
-            refresh_doctor(shared);
+            refresh_doctor(shared, DOCTOR_STALE_DELAY);
             (
                 format!(
                     "(checked {} ago, at {}; a new check is running. Propose `ATR: /diag doctor` when the answer depends on it.)\n",
@@ -1189,7 +1278,7 @@ async fn snapshot_doctor(shared: &Shared) -> (String, String, &'static str) {
             )
         }
         None => {
-            if let Some(h) = refresh_doctor(shared) {
+            if let Some(h) = refresh_doctor(shared, Duration::ZERO) {
                 let _ = tokio::time::timeout(DOCTOR_FIRST_WAIT, h).await;
             }
             match cached() {
@@ -1220,25 +1309,29 @@ fn snapshot_pending_key(key: &str) -> String {
     format!("assistant.snapshot_hash_pending.{key}")
 }
 
-/// #540: the CLI of chat `key` took this turn's prompt (it returned a
-/// session): the doctor and config it was sent count as sent. A turn whose
-/// CLI did not start leaves the last hash, so the next one gets them all.
-pub fn commit_snapshot_hash(shared: &Shared, key: &str) {
+/// #540: the CLI of chat `key` took this turn's prompt and returned
+/// `session`: the doctor and config it was sent count as sent to that
+/// session (#543: not to the chat, which can have one per provider). A turn
+/// whose CLI did not start leaves the last hash, so the next one gets them
+/// all.
+pub fn commit_snapshot_hash(shared: &Shared, key: &str, session: &str) {
     let pending = snapshot_pending_key(key);
     if let Some(hash) = shared.db.meta_get(&pending).ok().flatten() {
-        let _ = shared.db.meta_set(&snapshot_hash_key(key), &hash);
+        let _ = shared
+            .db
+            .meta_set(&snapshot_hash_key(key), &format!("{session}|{hash}"));
         let _ = shared.db.meta_delete(&pending);
     }
 }
 
 /// [`assistant_snapshot`], and where its doctor part came from. `turn`:
-/// the chat's task key, and whether the turn resumes its CLI session. A
-/// resumed turn whose doctor report and config are what that chat was last
-/// sent gets one line for them instead of the whole text again (#540); a
-/// fresh session always gets all of it.
+/// the chat's task key, and the CLI session the turn resumes (`None`: a
+/// fresh one). A resumed session whose doctor report and config are what
+/// that session was last sent gets one line for them instead of the whole
+/// text again (#540); a fresh or other session always gets all of it.
 pub async fn assistant_snapshot_timed(
     shared: &Shared,
-    turn: Option<(&str, bool)>,
+    turn: Option<(&str, Option<&str>)>,
 ) -> (String, &'static str) {
     let cfg = shared.config.read().unwrap().clone();
     let status = format_status(shared, &[]);
@@ -1248,7 +1341,9 @@ pub async fn assistant_snapshot_timed(
     let same = turn.is_some_and(|(key, resumed)| {
         let last = shared.db.meta_get(&snapshot_hash_key(key)).ok().flatten();
         let _ = shared.db.meta_set(&snapshot_pending_key(key), &hash);
-        resumed && !doctor.is_empty() && last.as_deref() == Some(hash.as_str())
+        resumed.is_some_and(|sid| {
+            !doctor.is_empty() && last.as_deref() == Some(format!("{sid}|{hash}").as_str())
+        })
     });
     let mut out = String::new();
     out.push_str("## atr snapshot (read-only, secrets redacted)\n\n### status\n");

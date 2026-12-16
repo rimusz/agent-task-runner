@@ -924,3 +924,95 @@ fn a_watch_card_rides_to_the_hub_with_its_incident() {
         "{outbox:?}"
     );
 }
+
+/// #541: the hub's "thinking" message goes out before "typing" (the chat
+/// sees it one round trip sooner).
+#[test]
+fn the_thinking_message_goes_before_typing() {
+    let m = assistant_mesh();
+    let before = m.hub_tg.lock().unwrap().len();
+    thinking_up(&m, "order please");
+    let sent: Vec<String> = m.hub_tg.lock().unwrap()[before..].to_vec();
+    let thinking = sent
+        .iter()
+        .position(|b| b.contains(crate::telegram::INTERIM_PREFIX))
+        .unwrap_or_else(|| panic!("{sent:?}"));
+    let typing = sent
+        .iter()
+        .position(|b| b.contains("\"action\":\"typing\""))
+        .unwrap_or_else(|| panic!("{sent:?}"));
+    assert!(thinking < typing, "{sent:?}");
+}
+
+/// #541: a "thinking" message with no answer after an hour says so; a late
+/// answer still goes to the chat.
+#[test]
+fn a_thinking_message_with_no_answer_for_an_hour_says_so() {
+    let m = assistant_mesh();
+    report_once(&m);
+    thinking_up(&m, "anyone there?");
+    let hcfg = m.hub.config.read().unwrap().clone();
+    let now = jiff::Timestamp::now().as_second();
+    assert_eq!(
+        crate::telegram::expire_hub_interims(&m.hub, &hcfg.telegram, now),
+        0,
+        "not yet"
+    );
+    assert!(interim_up(&m));
+    let later = now + crate::telegram::NO_ANSWER_SECS + 1;
+    assert_eq!(
+        crate::telegram::expire_hub_interims(&m.hub, &hcfg.telegram, later),
+        1
+    );
+    assert!(!interim_up(&m));
+    let edit = m
+        .hub_tg
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|b| b.contains("No answer came from the worker"))
+        .cloned()
+        .unwrap_or_else(|| panic!("{:?}", m.hub_tg.lock().unwrap()));
+    assert!(edit.contains("\"message_id\":501"), "{edit}");
+    answer_on_worker(&m, "MARK-LATE-ANSWER");
+    report_once(&m);
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert!(sent_by_hub(&m, "MARK-LATE-ANSWER").is_some());
+}
+
+/// #541: an answer whose HTML is much longer than its Markdown (escapes)
+/// goes in parts sized on the HTML: each fits in one report row, so none is
+/// cut inside a tag, and the whole text arrives.
+#[test]
+fn a_long_answer_is_split_on_its_html_not_cut_inside_it() {
+    let m = assistant_mesh();
+    report_once(&m);
+    thinking_up(&m, "a long one");
+    let line = "a<b & c>d **bold** & <tag> && << >> &&& \n";
+    let text = format!("MARK-HEAD\n{}MARK-TAIL", line.repeat(120));
+    answer_on_worker(&m, &text);
+    report_once(&m);
+    let hcfg = m.hub.config.read().unwrap().clone();
+    let before = m.hub_tg.lock().unwrap().len();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let parts: Vec<Value> = m.hub_tg.lock().unwrap()[before..]
+        .iter()
+        .filter_map(|b| serde_json::from_str::<Value>(b).ok())
+        .filter(|v| v["text"].as_str().is_some_and(|t| t.contains("&amp;")))
+        .collect();
+    assert!(parts.len() > 1, "{parts:?}");
+    let all: String = parts
+        .iter()
+        .map(|v| v["text"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        all.contains("MARK-HEAD") && all.contains("MARK-TAIL"),
+        "{all}"
+    );
+    for p in &parts {
+        let t = p["text"].as_str().unwrap();
+        assert!(t.len() <= crate::hub_report::MAX_REPLY_BYTES, "{}", t.len());
+        assert_eq!(t.matches("<b>").count(), t.matches("</b>").count(), "{t}");
+        assert!(!t.ends_with('&') && !t.contains("&am\n"), "{t}");
+    }
+}
