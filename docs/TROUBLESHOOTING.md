@@ -563,6 +563,15 @@ owner's env var, ok/warn/fail and days left without printing values.
   `[telegram.assistant] enabled` on in that worker's `config.toml`. An answer
   that never arrives: `atr logs` on the worker shows `chat reply left to the
   hub's chat bot`, and on the hub `hub: worker chat reply sent to chat`.
+- The hub's "thinking" message stays on `⏳ queued on worker <name>: <why>`
+  (#525): that worker's host gate holds the turn (its load, memory or
+  cooldown). With `[hub] assistant_hosts` set, a turn moves after
+  `assistant_move_after` (default `60s`) only when another worker is not
+  busy; `atr logs` on the hub shows `hub: moved a queued assistant turn`, or
+  `the assistant turn stays where it is` when the worker had started it or
+  runs an older atr. Without `assistant_hosts` the hub keeps one worker:
+  set it, or pin a lighter one with `[hub] assistant_worker`
+  ([hub-and-workers.md](hub-and-workers.md#chat-turns-on-the-least-loaded-worker)).
 - The chat answered only `success` (#400, before this fix): the CLI exited 0
   with no answer text, typically grok `--resume` of a session idle for days
   whose prompt prefix had changed. Now such a run is `empty_reply`: atr

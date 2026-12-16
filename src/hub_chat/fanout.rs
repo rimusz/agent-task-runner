@@ -194,6 +194,7 @@ fn chat_line(
     let how = match choice {
         Choice::Set(_) => "[hub] assistant_worker",
         Choice::Kept(_) | Choice::New { .. } => "the hub's pick",
+        Choice::Placed(_) => "[hub] assistant_hosts",
     };
     let name = &choice.worker().name;
     let got = answers

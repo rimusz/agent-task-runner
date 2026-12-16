@@ -1506,6 +1506,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
         _ = gated(role.runs_tasks(), crate::simidle::idle_loop(shared.clone())) => {}
         _ = gated(role.runs_tasks(), crate::emuidle::idle_loop(shared.clone())) => {}
         _ = gated(role.runs_hub(), crate::hub::run_loop(hub)) => {}
+        _ = gated(!role.runs_tasks(), crate::hub_chat::placement::tend_loop(shared.clone())) => {}
         _ = crate::shared_config::pull_loop(shared.clone()) => {}
         _ = shutdown_signal() => {
             tracing::info!("shutdown signal received; stopping atr serve");

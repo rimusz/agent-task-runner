@@ -49,7 +49,10 @@ atr worker drain --name <n> | undrain --name <n>
 # [telegram] allowed_chat_ids); assistant chat, its commands (/new /model /memory /items /remind
 # /skills /suggestions ...) and buttons go to one worker ([hub] assistant_worker = name | hub-host |
 # empty = hub picks and keeps; that worker's [telegram.assistant] must be on, its memory and
-# workspace are used, answers say "on worker <name>"); /watch goes to every worker;
+# workspace are used, answers say "on worker <name>"); [hub] assistant_hosts = ["hub", "least_loaded"]
+# places each turn on a worker that is not busy instead (#525; the "thinking" message says queued
+# on <worker>: <why> or thinking (worker <name>), and assistant_move_after = "60s" moves a turn
+# still queued on a busy worker); /watch goes to every worker;
 # listings (/tasks /usage /shadow /repos /providers /doctor /tokens /diag) go to every worker, one
 # message per worker under "worker <name>" (/repos /doctor /tokens /diag start with "hub service");
 # /enable /disable <worker>/<provider> and /providers <sub> <worker>/<provider> go to that worker;

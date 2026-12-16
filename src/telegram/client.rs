@@ -459,7 +459,7 @@ pub fn interim_working_text(agent_name: Option<&str>) -> String {
     format!("{INTERIM_PREFIX} {name} is thinking…")
 }
 
-pub(super) fn configured_agent_name(shared: &Shared) -> String {
+pub fn configured_agent_name(shared: &Shared) -> String {
     let cfg = shared.config.read().unwrap();
     let name = cfg.telegram.agent.name.trim();
     if name.is_empty() {
@@ -507,7 +507,9 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
     };
     let mut text = o.text;
     let interim = text.starts_with(INTERIM_PREFIX);
-    if interim && text != INTERIM_QUEUED_TEXT {
+    // A plain "… is thinking…" line takes this bot's agent name; a queued
+    // line or the hub's state of a turn (#525) is shown as it is.
+    if interim && is_working_text(&text) {
         text = interim_working_text(Some(&configured_agent_name(shared)));
     }
     if let Some(mid) = o.edit_message_id {
@@ -581,6 +583,51 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
                 .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
         }
     }
+}
+
+/// The plain interim line, `⏳ <name> is thinking…`, with any agent name.
+pub fn is_working_text(text: &str) -> bool {
+    text.starts_with(INTERIM_PREFIX) && text.trim_end().ends_with(" is thinking…")
+}
+
+/// #525, hub side: the "thinking" message this bot has up in `chat` (topic
+/// `thread`): its id and text.
+pub fn hub_interim(shared: &Shared, chat: i64, thread: Option<i64>) -> Option<(i64, String)> {
+    with_thread(thread, || interim_get(shared, chat)).map(|(id, _, text)| (id, text))
+}
+
+/// #525, hub side: show `text` on that "thinking" message in place, with
+/// `markup` (its Cancel button). False when none is up or the edit failed.
+pub fn edit_hub_interim(
+    shared: &Shared,
+    chat: i64,
+    thread: Option<i64>,
+    text: &str,
+    markup: Option<Value>,
+) -> bool {
+    with_thread(thread, || {
+        let Some((id, t, _)) = interim_get(shared, chat) else {
+            return false;
+        };
+        let cfg = shared.config.read().unwrap().telegram.clone();
+        let Some(token) = bot_token(&cfg) else {
+            return false;
+        };
+        let body = sanitize(text, &[&token]);
+        if !edit_message(&cfg, &token, chat, id, &body, markup, None) {
+            return false;
+        }
+        let _ = shared
+            .db
+            .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{body}"));
+        true
+    })
+}
+
+/// #525, hub side: send a message a worker answered outside a chat update.
+pub fn send_from_hub(shared: &Shared, o: Outgoing) {
+    let cfg = shared.config.read().unwrap().telegram.clone();
+    send_outgoing(shared, &cfg, o);
 }
 
 pub(super) fn interim_get(shared: &Shared, chat: i64) -> Option<(i64, i64, String)> {

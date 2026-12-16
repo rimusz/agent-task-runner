@@ -932,6 +932,20 @@ impl Db {
         Ok(())
     }
 
+    /// Bodies of `key`'s messages marked taken by `mark` (a sentinel, not a
+    /// run), oldest first (#525: a chat turn the hub moved to another
+    /// worker).
+    pub fn marked(&self, key: &str, mark: i64) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT body FROM messages
+               WHERE task_key = ?1 AND consumed_by_run = ?2
+               ORDER BY id ASC"#,
+        )?;
+        let rows = stmt.query_map(params![key, mark], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn unconsume_run(&self, run_id: i64) -> Result<()> {
         let conn = self.lock();
         conn.execute(

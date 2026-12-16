@@ -156,6 +156,15 @@ pub struct RawHub {
     /// one the hub picks and keeps.
     #[serde(default)]
     pub assistant_worker: String,
+    /// Where chat turns go, in order (#525): `hub` (the worker on the hub's
+    /// own host), `least_loaded`, or a `[[worker]]` name. Empty = today's
+    /// behaviour (`assistant_worker`, else one worker the hub picks and keeps).
+    #[serde(default)]
+    pub assistant_hosts: Vec<String>,
+    /// With `assistant_hosts` set: a turn still queued on a busy worker after
+    /// this long moves to another one (`0` = never). Default `60s`.
+    #[serde(default = "default_assistant_move_after")]
+    pub assistant_move_after: String,
     /// Opt-in per-PR watch on the hub (#511): checks open pull requests for
     /// merge conflicts, red required checks and unresolved review threads,
     /// queues at most one same-branch coding fix per head SHA, and pings the
@@ -361,6 +370,10 @@ fn default_ack_timeout() -> String {
     "3m".into()
 }
 
+fn default_assistant_move_after() -> String {
+    "60s".into()
+}
+
 fn default_cycle_max_age() -> String {
     "6h".into()
 }
@@ -397,6 +410,8 @@ impl Default for RawHub {
             upgrade_hold: false,
             command_token_file: String::new(),
             assistant_worker: String::new(),
+            assistant_hosts: Vec::new(),
+            assistant_move_after: default_assistant_move_after(),
             pr_watch: false,
             pr_watch_interval: default_pr_watch_interval(),
             pr_watch_quiet_after: default_pr_watch_quiet_after(),
@@ -516,6 +531,11 @@ pub struct HubConfig {
     pub command_token_file: Option<std::path::PathBuf>,
     /// `[hub] assistant_worker` (#447 part 3), trimmed. Empty = the hub picks.
     pub assistant_worker: String,
+    /// `[hub] assistant_hosts` (#525): chat placement order, trimmed and
+    /// checked. Empty = `assistant_worker` / the hub's kept pick.
+    pub assistant_hosts: Vec<String>,
+    /// `[hub] assistant_move_after` (#525). Zero = never move a queued turn.
+    pub assistant_move_after: Duration,
     /// `[hub] pr_watch` (#511): default off. Per-repo `[[repo]] pr_watch`
     /// overrides this for individual repos.
     pub pr_watch: bool,
@@ -559,6 +579,8 @@ impl Default for HubConfig {
             upgrade_hold: false,
             command_token_file: None,
             assistant_worker: String::new(),
+            assistant_hosts: Vec::new(),
+            assistant_move_after: Duration::from_secs(60),
             pr_watch: false,
             pr_watch_interval: Duration::from_secs(5 * 60),
             pr_watch_quiet_after: Duration::from_secs(120 * 60),
@@ -1108,6 +1130,15 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
     } else {
         parse_duration(ack_raw).context("[hub] ack_timeout")?
     };
+    let assistant_hosts = parse_assistant_hosts(&raw.assistant_hosts)?;
+    let move_raw = raw.assistant_move_after.trim();
+    let assistant_move_after = if move_raw.is_empty() {
+        Duration::from_secs(60)
+    } else if move_raw == "0" {
+        Duration::ZERO
+    } else {
+        parse_duration(move_raw).context("[hub] assistant_move_after")?
+    };
     if !raw.placement_max_load.is_finite() || raw.placement_max_load < 0.0 {
         bail!(
             "[hub] placement_max_load {} must be a finite number >= 0",
@@ -1194,11 +1225,36 @@ pub fn parse_hub(raw: RawHub) -> Result<HubConfig> {
         upgrade_hold: raw.upgrade_hold,
         command_token_file: crate::hub_report::token_path(&raw.command_token_file),
         assistant_worker: raw.assistant_worker.trim().to_string(),
+        assistant_hosts,
+        assistant_move_after,
         pr_watch: raw.pr_watch,
         pr_watch_interval,
         pr_watch_quiet_after,
         pr_watch_max_tries,
     })
+}
+
+/// `[hub] assistant_hosts` entries (#525): `hub` (or `hub-host`),
+/// `least_loaded` (or `least-loaded`), or a worker name; trimmed, the two
+/// words in their one spelling, no empty entry and none twice.
+fn parse_assistant_hosts(raw: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for e in raw {
+        let e = e.trim();
+        if e.is_empty() {
+            bail!("[hub] assistant_hosts has an empty entry");
+        }
+        let e = match e.to_ascii_lowercase().as_str() {
+            "hub" | "hub-host" | "hub_host" => crate::hub_chat::placement::HUB.to_string(),
+            "least_loaded" | "least-loaded" => crate::hub_chat::placement::LEAST_LOADED.to_string(),
+            _ => e.to_string(),
+        };
+        if out.contains(&e) {
+            bail!("[hub] assistant_hosts lists {e:?} twice");
+        }
+        out.push(e);
+    }
+    Ok(out)
 }
 
 fn parse_router(raw: &RawHubRouter) -> Result<HubRouterConfig> {
