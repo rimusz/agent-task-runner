@@ -236,16 +236,40 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
         if crate::hub_chat::placement::tends(&shared.db, &rest) {
             continue;
         }
-        let Ok(chat) = rest.split(':').next().unwrap_or("").parse::<i64>() else {
+        let mut parts = rest.split(':');
+        let Ok(chat) = parts.next().unwrap_or("").parse::<i64>() else {
             continue;
         };
-        // The record goes once the message says so; a failed edit is tried
-        // again on the next pass, for another hour at most.
-        let edited = bot_token(cfg).is_some_and(|token| {
-            client::edit_message(cfg, &token, chat, id, NO_ANSWER_TEXT, None, None)
+        let thread = parts
+            .next()
+            .and_then(|t| t.strip_prefix('t'))
+            .and_then(|t| t.parse::<i64>().ok());
+        let token = bot_token(cfg);
+        // The message says so, without its Cancel button (nothing is left
+        // to cancel here).
+        let mut told = token.as_deref().is_some_and(|token| {
+            let clear = json!({"inline_keyboard": []});
+            client::edit_message(cfg, token, chat, id, NO_ANSWER_TEXT, Some(clear), None)
         });
-        if !edited && now - t <= 2 * NO_ANSWER_SECS {
-            continue;
+        // An edit that keeps failing (the message is gone, or cannot be
+        // edited) for another hour: take it down and say so in a new
+        // message, never leave the "thinking" text silently.
+        if !told && now - t > 2 * NO_ANSWER_SECS {
+            if let Some(token) = token.as_deref() {
+                client::delete_message(cfg, token, chat, id);
+                told = with_thread(thread, || {
+                    client::send_message_mode(cfg, token, chat, NO_ANSWER_TEXT, None, None).is_ok()
+                });
+            }
+        }
+        if !told {
+            if now - t <= 24 * 3600 {
+                continue;
+            }
+            tracing::error!(
+                chat,
+                "hub: a \"thinking\" message with no answer could not be changed for a day; let go"
+            );
         }
         let _ = shared.db.meta_set(&format!("{prefix}{rest}"), "");
         disarm_typing(chat);

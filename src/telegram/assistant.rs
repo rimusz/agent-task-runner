@@ -1164,6 +1164,31 @@ fn doctor_test_delays() -> &'static Mutex<HashMap<PathBuf, Duration>> {
     D.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The delay the last background doctor run of each config waited first.
+#[cfg(test)]
+fn doctor_delays_asked() -> &'static Mutex<HashMap<PathBuf, Duration>> {
+    static D: OnceLock<Mutex<HashMap<PathBuf, Duration>>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The delay the last background doctor run for `config_path` waited.
+#[cfg(test)]
+pub(crate) fn doctor_delay_asked(config_path: &Path) -> Option<Duration> {
+    doctor_delays_asked()
+        .lock()
+        .unwrap()
+        .get(config_path)
+        .copied()
+}
+
+/// Make the cached doctor report of `config_path` `secs` older.
+#[cfg(test)]
+pub(crate) fn age_doctor_report(config_path: &Path, secs: u64) {
+    if let Some(r) = crate::util::lock_or_recover(doctor_reports()).get_mut(config_path) {
+        r.at = r.at.checked_sub(Duration::from_secs(secs)).unwrap_or(r.at);
+    }
+}
+
 #[cfg(test)]
 fn doctor_test_delay(config_path: &Path) -> Option<Duration> {
     doctor_test_delays()
@@ -1195,6 +1220,11 @@ fn refresh_doctor(shared: &Shared, delay: Duration) -> Option<tokio::task::JoinH
         return None;
     }
     let guard = RunningGuard(path.clone());
+    #[cfg(test)]
+    doctor_delays_asked()
+        .lock()
+        .unwrap()
+        .insert(path.clone(), delay);
     let cfg = shared.config.read().unwrap().clone();
     let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
     Some(tokio::spawn(async move {

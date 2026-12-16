@@ -103,10 +103,12 @@ const SEND_GRACE_SECS: i64 = 20;
 /// A turn whose row is over (not queued or running) while its message is
 /// still up is ended this long after.
 const IDLE_END_SECS: i64 = 90;
-/// A turn whose drop is not settled is tended (asked again) at most this
-/// long after its first message: its messages are taken on the old worker
-/// until the drop is settled.
+/// A turn whose drop is not settled is asked again for this long after its
+/// first message; then the old worker is asked to take its messages back
+/// instead (`undo`), so they run there ([`give_back`]).
 const KEEP_DROPPING_SECS: i64 = 24 * 3600;
+/// ... and that is asked for at most this long, then the turn is let go.
+const KEEP_GIVING_BACK_SECS: i64 = 7 * 24 * 3600;
 /// How often the hub looks at the turns it tends.
 const TEND_EVERY: Duration = Duration::from_secs(5);
 /// A turn's worker is read again when its last read is this old.
@@ -773,12 +775,6 @@ pub fn tend_turns(shared: &Shared) {
 /// One turn; false when it needs no more tending.
 fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     let t = unix_now();
-    // #538: a drop not settled is asked again for as long as it takes (its
-    // messages are taken on the old worker meanwhile), within a day.
-    if turn.dropping && t - turn.first > KEEP_DROPPING_SECS {
-        tracing::error!(worker = %turn.worker, task = %turn.key(), "hub: a drop of the assistant turn did not settle in a day; its messages stay taken on that worker");
-        return false;
-    }
     if !turn.dropping && t - turn.at.max(turn.posted) > KEEP_TURN_SECS {
         return false;
     }
@@ -803,6 +799,10 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     // moment, which is not its run, and the ask does not need the read, so
     // a slow or failed read never leaves the messages taken (#538).
     if turn.dropping {
+        // Not settled in a day: the old worker takes the messages back.
+        if t - turn.first > KEEP_DROPPING_SECS {
+            return give_back(shared, &w, turn, t);
+        }
         let why = format!("queued {}s", t - turn.at);
         move_turn(shared, cfg, &w, turn, &why);
         turn.save(&shared.db);
@@ -820,6 +820,7 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
             message_id: None,
             slack: None,
             thread: turn.thread,
+            id: String::new(),
         };
         send_held(shared, &w, turn, &like);
         turn.save(&shared.db);
@@ -908,6 +909,49 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     }
 }
 
+/// #538: a drop that did not settle in [`KEEP_DROPPING_SECS`] is undone:
+/// `w`, the worker it was asked of, takes back whatever the drop's mark
+/// took (nothing, when the drop never landed: then the messages are still
+/// queued there), and the turn stays there. Idempotent, so it is asked
+/// again until it goes through, for [`KEEP_GIVING_BACK_SECS`] at most.
+/// False when the turn is let go.
+fn give_back(shared: &Shared, w: &WorkerEntry, turn: &mut Turn, t: i64) -> bool {
+    let key = turn.key();
+    let undo = Request {
+        kind: Kind::Move,
+        chat: turn.chat,
+        text: format!("{MOVE_UNDO} {}", turn.drop_mark.max(1)),
+        key: key.clone(),
+        message_id: None,
+        slack: None,
+        thread: turn.thread,
+        id: String::new(),
+    };
+    match send(shared, w, &undo) {
+        Ok(_) => {
+            tracing::warn!(worker = %w.name, task = %key, "hub: a drop of the assistant turn did not settle in a day; its messages went back to that worker");
+            turn.dropping = false;
+            turn.stay = true;
+            turn.at = t;
+            send_held(shared, w, turn, &undo);
+            turn.save(&shared.db);
+            true
+        }
+        Err(e) if e.contains("not a move") => {
+            tracing::error!(worker = %w.name, task = %key, "hub: a drop of the assistant turn did not settle in a day and that worker is too old to take its messages back; they stay taken there (upgrade it)");
+            false
+        }
+        Err(e) if t - turn.first > KEEP_GIVING_BACK_SECS => {
+            tracing::error!(worker = %w.name, task = %key, "hub: the messages of an assistant turn whose drop never settled could not be given back in a week; they stay taken on that worker: {e}");
+            false
+        }
+        Err(e) => {
+            tracing::debug!(worker = %w.name, task = %key, "hub: giving an unsettled drop back failed; asked again: {e}");
+            true
+        }
+    }
+}
+
 /// A `running` row of a turn that waits behind a reply: is it this turn's
 /// own run (its `run_started_at` at or after the message joined)?
 fn own_run(turn: &mut Turn, view: &View, key: &str) -> bool {
@@ -977,8 +1021,9 @@ fn took_it(row: Option<Option<(&str, &str)>>, sent: i64) -> Option<bool> {
 
 /// Send the messages the hub kept with `turn` (while a drop of it was not
 /// settled) to `w`, where the turn stays: as one message when they fit in
-/// one request. Kept on the hub (and the turn free to move again) when a
-/// send fails.
+/// one request. What did not go through stays kept, tried again on the next
+/// pass. Each request carries an id of its own ([`Request::id`]), so one
+/// whose answer was lost is sent again without being taken twice (#538).
 fn send_held(shared: &Shared, w: &WorkerEntry, turn: &mut Turn, like: &Request) {
     if turn.held.is_empty() {
         return;
@@ -990,21 +1035,20 @@ fn send_held(shared: &Shared, w: &WorkerEntry, turn: &mut Turn, like: &Request) 
         turn.held.clone()
     };
     let n = parts.len();
+    let key = turn.key();
     for (i, text) in parts.into_iter().enumerate() {
+        let id = held_id(&key, turn.drop_mark, &text);
         let req = Request {
             kind: Kind::Chat,
             text,
             key: String::new(),
+            id,
             ..like.clone()
         };
         if let Err(e) = send(shared, w, &req) {
-            if ambiguous(&e) {
-                // It may be there already: never sent twice.
-                tracing::error!(worker = %w.name, task = %like.key, "hub: no answer to the kept messages; they may or may not have reached the worker and are not sent again: {e}");
-                continue;
-            }
-            tracing::warn!(worker = %w.name, task = %like.key, "hub: sending the kept messages failed; tried again on the next pass: {e}");
-            // The ones sent are not kept (all of them when they went as one).
+            tracing::warn!(worker = %w.name, task = %key, "hub: sending the kept messages failed; tried again on the next pass: {e}");
+            // The ones that went are not kept (all of them when they went
+            // as one).
             if n > 1 {
                 turn.held.drain(..i);
             }
@@ -1013,6 +1057,13 @@ fn send_held(shared: &Shared, w: &WorkerEntry, turn: &mut Turn, like: &Request) 
         }
     }
     turn.held.clear();
+}
+
+/// The [`Request::id`] of a kept message `text` of turn `key`: the same on
+/// every try.
+fn held_id(key: &str, mark: i64, text: &str) -> String {
+    let h = crate::util::sha256_hex(format!("{key}\n{mark}\n{text}").as_bytes());
+    format!("held-{}", &h[..32])
 }
 
 /// The turn `key` has a live row (`queued` or `running`) on that worker.
@@ -1091,6 +1142,7 @@ fn move_turn(
         message_id: None,
         slack: None,
         thread: turn.thread,
+        id: String::new(),
     };
     // The old worker answers with every message of the turn it dropped,
     // oldest first (one per `outgoing` entry).
@@ -1163,8 +1215,10 @@ fn move_turn(
                 } else {
                     bodies.clone()
                 };
-                for (i, body) in parts.into_iter().enumerate() {
-                    match send(shared, old, &chat(body)) {
+                turn.held.clear();
+                turn.stay = true;
+                for (i, body) in parts.iter().enumerate() {
+                    match send(shared, old, &chat(body.clone())) {
                         Ok(_) => {}
                         Err(e) if i == 0 && !ambiguous(&e) => {
                             tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; tried again: {e}");
@@ -1172,13 +1226,18 @@ fn move_turn(
                             turn.stay = false;
                             return;
                         }
+                        // The parts after it did not go: kept, and sent on
+                        // the next pass ([`send_held`]). One with no answer
+                        // is not sent again: this older worker cannot tell
+                        // a repeat ([`Request::id`]).
                         Err(e) => {
-                            tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; a message of it is lost (upgrade worker {}): {e}", old.name);
+                            let next = if ambiguous(&e) { i + 1 } else { i };
+                            tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed at part {}; {} part(s) kept to send again (upgrade worker {}): {e}", i + 1, parts.len() - next, old.name);
+                            turn.held = parts[next..].to_vec();
+                            return;
                         }
                     }
                 }
-                turn.held.clear();
-                turn.stay = true;
             }
             // Not known to be back there (refused, unreachable, or the
             // answer lost): the drop is asked again. Its mark gives the same

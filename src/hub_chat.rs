@@ -101,7 +101,17 @@ pub struct Request {
     /// worker ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<i64>,
+    /// #538: the id of a chat message the hub may send again after a lost
+    /// answer (a follow-up it kept during a move): the worker takes each id
+    /// once and answers a repeat with nothing. An older worker ignores it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
 }
+
+/// `meta` prefix (worker side): a chat request id ([`Request::id`]) taken,
+/// with when; kept a day.
+const META_REQ: &str = "hub_chat_req:";
+const KEEP_REQ_SECS: i64 = 86_400;
 
 /// One message of the worker's answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -893,6 +903,7 @@ fn request(kind: Kind, chat: i64, text: &str) -> Request {
             .then(crate::telegram::current_topic)
             .flatten(),
         slack,
+        id: String::new(),
     }
 }
 
@@ -1018,6 +1029,7 @@ pub fn command(
         message_id: None,
         slack,
         thread: None,
+        id: String::new(),
     };
     send(shared, w, &req)
 }
@@ -1317,7 +1329,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         Ok(r) => r,
         Err(e) => return err(400, &format!("bad request: {e}")),
     };
-    if req.text.len() > MAX_TEXT || req.key.len() > 200 {
+    if req.text.len() > MAX_TEXT || req.key.len() > 200 || req.id.len() > 100 {
         return err(400, "too long");
     }
     if req.kind == Kind::Message {
@@ -1380,7 +1392,36 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         };
     }
     tracing::info!(kind = ?req.kind, slack = req.slack.is_some(), "worker chat: command from the hub's chat bot");
-    match crate::telegram::run_forwarded(shared, &req) {
+    // #538: a chat message with an id is taken once: the hub sends it again
+    // when its answer was lost, and a repeat changes nothing.
+    let once =
+        (req.kind == Kind::Chat && !req.id.is_empty()).then(|| format!("{META_REQ}{}", req.id));
+    if let Some(meta) = &once {
+        let now = now().as_second();
+        for (id, at) in shared.db.meta_with_prefix(META_REQ).unwrap_or_default() {
+            if at
+                .parse::<i64>()
+                .map_or(true, |at| now - at > KEEP_REQ_SECS)
+            {
+                let _ = shared.db.meta_delete(&format!("{META_REQ}{id}"));
+            }
+        }
+        if shared.db.meta_get(meta).ok().flatten().is_some() {
+            tracing::info!(id = %req.id, "worker chat: the hub sent a message again that is here already; nothing changed");
+            return Reply {
+                code: 200,
+                body: json!({"ok": true, "outgoing": []}),
+            };
+        }
+        if let Err(e) = shared.db.meta_set(meta, &now.to_string()) {
+            return err(503, &format!("cannot record the message id: {e:#}"));
+        }
+    }
+    let ran = crate::telegram::run_forwarded(shared, &req);
+    if let (Err(_), Some(meta)) = (&ran, &once) {
+        let _ = shared.db.meta_delete(meta);
+    }
+    match ran {
         Ok((outs, docs)) => {
             let outs: Vec<Out> = outs
                 .iter()

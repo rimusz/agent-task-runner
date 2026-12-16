@@ -5060,3 +5060,85 @@ fn own_bot_sends_the_answer_before_the_thinking_message_goes() {
         .unwrap()
         .is_none_or(|v| v.is_empty()));
 }
+
+/// #543: a stale doctor report is used at once; its background refresh
+/// waits 5 s first, so it does not start beside the turn's own CLI.
+#[test]
+fn a_stale_doctor_report_is_refreshed_after_a_delay() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    super::assistant::set_doctor_test_delay(&shared.config_path, Duration::from_secs(30));
+    note_doctor_report(&shared.config_path, "ok    config   MARK-STALE\n".into());
+    super::assistant::age_doctor_report(&shared.config_path, 6 * 60);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (snap, source) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg78", None))));
+    assert_eq!(source, "stale", "{snap}");
+    assert!(snap.contains("MARK-STALE"), "{snap}");
+    assert_eq!(
+        super::assistant::doctor_delay_asked(&shared.config_path),
+        Some(Duration::from_secs(5))
+    );
+    rt.shutdown_background();
+}
+
+/// #541 notes: the hour notice takes the Cancel button off; when the edit
+/// keeps failing for another hour, the message is taken down and the notice
+/// goes as a new message (never the old "thinking" text left silently).
+#[test]
+fn the_hour_notice_clears_the_button_and_never_stays_silent() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let now = jiff::Timestamp::now().as_second();
+    let up = |age: i64| {
+        shared
+            .db
+            .meta_set(
+                "telegram_interim:42",
+                &format!("77:{}:⏳ thinking", now - age),
+            )
+            .unwrap();
+    };
+    let tg = |statuses: Vec<u16>| {
+        let (base, bodies) = stub_api(statuses);
+        shared.config.write().unwrap().telegram.api_base = base;
+        bodies
+    };
+    let cfg = || shared.config.read().unwrap().telegram.clone();
+    // After an hour: the text changes and the button goes.
+    up(NO_ANSWER_SECS + 60);
+    let bodies = tg(vec![200]);
+    assert_eq!(expire_hub_interims(&shared, &cfg(), now), 1);
+    let b = bodies.lock().unwrap().clone();
+    assert!(
+        b[0].contains("No answer came") && b[0].contains("\"inline_keyboard\":[]"),
+        "{b:?}"
+    );
+    // An edit that fails is tried again; the record stays meanwhile.
+    up(NO_ANSWER_SECS + 60);
+    tg(vec![400]);
+    assert_eq!(expire_hub_interims(&shared, &cfg(), now), 0);
+    assert!(shared
+        .db
+        .meta_get("telegram_interim:42")
+        .unwrap()
+        .is_some_and(|v| !v.is_empty()));
+    // Still failing an hour later: taken down, and said in a new message.
+    up(2 * NO_ANSWER_SECS + 60);
+    let bodies = tg(vec![400, 200, 200]);
+    assert_eq!(expire_hub_interims(&shared, &cfg(), now), 1);
+    let b = bodies.lock().unwrap().clone();
+    assert_eq!(b.len(), 3, "{b:?}");
+    assert!(b[1].contains("\"message_id\":77"), "deleted: {b:?}");
+    assert!(
+        b[2].contains("No answer came") && !b[2].contains("message_id"),
+        "{b:?}"
+    );
+    assert!(shared
+        .db
+        .meta_get("telegram_interim:42")
+        .unwrap()
+        .is_none_or(|v| v.is_empty()));
+}
