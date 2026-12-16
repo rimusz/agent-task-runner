@@ -1412,6 +1412,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         resume_delta,
     )?;
 
+    let stored_usage = recorded_usage.as_ref().map(|(u, _)| u.clone());
     let (usage_for_cache, reports_cache) = match recorded_usage {
         Some((u, raw)) => {
             let has = crate::cache_miss::usage_has_cache_numbers(&u, raw.as_ref());
@@ -1463,16 +1464,18 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
 
     if should_warn_low_cache(&shared.db, &key, result.session_id.as_deref())? {
-        if let Some(ratio) = cache_hit_ratio(&provider.kind, &result.usage) {
-            if ratio < cfg.cache_hit_warn_threshold {
-                tracing::warn!(
-                    provider = %provider.name,
-                    task = %key,
-                    hit = format!("{:.1}%", ratio * 100.0),
-                    threshold = format!("{:.0}%", cfg.cache_hit_warn_threshold * 100.0),
-                    "cache-hit ratio below threshold"
-                );
-            }
+        if let Some(ratio) = low_cache_hit(
+            &provider.kind,
+            stored_usage.as_ref(),
+            cfg.cache_hit_warn_threshold,
+        ) {
+            tracing::warn!(
+                provider = %provider.name,
+                task = %key,
+                hit = format!("{:.1}%", ratio * 100.0),
+                threshold = format!("{:.0}%", cfg.cache_hit_warn_threshold * 100.0),
+                "cache-hit ratio below threshold"
+            );
         }
     }
 
@@ -2682,7 +2685,8 @@ pub(super) fn record_run_usage(
         // is the whole conversation's running total. This run's tokens are
         // the finished steps the runner added up into `result.usage`; with
         // no step, the total only when the conversation is this run.
-        let Some((u, record)) = crate::providers::agy_run_usage(&result.usage, &result.usage_raw)
+        let Some((u, record)) =
+            crate::providers::agy_run_usage(&result.usage, &result.usage_raw, is_resume)
         else {
             tracing::info!(
                 run_id,
@@ -2747,6 +2751,18 @@ pub(super) fn is_cap_same_session_retry(
             .as_deref()
             .filter(|s| !s.is_empty())
             .is_none_or(|sid| Some(sid) == session)
+}
+
+/// The run's cache-hit ratio when it is below `threshold`, from the usage
+/// stored for the run (#533), not the runner's sum: for agy the sum can be
+/// empty (a one-turn total) or differ from the stored row. No stored usage
+/// (an agy run whose tokens are unknown) means no ratio.
+pub(super) fn low_cache_hit(
+    kind: &str,
+    stored: Option<&crate::providers::UsageNumbers>,
+    threshold: f64,
+) -> Option<f64> {
+    cache_hit_ratio(kind, stored?).filter(|r| *r < threshold)
 }
 
 /// Low-cache warning is only meaningful after a session has had a successful

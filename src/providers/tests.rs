@@ -468,6 +468,10 @@ fn agy_multi_step_run_adds_every_finished_step_once() {
 
 /// The runner's view of a run: summed usage and every usage event's raw.
 fn agy_run_from(text: &str) -> Option<(UsageNumbers, Value)> {
+    agy_run_from_resume(text, false)
+}
+
+fn agy_run_from_resume(text: &str, is_resume: bool) -> Option<(UsageNumbers, Value)> {
     let mut summed = UsageNumbers::default();
     let mut raws = Vec::new();
     for ev in parse_blob("agy", text) {
@@ -476,7 +480,7 @@ fn agy_run_from(text: &str) -> Option<(UsageNumbers, Value)> {
             raws.push(raw);
         }
     }
-    agy_run_usage(&summed, &raws)
+    agy_run_usage(&summed, &raws, is_resume)
 }
 
 #[test]
@@ -509,6 +513,39 @@ fn agy_run_usage_steps_first_then_a_one_turn_total_else_unknown() {
     // A json-mode object of a resumed conversation: unknown as well.
     let resumed_json = AGY_FIRST_JSON.replace("\"num_turns\":1", "\"num_turns\":3");
     assert!(agy_run_from(&resumed_json).is_none());
+    // No `num_turns` (#533): the total is this run only on a new
+    // conversation; a resumed run without the field is unknown, never the
+    // conversation's total stored as one run.
+    let no_turns = no_steps.replace("\"num_turns\":2,", "");
+    assert!(!no_turns.contains("num_turns"));
+    assert!(agy_run_from_resume(&no_turns, true).is_none());
+    let (u, _) = agy_run_from_resume(&no_turns, false).unwrap();
+    assert_eq!((u.input, u.output, u.cache_read), (24242, 45, 19895));
+    // `num_turns` wins over the resume flag when present.
+    assert!(agy_run_from_resume(&no_steps, false).is_none());
+    assert!(agy_run_from_resume(&one_turn, true).is_some());
+    // Steps are summed whatever the flag says.
+    assert!(agy_run_from_resume(AGY_RESUME, true).is_some());
+    // `thinking_tokens` are inside `output_tokens` in every recorded usage
+    // (total = input + output), so the stored output already counts them.
+    for text in [AGY_FIRST_JSON, AGY_RESUME, AGY_TOOLS] {
+        for v in text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        {
+            let u = v
+                .pointer("/usage")
+                .or_else(|| v.pointer("/result/usage"))
+                .or_else(|| v.pointer("/step_update/usage"));
+            let Some(u) = u else { continue };
+            assert!(u["thinking_tokens"].as_u64().unwrap() <= u["output_tokens"].as_u64().unwrap());
+            assert_eq!(
+                u["total_tokens"].as_u64(),
+                Some(u["input_tokens"].as_u64().unwrap() + u["output_tokens"].as_u64().unwrap()),
+                "{u}"
+            );
+        }
+    }
     // A step with usage but no `state` is not counted (its DONE may follow).
     let no_state = r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","usage":{"input_tokens":5,"output_tokens":1,"cache_read_tokens":0}}}"#;
     assert_eq!(parse_line("agy", no_state), Some(ParsedEvent::Heartbeat));

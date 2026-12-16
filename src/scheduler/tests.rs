@@ -146,6 +146,30 @@ fn record_run_usage_agy_without_steps_uses_a_one_turn_total_or_records_nothing()
     assert_eq!((u.input, u.output, u.cache_read), (21952, 23, 0));
     let rows = db.list_usage_for_run(run).unwrap();
     assert_eq!((rows[0].input, rows[0].output), (21952, 23));
+    // The low-hit warning reads the stored usage (#533): the runner's sum is
+    // empty here, so reading it would never warn about this 0% run.
+    assert!(low_cache_hit("agy", None, 0.5).is_none());
+    assert!(cache_hit_ratio("agy", &first.usage).is_none());
+    assert_eq!(low_cache_hit("agy", Some(&u), 0.5), Some(0.0));
+    assert!(low_cache_hit("agy", Some(&u), 0.0).is_none(), "not below");
+
+    // No `num_turns` (#533): a resumed run's total is unknown, a new
+    // conversation's total is the run.
+    let no_turns = || {
+        run_with(
+            serde_json::json!({"status":"SUCCESS","usage":{"input_tokens":24242,"output_tokens":45,"cache_read_tokens":19895}}),
+        )
+    };
+    let run = db.start_run("acme-z", "agy", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    assert!(record_run_usage(&db, run, Some(1), &agy, &no_turns(), true)
+        .unwrap()
+        .is_none());
+    assert!(db.list_usage_for_run(run).unwrap().is_empty());
+    let (u, _) = record_run_usage(&db, run, Some(1), &agy, &no_turns(), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!((u.input, u.output, u.cache_read), (24242, 45, 19895));
 }
 
 #[test]

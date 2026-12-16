@@ -19,7 +19,7 @@ pub(crate) fn flatten_for_chat(md: &str) -> String {
     // Inside an indented (4+ columns) code block.
     let mut in_indented = false;
     // The last non-blank line was a list item or belongs to one, so an
-    // indented line is a nested item, not code.
+    // indented line right under it is a nested item, not code.
     let mut in_list = false;
     let mut prev_blank = true;
     let mut i = 0;
@@ -52,7 +52,12 @@ pub(crate) fn flatten_for_chat(md: &str) -> String {
             i += 1;
             continue;
         }
-        if width >= 4 && prev_blank && !in_list {
+        // After a blank line a 4+ column line is code, unless it follows a
+        // list and is itself an item or a table (nested under that item).
+        if width >= 4
+            && prev_blank
+            && (!in_list || (!list_item(trimmed) && table_end(&lines, i).is_none()))
+        {
             in_indented = true;
             out.push(line.to_string());
             prev_blank = false;
@@ -164,7 +169,20 @@ fn is_rule(s: &str) -> bool {
 }
 
 /// GFM delimiter row: `| --- | :---: |`, `---|---`. Needs at least one `|`.
+/// One hyphen per cell is enough, as in GFM, so this is only asked of the
+/// row right under a table's first line.
 fn is_separator(line: &str) -> bool {
+    delimiter_row(line, 1)
+}
+
+/// A delimiter row with three or more hyphens per cell. Inside a table only
+/// this one starts a new table or is dropped, so a data row such as
+/// `| - | - |` stays a row.
+fn is_full_separator(line: &str) -> bool {
+    delimiter_row(line, 3)
+}
+
+fn delimiter_row(line: &str, min_hyphens: usize) -> bool {
     let t = line.trim();
     if !t.contains('|') {
         return false;
@@ -176,7 +194,7 @@ fn is_separator(line: &str) -> bool {
             let c = cell.trim();
             let c = c.strip_prefix(':').unwrap_or(c);
             let c = c.strip_suffix(':').unwrap_or(c);
-            !c.is_empty() && c.chars().all(|x| x == '-')
+            c.len() >= min_hyphens && c.chars().all(|x| x == '-')
         })
 }
 
@@ -198,13 +216,16 @@ fn table_end(lines: &[&str], i: usize) -> Option<usize> {
     };
     // Header + delimiter row (GFM). A later line is a row when it starts
     // with `|`, or has at least two cell breaks and as many as the header,
-    // so prose with one `|` right under a table stays prose.
+    // so prose with one `|` right under a table stays prose. A row with a
+    // full delimiter row under it is the header of the next table.
+    let next_header = |end: usize| lines.get(end + 1).is_some_and(|l| is_full_separator(l));
     if lines.get(i + 1).is_some_and(|l| is_separator(l)) {
         let breaks = split_cells(first).len().saturating_sub(1).max(2);
         let mut end = i + 2;
         while end < lines.len()
             && row_continues(lines[end])
             && (lines[end].trim_start().starts_with('|') || split_cells(lines[end]).len() > breaks)
+            && !next_header(end)
         {
             end += 1;
         }
@@ -217,10 +238,7 @@ fn table_end(lines: &[&str], i: usize) -> Option<usize> {
     }
     // A piped line with a delimiter row under it starts the next table.
     let mut end = i + 1;
-    while end < lines.len()
-        && is_piped_row(lines[end])
-        && !lines.get(end + 1).is_some_and(|l| is_separator(l))
-    {
+    while end < lines.len() && is_piped_row(lines[end]) && !next_header(end) {
         end += 1;
     }
     (end - i >= 2).then_some(end)
@@ -276,7 +294,7 @@ fn table_to_list(rows: &[&str]) -> Vec<String> {
     let body: Vec<Vec<String>> = rows
         .iter()
         .skip(if has_header { 2 } else { 0 })
-        .filter(|r| !is_separator(r))
+        .filter(|r| !is_full_separator(r))
         .map(|r| split_cells(r))
         .filter(|cells| cells.iter().any(|c| !c.is_empty()))
         .collect();
@@ -435,6 +453,52 @@ mod tests {
     fn a_list_continuation_after_a_blank_line_is_not_code() {
         let md = "- item\n\n    - nested after a blank";
         assert_eq!(flatten_for_chat(md), "• item\n\n  ◦ nested after a blank");
+    }
+
+    #[test]
+    fn a_row_of_dashes_is_data_not_a_dropped_delimiter() {
+        // #534: a body row of `-` cells is a row; only a full `---`
+        // delimiter row inside a table is dropped.
+        let md = "| a | b |\n|---|---|\n| 1 | 2 |\n| - | - |\n| 3 | 4 |";
+        assert_eq!(flatten_for_chat(md), "**a — b**\n• 1 — 2\n• - — -\n• 3 — 4");
+        // Headerless piped rows keep a dash row too.
+        let md = "| x | 1 |\n| y | 2 |\n| - | - |";
+        assert_eq!(flatten_for_chat(md), "• x — 1\n• y — 2\n• - — -");
+        // Right under the first line a one-hyphen row is the delimiter, as
+        // GFM renders it.
+        let md = "| a | b |\n|-|-|\n| 1 | 2 |";
+        assert_eq!(flatten_for_chat(md), "**a — b**\n• 1 — 2");
+    }
+
+    #[test]
+    fn back_to_back_tables_stay_two_tables() {
+        // #534: the second header is not a data row of the first table.
+        let md = "| a | b |\n|---|---|\n| 1 | 2 |\n| c | d |\n| :--- | ---: |\n| 3 | 4 |";
+        assert_eq!(
+            flatten_for_chat(md),
+            "**a — b**\n• 1 — 2\n**c — d**\n• 3 — 4"
+        );
+        // A header without outer pipes (its one-pipe body row needs a
+        // leading `|`, see `one_pipe_line_after_a_two_column_table_is_prose`).
+        let md = "| a | b |\n|---|---|\n| 1 | 2 |\nc | d\n---|---\n| 3 | 4";
+        assert_eq!(
+            flatten_for_chat(md),
+            "**a — b**\n• 1 — 2\n**c — d**\n• 3 — 4"
+        );
+    }
+
+    #[test]
+    fn indented_code_after_a_list_and_a_blank_line_is_kept() {
+        // #534: a blank line ends the item's hold on a 4-column line that is
+        // neither an item nor a table, so a code block there stays as is.
+        let md = "- install it:\n\n    # fetch\n    make\n    ---\n\n- next";
+        assert_eq!(
+            flatten_for_chat(md),
+            "• install it:\n\n    # fetch\n    make\n    ---\n\n• next"
+        );
+        // A table nested under an item after a blank line still converts.
+        let md = "1. Results:\n\n    | a | b |\n    |---|---|\n    | 1 | 2 |";
+        assert_eq!(flatten_for_chat(md), "1. Results:\n\n**a — b**\n• 1 — 2");
     }
 
     #[test]
