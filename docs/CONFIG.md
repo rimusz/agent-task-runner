@@ -322,7 +322,8 @@ already leave out `cache_read_tokens`. The terminal `result.usage` is the
 running total of the whole conversation and is not stored (#524). A run
 with no finished step (`--output-format json` in `args`, an older CLI, or a
 failure before the first model call) stores that total only when the
-conversation has one turn (`num_turns` 1); on a resumed conversation its
+conversation has one turn (`num_turns` 1, or, without that field, a run
+that started a new conversation); on a resumed conversation its
 tokens are not known, so it gets no usage row and counts as `unknown`, out of
 every hit rate. agy has no system-prompt slot, so the stable prefix stays in
 the prompt and `system_prompt_flag` is ignored. There is no dollar cost.
