@@ -938,7 +938,14 @@ request:
   that pull request carrying an explicit `VERDICT:` line. Workers skip comments
   starting `atr code (` during comment polling, like `atr-hub:` and
   `atr review (`. `/status` exposes `tasks[].verdict` and `tasks[].verdict_line`
-  for resting PR code-lane tasks as well as proof lanes.
+  for resting PR code-lane tasks as well as proof lanes. A pull request that
+  merged or closed before the task started cancels the task without running
+  the agent, and still gets that comment (#528).
+- **Verdict and delivery:** only `VERDICT: FAIL` keeps the commits off the
+  pull request (the task ends `needs_attention`). `NOT PROVEN`, `FLAKY` and a
+  missing verdict line still push fast-forward, so the work is on the pull
+  request next to a comment that says it is not proven; a hub passes that
+  coding lane only on `PASS` and ends it `not_proven` otherwise (#528).
 
 The output is set when the task is created; a comment (a follow-up) never
 changes it, and neither does `atr add --key <key>` (or `POST /tasks` with that
@@ -956,7 +963,11 @@ commit, on every run (a follow-up too): the no-op and delivery checks and
 `protect_tests` count only commits past it, not what earlier turns pushed.
 Delivery pushes to the branch, which updates its open pull request; with
 `--output pr` atr records that pull request, and opens a new one against
-`--base` only when the branch has none. A rejected push records no pull
+`--base` only when the branch has none. When the branch moved on origin
+while the task ran, atr rebases the run's own commits onto the new tip
+(`--rebase-merges`) and retries the fast-forward push once, as for an
+existing pull request; a rebase conflict or a rewritten branch is not
+retried and never force-pushed. A rejected push records no pull
 request: the task ends `needs_attention` with the unpushed commit, and the
 push error is in its result. `atr add`, `POST /tasks` and MCP `add_task`
 run the same checks before a task is made. A task on a named branch always
