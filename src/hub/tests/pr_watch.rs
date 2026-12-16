@@ -441,8 +441,8 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
 
     // Mark task finished on worker status and poll same head again -> still
     // only one task (deduped on head SHA, not merely held by the lock). The
-    // try left the head where it was: no progress, so the PR goes back to
-    // its owner now instead of waiting for a new head (#535).
+    // try left the head where it was: no progress, so the owner is told once
+    // now instead of the PR waiting in silence (#535); the watch goes on.
     let key1 = req.key.clone().unwrap();
     status.status.lock().unwrap()["tasks"] = json!([{"key": key1, "status": "waiting"}]);
     run_tick(&cfg, &db, &gh, &status, &act);
@@ -454,15 +454,23 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
     let rec = pr_watch::load_record(&db, REPO, 12).unwrap();
     assert_eq!(rec.tries_used, 1);
     assert_eq!(rec.last_result, "conflict");
-    assert!(rec.sent_back, "{rec:?}");
+    assert!(
+        !rec.sent_back,
+        "a new head still gets the tries left: {rec:?}"
+    );
     assert_eq!(rec.no_progress_head, "deadbeef1234");
+    assert_eq!(rec.no_progress_told, "deadbeef1234");
     let notices = act.notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].1, "app-owner");
     assert!(notices[0].2.contains("tries=1/2"), "{}", notices[0].2);
+    assert!(notices[0].2.contains("head unchanged"), "{}", notices[0].2);
     assert!(!pr_watch::has_active_fix(&db, REPO, 12));
     run_tick(&cfg, &db, &gh, &status, &act);
     assert_eq!(act.queued().len(), 1);
-    assert_eq!(act.notices().len(), 1, "sent back once");
+    assert_eq!(act.notices().len(), 1, "told once per head");
+    let rec = pr_watch::load_record(&db, REPO, 12).unwrap();
+    assert_eq!(rec.next_action, "already tried on this head (owner told)");
 }
 
 #[test]
@@ -1816,7 +1824,7 @@ fn timeout_or_transport_error_adopts_created_task_without_409_or_second_writer()
 
     // Tick 3: worker finishes `app-repo-pr-98-fix-1` on same head -> lock clears,
     // dedupe stops re-queueing, no duplicate task; the try made no progress,
-    // so the PR is sent back once (#535).
+    // so the owner is told once (#535).
     status.status.lock().unwrap()["tasks"] =
         json!([{"key": "app-repo-pr-98-fix-1", "status": "waiting"}]);
     act.set_now("2026-12-15T12:10:00Z");
@@ -1824,7 +1832,7 @@ fn timeout_or_transport_error_adopts_created_task_without_409_or_second_writer()
     let rec3 = pr_watch::load_record(&db, REPO, 98).unwrap();
     assert!(!pr_watch::has_active_fix(&db, REPO, 98));
     assert_eq!(rec3.tries_used, 1);
-    assert!(rec3.sent_back, "{rec3:?}");
+    assert!(!rec3.sent_back, "{rec3:?}");
     assert!(act.queued().is_empty());
     assert_eq!(act.notices().len(), 1);
 }

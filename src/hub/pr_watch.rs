@@ -235,10 +235,13 @@ pub struct PrWatchRecord {
     #[serde(default)]
     pub active_unknown_ticks: u32,
     /// The head SHA a fix try finished on without moving it: that try made
-    /// no progress, and the same head is never tried twice, so the PR goes
-    /// back to its owner instead of waiting for a new head (#535).
+    /// no progress, and the same head is never tried twice, so the owner is
+    /// told once instead of the PR waiting in silence for a new head (#535).
     #[serde(default)]
     pub no_progress_head: String,
+    /// The `no_progress_head` the owner was told about.
+    #[serde(default)]
+    pub no_progress_told: String,
     #[serde(default)]
     pub sent_back: bool,
     #[serde(default)]
@@ -1511,18 +1514,22 @@ impl Hub<'_> {
                 let dkey = dedupe_key(slug, pr.number, &pr.head_sha, kind);
                 let no_progress = !rec.no_progress_head.is_empty()
                     && rec.no_progress_head.eq_ignore_ascii_case(&pr.head_sha);
-                if rec.seen_keys.contains(&dkey) && no_progress {
+                let told = no_progress && rec.no_progress_told.eq_ignore_ascii_case(&pr.head_sha);
+                if rec.seen_keys.contains(&dkey) && no_progress && !told {
                     // The try on this head finished and left it as it was:
-                    // it is never tried again, so waiting for a new head
-                    // would leave the PR stuck short of the try cap.
+                    // it is never tried again, so tell the owner now rather
+                    // than wait in silence. A new head (anyone's push) still
+                    // gets the tries left under the cap.
                     tracing::info!(
                         repo = %slug,
                         pr = pr.number,
                         tries = rec.tries_used,
-                        "hub pr_watch: fix try made no progress; sending the PR back"
+                        "hub pr_watch: fix try made no progress; telling the owner"
                     );
-                    self.send_pr_back(&mut rec, max_tries);
+                    self.tell_no_progress(&mut rec, max_tries);
                     acted_now = true;
+                } else if rec.seen_keys.contains(&dkey) && told {
+                    rec.next_action = "already tried on this head (owner told)".into();
                 } else if rec.seen_keys.contains(&dkey) {
                     rec.next_action = "already tried on this head".into();
                 } else if pr.head_branch.trim().is_empty()
@@ -1742,6 +1749,49 @@ impl Hub<'_> {
                     "hub pr_watch: failed to notify owner of fork PR: {e:#}"
                 );
                 rec.next_action = format!("skipped (fork PR; notify pending: {e})");
+            }
+        }
+    }
+
+    /// One owner notice for a head a finished try left unchanged. Unlike
+    /// [`Self::send_pr_back`] the watch goes on: a new head still gets the
+    /// tries left under the cap.
+    fn tell_no_progress(&self, rec: &mut PrWatchRecord, max_tries: u32) {
+        let head = rec.head_sha.clone();
+        let Some(owner) = owner_for_repo(self.cfg, &rec.repo) else {
+            rec.no_progress_told = head;
+            rec.next_action = "already tried on this head (no owner configured)".into();
+            return;
+        };
+        let msg = format!(
+            "{}\nreason=the last fix try left the head unchanged; a new head gets the tries left",
+            format_sent_back(rec, max_tries, &owner)
+        );
+        let id = format!("pr_watch_no_progress:{}#{}:{head}", rec.repo, rec.number);
+        match self.env.act.notify_owner(&id, &owner, &msg, true) {
+            Ok(()) => {
+                rec.no_progress_told = head;
+                rec.next_action = format!("sent back to {owner} (no progress on this head)");
+                let _ = self.db.hub_record_event(
+                    &rec.repo,
+                    rec.number,
+                    "",
+                    "pr_watch_no_progress",
+                    &format!(
+                        "told {owner}: try {}/{max_tries} left head {} unchanged",
+                        rec.tries_used,
+                        short_sha(&rec.head_sha)
+                    ),
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    repo = %rec.repo,
+                    pr = rec.number,
+                    owner = %owner,
+                    "hub pr_watch: failed to notify owner: {e:#}"
+                );
+                rec.next_action = format!("send-back pending ({owner}): {e}");
             }
         }
     }
