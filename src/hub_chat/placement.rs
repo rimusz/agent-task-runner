@@ -460,6 +460,15 @@ pub fn chat_lock(chat: i64, thread: Option<i64>) -> std::sync::Arc<std::sync::Mu
         .clone()
 }
 
+/// The hub tends a turn for chat `id` (`<chat>` or `<chat>:t<topic>`, as
+/// the "thinking" message's record names it).
+pub fn tends(db: &crate::db::Db, id: &str) -> bool {
+    db.meta_get(&format!("{META_TURN}{id}"))
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.is_empty())
+}
+
 /// The turn the hub tends for `chat` (topic `thread`), if any.
 fn tended(db: &crate::db::Db, chat: i64, thread: Option<i64>) -> Option<Turn> {
     db.meta_get(&meta_key(chat, thread))

@@ -230,6 +230,12 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
         if now - t <= NO_ANSWER_SECS {
             continue;
         }
+        // A turn the hub still tends (queued, or a long run) keeps its
+        // message: the tending ends it, and a follow-up must still find
+        // that turn's worker. Only one no one tends any more is expired.
+        if crate::hub_chat::placement::tends(&shared.db, &rest) {
+            continue;
+        }
         let Ok(chat) = rest.split(':').next().unwrap_or("").parse::<i64>() else {
             continue;
         };

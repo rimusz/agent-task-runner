@@ -1365,3 +1365,40 @@ fn an_unsettled_drop_is_asked_again_when_the_status_read_fails() {
     assert!(t.worker == "m2" && !t.dropping, "{t:?}");
     assert_eq!(bodies(&m2.shared), ["first message"]);
 }
+
+/// #541 review: the hour limit leaves the "thinking" message of a turn the
+/// hub still tends (a long run): a follow-up still joins it on its worker.
+/// Once no one tends it, the message says no answer came.
+#[test]
+fn the_hour_limit_leaves_a_tended_turn_alone() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    let tg = m.hub.config.read().unwrap().telegram.clone();
+    let later = jiff::Timestamp::now().as_second() + crate::telegram::NO_ANSWER_SECS + 1;
+    assert_eq!(crate::telegram::expire_hub_interims(&m.hub, &tg, later), 0);
+    assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_some());
+    assert!(turn(&m).is_some());
+    // m1 is busy now, but the follow-up still joins the turn there.
+    seen(
+        &m,
+        "m1",
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "running"}]),
+            json!({}),
+        ),
+    );
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("follow-up")));
+    assert!(bodies(&m.worker).iter().any(|b| b.contains("follow-up")));
+    assert!(bodies(&m2.shared).is_empty());
+    // No one tends it any more: the message says so.
+    m.hub.db.meta_delete("hub_assistant_turn:42").unwrap();
+    assert_eq!(crate::telegram::expire_hub_interims(&m.hub, &tg, later), 1);
+    assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_none());
+}
