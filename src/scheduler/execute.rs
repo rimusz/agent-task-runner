@@ -1457,6 +1457,10 @@ pub(super) async fn run_claimed_with_proof_timings(
         shared
             .db
             .set_provider_session(&key, Some(&provider.name), Some(sid))?;
+        if assistant {
+            // #540: this session took the snapshot it was sent.
+            crate::telegram::commit_snapshot_hash(&shared, &key);
+        }
     } else {
         let own = shared.db.task_session(&key, &provider.name)?;
         shared

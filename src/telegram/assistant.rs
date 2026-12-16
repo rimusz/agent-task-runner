@@ -1208,9 +1208,27 @@ pub async fn assistant_snapshot(shared: &Shared) -> String {
     assistant_snapshot_timed(shared, None).await.0
 }
 
-/// `meta` key: hash of the doctor and config parts last sent to chat `key`.
+/// `meta` key: hash of the doctor and config parts last sent to chat `key`
+/// in a turn its CLI took.
 fn snapshot_hash_key(key: &str) -> String {
     format!("assistant.snapshot_hash.{key}")
+}
+
+/// `meta` key: that hash for the turn being prepared, until its CLI takes
+/// the prompt ([`commit_snapshot_hash`]).
+fn snapshot_pending_key(key: &str) -> String {
+    format!("assistant.snapshot_hash_pending.{key}")
+}
+
+/// #540: the CLI of chat `key` took this turn's prompt (it returned a
+/// session): the doctor and config it was sent count as sent. A turn whose
+/// CLI did not start leaves the last hash, so the next one gets them all.
+pub fn commit_snapshot_hash(shared: &Shared, key: &str) {
+    let pending = snapshot_pending_key(key);
+    if let Some(hash) = shared.db.meta_get(&pending).ok().flatten() {
+        let _ = shared.db.meta_set(&snapshot_hash_key(key), &hash);
+        let _ = shared.db.meta_delete(&pending);
+    }
 }
 
 /// [`assistant_snapshot`], and where its doctor part came from. `turn`:
@@ -1228,9 +1246,8 @@ pub async fn assistant_snapshot_timed(
     let config = redacted_config_view(&cfg, &shared.config_path);
     let hash = crate::util::sha256_hex(format!("{doctor}\n{config}").as_bytes());
     let same = turn.is_some_and(|(key, resumed)| {
-        let meta = snapshot_hash_key(key);
-        let last = shared.db.meta_get(&meta).ok().flatten();
-        let _ = shared.db.meta_set(&meta, &hash);
+        let last = shared.db.meta_get(&snapshot_hash_key(key)).ok().flatten();
+        let _ = shared.db.meta_set(&snapshot_pending_key(key), &hash);
         resumed && !doctor.is_empty() && last.as_deref() == Some(hash.as_str())
     });
     let mut out = String::new();

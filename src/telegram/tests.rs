@@ -2469,15 +2469,30 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
     let warm = t.elapsed();
     assert_eq!(source, "cached");
     assert!(snap.contains("MARK-DOCTOR"), "{snap}");
+    // That turn's CLI did not start: the next one gets it all again.
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    assert!(
+        snap.contains("MARK-DOCTOR"),
+        "not taken, sent again: {snap}"
+    );
+    // Its CLI took it (a session came back).
+    commit_snapshot_hash(&shared, "tg77");
     // The next turn resumes its session: doctor and config are the same.
     let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
     assert!(!snap.contains("MARK-DOCTOR"), "{snap}");
     assert!(snap.contains("Unchanged since the last snapshot"), "{snap}");
     assert!(snap.contains("### status"), "status every turn: {snap}");
-    // A changed report goes again in full.
+    commit_snapshot_hash(&shared, "tg77");
+    // A changed report goes again in full, and again after a turn whose
+    // CLI failed to start.
     note_doctor_report(&shared.config_path, "warn  config   MARK-CHANGED\n".into());
     let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
     assert!(snap.contains("MARK-CHANGED"), "{snap}");
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    assert!(snap.contains("MARK-CHANGED"), "{snap}");
+    commit_snapshot_hash(&shared, "tg77");
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    assert!(!snap.contains("MARK-CHANGED"), "{snap}");
     eprintln!("snapshot timing: no report {cold:?} (doctor 30s), cached {warm:?}");
     rt.shutdown_background();
 }

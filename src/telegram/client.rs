@@ -509,8 +509,11 @@ pub enum Delivery {
     /// It never reached Telegram (DNS, connect, 429 or 5xx after the
     /// in-call retries): sending it again cannot post it twice.
     NotDelivered,
-    /// Refused for good, no bot token, or unknown (a read timeout after the
-    /// request went out): sending it again could post it twice.
+    /// Not in the chat for sure: Telegram refused it (HTTP 4xx), or there
+    /// is no bot token. Sending it again would be refused again.
+    Refused,
+    /// Unknown (a read timeout after the request went out): sending it
+    /// again could post it twice.
     Unknown,
 }
 
@@ -519,6 +522,8 @@ impl Delivery {
         match r {
             Ok(_) => Delivery::Sent,
             Err(e) if e.starts_with(NOT_DELIVERED) => Delivery::NotDelivered,
+            // `classify_status`: a definite answer from Telegram.
+            Err(e) if e.starts_with("HTTP ") => Delivery::Refused,
             Err(_) => Delivery::Unknown,
         }
     }
@@ -526,7 +531,7 @@ impl Delivery {
 
 fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> Delivery {
     let Some(token) = bot_token(cfg) else {
-        return Delivery::Unknown;
+        return Delivery::Refused;
     };
     let mut text = o.text;
     let interim = text.starts_with(INTERIM_PREFIX);

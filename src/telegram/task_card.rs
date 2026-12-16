@@ -739,7 +739,7 @@ pub(crate) fn send_task_reply(
         }
         super::Delivery::Sent
     } else {
-        super::Delivery::Unknown
+        super::Delivery::Refused
     }
 }
 

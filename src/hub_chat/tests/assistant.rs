@@ -347,8 +347,9 @@ fn telegram_answering(
 }
 
 /// #540: an answer Telegram refused (HTTP 400, plain text too) is not sent
-/// again. A send whose delivery is unknown is treated the same way, so it
-/// cannot post twice.
+/// again (nor is one whose delivery is unknown, so it cannot post twice).
+/// The refused one is not in the chat: the "thinking" message says so
+/// instead of going as if it had been answered.
 #[test]
 fn an_answer_telegram_refuses_for_good_is_not_sent_again() {
     let m = assistant_mesh();
@@ -375,6 +376,17 @@ fn an_answer_telegram_refuses_for_good_is_not_sent_again() {
     };
     let n = sends(&got);
     assert!(n >= 1);
+    let seen = got.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(p, b)| p.ends_with("/editMessageText") && b.contains("could not be delivered")),
+        "the undelivered line: {seen:#?}"
+    );
+    assert!(
+        !seen.iter().any(|(p, _)| p.ends_with("/deleteMessage")),
+        "not taken down as answered: {seen:#?}"
+    );
+    assert!(!interim_up(&m));
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     assert_eq!(sends(&got), n, "not sent again");
 }

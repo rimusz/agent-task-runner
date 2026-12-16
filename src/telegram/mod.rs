@@ -48,9 +48,9 @@ use assistant::is_driveable_command;
 pub use assistant::{
     apply_assistant_timeout, assistant_reply, assistant_retrying, assistant_snapshot,
     assistant_snapshot_timed, assistant_stable_suffix, assistant_task_key, chat_from_assistant_key,
-    deliver_assistant_result, ensure_assistant_repo, ensure_host_dir, extend_assistant_prefix,
-    is_assistant_key, note_doctor_report, parse_atr_commands, run_diag_followup,
-    thread_from_assistant_key,
+    commit_snapshot_hash, deliver_assistant_result, ensure_assistant_repo, ensure_host_dir,
+    extend_assistant_prefix, is_assistant_key, note_doctor_report, parse_atr_commands,
+    run_diag_followup, thread_from_assistant_key,
 };
 use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,

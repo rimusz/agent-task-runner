@@ -751,12 +751,22 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                     continue;
                 }
                 let _ = db.meta_delete(&format!("{TRIES}{id}"));
+                // Not in the chat for sure: given up, or refused (never
+                // sent again either: it would be refused again).
+                let refused = delivery == crate::telegram::Delivery::Refused;
                 if gave_up {
                     tracing::error!(
                         worker = %worker,
                         task = %a.task,
                         tries = MAX_SEND_TRIES,
                         "hub: worker chat reply could not be delivered; dropped"
+                    );
+                } else if refused {
+                    tracing::error!(
+                        worker = %worker,
+                        task = %a.task,
+                        send_ms,
+                        "hub: worker chat reply refused by the chat; dropped"
                     );
                 } else {
                     tracing::info!(
@@ -786,7 +796,7 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                         if crate::hub_chat::placement::answer_ends_interim(
                             shared, chat, thread, &mut kept,
                         ) {
-                            if gave_up {
+                            if gave_up || refused {
                                 crate::telegram::fail_hub_interim(
                                     shared,
                                     &cfg.telegram,
