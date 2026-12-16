@@ -236,7 +236,7 @@ The goal is high prompt-cache hit rates on first runs and resumes.
 | Provider affinity | Retries and follow-ups stay on the same provider and session. Work still inside `cache_window` (Claude ~5m, others 60m) is scheduled first; remaining queued tasks for that provider are batched next. |
 | Ollama | OpenCode `keepAlive` default `24h`. At most one inflight task per model. |
 | Metrics | Headline hit% is only runs with ≥ 40k prompt tokens (`[cache] headline_min_input`). First-run and resume rates are shown separately. Short runs are listed but excluded from the headline. Same split in `atr usage`, `atr status`, and the dashboard. |
-| agy token counts | agy's `input_tokens` leave the cache reads out, so atr stores them as they are (Codex and Gemini are the kinds whose input includes the reads and are reduced). agy hit = `cache_read / (input + cache_read)`. In `stream-json` each finished `step_update` (one model call) carries its own `usage`, and atr adds those up for the run. The final `result.usage` is the running total of the whole conversation, so after a `--conversation` resume it also holds every earlier run; atr does not store it. A run with no finished step stores that total only when the conversation has one turn; otherwise it gets no usage row and is `unknown`, out of hit rates. Runs recorded before this fix show agy at 0 input and about 100% hit (#524). |
+| agy token counts | agy's `input_tokens` leave the cache reads out, so atr stores them as they are (Codex and Gemini are the kinds whose input includes the reads and are reduced). agy hit = `cache_read / (input + cache_read)`. In `stream-json` each finished `step_update` (one model call) carries its own `usage`, and atr adds those up for the run. The final `result.usage` is the running total of the whole conversation, so after a `--conversation` resume it also holds every earlier run; atr does not store it. A run with no finished step stores that total only when the conversation has one turn (`num_turns` 1, or no `num_turns` on a run that did not resume); otherwise it gets no usage row and is `unknown`, out of hit rates. Runs recorded by v0.1.60 through v0.1.92 show agy at 0 input and about 100% hit (#524). |
 | Miss classification | Each finished run is classified as `hit`, `expected_cold`, `avoidable` (idle gap > cache lifetime or changed system prompt / `--mcp-config` / model / `extra_args`), or `unknown` (no cache numbers reported). Stored on `runs`, surfaced in `atr tasks <key>`, `atr usage` (with avoidable idle-gap buckets for keep-warm tuning), dashboard JSON/UI, `atr doctor` (24 h rate check), and opt-in `cache_miss` notifications. |
 
 **What you control**
@@ -916,7 +916,14 @@ request:
   that pull request carrying an explicit `VERDICT:` line. Workers skip comments
   starting `atr code (` during comment polling, like `atr-hub:` and
   `atr review (`. `/status` exposes `tasks[].verdict` and `tasks[].verdict_line`
-  for resting PR code-lane tasks as well as proof lanes.
+  for resting PR code-lane tasks as well as proof lanes. A pull request that
+  merged or closed before the task started cancels the task without running
+  the agent, and still gets that comment (#528).
+- **Verdict and delivery:** only `VERDICT: FAIL` keeps the commits off the
+  pull request (the task ends `needs_attention`). `NOT PROVEN`, `FLAKY` and a
+  missing verdict line still push fast-forward, so the work is on the pull
+  request next to a comment that says it is not proven; a hub passes that
+  coding lane only on `PASS` and ends it `not_proven` otherwise (#528).
 
 The output is set when the task is created; a comment (a follow-up) never
 changes it, and neither does `atr add --key <key>` (or `POST /tasks` with that
@@ -934,7 +941,11 @@ commit, on every run (a follow-up too): the no-op and delivery checks and
 `protect_tests` count only commits past it, not what earlier turns pushed.
 Delivery pushes to the branch, which updates its open pull request; with
 `--output pr` atr records that pull request, and opens a new one against
-`--base` only when the branch has none. A rejected push records no pull
+`--base` only when the branch has none. When the branch moved on origin
+while the task ran, atr rebases the run's own commits onto the new tip
+(`--rebase-merges`) and retries the fast-forward push once, as for an
+existing pull request; a rebase conflict or a rewritten branch is not
+retried and never force-pushed. A rejected push records no pull
 request: the task ends `needs_attention` with the unpushed commit, and the
 push error is in its result. `atr add`, `POST /tasks` and MCP `add_task`
 run the same checks before a task is made. A task on a named branch always

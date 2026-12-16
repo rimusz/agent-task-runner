@@ -220,11 +220,21 @@ fn is_agy_step(v: &Value) -> bool {
 /// - No step, only the final result (an older CLI, a run that failed before
 ///   its first finished step, or `--output-format json`): its usage is the
 ///   conversation's running total, which is this run only when the
-///   conversation has one turn (`num_turns` 1 or absent).
+///   conversation has one turn: `num_turns` 1, or, when the field is
+///   missing, a run that started a new conversation (`sent_session` false:
+///   no `--conversation` id was passed).
 /// - Otherwise `None`: the run's tokens are not known. It gets no usage row,
 ///   so it is `unknown` for the cache classifier and left out of hit rates
 ///   instead of counting as a measured run with zero tokens.
-pub fn agy_run_usage(summed: &UsageNumbers, usage_raw: &[Value]) -> Option<(UsageNumbers, Value)> {
+///
+/// agy's `thinking_tokens` are part of `output_tokens` (every recorded step
+/// and result has `total_tokens` = input + output), so the stored output
+/// already counts them.
+pub fn agy_run_usage(
+    summed: &UsageNumbers,
+    usage_raw: &[Value],
+    sent_session: bool,
+) -> Option<(UsageNumbers, Value)> {
     let steps = usage_raw.iter().any(is_agy_step);
     let terminal = usage_raw
         .iter()
@@ -248,11 +258,11 @@ pub fn agy_run_usage(summed: &UsageNumbers, usage_raw: &[Value]) -> Option<(Usag
         return Some((summed.clone(), record));
     }
     let terminal = terminal?;
-    let turns = terminal
-        .get("num_turns")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1);
-    if turns > 1 {
+    let one_turn = match terminal.get("num_turns").and_then(|v| v.as_u64()) {
+        Some(turns) => turns <= 1,
+        None => !sent_session,
+    };
+    if !one_turn {
         return None;
     }
     Some((extract_usage("agy", terminal), terminal.clone()))
