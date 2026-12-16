@@ -290,10 +290,16 @@ pub struct Turn {
     /// row is that reply, not this turn.
     #[serde(default)]
     pub behind: bool,
-    /// `run_started_at` of the reply it waits behind: another one is this
-    /// turn's own run.
+    /// When the latest message joined the turn (unix seconds): a run that
+    /// started at or after it is this turn's own, not the reply it waited
+    /// behind.
     #[serde(default)]
-    pub behind_run: String,
+    pub joined: i64,
+    /// The hub saw the turn's run start (a `running` row, or a message
+    /// queued behind it): a message that joins it now waits for that run's
+    /// answer first.
+    #[serde(default)]
+    pub started: bool,
     /// A drop whose answer was lost: the old worker may have let go of the
     /// turn already, so its "not queued" means the hub's copy moves.
     #[serde(default)]
@@ -459,7 +465,9 @@ pub fn took(
         turn.text = req.text.clone();
         turn.texts.push(req.text.clone());
         turn.behind = turn.behind || behind;
-        turn.prior_answer = turn.prior_answer || behind;
+        turn.prior_answer = turn.prior_answer || behind || turn.started;
+        turn.started = turn.started || behind;
+        turn.joined = unix_now();
         turn.save(&shared.db);
         return;
     }
@@ -504,8 +512,11 @@ pub fn took(
     turn.shown = o.text.clone();
     turn.markup = o.markup.clone();
     turn.behind = behind;
-    turn.prior_answer = turn.prior_answer || behind;
-    turn.behind_run.clear();
+    // Joining a turn whose run started (its answer not through yet): that
+    // answer is the earlier reply's, not this message's.
+    turn.prior_answer = turn.prior_answer || behind || turn.started;
+    turn.started = turn.started || behind;
+    turn.joined = t;
     turn.save(&shared.db);
 }
 
@@ -539,7 +550,6 @@ pub fn answer_ends_interim(
     turn.prior_answer = false;
     if turn.behind {
         turn.behind = false;
-        turn.behind_run.clear();
         turn.at = unix_now();
         let agent = crate::telegram::configured_agent_name(shared);
         let text = state_text(&agent, &turn.worker, TurnState::Queued(None), turn.moved());
@@ -688,6 +698,7 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
         Some((status, _)) if status == "running" => {
             let text = state_text(&agent, &turn.worker, TurnState::Running, turn.moved());
             show(shared, turn, text);
+            turn.started = true;
             // A drop whose answer was lost stays to be settled: a dispatch
             // tick may show a dropped turn running for a moment.
             turn.at = t;
@@ -753,8 +764,7 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
 }
 
 /// A `running` row of a turn that waits behind a reply: is it this turn's
-/// own run (another `run_started_at` than the reply's)? The first one seen
-/// is taken as the reply's.
+/// own run (its `run_started_at` at or after the message joined)?
 fn own_run(turn: &mut Turn, view: &View, key: &str) -> bool {
     let started = view
         .status
@@ -769,18 +779,11 @@ fn own_run(turn: &mut Turn, view: &View, key: &str) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if started.is_empty() {
-        return false;
-    }
-    if turn.behind_run.is_empty() {
-        turn.behind_run = started;
-        return false;
-    }
-    if turn.behind_run != started {
+    let own = crate::rfc3339::parse(&started).is_some_and(|at| at.as_second() >= turn.joined);
+    if own {
         turn.behind = false;
-        return true;
     }
-    false
+    own
 }
 
 /// Edit the "thinking" message to `text` when it says something else.

@@ -622,6 +622,10 @@ fn a_follow_up_waits_for_a_move_and_goes_where_the_turn_went() {
     );
 }
 
+fn at(secs: i64) -> String {
+    crate::rfc3339::secs(jiff::Timestamp::from_second(secs).unwrap())
+}
+
 #[test]
 fn a_follow_up_behind_a_reply_shows_thinking_when_its_own_run_starts() {
     let m = mesh_with(ASSISTANT);
@@ -632,7 +636,8 @@ fn a_follow_up_behind_a_reply_shows_thinking_when_its_own_run_starts() {
     send_all(&m, say(&m.hub, &tg_msg("first")));
     running_on(&m.worker);
     send_all(&m, say(&m.hub, &tg_msg("second")));
-    let run = |started: &str| {
+    let joined = turn(&m).unwrap().joined;
+    let run = |started: String| {
         report(
             0.5,
             None,
@@ -640,15 +645,79 @@ fn a_follow_up_behind_a_reply_shows_thinking_when_its_own_run_starts() {
             json!({}),
         )
     };
-    seen(&m, "m1", run("2026-12-15T10:00:00Z"));
+    // The reply it waits behind started before it joined.
+    seen(&m, "m1", run(at(joined - 30)));
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(turn(&m).unwrap().behind);
-    // Another run: the follow-up's own, started before the hub saw it queued.
-    seen(&m, "m1", run("2026-12-15T10:00:30Z"));
+    // A run started after it joined: its own.
+    seen(&m, "m1", run(at(joined + 5)));
     crate::hub_chat::placement::tend_turns(&m.hub);
     let t = turn(&m).unwrap();
     assert!(!t.behind, "{t:?}");
     assert!(t.shown.ends_with("is thinking… (worker m1)"), "{}", t.shown);
+}
+
+#[test]
+fn a_follow_up_whose_own_run_is_the_first_read_shows_thinking() {
+    let m = mesh_with(ASSISTANT);
+    let _m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first")));
+    running_on(&m.worker);
+    send_all(&m, say(&m.hub, &tg_msg("second")));
+    let joined = turn(&m).unwrap().joined;
+    // The reply ended and the follow-up's run started before the next read.
+    seen(
+        &m,
+        "m1",
+        report(
+            0.5,
+            None,
+            json!([{"key": "tg42", "status": "running", "run_started_at": at(joined + 2)}]),
+            json!({}),
+        ),
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.behind, "{t:?}");
+    assert!(t.shown.ends_with("is thinking… (worker m1)"), "{}", t.shown);
+}
+
+#[test]
+fn a_follow_up_after_the_run_ended_still_waits_for_its_answer() {
+    let m = mesh_with(ASSISTANT);
+    let _m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first")));
+    // The hub saw the first run start.
+    seen(
+        &m,
+        "m1",
+        report(
+            0.5,
+            None,
+            json!([{"key": "tg42", "status": "running"}]),
+            json!({}),
+        ),
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(turn(&m).unwrap().started);
+    // The run ended on m1 (not in flight) but its answer is not through
+    // the hub yet: a follow-up is accepted there and joins the turn.
+    send_all(&m, say(&m.hub, &tg_msg("second")));
+    let t = turn(&m).unwrap();
+    assert!(t.prior_answer && !t.behind, "{t:?}");
+    // The first answer is flushed: the follow-up keeps the turn.
+    let mut kept = std::collections::HashSet::new();
+    assert!(!crate::hub_chat::placement::answer_ends_interim(
+        &m.hub, 42, None, &mut kept
+    ));
+    assert!(turn(&m).is_some());
+    assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_some());
 }
 
 #[test]
@@ -826,7 +895,7 @@ fn the_earlier_answer_flushed_after_the_follow_up_started_keeps_its_turn() {
         report(
             0.5,
             None,
-            json!([{"key": "tg42", "status": "running", "run_started_at": "2026-12-15T10:00:30Z"}]),
+            json!([{"key": "tg42", "status": "running", "run_started_at": at(turn(&m).unwrap().joined + 5)}]),
             json!({}),
         ),
     );
