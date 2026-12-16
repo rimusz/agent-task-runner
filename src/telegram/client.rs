@@ -432,6 +432,68 @@ pub const INTERIM_PREFIX: &str = "⏳";
 /// Shown when `[telegram.agent] name` is empty.
 const THINKING_NAME_FALLBACK: &str = "Atr";
 
+/// `meta` key: an answer reached this chat while no "thinking" message was up
+/// (unix seconds).
+fn answered_meta_key(chat: i64) -> String {
+    format!("{}:answered", interim_meta_key(chat))
+}
+
+/// `meta` key: the hub handed a turn of this chat to a worker and has not
+/// sent its "thinking" message yet (unix seconds).
+fn routed_meta_key(chat: i64) -> String {
+    format!("{}:routed", interim_meta_key(chat))
+}
+
+/// Hub side (#540): a turn of `chat` goes to a worker now.
+pub(super) fn note_turn_routed(shared: &Shared, chat: i64) {
+    let now = Timestamp::now().as_second();
+    let _ = shared.db.meta_set(&routed_meta_key(chat), &now.to_string());
+}
+
+pub(super) fn clear_turn_routed(shared: &Shared, chat: i64) {
+    let _ = shared.db.meta_delete(&routed_meta_key(chat));
+}
+
+/// A turn of `chat` was handed to a worker within [`ANSWER_FIRST_SECS`] and
+/// its "thinking" message has not gone out.
+pub(super) fn turn_awaits_interim(shared: &Shared, chat: i64) -> bool {
+    shared
+        .db
+        .meta_get(&routed_meta_key(chat))
+        .ok()
+        .flatten()
+        .and_then(|t| t.parse::<i64>().ok())
+        .is_some_and(|at| Timestamp::now().as_second() - at <= ANSWER_FIRST_SECS)
+}
+
+/// How long an answer that came first stops a late "thinking" message.
+const ANSWER_FIRST_SECS: i64 = 60;
+
+/// Hub side (#540): an assistant answer went out before the "thinking"
+/// message for its turn was recorded. That message is not sent.
+pub(super) fn note_answer_before_interim(shared: &Shared, chat: i64) {
+    let now = Timestamp::now().as_second();
+    let _ = shared
+        .db
+        .meta_set(&answered_meta_key(chat), &now.to_string());
+}
+
+/// True (once) when an answer came first within [`ANSWER_FIRST_SECS`].
+fn answer_came_first(shared: &Shared, chat: i64) -> bool {
+    let key = answered_meta_key(chat);
+    let Some(at) = shared
+        .db
+        .meta_get(&key)
+        .ok()
+        .flatten()
+        .and_then(|t| t.parse::<i64>().ok())
+    else {
+        return false;
+    };
+    let _ = shared.db.meta_delete(&key);
+    Timestamp::now().as_second() - at <= ANSWER_FIRST_SECS
+}
+
 pub(super) fn interim_meta_key(chat: i64) -> String {
     match current_thread() {
         Some(t) => format!("telegram_interim:{chat}:t{t}"),
@@ -496,14 +558,15 @@ pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
 
 /// Send an outgoing message; interim assistant messages are tracked so they
 /// can be edited when a provider is chosen and when the reply arrives.
-pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
+/// True when Telegram took it (sent or edited).
+pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> bool {
     let thread = o.thread_id;
-    with_thread(thread, || send_outgoing_inner(shared, cfg, o));
+    with_thread(thread, || send_outgoing_inner(shared, cfg, o))
 }
 
-fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
+fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> bool {
     let Some(token) = bot_token(cfg) else {
-        return;
+        return false;
     };
     let mut text = o.text;
     let interim = text.starts_with(INTERIM_PREFIX);
@@ -536,7 +599,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
         if let (true, Some(key)) = (edited, o.task_key.as_deref()) {
             bind_task_message(shared, o.chat_id, mid, key);
         }
-        return;
+        return edited;
     }
     if let Some(html) = text.strip_prefix(HTML_MARK) {
         let body = sanitize_full(html, &[&token]);
@@ -558,7 +621,16 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
         if let (Some(key), Ok(Some(id))) = (o.task_key.as_deref(), &mid) {
             bind_task_message(shared, o.chat_id, *id, key);
         }
-        return;
+        return mid.is_ok();
+    }
+    if interim {
+        let first = answer_came_first(shared, o.chat_id);
+        clear_turn_routed(shared, o.chat_id);
+        if first {
+            // Its answer is already in the chat: no "thinking" under it.
+            disarm_typing(o.chat_id);
+            return true;
+        }
     }
     let body = sanitize(&text, &[&token]);
     let markup = if interim && o.markup.is_none() {
@@ -583,6 +655,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
                 .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
         }
     }
+    mid.is_ok()
 }
 
 /// The plain interim line, `⏳ <name> is thinking…`, with any agent name.
@@ -627,7 +700,7 @@ pub fn edit_hub_interim(
 /// #525, hub side: send a message a worker answered outside a chat update.
 pub fn send_from_hub(shared: &Shared, o: Outgoing) {
     let cfg = shared.config.read().unwrap().telegram.clone();
-    send_outgoing(shared, &cfg, o);
+    let _ = send_outgoing(shared, &cfg, o);
 }
 
 pub(super) fn interim_get(shared: &Shared, chat: i64) -> Option<(i64, i64, String)> {

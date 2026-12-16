@@ -24,6 +24,8 @@ pub(super) async fn run_claimed_with_proof_timings(
 ) -> Result<()> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let assistant = crate::telegram::is_assistant_key(&key);
+    // #540: where an assistant turn's time goes before its CLI starts.
+    let mut stages = crate::telegram::turn::Stages::start();
     if assistant {
         provider =
             crate::telegram::apply_assistant_timeout(&provider, cfg.telegram.assistant.timeout);
@@ -92,9 +94,20 @@ pub(super) async fn run_claimed_with_proof_timings(
         provider.run_timeout = policy.run_timeout;
     }
 
-    crate::reported::refresh_grok_billing(&shared.db, &provider, &Clock::system())
-        .await
-        .ok();
+    if assistant && provider.reported_usage == "grok_billing" {
+        // A chat turn does not wait for the billing probe (up to 20 s when
+        // due, #540): it runs beside the turn and the next one reads it.
+        let (s, p) = (shared.clone(), provider.clone());
+        tokio::spawn(async move {
+            crate::reported::refresh_grok_billing(&s.db, &p, &Clock::system())
+                .await
+                .ok();
+        });
+    } else if !assistant {
+        crate::reported::refresh_grok_billing(&shared.db, &provider, &Clock::system())
+            .await
+            .ok();
+    }
     let already_on = shared.db.task_session(&key, &provider.name)?.is_some();
     if !already_on && crate::quota::over_quota(&shared.db, &provider, &Clock::system())? {
         shared.db.set_status(&key, "queued")?;
@@ -633,6 +646,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             .set_provider_session(&key, Some(&provider.name), None);
     }
     crate::intake::materialize_attachments(&cfg.state_db, &key, &wt)?;
+    stages.mark("setup");
     if assistant {
         // #400: atr docs and skills the chat reads with its file tools.
         if let Err(e) = crate::telegram::knowledge::sync(&wt) {
@@ -644,6 +658,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         }
     }
 
+    stages.mark("knowledge");
     if task.role == "plan" {
         crate::plan::apply_plan_args(&mut provider, cfg.planner.max_turns);
     }
@@ -712,6 +727,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     }
+    stages.mark("session");
 
     let run_id = match shared.db.try_start_run(
         &key,
@@ -873,6 +889,7 @@ pub(super) async fn run_claimed_with_proof_timings(
     } else {
         None
     };
+    stages.mark("summary");
     if let Some(h) = &handoff_text {
         let _ = shared.db.set_run_handoff(run_id, h);
     }
@@ -1063,10 +1080,16 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     }
+    stages.mark("prompt");
+    let mut doctor_source = "";
     if assistant {
+        let (snapshot, source) =
+            crate::telegram::assistant_snapshot_timed(&shared, Some((&key, resume_delta))).await;
+        doctor_source = source;
         rendered.push('\n');
-        rendered.push_str(&crate::telegram::assistant_snapshot(&shared).await);
+        rendered.push_str(&snapshot);
     }
+    stages.mark("snapshot");
     if task.role == "plan" {
         rendered = crate::plan::plan_prompt(&rendered);
     }
@@ -1181,6 +1204,18 @@ pub(super) async fn run_claimed_with_proof_timings(
     let sim_lane = crate::simidle::lane_begin(&shared, &cfg, &task).await;
     // An Android proof lane: the same for the emulators (`emuidle`).
     let emu_lane = crate::emuidle::lane_begin(&shared, &cfg, &task).await;
+    stages.mark("launch");
+    if assistant {
+        tracing::info!(
+            task = %key,
+            run_id,
+            fresh_session = !resume_delta,
+            doctor = doctor_source,
+            stages = %stages.line(),
+            "assistant turn: prompt ready, starting the CLI"
+        );
+    }
+    let cli_started = std::time::Instant::now();
     let result = runner::run_cli_with_options(
         &shared.db,
         &cfg,
@@ -1213,6 +1248,15 @@ pub(super) async fn run_claimed_with_proof_timings(
         },
     )
     .await;
+    if assistant {
+        tracing::info!(
+            task = %key,
+            run_id,
+            cli_ms = cli_started.elapsed().as_millis() as u64,
+            since_claim_ms = (stages.total() + cli_started.elapsed()).as_millis() as u64,
+            "assistant turn: CLI ended"
+        );
+    }
     crate::simidle::lane_end(&shared, sim_lane).await;
     crate::emuidle::lane_end(&shared, emu_lane).await;
     if let Some(rc) = run_credit {

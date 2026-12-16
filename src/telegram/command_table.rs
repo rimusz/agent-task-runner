@@ -103,7 +103,6 @@ pub const TABLE: &[Cmd] = &[
         "Workers, hub queue & host load",
         Watch,
     ),
-    c("workers", &[], "", "Hub workers", Watch),
     c(
         "watch",
         &[],

@@ -2318,7 +2318,8 @@ keeps the load and `min_memory_mb` gate only. Over a limit, the task stays
 and `waiting`. After a block clears, `gate_cooldown` (when set) requires that
 long of clean samples before the next start, on top of `settle`. While the
 gate is on, queued work starts one at a time with `settle` between starts so a
-burst does not pile on. `enabled = false` turns the gate off. Separate from
+burst does not pile on. A chat turn (Telegram or Slack assistant, TUI) does not
+wait out `settle` and does not start the gap for other work (#540). `enabled = false` turns the gate off. Separate from
 per-provider `max_parallel`. `min_testing_memory_mb` is the floor a testing
 start will use once task-type admission calls it; the default scheduler path
 still uses `min_memory_mb`.
@@ -2603,7 +2604,7 @@ pr_watch_max_tries = 2        # max automatic same-branch fix tries per PR befor
 **Per-PR watch** (`[hub] pr_watch`, off by default; `[[repo]] pr_watch` opts individual repos in or out): plain-code hub check with no LLM turn. On `pr_watch_interval`, the hub checks open pull requests on opted-in repos (one GraphQL call per PR, honouring per-owner GitHub tokens and backing off on rate limits). On a merge conflict or red required check, it queues one same-branch coding task via `POST /worker/task` (using `[hub] command_token_file` / `[hub_report] command_token_file`, or in process for `local = true`), deduped by `(repo, PR, head SHA, failure kind)` and capped at `pr_watch_max_tries` (default `2`) per PR; after the cap it sends the PR back to `[[repo]] owner` through the `[notify.tincan]` sent-back outbox. Open hub cycles are skipped, unresolved review threads are reported without auto-fixing, and open labelled PRs or active labelled issues quiet for `pr_watch_quiet_after` receive one owner ping per quiet period. Rules: [HUB.md](HUB.md#per-pr-watch).
 
 `command_token_file` (on the hub, and under `[hub_report]` on the worker that
-runs the chat bot) lets `/drain`, `/undrain`, `/workers`, `/hosts` (`/hub`,
+runs the chat bot) lets `/drain`, `/undrain`, `/hosts` (`/hub`,
 `/swarm`) and `/hub cycles`, `/hub reassign`, `/hub reset` from Telegram or
 Slack work when the bot and the hub run in different services: the bot shows
 the hub's view and the hub applies the change. Both files hold

@@ -192,7 +192,7 @@ changed with `atr config set <key> <value>`; the full list is in
   result in the same chat or thread (`[telegram] report_back`). Off.
 - **Pick models from chat.** `/model` and `/task_model` set the chat's own
   provider and a default for tasks it starts (`[telegram] model_commands`). Off.
-- **Run hub commands from chat.** `/hosts`, `/workers`, `/drain`, `/undrain`
+- **Run hub commands from chat.** `/hosts`, `/drain`, `/undrain`
   and `/hub cycles` show and change the hub from chat. After `atr service
   install` the bot runs in the worker service and the hub in another one, so
   this needs a shared command key: one key file named in both

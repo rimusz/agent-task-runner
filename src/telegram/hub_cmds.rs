@@ -1,4 +1,4 @@
-//! Telegram commands for hub operations: `/workers`, `/worker add|drain|undrain|remove`,
+//! Telegram commands for hub operations: `/worker add|drain|undrain|remove`,
 //! `/hub cycles|reassign|reset`. Chats are already owner-gated by `update_allowed`;
 //! every change goes through a Confirm card first.
 
@@ -30,17 +30,6 @@ fn text(chat: i64, t: String) -> Outgoing {
         task_key: None,
         thread_id: None,
     }
-}
-
-/// `/workers`: the `atr worker list` view, with a live `/status` check. A
-/// bot whose hub runs in another process asks that hub.
-pub(super) fn workers(shared: &Shared, chat: i64) -> Outgoing {
-    if let Some(url) = crate::hub_command::forward_target(shared) {
-        let cfg = shared.config.read().unwrap().clone();
-        let req = crate::hub_command::Request::bare(crate::hub_command::Command::Workers);
-        return text(chat, crate::hub_command::forward(&cfg, &url, &req));
-    }
-    text(chat, crate::hub_command::workers_text(shared))
 }
 
 /// `/hub cycles`: lanes the hub is following (not finished) with state and age.
@@ -265,7 +254,7 @@ pub(super) fn drain_word<'a>(
         },
         worker: name,
         cancel,
-        ..crate::hub_command::Request::bare(crate::hub_command::Command::Workers)
+        ..crate::hub_command::Request::bare(crate::hub_command::Command::Drain)
     };
     text(chat, crate::hub_command::forward(&cfg, &url, &req))
 }

@@ -105,8 +105,9 @@ fn a_hub_bot_answers_task_commands_and_chat_without_queuing_anything() {
 #[test]
 fn a_hub_bot_runs_hub_commands_in_its_own_process() {
     let hub = shared_as(Role::Hub, HUB);
+    // `/workers` is gone: one line that points to `/hosts`.
     let out = say(&hub, "/workers");
-    assert!(out.contains("m1") && out.contains("mini"), "{out}");
+    assert_eq!(out, super::super::commands::WORKERS_GONE);
     // Drain is applied here: no forwarding, no key needed.
     let out = say(&hub, "/drain m1");
     assert!(out.contains("draining m1"), "{out}");

@@ -152,6 +152,177 @@ fn an_assistant_answer_comes_back_through_the_hubs_bot_with_its_confirm() {
     assert!(m.hub.db.meta_get("tg_msg_task:42:501").unwrap().is_none());
 }
 
+/// The hub's bot sent the "thinking" message for a new turn of chat 42.
+fn thinking_up(m: &Mesh, text: &str) {
+    for o in say(&m.hub, &tg_msg(text)) {
+        crate::telegram::send_outgoing_for_test(&m.hub, o);
+    }
+    assert!(interim_up(m), "the thinking message is up");
+}
+
+fn interim_up(m: &Mesh) -> bool {
+    m.hub
+        .db
+        .meta_get("telegram_interim:42")
+        .unwrap()
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// m1 answers chat 42's turn with `text`; the answer is held for the hub.
+fn answer_on_worker(m: &Mesh, text: &str) {
+    let run = m.worker.db.start_run("tg42", "claude", "opus").unwrap();
+    let ev = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}});
+    m.worker
+        .db
+        .insert_event(run, "assistant", &ev.to_string())
+        .unwrap();
+    m.worker.db.finish_run(run, "success", Some(0)).unwrap();
+    crate::telegram::deliver_assistant_result(&m.worker, "tg42", run, "success");
+}
+
+/// #540: the held answer wakes the worker's report loop, the stored answer
+/// wakes the hub's chat-reply loop, and the answer goes out before the
+/// "thinking" message is removed.
+#[test]
+fn an_answer_goes_out_at_once_and_before_the_thinking_message_goes() {
+    let m = assistant_mesh();
+    report_once(&m);
+    m.worker.hub_link.take_reply();
+    thinking_up(&m, "how is it going?");
+    answer_on_worker(&m, "MARK-ORDER all fine");
+    assert!(m.worker.hub_link.take_reply(), "the report loop is woken");
+    report_once(&m);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            m.hub.hub_link.chat_pushed(),
+        )
+        .await
+        .expect("the hub's chat-reply loop is woken");
+    });
+    let before = m.hub_tg.lock().unwrap().len();
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let sent: Vec<String> = m.hub_tg.lock().unwrap()[before..].to_vec();
+    let answer = sent
+        .iter()
+        .position(|b| b.contains("MARK-ORDER"))
+        .unwrap_or_else(|| panic!("no answer in {sent:?}"));
+    let gone = sent
+        .iter()
+        .position(|b| b.contains("\"message_id\":501") && !b.contains("MARK-ORDER"))
+        .unwrap_or_else(|| panic!("the thinking message was not removed: {sent:?}"));
+    assert!(answer < gone, "answer first: {sent:?}");
+    assert!(!interim_up(&m));
+}
+
+/// #540, timing: with the worker's report loop and the hub's chat-reply
+/// loop running, a held answer reaches Telegram in well under a second.
+/// Before, an assistant answer (no task event) waited for the 15 s held
+/// gap on a 2 s tick, then for a full hub pass.
+#[test]
+fn a_held_answer_reaches_telegram_without_waiting_for_a_tick() {
+    let m = assistant_mesh();
+    report_once(&m);
+    thinking_up(&m, "timing");
+    let _ = m.worker.db.meta_set("hub_report_state", "");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.spawn(crate::hub_report::report_loop(m.worker.clone(), false));
+    rt.spawn(crate::hub::chat_reply_loop(m.hub.clone()));
+    let wcfg = m.worker.config.read().unwrap().clone();
+    let reported =
+        || crate::hub_report::delivery(&wcfg, &m.worker.db).is_some_and(|l| !l.last_ok.is_empty());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !reported() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(reported(), "the report loop never reported");
+    let t = std::time::Instant::now();
+    answer_on_worker(&m, "MARK-FAST quick");
+    let until = t + std::time::Duration::from_secs(60);
+    while sent_by_hub(&m, "MARK-FAST").is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let took = t.elapsed();
+    assert!(sent_by_hub(&m, "MARK-FAST").is_some(), "never sent");
+    eprintln!("held answer to Telegram: {took:?}");
+    // Before: at least the 15 s held gap after the last good report.
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+    rt.shutdown_background();
+}
+
+/// #540: an answer Telegram does not take stays in the hub's outbox, with
+/// the "thinking" message up, and goes on a later pass; after three failed
+/// tries it is dropped.
+#[test]
+fn an_answer_telegram_refuses_is_tried_again_then_dropped() {
+    let m = assistant_mesh();
+    report_once(&m);
+    thinking_up(&m, "are you there?");
+    answer_on_worker(&m, "MARK-RETRY yes");
+    report_once(&m);
+    let good = m.hub.config.read().unwrap().telegram.api_base.clone();
+    m.hub.config.write().unwrap().telegram.api_base = "http://127.0.0.1:1".into();
+    let hcfg = m.hub.config.read().unwrap().clone();
+    let outbox = |m: &Mesh| m.hub.db.meta_with_prefix("chat_outbox:").unwrap().len();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert!(outbox(&m) > 0, "kept for another try");
+    assert!(interim_up(&m), "the thinking message stays meanwhile");
+    // Telegram is back: the next pass sends it and removes the message.
+    m.hub.config.write().unwrap().telegram.api_base = good;
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert!(sent_by_hub(&m, "MARK-RETRY").is_some());
+    assert_eq!(outbox(&m), 0);
+    assert!(!interim_up(&m));
+    // One that never gets through is dropped after three tries.
+    thinking_up(&m, "still there?");
+    answer_on_worker(&m, "MARK-NEVER no");
+    report_once(&m);
+    m.hub.config.write().unwrap().telegram.api_base = "http://127.0.0.1:1".into();
+    let hcfg = m.hub.config.read().unwrap().clone();
+    for _ in 0..3 {
+        crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    }
+    assert_eq!(outbox(&m), 0, "dropped after three tries");
+    assert!(m
+        .hub
+        .db
+        .meta_with_prefix("chat_outbox_tries:")
+        .unwrap()
+        .is_empty());
+}
+
+/// #540: an answer that reaches the chat before the hub's bot posted the
+/// "thinking" message for it: that message is not sent afterwards.
+#[test]
+fn a_thinking_message_after_its_answer_is_not_sent() {
+    let m = assistant_mesh();
+    report_once(&m);
+    // The worker answered before the bot sent the "thinking" message it got
+    // back.
+    let outs = say(&m.hub, &tg_msg("quick one"));
+    answer_on_worker(&m, "MARK-FIRST done");
+    report_once(&m);
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert!(sent_by_hub(&m, "MARK-FIRST").is_some());
+    for o in outs {
+        crate::telegram::send_outgoing_for_test(&m.hub, o);
+    }
+    assert!(!interim_up(&m), "no thinking message under its answer");
+    // The next turn's "thinking" message goes out as usual.
+    thinking_up(&m, "another one");
+}
+
 #[test]
 fn watch_cards_reminders_and_item_questions_come_through_the_hub() {
     let m = assistant_mesh();

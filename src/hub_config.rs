@@ -146,7 +146,7 @@ pub struct RawHub {
     #[serde(default)]
     pub upgrade_hold: bool,
     /// File with the key a worker's chat bot sends to `POST /hub/command`
-    /// (`/drain`, `/undrain`, `/workers` from a bot in another process).
+    /// (`/drain`, `/undrain`, `/hosts` from a bot in another process).
     /// Empty = that route is off.
     #[serde(default)]
     pub command_token_file: String,

@@ -304,6 +304,8 @@ fn hold_reply(
     match stored {
         Ok(()) => {
             tracing::info!(task = %key, "chat reply left to the hub's chat bot");
+            // The report loop sends it now, not on its next tick (#540).
+            shared.hub_link.reply_held();
             true
         }
         Err(e) => {
@@ -660,11 +662,15 @@ fn reply_target_ok(cfg: &Config, to: &str) -> bool {
 
 /// Hand what the hub's outbox holds to its chat bot (Telegram's alert queue,
 /// Slack's sender). The hub loop calls it on every pass (a report that
-/// stored cards wakes it); nothing else does, so two never run at once.
+/// stored cards wakes it), and the hub's chat-reply loop as soon as a report
+/// stored a chat reply; a lock keeps two from running at once, so a card is
+/// never sent twice.
 /// A handed card leaves the outbox and is remembered for a day. A task
 /// reply goes to the chat that started the task, its buttons kept for the
 /// worker (#447 part 2).
 pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
+    static FLUSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = crate::util::lock_or_recover(&FLUSH);
     let db = &shared.db;
     crate::hub_chat::prune(db);
     let now = Timestamp::now();
@@ -693,11 +699,41 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
                     .markup
                     .as_ref()
                     .map(|m| crate::hub_chat::keep_markup(db, worker, m));
-                // #447 part 3: an assistant answer takes the place of the
-                // "thinking" message this bot sent for it, and neither it nor
-                // a watch card, reminder or item question is a task: no
-                // binding, so a reply to it is chat for the assistant.
+                // #447 part 3: neither an assistant answer nor a watch card,
+                // reminder or item question is a task: no binding, so a
+                // reply to it is chat for the assistant.
                 let assistant = crate::telegram::is_assistant_key(&a.task);
+                let task_ref = if a.task.is_empty() || assistant {
+                    String::new()
+                } else {
+                    format!("{worker}/{}", a.task)
+                };
+                let sending = std::time::Instant::now();
+                let ok = crate::telegram::send_task_reply(
+                    shared,
+                    cfg,
+                    &a.reply_to,
+                    &a.text,
+                    markup,
+                    &task_ref,
+                );
+                if !ok && keep_for_retry(db, &id) {
+                    // Kept in the outbox: the next pass tries again, and the
+                    // "thinking" message stays up meanwhile (#540).
+                    tracing::warn!(worker = %worker, task = %a.task, "hub: worker chat reply not sent; trying again on the next pass");
+                    continue;
+                }
+                let _ = db.meta_delete(&format!("{TRIES}{id}"));
+                tracing::info!(
+                    worker = %worker,
+                    task = %a.task,
+                    ok,
+                    send_ms = sending.elapsed().as_millis() as u64,
+                    "hub: worker chat reply sent to chat"
+                );
+                // #447 part 3: an assistant answer takes the place of the
+                // "thinking" message this bot sent for it. The answer goes
+                // first (#540): the chat is never left with neither.
                 if assistant {
                     if let Some((chat, thread)) = crate::telegram::parse_tg_target(&a.reply_to) {
                         // #525: kept for a follow-up that waited behind it.
@@ -708,25 +744,34 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
                         }
                     }
                 }
-                let task_ref = if a.task.is_empty() || assistant {
-                    String::new()
-                } else {
-                    format!("{worker}/{}", a.task)
-                };
-                crate::telegram::send_task_reply(
-                    shared,
-                    cfg,
-                    &a.reply_to,
-                    &a.text,
-                    markup,
-                    &task_ref,
-                );
-                tracing::info!(worker = %worker, task = %a.task, "hub: worker chat reply sent to chat");
             }
             let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());
         }
         let _ = db.meta_delete(&key);
     }
+}
+
+/// `meta` prefix: failed sends of one chat reply in the hub's outbox.
+const TRIES: &str = "chat_outbox_tries:";
+/// Sends of one chat reply before the hub gives up on it.
+const MAX_SEND_TRIES: u32 = 3;
+
+/// A chat reply Telegram did not take: count the try, and true while it
+/// stays in the outbox for another one. The last try drops the count.
+fn keep_for_retry(db: &crate::db::Db, id: &str) -> bool {
+    let meta = format!("{TRIES}{id}");
+    let tries = db
+        .meta_get(&meta)
+        .ok()
+        .flatten()
+        .and_then(|t| t.parse::<u32>().ok())
+        .unwrap_or(0)
+        + 1;
+    if tries >= MAX_SEND_TRIES {
+        let _ = db.meta_delete(&meta);
+        return false;
+    }
+    db.meta_set(&meta, &tries.to_string()).is_ok()
 }
 
 #[cfg(test)]

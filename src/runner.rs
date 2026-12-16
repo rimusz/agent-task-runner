@@ -1092,6 +1092,16 @@ pub(crate) async fn run_cli_with_options(
                 match line {
                     Ok(Some(line)) => {
                         let line_now = Instant::now();
+                        if !saw_output {
+                            // #540: how long the CLI took to say anything.
+                            tracing::info!(
+                                task = %task_key,
+                                provider = %provider.name,
+                                run_id,
+                                ms = line_now.saturating_duration_since(started).as_millis() as u64,
+                                "first output from the CLI"
+                            );
+                        }
                         saw_output = true;
                         next_beat = line_now + heartbeat;
                         window_start = SystemTime::now();

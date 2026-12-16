@@ -1,4 +1,4 @@
-//! `/drain`, `/undrain` and `/workers` from a bot whose hub runs in another
+//! `/drain`, `/undrain` and `/hosts` from a bot whose hub runs in another
 //! process: the bot forwards to the hub's `POST /hub/command` over real HTTP.
 
 use super::*;
@@ -112,10 +112,11 @@ fn drain_and_undrain_are_sent_to_the_hub_and_applied_there() {
     assert!(out.contains("takes new lanes"), "{out}");
     assert!(!m1_held(&hub));
 
-    // /workers is the hub's view.
+    // /workers is gone: the bot answers one line itself, the old list is
+    // not shown.
     let out = say(&bot, "/workers");
-    assert!(out.contains("m1"), "{out}");
-    assert!(out.contains("mini"), "{out}");
+    assert!(out.contains("/hosts"), "{out}");
+    assert!(!out.contains("mini"), "{out}");
     assert!(!out.contains(KEY), "{out}");
 }
 
@@ -313,18 +314,14 @@ fn a_hub_error_after_the_request_is_not_called_unchanged() {
 
 #[test]
 fn drain_commands_run_off_the_poll_thread() {
-    for text in [
-        "/drain m1",
-        "/undrain m1",
-        "/workers",
-        "drain m1",
-        "undrain m1",
-    ] {
+    for text in ["/drain m1", "/undrain m1", "drain m1", "undrain m1"] {
         assert!(super::super::update_is_slow(&tg_msg(text)), "{text}");
     }
     assert!(!super::super::update_is_slow(&tg_msg(
         "drain the queue first"
     )));
+    // `/workers` only says to use `/hosts`: nothing to wait for.
+    assert!(!super::super::update_is_slow(&tg_msg("/workers")));
 }
 
 // /hosts and /hub cycles|reassign|reset from a bot whose hub runs in

@@ -530,7 +530,7 @@ async fn hub_report(
     }
 }
 
-/// Hub only: `/drain`, `/undrain` and `/workers` from a chat bot that runs
+/// Hub only: `/drain`, `/undrain` and `/hosts` from a chat bot that runs
 /// in another process (`[hub_report] command_token_file` on its side). Needs
 /// the key in `[hub] command_token_file`; off while that is empty. A browser
 /// page cannot post here (foreign `Origin` is refused).

@@ -295,18 +295,44 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
     }
     let mut skip: Vec<String> = Vec::new();
     loop {
+        // #540: placement (it may read the workers' /status) and the POST
+        // to the worker, timed.
+        let placing_at = std::time::Instant::now();
         let (w, note, placed) = match pick_turn(shared, Some(chat), &skip) {
             Ok(p) => p,
             Err(why) => return vec![plain(chat, why)],
         };
+        let placement_ms = placing_at.elapsed().as_millis() as u64;
         let req = request(Kind::Chat, chat, &line);
-        match send(shared, &w, &req) {
+        if req.slack.is_none() {
+            crate::telegram::note_turn_routed(shared, chat);
+        }
+        let sending_at = std::time::Instant::now();
+        let sent = send(shared, &w, &req);
+        tracing::info!(
+            worker = %w.name,
+            placement_ms,
+            send_ms = sending_at.elapsed().as_millis() as u64,
+            ok = sent.is_ok(),
+            "hub: assistant turn handed to the worker"
+        );
+        if sent.is_err() {
+            crate::telegram::clear_turn_routed(shared, chat);
+        }
+        match sent {
             Ok(outs) => {
                 let mut outs = answer(shared, &w, &req, outs);
                 if let Some(p) = placed {
                     super::placement::took(shared, &w, &req, &mut outs, p.busy.as_deref(), p.left);
                 }
                 say_where(&mut outs, chat, &w.name, note);
+                if !outs
+                    .iter()
+                    .any(|o| o.text.starts_with(crate::telegram::INTERIM_PREFIX))
+                {
+                    // No "thinking" message for this one (#540).
+                    crate::telegram::clear_turn_routed(shared, chat);
+                }
                 return outs;
             }
             // Nothing reached that worker: the hub picks another one (it

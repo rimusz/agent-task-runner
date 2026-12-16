@@ -113,8 +113,8 @@ fn every_task_command_from_a_hub_bot_reaches_the_tasks_worker() {
         assert!(!buttons(&outs[0]).is_empty(), "{cmd}: {outs:?}");
     }
     // Hub commands stay on the hub and need no worker.
-    let out = texts(&say(&m.hub, &tg_msg("/workers")));
-    assert!(out.contains("m1"), "{out}");
+    let out = texts(&say(&m.hub, &tg_msg("/hosts")));
+    assert!(out.contains("Queue"), "{out}");
     assert!(
         m.hub.db.list_tasks().unwrap().is_empty(),
         "the hub runs none"

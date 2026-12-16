@@ -47,9 +47,10 @@ pub(crate) use assistant::assistant_reply_for_slack;
 use assistant::is_driveable_command;
 pub use assistant::{
     apply_assistant_timeout, assistant_reply, assistant_retrying, assistant_snapshot,
-    assistant_stable_suffix, assistant_task_key, chat_from_assistant_key, deliver_assistant_result,
-    ensure_assistant_repo, ensure_host_dir, extend_assistant_prefix, is_assistant_key,
-    parse_atr_commands, run_diag_followup, thread_from_assistant_key,
+    assistant_snapshot_timed, assistant_stable_suffix, assistant_task_key, chat_from_assistant_key,
+    deliver_assistant_result, ensure_assistant_repo, ensure_host_dir, extend_assistant_prefix,
+    is_assistant_key, note_doctor_report, parse_atr_commands, run_diag_followup,
+    thread_from_assistant_key,
 };
 use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,
@@ -198,8 +199,27 @@ pub(crate) fn end_hub_interim(
     thread: Option<i64>,
 ) {
     with_thread(thread, || {
+        // The answer beat the "thinking" message (#540): the turn was
+        // handed to a worker and no message is up yet. That message, when it
+        // goes out, is not sent.
+        if client::interim_get(shared, chat).is_none() && client::turn_awaits_interim(shared, chat)
+        {
+            client::note_answer_before_interim(shared, chat);
+        }
         let _ = finish_interim(shared, cfg, chat, None, true);
     });
+}
+
+/// #540, hub side: a turn of `chat` (the current topic) goes to a worker
+/// now; its "thinking" message is not up yet.
+pub(crate) fn note_turn_routed(shared: &Shared, chat: i64) {
+    client::note_turn_routed(shared, chat);
+}
+
+/// #540, hub side: that turn got no "thinking" message (an answer came back
+/// at once, or the worker was not reached).
+pub(crate) fn clear_turn_routed(shared: &Shared, chat: i64) {
+    client::clear_turn_routed(shared, chat);
 }
 
 /// #525: the assistant session key of Telegram chat `chat` (topic `thread`).
@@ -707,8 +727,14 @@ pub(crate) fn poll_http_timeout() -> Duration {
 
 struct TypingSlot {
     armed: bool,
+    /// When it was armed: typing stops after [`TYPING_MAX`] even when no
+    /// answer came to disarm it.
+    armed_at: Instant,
     last_sent: Option<Instant>,
 }
+
+/// Longest time one armed chat shows "typing".
+const TYPING_MAX: Duration = Duration::from_secs(15 * 60);
 
 fn typing_slots() -> &'static Mutex<HashMap<i64, TypingSlot>> {
     static SLOTS: OnceLock<Mutex<HashMap<i64, TypingSlot>>> = OnceLock::new();
@@ -721,6 +747,7 @@ pub(super) fn arm_typing(chat: i64) {
         chat,
         TypingSlot {
             armed: true,
+            armed_at: Instant::now(),
             last_sent: None,
         },
     );
@@ -754,6 +781,7 @@ pub(super) fn typing_due(now: Instant) -> Vec<i64> {
         .iter()
         .filter(|(_, slot)| {
             slot.armed
+                && now.saturating_duration_since(slot.armed_at) < TYPING_MAX
                 && slot
                     .last_sent
                     .map(|t| now.saturating_duration_since(t) >= TYPING_INTERVAL)
@@ -909,17 +937,9 @@ pub(crate) fn update_is_slow(update: &Value) -> bool {
     let cmd = strip_bot_mention(text);
     matches!(
         cmd.split_whitespace().next().unwrap_or(""),
-        // `/drain`, `/undrain`, `/workers`, `/hosts`, `/hub`: HTTP to the
+        // `/drain`, `/undrain`, `/hosts`, `/hub`: HTTP to the
         // hub or the workers.
-        "/doctor"
-            | "/label"
-            | "/diag"
-            | "/drain"
-            | "/undrain"
-            | "/workers"
-            | "/hosts"
-            | "/hub"
-            | "/swarm"
+        "/doctor" | "/label" | "/diag" | "/drain" | "/undrain" | "/hosts" | "/hub" | "/swarm"
     )
 }
 
@@ -994,10 +1014,13 @@ fn run_worker_update(shared: Arc<Shared>, update: Value) {
             answer_callback(&cfg, &token, id, toast);
         }
     }
+    // A "thinking" message keeps "typing" on until the answer replaces it
+    // (`finish_interim` stops it then).
+    let thinking = outs.iter().any(|o| o.text.starts_with(INTERIM_PREFIX));
     for o in outs {
         send_outgoing(&shared, &cfg, o);
     }
-    if let Some(chat) = update_chat_id(&update) {
+    if let Some(chat) = update_chat_id(&update).filter(|_| !thinking) {
         disarm_typing(chat);
     }
 }
@@ -1137,6 +1160,20 @@ pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bo
     let cfg = shared.config.read().unwrap().telegram.clone();
     let allowed = update_allowed(&cfg, update);
     if allowed && update_goes_to_worker(shared, update) {
+        // #540: when the update reached this bot, and how old Telegram says
+        // the message is (whole seconds).
+        let age_s = update
+            .pointer("/message/date")
+            .and_then(|v| v.as_i64())
+            .map(|d| (Timestamp::now().as_second() - d).max(0));
+        tracing::info!(
+            update_id = update
+                .get("update_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            age_s = age_s.unwrap_or(-1),
+            "telegram: update received for a worker"
+        );
         // #447: the hub's bot hands it to a worker over HTTP; the poll
         // thread does not wait for that.
         if let Some(chat) = update_chat_id(update) {
