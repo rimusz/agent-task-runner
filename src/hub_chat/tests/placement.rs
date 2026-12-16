@@ -787,3 +787,55 @@ fn a_follow_up_before_the_first_thinking_message_is_sent_joins_the_turn() {
     send_all(&m, second);
     assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_some());
 }
+
+#[test]
+fn the_earlier_answer_flushed_after_the_follow_up_started_keeps_its_turn() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first")));
+    running_on(&m.worker);
+    send_all(&m, say(&m.hub, &tg_msg("second")));
+    // The first run ended and the follow-up is queued on m1: the tending
+    // sees that before the first answer reaches the hub's flush.
+    seen(&m, "m1", busy_queued());
+    seen(
+        &m,
+        "m2",
+        report(9.0, Some("CPU load high"), json!([]), json!({})),
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.behind && t.prior_answer, "{t:?}");
+    // Now the first answer is flushed: it is the earlier reply's, so the
+    // turn and its message stay.
+    let mut kept = std::collections::HashSet::new();
+    assert!(!crate::hub_chat::placement::answer_ends_interim(
+        &m.hub, 42, None, &mut kept
+    ));
+    let t = turn(&m).expect("the follow-up is still tended");
+    assert!(!t.prior_answer, "{t:?}");
+    assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_some());
+    // Its own run later shows up with another start: still tended; its own
+    // answer then ends it.
+    seen(
+        &m,
+        "m1",
+        report(
+            0.5,
+            None,
+            json!([{"key": "tg42", "status": "running", "run_started_at": "2026-12-15T10:00:30Z"}]),
+            json!({}),
+        ),
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(turn(&m).is_some());
+    let mut kept = std::collections::HashSet::new();
+    assert!(crate::hub_chat::placement::answer_ends_interim(
+        &m.hub, 42, None, &mut kept
+    ));
+    assert!(turn(&m).is_none());
+    assert!(m2.shared.db.get_task("tg42").unwrap().is_none());
+}

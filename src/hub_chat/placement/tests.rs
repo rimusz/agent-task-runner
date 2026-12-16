@@ -361,4 +361,5 @@ fn a_drop_refusal_keeps_the_turn_only_when_it_ran_or_the_worker_is_older() {
         "worker m1 is not reachable at http://x (connection refused). The turn stays there."
     ));
     assert!(!stays("worker m1 refused the key: …"));
+    assert!(!stays("worker m1 refused it (it is waiting, not queued)."));
 }

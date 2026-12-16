@@ -305,6 +305,11 @@ pub struct Turn {
     /// When its row was first seen over (not queued or running); 0 = not.
     #[serde(default)]
     pub idle_since: i64,
+    /// The answer of the reply it waited behind has not come through the
+    /// hub yet: that answer leaves the "thinking" message up. Only that
+    /// answer clears it (`behind`, the shown state, follows `/status`).
+    #[serde(default)]
+    pub prior_answer: bool,
 }
 
 impl Turn {
@@ -454,6 +459,7 @@ pub fn took(
         turn.text = req.text.clone();
         turn.texts.push(req.text.clone());
         turn.behind = turn.behind || behind;
+        turn.prior_answer = turn.prior_answer || behind;
         turn.save(&shared.db);
         return;
     }
@@ -498,6 +504,7 @@ pub fn took(
     turn.shown = o.text.clone();
     turn.markup = o.markup.clone();
     turn.behind = behind;
+    turn.prior_answer = turn.prior_answer || behind;
     turn.behind_run.clear();
     turn.save(&shared.db);
 }
@@ -522,18 +529,23 @@ pub fn answer_ends_interim(
     let Some(mut turn) = tended(&shared.db, chat, thread) else {
         return true;
     };
-    if !turn.behind {
+    if !turn.prior_answer {
         // Its answer: the turn is over (a next message starts its own).
         let _ = shared.db.meta_delete(&turn.meta_key());
         return true;
     }
-    turn.behind = false;
-    turn.behind_run.clear();
-    turn.at = unix_now();
+    // The answer of the reply it waited behind: it keeps the message, and
+    // its own wait starts now (unless the tending saw it start already).
+    turn.prior_answer = false;
+    if turn.behind {
+        turn.behind = false;
+        turn.behind_run.clear();
+        turn.at = unix_now();
+        let agent = crate::telegram::configured_agent_name(shared);
+        let text = state_text(&agent, &turn.worker, TurnState::Queued(None), turn.moved());
+        show(shared, &mut turn, text);
+    }
     turn.idle_since = 0;
-    let agent = crate::telegram::configured_agent_name(shared);
-    let text = state_text(&agent, &turn.worker, TurnState::Queued(None), turn.moved());
-    show(shared, &mut turn, text);
     turn.save(&shared.db);
     kept.insert(id);
     false
@@ -794,7 +806,6 @@ fn stays(e: &str) -> bool {
     [
         "run has started",
         "already ran",
-        "not queued",
         "no such turn",
         "unknown variant",
     ]
