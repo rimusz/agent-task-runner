@@ -465,6 +465,20 @@ fn conflicting_pr_queues_one_same_branch_fix_with_no_force_push_instruction() {
     assert_eq!(notices[0].1, "app-owner");
     assert!(notices[0].2.contains("tries=1/2"), "{}", notices[0].2);
     assert!(notices[0].2.contains("head unchanged"), "{}", notices[0].2);
+    assert!(
+        notices[0]
+            .2
+            .starts_with("atr pr_watch example/app-repo#12: fix try made no progress"),
+        "{}",
+        notices[0].2
+    );
+    assert!(!notices[0].2.contains("sent back"), "{}", notices[0].2);
+    let rec = pr_watch::load_record(&db, REPO, 12).unwrap();
+    assert_eq!(rec.next_action, "told app-owner (no progress on this head)");
+    assert_eq!(
+        pr_watch::plain_next_action(&rec),
+        "Told app-owner (no progress on this head)"
+    );
     assert!(!pr_watch::has_active_fix(&db, REPO, 12));
     run_tick(&cfg, &db, &gh, &status, &act);
     assert_eq!(act.queued().len(), 1);

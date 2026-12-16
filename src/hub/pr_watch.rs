@@ -13,8 +13,10 @@
 //!    coding task (`atr add --branch` path, merge base into PR branch, never
 //!    rebase, never force-push), deduped by `(repo, PR, head SHA, failure kind)`
 //!    and capped at `pr_watch_max_tries` (default 2) per PR (never reset by
-//!    pushes). After the last try fails or makes no progress, send the PR back
-//!    to the repo owner via the `#424` route and stop.
+//!    pushes). After the last try fails, send the PR back to the repo owner
+//!    via the `#424` route and stop. A try that leaves the head unchanged
+//!    made no progress: tell the owner once for that head and keep watching
+//!    (a new head still gets the tries left under the cap).
 //! 3. Report unresolved review threads without auto-fixing them.
 //! 4. On any open, labelled PR or active open labelled issue with no commit,
 //!    lane result, review, comment or label change for `pr_watch_quiet_after`
@@ -1763,15 +1765,21 @@ impl Hub<'_> {
             rec.next_action = "already tried on this head (no owner configured)".into();
             return;
         };
+        // The send-back fields, under a first line that says the watch goes
+        // on (the PR is not sent back).
+        let full = format_sent_back(rec, max_tries, &owner);
+        let fields = full.split_once('\n').map_or("", |(_, rest)| rest);
         let msg = format!(
-            "{}\nreason=the last fix try left the head unchanged; a new head gets the tries left",
-            format_sent_back(rec, max_tries, &owner)
+            "atr pr_watch {}#{}: fix try made no progress; telling {}\n{fields}\nreason=the last fix try left the head unchanged; a new head gets the tries left",
+            sanitize_field(&rec.repo),
+            rec.number,
+            sanitize_field(&owner)
         );
         let id = format!("pr_watch_no_progress:{}#{}:{head}", rec.repo, rec.number);
         match self.env.act.notify_owner(&id, &owner, &msg, true) {
             Ok(()) => {
                 rec.no_progress_told = head;
-                rec.next_action = format!("sent back to {owner} (no progress on this head)");
+                rec.next_action = format!("told {owner} (no progress on this head)");
                 let _ = self.db.hub_record_event(
                     &rec.repo,
                     rec.number,
@@ -2263,6 +2271,9 @@ pub fn plain_next_action(rec: &PrWatchRecord) -> String {
     if raw.starts_with("sent back to ") {
         let who = raw.trim_start_matches("sent back to ");
         return format!("Sent back to {who}");
+    }
+    if let Some(rest) = raw.strip_prefix("told ") {
+        return format!("Told {rest}");
     }
     if raw.starts_with("already tried") {
         return "Already tried on this commit".into();
