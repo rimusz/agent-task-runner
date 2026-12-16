@@ -236,9 +236,9 @@ pub(crate) fn interim_mark(shared: &Shared, chat: i64, thread: Option<i64>) -> I
 }
 
 /// #540, hub side: [`end_hub_interim`] for the message `mark` saw. A newer
-/// "thinking" message is left alone; with none seen, the answer beat its
-/// turn's message, which is then not sent, but only while the routed turn
-/// is still the one `mark` saw.
+/// "thinking" message is left alone. With none seen, the answer beat its
+/// turn's message: that message is not sent, or, when it was recorded while
+/// the answer went out, is taken down. One for another turn stays.
 pub(crate) fn end_hub_interim_for(
     shared: &Shared,
     cfg: &TelegramConfig,
@@ -259,10 +259,19 @@ pub(crate) fn end_hub_interim_for(
                 }
             }
             None => {
-                if let Some(turn) = mark.turn.as_deref() {
-                    if now.is_none() && client::routed_turn(shared, chat).as_deref() == Some(turn) {
-                        client::note_answer_before_interim(shared, chat, turn);
-                    }
+                let Some(turn) = mark.turn.as_deref() else {
+                    return;
+                };
+                // Note first, then look. The sender of this turn's message
+                // records it, then checks the note: so either it sees the
+                // note and takes the message down, or the message is found
+                // here.
+                if client::routed_turn(shared, chat).as_deref() == Some(turn) {
+                    client::note_answer_before_interim(shared, chat, turn);
+                }
+                if client::interim_of_turn(shared, chat, turn).is_some() {
+                    client::answer_came_first(shared, chat, turn);
+                    let _ = finish_interim(shared, cfg, chat, None, true);
                 }
             }
         }

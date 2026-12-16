@@ -677,8 +677,7 @@ fn reply_target_ok(cfg: &Config, to: &str) -> bool {
 /// reply goes to the chat that started the task, its buttons kept for the
 /// worker (#447 part 2).
 pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
-    static FLUSH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = crate::util::lock_or_recover(&FLUSH);
+    let _one = crate::util::lock_or_recover(&shared.hub_link.flush);
     let db = &shared.db;
     crate::hub_chat::prune(db);
     let now = Timestamp::now();

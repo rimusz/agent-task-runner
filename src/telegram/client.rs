@@ -484,8 +484,23 @@ pub(super) fn note_answer_before_interim(shared: &Shared, chat: i64, turn: &str)
     let _ = shared.db.meta_set(&answered_meta_key(chat), turn);
 }
 
+/// `meta` key: `<message id>:<turn>`, the routed turn the "thinking"
+/// message recorded under [`interim_meta_key`] was sent for (#540).
+fn interim_turn_key(chat: i64) -> String {
+    format!("{}:turn", interim_meta_key(chat))
+}
+
+/// Hub side (#540): the "thinking" message of `chat` that is up now, when it
+/// was sent for routed turn `turn`.
+pub(super) fn interim_of_turn(shared: &Shared, chat: i64, turn: &str) -> Option<i64> {
+    let (id, _, _) = interim_get(shared, chat)?;
+    let v = shared.db.meta_get(&interim_turn_key(chat)).ok().flatten()?;
+    let (tid, t) = v.split_once(':')?;
+    (tid.parse::<i64>().ok()? == id && t == turn).then_some(id)
+}
+
 /// True (once) when the answer of turn `turn` came first.
-fn answer_came_first(shared: &Shared, chat: i64, turn: &str) -> bool {
+pub(super) fn answer_came_first(shared: &Shared, chat: i64, turn: &str) -> bool {
     let key = answered_meta_key(chat);
     let hit = shared.db.meta_get(&key).ok().flatten().as_deref() == Some(turn);
     if hit {
@@ -688,6 +703,11 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
             let _ = shared
                 .db
                 .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
+            if let Some(t) = turn.as_deref() {
+                let _ = shared
+                    .db
+                    .meta_set(&interim_turn_key(o.chat_id), &format!("{id}:{t}"));
+            }
             clear_turn_routed(shared, o.chat_id, turn.as_deref());
             // The answer may have landed while this was being sent: take
             // the message down again.

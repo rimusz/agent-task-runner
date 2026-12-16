@@ -517,6 +517,79 @@ fn an_answer_during_the_thinking_send_takes_the_message_down() {
     );
 }
 
+/// #540: the other order. The answer flush has taken its mark (no message
+/// up yet) and is in its send when Telegram returns the "thinking" message,
+/// which is recorded before the answer is noted. The answer takes it down.
+#[test]
+fn a_thinking_message_recorded_during_the_answer_send_is_taken_down() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let m = assistant_mesh();
+    report_once(&m);
+    let outs = say(&m.hub, &tg_msg("slow thinking"));
+    answer_on_worker(&m, "MARK-SLOW done");
+    report_once(&m);
+    let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let answering = Arc::new(AtomicBool::new(false));
+    let (g, hub, flag) = (got.clone(), m.hub.clone(), answering.clone());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let (g, hub, flag) = (g.clone(), hub.clone(), flag.clone());
+        async move {
+            let path = uri.path().to_string();
+            let text = String::from_utf8_lossy(&body).to_string();
+            g.lock().unwrap().push((path.clone(), text.clone()));
+            let send = path.ends_with("/sendMessage");
+            let wait = |done: &dyn Fn() -> bool| {
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while !done() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let mut id = 1;
+            if send && text.contains(crate::telegram::INTERIM_PREFIX) {
+                // Returned only once the answer is being sent.
+                let flag = flag.clone();
+                tokio::task::spawn_blocking(move || wait(&|| flag.load(Ordering::SeqCst)))
+                    .await
+                    .unwrap();
+                id = 900;
+            } else if send && text.contains("MARK-SLOW") {
+                flag.store(true, Ordering::SeqCst);
+                // Held until the "thinking" message is on record.
+                let hub = hub.clone();
+                tokio::task::spawn_blocking(move || {
+                    wait(&|| {
+                        hub.db
+                            .meta_get("telegram_interim:42")
+                            .unwrap()
+                            .is_some_and(|v| !v.is_empty())
+                    })
+                })
+                .await
+                .unwrap();
+                id = 901;
+            }
+            axum::Json(json!({"ok": true, "result": {"message_id": id}}))
+        }
+    });
+    m.hub.config.write().unwrap().telegram.api_base = serve(app);
+    let hub = m.hub.clone();
+    let thinking = std::thread::spawn(move || {
+        for o in outs {
+            crate::telegram::send_outgoing_for_test(&hub, o);
+        }
+    });
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    thinking.join().unwrap();
+    assert!(!interim_up(&m), "not left up");
+    let seen = got.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(p, b)| p.ends_with("/deleteMessage") && b.contains("\"message_id\":900")),
+        "{seen:?}"
+    );
+}
+
 /// #540: an answer that reaches the chat before the hub's bot posted the
 /// "thinking" message for it: that message is not sent afterwards.
 #[test]

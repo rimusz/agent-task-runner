@@ -1483,6 +1483,9 @@ pub struct Runtime {
     reply_wake: tokio::sync::Notify,
     /// Worker side: answers being held row by row ([`Self::hold_batch`]).
     holding: std::sync::atomic::AtomicUsize,
+    /// Hub side: one chat-outbox flush at a time, so a reply is never sent
+    /// twice (`alerts::flush_chat_alerts`).
+    pub(crate) flush: std::sync::Mutex<()>,
 }
 
 thread_local! {
