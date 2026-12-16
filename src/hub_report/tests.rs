@@ -552,7 +552,7 @@ fn a_held_chat_reply_makes_the_next_report_due_at_once() {
     assert!(rep.step(&s, &cfg, &tgt).is_none(), "once per held reply");
     // The rows of one answer: no wake and nothing due until all are held.
     {
-        let _batch = s.hub_link.hold_batch();
+        let _batch = s.hub_link.hold_batch("tg42:7");
         s.hub_link.reply_held();
         s.hub_link.reply_held();
         assert!(rep.step(&s, &cfg, &tgt).is_none(), "not while holding");

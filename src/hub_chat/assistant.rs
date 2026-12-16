@@ -304,9 +304,10 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
         };
         let placement_ms = placing_at.elapsed().as_millis() as u64;
         let req = request(Kind::Chat, chat, &line);
-        if req.slack.is_none() {
-            crate::telegram::note_turn_routed(shared, chat);
-        }
+        let routed = req
+            .slack
+            .is_none()
+            .then(|| crate::telegram::note_turn_routed(shared, chat));
         let sending_at = std::time::Instant::now();
         let sent = send(shared, &w, &req);
         tracing::info!(
@@ -316,8 +317,8 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
             ok = sent.is_ok(),
             "hub: assistant turn handed to the worker"
         );
-        if sent.is_err() {
-            crate::telegram::clear_turn_routed(shared, chat);
+        if let (Err(_), Some(turn)) = (&sent, routed.as_deref()) {
+            crate::telegram::clear_turn_routed(shared, chat, turn);
         }
         match sent {
             Ok(outs) => {
@@ -331,7 +332,9 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
                     .any(|o| o.text.starts_with(crate::telegram::INTERIM_PREFIX))
                 {
                     // No "thinking" message for this one (#540).
-                    crate::telegram::clear_turn_routed(shared, chat);
+                    if let Some(turn) = routed.as_deref() {
+                        crate::telegram::clear_turn_routed(shared, chat, turn);
+                    }
                 }
                 return outs;
             }

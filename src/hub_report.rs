@@ -1485,15 +1485,27 @@ pub struct Runtime {
     holding: std::sync::atomic::AtomicUsize,
 }
 
+thread_local! {
+    /// The id of the answer this thread is holding (`<task>:<run>`), for
+    /// its rows. Per thread: two chats' answers can be held at once.
+    static BATCH_ANSWER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 /// While alive, a held chat reply does not wake the report loop; dropping
 /// it wakes the loop once if a reply was held meanwhile (#540).
-pub struct HoldBatch<'a>(&'a Runtime);
+pub struct HoldBatch<'a> {
+    rt: &'a Runtime,
+    /// This thread's answer id before the batch.
+    before: String,
+}
 
 impl Drop for HoldBatch<'_> {
     fn drop(&mut self) {
-        if self.0.holding.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.reply.load(Ordering::SeqCst)
+        BATCH_ANSWER.with(|a| *a.borrow_mut() = std::mem::take(&mut self.before));
+        if self.rt.holding.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.rt.reply.load(Ordering::SeqCst)
         {
-            self.0.reply_wake.notify_one();
+            self.rt.reply_wake.notify_one();
         }
     }
 }
@@ -1623,9 +1635,16 @@ impl Runtime {
 
     /// Hold the rows of one answer (its parts, its Confirm card) and wake
     /// the report loop once, when the guard drops, so they go together.
-    pub fn hold_batch(&self) -> HoldBatch<'_> {
+    /// `answer` (`<task>:<run>`) goes on each of those rows.
+    pub fn hold_batch(&self, answer: &str) -> HoldBatch<'_> {
         self.holding.fetch_add(1, Ordering::SeqCst);
-        HoldBatch(self)
+        let before = BATCH_ANSWER.with(|a| std::mem::replace(&mut *a.borrow_mut(), answer.into()));
+        HoldBatch { rt: self, before }
+    }
+
+    /// The id of the answer this thread is holding, empty outside a batch.
+    pub fn batch_answer(&self) -> String {
+        BATCH_ANSWER.with(|a| a.borrow().clone())
     }
 
     /// True once per [`Self::reply_held`] (several fold into one); false

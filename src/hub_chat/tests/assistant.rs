@@ -379,6 +379,103 @@ fn an_answer_telegram_refuses_for_good_is_not_sent_again() {
     assert_eq!(sends(&got), n, "not sent again");
 }
 
+/// The id of the "thinking" message the hub has on record for chat 42.
+fn interim_id(m: &Mesh) -> Option<i64> {
+    m.hub
+        .db
+        .meta_get("telegram_interim:42")
+        .unwrap()
+        .and_then(|v| v.split(':').next().and_then(|i| i.parse().ok()))
+}
+
+/// #540: one answer in two rows (a long answer in parts). A new turn is
+/// routed, and its "thinking" message posted, while the first row is being
+/// sent; the second row only gets through on a later pass. The first row
+/// ends the old turn's message; neither row touches the new turn's.
+#[test]
+fn a_later_row_of_an_answer_leaves_the_next_turns_thinking_message() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    let m = assistant_mesh();
+    report_once(&m);
+    let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let fail_p2 = Arc::new(AtomicBool::new(true));
+    let next_id = Arc::new(AtomicI64::new(1000));
+    let (g, hub, fail, ids) = (got.clone(), m.hub.clone(), fail_p2.clone(), next_id.clone());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let (g, hub, fail, ids) = (g.clone(), hub.clone(), fail.clone(), ids.clone());
+        async move {
+            let path = uri.path().to_string();
+            let text = String::from_utf8_lossy(&body).to_string();
+            g.lock().unwrap().push((path.clone(), text.clone()));
+            let send = path.ends_with("/sendMessage");
+            if send && text.contains("MARK-P1") {
+                // The next message arrives meanwhile: routed, and its
+                // "thinking" message posted.
+                tokio::task::spawn_blocking(move || {
+                    for o in say(&hub, &tg_msg("and the next question")) {
+                        crate::telegram::send_outgoing_for_test(&hub, o);
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            if send && text.contains("MARK-P2") && fail.load(Ordering::SeqCst) {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({"ok": false})),
+                );
+            }
+            let id = ids.fetch_add(1, Ordering::SeqCst);
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(json!({"ok": true, "result": {"message_id": id}})),
+            )
+        }
+    });
+    m.hub.config.write().unwrap().telegram.api_base = serve(app);
+    thinking_up(&m, "a long one please");
+    let old = interim_id(&m).expect("the old turn's message");
+    let long = format!(
+        "MARK-P1 {} MARK-P2",
+        "lorem ipsum dolor sit amet ".repeat(220)
+    );
+    answer_on_worker(&m, &long);
+    report_once(&m);
+    let outbox = |m: &Mesh| m.hub.db.meta_with_prefix("chat_outbox:").unwrap().len();
+    assert!(outbox(&m) >= 2, "two rows");
+    let hcfg = m.hub.config.read().unwrap().clone();
+    assert!(
+        crate::hub_report::flush_chat_alerts(&m.hub, &hcfg),
+        "row 2 kept"
+    );
+    let new = interim_id(&m).expect("the new turn's message is up");
+    assert_ne!(new, old);
+    let deleted = |id: i64| {
+        got.lock().unwrap().iter().any(|(p, b)| {
+            p.ends_with("/deleteMessage") && b.contains(&format!("\"message_id\":{id}"))
+        })
+    };
+    assert!(deleted(old), "the old turn's message is taken down");
+    assert!(!deleted(new), "not the new turn's");
+    // Row 2 gets through on a later pass: it ends nothing.
+    fail_p2.store(false, Ordering::SeqCst);
+    assert!(!crate::hub_report::flush_chat_alerts(&m.hub, &hcfg));
+    assert_eq!(outbox(&m), 0);
+    assert!(got
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(p, b)| p.ends_with("/sendMessage") && b.contains("MARK-P2")));
+    assert_eq!(interim_id(&m), Some(new), "the new turn's message stays");
+    assert!(!deleted(new));
+    assert!(m
+        .hub
+        .db
+        .meta_get("telegram_interim:42:answered")
+        .unwrap()
+        .is_none());
+}
+
 /// #540: an answer that lands while the "thinking" message for its turn is
 /// being sent: the message is taken down again as soon as it is up.
 #[test]

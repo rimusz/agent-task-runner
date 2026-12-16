@@ -217,20 +217,76 @@ pub(crate) fn end_hub_interim(
 pub(crate) const UNDELIVERED_TEXT: &str =
     "⚠️ The answer could not be delivered to this chat. Ask again.";
 
-/// #540, hub side: the answer for this "thinking" message could not be
-/// delivered: the message says so instead of being removed.
+/// #540, hub side: the "thinking" message and the routed turn of a chat as
+/// they were before an answer row went out. Only those are ended for that
+/// answer: a turn routed, or a message posted, while the row was being sent
+/// belongs to the next turn.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InterimMark {
+    id: Option<i64>,
+    turn: Option<String>,
+}
+
+/// The [`InterimMark`] of `chat` (topic `thread`) now.
+pub(crate) fn interim_mark(shared: &Shared, chat: i64, thread: Option<i64>) -> InterimMark {
+    with_thread(thread, || InterimMark {
+        id: client::interim_get(shared, chat).map(|(id, _, _)| id),
+        turn: client::routed_turn(shared, chat),
+    })
+}
+
+/// #540, hub side: [`end_hub_interim`] for the message `mark` saw. A newer
+/// "thinking" message is left alone; with none seen, the answer beat its
+/// turn's message, which is then not sent, but only while the routed turn
+/// is still the one `mark` saw.
+pub(crate) fn end_hub_interim_for(
+    shared: &Shared,
+    cfg: &TelegramConfig,
+    chat: i64,
+    thread: Option<i64>,
+    mark: &InterimMark,
+) {
+    with_thread(thread, || {
+        let now = client::interim_get(shared, chat).map(|(id, _, _)| id);
+        match mark.id {
+            Some(id) if now == Some(id) => {
+                let _ = finish_interim(shared, cfg, chat, None, true);
+            }
+            Some(id) => {
+                // The record holds a newer message: take down only this one.
+                if let Some(token) = bot_token(cfg) {
+                    client::delete_message(cfg, &token, chat, id);
+                }
+            }
+            None => {
+                if let Some(turn) = mark.turn.as_deref() {
+                    if now.is_none() && client::routed_turn(shared, chat).as_deref() == Some(turn) {
+                        client::note_answer_before_interim(shared, chat, turn);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// #540, hub side: the answer for the "thinking" message `mark` saw could
+/// not be delivered: that message says so instead of being removed. A newer
+/// message is left alone.
 pub(crate) fn fail_hub_interim(
     shared: &Shared,
     cfg: &TelegramConfig,
     chat: i64,
     thread: Option<i64>,
+    mark: &InterimMark,
 ) {
     with_thread(thread, || {
-        disarm_typing(chat);
-        let Some((id, _, _)) = client::interim_get(shared, chat) else {
+        let Some(id) = mark.id else {
             return;
         };
-        let _ = shared.db.meta_set(&client::interim_meta_key(chat), "");
+        if client::interim_get(shared, chat).map(|(i, _, _)| i) == Some(id) {
+            disarm_typing(chat);
+            let _ = shared.db.meta_set(&client::interim_meta_key(chat), "");
+        }
         if let Some(token) = bot_token(cfg) {
             client::edit_message(cfg, &token, chat, id, UNDELIVERED_TEXT, None, None);
         }
@@ -238,15 +294,16 @@ pub(crate) fn fail_hub_interim(
 }
 
 /// #540, hub side: a turn of `chat` (the current topic) goes to a worker
-/// now; its "thinking" message is not up yet.
-pub(crate) fn note_turn_routed(shared: &Shared, chat: i64) {
-    client::note_turn_routed(shared, chat);
+/// now; its "thinking" message is not up yet. The turn's marker value.
+pub(crate) fn note_turn_routed(shared: &Shared, chat: i64) -> String {
+    client::note_turn_routed(shared, chat)
 }
 
-/// #540, hub side: that turn got no "thinking" message (an answer came back
-/// at once, or the worker was not reached).
-pub(crate) fn clear_turn_routed(shared: &Shared, chat: i64) {
-    client::clear_turn_routed(shared, chat);
+/// #540, hub side: turn `turn` got no "thinking" message (an answer came
+/// back at once, or the worker was not reached). A newer turn's marker is
+/// kept.
+pub(crate) fn clear_turn_routed(shared: &Shared, chat: i64, turn: &str) {
+    client::clear_turn_routed(shared, chat, Some(turn));
 }
 
 /// #525: the assistant session key of Telegram chat `chat` (topic `thread`).

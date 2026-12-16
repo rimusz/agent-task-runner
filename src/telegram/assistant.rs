@@ -871,7 +871,7 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
         return false;
     }
     // #540: every row of this answer is held before the report loop wakes.
-    let batch = shared.hub_link.hold_batch();
+    let batch = shared.hub_link.hold_batch(&format!("{key}:{run_id}"));
     let put = |k: &str, text: &str, markup: Option<&Value>| {
         if !crate::hub_report::leave_chat_to_hub(shared, &full, k, &to, text, markup) {
             send_one(&full.telegram, chat, text, markup.cloned());
