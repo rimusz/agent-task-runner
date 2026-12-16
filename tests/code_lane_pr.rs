@@ -569,6 +569,11 @@ async fn atr_code_on_merged_or_closed_pr_with_intake_head_refuses_without_starti
             "leftover head branch on origin must stay untouched"
         );
         assert!(!h.fake_dir.join("gh-writes.log").exists());
+        // #528: the finished PR still gets its `atr code (` verdict comment.
+        let log = comments_log(&h);
+        assert_eq!(log.matches("atr code (").count(), 1, "{log}");
+        assert!(log.contains(&format!("already {expected_word}")), "{log}");
+        assert!(log.contains("VERDICT: NOT PROVEN"), "{log}");
     }
 }
 
@@ -668,5 +673,52 @@ async fn atr_code_on_pr_per_task_wall_clock_cap_posts_code_verdict_comment() {
         atr::lane_verdict::parse(&comment).map(|(v, _)| v),
         Some(atr::lane_verdict::Verdict::NotProven),
         "{comment}"
+    );
+}
+
+/// #528: intake backfills a PR target only onto a task that never started.
+/// A finished `pr` task whose tree was cleared keeps its own output and does
+/// not pick up the pull request's head branch on the next poll.
+#[tokio::test]
+async fn intake_does_not_backfill_a_pr_target_onto_a_finished_task() {
+    let (h, _remote, tip) = pr_harness("edit_assistant").await;
+    std::fs::write(h.fake_dir.join("assistant.txt"), "Done.\nVERDICT: PASS").unwrap();
+    let key = "demo-403";
+    let repo = h.repo.display().to_string();
+    h.shared
+        .submit_with(
+            key,
+            "# Older task\n\nfrom before PR targets",
+            "test",
+            Some(&repo),
+            Some(403),
+            false,
+            false,
+            atr::SubmitOpts {
+                workspace_kind: Some("git".into()),
+                output_kind: Some("pr".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.wait_until(key, common::PATIENT_MS, |h| {
+        let rest = h
+            .shared
+            .db
+            .get_task(key)
+            .ok()
+            .flatten()
+            .is_some_and(|t| !matches!(t.status.as_str(), "queued" | "running"));
+        rest && !h.shared.inflight.lock().unwrap().contains_key(key)
+    })
+    .await;
+    h.shared.db.clear_worktree(key).unwrap();
+    assert!(atr::target_branch::get(&h.shared.db, key).is_none());
+
+    seed_pr(&h, 403, BRANCH, &tip, false);
+    atr::github::poll_once(&h.shared).await.unwrap();
+    assert!(
+        atr::target_branch::get(&h.shared.db, key).is_none(),
+        "a finished task must not pick up an existing-PR target"
     );
 }

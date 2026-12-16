@@ -83,17 +83,43 @@ fn a_proof_lane_passes_only_on_pass() {
 #[test]
 fn coding_and_research_lanes_have_no_verdict_contract() {
     for kind in ["coding", "research"] {
-        let t = proof("app-repo-432", 432, "waiting", Some(Some("NOT PROVEN")));
-        assert!(
-            matches!(outcome(t, None, kind), LaneOutcome::Passed(_)),
-            "{kind}"
-        );
         let t = proof("app-repo-432", 432, "waiting", None);
         assert!(
             matches!(outcome(t, None, kind), LaneOutcome::Passed(_)),
             "{kind}"
         );
     }
+    let t = proof("app-repo-432", 432, "waiting", Some(Some("NOT PROVEN")));
+    assert!(matches!(
+        outcome(t, None, "research"),
+        LaneOutcome::Passed(_)
+    ));
+}
+
+/// #528: a worker shows a `verdict` on a coding task only when it targets an
+/// existing pull request (#512). Its commits are pushed, but the lane passes
+/// only on `PASS`, like a proof lane.
+#[test]
+fn a_pr_code_lane_passes_only_on_pass() {
+    let code = |v| outcome(proof("app-repo-432", 432, "waiting", v), None, "coding");
+    assert_eq!(
+        code(Some(Some("PASS"))),
+        LaneOutcome::Passed("VERDICT: PASS — see the run log".into())
+    );
+    assert_eq!(
+        code(Some(Some("NOT PROVEN"))),
+        LaneOutcome::NotProven("VERDICT: NOT PROVEN — see the run log".into())
+    );
+    assert_eq!(
+        code(Some(Some("FLAKY"))),
+        LaneOutcome::NotProven("VERDICT: FLAKY — see the run log".into())
+    );
+    match code(Some(None)) {
+        LaneOutcome::NotProven(d) => assert!(d.contains("no VERDICT line"), "{d}"),
+        other => panic!("{other:?}"),
+    }
+    // A plain coding task (no `verdict` field) passes on delivery.
+    assert!(matches!(code(None), LaneOutcome::Passed(_)));
 }
 
 fn lane_of(state: &str, name: &str) -> HubLane {
