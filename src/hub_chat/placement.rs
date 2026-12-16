@@ -658,7 +658,11 @@ pub fn answer_ends_interim(
     }
     if !turn.prior_answer {
         // Its answer: the turn is over (a next message starts its own).
-        let _ = shared.db.meta_delete(&turn.meta_key());
+        // Messages still kept on the hub keep the record until they reach
+        // the worker ([`tend`]); a new message waits behind them.
+        if turn.held.is_empty() {
+            let _ = shared.db.meta_delete(&turn.meta_key());
+        }
         kept.insert(id);
         return true;
     }
@@ -815,7 +819,24 @@ pub fn tend_turns(shared: &Shared) {
         let keep = !cfg.hub.assistant_hosts.is_empty() && tend(shared, &cfg, &mut turn);
         if !keep {
             if !turn.held.is_empty() {
-                tracing::warn!(task = %turn.key(), "hub: the assistant turn is no longer tended; {} message(s) kept with it are not sent", turn.held.len());
+                // A real give-up: the chat is told, not left waiting.
+                tracing::error!(task = %turn.key(), "hub: {} message(s) kept for the assistant turn could not reach worker {}; the chat is told", turn.held.len(), turn.worker);
+                crate::telegram::send_from_hub(
+                    shared,
+                    crate::telegram::Outgoing {
+                        chat_id: turn.chat,
+                        text: format!(
+                            "⚠️ {} message(s) of yours could not reach the assistant on worker {}. Send them again.",
+                            turn.held.len(),
+                            turn.worker
+                        ),
+                        markup: None,
+                        edit_message_id: None,
+                        callback_toast: None,
+                        task_key: None,
+                        thread_id: turn.thread,
+                    },
+                );
             }
             let _ = shared.db.meta_delete(&meta);
         }
@@ -825,6 +846,35 @@ pub fn tend_turns(shared: &Shared) {
 /// One turn; false when it needs no more tending.
 fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     let t = unix_now();
+    // Messages kept on the hub that have not reached the turn's worker go
+    // first, whatever else ends the turn (its answer, its message gone, an
+    // idle row): the record stays until they are taken, for a day at most
+    // (#538).
+    if !turn.dropping && !turn.held.is_empty() {
+        let Some(w) = cfg
+            .workers
+            .iter()
+            .find(|w| w.enabled && !w.local && w.name == turn.worker)
+            .cloned()
+        else {
+            return false;
+        };
+        let like = Request {
+            kind: Kind::Chat,
+            chat: turn.chat,
+            text: String::new(),
+            key: turn.key(),
+            message_id: None,
+            slack: None,
+            thread: turn.thread,
+            id: String::new(),
+        };
+        send_held(shared, &w, turn, &like);
+        turn.save(&shared.db);
+        if !turn.held.is_empty() {
+            return t - turn.first <= KEEP_DROPPING_SECS;
+        }
+    }
     if !turn.dropping && t - turn.at.max(turn.posted) > KEEP_TURN_SECS {
         return false;
     }
@@ -857,23 +907,6 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
         move_turn(shared, cfg, &w, turn, &why);
         turn.save(&shared.db);
         return true;
-    }
-    // Messages kept while a drop was not settled that did not reach the
-    // worker the turn stayed on: tried every pass, queued or running, until
-    // they do (#538). The turn may have started there already.
-    if !turn.held.is_empty() {
-        let like = Request {
-            kind: Kind::Chat,
-            chat: turn.chat,
-            text: String::new(),
-            key: turn.key(),
-            message_id: None,
-            slack: None,
-            thread: turn.thread,
-            id: String::new(),
-        };
-        send_held(shared, &w, turn, &like);
-        turn.save(&shared.db);
     }
     // Read before the lock ([`tend_turns`]); a read that failed just now
     // keeps the last good one, which says nothing of now: wait for the

@@ -1834,3 +1834,57 @@ fn a_new_message_waits_behind_the_kept_ones() {
     assert_eq!(bodies(&m.worker), ["first message", "kept", "new one"]);
     assert!(turn(&m).unwrap().held.is_empty());
 }
+
+/// #538 review: a kept message whose send failed still reaches the worker
+/// after the turn's answer ended it (and its "thinking" message), once.
+#[test]
+fn a_kept_message_outlives_the_answer_that_ends_its_turn() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    behind_proxy(
+        &m,
+        Proxy {
+            refuse_chat: Some(1),
+            ..Proxy::default()
+        },
+        &["follow-up"],
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert_eq!(turn(&m).unwrap().held, ["follow-up"]);
+    // The turn's answer comes through and takes its message down.
+    let mut kept = std::collections::HashSet::new();
+    assert!(crate::hub_chat::placement::answer_ends_interim(
+        &m.hub, 42, None, &mut kept
+    ));
+    m.hub.db.meta_delete("telegram_interim:42").unwrap();
+    assert_eq!(
+        turn(&m).unwrap().held,
+        ["follow-up"],
+        "kept past the answer"
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert_eq!(bodies(&m.worker), ["first message", "follow-up"]);
+    assert!(turn(&m).is_none(), "over once it got there");
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert_eq!(bodies(&m.worker), ["first message", "follow-up"]);
+}
+
+/// #538 review: kept messages that cannot reach the worker for a day are
+/// given up, and the chat is told.
+#[test]
+fn kept_messages_given_up_after_a_day_tell_the_chat() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    set_turn(&m, |t| {
+        t.held = vec!["follow-up".into()];
+        t.first -= 25 * 3600;
+    });
+    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(turn(&m).is_none());
+    assert!(hub_sent(&m, "could not reach the assistant on worker m1"));
+}
