@@ -167,8 +167,11 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
                 tracing::debug!(task = %key, reason = %wait.reason, "host gate: keeping queued");
                 continue;
             }
+            // A chat turn (assistant or TUI) is a short CLI answer someone
+            // is waiting for: it does not wait out the settle gap after
+            // another start, and does not start that gap for others (#540).
             let last = *crate::util::lock_or_recover(&shared.last_host_start);
-            if !crate::host::settle_ready(host, last, now) {
+            if !chat_turn(&key) && !crate::host::settle_ready(host, last, now) {
                 tracing::debug!(task = %key, "host settle gap");
                 continue;
             }
@@ -335,7 +338,7 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         }
         match shared.db.claim_task(&key) {
             Ok(true) => {
-                if cfg.host.enabled || crate::host::adaptive_on(&cfg.host) {
+                if (cfg.host.enabled || crate::host::adaptive_on(&cfg.host)) && !chat_turn(&key) {
                     *crate::util::lock_or_recover(&shared.last_host_start) =
                         Some(std::time::Instant::now());
                 }
@@ -737,4 +740,10 @@ pub(super) fn last_run_in_window(db: &Db, key: &str, provider: &Provider, clock:
     std::time::Duration::try_from(now.duration_since(ts))
         .map(|d| d <= provider.cache_window)
         .unwrap_or(false)
+}
+
+/// A chat turn: the assistant's or the TUI's. Exempt from the host settle
+/// gap (#540), as from the task-type slots (`slots::exempt`).
+fn chat_turn(key: &str) -> bool {
+    crate::telegram::is_assistant_key(key) || crate::tui::is_tui_key(key)
 }

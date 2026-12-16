@@ -1,4 +1,4 @@
-//! Chat `/drain`, `/undrain`, `/workers`, `/hosts` and `/hub cycles|reassign|reset`
+//! Chat `/drain`, `/undrain`, `/hosts` and `/hub cycles|reassign|reset`
 //! when the chat bot and the hub run in different processes (the split hub +
 //! worker layout).
 //!
@@ -9,8 +9,6 @@
 //! `/drain` does. The key is never logged or shown.
 
 use crate::app::Shared;
-use crate::hub_config::WorkerEntry;
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -28,7 +26,6 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 pub enum Command {
     Drain,
     Undrain,
-    Workers,
     /// The `/hosts` card (Telegram HTML), as the hub sees it.
     Hosts,
     /// `/hub cycles`.
@@ -43,7 +40,7 @@ impl Command {
     /// Only reads: a failure changes nothing, and the bot may show its own
     /// view instead.
     pub fn read_only(self) -> bool {
-        matches!(self, Command::Workers | Command::Hosts | Command::Cycles)
+        matches!(self, Command::Hosts | Command::Cycles)
     }
 }
 
@@ -66,7 +63,7 @@ fn is_zero(n: &i64) -> bool {
 }
 
 impl Request {
-    /// A command with no arguments (`/workers`, `/hosts`, `/hub cycles`).
+    /// A command with no arguments (`/hosts`, `/hub cycles`).
     pub fn bare(command: Command) -> Self {
         Request {
             command,
@@ -210,7 +207,7 @@ fn unchanged(req: &Request) -> &'static str {
 fn check_hint(req: &Request) -> &'static str {
     match req.command {
         Command::Reassign | Command::Reset => "/hub cycles",
-        _ => "/workers",
+        _ => "/hosts",
     }
 }
 
@@ -219,7 +216,6 @@ fn older_hint(req: &Request) -> &'static str {
         Command::Drain | Command::Undrain => {
             "Upgrade the hub, or run `atr worker drain` / `atr worker undrain` on it."
         }
-        Command::Workers => "Upgrade the hub, or run `atr worker list` on it.",
         Command::Cycles => "Upgrade the hub, or run `atr hub cycles` on it.",
         _ => "Upgrade the hub.",
     }
@@ -269,7 +265,6 @@ pub fn safe_url(hub_url: &str) -> bool {
 
 fn what(req: &Request) -> &'static str {
     match req.command {
-        Command::Workers => "/workers",
         Command::Drain | Command::Undrain => "drain and undrain",
         Command::Hosts => "/hosts",
         Command::Cycles => "/hub cycles",
@@ -316,7 +311,6 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         Err(e) => return err(400, &format!("bad request: {e}")),
     };
     let text = match req.command {
-        Command::Workers => workers_text(shared),
         Command::Hosts => crate::tgagent::hosts_html(shared),
         Command::Cycles => cycles_text(shared),
         Command::Reassign | Command::Reset => {
@@ -481,27 +475,6 @@ pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> Stri
         }
         Err(e) => format!("failed: {e:#}"),
     }
-}
-
-/// The `atr worker list` view with a live `/status` check, for `/workers`.
-pub fn workers_text(shared: &Shared) -> String {
-    let cfg = shared.config.read().unwrap().clone();
-    if cfg.workers.is_empty() && !cfg.hub.enabled {
-        return format!("{} (no [hub] enabled, no [[worker]])", not_hub_here(&cfg));
-    }
-    let local = shared.status_json();
-    let rows = crate::worker_cmd::list_with_heartbeats(
-        &cfg,
-        Some(&shared.db),
-        &|w: &WorkerEntry| -> Result<Value> {
-            if w.local {
-                return Ok(local.clone());
-            }
-            crate::hub::http_status(&w.status_url, Duration::from_secs(4))
-        },
-        true,
-    );
-    crate::worker_cmd::list_text(&cfg, &rows)
 }
 
 /// Drain or undrain `name` on this hub, as `atr worker drain/undrain` does,

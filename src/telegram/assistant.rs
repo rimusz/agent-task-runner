@@ -870,6 +870,8 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
     if !crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
         return false;
     }
+    // #540: every row of this answer is held before the report loop wakes.
+    let batch = shared.hub_link.hold_batch(&format!("{key}:{run_id}"));
     let put = |k: &str, text: &str, markup: Option<&Value>| {
         if !crate::hub_report::leave_chat_to_hub(shared, &full, k, &to, text, markup) {
             send_one(&full.telegram, chat, text, markup.cloned());
@@ -906,6 +908,8 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
             put(key, &o.text, o.markup.as_ref());
         }
     }
+    // The answer is held: it goes now, before any `/diag` run below.
+    drop(batch);
     crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
     // `/diag` (#400): a line for the chat; a queued follow-up answers later.
     let (line, _queued) = run_diag_followup(shared, key, run_id, outcome);
@@ -1053,24 +1057,216 @@ pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &
     });
 }
 
+/// How long a doctor report is used as is in the chat's snapshot (#540).
+const DOCTOR_FRESH: Duration = Duration::from_secs(5 * 60);
+/// How long a turn waits for the first doctor report when there is none.
+const DOCTOR_FIRST_WAIT: Duration = Duration::from_secs(2);
+
+/// The last doctor report for one config, and when it was made.
+struct DoctorReport {
+    at: Instant,
+    checked: Timestamp,
+    text: String,
+}
+
+/// Doctor reports by config path (one process can run several in tests).
+fn doctor_reports() -> &'static Mutex<HashMap<PathBuf, DoctorReport>> {
+    static R: OnceLock<Mutex<HashMap<PathBuf, DoctorReport>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Configs with a doctor run under way for the snapshot.
+fn doctor_running() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static R: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Keep a doctor report for the chat's snapshot. Self-heal's periodic
+/// check feeds it too, so a chat after a quiet hour rarely waits.
+pub fn note_doctor_report(config_path: &Path, text: String) {
+    crate::util::lock_or_recover(doctor_reports()).insert(
+        config_path.to_path_buf(),
+        DoctorReport {
+            at: Instant::now(),
+            checked: Timestamp::now(),
+            text,
+        },
+    );
+}
+
+/// Tests: a doctor run for this config takes this much longer, as a real one
+/// that reads GitHub and the workers does.
+#[cfg(test)]
+pub(crate) fn set_doctor_test_delay(config_path: &Path, delay: Duration) {
+    doctor_test_delays()
+        .lock()
+        .unwrap()
+        .insert(config_path.to_path_buf(), delay);
+}
+
+#[cfg(test)]
+fn doctor_test_delays() -> &'static Mutex<HashMap<PathBuf, Duration>> {
+    static D: OnceLock<Mutex<HashMap<PathBuf, Duration>>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn doctor_test_delay(config_path: &Path) -> Option<Duration> {
+    doctor_test_delays()
+        .lock()
+        .unwrap()
+        .get(config_path)
+        .copied()
+}
+
+/// Takes a config off [`doctor_running`] when its run ends, also when the
+/// task is dropped with its runtime.
+struct RunningGuard(PathBuf);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        crate::util::lock_or_recover(doctor_running()).remove(&self.0);
+    }
+}
+
+/// Start a doctor run in the background unless one is under way. The
+/// handle when this call started it.
+fn refresh_doctor(shared: &Shared) -> Option<tokio::task::JoinHandle<()>> {
+    let path = shared.config_path.clone();
+    if !crate::util::lock_or_recover(doctor_running()).insert(path.clone()) {
+        return None;
+    }
+    let guard = RunningGuard(path.clone());
+    let cfg = shared.config.read().unwrap().clone();
+    let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
+    Some(tokio::spawn(async move {
+        let _guard = guard;
+        let started = Instant::now();
+        #[cfg(test)]
+        if let Some(d) = doctor_test_delay(&path) {
+            tokio::time::sleep(d).await;
+        }
+        let text = crate::doctor::run_with_listen(&cfg, &path, true, None, listen)
+            .await
+            .format();
+        tracing::info!(
+            ms = started.elapsed().as_millis() as u64,
+            "assistant snapshot: doctor report refreshed"
+        );
+        note_doctor_report(&path, text);
+    }))
+}
+
+/// The doctor part of the chat's snapshot: a note on its age (often empty),
+/// the report, and where it came from (`cached`, `stale`, `fresh`,
+/// `pending`) for the turn's timing line.
+///
+/// The full doctor reads GitHub, lists labels per repo, pings Tincan and
+/// reads every worker: tens of seconds that every chat turn used to wait
+/// before its CLI started (#540). A turn now takes the last report; one
+/// older than [`DOCTOR_FRESH`] is used with its age while a new one runs in
+/// the background. With no report at all the turn waits at most
+/// [`DOCTOR_FIRST_WAIT`].
+async fn snapshot_doctor(shared: &Shared) -> (String, String, &'static str) {
+    let path = shared.config_path.clone();
+    let cached = || {
+        crate::util::lock_or_recover(doctor_reports())
+            .get(&path)
+            .map(|r| (r.at.elapsed(), r.checked, r.text.clone()))
+    };
+    match cached() {
+        Some((age, _, text)) if age < DOCTOR_FRESH => (String::new(), text, "cached"),
+        Some((age, checked, text)) => {
+            refresh_doctor(shared);
+            (
+                format!(
+                    "(checked {} ago, at {}; a new check is running. Propose `ATR: /diag doctor` when the answer depends on it.)\n",
+                    crate::cache_miss::format_duration_short(age),
+                    checked.strftime("%H:%M UTC")
+                ),
+                text,
+                "stale",
+            )
+        }
+        None => {
+            if let Some(h) = refresh_doctor(shared) {
+                let _ = tokio::time::timeout(DOCTOR_FIRST_WAIT, h).await;
+            }
+            match cached() {
+                Some((_, _, text)) => (String::new(), text, "fresh"),
+                None => (
+                    "not checked yet: doctor is running in the background. Propose `ATR: /diag doctor` when the answer depends on it.\n".to_string(),
+                    String::new(),
+                    "pending",
+                ),
+            }
+        }
+    }
+}
+
 pub async fn assistant_snapshot(shared: &Shared) -> String {
+    assistant_snapshot_timed(shared, None).await.0
+}
+
+/// `meta` key: hash of the doctor and config parts last sent to chat `key`
+/// in a turn its CLI took.
+fn snapshot_hash_key(key: &str) -> String {
+    format!("assistant.snapshot_hash.{key}")
+}
+
+/// `meta` key: that hash for the turn being prepared, until its CLI takes
+/// the prompt ([`commit_snapshot_hash`]).
+fn snapshot_pending_key(key: &str) -> String {
+    format!("assistant.snapshot_hash_pending.{key}")
+}
+
+/// #540: the CLI of chat `key` took this turn's prompt (it returned a
+/// session): the doctor and config it was sent count as sent. A turn whose
+/// CLI did not start leaves the last hash, so the next one gets them all.
+pub fn commit_snapshot_hash(shared: &Shared, key: &str) {
+    let pending = snapshot_pending_key(key);
+    if let Some(hash) = shared.db.meta_get(&pending).ok().flatten() {
+        let _ = shared.db.meta_set(&snapshot_hash_key(key), &hash);
+        let _ = shared.db.meta_delete(&pending);
+    }
+}
+
+/// [`assistant_snapshot`], and where its doctor part came from. `turn`:
+/// the chat's task key, and whether the turn resumes its CLI session. A
+/// resumed turn whose doctor report and config are what that chat was last
+/// sent gets one line for them instead of the whole text again (#540); a
+/// fresh session always gets all of it.
+pub async fn assistant_snapshot_timed(
+    shared: &Shared,
+    turn: Option<(&str, bool)>,
+) -> (String, &'static str) {
     let cfg = shared.config.read().unwrap().clone();
     let status = format_status(shared, &[]);
-    let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
-    let doctor = crate::doctor::run_with_listen(&cfg, &shared.config_path, true, None, listen)
-        .await
-        .format();
+    let (note, doctor, doctor_source) = snapshot_doctor(shared).await;
     let config = redacted_config_view(&cfg, &shared.config_path);
+    let hash = crate::util::sha256_hex(format!("{doctor}\n{config}").as_bytes());
+    let same = turn.is_some_and(|(key, resumed)| {
+        let last = shared.db.meta_get(&snapshot_hash_key(key)).ok().flatten();
+        let _ = shared.db.meta_set(&snapshot_pending_key(key), &hash);
+        resumed && !doctor.is_empty() && last.as_deref() == Some(hash.as_str())
+    });
     let mut out = String::new();
     out.push_str("## atr snapshot (read-only, secrets redacted)\n\n### status\n");
     out.push_str(&status);
-    out.push_str("\n### doctor\n");
-    out.push_str(&doctor);
-    out.push_str("\n### config\n");
-    out.push_str(&config);
+    if same {
+        out.push_str(
+            "\n### doctor and config\nUnchanged since the last snapshot in this conversation.\n",
+        );
+    } else {
+        out.push_str("\n### doctor\n");
+        out.push_str(&note);
+        out.push_str(&doctor);
+        out.push_str("\n### config\n");
+        out.push_str(&config);
+    }
     let secrets = snapshot_secrets(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    sanitize(&out, &refs)
+    (sanitize(&out, &refs), doctor_source)
 }
 
 pub(super) fn snapshot_secrets(cfg: &Config) -> Vec<String> {

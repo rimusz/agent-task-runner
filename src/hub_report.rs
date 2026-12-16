@@ -1051,6 +1051,8 @@ impl Reporter {
         let retry = interval.min(RETRY_MAX);
         let upgrade_to = crate::follow_hub::asking(&shared.db);
         let (prompt_state, login_health, prompt_alert_rev) = shared.prompt_alert.snapshot();
+        // A chat reply was held since the last look: it goes now.
+        let reply_now = shared.hub_link.take_reply();
         let due = match (self.last_attempt, self.last_ok) {
             (None, _) => true,
             // A new ask for the upgrade slot (or giving it back), or a
@@ -1065,6 +1067,7 @@ impl Reporter {
             (Some(at), _) if self.failures > 0 => at.elapsed() >= retry,
             (Some(_), Some(ok)) => {
                 !self.queue.is_empty()
+                    || reply_now
                     || ok.elapsed() >= interval
                     || (ok.elapsed() >= HELD_GAP && (has_held(shared) || alerts::has_held(shared)))
             }
@@ -1121,6 +1124,10 @@ impl Reporter {
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);
+                // A full report left rows behind: the next one goes now (#540).
+                if self.alerts_in_flight.len() >= alerts::MAX_PER_REPORT {
+                    shared.hub_link.reply_held();
+                }
                 alerts::settle_alerts(shared, &std::mem::take(&mut self.alerts_in_flight), reply);
                 self.drain = reply.get("drain").and_then(Value::as_bool);
                 // The acks went out with this report; the hub forgot them
@@ -1360,7 +1367,21 @@ pub async fn report_loop(shared: Arc<Shared>, hub_here: bool) {
             let report = rep.step(&s, &cfg, &tgt);
             if let Some(report) = report {
                 let sent = report.events.len();
+                let replies = report
+                    .alerts
+                    .iter()
+                    .filter(|a| !a.reply_to.is_empty())
+                    .count();
+                let sending = Instant::now();
                 let result = deliver(&s, &tgt, report);
+                if replies > 0 {
+                    tracing::info!(
+                        replies,
+                        ok = result.is_ok(),
+                        ms = sending.elapsed().as_millis() as u64,
+                        "hub report: chat reply handed to the hub"
+                    );
+                }
                 rep.settle(&s, sent, &result);
             }
             rep
@@ -1373,7 +1394,12 @@ pub async fn report_loop(shared: Arc<Shared>, hub_here: bool) {
                 Reporter::default()
             }
         };
-        tokio::time::sleep(TICK).await;
+        // A held chat reply wakes the loop at once (#540): the
+        // answer must not wait for the next tick.
+        tokio::select! {
+            _ = tokio::time::sleep(TICK) => {}
+            _ = shared.hub_link.reply_wake() => {}
+        }
     }
 }
 
@@ -1448,6 +1474,43 @@ pub fn delivery(cfg: &Config, db: &crate::db::Db) -> Option<Link> {
 pub struct Runtime {
     pushed: AtomicBool,
     wake: tokio::sync::Notify,
+    /// A worker's report stored a chat reply: the hub's chat-reply loop
+    /// sends it now, not after the next full hub pass.
+    chat: tokio::sync::Notify,
+    /// Worker side: a chat reply was held for the hub since the report loop
+    /// last looked, and the wake for that loop (#540).
+    reply: AtomicBool,
+    reply_wake: tokio::sync::Notify,
+    /// Worker side: answers being held row by row ([`Self::hold_batch`]).
+    holding: std::sync::atomic::AtomicUsize,
+    /// Hub side: one chat-outbox flush at a time, so a reply is never sent
+    /// twice (`alerts::flush_chat_alerts`).
+    pub(crate) flush: std::sync::Mutex<()>,
+}
+
+thread_local! {
+    /// The id of the answer this thread is holding (`<task>:<run>`), for
+    /// its rows. Per thread: two chats' answers can be held at once.
+    static BATCH_ANSWER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// While alive, a held chat reply does not wake the report loop; dropping
+/// it wakes the loop once if a reply was held meanwhile (#540).
+pub struct HoldBatch<'a> {
+    rt: &'a Runtime,
+    /// This thread's answer id before the batch.
+    before: String,
+}
+
+impl Drop for HoldBatch<'_> {
+    fn drop(&mut self) {
+        BATCH_ANSWER.with(|a| *a.borrow_mut() = std::mem::take(&mut self.before));
+        if self.rt.holding.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.rt.reply.load(Ordering::SeqCst)
+        {
+            self.rt.reply_wake.notify_one();
+        }
+    }
 }
 
 /// Who holds the upgrade slot, for which version, until when (RFC 3339).
@@ -1562,6 +1625,52 @@ impl Runtime {
     /// Resolves at the next [`Self::push`] (or at once if one is pending).
     pub async fn pushed(&self) {
         self.wake.notified().await
+    }
+
+    /// Worker side: a chat reply was held for the hub. The report loop
+    /// sends it at once.
+    pub fn reply_held(&self) {
+        self.reply.store(true, Ordering::SeqCst);
+        if self.holding.load(Ordering::SeqCst) == 0 {
+            self.reply_wake.notify_one();
+        }
+    }
+
+    /// Hold the rows of one answer (its parts, its Confirm card) and wake
+    /// the report loop once, when the guard drops, so they go together.
+    /// `answer` (`<task>:<run>`) goes on each of those rows.
+    pub fn hold_batch(&self, answer: &str) -> HoldBatch<'_> {
+        self.holding.fetch_add(1, Ordering::SeqCst);
+        let before = BATCH_ANSWER.with(|a| std::mem::replace(&mut *a.borrow_mut(), answer.into()));
+        HoldBatch { rt: self, before }
+    }
+
+    /// The id of the answer this thread is holding, empty outside a batch.
+    pub fn batch_answer(&self) -> String {
+        BATCH_ANSWER.with(|a| a.borrow().clone())
+    }
+
+    /// True once per [`Self::reply_held`] (several fold into one); false
+    /// while an answer is still being held.
+    pub fn take_reply(&self) -> bool {
+        self.holding.load(Ordering::SeqCst) == 0 && self.reply.swap(false, Ordering::SeqCst)
+    }
+
+    /// Resolves at the next [`Self::reply_held`] (or at once if one is
+    /// pending).
+    pub async fn reply_wake(&self) {
+        self.reply_wake.notified().await
+    }
+
+    /// A worker's report stored a chat reply for this hub's bot.
+    pub fn push_chat(&self) {
+        self.chat.notify_one();
+    }
+
+    /// Resolves at the next [`Self::push_chat`] (or at once if one is
+    /// pending).
+    pub async fn chat_pushed(&self) {
+        self.chat.notified().await
     }
 }
 
@@ -1706,6 +1815,17 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
     // The hub loop hands stored cards to the bot on its next pass; the push
     // makes that pass now. Not here: a send must not hold up the answer.
     let poll = !events.is_empty() || report.boot || !alerts_stored.is_empty() || pa_alerts > 0;
+    // A chat reply (an assistant answer) goes out at once, on its own
+    // short pass, not behind the GitHub and worker reads of a full pass.
+    let replies = report
+        .alerts
+        .iter()
+        .filter(|a| !a.reply_to.is_empty() && alerts_stored.contains(&a.id))
+        .count();
+    if replies > 0 {
+        tracing::info!(worker = %worker.name, replies, "hub: worker chat reply stored; sending it now");
+        shared.hub_link.push_chat();
+    }
     if poll {
         shared.hub_link.push();
     } else {

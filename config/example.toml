@@ -303,7 +303,7 @@ bind = "127.0.0.1"
 # placement = true                # check a worker's load and memory before handing it work
 # placement_max_load = 0.85       # load limit per core for a worker that reports none
 # upgrade_hold = false            # true: hand no upgrade slot to workers that follow the hub ([upgrade] follow_hub)
-# command_token_file = ""         # file with the key a worker's chat bot sends for /drain, /undrain, /workers, /hosts, /hub cycles|reassign|reset, and the hub's bot sends with task commands to a worker; empty = off
+# command_token_file = ""         # file with the key a worker's chat bot sends for /drain, /undrain, /hosts, /hub cycles|reassign|reset, and the hub's bot sends with task commands to a worker; empty = off
 # assistant_worker = ""           # the worker that runs the assistant for the hub's chat bot: a [[worker]] name, "hub-host", or empty = the hub picks one and keeps it
 # assistant_hosts = []            # chat turn placement order, e.g. ["hub", "least_loaded"] or a [[worker]] name; empty = assistant_worker / the hub's kept pick
 # assistant_move_after = "60s"    # with assistant_hosts: a turn queued this long on a busy worker moves to an idle one; 0 = never
@@ -384,7 +384,7 @@ bind = "127.0.0.1"
 # hub_url = "http://127.0.0.1:7421"   # the hub's address; on another machine its https://...ts.net address
 # worker = "mhost"                     # this machine's [[worker]] name in hub.toml
 # heartbeat_interval = "30s"          # 5s to 10m
-# command_token_file = ""             # same key as the hub's [hub] command_token_file: chat /drain, /undrain, /workers, /hosts, /hub cycles|reassign|reset go to the hub, a bot in the hub service hands task commands and assistant chat here, and reports carry it
+# command_token_file = ""             # same key as the hub's [hub] command_token_file: chat /drain, /undrain, /hosts, /hub cycles|reassign|reset go to the hub, a bot in the hub service hands task commands and assistant chat here, and reports carry it
 #
 # Opt-in per-worker checks for macOS prompts waiting on a human (text only;
 # no screen capture) and daily CLI login health. Both default to off and

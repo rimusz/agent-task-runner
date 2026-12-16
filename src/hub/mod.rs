@@ -2857,7 +2857,53 @@ impl Hub<'_> {
 /// from the state db, so a hub restart goes on following in-flight lanes.
 /// Between `status_poll_interval` polls, a worker's pushed report
 /// (`crate::hub_report`) starts an extra outcome pass straight away.
+///
+/// Next to it runs [`chat_reply_loop`]: a chat reply a worker reported goes
+/// to the chat at once, not after that pass's GitHub and worker reads (#540).
+/// Both stop together when this future is dropped.
 pub async fn run_loop(shared: Arc<crate::app::Shared>) {
+    tokio::join!(pass_loop(shared.clone()), chat_reply_loop(shared));
+}
+
+/// Hand a worker's chat reply (an assistant answer) to this hub's bot as
+/// soon as its report is stored. `flush_chat_alerts` takes a lock, so this
+/// and the pass loop never send one card twice.
+pub(crate) async fn chat_reply_loop(shared: Arc<crate::app::Shared>) {
+    let mut retry = false;
+    loop {
+        if retry {
+            // A reply was kept after a failed send: try again soon even
+            // when no new report comes.
+            tokio::select! {
+                _ = shared.hub_link.chat_pushed() => {}
+                _ = tokio::time::sleep(CHAT_RETRY) => {}
+            }
+        } else {
+            shared.hub_link.chat_pushed().await;
+        }
+        let cfg = shared.config.read().unwrap().clone();
+        if !cfg.hub.enabled {
+            retry = false;
+            continue;
+        }
+        let s = shared.clone();
+        let res =
+            tokio::task::spawn_blocking(move || crate::hub_report::flush_chat_alerts(&s, &cfg))
+                .await;
+        retry = match res {
+            Ok(kept) => kept,
+            Err(e) => {
+                tracing::warn!("hub chat reply pass panicked: {e}");
+                false
+            }
+        };
+    }
+}
+
+/// How soon the chat-reply loop tries a kept reply again.
+const CHAT_RETRY: Duration = Duration::from_secs(5);
+
+async fn pass_loop(shared: Arc<crate::app::Shared>) {
     let mut last_intake: Option<Instant> = None;
     let mut last_outcome: Option<Instant> = None;
     let mut last_pushed: Option<Instant> = None;

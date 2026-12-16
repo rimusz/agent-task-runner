@@ -295,12 +295,25 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
     }
     let mut skip: Vec<String> = Vec::new();
     loop {
+        // #540: placement (it may read the workers' /status) and the POST
+        // to the worker, timed.
+        let placing_at = std::time::Instant::now();
         let (w, note, placed) = match pick_turn(shared, Some(chat), &skip) {
             Ok(p) => p,
             Err(why) => return vec![plain(chat, why)],
         };
+        let placement_ms = placing_at.elapsed().as_millis() as u64;
         let req = request(Kind::Chat, chat, &line);
-        match send(shared, &w, &req) {
+        let sending_at = std::time::Instant::now();
+        let sent = send(shared, &w, &req);
+        tracing::info!(
+            worker = %w.name,
+            placement_ms,
+            send_ms = sending_at.elapsed().as_millis() as u64,
+            ok = sent.is_ok(),
+            "hub: assistant turn handed to the worker"
+        );
+        match sent {
             Ok(outs) => {
                 let mut outs = answer(shared, &w, &req, outs);
                 if let Some(p) = placed {

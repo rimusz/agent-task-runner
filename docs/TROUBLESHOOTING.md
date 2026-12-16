@@ -545,7 +545,7 @@ owner's env var, ok/warn/fail and days left without printing values.
   key`: the hub's bot hands those to the workers with one key, which the
   move does not write. Name one key file in both settings
   ([runbook](runbooks/HUB-MIGRATION.md#move-the-chat-bot-to-the-hub-service)).
-  `/workers`, `/drain`, `/hosts` and the alert cards work without it.
+  `/hosts`, `/drain` and the alert cards work without it.
 - `/tasks`, `/repos` or another listing from the hub's bot ends with `No
   answer to <command> from:` and a line per worker: that worker is down
   (`not reachable`), runs an older atr (`does not take <command> from the

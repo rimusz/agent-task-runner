@@ -475,9 +475,12 @@ pub(crate) fn run_forwarded(
 /// no tasks, so a queued task or a chat turn would wait there for ever.
 pub(super) const HUB_RUNS_NO_TASKS: &str =
     "This bot runs in the hub service, which runs no tasks. \
-Hub commands work here: /workers, /hosts, /drain, /undrain, /hub cycles, /hub reset, /dashboard. \
+Hub commands work here: /hosts, /drain, /undrain, /hub cycles, /hub reset, /dashboard. \
 Task commands (/add, /code, /test, /task, /retry, /cancel, /approve, …), replies to task messages, \
 /watch, /new and chat with the assistant go to a worker once [hub] enabled is on here.";
+
+/// The answer to `/workers`, which was removed: `/hosts` shows the workers.
+pub(super) const WORKERS_GONE: &str = "/workers was removed: use /hosts for the workers.";
 
 /// True when `text` needs this process to run tasks: a Work command, a Chat
 /// command other than /help, /watch, a reply or `@provider` message, or chat with
@@ -996,7 +999,8 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 &format!("Disable {name}?"),
             )
         }
-        "/workers" => super::hub_cmds::workers(shared, chat),
+        // `/workers` is gone: `/hosts` shows the same workers.
+        "/workers" => plain_outgoing(chat, WORKERS_GONE),
         "/drain" => super::hub_cmds::drain_word(shared, chat, true, &mut parts),
         "/undrain" => super::hub_cmds::drain_word(shared, chat, false, &mut parts),
         "/worker" => super::hub_cmds::handle_worker(shared, chat, &mut parts),
@@ -1665,7 +1669,7 @@ const HELP_CARD: &str = "\
 📊 <b>Ops</b>
 • /status — last 24 hours · /tasks — task list · /dashboard — dashboard link
 • /usage [24h|7d|30d|from to] — quotas &amp; spend · /hosts — hub &amp; workers
-• /workers · /drain &lt;worker&gt; [--cancel] · /undrain &lt;worker&gt; · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
+• /drain &lt;worker&gt; [--cancel] · /undrain &lt;worker&gt; · /worker add|drain|undrain|remove · /hub cycles|reassign|reset
 • /config shared — shared class lists &amp; repos · /config class|repo … to edit (hub)
 • /doctor — health checks · /diag &lt;command&gt; — read-only atr output";
 

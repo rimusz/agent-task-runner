@@ -563,7 +563,8 @@ pub fn took(
 /// `chat` (topic `thread`) arrived. False when the hub keeps the "thinking"
 /// message: the answer is for the reply a tended follow-up waited behind,
 /// and that follow-up's own wait starts now. `kept`: chats this flush
-/// already kept it for (the parts of one answer).
+/// already kept it for or ended it in (the parts of one answer): a later
+/// part answers false, so it never ends the next turn's message (#540).
 pub fn answer_ends_interim(
     shared: &Shared,
     chat: i64,
@@ -577,6 +578,8 @@ pub fn answer_ends_interim(
     let lock = chat_lock(chat, thread);
     let _held = crate::util::lock_or_recover(&lock);
     let Some(mut turn) = tended(&shared.db, chat, thread) else {
+        // Its first row ends it; the answer's later rows here do not (#540).
+        kept.insert(id);
         return true;
     };
     if turn.dropping {
@@ -589,6 +592,7 @@ pub fn answer_ends_interim(
     if !turn.prior_answer {
         // Its answer: the turn is over (a next message starts its own).
         let _ = shared.db.meta_delete(&turn.meta_key());
+        kept.insert(id);
         return true;
     }
     // The answer of the reply it waited behind: it keeps the message, and

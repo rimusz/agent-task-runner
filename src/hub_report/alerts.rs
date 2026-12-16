@@ -59,6 +59,12 @@ pub struct ChatAlert {
     /// for that incident. An older hub ignores it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub incident: String,
+    /// #540: on the rows of one assistant answer (its parts, its Confirm
+    /// card), the same `<task>:<run>`. The hub ends the "thinking" message
+    /// for the first of them only, so a later row, in that pass or a later
+    /// one, never ends the next turn's. An older hub ignores it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
 }
 
 /// Longest card text a report carries. Cards are 3 to 6 short lines.
@@ -295,6 +301,7 @@ fn hold_reply(
         reply_to: to.to_string(),
         markup,
         incident: clip(incident),
+        answer: clip(&shared.hub_link.batch_answer()),
         ..ChatAlert::default()
     };
     let held = HeldAlert { at, alert };
@@ -304,6 +311,8 @@ fn hold_reply(
     match stored {
         Ok(()) => {
             tracing::info!(task = %key, "chat reply left to the hub's chat bot");
+            // The report loop sends it now, not on its next tick (#540).
+            shared.hub_link.reply_held();
             true
         }
         Err(e) => {
@@ -558,6 +567,7 @@ pub(super) fn take_alerts(
                     }
                 }),
             incident: clean(&a.incident),
+            answer: clean(&a.answer),
         };
         db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
         stored.push(answer);
@@ -660,11 +670,14 @@ fn reply_target_ok(cfg: &Config, to: &str) -> bool {
 
 /// Hand what the hub's outbox holds to its chat bot (Telegram's alert queue,
 /// Slack's sender). The hub loop calls it on every pass (a report that
-/// stored cards wakes it); nothing else does, so two never run at once.
+/// stored cards wakes it), and the hub's chat-reply loop as soon as a report
+/// stored a chat reply; a lock keeps two from running at once, so a card is
+/// never sent twice. True when a chat reply was kept for another try.
 /// A handed card leaves the outbox and is remembered for a day. A task
 /// reply goes to the chat that started the task, its buttons kept for the
 /// worker (#447 part 2).
-pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
+pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
+    let _one = crate::util::lock_or_recover(&shared.hub_link.flush);
     let db = &shared.db;
     crate::hub_chat::prune(db);
     let now = Timestamp::now();
@@ -676,6 +689,10 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
         }
     }
     let mut kept = std::collections::HashSet::new();
+    // Chats with a reply kept for another try: their later replies wait
+    // behind it, so the chat gets them in order (#540).
+    let mut held_back = std::collections::HashSet::new();
+    let mut kept_any = false;
     for (id, raw) in db.meta_with_prefix(OUTBOX).unwrap_or_default() {
         let key = format!("{OUTBOX}{id}");
         let sent = db.meta_get(&format!("{SENT}{id}")).ok().flatten().is_some();
@@ -689,31 +706,32 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
                 crate::notify::emit_chat_alert(cfg, event, &card_of(&a, worker), false);
                 tracing::info!(worker = %worker, task = %a.task, event = %a.event, "hub: worker task alert sent to chat");
             } else {
+                if held_back.contains(&a.reply_to) {
+                    kept_any = true;
+                    continue;
+                }
                 let markup = a
                     .markup
                     .as_ref()
                     .map(|m| crate::hub_chat::keep_markup(db, worker, m));
-                // #447 part 3: an assistant answer takes the place of the
-                // "thinking" message this bot sent for it, and neither it nor
-                // a watch card, reminder or item question is a task: no
-                // binding, so a reply to it is chat for the assistant.
+                // #447 part 3: neither an assistant answer nor a watch card,
+                // reminder or item question is a task: no binding, so a
+                // reply to it is chat for the assistant.
                 let assistant = crate::telegram::is_assistant_key(&a.task);
-                if assistant {
-                    if let Some((chat, thread)) = crate::telegram::parse_tg_target(&a.reply_to) {
-                        // #525: kept for a follow-up that waited behind it.
-                        if crate::hub_chat::placement::answer_ends_interim(
-                            shared, chat, thread, &mut kept,
-                        ) {
-                            crate::telegram::end_hub_interim(shared, &cfg.telegram, chat, thread);
-                        }
-                    }
-                }
                 let task_ref = if a.task.is_empty() || assistant {
                     String::new()
                 } else {
                     format!("{worker}/{}", a.task)
                 };
-                crate::telegram::send_task_reply(
+                // The "thinking" message this answer may end, as it was
+                // before the send (#540).
+                let target = assistant
+                    .then(|| crate::telegram::parse_tg_target(&a.reply_to))
+                    .flatten();
+                let mark = target
+                    .map(|(chat, thread)| crate::telegram::interim_mark(shared, chat, thread));
+                let sending = std::time::Instant::now();
+                let delivery = crate::telegram::send_task_reply(
                     shared,
                     cfg,
                     &a.reply_to,
@@ -721,12 +739,116 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) {
                     markup,
                     &task_ref,
                 );
-                tracing::info!(worker = %worker, task = %a.task, "hub: worker chat reply sent to chat");
+                let send_ms = sending.elapsed().as_millis() as u64;
+                // Only a reply that never reached Telegram is sent again: one
+                // whose delivery is unknown could be posted twice (#540).
+                let gave_up = delivery == crate::telegram::Delivery::NotDelivered;
+                if gave_up && keep_for_retry(db, &id) {
+                    // Kept in the outbox, the "thinking" message up meanwhile.
+                    tracing::warn!(worker = %worker, task = %a.task, send_ms, "hub: worker chat reply not delivered; trying again shortly");
+                    held_back.insert(a.reply_to.clone());
+                    kept_any = true;
+                    continue;
+                }
+                let _ = db.meta_delete(&format!("{TRIES}{id}"));
+                // Not in the chat for sure: given up, or refused (never
+                // sent again either: it would be refused again).
+                let refused = delivery == crate::telegram::Delivery::Refused;
+                if gave_up {
+                    tracing::error!(
+                        worker = %worker,
+                        task = %a.task,
+                        tries = MAX_SEND_TRIES,
+                        "hub: worker chat reply could not be delivered; dropped"
+                    );
+                } else if refused {
+                    tracing::error!(
+                        worker = %worker,
+                        task = %a.task,
+                        send_ms,
+                        "hub: worker chat reply refused by the chat; dropped"
+                    );
+                } else {
+                    tracing::info!(
+                        worker = %worker,
+                        task = %a.task,
+                        delivery = ?delivery,
+                        send_ms,
+                        "hub: worker chat reply sent to chat"
+                    );
+                }
+                // #447 part 3: an assistant answer takes the place of the
+                // "thinking" message this bot sent for it. The answer goes
+                // first (#540): the chat is never left with neither. One
+                // that could not be delivered leaves a short line there.
+                if let (Some((chat, thread)), Some(mark)) = (target, mark.as_ref()) {
+                    // One answer ends at most one turn: its first row here.
+                    // A later row (same answer id), in this pass or a later
+                    // one, leaves the next turn alone (#540).
+                    let seen = format!("{ANSWER_SEEN}{}", a.reply_to);
+                    let again = !a.answer.is_empty()
+                        && db.meta_get(&seen).ok().flatten().as_deref() == Some(a.answer.as_str());
+                    if !again {
+                        if !a.answer.is_empty() {
+                            let _ = db.meta_set(&seen, &a.answer);
+                        }
+                        // #525: kept for a follow-up that waited behind it.
+                        if crate::hub_chat::placement::answer_ends_interim(
+                            shared, chat, thread, &mut kept,
+                        ) {
+                            if gave_up || refused {
+                                crate::telegram::fail_hub_interim(
+                                    shared,
+                                    &cfg.telegram,
+                                    chat,
+                                    thread,
+                                    mark,
+                                );
+                            } else {
+                                crate::telegram::end_hub_interim_for(
+                                    shared,
+                                    &cfg.telegram,
+                                    chat,
+                                    thread,
+                                    mark,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());
         }
         let _ = db.meta_delete(&key);
     }
+    kept_any
+}
+
+/// `meta` prefix: the assistant answer (`ChatAlert::answer`) whose first row
+/// last came through for a chat (`<prefix><reply_to>`).
+const ANSWER_SEEN: &str = "chat_answer_seen:";
+
+/// `meta` prefix: failed sends of one chat reply in the hub's outbox.
+const TRIES: &str = "chat_outbox_tries:";
+/// Sends of one chat reply before the hub gives up on it.
+const MAX_SEND_TRIES: u32 = 3;
+
+/// A chat reply Telegram did not take: count the try, and true while it
+/// stays in the outbox for another one. The last try drops the count.
+fn keep_for_retry(db: &crate::db::Db, id: &str) -> bool {
+    let meta = format!("{TRIES}{id}");
+    let tries = db
+        .meta_get(&meta)
+        .ok()
+        .flatten()
+        .and_then(|t| t.parse::<u32>().ok())
+        .unwrap_or(0)
+        + 1;
+    if tries >= MAX_SEND_TRIES {
+        let _ = db.meta_delete(&meta);
+        return false;
+    }
+    db.meta_set(&meta, &tries.to_string()).is_ok()
 }
 
 #[cfg(test)]

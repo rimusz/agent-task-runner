@@ -496,14 +496,42 @@ pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
 
 /// Send an outgoing message; interim assistant messages are tracked so they
 /// can be edited when a provider is chosen and when the reply arrives.
-pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
+pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> Delivery {
     let thread = o.thread_id;
-    with_thread(thread, || send_outgoing_inner(shared, cfg, o));
+    with_thread(thread, || send_outgoing_inner(shared, cfg, o))
 }
 
-fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
+/// What became of one message sent to a chat (#540).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Telegram took it.
+    Sent,
+    /// It never reached Telegram (DNS, connect, 429 or 5xx after the
+    /// in-call retries): sending it again cannot post it twice.
+    NotDelivered,
+    /// Not in the chat for sure: Telegram refused it (HTTP 4xx), or there
+    /// is no bot token. Sending it again would be refused again.
+    Refused,
+    /// Unknown (a read timeout after the request went out): sending it
+    /// again could post it twice.
+    Unknown,
+}
+
+impl Delivery {
+    fn of(r: &std::result::Result<Option<i64>, String>) -> Self {
+        match r {
+            Ok(_) => Delivery::Sent,
+            Err(e) if e.starts_with(NOT_DELIVERED) => Delivery::NotDelivered,
+            // `classify_status`: a definite answer from Telegram.
+            Err(e) if e.starts_with("HTTP ") => Delivery::Refused,
+            Err(_) => Delivery::Unknown,
+        }
+    }
+}
+
+fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> Delivery {
     let Some(token) = bot_token(cfg) else {
-        return;
+        return Delivery::Refused;
     };
     let mut text = o.text;
     let interim = text.starts_with(INTERIM_PREFIX);
@@ -536,7 +564,11 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
         if let (true, Some(key)) = (edited, o.task_key.as_deref()) {
             bind_task_message(shared, o.chat_id, mid, key);
         }
-        return;
+        return if edited {
+            Delivery::Sent
+        } else {
+            Delivery::Unknown
+        };
     }
     if let Some(html) = text.strip_prefix(HTML_MARK) {
         let body = sanitize_full(html, &[&token]);
@@ -558,7 +590,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
         if let (Some(key), Ok(Some(id))) = (o.task_key.as_deref(), &mid) {
             bind_task_message(shared, o.chat_id, *id, key);
         }
-        return;
+        return Delivery::of(&mid);
     }
     let body = sanitize(&text, &[&token]);
     let markup = if interim && o.markup.is_none() {
@@ -583,6 +615,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) {
                 .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
         }
     }
+    Delivery::of(&mid)
 }
 
 /// The plain interim line, `⏳ <name> is thinking…`, with any agent name.
@@ -728,6 +761,10 @@ impl Default for SendPolicy {
     }
 }
 
+/// Start of the error of a send that never reached Telegram after its
+/// retries ([`Delivery::NotDelivered`]).
+pub(crate) const NOT_DELIVERED: &str = "not delivered: ";
+
 #[derive(Debug)]
 pub(crate) enum SendOutcome {
     Sent,
@@ -817,7 +854,7 @@ pub(crate) fn retry_send(
                 let delay = after.unwrap_or(backoff);
                 if n >= policy.max_attempts || slept + delay > policy.max_total_sleep {
                     tracing::warn!("telegram send failed after {n} attempt(s): {m}");
-                    return Err(m);
+                    return Err(format!("{NOT_DELIVERED}{m}"));
                 }
                 tracing::warn!(
                     "telegram send attempt {n}/{} failed: {m}; retrying in {:?}",

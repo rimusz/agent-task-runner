@@ -8,7 +8,57 @@
 //!   session with a short summary of the chat instead.
 
 use crate::db::{Db, EventRow};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Per-stage times of one assistant turn on the worker (#540), for one log
+/// line before its CLI starts: `setup=12ms session=1ms … total=40ms`.
+#[derive(Debug)]
+pub struct Stages {
+    start: Instant,
+    last: Instant,
+    parts: Vec<(&'static str, Duration)>,
+}
+
+impl Stages {
+    pub fn start() -> Self {
+        Self::start_at(Instant::now())
+    }
+
+    pub fn start_at(at: Instant) -> Self {
+        Stages {
+            start: at,
+            last: at,
+            parts: Vec::new(),
+        }
+    }
+
+    /// The stage `name` ended now.
+    pub fn mark(&mut self, name: &'static str) {
+        self.mark_at(name, Instant::now());
+    }
+
+    pub fn mark_at(&mut self, name: &'static str, at: Instant) {
+        self.parts
+            .push((name, at.saturating_duration_since(self.last)));
+        self.last = at;
+    }
+
+    /// Time since [`Self::start`].
+    pub fn total(&self) -> Duration {
+        self.last.saturating_duration_since(self.start)
+    }
+
+    /// `name=Nms` for every stage, then `total=Nms`.
+    pub fn line(&self) -> String {
+        let mut out: Vec<String> = self
+            .parts
+            .iter()
+            .map(|(n, d)| format!("{n}={}ms", d.as_millis()))
+            .collect();
+        out.push(format!("total={}ms", self.total().as_millis()));
+        out.join(" ")
+    }
+}
 
 /// Run outcome of an assistant turn whose CLI exited cleanly without an answer.
 pub const EMPTY_REPLY_OUTCOME: &str = "empty_reply";
@@ -167,6 +217,16 @@ mod tests {
             kind: String::new(),
             raw: raw.to_string(),
         }
+    }
+
+    #[test]
+    fn stages_name_each_part_and_the_total() {
+        let t0 = Instant::now();
+        let mut s = Stages::start_at(t0);
+        s.mark_at("setup", t0 + Duration::from_millis(12));
+        s.mark_at("snapshot", t0 + Duration::from_millis(40));
+        assert_eq!(s.line(), "setup=12ms snapshot=28ms total=40ms");
+        assert_eq!(s.total(), Duration::from_millis(40));
     }
 
     #[test]

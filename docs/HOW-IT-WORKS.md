@@ -437,7 +437,29 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   fresh one with a short chat summary`, with the reason) and the fresh
   session gets `## Earlier in this chat`: the last few answered turns, one
   line each. A provider switch gets the same summary instead of a worktree
-  brief.
+  brief. The summary is built from the state db; it calls no model.
+- **Snapshot without waiting** (#540). Every turn ends with a read-only
+  snapshot (`atr status`, `atr doctor`, config). The doctor part is the last
+  report (from the background run, or self-heal's check), used as is for 5
+  minutes; an older one is used with its age while a new run goes on in the
+  background, and with none yet the turn waits at most 2 s. A resumed turn
+  whose doctor report and config did not change gets one line for them, not
+  the whole text again. Before, every turn ran the full doctor (GitHub, a
+  label list per repo, Tincan, the workers) before its CLI started: 28 s on
+  a busy worker. Chat turns (assistant and TUI) also skip the host `settle`
+  gap and do not start one for others, and a due grok billing probe runs
+  beside the turn instead of before it.
+- **Turn timing log** (#540). One worker line per turn before the CLI
+  starts, `assistant turn: prompt ready, starting the CLI` with
+  `stages=setup=… knowledge=… session=… summary=… prompt=… snapshot=…
+  launch=… total=…` (milliseconds), `fresh_session` and `doctor`
+  (`cached`, `stale`, `fresh` or `pending`); then `first output from the
+  CLI` (ms after the spawn), `assistant turn: CLI ended` (`cli_ms`), `chat
+  reply left to the hub's chat bot` and `hub report: chat reply handed to
+  the hub` (`ms`). The hub logs `telegram: update received for a worker`
+  (`age_s` from the message's date), `hub: assistant turn handed to the
+  worker` (`placement_ms`, `send_ms`), `hub: worker chat reply stored;
+  sending it now` and `hub: worker chat reply sent to chat` (`send_ms`).
 - **Knowledge and diagnosis** (`src/telegram/knowledge.rs`,
   `src/telegram/diag.rs`). Before each turn the docs and skills built into
   the binary are written under `knowledge/` in the chat's worktree (only

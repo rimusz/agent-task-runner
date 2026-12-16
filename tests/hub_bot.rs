@@ -273,7 +273,7 @@ fn the_hub_runs_the_bot_and_a_second_poller_on_the_token_stands_by() {
 
     // The hub first: it takes the bot.
     let hub = serve(dir, "hub.toml", "hub", "hub", hub_port);
-    let out = ask(&fake, dir, 10, "/workers", "here");
+    let out = ask(&fake, dir, 10, "/workers", "/hosts");
     assert!(!out.contains(TOKEN), "{out}");
     // Task commands go to a worker; none is up yet, so nothing is queued.
     let out = ask(
@@ -292,7 +292,7 @@ fn the_hub_runs_the_bot_and_a_second_poller_on_the_token_stands_by() {
     });
     assert!(!said(dir, "hub").contains(BUSY), "the hub kept the bot");
     // The hub still answers.
-    ask(&fake, dir, 12, "/workers", "here");
+    ask(&fake, dir, 12, "/workers", "/hosts");
 
     // The hub stops: the lock goes with it, and the worker takes the bot.
     drop(hub);

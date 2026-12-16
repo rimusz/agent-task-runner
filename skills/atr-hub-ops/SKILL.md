@@ -36,7 +36,7 @@ atr worker add --name <n> --status-url <https url>     # checks /status first
 atr worker drain --name <n> | undrain --name <n>
 # <n> may be a [[worker]] alias. This sets hold; a daytime window does not clear it.
 # Hub chat (owner allow-list only): /drain <n> [--cancel] and /undrain <n>
-# Bot in the worker service, hub in its own (the fallback): the bot sends them (and /workers, /hosts,
+# Bot in the worker service, hub in its own (the fallback): the bot sends them (and /hosts,
 # /hub cycles|reassign|reset) to the hub;
 # needs the same key file in [hub] command_token_file and [hub_report] command_token_file
 # Or the bot in the hub service: atr service move-bot hub [--dry-run] (off in config.toml,
@@ -72,7 +72,7 @@ atr service restart --only hub                          # hub host: restart just
 
 On a host with two services every `atr worker …`, `atr hub …` and hub-side `atr config shared|class` line needs `ATR_CONFIG=~/.config/atr/hub.toml` in front; with the default config they read the worker's `config.toml`, where the hub is off. `atr slots` and `atr config pull` are worker commands (default config). An edit writes `<file>.bak` beside the file (`hub.toml.bak`) and SIGHUPs that process.
 
-Telegram (owner chats; changes ask Confirm): `/workers`, `/worker add|drain|undrain|remove`, `/hub cycles|reassign <owner/repo> <issue>|reset <owner/repo> <issue>`, `/status` (includes **Other hosts** with each remote worker's active/held/needs-you tasks and links, or `unreachable`), and `/approve <key>` (keeps agent test edits on a `needs_attention` task and re-runs). Alerts are 3–6 line plain-words cards with `Why:` and `Next:` commands (deduped for 6h per task+state; set `[telegram] alerts = "failures"` for fail-only mode and `daily_summary = "04:00 UTC"` for a morning digest).
+Telegram (owner chats; changes ask Confirm): `/hosts` (hub and workers), `/worker add|drain|undrain|remove`, `/hub cycles|reassign <owner/repo> <issue>|reset <owner/repo> <issue>`, `/status` (includes **Other hosts** with each remote worker's active/held/needs-you tasks and links, or `unreachable`), and `/approve <key>` (keeps agent test edits on a `needs_attention` task and re-runs). Alerts are 3–6 line plain-words cards with `Why:` and `Next:` commands (deduped for 6h per task+state; set `[telegram] alerts = "failures"` for fail-only mode and `daily_summary = "04:00 UTC"` for a morning digest).
 
 ## Upgrade order
 

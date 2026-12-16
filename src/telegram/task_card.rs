@@ -714,7 +714,8 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
 /// `sl:<channel>[/<thread>]`), as [`deliver_task_reply`] and Slack's task
 /// reply do. The hub's bot uses it for a worker's reply (#447 part 2, with
 /// `task_ref` = `<worker>/<key>` so a reply to it goes back to that worker),
-/// and a worker for a reply the hub did not take.
+/// and a worker for a reply the hub did not take. What became of it (a
+/// Slack post is queued, so it counts as sent).
 pub(crate) fn send_task_reply(
     shared: &Shared,
     cfg: &Config,
@@ -722,13 +723,13 @@ pub(crate) fn send_task_reply(
     text: &str,
     markup: Option<Value>,
     task_ref: &str,
-) {
+) -> super::Delivery {
     if let Some((chat, thread)) = super::parse_tg_target(to) {
         let mut o = outgoing(chat, text.to_string(), markup, None);
         o.task_key = Some(task_ref.to_string()).filter(|k| !k.is_empty());
         // #447 part 3: an answer for a private-chat topic goes into it.
         o.thread_id = thread;
-        send_outgoing(shared, &cfg.telegram, o);
+        send_outgoing(shared, &cfg.telegram, o)
     } else if let Some(spec) = to.strip_prefix("sl:") {
         match markup {
             // #447 part 3: an assistant's Confirm or a watch card from a
@@ -736,6 +737,9 @@ pub(crate) fn send_task_reply(
             Some(m) => send_slack_with_buttons(cfg, spec, text, m),
             None => crate::slack::deliver_task_reply(cfg, spec, text),
         }
+        super::Delivery::Sent
+    } else {
+        super::Delivery::Refused
     }
 }
 

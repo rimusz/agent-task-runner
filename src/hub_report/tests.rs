@@ -519,6 +519,52 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
     assert!(!crate::worker_cmd::list_text(&cfg, &bare).contains("heartbeat"));
 }
 
+/// #540: a chat reply held for the hub makes the next report due at once,
+/// and wakes the report loop; before, it waited for a task event or 15 s.
+#[test]
+fn a_held_chat_reply_makes_the_next_report_due_at_once() {
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    rep.step(&s, &cfg, &tgt).expect("first report is due");
+    rep.settle(&s, 0, &Ok(Value::Null));
+    assert!(
+        rep.step(&s, &cfg, &tgt).is_none(),
+        "quiet after a good report"
+    );
+    s.hub_link.reply_held();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), s.hub_link.reply_wake())
+            .await
+            .expect("the report loop is woken at once");
+    });
+    assert!(
+        rep.step(&s, &cfg, &tgt).is_some(),
+        "a held chat reply is due now"
+    );
+    rep.settle(&s, 0, &Ok(Value::Null));
+    assert!(rep.step(&s, &cfg, &tgt).is_none(), "once per held reply");
+    // The rows of one answer: no wake and nothing due until all are held.
+    {
+        let _batch = s.hub_link.hold_batch("tg42:7");
+        s.hub_link.reply_held();
+        s.hub_link.reply_held();
+        assert!(rep.step(&s, &cfg, &tgt).is_none(), "not while holding");
+    }
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), s.hub_link.reply_wake())
+            .await
+            .expect("woken once the answer is held");
+    });
+    assert!(rep.step(&s, &cfg, &tgt).is_some(), "due once held");
+}
+
 #[test]
 fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure() {
     let d = tempfile::tempdir().unwrap();

@@ -152,6 +152,415 @@ fn an_assistant_answer_comes_back_through_the_hubs_bot_with_its_confirm() {
     assert!(m.hub.db.meta_get("tg_msg_task:42:501").unwrap().is_none());
 }
 
+/// The hub's bot sent the "thinking" message for a new turn of chat 42.
+fn thinking_up(m: &Mesh, text: &str) {
+    for o in say(&m.hub, &tg_msg(text)) {
+        crate::telegram::send_outgoing_for_test(&m.hub, o);
+    }
+    assert!(interim_up(m), "the thinking message is up");
+}
+
+fn interim_up(m: &Mesh) -> bool {
+    m.hub
+        .db
+        .meta_get("telegram_interim:42")
+        .unwrap()
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// m1 answers chat 42's turn with `text`; the answer is held for the hub.
+fn answer_on_worker(m: &Mesh, text: &str) {
+    let run = m.worker.db.start_run("tg42", "claude", "opus").unwrap();
+    let ev = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}});
+    m.worker
+        .db
+        .insert_event(run, "assistant", &ev.to_string())
+        .unwrap();
+    m.worker.db.finish_run(run, "success", Some(0)).unwrap();
+    crate::telegram::deliver_assistant_result(&m.worker, "tg42", run, "success");
+}
+
+/// #540: the held answer wakes the worker's report loop, the stored answer
+/// wakes the hub's chat-reply loop, and the answer goes out before the
+/// "thinking" message is removed.
+#[test]
+fn an_answer_goes_out_at_once_and_before_the_thinking_message_goes() {
+    let m = assistant_mesh();
+    report_once(&m);
+    m.worker.hub_link.take_reply();
+    thinking_up(&m, "how is it going?");
+    answer_on_worker(&m, "MARK-ORDER all fine");
+    assert!(m.worker.hub_link.take_reply(), "the report loop is woken");
+    report_once(&m);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            m.hub.hub_link.chat_pushed(),
+        )
+        .await
+        .expect("the hub's chat-reply loop is woken");
+    });
+    let before = m.hub_tg.lock().unwrap().len();
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let sent: Vec<String> = m.hub_tg.lock().unwrap()[before..].to_vec();
+    let answer = sent
+        .iter()
+        .position(|b| b.contains("MARK-ORDER"))
+        .unwrap_or_else(|| panic!("no answer in {sent:?}"));
+    let gone = sent
+        .iter()
+        .position(|b| b.contains("\"message_id\":501") && !b.contains("MARK-ORDER"))
+        .unwrap_or_else(|| panic!("the thinking message was not removed: {sent:?}"));
+    assert!(answer < gone, "answer first: {sent:?}");
+    assert!(!interim_up(&m));
+}
+
+/// #540, timing: with the worker's report loop and the hub's chat-reply
+/// loop running, a held answer reaches Telegram in well under a second.
+/// Before, an assistant answer (no task event) waited for the 15 s held
+/// gap on a 2 s tick, then for a full hub pass.
+#[test]
+fn a_held_answer_reaches_telegram_without_waiting_for_a_tick() {
+    let m = assistant_mesh();
+    report_once(&m);
+    thinking_up(&m, "timing");
+    let _ = m.worker.db.meta_set("hub_report_state", "");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.spawn(crate::hub_report::report_loop(m.worker.clone(), false));
+    rt.spawn(crate::hub::chat_reply_loop(m.hub.clone()));
+    let wcfg = m.worker.config.read().unwrap().clone();
+    let reported =
+        || crate::hub_report::delivery(&wcfg, &m.worker.db).is_some_and(|l| !l.last_ok.is_empty());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !reported() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(reported(), "the report loop never reported");
+    let t = std::time::Instant::now();
+    answer_on_worker(&m, "MARK-FAST quick");
+    let until = t + std::time::Duration::from_secs(60);
+    while sent_by_hub(&m, "MARK-FAST").is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let took = t.elapsed();
+    assert!(sent_by_hub(&m, "MARK-FAST").is_some(), "never sent");
+    eprintln!("held answer to Telegram: {took:?}");
+    // Before: at least the 15 s held gap after the last good report.
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+    rt.shutdown_background();
+}
+
+/// #540: an answer Telegram does not take stays in the hub's outbox, with
+/// the "thinking" message up, and goes on a later pass; after three failed
+/// tries it is dropped.
+#[test]
+fn an_answer_telegram_refuses_is_tried_again_then_dropped() {
+    let m = assistant_mesh();
+    report_once(&m);
+    thinking_up(&m, "are you there?");
+    answer_on_worker(&m, "MARK-RETRY yes");
+    report_once(&m);
+    let good = m.hub.config.read().unwrap().telegram.api_base.clone();
+    m.hub.config.write().unwrap().telegram.api_base = "http://127.0.0.1:1".into();
+    let hcfg = m.hub.config.read().unwrap().clone();
+    let outbox = |m: &Mesh| m.hub.db.meta_with_prefix("chat_outbox:").unwrap().len();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert!(outbox(&m) > 0, "kept for another try");
+    assert!(interim_up(&m), "the thinking message stays meanwhile");
+    // Telegram is back: the next pass sends it and removes the message.
+    m.hub.config.write().unwrap().telegram.api_base = good;
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert!(sent_by_hub(&m, "MARK-RETRY").is_some());
+    assert_eq!(outbox(&m), 0);
+    assert!(!interim_up(&m));
+    // One that never gets through (Telegram answers 503 to every send) is
+    // dropped after three tries, and the "thinking" message says so.
+    thinking_up(&m, "still there?");
+    answer_on_worker(&m, "MARK-NEVER no");
+    report_once(&m);
+    let (api, got) = telegram_answering(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    m.hub.config.write().unwrap().telegram.api_base = api;
+    let hcfg = m.hub.config.read().unwrap().clone();
+    assert!(crate::hub_report::flush_chat_alerts(&m.hub, &hcfg), "kept");
+    assert!(crate::hub_report::flush_chat_alerts(&m.hub, &hcfg), "kept");
+    assert!(
+        !crate::hub_report::flush_chat_alerts(&m.hub, &hcfg),
+        "given up"
+    );
+    assert_eq!(outbox(&m), 0, "dropped after three tries");
+    assert!(m
+        .hub
+        .db
+        .meta_with_prefix("chat_outbox_tries:")
+        .unwrap()
+        .is_empty());
+    assert!(!interim_up(&m));
+    let edits = got.lock().unwrap().clone();
+    assert!(
+        edits
+            .iter()
+            .any(|(path, body)| path.ends_with("/editMessageText")
+                && body.contains("could not be delivered")),
+        "{edits:?}"
+    );
+}
+
+/// A fake Telegram that answers `status` to every `sendMessage` and ok to
+/// anything else; every (path, body) it got.
+#[allow(clippy::type_complexity)]
+fn telegram_answering(
+    status: axum::http::StatusCode,
+) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let g = got.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let g = g.clone();
+        async move {
+            let path = uri.path().to_string();
+            g.lock()
+                .unwrap()
+                .push((path.clone(), String::from_utf8_lossy(&body).to_string()));
+            if path.ends_with("/sendMessage") {
+                (
+                    status,
+                    axum::Json(json!({"ok": false, "description": "no"})),
+                )
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({"ok": true, "result": true})),
+                )
+            }
+        }
+    });
+    (serve(app), got)
+}
+
+/// #540: an answer Telegram refused (HTTP 400, plain text too) is not sent
+/// again (nor is one whose delivery is unknown, so it cannot post twice).
+/// The refused one is not in the chat: the "thinking" message says so
+/// instead of going as if it had been answered.
+#[test]
+fn an_answer_telegram_refuses_for_good_is_not_sent_again() {
+    let m = assistant_mesh();
+    report_once(&m);
+    thinking_up(&m, "one more");
+    answer_on_worker(&m, "MARK-REFUSED nope");
+    report_once(&m);
+    let (api, got) = telegram_answering(axum::http::StatusCode::BAD_REQUEST);
+    m.hub.config.write().unwrap().telegram.api_base = api;
+    let hcfg = m.hub.config.read().unwrap().clone();
+    assert!(!crate::hub_report::flush_chat_alerts(&m.hub, &hcfg));
+    assert!(m
+        .hub
+        .db
+        .meta_with_prefix("chat_outbox:")
+        .unwrap()
+        .is_empty());
+    let sends = |g: &Arc<Mutex<Vec<(String, String)>>>| {
+        g.lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, b)| p.ends_with("/sendMessage") && b.contains("MARK-REFUSED"))
+            .count()
+    };
+    let n = sends(&got);
+    assert!(n >= 1);
+    let seen = got.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(p, b)| p.ends_with("/editMessageText") && b.contains("could not be delivered")),
+        "the undelivered line: {seen:#?}"
+    );
+    assert!(
+        !seen.iter().any(|(p, _)| p.ends_with("/deleteMessage")),
+        "not taken down as answered: {seen:#?}"
+    );
+    assert!(!interim_up(&m));
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    assert_eq!(sends(&got), n, "not sent again");
+}
+
+/// The id of the "thinking" message the hub has on record for chat 42.
+fn interim_id(m: &Mesh) -> Option<i64> {
+    m.hub
+        .db
+        .meta_get("telegram_interim:42")
+        .unwrap()
+        .and_then(|v| v.split(':').next().and_then(|i| i.parse().ok()))
+}
+
+/// #540: one answer in two rows (a long answer in parts). A new turn is
+/// routed, and its "thinking" message posted, while the first row is being
+/// sent; the second row only gets through on a later pass. The first row
+/// ends the old turn's message; neither row touches the new turn's.
+#[test]
+fn a_later_row_of_an_answer_leaves_the_next_turns_thinking_message() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    let m = assistant_mesh();
+    report_once(&m);
+    let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let fail_p2 = Arc::new(AtomicBool::new(true));
+    let next_id = Arc::new(AtomicI64::new(1000));
+    let (g, hub, fail, ids) = (got.clone(), m.hub.clone(), fail_p2.clone(), next_id.clone());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let (g, hub, fail, ids) = (g.clone(), hub.clone(), fail.clone(), ids.clone());
+        async move {
+            let path = uri.path().to_string();
+            let text = String::from_utf8_lossy(&body).to_string();
+            g.lock().unwrap().push((path.clone(), text.clone()));
+            let send = path.ends_with("/sendMessage");
+            if send && text.contains("MARK-P1") {
+                // The next message arrives meanwhile: routed, and its
+                // "thinking" message posted.
+                tokio::task::spawn_blocking(move || {
+                    for o in say(&hub, &tg_msg("and the next question")) {
+                        crate::telegram::send_outgoing_for_test(&hub, o);
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            if send && text.contains("MARK-P2") && fail.load(Ordering::SeqCst) {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({"ok": false})),
+                );
+            }
+            let id = ids.fetch_add(1, Ordering::SeqCst);
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(json!({"ok": true, "result": {"message_id": id}})),
+            )
+        }
+    });
+    m.hub.config.write().unwrap().telegram.api_base = serve(app);
+    thinking_up(&m, "a long one please");
+    let old = interim_id(&m).expect("the old turn's message");
+    let long = format!(
+        "MARK-P1 {} MARK-P2",
+        "lorem ipsum dolor sit amet ".repeat(220)
+    );
+    answer_on_worker(&m, &long);
+    report_once(&m);
+    let outbox = |m: &Mesh| m.hub.db.meta_with_prefix("chat_outbox:").unwrap().len();
+    assert!(outbox(&m) >= 2, "two rows");
+    let hcfg = m.hub.config.read().unwrap().clone();
+    assert!(
+        crate::hub_report::flush_chat_alerts(&m.hub, &hcfg),
+        "row 2 kept"
+    );
+    let new = interim_id(&m).expect("the new turn's message is up");
+    assert_ne!(new, old);
+    let deleted = |id: i64| {
+        got.lock().unwrap().iter().any(|(p, b)| {
+            p.ends_with("/deleteMessage") && b.contains(&format!("\"message_id\":{id}"))
+        })
+    };
+    assert!(deleted(old), "the old turn's message is taken down");
+    assert!(!deleted(new), "not the new turn's");
+    // Row 2 gets through on a later pass: it ends nothing.
+    fail_p2.store(false, Ordering::SeqCst);
+    assert!(!crate::hub_report::flush_chat_alerts(&m.hub, &hcfg));
+    assert_eq!(outbox(&m), 0);
+    assert!(got
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(p, b)| p.ends_with("/sendMessage") && b.contains("MARK-P2")));
+    assert_eq!(interim_id(&m), Some(new), "the new turn's message stays");
+    assert!(!deleted(new));
+    assert!(m
+        .hub
+        .db
+        .meta_get("telegram_interim:42:answered")
+        .unwrap()
+        .is_none());
+}
+
+/// #540: the answer flush has taken its mark (no message up yet) and is in
+/// its send when Telegram returns the "thinking" message for that turn: the
+/// answer takes it down, as before.
+#[test]
+fn a_thinking_message_recorded_during_the_answer_send_is_taken_down() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let m = assistant_mesh();
+    report_once(&m);
+    let outs = say(&m.hub, &tg_msg("slow thinking"));
+    answer_on_worker(&m, "MARK-SLOW done");
+    report_once(&m);
+    let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let answering = Arc::new(AtomicBool::new(false));
+    let (g, hub, flag) = (got.clone(), m.hub.clone(), answering.clone());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let (g, hub, flag) = (g.clone(), hub.clone(), flag.clone());
+        async move {
+            let path = uri.path().to_string();
+            let text = String::from_utf8_lossy(&body).to_string();
+            g.lock().unwrap().push((path.clone(), text.clone()));
+            let send = path.ends_with("/sendMessage");
+            let wait = |done: &dyn Fn() -> bool| {
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while !done() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let mut id = 1;
+            if send && text.contains(crate::telegram::INTERIM_PREFIX) {
+                // Returned only once the answer is being sent.
+                let flag = flag.clone();
+                tokio::task::spawn_blocking(move || wait(&|| flag.load(Ordering::SeqCst)))
+                    .await
+                    .unwrap();
+                id = 900;
+            } else if send && text.contains("MARK-SLOW") {
+                flag.store(true, Ordering::SeqCst);
+                // Held until the "thinking" message is on record.
+                let hub = hub.clone();
+                tokio::task::spawn_blocking(move || {
+                    wait(&|| {
+                        hub.db
+                            .meta_get("telegram_interim:42")
+                            .unwrap()
+                            .is_some_and(|v| !v.is_empty())
+                    })
+                })
+                .await
+                .unwrap();
+                id = 901;
+            }
+            axum::Json(json!({"ok": true, "result": {"message_id": id}}))
+        }
+    });
+    m.hub.config.write().unwrap().telegram.api_base = serve(app);
+    let hub = m.hub.clone();
+    let thinking = std::thread::spawn(move || {
+        for o in outs {
+            crate::telegram::send_outgoing_for_test(&hub, o);
+        }
+    });
+    let hcfg = m.hub.config.read().unwrap().clone();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    thinking.join().unwrap();
+    assert!(!interim_up(&m), "not left up");
+    let seen = got.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(p, b)| p.ends_with("/deleteMessage") && b.contains("\"message_id\":900")),
+        "{seen:?}"
+    );
+}
+
 #[test]
 fn watch_cards_reminders_and_item_questions_come_through_the_hub() {
     let m = assistant_mesh();

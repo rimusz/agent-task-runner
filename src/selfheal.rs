@@ -677,6 +677,9 @@ pub async fn check_and_write(shared: &Shared) -> Result<Value> {
         .iter()
         .filter(|c| c.status != Status::Ok)
         .count();
+    // The chat assistant's snapshot reads this report instead of running
+    // doctor again before its CLI starts (#540).
+    crate::telegram::note_doctor_report(&shared.config_path, report.format());
     let snap = snapshot(&cfg, shared, &report);
     write_health(&cfg.selfheal, &snap)?;
     maybe_alert(shared, &cfg, &snap);

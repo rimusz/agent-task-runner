@@ -2440,6 +2440,63 @@ fn assistant_snapshot_uses_today_status_not_historical_failures() {
     );
 }
 
+/// #540: the chat's snapshot no longer waits for a full doctor run. With
+/// no report yet it waits at most `DOCTOR_FIRST_WAIT` (before: the whole
+/// run, 28 s on a real worker); with one it takes no doctor time at all. A
+/// resumed turn whose doctor and config did not change gets one line.
+#[test]
+fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    // A doctor run that takes 30 s, like one that reads GitHub and the
+    // workers on a busy host.
+    super::assistant::set_doctor_test_delay(&shared.config_path, Duration::from_secs(30));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let t = Instant::now();
+    let (snap, source) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", false))));
+    let cold = t.elapsed();
+    assert_eq!(source, "pending", "{snap}");
+    assert!(snap.contains("not checked yet"), "{snap}");
+    assert!(cold < Duration::from_secs(20), "waited {cold:?}");
+    // A report is there (the background run or self-heal left it).
+    note_doctor_report(&shared.config_path, "ok    config   MARK-DOCTOR\n".into());
+    let t = Instant::now();
+    let (snap, source) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", false))));
+    let warm = t.elapsed();
+    assert_eq!(source, "cached");
+    assert!(snap.contains("MARK-DOCTOR"), "{snap}");
+    // That turn's CLI did not start: the next one gets it all again.
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    assert!(
+        snap.contains("MARK-DOCTOR"),
+        "not taken, sent again: {snap}"
+    );
+    // Its CLI took it (a session came back).
+    commit_snapshot_hash(&shared, "tg77");
+    // The next turn resumes its session: doctor and config are the same.
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    assert!(!snap.contains("MARK-DOCTOR"), "{snap}");
+    assert!(snap.contains("Unchanged since the last snapshot"), "{snap}");
+    assert!(snap.contains("### status"), "status every turn: {snap}");
+    commit_snapshot_hash(&shared, "tg77");
+    // A changed report goes again in full, and again after a turn whose
+    // CLI failed to start.
+    note_doctor_report(&shared.config_path, "warn  config   MARK-CHANGED\n".into());
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    assert!(snap.contains("MARK-CHANGED"), "{snap}");
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    assert!(snap.contains("MARK-CHANGED"), "{snap}");
+    commit_snapshot_hash(&shared, "tg77");
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    assert!(!snap.contains("MARK-CHANGED"), "{snap}");
+    eprintln!("snapshot timing: no report {cold:?} (doctor 30s), cached {warm:?}");
+    rt.shutdown_background();
+}
+
 fn priv_msg(text: &str) -> Value {
     json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":text}})
 }
@@ -3936,10 +3993,8 @@ fn slack_word_command_matches_any_case_and_only_drain_takes_args() {
         w(true, false, false, "UNDRAIN Mini").as_deref(),
         Some("/undrain Mini")
     );
-    assert_eq!(
-        w(true, false, false, "Workers").as_deref(),
-        Some("/workers")
-    );
+    // `/workers` was removed: the word is chat now.
+    assert_eq!(w(true, false, false, "Workers"), None);
     assert_eq!(
         w(true, false, false, "dashboard").as_deref(),
         Some("/dashboard")
