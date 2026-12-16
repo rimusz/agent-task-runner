@@ -379,6 +379,10 @@ pub struct Turn {
     /// alone, which may have let the turn go).
     #[serde(default)]
     pub held: Vec<String>,
+    /// The [`Request::id`] of each message in `held`, given when it was
+    /// kept: the same on every try, one per message (#538).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_ids: Vec<String>,
     /// The answer of the reply it waited behind has not come through the
     /// hub yet: that answer leaves the "thinking" message up. Only that
     /// answer clears it (`behind`, the shown state, follows `/status`).
@@ -397,6 +401,33 @@ impl Turn {
 
     fn moved(&self) -> Option<(&str, &str)> {
         (!self.from.is_empty()).then_some((self.from.as_str(), self.from_why.as_str()))
+    }
+
+    /// Keep `text` on the hub with an id of its own.
+    fn hold(&mut self, text: &str) {
+        self.fix_held_ids();
+        self.held.push(text.to_string());
+        self.held_ids.push(new_held_id());
+    }
+
+    /// Keep `texts` (and nothing else), each with a new id.
+    fn set_held(&mut self, texts: Vec<String>) {
+        self.held_ids = texts.iter().map(|_| new_held_id()).collect();
+        self.held = texts;
+    }
+
+    fn clear_held(&mut self) {
+        self.held.clear();
+        self.held_ids.clear();
+    }
+
+    /// One id per kept message (a record from before the ids gets new
+    /// ones).
+    fn fix_held_ids(&mut self) {
+        self.held_ids.truncate(self.held.len());
+        while self.held_ids.len() < self.held.len() {
+            self.held_ids.push(new_held_id());
+        }
     }
 
     fn save(&self, db: &crate::db::Db) {
@@ -673,7 +704,7 @@ pub fn settle_before_routing(shared: &Shared, chat: i64, thread: Option<i64>, te
     let kept = turn.dropping;
     if kept {
         tracing::info!(worker = %w.name, task = %turn.key(), "hub: a drop of the assistant turn is not settled; the new message waits with the turn");
-        turn.held.push(text.to_string());
+        turn.hold(text);
         turn.texts.push(text.to_string());
         turn.text = text.to_string();
     }
@@ -1020,50 +1051,43 @@ fn took_it(row: Option<Option<(&str, &str)>>, sent: i64) -> Option<bool> {
 }
 
 /// Send the messages the hub kept with `turn` (while a drop of it was not
-/// settled) to `w`, where the turn stays: as one message when they fit in
-/// one request. What did not go through stays kept, tried again on the next
-/// pass. Each request carries an id of its own ([`Request::id`]), so one
-/// whose answer was lost is sent again without being taken twice (#538).
+/// settled) to `w`, where the turn stays, one request each (the worker runs
+/// every queued message of a chat as one turn). What did not go through
+/// stays kept, tried again on the next pass. Each message carries the id it
+/// got when it was kept ([`Request::id`]), the same on every try, so one
+/// whose answer was lost is sent again and taken once (#538).
 fn send_held(shared: &Shared, w: &WorkerEntry, turn: &mut Turn, like: &Request) {
-    if turn.held.is_empty() {
-        return;
-    }
-    let all = turn.held.join("\n\n");
-    let parts = if all.len() <= MAX_TEXT {
-        vec![all]
-    } else {
-        turn.held.clone()
-    };
-    let n = parts.len();
+    turn.fix_held_ids();
     let key = turn.key();
-    for (i, text) in parts.into_iter().enumerate() {
-        let id = held_id(&key, turn.drop_mark, &text);
+    let mut sent = 0;
+    for (text, id) in turn.held.iter().zip(&turn.held_ids) {
         let req = Request {
             kind: Kind::Chat,
-            text,
+            text: text.clone(),
             key: String::new(),
-            id,
+            id: id.clone(),
             ..like.clone()
         };
         if let Err(e) = send(shared, w, &req) {
-            tracing::warn!(worker = %w.name, task = %key, "hub: sending the kept messages failed; tried again on the next pass: {e}");
-            // The ones that went are not kept (all of them when they went
-            // as one).
-            if n > 1 {
-                turn.held.drain(..i);
-            }
-            turn.stay = false;
-            return;
+            tracing::warn!(worker = %w.name, task = %key, "hub: sending a kept message failed; tried again on the next pass: {e}");
+            break;
         }
+        sent += 1;
     }
-    turn.held.clear();
+    turn.held.drain(..sent);
+    turn.held_ids.drain(..sent);
 }
 
-/// The [`Request::id`] of a kept message `text` of turn `key`: the same on
-/// every try.
-fn held_id(key: &str, mark: i64, text: &str) -> String {
-    let h = crate::util::sha256_hex(format!("{key}\n{mark}\n{text}").as_bytes());
-    format!("held-{}", &h[..32])
+/// A new [`Request::id`] for a kept message: unique per hub process and
+/// time.
+fn new_held_id() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("held-{ms}-{n}")
 }
 
 /// The turn `key` has a live row (`queued` or `running`) on that worker.
@@ -1215,7 +1239,11 @@ fn move_turn(
                 } else {
                     bodies.clone()
                 };
-                let kept = std::mem::take(&mut turn.held);
+                turn.fix_held_ids();
+                let kept = (
+                    std::mem::take(&mut turn.held),
+                    std::mem::take(&mut turn.held_ids),
+                );
                 turn.stay = true;
                 for (i, body) in parts.iter().enumerate() {
                     match send(shared, old, &chat(body.clone())) {
@@ -1224,7 +1252,7 @@ fn move_turn(
                         // messages kept on the hub stay kept to go with it.
                         Err(e) if i == 0 && !ambiguous(&e) => {
                             tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; tried again: {e}");
-                            turn.held = kept;
+                            (turn.held, turn.held_ids) = kept;
                             turn.dropping = true;
                             turn.stay = false;
                             return;
@@ -1236,7 +1264,7 @@ fn move_turn(
                         Err(e) => {
                             let next = if ambiguous(&e) { i + 1 } else { i };
                             tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed at part {}; {} part(s) kept to send again (upgrade worker {}): {e}", i + 1, parts.len() - next, old.name);
-                            turn.held = parts[next..].to_vec();
+                            turn.set_held(parts[next..].to_vec());
                             return;
                         }
                     }
@@ -1328,7 +1356,7 @@ fn move_turn(
                 crate::telegram::send_from_hub(shared, o);
             }
             keep_for(&shared.db, turn.chat, turn.thread, &new.name);
-            turn.held.clear();
+            turn.clear_held();
             tracing::info!(from = %old.name, to = %new.name, task = %key, "hub: moved a queued assistant turn ({why})");
             turn.from = old.name.clone();
             turn.from_why = why.to_string();

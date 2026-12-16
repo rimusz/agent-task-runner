@@ -273,11 +273,13 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
         }
         let _ = shared.db.meta_set(&format!("{prefix}{rest}"), "");
         disarm_typing(chat);
-        tracing::warn!(
-            chat,
-            "hub: no answer came for a chat turn within an hour; its \"thinking\" message says so"
-        );
-        n += 1;
+        if told {
+            tracing::warn!(
+                chat,
+                "hub: no answer came for a chat turn within an hour; the chat is told so"
+            );
+            n += 1;
+        }
     }
     n
 }

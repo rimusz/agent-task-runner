@@ -1706,3 +1706,45 @@ fn an_older_worker_refusing_the_hand_back_keeps_the_held_messages() {
     assert!(!t.dropping && t.held.is_empty(), "{t:?}");
     assert_eq!(bodies(&m.worker), ["first message\n\nfollow-up"]);
 }
+
+/// #538 review: two kept messages with the same text are two messages, each
+/// with its own id: both are queued.
+#[test]
+fn two_kept_messages_with_the_same_text_are_both_sent() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    let same = format!("again {}", "x".repeat(3000));
+    behind_proxy(&m, Proxy::default(), &[&same, &same]);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.dropping && t.held.is_empty(), "{t:?}");
+    assert_eq!(bodies(&m.worker), ["first message", &same, &same]);
+}
+
+/// #538 review: when the second of three kept messages lands but its answer
+/// is lost, the next pass sends it again under the same id (taken once)
+/// and then the third: each arrives once, in order.
+#[test]
+fn a_lost_answer_in_the_middle_of_the_kept_messages_takes_each_once() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    behind_proxy(
+        &m,
+        Proxy {
+            lose_chat: Some(2),
+            ..Proxy::default()
+        },
+        &["one", "two", "three"],
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.dropping && t.held == ["two", "three"], "{t:?}");
+    seen(&m, "m1", busy_queued());
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(turn(&m).unwrap().held.is_empty());
+    assert_eq!(bodies(&m.worker), ["first message", "one", "two", "three"]);
+}
