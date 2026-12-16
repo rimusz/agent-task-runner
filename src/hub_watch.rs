@@ -23,11 +23,12 @@
 //! hub already told (`incident` on the card) is not sent again. The one
 //! automatic action, `retry_flake`, is `/retry <task>` on the worker that ran
 //! it, over `POST /worker/chat` with the hub's command key (the path of chat
-//! `/retry`), once per task, and only on a failure from a report that came
-//! with that key (a report needs no token, so a forged one can put a card in
-//! the chat, never run a task again). The card's Retry / Switch provider / Cancel /
-//! Show log buttons are kept for that worker too. With watch off on the hub
-//! nothing here runs.
+//! `/retry`), then a tap on that answer's Confirm, once per task, and only
+//! on a failure from a report that came with that key (a report needs no
+//! token, so a forged one can put a card in the chat, never run a task
+//! again). The card's Retry / Switch provider / Cancel / Show log buttons
+//! are kept for that worker too. With watch off on the hub nothing here
+//! runs.
 
 use crate::app::Shared;
 use crate::config::Config;
@@ -175,7 +176,10 @@ fn worker_time(at: &str) -> String {
 fn pend(shared: &Shared, mut p: Pending) {
     let key = p.meta_key();
     if let Some(old) = meta(shared, &key).and_then(|s| serde_json::from_str::<Pending>(&s).ok()) {
-        if p.text.trim().is_empty() {
+        // The report's error is the run's own text; the card is a summary
+        // of it (#513 review): the error wins whichever came first.
+        let old_is_report = old.card.is_none() && !old.text.trim().is_empty();
+        if p.text.trim().is_empty() || (p.card.is_some() && old_is_report) {
             p.text = old.text;
         }
         if p.outcome.is_empty() {
@@ -281,10 +285,19 @@ fn card_kind(a: &ChatAlert) -> Option<Kind> {
     match a.event.as_str() {
         "failed" => Some(Kind::Failed),
         "needs_attention" => Some(Kind::NeedsAttention),
-        // `↪️ <key>: Switching provider` with the run's `(limit…)` reason.
-        "fallback" if a.text.to_ascii_lowercase().contains("limit") => Some(Kind::Limit),
+        "fallback" if fallback_is_limit(&a.text) => Some(Kind::Limit),
         _ => None,
     }
+}
+
+/// A fallback card is a usage limit when its `Why:` line (the run's
+/// outcome: `limit`, `limit; models exhausted`) says so. Not anywhere in the
+/// card: its header carries the task key and title, and a key such as
+/// `rate-limit-fix` must not make an `unavailable` failover a limit.
+fn fallback_is_limit(text: &str) -> bool {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("Why:"))
+        .any(|why| why.trim().to_ascii_lowercase().starts_with("limit"))
 }
 
 /// The cards of a report, before the hub's outbox takes them. Returns the
@@ -617,13 +630,14 @@ fn worker_paused(shared: &Shared, worker: &str) -> bool {
 
 /// The local watch's rule on a worker task: never an issue-driven task (its
 /// issue thread is the record and the hub's lanes retry it), a GitHub one,
-/// or a proof/test lane (it may hold a device or runner lock).
+/// or a proof/test lane (it may hold a device or runner lock). Only a task
+/// the worker's `/status` lists, so its source is known.
 fn auto_retry_allowed(p: &Pending, row: Option<&Value>) -> bool {
-    let issue = p
-        .issue
-        .or_else(|| row.and_then(|r| r.get("issue")).and_then(Value::as_i64));
-    let source = row.map(|r| s(r, "source")).unwrap_or("");
-    issue.is_none() && !source.starts_with("github") && !crate::hub::is_proof_key(&p.task)
+    let Some(row) = row else {
+        return false;
+    };
+    let issue = p.issue.or_else(|| row.get("issue").and_then(Value::as_i64));
+    issue.is_none() && !s(row, "source").starts_with("github") && !crate::hub::is_proof_key(&p.task)
 }
 
 /// `/retry <task>` on the worker that ran it, through `POST /worker/chat`
@@ -640,7 +654,44 @@ fn retry_on_worker(
         .filter(|w| w.enabled && !w.local)
         .cloned()
         .ok_or_else(|| format!("worker {worker} is not in the hub's [[worker]] list"))?;
-    crate::hub_chat::command(shared, &w, target, &format!("/retry {task}"))
+    use crate::hub_chat::Kind as K;
+    // `/retry` on the worker asks Confirm, as typed in chat: the hub taps
+    // that card's Confirm, and the retry is done only when the worker says
+    // `retried <task>`.
+    let asked =
+        crate::hub_chat::command(shared, &w, target, K::Message, &format!("/retry {task}"))?;
+    let yes = asked
+        .iter()
+        .filter_map(|o| o.markup.as_ref())
+        .filter_map(|m| m.get("inline_keyboard")?.as_array())
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|b| b.get("callback_data")?.as_str())
+        .find(|d| d.starts_with("y:"))
+        .map(str::to_string);
+    let said = |outs: &[crate::hub_chat::Out]| {
+        watch::tail(
+            &outs
+                .iter()
+                .map(|o| o.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            200,
+        )
+    };
+    let Some(yes) = yes else {
+        return Err(format!("worker {worker} answered: {}", said(&asked)));
+    };
+    let done = crate::hub_chat::command(shared, &w, target, K::Callback, &yes)?;
+    if done
+        .iter()
+        .any(|o| o.text.contains(&format!("retried {task}")))
+    {
+        Ok(())
+    } else {
+        Err(format!("worker {worker} answered: {}", said(&done)))
+    }
 }
 
 /// Retry · Switch provider · Cancel · Show log, kept on the hub for
@@ -746,8 +797,14 @@ fn stuck_check(
                 .get(&since_key)
                 .filter(|s| s.status == status)
                 .and_then(|s| crate::rfc3339::parse(&s.at));
+            // `run_started_at` is the latest run's start, also after that
+            // run ended: a task claimed again is `running` before its new run
+            // opens, and its newer `start` report is the better time then.
             let since = if status == "running" {
-                crate::rfc3339::parse(s(row, "run_started_at")).or(reported)
+                match (crate::rfc3339::parse(s(row, "run_started_at")), reported) {
+                    (Some(run), Some(rep)) => Some(run.max(rep)),
+                    (run, rep) => run.or(rep),
+                }
             } else {
                 reported
             }

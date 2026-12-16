@@ -986,7 +986,8 @@ told once, held during `quiet_hours`, and plain cards (the hub runs no
 assistant turn). Their Retry / Switch provider / Cancel / Show log buttons go
 to the worker that ran the task. `retry_flake` sends `/retry <task>` to that
 worker over `POST /worker/chat` (the key of chat `/retry`, `[hub]
-command_token_file`), once per task, and only for a failure from a report that
+command_token_file`) and taps its Confirm, once per task (counted only when
+the worker answers `retried <task>`), and only for a failure from a report that
 carried the hub's key (`[hub_report] command_token_file` on the worker); a
 second flake of the same task is reported, not retried. A worker that runs
 watch itself says so in its heartbeat and the hub leaves its incidents to it,

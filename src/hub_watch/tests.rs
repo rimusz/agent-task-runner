@@ -1,13 +1,14 @@
 //! The hub's watch on worker tasks (#513): a hub-only service (no task rows
 //! of its own) with its bot on and `[telegram.watch]` in its config, reports
 //! from worker `w1` (no watch config) through the real intake, `w1`'s
-//! `/status` rows in the hub's read cache, a fake worker on loopback that
-//! takes `POST /worker/chat`, and the stateful fake `gh`.
+//! `/status` rows in the hub's read cache, a real worker on loopback that
+//! takes `POST /worker/chat` with the hub's key (its own chat code and
+//! Confirm), and the stateful fake `gh`.
 
 use super::*;
 use crate::app::Role;
 use crate::hub_report::{receive_keyed, Report};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const TOKEN_ENV: &str = "ATR_TEST_HUB_WATCH_TG_TOKEN";
 const KEY: &str = "hub-watch-test-key-0123456789";
@@ -16,8 +17,9 @@ const PR: &str = "https://github.com/example/app-repo/pull/5";
 struct Hub {
     dir: tempfile::TempDir,
     shared: Arc<Shared>,
-    /// What the fake worker got on `POST /worker/chat`.
-    worker_got: Arc<Mutex<Vec<Value>>>,
+    /// Worker `w1` (role worker, its bot off), serving its HTTP routes.
+    worker: Arc<Shared>,
+    _worker_dir: tempfile::TempDir,
 }
 
 impl Hub {
@@ -73,22 +75,54 @@ fn serve(router: axum::Router) -> String {
     format!("http://{addr}")
 }
 
-/// A fake worker: `POST /worker/chat` records the request and answers as a
-/// worker's chat code would.
-fn fake_worker() -> (String, Arc<Mutex<Vec<Value>>>) {
-    let got = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let g = got.clone();
-    let app = axum::Router::new().route(
-        crate::hub_chat::ROUTE,
-        axum::routing::post(move |body: axum::Json<Value>| {
-            let g = g.clone();
-            async move {
-                g.lock().unwrap().push(body.0);
-                axum::Json(json!({"ok": true, "outgoing": [{"text": "🔁 retrying"}]}))
-            }
-        }),
-    );
-    (serve(app), got)
+/// Worker `w1`: its bot off, the hub's key, allowed chat 42 (the watch
+/// chat), served on loopback. Returns it, its dir and its base URL.
+fn real_worker() -> (Arc<Shared>, tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display().to_string();
+    std::fs::write(dir.path().join("key"), format!("{KEY}\n")).unwrap();
+    let cfg = crate::config::parse_config_toml(&format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{d}/state.db"
+worktree_root = "{d}/work"
+display_timezone = "UTC"
+[host]
+enabled = false
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[telegram]
+enabled = false
+bot_token_env = "ATR_TEST_HUB_WATCH_WORKER_TG"
+allowed_chat_ids = [42]
+daily_summary = ""
+[slack]
+enabled = false
+[hub_report]
+hub_url = "http://127.0.0.1:1"
+worker = "w1"
+command_token_file = "{d}/key"
+"#
+    ))
+    .unwrap();
+    let worker = Shared::from_config(dir.path().join("config.toml"), cfg).unwrap();
+    worker.role.set(Role::Worker).unwrap();
+    let url = serve(crate::http::router(worker.clone()));
+    (worker, dir, url)
+}
+
+/// A failed task on the worker (one failed run).
+fn worker_failed(w: &Shared, key: &str) {
+    w.db.upsert_task(key, "/repo", None).unwrap();
+    let run = w.db.start_run(key, "claude", "m").unwrap();
+    w.db.finish_run(run, "failed", Some(1)).unwrap();
+    w.db.set_status(key, "failed").unwrap();
+}
+
+fn worker_status(w: &Shared, key: &str) -> String {
+    w.db.get_task(key).unwrap().unwrap().status
 }
 
 /// A hub-only service: role hub, its bot on, `[telegram.watch] enabled =
@@ -104,7 +138,7 @@ fn hub_with(on: bool, watch: &str) -> Hub {
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     std::fs::write(dir.path().join("key"), format!("{KEY}\n")).unwrap();
-    let (worker_url, worker_got) = fake_worker();
+    let (worker, worker_dir, worker_url) = real_worker();
     let cfg = crate::config::parse_config_toml(&format!(
         r#"
 listen = "127.0.0.1:0"
@@ -146,7 +180,8 @@ status_url = "{worker_url}/status"
     Hub {
         dir,
         shared,
-        worker_got,
+        worker,
+        _worker_dir: worker_dir,
     }
 }
 
@@ -285,12 +320,18 @@ fn the_report_and_the_workers_card_are_one_incident_and_replace_the_card() {
     let limit = card(
         "app-3",
         "fallback",
-        "↪️ app-3: Switching provider\nlimit reached",
+        "↪️ app-3: Switching provider\nWhy: limit; models exhausted",
+    );
+    // A key with "limit" in it, failing over on an outage: not a limit.
+    let outage = card(
+        "rate-limit-fix",
+        "fallback",
+        "↪️ rate-limit-fix: Switching provider\nWhy: unavailable",
     );
     let other = card("app-4", "finished", "✅ app-4: Finished");
     let reply = h.report(report(
         vec![fail("app-2", "error: build broke")],
-        vec![c.clone(), limit.clone(), other.clone()],
+        vec![c.clone(), limit.clone(), other.clone(), outage.clone()],
         false,
     ));
     let stored: Vec<&str> = reply["alerts_stored"]
@@ -299,17 +340,20 @@ fn the_report_and_the_workers_card_are_one_incident_and_replace_the_card() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    for a in [&c, &limit, &other] {
+    for a in [&c, &limit, &other, &outage] {
         assert!(stored.contains(&a.id.as_str()), "{reply}");
     }
-    // Only the card watch does not speak for goes to the outbox.
+    // Only the cards watch does not speak for go to the outbox.
     let outbox = h.outbox();
-    assert_eq!(outbox.len(), 1, "{outbox:?}");
-    assert!(outbox[0].1.contains("app-4"));
+    assert_eq!(outbox.len(), 2, "{outbox:?}");
+    assert!(outbox.iter().any(|o| o.1.contains("app-4")));
+    assert!(outbox.iter().any(|o| o.1.contains("rate-limit-fix")));
     h.tick();
     let got = sent();
     assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got.iter().any(|m| m.1.contains("w1/app-2 failed")));
+    assert!(got
+        .iter()
+        .any(|m| m.1.contains("w1/app-2 failed") && m.1.contains("error: build broke")));
     assert!(got
         .iter()
         .any(|m| m.1.contains("w1/app-3 hit a usage limit")));
@@ -357,12 +401,19 @@ fn a_worker_task_running_past_stuck_after_is_one_incident() {
         vec![],
         false,
     ));
+    // Claimed again a minute ago; `run_started_at` is still the old run's.
+    h.report(report(
+        vec![event("start", "app-29", "running", &ago(60))],
+        vec![],
+        false,
+    ));
     h.status(json!([
         {"key": "app-8", "status": "waiting", "updated": ago(30)},
         {"key": "app-9", "status": "running", "run_started_at": ago(5400), "updated": ago(10)},
         {"key": "app-10", "status": "running", "run_started_at": ago(120), "updated": ago(7200)},
         {"key": "app-11", "status": "running", "run_started_at": ago(7200), "shadow": true},
         {"key": "app-12", "status": "queued", "updated": ago(3600)},
+        {"key": "app-29", "status": "running", "run_started_at": ago(7200), "updated": ago(30)},
     ]));
     h.tick();
     let mut got: Vec<String> = sent().into_iter().map(|m| m.1).collect();
@@ -428,13 +479,19 @@ fn retry_flake_is_sent_to_the_worker_once() {
     let _g = lock();
     let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
     let flake = "curl: (6) Could not resolve host: github.com";
+    for k in ["app-14", "app-15", "app-25"] {
+        worker_failed(&h.worker, k);
+    }
+    h.status(json!([
+        {"key": "app-14", "status": "failed", "source": "cli"},
+        {"key": "app-15", "status": "failed", "source": "cli", "issue": 15},
+        {"key": "app-25", "status": "failed", "source": "cli"},
+        {"key": "app-26", "status": "failed", "source": "github"},
+    ]));
     h.report(report(vec![fail("app-14", flake)], vec![], false));
     h.tick();
-    let asked = h.worker_got.lock().unwrap().clone();
-    assert_eq!(asked.len(), 1, "{asked:?}");
-    assert_eq!(asked[0]["kind"], "message");
-    assert_eq!(asked[0]["text"], "/retry app-14");
-    assert_eq!(asked[0]["chat"], 42);
+    // The worker's own `/retry` and Confirm ran: the task is queued again.
+    assert_eq!(worker_status(&h.worker, "app-14"), "queued");
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(
@@ -445,9 +502,14 @@ fn retry_flake_is_sent_to_the_worker_once() {
         got[0].1
     );
     // It fails the same way again: not retried, and reported.
+    worker_failed(&h.worker, "app-14");
     h.report(report(vec![fail("app-14", flake)], vec![], false));
     h.tick();
-    assert_eq!(h.worker_got.lock().unwrap().len(), 1, "once per task");
+    assert_eq!(
+        worker_status(&h.worker, "app-14"),
+        "failed",
+        "once per task"
+    );
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].1.contains("w1/app-14 failed"), "{}", got[0].1);
@@ -455,22 +517,46 @@ fn retry_flake_is_sent_to_the_worker_once() {
     // Never from a report without the hub's key: anyone can POST a report.
     h.report_keyed(report(vec![fail("app-25", flake)], vec![], false), false);
     h.tick();
-    assert_eq!(h.worker_got.lock().unwrap().len(), 1, "no key, no retry");
+    assert_eq!(
+        worker_status(&h.worker, "app-25"),
+        "failed",
+        "no key, no retry"
+    );
     let got = sent();
     assert!(got[0].1.contains("w1/app-25 failed"), "{}", got[0].1);
     assert!(got[0].1.contains("without the hub's key"), "{}", got[0].1);
-    // Never for an issue-driven task (its lane retries it).
-    let mut e = fail("app-15", flake);
-    e.issue = Some(15);
-    h.report(report(vec![e], vec![], false));
+    // Never for an issue-driven task (its lane retries it), a GitHub one, or
+    // one the worker's `/status` does not list.
+    for k in ["app-15", "app-26", "app-27"] {
+        h.report(report(vec![fail(k, flake)], vec![], false));
+        h.tick();
+        assert!(sent()[0].1.contains(&format!("w1/{k} failed")), "{k}");
+    }
+    assert_eq!(worker_status(&h.worker, "app-15"), "failed");
+    // A retry the worker does not do is the plain card with its answer.
+    h.status(json!([{"key": "app-28", "status": "failed", "source": "cli"}]));
+    h.report(report(vec![fail("app-28", flake)], vec![], false));
     h.tick();
-    assert_eq!(h.worker_got.lock().unwrap().len(), 1);
-    assert!(sent()[0].1.contains("w1/app-15 failed"));
+    let got = sent();
+    assert!(got[0].1.contains("w1/app-28 failed"), "{}", got[0].1);
+    assert!(
+        got[0].1.contains("Automatic retry not done"),
+        "{}",
+        got[0].1
+    );
+    assert!(h
+        .shared
+        .db
+        .meta_get(&format!("{AUTORETRY}w1/app-28"))
+        .unwrap()
+        .is_none());
     // Off by default.
     let h = hub();
+    worker_failed(&h.worker, "app-16");
+    h.status(json!([{"key": "app-16", "status": "failed", "source": "cli"}]));
     h.report(report(vec![fail("app-16", flake)], vec![], false));
     h.tick();
-    assert!(h.worker_got.lock().unwrap().is_empty());
+    assert_eq!(worker_status(&h.worker, "app-16"), "failed");
     assert!(sent()[0].1.contains("w1/app-16 failed"));
 }
 

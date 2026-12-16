@@ -937,17 +937,19 @@ pub fn worker_base(status_url: &str) -> String {
     }
 }
 
-/// Hub side: one task command (`/retry <key>`) for worker `w` that no chat
-/// message asked for: the hub's watch acting on its own (#513). It goes as
-/// from the watch chat `to`, with the same key and checks as a typed one;
-/// the worker's answer is not shown (the watch card says what was done).
-/// `Err`: why it was not done.
+/// Hub side: one request for worker `w` that no chat message asked for: the
+/// hub's watch acting on its own (#513), a command (`/retry <key>`) or a tap
+/// on a button of the worker's answer (its Confirm). It goes as from the
+/// watch chat `to`, with the same key and checks as a typed one. The
+/// worker's answer comes back to the caller and is not shown (the watch
+/// card says what was done). `Err`: why it was not sent.
 pub fn command(
     shared: &Shared,
     w: &WorkerEntry,
     to: &crate::telegram::watch::Target,
+    kind: Kind,
     text: &str,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<Vec<Out>, String> {
     let (chat, slack) = match to {
         crate::telegram::watch::Target::Telegram(c) => (*c, None),
         crate::telegram::watch::Target::Slack { channel, thread } => {
@@ -971,7 +973,7 @@ pub fn command(
         }
     };
     let req = Request {
-        kind: Kind::Message,
+        kind,
         chat,
         text: text.to_string(),
         key: String::new(),
@@ -979,7 +981,7 @@ pub fn command(
         slack,
         thread: None,
     };
-    send(shared, w, &req).map(|_| ())
+    send(shared, w, &req)
 }
 
 /// Hub side: POST `req` to `w` and turn its answer into the hub bot's
