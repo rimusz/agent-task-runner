@@ -1016,7 +1016,10 @@ impl Hub<'_> {
             .unwrap_or("");
         // A coding cycle on a pull request pushes to the PR's head branch
         // (#512); its own push moves `head_sha` and must not supersede the
-        // open cycle. Proof and review cycles still supersede on a new head.
+        // open cycle. The hub cannot tell that push from an outside one, so
+        // no new head supersedes an all-coding cycle: the worker rebases
+        // onto an outside push once at push time instead (#528). Proof and
+        // review cycles still supersede on a new head.
         if !lanes.iter().all(|l| l.kind == "coding")
             && !old_sha.is_empty()
             && !issue.head_sha.is_empty()

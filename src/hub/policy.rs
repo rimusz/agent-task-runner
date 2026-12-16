@@ -696,6 +696,16 @@ pub fn needs_verdict(kind: &str, lane: Option<&str>) -> bool {
     kind == "proof" || lane.is_some_and(|l| !l.is_empty())
 }
 
+/// Whether a coding lane is held to its verdict (#528): a worker reports a
+/// `verdict` field on a coding task only when it targets an existing pull
+/// request (#512), whose agent is told to end with a `VERDICT:` line. Its
+/// commits are pushed and its comment says the verdict, but the lane passes
+/// only on `PASS`. A plain coding task has no such field and passes on
+/// delivered work, as before.
+fn pr_code_verdict(kind: &str, t: &Value) -> bool {
+    kind == "coding" && t.get("verdict").is_some()
+}
+
 /// What a green proof lane's verdict means for the lane, read from the
 /// worker's `/status` row (`verdict`, `verdict_line`). A worker older than
 /// #362 has no `verdict` field at all; a newer one shows null when the
@@ -942,7 +952,7 @@ pub fn lane_outcome_kind(
                 LaneOutcome::Failed(line(outcome))
             } else if let Some(gap) = (kind == "coding").then(|| coding_gap(t)).flatten() {
                 LaneOutcome::Failed(format!("{NOTHING_DELIVERED}: {gap}"))
-            } else if needs_verdict(kind, lane) {
+            } else if needs_verdict(kind, lane) || pr_code_verdict(kind, t) {
                 verdict_outcome(t)
             } else {
                 LaneOutcome::Passed(line(status_s))

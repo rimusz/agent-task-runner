@@ -334,9 +334,15 @@ async fn poll_repo(
                 }
             } else if let (Some(existing_task), Some(t)) = (existing.as_ref(), pr_target.as_ref()) {
                 // Backfill the PR target only for an unstarted `pr`/`branch`
-                // task created before #512 (never overwriting a `reply` task or
-                // a task that already has its own worktree).
+                // task created before #512: still queued, never run, no
+                // worktree and no stored target (never a `reply` task, and
+                // never a finished task whose tree gc cleared, #528).
                 if matches!(existing_task.output_kind.as_str(), "pr" | "branch")
+                    && existing_task.status == "queued"
+                    && shared
+                        .db
+                        .list_runs(Some(&key))
+                        .is_ok_and(|runs| runs.is_empty())
                     && existing_task
                         .worktree
                         .as_deref()
