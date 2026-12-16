@@ -1100,8 +1100,11 @@ pub(super) async fn run_claimed_with_proof_timings(
     stages.mark("prompt");
     let mut doctor_source = "";
     if assistant {
-        let (snapshot, source) =
-            crate::telegram::assistant_snapshot_timed(&shared, Some((&key, resume_delta))).await;
+        let (snapshot, source) = crate::telegram::assistant_snapshot_timed(
+            &shared,
+            Some((&key, session.as_deref().filter(|_| resume_delta))),
+        )
+        .await;
         doctor_source = source;
         rendered.push('\n');
         rendered.push_str(&snapshot);
@@ -1459,7 +1462,7 @@ pub(super) async fn run_claimed_with_proof_timings(
             .set_provider_session(&key, Some(&provider.name), Some(sid))?;
         if assistant {
             // #540: this session took the snapshot it was sent.
-            crate::telegram::commit_snapshot_hash(&shared, &key);
+            crate::telegram::commit_snapshot_hash(&shared, &key, sid);
         }
     } else {
         let own = shared.db.task_session(&key, &provider.name)?;

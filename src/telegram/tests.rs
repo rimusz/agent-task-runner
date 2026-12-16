@@ -2457,7 +2457,7 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
         .build()
         .unwrap();
     let t = Instant::now();
-    let (snap, source) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", false))));
+    let (snap, source) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", None))));
     let cold = t.elapsed();
     assert_eq!(source, "pending", "{snap}");
     assert!(snap.contains("not checked yet"), "{snap}");
@@ -2465,33 +2465,54 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
     // A report is there (the background run or self-heal left it).
     note_doctor_report(&shared.config_path, "ok    config   MARK-DOCTOR\n".into());
     let t = Instant::now();
-    let (snap, source) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", false))));
+    let (snap, source) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", None))));
     let warm = t.elapsed();
     assert_eq!(source, "cached");
     assert!(snap.contains("MARK-DOCTOR"), "{snap}");
     // That turn's CLI did not start: the next one gets it all again.
-    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(
+        &shared,
+        Some(("tg77", Some("s1"))),
+    ));
     assert!(
         snap.contains("MARK-DOCTOR"),
         "not taken, sent again: {snap}"
     );
     // Its CLI took it (a session came back).
-    commit_snapshot_hash(&shared, "tg77");
+    commit_snapshot_hash(&shared, "tg77", "s1");
     // The next turn resumes its session: doctor and config are the same.
-    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(
+        &shared,
+        Some(("tg77", Some("s1"))),
+    ));
     assert!(!snap.contains("MARK-DOCTOR"), "{snap}");
     assert!(snap.contains("Unchanged since the last snapshot"), "{snap}");
     assert!(snap.contains("### status"), "status every turn: {snap}");
-    commit_snapshot_hash(&shared, "tg77");
+    // #543: another session of the chat (another provider's) never got it.
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(
+        &shared,
+        Some(("tg77", Some("other-provider-session"))),
+    ));
+    assert!(snap.contains("MARK-DOCTOR"), "{snap}");
+    commit_snapshot_hash(&shared, "tg77", "s1");
     // A changed report goes again in full, and again after a turn whose
     // CLI failed to start.
     note_doctor_report(&shared.config_path, "warn  config   MARK-CHANGED\n".into());
-    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(
+        &shared,
+        Some(("tg77", Some("s1"))),
+    ));
     assert!(snap.contains("MARK-CHANGED"), "{snap}");
-    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(
+        &shared,
+        Some(("tg77", Some("s1"))),
+    ));
     assert!(snap.contains("MARK-CHANGED"), "{snap}");
-    commit_snapshot_hash(&shared, "tg77");
-    let (snap, _) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", true))));
+    commit_snapshot_hash(&shared, "tg77", "s1");
+    let (snap, _) = rt.block_on(assistant_snapshot_timed(
+        &shared,
+        Some(("tg77", Some("s1"))),
+    ));
     assert!(!snap.contains("MARK-CHANGED"), "{snap}");
     eprintln!("snapshot timing: no report {cold:?} (doctor 30s), cached {warm:?}");
     rt.shutdown_background();
@@ -4999,4 +5020,43 @@ fn hosts_card_names_this_host_release() {
     let html = crate::tgagent::hosts_html(&shared);
     let short = crate::versions::short(crate::VERSION);
     assert!(html.contains(&format!("This host: atr {short}")), "{html}");
+}
+
+/// #543: a worker's own bot (no hub) sends the answer before it takes the
+/// "thinking" message down, so the chat is never left with neither.
+#[test]
+fn own_bot_sends_the_answer_before_the_thinking_message_goes() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let (base, bodies) = stub_api(vec![200; 6]);
+    shared.config.write().unwrap().telegram.api_base = base;
+    shared.db.upsert_task("tg42", "", None).unwrap();
+    let now = jiff::Timestamp::now().as_second();
+    shared
+        .db
+        .meta_set("telegram_interim:42", &format!("77:{now}:⏳ thinking"))
+        .unwrap();
+    let run = shared.db.start_run("tg42", "claude", "opus").unwrap();
+    let ev = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "MARK-OWN-ANSWER"}]}});
+    shared
+        .db
+        .insert_event(run, "assistant", &ev.to_string())
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    deliver_assistant_result(&shared, "tg42", run, "success");
+    let sent = bodies.lock().unwrap().clone();
+    let answer = sent
+        .iter()
+        .position(|b| b.contains("MARK-OWN-ANSWER"))
+        .unwrap_or_else(|| panic!("{sent:?}"));
+    let gone = sent
+        .iter()
+        .position(|b| b.contains("\"message_id\":77"))
+        .unwrap_or_else(|| panic!("{sent:?}"));
+    assert!(answer < gone, "{sent:?}");
+    assert!(shared
+        .db
+        .meta_get("telegram_interim:42")
+        .unwrap()
+        .is_none_or(|v| v.is_empty()));
 }

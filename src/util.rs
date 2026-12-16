@@ -29,11 +29,21 @@ pub fn git_capture() -> Command {
 
 /// Bounded HTTP client for outbound calls (Telegram, webhooks, notify).
 /// ureq has no default timeout; without one a hung peer blocks the thread forever.
+/// One client per timeout for the whole process, so calls to the same host
+/// reuse its connection instead of a new TCP and TLS handshake each (#541).
 pub fn ureq_agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(timeout)
-        .user_agent("atr")
-        .build()
+    static AGENTS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<Duration, ureq::Agent>>,
+    > = std::sync::LazyLock::new(Default::default);
+    lock_or_recover(&AGENTS)
+        .entry(timeout)
+        .or_insert_with(|| {
+            ureq::AgentBuilder::new()
+                .timeout(timeout)
+                .user_agent("atr")
+                .build()
+        })
+        .clone()
 }
 
 /// Spawning a script right after it was written can fail with ETXTBSY
@@ -613,6 +623,63 @@ pub(crate) fn take_sighups_not_sent() -> Vec<i32> {
 /// unit test that checks an error is not dropped without a log line.
 #[cfg(test)]
 pub(crate) fn warn_logs_of<T>(f: impl FnOnce() -> T) -> (T, String) {
+    logs_of(tracing::Level::WARN, f)
+}
+
+/// An HTTP/1.1 server on loopback that keeps connections open and answers
+/// every request `{"ok":true}`; the count of connections it accepted (#541:
+/// a shared client reuses one).
+#[cfg(test)]
+pub(crate) fn keepalive_server_for_test() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>)
+{
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = accepted.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(s) = s else { return };
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut w = s.try_clone().unwrap();
+                let mut r = std::io::BufReader::new(s);
+                loop {
+                    let mut len = 0usize;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let l = line.trim_end();
+                        if l.is_empty() {
+                            break;
+                        }
+                        if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    if r.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let reply = r#"{"ok":true}"#;
+                    let _ = write!(
+                        w,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                }
+            });
+        }
+    });
+    (base, accepted)
+}
+
+/// Run `f` on this thread and return what it logged at `level` and up.
+#[cfg(test)]
+pub(crate) fn logs_of<T>(level: tracing::Level, f: impl FnOnce() -> T) -> (T, String) {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;
@@ -641,7 +708,7 @@ pub(crate) fn warn_logs_of<T>(f: impl FnOnce() -> T) -> (T, String) {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::fmt()
         .with_writer(Buf(buf.clone()))
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(level)
         .with_target(false)
         .with_ansi(false)
         .without_time()
@@ -858,6 +925,21 @@ pub fn refuse_symlinks_near(path: &std::path::Path, parents: usize) -> anyhow::R
 
 #[cfg(test)]
 mod tests {
+    /// #541: calls with the same timeout share one client, so a second call
+    /// to the same host reuses the connection (no new TCP or TLS handshake).
+    #[test]
+    fn calls_reuse_one_connection() {
+        let (base, accepted) = super::keepalive_server_for_test();
+        let t = std::time::Duration::from_secs(7);
+        for _ in 0..3 {
+            let r = super::ureq_agent(t)
+                .post(&format!("{base}/x"))
+                .send_string("{}");
+            assert!(r.is_ok(), "{r:?}");
+        }
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn retry_exec_busy_retries_only_busy() {
         let mut n = 0;

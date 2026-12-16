@@ -317,8 +317,42 @@ impl View {
     }
 }
 
+/// How long a `/status` read inside a chat turn may take (#541). The hub's
+/// placement loop keeps the reads fresh ([`warm_views`]), so a turn seldom
+/// reads at all.
+const PLACE_TIMEOUT: Duration = Duration::from_secs(3);
+/// [`warm_views`] reads a worker again when its last read is this old:
+/// well inside [`FRESH_SECS`], so a chat turn finds it fresh.
+pub(crate) const WARM_SECS: i64 = 30;
+
+/// #541: read every enabled remote worker whose last read is older than
+/// [`WARM_SECS`] (in parallel), so placing a chat turn uses what the hub
+/// already read instead of reading inside the turn. Blocking.
+pub fn warm_views(shared: &Shared) {
+    let cfg = shared.config.read().unwrap().clone();
+    let t = now();
+    let seen = shared.hub_view.snapshot();
+    let stale: Vec<&WorkerEntry> = cfg
+        .workers
+        .iter()
+        .filter(|w| w.enabled && !w.local)
+        .filter(|w| {
+            seen.get(&w.name)
+                .and_then(|s| s.tried_at)
+                .is_none_or(|at| t.duration_since(at).as_secs() >= WARM_SECS)
+        })
+        .collect();
+    std::thread::scope(|s| {
+        for w in stale {
+            s.spawn(move || {
+                let _ = crate::hub::fetch_worker(shared, w, Duration::from_secs(5));
+            });
+        }
+    });
+}
+
 /// Every enabled remote worker, read again when its last read is older than
-/// [`FRESH_SECS`] (in parallel, a few seconds at most). Blocking.
+/// [`FRESH_SECS`] (in parallel, [`PLACE_TIMEOUT`] at most). Blocking.
 pub fn views(shared: &Shared) -> Vec<View> {
     let cfg = shared.config.read().unwrap().clone();
     let workers: Vec<WorkerEntry> = cfg
@@ -340,7 +374,7 @@ pub fn views(shared: &Shared) -> Vec<View> {
     std::thread::scope(|s| {
         for w in stale {
             s.spawn(move || {
-                let _ = crate::hub::fetch_worker(shared, w, Duration::from_secs(5));
+                let _ = crate::hub::fetch_worker(shared, w, PLACE_TIMEOUT);
             });
         }
     });
@@ -1101,10 +1135,9 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
         ));
     }
     let url = format!("{base}{ROUTE}");
-    let resp = worker_agent(TIMEOUT)
-        .redirects(0)
-        .build()
+    let resp = worker_agent(false)
         .post(&url)
+        .timeout(TIMEOUT)
         .set("Authorization", &format!("Bearer {key}"))
         .send_json(req);
     let check = " Check /status before trying again.";
@@ -1178,14 +1211,33 @@ fn bad_certificate(t: &ureq::Transport) -> bool {
 }
 
 /// The HTTP client of the hub's calls to a worker (`/status` reads and
-/// [`ROUTE`]). Unit tests add the root of a local test TLS and resolve
-/// `*.test` names to loopback, so a worker behind real `https://` is
-/// reached as a remote one would be ([`TEST_TLS`]).
-pub(crate) fn worker_agent(timeout: Duration) -> ureq::AgentBuilder {
-    let b = ureq::AgentBuilder::new().timeout(timeout);
+/// [`ROUTE`]): one per process and kind, so its connections to a worker are
+/// reused (#541). `redirects`: follow redirects (a `/status` read); a keyed
+/// POST never does. Give each request its own `.timeout(..)`. Unit tests add
+/// the root of a local test TLS and resolve `*.test` names to loopback, so a
+/// worker behind real `https://` is reached as a remote one would be
+/// ([`TEST_TLS`]).
+pub(crate) fn worker_agent(redirects: bool) -> ureq::Agent {
     #[cfg(test)]
-    let b = test_seam(b);
-    b
+    let tls = TEST_TLS.get().is_some();
+    #[cfg(not(test))]
+    let tls = false;
+    static AGENTS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<(bool, bool), ureq::Agent>>,
+    > = std::sync::LazyLock::new(Default::default);
+    crate::util::lock_or_recover(&AGENTS)
+        .entry((redirects, tls))
+        .or_insert_with(|| {
+            let b = ureq::AgentBuilder::new()
+                // A per-request `.timeout` bounds the whole call; this only
+                // bounds one that forgot it.
+                .timeout(TIMEOUT);
+            let b = if redirects { b } else { b.redirects(0) };
+            #[cfg(test)]
+            let b = test_seam(b);
+            b.build()
+        })
+        .clone()
 }
 
 /// Test seam of [`worker_agent`]: the client TLS config that trusts the
@@ -1292,8 +1344,21 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         if crate::telegram::chat_from_assistant_key(&req.key) != Some(req.chat) {
             return err(400, "not this chat's assistant key");
         }
-        let Some((mark, again)) = placement::parse_move(&req.text) else {
-            return err(400, "not a move");
+        let (mark, again) = match placement::parse_move_ask(&req.text) {
+            Some(placement::MoveAsk::Drop { mark, again }) => (mark, again),
+            Some(placement::MoveAsk::Undo { mark }) => {
+                return match placement::restore_dropped(shared, &req.key, mark) {
+                    Ok(n) => {
+                        tracing::info!(task = %req.key, restored = n, "worker chat: the hub gave a dropped assistant turn back");
+                        Reply {
+                            code: 200,
+                            body: json!({"ok": true, "outgoing": []}),
+                        }
+                    }
+                    Err(why) => err(409, &why),
+                };
+            }
+            None => return err(400, "not a move"),
         };
         return match placement::release_queued(shared, &req.key, mark, again) {
             Ok(bodies) => {

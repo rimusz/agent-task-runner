@@ -204,6 +204,49 @@ pub(crate) fn end_hub_interim(
     });
 }
 
+/// #541, hub side: how long a "thinking" message waits for its answer
+/// before it says none came (seconds).
+pub(crate) const NO_ANSWER_SECS: i64 = 60 * 60;
+
+/// What the hub's "thinking" message says after [`NO_ANSWER_SECS`].
+pub(crate) const NO_ANSWER_TEXT: &str =
+    "⚠️ No answer came from the worker within an hour. It may still come; ask again if it does not.";
+
+/// #541, hub side: every "thinking" message up longer than
+/// [`NO_ANSWER_SECS`] (its worker went away, or its answer never reached
+/// the hub) says so instead of "thinking" for good. A late answer is still
+/// sent; it finds no message to end. The number of messages changed.
+pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i64) -> usize {
+    let prefix = "telegram_interim:";
+    let mut n = 0;
+    for (rest, raw) in shared.db.meta_with_prefix(prefix).unwrap_or_default() {
+        let mut it = raw.splitn(3, ':');
+        let (Some(Ok(id)), Some(Ok(t))) = (
+            it.next().map(str::parse::<i64>),
+            it.next().map(str::parse::<i64>),
+        ) else {
+            continue;
+        };
+        if now - t <= NO_ANSWER_SECS {
+            continue;
+        }
+        let Ok(chat) = rest.split(':').next().unwrap_or("").parse::<i64>() else {
+            continue;
+        };
+        let _ = shared.db.meta_set(&format!("{prefix}{rest}"), "");
+        disarm_typing(chat);
+        if let Some(token) = bot_token(cfg) {
+            client::edit_message(cfg, &token, chat, id, NO_ANSWER_TEXT, None, None);
+        }
+        tracing::warn!(
+            chat,
+            "hub: no answer came for a chat turn within an hour; its \"thinking\" message says so"
+        );
+        n += 1;
+    }
+    n
+}
+
 /// What the hub's "thinking" message says when the answer could not be
 /// delivered (#540).
 pub(crate) const UNDELIVERED_TEXT: &str =

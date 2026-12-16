@@ -30,6 +30,27 @@ pub const LEAST_LOADED: &str = "least_loaded";
 /// `text` of a `kind: move` asked again after a lost answer (before the
 /// drop's mark).
 const MOVE_AGAIN: &str = "again";
+/// `text` of a `kind: move` that gives a dropped turn back to the worker
+/// that dropped it (before the drop's mark, #538).
+const MOVE_UNDO: &str = "undo";
+
+/// What a `kind: move` asks the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveAsk {
+    /// Drop the turn (`again`: asked again after a lost answer).
+    Drop { mark: i64, again: bool },
+    /// Take back the messages that drop `mark` took.
+    Undo { mark: i64 },
+}
+
+/// The [`MoveAsk`] of a `kind: move` text; `None` when it is none.
+pub fn parse_move_ask(text: &str) -> Option<MoveAsk> {
+    if let Some(rest) = text.trim().strip_prefix(MOVE_UNDO) {
+        let mark = rest.trim().parse::<i64>().ok().filter(|m| *m > 0)?;
+        return Some(MoveAsk::Undo { mark });
+    }
+    parse_move(text).map(|(mark, again)| MoveAsk::Drop { mark, again })
+}
 
 /// `text` of a `kind: move`: the drop's mark (a positive number the hub
 /// picks per drop), after `again ` when asked again after a lost answer.
@@ -701,6 +722,15 @@ pub fn tend_turns(shared: &Shared) {
             let _ = shared.db.meta_delete(&meta);
             continue;
         };
+        // #541: its worker's `/status` is read before the chat's lock, so a
+        // message to that chat never waits on the read.
+        if let Some(w) = cfg
+            .workers
+            .iter()
+            .find(|w| w.enabled && !w.local && w.name == turn.worker)
+        {
+            fresh_view(shared, w, READ_EVERY_SECS);
+        }
         // Under the chat's lock, as it is now (a message may have joined it).
         let lock = chat_lock(turn.chat, turn.thread);
         let _held = crate::util::lock_or_recover(&lock);
@@ -738,7 +768,10 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     else {
         return false;
     };
-    let Some(view) = fresh_view(shared, &w, READ_EVERY_SECS) else {
+    // Read before the lock ([`tend_turns`]); a read that failed just now
+    // keeps the last good one, which says nothing of now: wait for the
+    // next one (#538).
+    let Some(view) = fresh_view(shared, &w, i64::MAX).filter(|v| v.error.is_empty()) else {
         return true;
     };
     let key = turn.key();
@@ -751,6 +784,16 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     }
     let agent = crate::telegram::configured_agent_name(shared);
     match row {
+        // A drop whose answer was lost: ask that worker again (it gives the
+        // same messages, or says the turn ran there). Before the rows: a
+        // dispatch tick may show the dropped turn `running` for a moment,
+        // which is not its run (#538).
+        _ if turn.dropping => {
+            let why = format!("queued {}s", t - turn.at);
+            move_turn(shared, cfg, &w, turn, &why);
+            turn.save(&shared.db);
+            true
+        }
         // The chat's earlier reply still runs: this turn waits behind it.
         Some((status, _)) if status == "running" && turn.behind && !own_run(turn, &view, &key) => {
             let text = state_text(&agent, &turn.worker, TurnState::Behind, turn.moved());
@@ -765,8 +808,6 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
             let text = state_text(&agent, &turn.worker, TurnState::Running, turn.moved());
             show(shared, turn, text);
             turn.started = true;
-            // A drop whose answer was lost stays to be settled: a dispatch
-            // tick may show a dropped turn running for a moment.
             turn.at = t;
             turn.save(&shared.db);
             true
@@ -781,7 +822,7 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
             let why = why.or(busy);
             let after = cfg.hub.assistant_move_after;
             let due = !after.is_zero() && t - turn.at >= after.as_secs() as i64;
-            if turn.dropping || (due && !turn.stay && turn.moves < MAX_MOVES) {
+            if due && !turn.stay && turn.moves < MAX_MOVES {
                 let reason = format!(
                     "queued {}s: {}",
                     t - turn.at,
@@ -799,14 +840,6 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
                 turn.moved(),
             );
             show(shared, turn, text);
-            turn.save(&shared.db);
-            true
-        }
-        // A drop whose answer was lost: ask that worker again (it gives the
-        // same messages, or says the turn ran there).
-        _ if turn.dropping => {
-            let why = format!("queued {}s", t - turn.at);
-            move_turn(shared, cfg, &w, turn, &why);
             turn.save(&shared.db);
             true
         }
@@ -896,6 +929,49 @@ fn took_it(row: Option<Option<(&str, &str)>>, sent: i64) -> Option<bool> {
     ))
 }
 
+/// Send the messages the hub kept with `turn` (while a drop of it was not
+/// settled) to `w`, where the turn stays: as one message when they fit in
+/// one request. Kept on the hub (and the turn free to move again) when a
+/// send fails.
+fn send_held(shared: &Shared, w: &WorkerEntry, turn: &mut Turn, like: &Request) {
+    if turn.held.is_empty() {
+        return;
+    }
+    let all = turn.held.join("\n\n");
+    let parts = if all.len() <= MAX_TEXT {
+        vec![all]
+    } else {
+        turn.held.clone()
+    };
+    let n = parts.len();
+    for (i, text) in parts.into_iter().enumerate() {
+        let req = Request {
+            kind: Kind::Chat,
+            text,
+            key: String::new(),
+            ..like.clone()
+        };
+        if let Err(e) = send(shared, w, &req) {
+            tracing::warn!(worker = %w.name, task = %like.key, "hub: sending the kept messages failed; tried again later: {e}");
+            // The ones sent are not kept (all of them when they went as one).
+            if n > 1 {
+                turn.held.drain(..i);
+            }
+            turn.stay = false;
+            return;
+        }
+    }
+    turn.held.clear();
+}
+
+/// The turn `key` has a live row (`queued` or `running`) on that worker.
+fn live_row(v: &View, key: &str) -> bool {
+    v.status
+        .as_ref()
+        .and_then(|s| row_of(s, key))
+        .is_some_and(|(s, _)| matches!(s.as_str(), "queued" | "running"))
+}
+
 /// Move a queued turn off `old` to a worker that is not busy, as one
 /// message (its messages in order) in one request. False when there is
 /// none, or `old` would not let it go, or the new worker did not take it
@@ -913,10 +989,20 @@ fn move_turn(
 ) -> bool {
     let joined = |bodies: &[String]| bodies.join("\n\n");
     let views = views(shared);
+    let key = turn.key();
     let mut skip = vec![old.name.clone()];
     if !turn.from.is_empty() {
         skip.push(turn.from.clone());
     }
+    // #538: a worker where this chat already has a live turn (a reply
+    // running there) is no place to move to; and its live row would say
+    // nothing on whether a lost request landed there.
+    skip.extend(
+        views
+            .iter()
+            .filter(|v| live_row(v, &key))
+            .map(|v| v.worker.name.clone()),
+    );
     let placed = place(
         &views,
         &cfg.hub.assistant_hosts,
@@ -926,12 +1012,21 @@ fn move_turn(
     );
     // A drop that may have gone through is settled even with no idle
     // worker: then a busy one, else the old worker again.
-    let target = match placed {
+    let mut target = match placed {
         Some(p) if p.busy.is_none() || turn.dropping => p.worker,
         _ if turn.dropping => old.clone(),
         _ => return false,
     };
-    let key = turn.key();
+    // Its row there as read just now, not up to a minute ago.
+    if target.name != old.name
+        && fresh_view(shared, &target, READ_EVERY_SECS)
+            .is_none_or(|v| !v.error.is_empty() || live_row(&v, &key))
+    {
+        if !turn.dropping {
+            return false;
+        }
+        target = old.clone();
+    }
     // A retry after a lost answer asks for the messages that drop already
     // took, by its mark ([`release_queued`]); a new drop has a new mark.
     if !turn.dropping {
@@ -972,21 +1067,7 @@ fn move_turn(
                 // hub kept meanwhile go there now, as one.
                 turn.stay = true;
                 turn.dropping = false;
-                if !turn.held.is_empty() {
-                    let req = Request {
-                        kind: Kind::Chat,
-                        text: joined(&turn.held),
-                        key: String::new(),
-                        ..drop.clone()
-                    };
-                    match send(shared, old, &req) {
-                        Ok(_) => turn.held.clear(),
-                        Err(e) => {
-                            tracing::warn!(worker = %old.name, task = %key, "hub: sending the kept messages failed; tried again later: {e}");
-                            turn.stay = false;
-                        }
-                    }
-                }
+                send_held(shared, old, turn, &drop);
             }
             // A passing failure: a drop that may have landed stays to be
             // settled; anything else is tried again after another wait.
@@ -1010,33 +1091,54 @@ fn move_turn(
     };
     let hand_back = |turn: &mut Turn, why: &str| {
         tracing::warn!(task = %key, "hub: the assistant turn goes back to {} ({why})", old.name);
-        // One request, so it is one turn there again; one by one only when
-        // that is too long for a request.
-        let parts = if joined(&bodies).len() <= MAX_TEXT {
-            vec![joined(&bodies)]
-        } else {
-            bodies.clone()
-        };
         turn.at = unix_now();
-        for (i, body) in parts.into_iter().enumerate() {
-            match send(shared, old, &chat(body)) {
-                Ok(_) => {}
-                // Nothing of it reached the old worker: the drop is asked
-                // again (its mark gives the same messages back) and the
-                // hub keeps what it holds.
-                Err(e) if i == 0 && !ambiguous(&e) => {
-                    tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; tried again: {e}");
-                    turn.dropping = true;
-                    turn.stay = false;
-                    return;
+        // #538: the old worker takes back the messages the drop took (by
+        // its mark), so nothing is sent again: asked again after a lost
+        // answer, it finds none to take back.
+        let undo = Request {
+            text: format!("{MOVE_UNDO} {}", turn.drop_mark.max(1)),
+            ..drop.clone()
+        };
+        match send(shared, old, &undo) {
+            Ok(_) => {
+                turn.stay = true;
+                send_held(shared, old, turn, &drop);
+            }
+            // An older worker without the undo: its messages go back as a
+            // message, as before.
+            Err(e) if e.contains("not a move") => {
+                let parts = if joined(&bodies).len() <= MAX_TEXT {
+                    vec![joined(&bodies)]
+                } else {
+                    bodies.clone()
+                };
+                for (i, body) in parts.into_iter().enumerate() {
+                    match send(shared, old, &chat(body)) {
+                        Ok(_) => {}
+                        Err(e) if i == 0 && !ambiguous(&e) => {
+                            tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; tried again: {e}");
+                            turn.dropping = true;
+                            turn.stay = false;
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; a message of it is lost (upgrade worker {}): {e}", old.name);
+                        }
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; a message of it is lost: {e}");
-                }
+                turn.held.clear();
+                turn.stay = true;
+            }
+            // Not known to be back there (refused, unreachable, or the
+            // answer lost): the drop is asked again. Its mark gives the same
+            // messages, or takes them again once the undo landed, or says
+            // the turn ran there. The hub keeps what it holds.
+            Err(e) => {
+                tracing::warn!(worker = %old.name, task = %key, "hub: handing the assistant turn back failed; asked again: {e}");
+                turn.dropping = true;
+                turn.stay = false;
             }
         }
-        turn.held.clear();
-        turn.stay = true;
     };
     if target.name == old.name {
         hand_back(turn, "no other worker is up");
@@ -1145,6 +1247,22 @@ pub async fn tend_loop(shared: std::sync::Arc<Shared>) {
         if !on {
             continue;
         }
+        // #541: the workers' `/status` stays fresh for placing a turn, read
+        // beside the tending (one read pass at a time).
+        static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARMING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let s = shared.clone();
+            tokio::task::spawn_blocking(move || {
+                struct Done;
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        WARMING.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _done = Done;
+                super::warm_views(&s);
+            });
+        }
         let s = shared.clone();
         let _ = tokio::task::spawn_blocking(move || tend_turns(&s)).await;
     }
@@ -1199,11 +1317,8 @@ pub fn release_queued(
         // (`claim_task` takes `waiting` too); with no message left
         // `scheduler/execute.rs` sets it back to waiting and runs nothing.
         // Keep that exit if either side changes.
-        shared
-            .db
-            .mark_consumed(&ids, taken)
-            .and_then(|_| shared.db.set_status(key, "waiting"))
-            .map_err(err)?;
+        // One transaction (#538): never taken with the task left `queued`.
+        shared.db.release_messages(key, &ids, taken).map_err(err)?;
         bodies.extend(pending.into_iter().map(|m| m.body));
     }
     drop(inflight);
@@ -1211,6 +1326,22 @@ pub fn release_queued(
         return Err("it already ran".into());
     }
     Ok(bodies)
+}
+
+/// Worker side of a hand-back (#538): the messages drop `mark` took from
+/// turn `key` are pending here again and the turn is queued. Asked again
+/// (its answer lost), it finds none and says so the same way: the hub can
+/// always ask again, and nothing is ever sent twice.
+pub fn restore_dropped(
+    shared: &Shared,
+    key: &str,
+    mark: i64,
+) -> std::result::Result<usize, String> {
+    let _inflight = crate::util::lock_or_recover(&shared.inflight);
+    shared
+        .db
+        .restore_marked(key, -mark.max(1))
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(test)]

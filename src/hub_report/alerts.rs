@@ -70,7 +70,7 @@ pub struct ChatAlert {
 /// Longest card text a report carries. Cards are 3 to 6 short lines.
 pub(super) const MAX_TEXT_BYTES: usize = 1500;
 /// Longest reply text (a task's answer to its chat) a report carries.
-pub(super) const MAX_REPLY_BYTES: usize = 3500;
+pub(crate) const MAX_REPLY_BYTES: usize = 3500;
 /// Most bytes of cards and replies one report carries (the hub reads at most
 /// 64 KiB; the heartbeat and task events need the rest).
 pub(super) const MAX_ALERT_BYTES: usize = 32 * 1024;
@@ -680,6 +680,9 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
     let _one = crate::util::lock_or_recover(&shared.hub_link.flush);
     let db = &shared.db;
     crate::hub_chat::prune(db);
+    if crate::hub_chat::routes_here(shared) {
+        crate::telegram::expire_hub_interims(shared, &cfg.telegram, Timestamp::now().as_second());
+    }
     let now = Timestamp::now();
     for (id, at) in db.meta_with_prefix(SENT).unwrap_or_default() {
         let old =

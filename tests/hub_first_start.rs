@@ -100,6 +100,11 @@ status_url = "http://{m1}/status"
 /// A running atr: its state, and the tasks that serve it.
 struct Node {
     shared: Arc<Shared>,
+    /// Stops the HTTP server and closes its open connections: a peer's
+    /// client keeps an idle connection for reuse, and its task holds the
+    /// node's state (a killed process closes them).
+    stop: tokio::sync::oneshot::Sender<()>,
+    http: JoinHandle<()>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -107,6 +112,8 @@ impl Node {
     /// Stop serving and wait until nothing of it still runs (a pass on the
     /// blocking pool outlives an abort and could still send a wake).
     async fn kill(self) {
+        let _ = self.stop.send(());
+        let _ = self.http.await;
         for t in &self.tasks {
             t.abort();
         }
@@ -132,14 +139,25 @@ fn open(cfg_path: &Path) -> Arc<Shared> {
 
 /// Serve HTTP for `shared`, and run the hub loop when `hub` is set.
 fn start(shared: Arc<Shared>, listener: TcpListener, hub: bool) -> Node {
-    let http = shared.clone();
-    let mut tasks = vec![tokio::spawn(async move {
-        let _ = axum::serve(listener, atr::http::router(http)).await;
-    })];
+    let app = shared.clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let http = tokio::spawn(async move {
+        let _ = axum::serve(listener, atr::http::router(app))
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let mut tasks = Vec::new();
     if hub {
         tasks.push(tokio::spawn(atr::hub::run_loop(shared.clone())));
     }
-    Node { shared, tasks }
+    Node {
+        shared,
+        stop,
+        http,
+        tasks,
+    }
 }
 
 /// Poll `cond` until it holds, asking the hub for a pass each time round.

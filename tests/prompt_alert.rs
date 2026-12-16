@@ -174,13 +174,35 @@ kind = "opencode"
     shared
 }
 
-async fn start_hub_http(shared: Arc<Shared>) -> (String, tokio::task::JoinHandle<()>) {
+/// A hub's HTTP server for a test; [`HubHttp::stop`] takes it down.
+struct HubHttp {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HubHttp {
+    /// Stop serving and close the open connections, as a stopped process
+    /// does (a worker's client keeps an idle one for reuse).
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+async fn start_hub_http(shared: Arc<Shared>) -> (String, HubHttp) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        let _ = atr::http::serve_app(listener, atr::http::router(shared)).await;
+        let app =
+            atr::http::router(shared).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await;
     });
-    (format!("http://{addr}"), task)
+    (format!("http://{addr}"), HubHttp { stop, task })
 }
 
 #[tokio::test]
@@ -276,7 +298,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     }
 
     // 2. Restart hub on the SAME state db.
-    hub1_http.abort();
+    hub1_http.stop().await;
     drop(hub1);
     let hub2 = build_hub(&hub_dir, &tg.base_url, "events = []");
     let (hub2_url, hub2_http) = start_hub_http(hub2.clone()).await;
@@ -368,7 +390,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     }
 
     // 4. Hub unreachable: worker checks and fails HTTP post, but NEVER sends Telegram itself.
-    hub2_http.abort();
+    hub2_http.stop().await;
     let count_before = tg.sent.lock().unwrap().len();
     ctrl.tick_prompts(
         &Settings {
