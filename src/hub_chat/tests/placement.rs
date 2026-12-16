@@ -174,7 +174,7 @@ fn a_turn_that_started_stays_and_an_answer_ends_the_tending() {
     }
     // The worker side refuses to drop a turn that is not queued.
     m.worker.db.set_status("tg42", "running").unwrap();
-    assert!(crate::hub_chat::placement::release_queued(&m.worker, "tg42", false).is_err());
+    assert!(crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).is_err());
     m.worker.db.set_status("tg42", "queued").unwrap();
     // The hub's view says queued, but m1 started it meanwhile: it stays.
     m.worker.inflight.lock().unwrap().insert(
@@ -472,15 +472,15 @@ fn a_lost_drop_answer_is_asked_again_and_moves_what_the_worker_handed_over() {
     send_all(&m, say(&m.hub, &tg_msg("second message")));
     // The drop went through on m1 but its answer was lost; the hub's view
     // of m1 is the old one (still queued).
-    let dropped = crate::hub_chat::placement::release_queued(&m.worker, "tg42", false).unwrap();
+    let dropped = crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
     assert_eq!(dropped, ["first message", "second message"]);
     // Asked again, m1 gives the same messages; a plain drop has none left.
     assert_eq!(
-        crate::hub_chat::placement::release_queued(&m.worker, "tg42", true).unwrap(),
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, true).unwrap(),
         dropped
     );
     assert_eq!(
-        crate::hub_chat::placement::release_queued(&m.worker, "tg42", false).unwrap_err(),
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap_err(),
         "it already ran"
     );
     set_turn(&m, |t| t.dropping = true);
@@ -516,7 +516,7 @@ fn a_lost_drop_answer_for_a_turn_that_ran_moves_nothing() {
     m.worker.db.finish_run(run, "success", Some(0)).unwrap();
     m.worker.db.set_status("tg42", "waiting").unwrap();
     assert_eq!(
-        crate::hub_chat::placement::release_queued(&m.worker, "tg42", true).unwrap_err(),
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, true).unwrap_err(),
         "it already ran"
     );
     set_turn(&m, |t| t.dropping = true);
@@ -718,6 +718,18 @@ fn a_follow_up_after_the_run_ended_still_waits_for_its_answer() {
     ));
     assert!(turn(&m).is_some());
     assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_some());
+    // That answer is used up: a run from now on is the follow-up's own, so
+    // a second follow-up waits for no earlier answer.
+    let t = turn(&m).unwrap();
+    assert!(!t.started && !t.prior_answer, "{t:?}");
+    send_all(&m, say(&m.hub, &tg_msg("third")));
+    let t = turn(&m).unwrap();
+    assert!(!t.prior_answer && !t.started, "{t:?}");
+    let mut kept = std::collections::HashSet::new();
+    assert!(crate::hub_chat::placement::answer_ends_interim(
+        &m.hub, 42, None, &mut kept
+    ));
+    assert!(turn(&m).is_none());
 }
 
 #[test]
@@ -793,7 +805,7 @@ fn a_follow_up_after_a_lost_drop_answer_moves_with_the_turn() {
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     // m1 dropped the turn but the hub never got the answer.
-    crate::hub_chat::placement::release_queued(&m.worker, "tg42", false).unwrap();
+    crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
     set_turn(&m, |t| t.dropping = true);
     // A follow-up: the drop is settled first, under the chat's lock, so the
     // turn moves whole and the follow-up joins it on m2.
@@ -809,14 +821,14 @@ fn a_follow_up_after_a_lost_drop_answer_moves_with_the_turn() {
     // gives both, in order.
     let m3 = mesh_with(ASSISTANT);
     send_all(&m3, say(&m3.hub, &tg_msg("one")));
-    crate::hub_chat::placement::release_queued(&m3.worker, "tg42", false).unwrap();
+    crate::hub_chat::placement::release_queued(&m3.worker, "tg42", 1, false).unwrap();
     m3.worker
         .db
         .enqueue_message("tg42", "two", "telegram")
         .unwrap();
     m3.worker.db.set_status("tg42", "queued").unwrap();
     assert_eq!(
-        crate::hub_chat::placement::release_queued(&m3.worker, "tg42", true).unwrap(),
+        crate::hub_chat::placement::release_queued(&m3.worker, "tg42", 1, true).unwrap(),
         ["one", "two"]
     );
     assert!(bodies(&m3.worker).is_empty());
@@ -907,4 +919,179 @@ fn the_earlier_answer_flushed_after_the_follow_up_started_keeps_its_turn() {
     ));
     assert!(turn(&m).is_none());
     assert!(m2.shared.db.get_task("tg42").unwrap().is_none());
+}
+
+/// A worker URL whose answers are all lost (HTTP 500: it may or may not
+/// have done it).
+fn lost_answers() -> String {
+    serve(
+        axum::Router::new().fallback(|_body: axum::body::Bytes| async {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"ok": false, "error": "lost"})),
+            )
+        }),
+    )
+}
+
+#[test]
+fn a_follow_up_while_a_drop_is_not_settled_waits_on_the_hub_and_moves_with_the_turn() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    // m1 dropped the turn but the answer was lost, and so is the answer to
+    // the retry the follow-up sets off.
+    crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
+    set_turn(&m, |t| t.dropping = true);
+    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
+    seen(&m, "m1", busy_queued());
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    let outs = say(&m.hub, &tg_msg("follow-up"));
+    assert!(outs.is_empty(), "{outs:?}");
+    // Kept on the hub: not sent to m1 (which let the turn go) nor anywhere.
+    let t = turn(&m).unwrap();
+    assert!(t.dropping && t.worker == "m1", "{t:?}");
+    assert_eq!(t.held, ["follow-up"]);
+    assert!(bodies(&m.worker).is_empty() && bodies(&m2.shared).is_empty());
+    // An answer meanwhile (the drop may not have landed) leaves the
+    // message up for the turn.
+    let mut kept = std::collections::HashSet::new();
+    assert!(!crate::hub_chat::placement::answer_ends_interim(
+        &m.hub, 42, None, &mut kept
+    ));
+    // m1 answers again: the drop is settled and the turn moves whole.
+    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(
+        t.worker == "m2" && !t.dropping && t.held.is_empty(),
+        "{t:?}"
+    );
+    assert_eq!(bodies(&m2.shared), ["first message\n\nfollow-up"]);
+    assert!(bodies(&m.worker).is_empty());
+}
+
+#[test]
+fn a_follow_up_kept_while_a_drop_was_not_settled_goes_where_the_turn_ran() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    // The drop's answer was lost and it never landed; the retry is lost too.
+    set_turn(&m, |t| t.dropping = true);
+    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
+    seen(&m, "m1", busy_queued());
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    assert!(say(&m.hub, &tg_msg("follow-up")).is_empty());
+    assert_eq!(turn(&m).unwrap().held, ["follow-up"]);
+    // m1 ran the turn meanwhile.
+    let ids: Vec<i64> = m
+        .worker
+        .db
+        .pending_messages("tg42")
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let run = m.worker.db.start_run("tg42", "claude", "opus").unwrap();
+    m.worker.db.mark_consumed(&ids, run).unwrap();
+    m.worker.db.finish_run(run, "success", Some(0)).unwrap();
+    m.worker.db.set_status("tg42", "waiting").unwrap();
+    // Settled: it stays on m1, and the kept follow-up goes there.
+    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(
+        t.worker == "m1" && t.stay && !t.dropping && t.held.is_empty(),
+        "{t:?}"
+    );
+    assert_eq!(bodies(&m.worker), ["follow-up"]);
+    assert!(bodies(&m2.shared).is_empty());
+}
+
+#[test]
+fn a_retried_drop_gives_its_messages_even_after_a_later_run() {
+    let m = mesh_with(ASSISTANT);
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    let mark = 7;
+    let dropped =
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42", mark, false).unwrap();
+    assert_eq!(dropped, ["first message"]);
+    // A later message ran there since: the retry still gives what that
+    // drop took, and nothing of the other run.
+    m.worker
+        .db
+        .enqueue_message("tg42", "later", "telegram")
+        .unwrap();
+    let ids: Vec<i64> = m
+        .worker
+        .db
+        .pending_messages("tg42")
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let run = m.worker.db.start_run("tg42", "claude", "opus").unwrap();
+    m.worker.db.mark_consumed(&ids, run).unwrap();
+    assert_eq!(
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42", mark, true).unwrap(),
+        dropped
+    );
+    m.worker.db.finish_run(run, "success", Some(0)).unwrap();
+    assert_eq!(
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42", mark, true).unwrap(),
+        dropped
+    );
+    // Another drop's mark took nothing.
+    assert_eq!(
+        crate::hub_chat::placement::release_queued(&m.worker, "tg42", 8, true).unwrap_err(),
+        "it already ran"
+    );
+}
+
+#[test]
+fn a_hand_back_that_does_not_reach_the_old_worker_is_tried_again() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    set_turn(&m, |t| t.dropping = true);
+    // m1 (alone) hands the turn over, then refuses it back.
+    let flaky = serve(axum::Router::new().route(
+        ROUTE,
+        axum::routing::post(|body: axum::body::Bytes| async move {
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if req["kind"] == "move" {
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({"ok": true, "outgoing": [{"text": "first message"}]})),
+                )
+            } else {
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    axum::Json(json!({"ok": false, "error": "busy"})),
+                )
+            }
+        }),
+    ));
+    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    m.hub.config.write().unwrap().workers[0].status_url = format!("{flaky}/status");
+    seen(&m, "m1", busy_queued());
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.dropping && !t.stay, "{t:?}");
+    // Asked again where it is: the turn goes back there whole.
+    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.dropping && t.stay && t.worker == "m1", "{t:?}");
+    assert_eq!(bodies(&m.worker), ["first message"]);
 }

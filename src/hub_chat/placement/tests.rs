@@ -363,3 +363,14 @@ fn a_drop_refusal_keeps_the_turn_only_when_it_ran_or_the_worker_is_older() {
     assert!(!stays("worker m1 refused the key: …"));
     assert!(!stays("worker m1 refused it (it is waiting, not queued)."));
 }
+
+#[test]
+fn move_texts_carry_the_mark() {
+    assert_eq!(parse_move(""), Some((1, false)));
+    assert_eq!(parse_move("again"), Some((1, true)));
+    assert_eq!(parse_move(&move_text(1712, false)), Some((1712, false)));
+    assert_eq!(parse_move(&move_text(1712, true)), Some((1712, true)));
+    assert_eq!(parse_move("0"), None);
+    assert_eq!(parse_move("again -3"), None);
+    assert_eq!(parse_move("later"), None);
+}

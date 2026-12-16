@@ -287,7 +287,11 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
         .map(|topic| super::placement::chat_lock(chat, topic));
     let _held = lock.as_ref().map(|l| crate::util::lock_or_recover(l));
     if let Some(topic) = super::placement::telegram_topic().filter(|_| placing) {
-        super::placement::settle_before_routing(shared, chat, topic);
+        // Kept with a turn whose drop is not settled: it goes with that
+        // turn, and the "thinking" message stays as it is.
+        if super::placement::settle_before_routing(shared, chat, topic, &line) {
+            return Vec::new();
+        }
     }
     let mut skip: Vec<String> = Vec::new();
     loop {
