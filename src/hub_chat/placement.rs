@@ -762,6 +762,9 @@ pub fn tend_turns(shared: &Shared) {
         };
         let keep = !cfg.hub.assistant_hosts.is_empty() && tend(shared, &cfg, &mut turn);
         if !keep {
+            if !turn.held.is_empty() {
+                tracing::warn!(task = %turn.key(), "hub: the assistant turn is no longer tended; {} message(s) kept with it are not sent", turn.held.len());
+            }
             let _ = shared.db.meta_delete(&meta);
         }
     }
@@ -777,9 +780,6 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
         return false;
     }
     if !turn.dropping && t - turn.at.max(turn.posted) > KEEP_TURN_SECS {
-        if !turn.held.is_empty() {
-            tracing::warn!(task = %turn.key(), "hub: a drop of the assistant turn never settled; {} message(s) kept with it are not sent", turn.held.len());
-        }
         return false;
     }
     // Its answer took the "thinking" message's place: done. Not up yet,
@@ -807,6 +807,22 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
         move_turn(shared, cfg, &w, turn, &why);
         turn.save(&shared.db);
         return true;
+    }
+    // Messages kept while a drop was not settled that did not reach the
+    // worker the turn stayed on: tried every pass, queued or running, until
+    // they do (#538). The turn may have started there already.
+    if !turn.held.is_empty() {
+        let like = Request {
+            kind: Kind::Chat,
+            chat: turn.chat,
+            text: String::new(),
+            key: turn.key(),
+            message_id: None,
+            slack: None,
+            thread: turn.thread,
+        };
+        send_held(shared, &w, turn, &like);
+        turn.save(&shared.db);
     }
     // Read before the lock ([`tend_turns`]); a read that failed just now
     // keeps the last good one, which says nothing of now: wait for the
@@ -982,7 +998,12 @@ fn send_held(shared: &Shared, w: &WorkerEntry, turn: &mut Turn, like: &Request) 
             ..like.clone()
         };
         if let Err(e) = send(shared, w, &req) {
-            tracing::warn!(worker = %w.name, task = %like.key, "hub: sending the kept messages failed; tried again later: {e}");
+            if ambiguous(&e) {
+                // It may be there already: never sent twice.
+                tracing::error!(worker = %w.name, task = %like.key, "hub: no answer to the kept messages; they may or may not have reached the worker and are not sent again: {e}");
+                continue;
+            }
+            tracing::warn!(worker = %w.name, task = %like.key, "hub: sending the kept messages failed; tried again on the next pass: {e}");
             // The ones sent are not kept (all of them when they went as one).
             if n > 1 {
                 turn.held.drain(..i);

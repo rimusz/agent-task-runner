@@ -1402,3 +1402,134 @@ fn the_hour_limit_leaves_a_tended_turn_alone() {
     assert_eq!(crate::telegram::expire_hub_interims(&m.hub, &tg, later), 1);
     assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_none());
 }
+
+/// A worker URL that hands every request to `real` (a worker's base URL),
+/// except the first chat message, which it refuses.
+fn refuses_first_chat(real: String) -> String {
+    proxy(real, true)
+}
+
+/// A worker URL in front of `real` that answers `undo` as a worker older
+/// than it does (`not a move`) and hands the rest on.
+fn older_worker(real: String) -> String {
+    proxy(real, false)
+}
+
+fn proxy(real: String, refuse_first_chat: bool) -> String {
+    let refused = Arc::new(std::sync::atomic::AtomicBool::new(!refuse_first_chat));
+    serve(axum::Router::new().route(
+        ROUTE,
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let real = real.clone();
+                let refused = refused.clone();
+                async move {
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let undo = req["text"].as_str().is_some_and(|t| t.starts_with("undo"));
+                    if !refuse_first_chat && undo {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(json!({"ok": false, "error": "not a move"})),
+                        );
+                    }
+                    if req["kind"] == "chat"
+                        && !refused.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return (
+                            axum::http::StatusCode::CONFLICT,
+                            axum::Json(json!({"ok": false, "error": "busy"})),
+                        );
+                    }
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let (code, answer) = tokio::task::spawn_blocking(move || {
+                        match ureq::post(&format!("{real}{ROUTE}"))
+                            .set("Authorization", &auth)
+                            .send_bytes(&body)
+                        {
+                            Ok(r) => (200, r.into_json::<Value>().unwrap_or(Value::Null)),
+                            Err(ureq::Error::Status(c, r)) => {
+                                (c, r.into_json::<Value>().unwrap_or(Value::Null))
+                            }
+                            Err(e) => (502, json!({"ok": false, "error": e.to_string()})),
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    (
+                        axum::http::StatusCode::from_u16(code).unwrap(),
+                        axum::Json(answer),
+                    )
+                }
+            },
+        ),
+    ))
+}
+
+/// #538 review: a message the hub kept while a drop was not settled, whose
+/// send after the hand-back failed, is sent on a later pass even while the
+/// turn runs there, once.
+#[test]
+fn a_kept_message_whose_send_failed_after_the_hand_back_is_sent_later() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
+    set_turn(&m, |t| {
+        t.dropping = true;
+        t.held = vec!["follow-up".into()];
+    });
+    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    let m1_base = m1_url.trim_end_matches("/status").to_string();
+    m.hub.config.write().unwrap().workers[0].status_url =
+        format!("{}/status", refuses_first_chat(m1_base));
+    seen(&m, "m1", busy_queued());
+    // m1 alone: the turn goes back there (undo), and the kept message is
+    // refused once.
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.dropping && t.held == ["follow-up"], "{t:?}");
+    assert_eq!(bodies(&m.worker), ["first message"]);
+    // The turn runs there; the next pass sends the kept message.
+    seen(
+        &m,
+        "m1",
+        report(
+            14.0,
+            Some("CPU load high"),
+            json!([{"key": "tg42", "status": "running"}]),
+            json!({}),
+        ),
+    );
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(turn(&m).unwrap().held.is_empty());
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert_eq!(bodies(&m.worker), ["first message", "follow-up"]);
+}
+
+/// LOCKSTEP: a worker older than the undo answers it `not a move`; the hub
+/// then hands the turn back by sending its messages, as before.
+#[test]
+fn an_older_worker_gets_the_turn_back_as_a_message() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
+    set_turn(&m, |t| t.dropping = true);
+    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    let m1_base = m1_url.trim_end_matches("/status").to_string();
+    m.hub.config.write().unwrap().workers[0].status_url =
+        format!("{}/status", older_worker(m1_base));
+    seen(&m, "m1", busy_queued());
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(!t.dropping && t.stay, "{t:?}");
+    // Still taken by the drop's mark, and sent back as a new message.
+    assert_eq!(m.worker.db.marked("tg42", -1).unwrap(), ["first message"]);
+    assert_eq!(bodies(&m.worker), ["first message"]);
+}
