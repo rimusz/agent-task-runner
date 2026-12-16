@@ -749,7 +749,9 @@ a phone, the first cell as a bullet with each other cell on its own
 `Label: value` line. Headings become bold lines, `-`/`*`/`+` items `•`
 bullets (numbered items keep their numbers) and nested items, space- or
 tab-indented, one indented `◦` level; ``` and `~~~` fences and indented code
-blocks are left as written. The assistant's prompt also asks it to answer with short lists, not
+blocks (also one after a list item and a blank line) are left as written.
+Back-to-back tables stay separate, and a body row of `-` cells is kept as a
+row. A body row with one `|` and no leading `|` stays prose. The assistant's prompt also asks it to answer with short lists, not
 tables. Slack (directly or through the hub's bot) gets the same lines as mrkdwn (`*bold*`, `~strike~`, `>` quotes,
 `<url|label>` links).
 
