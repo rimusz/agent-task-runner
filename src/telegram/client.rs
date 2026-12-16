@@ -432,83 +432,6 @@ pub const INTERIM_PREFIX: &str = "⏳";
 /// Shown when `[telegram.agent] name` is empty.
 const THINKING_NAME_FALLBACK: &str = "Atr";
 
-/// `meta` key: an answer reached this chat while no "thinking" message was up
-/// (unix seconds).
-fn answered_meta_key(chat: i64) -> String {
-    format!("{}:answered", interim_meta_key(chat))
-}
-
-/// `meta` key: the hub handed a turn of this chat to a worker and has not
-/// sent its "thinking" message yet (unix seconds).
-fn routed_meta_key(chat: i64) -> String {
-    format!("{}:routed", interim_meta_key(chat))
-}
-
-/// Hub side (#540): a turn of `chat` goes to a worker now. The marker is
-/// `<unix secs>:<n>`, its own value per turn.
-pub(super) fn note_turn_routed(shared: &Shared, chat: i64) -> String {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let now = Timestamp::now().as_second();
-    let turn = format!("{now}:{n}");
-    let _ = shared.db.meta_set(&routed_meta_key(chat), &turn);
-    turn
-}
-
-/// Drop the routed marker of `chat` while it is still `turn` (`None`: only
-/// when there is none to drop). A marker a newer turn stored meanwhile stays.
-pub(super) fn clear_turn_routed(shared: &Shared, chat: i64, turn: Option<&str>) {
-    let Some(turn) = turn else {
-        return;
-    };
-    let key = routed_meta_key(chat);
-    if shared.db.meta_get(&key).ok().flatten().as_deref() == Some(turn) {
-        let _ = shared.db.meta_delete(&key);
-    }
-}
-
-/// The turn of `chat` handed to a worker within [`ANSWER_FIRST_SECS`] whose
-/// "thinking" message has not gone out, if any.
-pub(super) fn routed_turn(shared: &Shared, chat: i64) -> Option<String> {
-    let v = shared.db.meta_get(&routed_meta_key(chat)).ok().flatten()?;
-    let at: i64 = v.split(':').next()?.parse().ok()?;
-    (Timestamp::now().as_second() - at <= ANSWER_FIRST_SECS).then_some(v)
-}
-
-/// How long an answer that came first stops a late "thinking" message.
-const ANSWER_FIRST_SECS: i64 = 60;
-
-/// Hub side (#540): the answer of the routed turn `turn` went out before
-/// the "thinking" message for it was recorded. That message is not left up.
-pub(super) fn note_answer_before_interim(shared: &Shared, chat: i64, turn: &str) {
-    let _ = shared.db.meta_set(&answered_meta_key(chat), turn);
-}
-
-/// `meta` key: `<message id>:<turn>`, the routed turn the "thinking"
-/// message recorded under [`interim_meta_key`] was sent for (#540).
-fn interim_turn_key(chat: i64) -> String {
-    format!("{}:turn", interim_meta_key(chat))
-}
-
-/// Hub side (#540): the "thinking" message of `chat` that is up now, when it
-/// was sent for routed turn `turn`.
-pub(super) fn interim_of_turn(shared: &Shared, chat: i64, turn: &str) -> Option<i64> {
-    let (id, _, _) = interim_get(shared, chat)?;
-    let v = shared.db.meta_get(&interim_turn_key(chat)).ok().flatten()?;
-    let (tid, t) = v.split_once(':')?;
-    (tid.parse::<i64>().ok()? == id && t == turn).then_some(id)
-}
-
-/// True (once) when the answer of turn `turn` came first.
-pub(super) fn answer_came_first(shared: &Shared, chat: i64, turn: &str) -> bool {
-    let key = answered_meta_key(chat);
-    let hit = shared.db.meta_get(&key).ok().flatten().as_deref() == Some(turn);
-    if hit {
-        let _ = shared.db.meta_delete(&key);
-    }
-    hit
-}
-
 pub(super) fn interim_meta_key(chat: i64) -> String {
     match current_thread() {
         Some(t) => format!("telegram_interim:{chat}:t{t}"),
@@ -612,12 +535,6 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
     if interim && is_working_text(&text) {
         text = interim_working_text(Some(&configured_agent_name(shared)));
     }
-    // The turn this "thinking" message is for, when the hub routed one.
-    let turn = if interim {
-        routed_turn(shared, o.chat_id)
-    } else {
-        None
-    };
     if let Some(mid) = o.edit_message_id {
         let edited = if let Some(html) = text.strip_prefix(HTML_MARK) {
             let body = sanitize_full(html, &[&token]);
@@ -641,10 +558,6 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
         // follow-up on that task, as for a new message.
         if let (true, Some(key)) = (edited, o.task_key.as_deref()) {
             bind_task_message(shared, o.chat_id, mid, key);
-        }
-        if interim {
-            // A "thinking" message is up (edited): no turn waits for one.
-            clear_turn_routed(shared, o.chat_id, turn.as_deref());
         }
         return if edited {
             Delivery::Sent
@@ -674,14 +587,6 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
         }
         return Delivery::of(&mid);
     }
-    if let Some(t) = turn.as_deref() {
-        if answer_came_first(shared, o.chat_id, t) {
-            // Its answer is already in the chat: no "thinking" under it.
-            clear_turn_routed(shared, o.chat_id, turn.as_deref());
-            disarm_typing(o.chat_id);
-            return Delivery::Sent;
-        }
-    }
     let body = sanitize(&text, &[&token]);
     let markup = if interim && o.markup.is_none() {
         Some(cancel_markup(&assistant_task_key(o.chat_id)))
@@ -703,24 +608,6 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
             let _ = shared
                 .db
                 .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
-            if let Some(t) = turn.as_deref() {
-                let _ = shared
-                    .db
-                    .meta_set(&interim_turn_key(o.chat_id), &format!("{id}:{t}"));
-            }
-            clear_turn_routed(shared, o.chat_id, turn.as_deref());
-            // The answer may have landed while this was being sent: take
-            // the message down again.
-            if turn
-                .as_deref()
-                .is_some_and(|t| answer_came_first(shared, o.chat_id, t))
-            {
-                let _ = shared.db.meta_set(&interim_meta_key(o.chat_id), "");
-                disarm_typing(o.chat_id);
-                delete_message(cfg, &token, o.chat_id, id);
-            }
-        } else {
-            clear_turn_routed(shared, o.chat_id, turn.as_deref());
         }
     }
     Delivery::of(&mid)

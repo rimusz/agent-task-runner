@@ -723,8 +723,8 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                 } else {
                     format!("{worker}/{}", a.task)
                 };
-                // The "thinking" message and routed turn this answer may end,
-                // as they were before the send (#540).
+                // The "thinking" message this answer may end, as it was
+                // before the send (#540).
                 let target = assistant
                     .then(|| crate::telegram::parse_tg_target(&a.reply_to))
                     .flatten();

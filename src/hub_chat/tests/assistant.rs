@@ -476,50 +476,9 @@ fn a_later_row_of_an_answer_leaves_the_next_turns_thinking_message() {
         .is_none());
 }
 
-/// #540: an answer that lands while the "thinking" message for its turn is
-/// being sent: the message is taken down again as soon as it is up.
-#[test]
-fn an_answer_during_the_thinking_send_takes_the_message_down() {
-    let m = assistant_mesh();
-    report_once(&m);
-    let outs = say(&m.hub, &tg_msg("race me"));
-    // A Telegram that, while it takes the "thinking" message, sees the
-    // turn's answer go out (the hub ends the turn's interim meanwhile).
-    let got = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-    let (g, hub) = (got.clone(), m.hub.clone());
-    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
-        let (g, hub) = (g.clone(), hub.clone());
-        async move {
-            let path = uri.path().to_string();
-            let text = String::from_utf8_lossy(&body).to_string();
-            if path.ends_with("/sendMessage") && text.contains(crate::telegram::INTERIM_PREFIX) {
-                tokio::task::spawn_blocking(move || {
-                    let cfg = hub.config.read().unwrap().telegram.clone();
-                    crate::telegram::end_hub_interim(&hub, &cfg, 42, None);
-                })
-                .await
-                .unwrap();
-            }
-            g.lock().unwrap().push((path, text));
-            axum::Json(json!({"ok": true, "result": {"message_id": 777}}))
-        }
-    });
-    m.hub.config.write().unwrap().telegram.api_base = serve(app);
-    for o in outs {
-        crate::telegram::send_outgoing_for_test(&m.hub, o);
-    }
-    assert!(!interim_up(&m), "not left up");
-    let seen = got.lock().unwrap().clone();
-    assert!(
-        seen.iter()
-            .any(|(p, b)| p.ends_with("/deleteMessage") && b.contains("777")),
-        "{seen:?}"
-    );
-}
-
-/// #540: the other order. The answer flush has taken its mark (no message
-/// up yet) and is in its send when Telegram returns the "thinking" message,
-/// which is recorded before the answer is noted. The answer takes it down.
+/// #540: the answer flush has taken its mark (no message up yet) and is in
+/// its send when Telegram returns the "thinking" message for that turn: the
+/// answer takes it down, as before.
 #[test]
 fn a_thinking_message_recorded_during_the_answer_send_is_taken_down() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -588,28 +547,6 @@ fn a_thinking_message_recorded_during_the_answer_send_is_taken_down() {
             .any(|(p, b)| p.ends_with("/deleteMessage") && b.contains("\"message_id\":900")),
         "{seen:?}"
     );
-}
-
-/// #540: an answer that reaches the chat before the hub's bot posted the
-/// "thinking" message for it: that message is not sent afterwards.
-#[test]
-fn a_thinking_message_after_its_answer_is_not_sent() {
-    let m = assistant_mesh();
-    report_once(&m);
-    // The worker answered before the bot sent the "thinking" message it got
-    // back.
-    let outs = say(&m.hub, &tg_msg("quick one"));
-    answer_on_worker(&m, "MARK-FIRST done");
-    report_once(&m);
-    let hcfg = m.hub.config.read().unwrap().clone();
-    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
-    assert!(sent_by_hub(&m, "MARK-FIRST").is_some());
-    for o in outs {
-        crate::telegram::send_outgoing_for_test(&m.hub, o);
-    }
-    assert!(!interim_up(&m), "no thinking message under its answer");
-    // The next turn's "thinking" message goes out as usual.
-    thinking_up(&m, "another one");
 }
 
 #[test]
