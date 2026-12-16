@@ -335,8 +335,8 @@ pub fn cycles_text(rows: &[Value], include_all: bool) -> String {
 }
 
 /// Close a hub cycle by dropping its `hub_lanes` / `hub_wakes` rows (and any
-/// stored per-PR watch record for that repo/number) and recording a
-/// `cycle_reset` event in `hub_events`.
+/// stored per-PR watch record for that repo/number, except the lock of a fix
+/// task still in flight) and recording a `cycle_reset` event in `hub_events`.
 pub fn reset(
     cfg: &Config,
     db: &Db,
@@ -344,12 +344,11 @@ pub fn reset(
     issue_arg: Option<i64>,
     reason: Option<&str>,
 ) -> Result<String> {
+    use crate::hub::pr_watch::WatchReset;
     let (repo, issue) = parse_target(cfg, db, target, issue_arg)?;
     let n = db.hub_reset_issue(&repo, issue)?;
-    let had_watch = crate::hub::pr_watch::load_record(db, &repo, issue).is_some();
-    if had_watch {
-        crate::hub::pr_watch::delete_record(db, &repo, issue);
-    }
+    let watch = crate::hub::pr_watch::reset_record(db, &repo, issue)?;
+    let had_watch = watch != WatchReset::None;
     if n == 0 && !had_watch {
         return Ok(format!("{repo}#{issue}: no hub cycle found\n"));
     }
@@ -358,11 +357,19 @@ pub fn reset(
         .filter(|s| !s.is_empty())
         .unwrap_or("manual reset");
     let _ = db.hub_record_event(&repo, issue, "", "cycle_reset", why);
+    let kept = match &watch {
+        WatchReset::KeptLock(key) => {
+            format!("; kept the lock on fix {key} until the worker says it finished")
+        }
+        _ => String::new(),
+    };
     if n == 0 {
-        Ok(format!("cleared PR watch record for {repo}#{issue}\n"))
+        Ok(format!(
+            "cleared PR watch record for {repo}#{issue}{kept}\n"
+        ))
     } else if had_watch {
         Ok(format!(
-            "closed hub cycle {repo}#{issue} (dropped {n} lane row(s) and cleared PR watch record)\n"
+            "closed hub cycle {repo}#{issue} (dropped {n} lane row(s) and cleared PR watch record{kept})\n"
         ))
     } else {
         Ok(format!(

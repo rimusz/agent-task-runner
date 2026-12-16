@@ -736,3 +736,198 @@ fn a_report_without_the_key_cannot_silence_the_hubs_watch() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].1.contains("w1/app-33 failed"));
 }
+
+#[test]
+fn a_report_without_the_key_does_not_move_the_stuck_clock() {
+    let _g = lock();
+    let h = hub();
+    // Forged: a start two hours ago (a false stuck card), and a finish for a
+    // keyed start (it would hide a real one).
+    h.report_keyed(
+        report(
+            vec![event("start", "app-40", "running", &ago(7200))],
+            vec![],
+            false,
+        ),
+        false,
+    );
+    h.report(report(
+        vec![event("start", "app-41", "running", &ago(7200))],
+        vec![],
+        false,
+    ));
+    h.report_keyed(
+        report(
+            vec![event("finish", "app-41", "waiting", &ago(60))],
+            vec![],
+            false,
+        ),
+        false,
+    );
+    assert!(h
+        .shared
+        .db
+        .meta_get(&format!("{SINCE}w1/app-40"))
+        .unwrap()
+        .is_none());
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("w1/app-41 looks stuck"), "{}", got[0].1);
+}
+
+#[test]
+fn a_task_claimed_again_is_not_timed_from_a_run_that_ended() {
+    let _g = lock();
+    let h = hub();
+    // Claimed a minute ago, no `start` report yet: the old run (two hours
+    // ago) has ended, so the claim is timed from the row's last change.
+    h.status(json!([
+        {"key": "app-42", "status": "running", "run_started_at": ago(7200),
+         "run_ended_at": ago(7000), "updated": ago(60)},
+        // A run that is still open is timed from its start.
+        {"key": "app-43", "status": "running", "run_started_at": ago(7200),
+         "updated": ago(60)},
+    ]));
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("w1/app-43 looks stuck"), "{}", got[0].1);
+}
+
+#[test]
+fn retry_flake_skips_proof_lanes_and_a_paused_worker() {
+    let _g = lock();
+    let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
+    let flake = "curl: (6) Could not resolve host: github.com";
+    for k in ["app-44-ios", "app-45", "app-46"] {
+        worker_failed(&h.worker, k);
+    }
+    // A proof lane by key, and one by label only (the worker says `proof`).
+    h.status(json!([
+        {"key": "app-44-ios", "status": "failed", "source": "cli"},
+        {"key": "app-45", "status": "failed", "source": "cli", "proof": true},
+        {"key": "app-46", "status": "failed", "source": "cli"},
+    ]));
+    for k in ["app-44-ios", "app-45"] {
+        h.report(report(vec![fail(k, flake)], vec![], false));
+        h.tick();
+        let got = sent();
+        assert_eq!(got.len(), 1, "{k}: {got:?}");
+        assert!(got[0].1.contains(&format!("w1/{k} failed")), "{}", got[0].1);
+        assert_eq!(worker_status(&h.worker, k), "failed", "{k}: not retried");
+    }
+    // The worker's heartbeat says its intake is paused: no retry.
+    let mut r = report(vec![fail("app-46", flake)], vec![], false);
+    r.heartbeat.intake_paused = true;
+    h.report(r);
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("w1/app-46 failed"), "{}", got[0].1);
+    assert_eq!(worker_status(&h.worker, "app-46"), "failed", "paused");
+}
+
+#[test]
+fn retry_flake_waits_while_the_workers_run_holds_the_task() {
+    let _g = lock();
+    let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
+    let flake = "curl: (6) Could not resolve host: github.com";
+    worker_failed(&h.worker, "app-47");
+    let run = h.worker.db.list_runs(Some("app-47")).unwrap()[0].id;
+    h.worker.inflight.lock().unwrap().insert(
+        "app-47".into(),
+        crate::app::InFlight {
+            provider: "claude".into(),
+            pid: 0,
+            run_id: run,
+            kill: Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    h.status(json!([{"key": "app-47", "status": "failed", "source": "cli"}]));
+    h.report(report(vec![fail("app-47", flake)], vec![], false));
+    h.tick();
+    assert!(sent().is_empty(), "waits for the slot");
+    assert!(
+        meta(&h.shared, &format!("{PENDING}w1/app-47|failed")).is_some(),
+        "kept for the next pass"
+    );
+    assert!(meta(&h.shared, &format!("{AUTORETRY}w1/app-47")).is_none());
+    h.tick();
+    assert!(sent().is_empty(), "still waiting");
+    // The run lets go: the next pass retries it.
+    h.worker.inflight.lock().unwrap().remove("app-47");
+    h.tick();
+    assert_eq!(worker_status(&h.worker, "app-47"), "queued");
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        got[0].1.contains("retried it once automatically"),
+        "{}",
+        got[0].1
+    );
+}
+
+#[test]
+fn a_long_task_key_keeps_its_card_buttons() {
+    let _g = lock();
+    let h = hub();
+    let key = format!("app-{}", "x".repeat(70));
+    h.report(report(vec![fail(&key, "boom")], vec![], false));
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let b = buttons(&got[0].2);
+    assert_eq!(b.len(), 4, "{b:?}");
+    for d in &b {
+        assert!(d.len() <= 64, "{d}");
+    }
+    let (w, data) = crate::hub_chat::kept_callback(&h.shared.db, &b[0]).unwrap();
+    assert_eq!(w, "w1");
+    assert_eq!(data, format!("rt:{key}"));
+}
+
+#[test]
+fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
+    let _g = lock();
+    let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
+    let flake = "curl: (6) Could not resolve host: github.com";
+    worker_failed(&h.worker, "app-48");
+    let run = h.worker.db.list_runs(Some("app-48")).unwrap()[0].id;
+    h.worker.inflight.lock().unwrap().insert(
+        "app-48".into(),
+        crate::app::InFlight {
+            provider: "claude".into(),
+            pid: 0,
+            run_id: run,
+            kill: Arc::new(std::sync::Mutex::new(None)),
+            shadow: false,
+        },
+    );
+    h.status(json!([{"key": "app-48", "status": "failed", "source": "cli"}]));
+    h.report(report(vec![fail("app-48", flake)], vec![], false));
+    h.tick();
+    assert!(sent().is_empty(), "waits for the slot");
+    // The incident has waited past the bound: the plain card with the reason.
+    let key = format!("{PENDING}w1/app-48|failed");
+    let mut p: Pending = serde_json::from_str(&meta(&h.shared, &key).unwrap()).unwrap();
+    p.got = ago(RETRY_WAIT_SECS + 60);
+    h.shared
+        .db
+        .meta_set(&key, &serde_json::to_string(&p).unwrap())
+        .unwrap();
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].1.contains("w1/app-48 failed"), "{}", got[0].1);
+    assert!(
+        got[0].1.contains("Automatic retry not done"),
+        "{}",
+        got[0].1
+    );
+    assert!(got[0].1.contains("is running"), "{}", got[0].1);
+    assert!(meta(&h.shared, &key).is_none());
+    assert_eq!(worker_status(&h.worker, "app-48"), "failed");
+    h.worker.inflight.lock().unwrap().remove("app-48");
+}
