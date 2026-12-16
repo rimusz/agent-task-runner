@@ -1748,3 +1748,89 @@ fn a_lost_answer_in_the_middle_of_the_kept_messages_takes_each_once() {
     assert!(turn(&m).unwrap().held.is_empty());
     assert_eq!(bodies(&m.worker), ["first message", "one", "two", "three"]);
 }
+
+/// #538 review: during an unsettled drop, a target whose fresh `/status`
+/// read fails is not a reason to hand the turn back: nothing changes, and
+/// the next pass moves it once the read is good.
+#[test]
+fn a_failed_read_of_the_target_during_an_unsettled_drop_hands_nothing_back() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
+    set_turn(&m, |t| t.dropping = true);
+    // m2 was read 10 s ago (fresh enough to place on, old enough to read
+    // again before the move), and its next read fails.
+    let m2_url = m.hub.config.read().unwrap().workers[1].status_url.clone();
+    m.hub.config.write().unwrap().workers[1].status_url = format!("{}/status", lost_answers());
+    let ten_ago = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_secs(10))
+        .unwrap();
+    m.hub
+        .hub_view
+        .note("m2", Ok(&report(0.1, None, json!([]), json!({}))), ten_ago);
+    seen(&m, "m1", busy_queued());
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.dropping && !t.stay && t.worker == "m1", "{t:?}");
+    assert!(bodies(&m.worker).is_empty(), "not handed back");
+    // m2 reads fine again: the turn moves there.
+    m.hub.config.write().unwrap().workers[1].status_url = m2_url;
+    seen(&m, "m1", busy_queued());
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.worker == "m2" && !t.dropping, "{t:?}");
+    assert_eq!(bodies(&m2.shared), ["first message"]);
+}
+
+/// #538 review: during an unsettled drop, a target that turns out to have
+/// a live turn of the chat is skipped for the next one, not a hand-back.
+#[test]
+fn a_live_turn_on_the_target_during_an_unsettled_drop_tries_the_next_worker() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    let m3 = remote(&m, "m3", "third", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    seen(&m, "m3", report(3.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
+    set_turn(&m, |t| t.dropping = true);
+    seen(&m, "m1", busy_queued());
+    // The lightest, m2, shows a live turn of the chat; m3 is free.
+    seen(
+        &m,
+        "m2",
+        report(
+            0.1,
+            None,
+            json!([{"key": "tg42", "status": "queued"}]),
+            json!({}),
+        ),
+    );
+    seen(&m, "m3", report(0.2, None, json!([]), json!({})));
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.worker == "m3" && !t.dropping, "{t:?}");
+    assert_eq!(bodies(&m3.shared), ["first message"]);
+    assert!(bodies(&m2.shared).is_empty() && bodies(&m.worker).is_empty());
+}
+
+/// #538 review: a new message while messages kept earlier still wait for
+/// the turn's worker goes behind them, in order.
+#[test]
+fn a_new_message_waits_behind_the_kept_ones() {
+    let m = mesh_with(ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    set_turn(&m, |t| t.held = vec!["kept".into()]);
+    send_all(&m, say(&m.hub, &tg_msg("new one")));
+    assert_eq!(bodies(&m.worker), ["first message", "kept", "new one"]);
+    assert!(turn(&m).unwrap().held.is_empty());
+}

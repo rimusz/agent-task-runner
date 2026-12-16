@@ -220,6 +220,11 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
     let prefix = "telegram_interim:";
     let mut n = 0;
     for (rest, raw) in shared.db.meta_with_prefix(prefix).unwrap_or_default() {
+        // A record an answer already ended: nothing to keep.
+        if raw.is_empty() {
+            let _ = shared.db.meta_delete(&format!("{prefix}{rest}"));
+            continue;
+        }
         let mut it = raw.splitn(3, ':');
         let (Some(Ok(id)), Some(Ok(t))) = (
             it.next().map(str::parse::<i64>),
@@ -271,7 +276,7 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
                 "hub: a \"thinking\" message with no answer could not be changed for a day; let go"
             );
         }
-        let _ = shared.db.meta_set(&format!("{prefix}{rest}"), "");
+        let _ = shared.db.meta_delete(&format!("{prefix}{rest}"));
         disarm_typing(chat);
         if told {
             tracing::warn!(

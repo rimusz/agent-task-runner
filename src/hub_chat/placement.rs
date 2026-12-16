@@ -687,7 +687,9 @@ pub fn answer_ends_interim(
 /// hub keeps `text` with the turn (sent with it where it goes) and answers
 /// `true`; nothing is sent for it now.
 pub fn settle_before_routing(shared: &Shared, chat: i64, thread: Option<i64>, text: &str) -> bool {
-    let Some(mut turn) = tended(&shared.db, chat, thread).filter(|t| t.dropping) else {
+    let Some(mut turn) =
+        tended(&shared.db, chat, thread).filter(|t| t.dropping || !t.held.is_empty())
+    else {
         return false;
     };
     let cfg = shared.config.read().unwrap().clone();
@@ -699,11 +701,28 @@ pub fn settle_before_routing(shared: &Shared, chat: i64, thread: Option<i64>, te
     else {
         return false;
     };
-    let why = format!("queued {}s", unix_now() - turn.at);
-    move_turn(shared, &cfg, &w, &mut turn, &why);
-    let kept = turn.dropping;
+    if turn.dropping {
+        let why = format!("queued {}s", unix_now() - turn.at);
+        move_turn(shared, &cfg, &w, &mut turn, &why);
+    }
+    // Messages kept earlier that have not reached the turn's worker yet go
+    // first: the new one waits behind them, so the chat keeps its order.
+    if !turn.dropping && !turn.held.is_empty() {
+        let like = Request {
+            kind: Kind::Chat,
+            chat,
+            text: String::new(),
+            key: turn.key(),
+            message_id: None,
+            slack: None,
+            thread,
+            id: String::new(),
+        };
+        send_held(shared, &w, &mut turn, &like);
+    }
+    let kept = turn.dropping || !turn.held.is_empty();
     if kept {
-        tracing::info!(worker = %w.name, task = %turn.key(), "hub: a drop of the assistant turn is not settled; the new message waits with the turn");
+        tracing::info!(worker = %w.name, task = %turn.key(), "hub: the assistant turn is not settled (a drop, or messages kept on the hub); the new message waits with the turn");
         turn.hold(text);
         turn.texts.push(text.to_string());
         turn.text = text.to_string();
@@ -1129,30 +1148,32 @@ fn move_turn(
             .filter(|v| live_row(v, &key))
             .map(|v| v.worker.name.clone()),
     );
-    let placed = place(
-        &views,
-        &cfg.hub.assistant_hosts,
-        None,
-        &skip,
-        cfg.hub.placement_max_load,
-    );
-    // A drop that may have gone through is settled even with no idle
-    // worker: then a busy one, else the old worker again.
-    let mut target = match placed {
-        Some(p) if p.busy.is_none() || turn.dropping => p.worker,
-        _ if turn.dropping => old.clone(),
-        _ => return false,
-    };
-    // Its row there as read just now, not up to a minute ago.
-    if target.name != old.name
-        && fresh_view_within(shared, &target, READ_EVERY_SECS, super::PLACE_TIMEOUT)
-            .is_none_or(|v| !v.error.is_empty() || live_row(&v, &key))
-    {
-        if !turn.dropping {
-            return false;
+    let target = loop {
+        let placed = place(
+            &views,
+            &cfg.hub.assistant_hosts,
+            None,
+            &skip,
+            cfg.hub.placement_max_load,
+        );
+        // A drop that may have gone through is settled even with no idle
+        // worker: then a busy one, else (no other worker up) the old
+        // worker again.
+        let cand = match placed {
+            Some(p) if p.busy.is_none() || turn.dropping => p.worker,
+            _ if turn.dropping => break old.clone(),
+            _ => return false,
+        };
+        // Its row there as read just now, not up to a minute ago. A read
+        // that failed changes nothing: tried again on the next pass (a
+        // drop not settled stays to be settled, never handed back for it).
+        // A live row there: another worker.
+        match fresh_view_within(shared, &cand, READ_EVERY_SECS, super::PLACE_TIMEOUT) {
+            Some(v) if v.error.is_empty() && !live_row(&v, &key) => break cand,
+            Some(v) if v.error.is_empty() => skip.push(cand.name.clone()),
+            _ => return false,
         }
-        target = old.clone();
-    }
+    };
     // A retry after a lost answer asks for the messages that drop already
     // took, by its mark ([`release_queued`]); a new drop has a new mark.
     if !turn.dropping {
