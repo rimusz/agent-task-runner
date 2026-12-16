@@ -1410,6 +1410,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         &provider,
         &result,
         resume_delta,
+        session.as_deref().is_some_and(|s| !s.is_empty()),
     )?;
 
     let stored_usage = recorded_usage.as_ref().map(|(u, _)| u.clone());
@@ -2679,19 +2680,23 @@ pub(super) fn record_run_usage(
     provider: &Provider,
     result: &runner::RunResult,
     is_resume: bool,
+    sent_session: bool,
 ) -> Result<Option<(crate::providers::UsageNumbers, Option<serde_json::Value>)>> {
     let (u, raw_val, raw) = if provider.kind == "agy" {
         // agy (#524): the last raw is the stream-json `result`, whose usage
         // is the whole conversation's running total. This run's tokens are
         // the finished steps the runner added up into `result.usage`; with
-        // no step, the total only when the conversation is this run.
+        // no step, the total only when the conversation is this run. Whether
+        // it is goes by `sent_session` (`--conversation` was passed), not
+        // `is_resume`: a run back on agy after a failover continues its stored
+        // conversation with `is_resume` false (#533).
         let Some((u, record)) =
-            crate::providers::agy_run_usage(&result.usage, &result.usage_raw, is_resume)
+            crate::providers::agy_run_usage(&result.usage, &result.usage_raw, sent_session)
         else {
             tracing::info!(
                 run_id,
                 provider = %provider.name,
-                "agy run has no step usage and a multi-turn conversation total; usage unknown"
+                "agy run has no step usage and its result total may hold earlier turns; usage unknown"
             );
             return Ok(None);
         };

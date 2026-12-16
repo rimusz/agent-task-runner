@@ -39,8 +39,8 @@ fn record_run_usage_last_event_wins_and_is_idempotent() {
         classified: None,
         stderr: String::new(),
     };
-    record_run_usage(&db, run, Some(1), &grok, &result, false).unwrap();
-    record_run_usage(&db, run, Some(1), &grok, &result, false).unwrap();
+    record_run_usage(&db, run, Some(1), &grok, &result, false, false).unwrap();
+    record_run_usage(&db, run, Some(1), &grok, &result, false, false).unwrap();
     let rows = db.list_usage_for_run(run).unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].input, 10);
@@ -80,7 +80,7 @@ fn record_run_usage_agy_stores_the_summed_steps_not_the_conversation_total() {
         classified: None,
         stderr: String::new(),
     };
-    let (u, raw) = record_run_usage(&db, run, Some(1), &agy, &result, true)
+    let (u, raw) = record_run_usage(&db, run, Some(1), &agy, &result, true, true)
         .unwrap()
         .unwrap();
     assert_eq!((u.input, u.output, u.cache_read), (2290, 22, 19895));
@@ -127,9 +127,11 @@ fn record_run_usage_agy_without_steps_uses_a_one_turn_total_or_records_nothing()
     let resumed = run_with(
         serde_json::json!({"status":"SUCCESS","num_turns":2,"usage":{"input_tokens":24242,"output_tokens":45,"cache_read_tokens":19895}}),
     );
-    assert!(record_run_usage(&db, run, Some(1), &agy, &resumed, true)
-        .unwrap()
-        .is_none());
+    assert!(
+        record_run_usage(&db, run, Some(1), &agy, &resumed, true, true)
+            .unwrap()
+            .is_none()
+    );
     assert!(db.list_usage_for_run(run).unwrap().is_empty());
     // No usage row: the scheduler then classifies the run with
     // `reports_cache = false`, i.e. `unknown`, out of every hit rate.
@@ -140,7 +142,7 @@ fn record_run_usage_agy_without_steps_uses_a_one_turn_total_or_records_nothing()
     let first = run_with(
         serde_json::json!({"status":"SUCCESS","num_turns":1,"usage":{"input_tokens":21952,"output_tokens":23,"cache_read_tokens":0}}),
     );
-    let (u, _) = record_run_usage(&db, run, Some(1), &agy, &first, false)
+    let (u, _) = record_run_usage(&db, run, Some(1), &agy, &first, false, false)
         .unwrap()
         .unwrap();
     assert_eq!((u.input, u.output, u.cache_read), (21952, 23, 0));
@@ -162,14 +164,83 @@ fn record_run_usage_agy_without_steps_uses_a_one_turn_total_or_records_nothing()
     };
     let run = db.start_run("acme-z", "agy", "m").unwrap();
     db.finish_run(run, "success", Some(0)).unwrap();
-    assert!(record_run_usage(&db, run, Some(1), &agy, &no_turns(), true)
-        .unwrap()
-        .is_none());
+    assert!(
+        record_run_usage(&db, run, Some(1), &agy, &no_turns(), true, true)
+            .unwrap()
+            .is_none()
+    );
     assert!(db.list_usage_for_run(run).unwrap().is_empty());
-    let (u, _) = record_run_usage(&db, run, Some(1), &agy, &no_turns(), false)
+    let (u, _) = record_run_usage(&db, run, Some(1), &agy, &no_turns(), false, false)
         .unwrap()
         .unwrap();
     assert_eq!((u.input, u.output, u.cache_read), (24242, 45, 19895));
+}
+
+/// Review note on #533: a run back on agy after a failover is not a resume
+/// (`resume_delta` false) yet still sends the stored `--conversation`, so a
+/// result total without `num_turns` holds the earlier turns. No usage row.
+#[test]
+fn record_run_usage_agy_back_after_failover_without_num_turns_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-f", "/repo", None).unwrap();
+    // agy's default: no session id flag, the conversation id comes back.
+    let mut agy = stub_provider("agy", "");
+    agy.resume_flag = "--conversation".into();
+    let first = db.start_run("acme-f", "agy", "m").unwrap();
+    db.set_provider_session("acme-f", Some("agy"), Some("conv-1"))
+        .unwrap();
+    db.finish_run(first, "stalled", None).unwrap();
+    // Failover: another provider ran and the task-level session was cleared.
+    let other = db.start_run("acme-f", "claude", "m").unwrap();
+    db.set_provider_session("acme-f", None, None).unwrap();
+    db.finish_run(other, "error", Some(1)).unwrap();
+
+    let run = db.start_run("acme-f", "agy", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    let (session, new_session) = ensure_session(&db, "acme-f", &agy).unwrap();
+    assert_eq!(session.as_deref(), Some("conv-1"), "agy's session is kept");
+    assert!(!new_session);
+    let switching = db
+        .list_runs(Some("acme-f"))
+        .unwrap()
+        .into_iter()
+        .rfind(|r| r.id != run)
+        .is_some_and(|r| r.provider != agy.name);
+    assert!(switching, "so the scheduler's resume_delta is false");
+    let spec = crate::providers::build_command(
+        &agy,
+        std::path::Path::new("/tmp"),
+        std::path::Path::new("/tmp/prompt.md"),
+        "hi",
+        session.as_deref(),
+        new_session,
+    )
+    .unwrap();
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--conversation", "conv-1"]));
+
+    let result = runner::RunResult {
+        outcome: "success".into(),
+        exit_code: Some(0),
+        session_id: Some("conv-1".into()),
+        usage: crate::providers::UsageNumbers::default(),
+        usage_raw: vec![
+            serde_json::json!({"status":"SUCCESS","usage":{"input_tokens":24242,"output_tokens":45,"cache_read_tokens":19895}}),
+        ],
+        snippet: String::new(),
+        classified: None,
+        stderr: String::new(),
+    };
+    let sent = session.as_deref().is_some_and(|s| !s.is_empty());
+    assert!(
+        record_run_usage(&db, run, Some(1), &agy, &result, false, sent)
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.list_usage_for_run(run).unwrap().is_empty());
 }
 
 #[test]
@@ -198,7 +269,7 @@ fn record_run_usage_plan_when_subscription_has_no_cost() {
         classified: None,
         stderr: String::new(),
     };
-    record_run_usage(&db, run, Some(1), &cursor, &result, false).unwrap();
+    record_run_usage(&db, run, Some(1), &cursor, &result, false, false).unwrap();
     let rows = db.list_usage_for_run(run).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].cost_kind.as_deref(), Some("plan"));

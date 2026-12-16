@@ -221,7 +221,8 @@ fn is_agy_step(v: &Value) -> bool {
 ///   its first finished step, or `--output-format json`): its usage is the
 ///   conversation's running total, which is this run only when the
 ///   conversation has one turn: `num_turns` 1, or, when the field is
-///   missing, a run that started a new conversation (`is_resume` false).
+///   missing, a run that started a new conversation (`sent_session` false:
+///   no `--conversation` id was passed).
 /// - Otherwise `None`: the run's tokens are not known. It gets no usage row,
 ///   so it is `unknown` for the cache classifier and left out of hit rates
 ///   instead of counting as a measured run with zero tokens.
@@ -232,7 +233,7 @@ fn is_agy_step(v: &Value) -> bool {
 pub fn agy_run_usage(
     summed: &UsageNumbers,
     usage_raw: &[Value],
-    is_resume: bool,
+    sent_session: bool,
 ) -> Option<(UsageNumbers, Value)> {
     let steps = usage_raw.iter().any(is_agy_step);
     let terminal = usage_raw
@@ -259,7 +260,7 @@ pub fn agy_run_usage(
     let terminal = terminal?;
     let one_turn = match terminal.get("num_turns").and_then(|v| v.as_u64()) {
         Some(turns) => turns <= 1,
-        None => !is_resume,
+        None => !sent_session,
     };
     if !one_turn {
         return None;

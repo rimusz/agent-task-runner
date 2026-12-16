@@ -471,7 +471,7 @@ fn agy_run_from(text: &str) -> Option<(UsageNumbers, Value)> {
     agy_run_from_resume(text, false)
 }
 
-fn agy_run_from_resume(text: &str, is_resume: bool) -> Option<(UsageNumbers, Value)> {
+fn agy_run_from_resume(text: &str, sent_session: bool) -> Option<(UsageNumbers, Value)> {
     let mut summed = UsageNumbers::default();
     let mut raws = Vec::new();
     for ev in parse_blob("agy", text) {
@@ -480,7 +480,7 @@ fn agy_run_from_resume(text: &str, is_resume: bool) -> Option<(UsageNumbers, Val
             raws.push(raw);
         }
     }
-    agy_run_usage(&summed, &raws, is_resume)
+    agy_run_usage(&summed, &raws, sent_session)
 }
 
 #[test]
@@ -514,14 +514,15 @@ fn agy_run_usage_steps_first_then_a_one_turn_total_else_unknown() {
     let resumed_json = AGY_FIRST_JSON.replace("\"num_turns\":1", "\"num_turns\":3");
     assert!(agy_run_from(&resumed_json).is_none());
     // No `num_turns` (#533): the total is this run only on a new
-    // conversation; a resumed run without the field is unknown, never the
+    // conversation (no `--conversation` sent); a continued one without the
+    // field is unknown, never the
     // conversation's total stored as one run.
     let no_turns = no_steps.replace("\"num_turns\":2,", "");
     assert!(!no_turns.contains("num_turns"));
     assert!(agy_run_from_resume(&no_turns, true).is_none());
     let (u, _) = agy_run_from_resume(&no_turns, false).unwrap();
     assert_eq!((u.input, u.output, u.cache_read), (24242, 45, 19895));
-    // `num_turns` wins over the resume flag when present.
+    // `num_turns` wins over the sent-session flag when present.
     assert!(agy_run_from_resume(&no_steps, false).is_none());
     assert!(agy_run_from_resume(&one_turn, true).is_some());
     // Steps are summed whatever the flag says.
