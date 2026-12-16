@@ -1828,3 +1828,34 @@ fn a_hub_that_cannot_send_refuses_and_the_worker_sends_it() {
     assert!(got.contains("ask\napp-bot\n"), "{got}");
     assert!(got.contains("owner=app-bot"), "{got}");
 }
+
+/// #513: a `fail` report of a failed task says what it said and how its last
+/// run ended (the hub's watch reads the cause from them), and the heartbeat
+/// says whether the worker runs watch itself. Workers need no watch config.
+#[test]
+fn a_fail_report_carries_the_error_and_the_heartbeat_says_whether_watch_runs_here() {
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    s.db.upsert_task("app-repo-8", "app-repo", None).unwrap();
+    let first = rep.step(&s, &cfg, &tgt).unwrap();
+    assert!(!first.heartbeat.watch, "no watch config here");
+    rep.settle(&s, 0, &Ok(Value::Null));
+    let run = s.db.start_run("app-repo-8", "claude", "m").unwrap();
+    s.db.finish_run(run, "unavailable", Some(1)).unwrap();
+    let long = format!("{}curl: (6) Could not resolve host", "x".repeat(400));
+    s.db.set_task_result("app-repo-8", &long, "", None).unwrap();
+    s.db.set_status("app-repo-8", "failed").unwrap();
+    let r = rep.step(&s, &cfg, &tgt).unwrap();
+    let e = r.events.iter().find(|e| e.kind == "fail").unwrap();
+    assert_eq!(e.outcome, "unavailable");
+    assert!(e.error.ends_with("Could not resolve host"), "{}", e.error);
+    assert!(e.error.len() <= MAX_ERROR_BYTES);
+    // Additive on the wire: absent when empty, so an older hub sees nothing new.
+    let wire = serde_json::to_value(&r).unwrap();
+    assert!(wire["heartbeat"].get("watch").is_none(), "{wire}");
+    let start = serde_json::to_value(TaskEvent::default()).unwrap();
+    assert!(start.get("error").is_none() && start.get("outcome").is_none());
+}

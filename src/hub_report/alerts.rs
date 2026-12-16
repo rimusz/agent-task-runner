@@ -52,6 +52,13 @@ pub struct ChatAlert {
     /// data so a tap comes back to this worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markup: Option<Value>,
+    /// #513: on a watch card of this worker, the incident it is about
+    /// (`<task>|<kind>`, kind as `watch::Kind::tag`). A hub that runs watch
+    /// itself sends one message per incident: a card for one it already
+    /// told is not sent again, and one it takes keeps the hub's watch quiet
+    /// for that incident. An older hub ignores it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub incident: String,
 }
 
 /// Longest card text a report carries. Cards are 3 to 6 short lines.
@@ -215,7 +222,7 @@ pub fn leave_reply_to_hub(
     if task.shadow || text.trim().is_empty() || !hub_sends_replies(cfg, &shared.db, to) {
         return false;
     }
-    hold_reply(shared, &task.key, to, text, markup)
+    hold_reply(shared, &task.key, to, text, markup, "")
 }
 
 /// Leave a message of the assistant, watch, items or automations for `to`
@@ -234,13 +241,45 @@ pub fn leave_chat_to_hub(
     text: &str,
     markup: Option<&Value>,
 ) -> bool {
+    leave_watch_to_hub_keyed(shared, cfg, key, to, text, markup, "")
+}
+
+/// A watch card for `to`, left to the hub's bot like [`leave_chat_to_hub`]
+/// (no session), with the `<task>|<kind>` of its incident (#513).
+pub fn leave_watch_to_hub(
+    shared: &Shared,
+    cfg: &Config,
+    to: &str,
+    text: &str,
+    markup: Option<&Value>,
+    incident: &str,
+) -> bool {
+    leave_watch_to_hub_keyed(shared, cfg, "", to, text, markup, incident)
+}
+
+fn leave_watch_to_hub_keyed(
+    shared: &Shared,
+    cfg: &Config,
+    key: &str,
+    to: &str,
+    text: &str,
+    markup: Option<&Value>,
+    incident: &str,
+) -> bool {
     if text.trim().is_empty() || !hub_sends_replies(cfg, &shared.db, to) {
         return false;
     }
-    hold_reply(shared, key, to, text, markup)
+    hold_reply(shared, key, to, text, markup, incident)
 }
 
-fn hold_reply(shared: &Shared, key: &str, to: &str, text: &str, markup: Option<&Value>) -> bool {
+fn hold_reply(
+    shared: &Shared,
+    key: &str,
+    to: &str,
+    text: &str,
+    markup: Option<&Value>,
+    incident: &str,
+) -> bool {
     let markup = markup
         .filter(|m| serde_json::to_string(m).is_ok_and(|t| t.len() <= MAX_MARKUP_BYTES))
         .cloned();
@@ -255,6 +294,7 @@ fn hold_reply(shared: &Shared, key: &str, to: &str, text: &str, markup: Option<&
         text: crate::util::truncate_utf8(text, MAX_REPLY_BYTES).to_string(),
         reply_to: to.to_string(),
         markup,
+        incident: clip(incident),
         ..ChatAlert::default()
     };
     let held = HeldAlert { at, alert };
@@ -517,11 +557,26 @@ pub(super) fn take_alerts(
                         task_buttons_only(m, &clean(&a.task))
                     }
                 }),
+            incident: clean(&a.incident),
         };
         db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
         stored.push(answer);
     }
     Ok((stored, refused))
+}
+
+/// Put a worker's card back on the way to the hub's chat (#513): the hub's
+/// watch took it in place of an incident, then did not tell that incident
+/// (watch went off, or the worker runs watch itself now). It goes through
+/// [`take_alerts`] as if it had just come, so it is checked and sent once.
+pub fn requeue_worker_card(shared: &Shared, cfg: &Config, worker: &str, card: &ChatAlert) {
+    let Ok(w) = crate::hub_config::find_worker(&cfg.workers, worker) else {
+        return;
+    };
+    let takes = hub_takes_alerts(shared, cfg);
+    if let Err(e) = take_alerts(takes, cfg, &shared.db, w, std::slice::from_ref(card), false) {
+        tracing::warn!(worker = %worker, "hub: a worker card the watch held was not put back: {e:#}");
+    }
 }
 
 /// The buttons of a reply's `markup` a report may carry (#447 part 2): the

@@ -937,6 +937,51 @@ pub fn worker_base(status_url: &str) -> String {
     }
 }
 
+/// Hub side: one task command (`/retry <key>`) for worker `w` that no chat
+/// message asked for: the hub's watch acting on its own (#513). It goes as
+/// from the watch chat `to`, with the same key and checks as a typed one;
+/// the worker's answer is not shown (the watch card says what was done).
+/// `Err`: why it was not done.
+pub fn command(
+    shared: &Shared,
+    w: &WorkerEntry,
+    to: &crate::telegram::watch::Target,
+    text: &str,
+) -> std::result::Result<(), String> {
+    let (chat, slack) = match to {
+        crate::telegram::watch::Target::Telegram(c) => (*c, None),
+        crate::telegram::watch::Target::Slack { channel, thread } => {
+            let cfg = shared.config.read().unwrap();
+            let user = cfg
+                .telegram
+                .agent
+                .owners
+                .iter()
+                .find(|o| !o.slack.is_empty())
+                .map(|o| o.slack.clone())
+                .unwrap_or_default();
+            (
+                crate::slack::slack_chat_id(channel),
+                Some(SlackFrom {
+                    channel: channel.clone(),
+                    thread: thread.clone(),
+                    user,
+                }),
+            )
+        }
+    };
+    let req = Request {
+        kind: Kind::Message,
+        chat,
+        text: text.to_string(),
+        key: String::new(),
+        message_id: None,
+        slack,
+        thread: None,
+    };
+    send(shared, w, &req).map(|_| ())
+}
+
 /// Hub side: POST `req` to `w` and turn its answer into the hub bot's
 /// messages. Every failure says so, and whether anything changed.
 pub fn forward(shared: &Shared, w: &WorkerEntry, req: Request) -> Vec<Outgoing> {

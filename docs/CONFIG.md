@@ -971,6 +971,28 @@ cannot set off another. While watch is on its message replaces atr's own
 Telegram/Slack alert for the same event (Tincan pings are unchanged). Watch
 never changes host config, services, or repos atr does not have.
 
+**On a hub (#513).** Watch reads the tasks of the process that runs it, and a
+hub-only service has none: the tasks live on the workers. With
+`[telegram.watch] enabled = true` in `hub.toml` (and the hub's chat bot on) the
+hub watches the workers' tasks from what they already report, and the workers
+need no watch config: a worker's `fail` report of a `failed` or
+`needs_attention` task (it carries the last run's outcome and the end of the
+error) and its alert cards for `failed`, `needs_attention` and a limit
+fallback (the incident takes the card's place); a worker task `running` or
+`queued` past `stuck_after` (from the worker's `/status` rows, else from the
+time of its `start` / `queue` report); a worker task's pull request (`pr_url`
+in `/status`) that is ready to merge. Incidents are keyed `<worker>/<task>`,
+told once, held during `quiet_hours`, and plain cards (the hub runs no
+assistant turn). Their Retry / Switch provider / Cancel / Show log buttons go
+to the worker that ran the task. `retry_flake` sends `/retry <task>` to that
+worker over `POST /worker/chat` (the key of chat `/retry`, `[hub]
+command_token_file`), once per task, and only for a failure from a report that
+carried the hub's key (`[hub_report] command_token_file` on the worker); a
+second flake of the same task is reported, not retried. A worker that runs
+watch itself says so in its heartbeat and the hub leaves its incidents to it,
+so one incident is told once. With watch off on the hub nothing changes. See
+[HUB.md](HUB.md#watch-on-worker-tasks).
+
 The assistant's items (`[telegram.items]`, #402). Off by default: with
 `enabled = false` atr never creates, reads or writes the items tables.
 

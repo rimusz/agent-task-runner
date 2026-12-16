@@ -380,7 +380,7 @@ The worker looks at its own task table every 2 seconds and sends one `POST <hub_
 | `start` | a task goes to `running` |
 | `finish` | a task ends `done`, or parks (`waiting`) after a run that did not fail |
 | `fail` | a task ends `failed`, `needs_attention` or `cancelled`, or parks after a failed, stalled, timed-out or interrupted run |
-| heartbeat | every `heartbeat_interval` when nothing else was sent. Every report carries it: running task keys, queued and held counts, intake paused, task-type slots, atr version. |
+| heartbeat | every `heartbeat_interval` when nothing else was sent. Every report carries it: running task keys, queued and held counts, intake paused, task-type slots, atr version, and `watch: true` when the worker runs `[telegram.watch]` itself ([watch on worker tasks](#watch-on-worker-tasks)). |
 
 A task gets one report per look, for the state it is in at that moment. An idle worker starts a new task inside the same 2 second look, so its first report is `start` and no `queue` is sent; on a busy worker the task waits and `queue` comes first. Whichever comes first is the ack for the lane: the hub reads `/status` and records the task.
 
@@ -642,6 +642,25 @@ Plain-code supervision on the hub (no LLM, no tokens, no chat turn):
 5. **Unresolved review threads.** Active (non-outdated) unresolved review threads are reported in the PR watch state, `atr hub cycles` and the hub dashboard, never auto-fixed.
 6. **Quiet ping.** When `[hub] pr_watch_quiet_after` is non-zero (default `120m`; `0` = off), any open, labelled PR — or open, labelled issue that still has an active hub label or open cycle and is not yet `passed` — with no commit, lane result, review, comment or label change for that duration sends ONE ping to the repo owner naming the repo, number, quiet duration and last known state. Deduped per quiet period; no "moving again" ping is sent when activity resumes.
 7. **Visibility.** `atr hub cycles` (and `--json`) and the hub dashboard (**Pull request watch**, read-only, plain words, hidden when off and empty) show each watched PR's last check result, tries used and next action. PR watch rows are observation state (not open hub cycles, so they do not block `atr service install`), and both `atr hub reset <repo>#<n>` and Telegram `/hub reset` also clear any stored PR watch record (including an in-flight fix lock) for that number.
+
+## Watch on worker tasks
+
+`[telegram.watch]` (#402, [CONFIG.md](CONFIG.md)) supervises the tasks of the process that runs it. On a hub-only service those are the workers' tasks, so with `[telegram.watch] enabled = true` in `hub.toml` and the hub's chat bot on (#513), the hub watches them from what the workers already send. Off by default; with it off nothing here runs and the reports are handled as before. Workers need no watch config and keep posting nothing to chat themselves.
+
+| Incident | From |
+|---|---|
+| failed, needs attention | a `fail` report of a `failed` / `needs_attention` task, and the worker's alert card for that event. The report of a `failed` task carries its last run's `outcome` and the end of its `error` (at most 200 bytes), which give the likely cause (code, infrastructure flake, quota). The card does not go out as well: the incident takes its place. |
+| limit | the worker's `fallback` alert card for a usage limit |
+| stuck | a task `running` or `queued` past `stuck_after`: a running task from its latest run's start in the worker's `/status` (`run_started_at`), else from the time of its `start` / `queue` report; a task that finished, or that `/status` shows moved on, raises nothing |
+| ready to merge | a worker task's `pr_url` in `/status` whose pull request is open with every check and commit status green, including `<review_status_prefix>/review-cli` (every `pr_check_interval`, one line per head) |
+
+Each incident is keyed `<worker>/<task>` and told once (at most one message per task per hour, as on a worker; a limit does not use that hour). During `quiet_hours` incidents wait and go out when they end, if `/status` does not show the task moved on. The hub runs no assistant turn for them: a plain card with the worker, repo, likely cause and the end of the error, and **Retry**, **Switch provider**, **Cancel** and **Show log** buttons kept for that worker, so a tap is sent to it as a tap on its own task card (Retry and Cancel still ask Confirm there).
+
+**The automatic retry.** With `auto_actions = ["retry_flake"]`, a failure that looks like an infrastructure flake is retried once per task: the hub sends `/retry <task>` to the worker that ran it over `POST /worker/chat`, the path and key of chat `/retry` (`[hub] command_token_file` on the hub, `[hub_report] command_token_file` on the worker). The card says it was retried. A second flake of the same task is not retried and is reported. Never for an issue-driven task (its hub lane retries it), a GitHub-sourced task, a proof/test lane or a worker whose intake is paused, and only for a failure from a report that carried the hub's key: `POST /hub/report` takes no token, so a forged report can put a card in the chat but never run a task again. A retry the worker refused or did not answer becomes the plain card with the reason.
+
+**One message per incident.** A worker that runs watch itself (on, with a chat to tell) says `watch: true` in its heartbeat; the hub then leaves that worker's incidents to it, and the worker's watch cards keep riding to the hub's bot (#447 part 3). Each worker watch card carries the incident it is about (`incident: "<task>|<kind>"`): a card for an incident the hub told within the hour is answered stored and not sent again, and one the worker told first keeps the hub quiet for it. Both fields are optional on the wire; an older hub ignores them and an older worker never sends them.
+
+State is in the hub's `meta` table (`hub_watch.*`: incidents waiting, report times, the hourly slots, the one-retry marks, the last announced head per pull request), pruned after 7 days. Turning watch off (`/watch off` or the config) with incidents waiting sends the worker cards they took as they came.
 
 ## Security
 
