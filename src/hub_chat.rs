@@ -320,7 +320,7 @@ impl View {
 /// How long a `/status` read inside a chat turn may take (#541). The hub's
 /// placement loop keeps the reads fresh ([`warm_views`]), so a turn seldom
 /// reads at all.
-const PLACE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const PLACE_TIMEOUT: Duration = Duration::from_secs(3);
 /// [`warm_views`] reads a worker again when its last read is this old:
 /// well inside [`FRESH_SECS`], so a chat turn finds it fresh.
 pub(crate) const WARM_SECS: i64 = 30;

@@ -841,7 +841,9 @@ pub(crate) fn hub_html_parts(body: &str, footer: &str) -> Vec<String> {
         .saturating_sub(HTML_MARK.len() + footer.len() + 1 + HUB_CUT_NOTE.len());
     fn fit(md: &str, budget: usize, room: usize, out: &mut Vec<String>) {
         let html = markdown_to_telegram_html(md);
-        if html.len() <= room || budget <= 128 {
+        // At 64 bytes of Markdown (the smallest split, long lines cut too)
+        // the HTML always fits.
+        if html.len() <= room || budget <= 64 {
             out.push(html);
             return;
         }

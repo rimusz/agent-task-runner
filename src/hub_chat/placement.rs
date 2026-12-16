@@ -103,6 +103,10 @@ const SEND_GRACE_SECS: i64 = 20;
 /// A turn whose row is over (not queued or running) while its message is
 /// still up is ended this long after.
 const IDLE_END_SECS: i64 = 90;
+/// A turn whose drop is not settled is tended (asked again) at most this
+/// long after its first message: its messages are taken on the old worker
+/// until the drop is settled.
+const KEEP_DROPPING_SECS: i64 = 24 * 3600;
 /// How often the hub looks at the turns it tends.
 const TEND_EVERY: Duration = Duration::from_secs(5);
 /// A turn's worker is read again when its last read is this old.
@@ -692,6 +696,16 @@ fn row_of(status: &Value, key: &str) -> Option<(String, Option<String>)> {
 /// The worker's `/status` as the hub read it, read again when older than
 /// `max_age` seconds. Blocking.
 fn fresh_view(shared: &Shared, w: &WorkerEntry, max_age: i64) -> Option<View> {
+    fresh_view_within(shared, w, max_age, Duration::from_secs(5))
+}
+
+/// [`fresh_view`] with the read's `timeout`.
+fn fresh_view_within(
+    shared: &Shared,
+    w: &WorkerEntry,
+    max_age: i64,
+    timeout: Duration,
+) -> Option<View> {
     let t = now();
     let tried = shared
         .hub_view
@@ -699,7 +713,7 @@ fn fresh_view(shared: &Shared, w: &WorkerEntry, max_age: i64) -> Option<View> {
         .get(&w.name)
         .and_then(|s| s.tried_at);
     if tried.is_none_or(|at| t.duration_since(at).as_secs() >= max_age) {
-        let _ = crate::hub::fetch_worker(shared, w, Duration::from_secs(5));
+        let _ = crate::hub::fetch_worker(shared, w, timeout);
     }
     let seen = shared.hub_view.snapshot();
     let snap = seen.get(&w.name)?;
@@ -747,7 +761,13 @@ pub fn tend_turns(shared: &Shared) {
 /// One turn; false when it needs no more tending.
 fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     let t = unix_now();
-    if t - turn.at.max(turn.posted) > KEEP_TURN_SECS {
+    // #538: a drop not settled is asked again for as long as it takes (its
+    // messages are taken on the old worker meanwhile), within a day.
+    if turn.dropping && t - turn.first > KEEP_DROPPING_SECS {
+        tracing::error!(worker = %turn.worker, task = %turn.key(), "hub: a drop of the assistant turn did not settle in a day; its messages stay taken on that worker");
+        return false;
+    }
+    if !turn.dropping && t - turn.at.max(turn.posted) > KEEP_TURN_SECS {
         if !turn.held.is_empty() {
             tracing::warn!(task = %turn.key(), "hub: a drop of the assistant turn never settled; {} message(s) kept with it are not sent", turn.held.len());
         }
@@ -768,6 +788,17 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     else {
         return false;
     };
+    // A drop whose answer was lost: ask that worker again (it gives the
+    // same messages, or says the turn ran there). Whatever its `/status`
+    // says: a dispatch tick may show the dropped turn `running` for a
+    // moment, which is not its run, and the ask does not need the read, so
+    // a slow or failed read never leaves the messages taken (#538).
+    if turn.dropping {
+        let why = format!("queued {}s", t - turn.at);
+        move_turn(shared, cfg, &w, turn, &why);
+        turn.save(&shared.db);
+        return true;
+    }
     // Read before the lock ([`tend_turns`]); a read that failed just now
     // keeps the last good one, which says nothing of now: wait for the
     // next one (#538).
@@ -784,16 +815,6 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
     }
     let agent = crate::telegram::configured_agent_name(shared);
     match row {
-        // A drop whose answer was lost: ask that worker again (it gives the
-        // same messages, or says the turn ran there). Before the rows: a
-        // dispatch tick may show the dropped turn `running` for a moment,
-        // which is not its run (#538).
-        _ if turn.dropping => {
-            let why = format!("queued {}s", t - turn.at);
-            move_turn(shared, cfg, &w, turn, &why);
-            turn.save(&shared.db);
-            true
-        }
         // The chat's earlier reply still runs: this turn waits behind it.
         Some((status, _)) if status == "running" && turn.behind && !own_run(turn, &view, &key) => {
             let text = state_text(&agent, &turn.worker, TurnState::Behind, turn.moved());
@@ -1019,7 +1040,7 @@ fn move_turn(
     };
     // Its row there as read just now, not up to a minute ago.
     if target.name != old.name
-        && fresh_view(shared, &target, READ_EVERY_SECS)
+        && fresh_view_within(shared, &target, READ_EVERY_SECS, super::PLACE_TIMEOUT)
             .is_none_or(|v| !v.error.is_empty() || live_row(&v, &key))
     {
         if !turn.dropping {

@@ -233,11 +233,16 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
         let Ok(chat) = rest.split(':').next().unwrap_or("").parse::<i64>() else {
             continue;
         };
+        // The record goes once the message says so; a failed edit is tried
+        // again on the next pass, for another hour at most.
+        let edited = bot_token(cfg).is_some_and(|token| {
+            client::edit_message(cfg, &token, chat, id, NO_ANSWER_TEXT, None, None)
+        });
+        if !edited && now - t <= 2 * NO_ANSWER_SECS {
+            continue;
+        }
         let _ = shared.db.meta_set(&format!("{prefix}{rest}"), "");
         disarm_typing(chat);
-        if let Some(token) = bot_token(cfg) {
-            client::edit_message(cfg, &token, chat, id, NO_ANSWER_TEXT, None, None);
-        }
         tracing::warn!(
             chat,
             "hub: no answer came for a chat turn within an hour; its \"thinking\" message says so"

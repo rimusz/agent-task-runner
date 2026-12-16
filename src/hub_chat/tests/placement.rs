@@ -1327,3 +1327,41 @@ fn status_reads_reuse_one_connection() {
     }
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// #538 review: an unsettled drop is asked again even when the worker's
+/// `/status` read failed, and past the usual 30 minutes: its messages are
+/// never left taken on the old worker.
+#[test]
+fn an_unsettled_drop_is_asked_again_when_the_status_read_fails() {
+    let m = mesh_with(ASSISTANT);
+    let m2 = remote(&m, "m2", "other", ASSISTANT);
+    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    seen(&m, "m1", report(0.5, None, json!([]), json!({})));
+    seen(&m, "m2", report(2.0, None, json!([]), json!({})));
+    send_all(&m, say(&m.hub, &tg_msg("first message")));
+    crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
+    set_turn(&m, |t| t.dropping = true);
+    // m1 stops answering for a while: the turn is kept past 30 minutes.
+    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
+    m.hub
+        .hub_view
+        .note("m1", Err("timed out"), jiff::Timestamp::now());
+    seen(&m, "m2", report(0.1, None, json!([]), json!({})));
+    age_turn(&m, 31 * 60);
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    assert!(
+        turn(&m).is_some_and(|t| t.dropping),
+        "kept while the drop is unsettled"
+    );
+    // m1 answers its route again, its `/status` read still failing: the
+    // drop is asked again and the turn moves whole.
+    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    m.hub
+        .hub_view
+        .note("m1", Err("timed out"), jiff::Timestamp::now());
+    crate::hub_chat::placement::tend_turns(&m.hub);
+    let t = turn(&m).unwrap();
+    assert!(t.worker == "m2" && !t.dropping, "{t:?}");
+    assert_eq!(bodies(&m2.shared), ["first message"]);
+}
