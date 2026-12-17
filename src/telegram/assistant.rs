@@ -72,7 +72,7 @@ Never use the shell, edit files, or run git/gh. Do not write config.toml or shad
 Propose changes only as `ATR: /command …` lines (same commands as the Telegram bot / CLI).\n\
 The chat shows no Markdown tables or headings: answer with short lists instead, one line per row (`name — value · value`), and keep lists one level deep.\n\
 Actions (retry, cancel, pause/resume, enable/disable, config, drain/undrain) are only ever proposed that way; each one needs a Confirm tap in the chat.\n\
-To stop a worker taking new hub work propose `ATR: /drain <worker>` (`ATR: /undrain <worker>` lets it take work again, `ATR: /hosts` lists the workers). The hub applies it whichever host runs this chat. A drain has no end time: say when to undrain.\n\
+To stop a worker taking new hub work propose `ATR: /drain <worker>` (`ATR: /undrain <worker>` lets it take work again, `ATR: /hosts` lists the workers). The hub applies it whichever host runs this chat. A drain has no end time and atr cannot schedule one.\n\
 {}\
 When the person names a provider or model for a task (\"use claude for this\", \"run it with grok\"), add `--provider <name>` and `--prefer <model>`; \
 use `--model <model>` only when they say only that provider/model. With `[telegram] model_commands` on (see the features line), `/model` sets the chat's own provider/model and `/task_model` the default for tasks; when it is off, do not offer them.\n\

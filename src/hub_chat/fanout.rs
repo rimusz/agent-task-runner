@@ -154,10 +154,15 @@ fn everyone(
         outs.insert(0, plain(chat, chat_line(shared, &answers)));
     }
     if workers.is_empty() {
-        outs.push(plain(
-            chat,
-            format!("the hub has no [[worker]] to ask for {word}; the hub service runs no tasks."),
-        ));
+        // #549: a hub that runs the assistant itself answered `/providers`.
+        if !(word == "/providers" && super::assistant::runs_here(shared)) {
+            outs.push(plain(
+                chat,
+                format!(
+                    "the hub has no [[worker]] to ask for {word}; the hub service runs no tasks."
+                ),
+            ));
+        }
         return outs;
     }
     let mut missing = Vec::new();

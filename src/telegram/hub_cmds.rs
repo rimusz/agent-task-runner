@@ -280,8 +280,10 @@ pub(super) fn drain_now(shared: &Shared, name: &str, drain: bool, cancel: bool) 
 }
 
 /// #549: the Confirm card for a `/drain <worker> [--cancel]` or `/undrain
-/// <worker>` the assistant proposed. `None`: `cmd` is neither (or has no
-/// worker name; the command's own usage line answers that).
+/// <worker>` the assistant proposed. Words after the name other than
+/// `--cancel` ("till tomorrow") are left out: a drain has no end time, and
+/// the card says so. `None`: `cmd` is neither (or has no worker name; the
+/// command's own usage line answers that).
 pub(super) fn propose_drain(chat: i64, cmd: &str) -> Option<Outgoing> {
     let mut parts = cmd.split_whitespace();
     let drain = match parts.next()? {
@@ -290,14 +292,7 @@ pub(super) fn propose_drain(chat: i64, cmd: &str) -> Option<Outgoing> {
         _ => return None,
     };
     let name = parts.next()?.to_string();
-    let mut cancel = false;
-    for p in parts {
-        if drain && p == "--cancel" {
-            cancel = true;
-        } else {
-            return None;
-        }
-    }
+    let cancel = drain && parts.any(|p| p == "--cancel");
     let prompt = if !drain {
         format!("Let {name} take lanes again?")
     } else if cancel {

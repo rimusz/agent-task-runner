@@ -1147,6 +1147,18 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
         ));
     }
     let url = format!("{base}{ROUTE}");
+    // #549: a chat message carries an id, so a worker that already took it
+    // takes the retry below as a repeat (#538) and queues nothing twice.
+    let with_id;
+    let req = if req.kind == Kind::Chat && req.id.is_empty() {
+        with_id = Request {
+            id: new_chat_id(),
+            ..req.clone()
+        };
+        &with_id
+    } else {
+        req
+    };
     // #549: a chat turn whose connection was reset (a kept connection the
     // worker closed, a network blip) is tried once more on a new one. A task
     // command or a tap is not: a reset after the worker read it could run
@@ -1212,6 +1224,18 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
             _ => format!("no answer from worker {name} at {base} ({t}); it may or may not have done it.{check}"),
         }),
     }
+}
+
+/// #549: a new [`Request::id`] for a chat message the hub forwards: unique
+/// per hub process and time.
+fn new_chat_id() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("chat-{ms}-{}-{n}", std::process::id())
 }
 
 /// #549: a transport error from a connection the other side reset or

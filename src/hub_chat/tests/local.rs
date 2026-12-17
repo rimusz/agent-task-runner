@@ -174,6 +174,12 @@ fn providers_on_a_local_hub_says_the_hubs_own_chat_order() {
         hub_at.is_some() && m1_at.is_some() && hub_at < m1_at,
         "{outs:#?}"
     );
+    // No worker to ask: the hub's own answer, with no "no [[worker]]" line.
+    m.hub.config.write().unwrap().workers[0].enabled = false;
+    let outs = say(&m.hub, &tg_msg("/providers"));
+    assert_eq!(outs[0].text, "Chat (hub service): claude", "{outs:#?}");
+    assert!(!texts(&outs).contains("has no [[worker]]"), "{outs:#?}");
+    m.hub.config.write().unwrap().workers[0].enabled = true;
     // Forwarded again: the order of the worker that runs it.
     m.hub.config.write().unwrap().hub.assistant_worker = "m1".into();
     let outs = say(&m.hub, &tg_msg("/providers"));
@@ -332,4 +338,105 @@ fn a_reset_on_the_retry_too_is_reported_and_not_tried_a_third_time() {
     let req = request(Kind::Message, 42, "/code app fix it");
     assert!(send(&m.hub, &w, &req).is_err());
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+/// Read one HTTP request from `c`: its head and body.
+fn read_request(c: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+    use std::io::Read;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(k) = c.read(&mut buf) {
+        if k == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..k]);
+        let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&got[..at]).to_string();
+        let len = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        if got.len() >= at + 4 + len {
+            return (head, got[at + 4..at + 4 + len].to_vec());
+        }
+    }
+    (String::from_utf8_lossy(&got).to_string(), Vec::new())
+}
+
+/// A worker in front of the real `worker`: every request is applied there
+/// (its own `receive`), then the first connection is reset before the
+/// answer goes back. The ids the requests carried.
+fn applying_then_resetting(worker: Arc<Shared>) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::Write;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let seen = ids.clone();
+    std::thread::spawn(move || {
+        for (n, conn) in l.incoming().enumerate() {
+            let Ok(mut c) = conn else { return };
+            let (head, body) = read_request(&mut c);
+            let auth = head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("authorization")
+                    .then(|| v.trim().to_string())
+            });
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            seen.lock()
+                .unwrap()
+                .push(req["id"].as_str().unwrap_or("").to_string());
+            let reply = receive(&worker, auth.as_deref(), &body);
+            if n == 0 {
+                use std::os::fd::AsRawFd;
+                let lg = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
+                unsafe {
+                    libc::setsockopt(
+                        c.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_LINGER,
+                        &lg as *const libc::linger as *const libc::c_void,
+                        std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                    );
+                }
+                drop(c);
+                continue;
+            }
+            let body = reply.body.to_string();
+            let _ = write!(
+                c,
+                "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                reply.code,
+                body.len()
+            );
+        }
+    });
+    (format!("http://{addr}"), ids)
+}
+
+/// #549 review: the worker queued the turn, then the connection was reset:
+/// the retry carries the same id and the worker takes it as a repeat, so
+/// the chat has one turn with one message.
+#[test]
+fn a_retry_after_the_worker_took_the_turn_queues_nothing_twice() {
+    let m = mesh_with(ASSISTANT);
+    let (url, ids) = applying_then_resetting(m.worker.clone());
+    let mut w = m.hub.config.read().unwrap().workers[0].clone();
+    w.status_url = format!("{url}/status");
+    let req = request(Kind::Chat, 42, "hello once");
+    send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
+    let ids = ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2, "sent once more after the reset: {ids:?}");
+    assert!(!ids[0].is_empty() && ids[0] == ids[1], "{ids:?}");
+    let msgs = m.worker.db.pending_messages("tg42").unwrap();
+    assert_eq!(msgs.len(), 1, "one message, taken once: {msgs:?}");
 }

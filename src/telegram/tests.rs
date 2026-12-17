@@ -5185,7 +5185,13 @@ status_url = "https://m1.example.ts.net/status"
         "{outs:?}"
     );
     assert!(shared.db.get_task("tg42").unwrap().is_some(), "a turn here");
-    let outs = assistant_answer(&shared, "tg42", "Draining it.\nATR: /drain macbook");
+    // Extra words after the name ("till tomorrow") still drain that worker;
+    // the card says there is no end time.
+    let outs = assistant_answer(
+        &shared,
+        "tg42",
+        "Draining it.\nATR: /drain macbook till tomorrow",
+    );
     let card = outs
         .iter()
         .find(|o| o.text.contains("Drain macbook?"))

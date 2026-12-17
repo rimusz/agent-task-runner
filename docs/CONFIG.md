@@ -2676,8 +2676,9 @@ that order and warns when `[telegram.assistant]` is off or a listed provider
 is not an enabled `[[provider]]` in `hub.toml`. `assistant_hosts` is ignored
 in this mode. A `[[worker]]` named `local` or `hub` keeps the older meaning
 (the setting names that worker). A forwarded chat turn (`POST /worker/chat`)
-is sent once more when the connection is reset; a task command or a tap is
-not, so it never runs twice.
+is sent once more when the connection is reset, with the same message id, so
+a worker that already took it does not queue it twice; a task command or a
+tap is not sent again.
 
 `assistant_hosts` (#525) places every chat turn by load instead of keeping
 one worker. The hub tries the entries in order and takes the first worker
