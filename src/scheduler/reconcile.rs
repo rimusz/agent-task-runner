@@ -287,7 +287,9 @@ pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
             Err(e) => tracing::warn!("reconcile: {e:#}"),
         }
         let cfg = crate::util::read_or_recover(&shared.config).clone();
-        crate::runnerlock::maintain(&cfg, &shared.db);
+        // The hub service (#549: it may run its own assistant's turns) never
+        // judges a runner lock (#231).
+        crate::runnerlock::maintain_for(&shared, &cfg);
     }
 }
 

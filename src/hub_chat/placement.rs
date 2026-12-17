@@ -1437,8 +1437,11 @@ fn move_turn(
 pub async fn tend_loop(shared: std::sync::Arc<Shared>) {
     loop {
         tokio::time::sleep(TEND_EVERY).await;
-        let on =
-            routes_here(&shared) && !shared.config.read().unwrap().hub.assistant_hosts.is_empty();
+        // #549: a hub that runs the assistant itself places no turn.
+        let on = routes_here(&shared) && {
+            let cfg = shared.config.read().unwrap();
+            !cfg.hub.assistant_hosts.is_empty() && !super::assistant::local_mode(&cfg)
+        };
         if !on {
             continue;
         }

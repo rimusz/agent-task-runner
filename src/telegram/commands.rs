@@ -225,17 +225,24 @@ fn dispatch_message(
     let assistant_on = cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
     // #447: a bot in the hub service hands task commands, and replies to a
     // worker's task message, to the worker that runs them.
+    let mut turn_here = false;
     if crate::hub_chat::routes_here(shared) {
         if let Some(outs) = route_to_worker(shared, chat, text, reply_to_message_id) {
             return outs;
         }
         // #447 part 3: chat with the assistant and its commands go to the
-        // worker that runs the assistant.
+        // worker that runs the assistant, unless the hub runs it (#549).
         if goes_to_assistant(shared, text) {
-            return crate::hub_chat::assistant::route(shared, chat, text);
+            if !crate::hub_chat::assistant::answers_here(shared, text) {
+                return crate::hub_chat::assistant::route(shared, chat, text);
+            }
+            turn_here = true;
         }
     }
-    if !shared.role().runs_tasks() && needs_task_runner(text, plain_drain(shared, text).is_some()) {
+    if !turn_here
+        && !shared.role().runs_tasks()
+        && needs_task_runner(text, plain_drain(shared, text).is_some())
+    {
         return vec![plain_outgoing(chat, HUB_RUNS_NO_TASKS)];
     }
     if let Some(mid) = reply_to_message_id {
@@ -295,7 +302,7 @@ pub(super) fn goes_to_assistant(shared: &Shared, text: &str) -> bool {
 
 /// Hub side (#447): a task command or a reply to a worker's task message,
 /// handed to that worker. `None`: this process answers it itself.
-fn route_to_worker(
+pub(super) fn route_to_worker(
     shared: &Shared,
     chat: i64,
     text: &str,

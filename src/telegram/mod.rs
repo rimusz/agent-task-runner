@@ -79,6 +79,11 @@ pub(crate) fn send_outgoing_for_test(shared: &Shared, o: Outgoing) {
     let cfg = shared.config.read().unwrap().telegram.clone();
     send_outgoing(shared, &cfg, o);
 }
+/// The Confirm owner check for a Telegram chat (#549 tests).
+#[cfg(test)]
+pub(crate) fn owner_refusal_for_test(cfg: &crate::config::Config, chat: i64) -> Option<String> {
+    commands::owner_refusal(cfg, chat)
+}
 pub(crate) use chat_md::flatten_for_chat;
 use commands::{
     assistant_off_outgoing, bind_task_message, handle_add, handle_command, help_outgoing,
@@ -1109,12 +1114,16 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
             .split_once(char::is_whitespace)
             .map_or("", |(_, r)| r.trim());
         // #494: the listings and provider switches go to the workers too.
+        // #549: not when the hub runs the assistant itself.
         return crate::hub_chat::route_of(word).is_some()
-            || crate::hub_chat::assistant_word(word)
+            || (crate::hub_chat::assistant_word(word)
+                && !crate::hub_chat::assistant::answers_here(shared, &cmd))
             || crate::hub_chat::fanout::reach_of(word, rest).is_some();
     }
     // #447 part 3: chat with the assistant goes to the worker that runs it.
-    if commands::goes_to_assistant(shared, text) {
+    if commands::goes_to_assistant(shared, text)
+        && !crate::hub_chat::assistant::answers_here(shared, text)
+    {
         return true;
     }
     let chat = update_chat_id(update).unwrap_or(0);
@@ -1163,13 +1172,17 @@ fn run_worker_update(shared: Arc<Shared>, update: Value) {
     }
 }
 
-/// A `y:<id>` tap on a `/hub reassign` or `/hub reset` card: may be sent to
-/// the hub over HTTP.
+/// A `y:<id>` tap on a `/hub reassign` or `/hub reset` card, or a drain the
+/// assistant proposed (#549): may be sent to the hub over HTTP.
 fn confirm_is_hub(update: &Value) -> bool {
     confirm_tap_matches(update, |a| {
         matches!(
             a,
-            Action::Hub(hub_cmds::HubAction::Reassign { .. } | hub_cmds::HubAction::Reset { .. })
+            Action::Hub(
+                hub_cmds::HubAction::Reassign { .. }
+                    | hub_cmds::HubAction::Reset { .. }
+                    | hub_cmds::HubAction::DrainNow { .. }
+            )
         )
     })
 }

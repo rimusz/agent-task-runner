@@ -1,9 +1,10 @@
 //! The assistant from a chat bot in the hub service (#447 part 3).
 //!
-//! The hub service runs no tasks, so an assistant turn cannot run there.
-//! Chat with the assistant (plain text, `@provider …`) and its commands
-//! ([`super::assistant_word`]: `/new`, `/model`, `/assistant`, the agent's,
-//! items', automations', skills' and suggestions' commands) go to ONE worker
+//! The hub service runs no tasks, so by default an assistant turn does not
+//! run there (#549 below is the exception). Chat with the assistant (plain
+//! text, `@provider …`) and its commands ([`super::assistant_word`]:
+//! `/new`, `/model`, `/assistant`, the agent's, items', automations',
+//! skills' and suggestions' commands) go to ONE worker
 //! over the part 2 route (`POST /worker/chat`, kind `chat`, the same key):
 //! `[hub] assistant_worker` names it (`hub-host` = the worker on the hub's
 //! own host), or the hub picks one and keeps it, so the conversation, the
@@ -13,6 +14,13 @@
 //! rides on that worker's reports to the hub (`hub_report::leave_chat_to_hub`)
 //! and says which worker ran it. `/watch` goes to every worker: each one
 //! watches its own tasks.
+//!
+//! #549: `[hub] assistant_worker = "local"` (or `"hub"`) runs the assistant
+//! in the hub service itself instead ([`runs_here`]): the hub's bot answers
+//! chat and the assistant's commands with its own `[telegram.assistant]`,
+//! providers, memory and sessions, and the hub's scheduler runs those turns
+//! (and only those). Task commands, listings and `/watch` still go to the
+//! workers.
 
 use super::*;
 
@@ -20,6 +28,50 @@ use super::*;
 pub(super) const META_PICK: &str = "hub_assistant_worker";
 /// `[hub] assistant_worker` value for the worker on the hub's own host.
 pub const HUB_HOST: &str = "hub-host";
+/// #549: `[hub] assistant_worker` values that run the assistant in the hub
+/// service itself (`local`, and `hub` as another name for it).
+pub const IN_HUB: [&str; 2] = ["local", "hub"];
+
+/// #549: `[hub] assistant_worker` asks the hub service to run the assistant
+/// itself. A `[[worker]]` with that name (or alias) keeps the older meaning:
+/// the setting names that worker.
+pub fn local_mode(cfg: &crate::config::Config) -> bool {
+    let want = cfg.hub.assistant_worker.trim();
+    IN_HUB.iter().any(|v| want.eq_ignore_ascii_case(v))
+        && !cfg.workers.iter().any(|w| {
+            w.name.eq_ignore_ascii_case(want)
+                || w.aliases.iter().any(|a| a.eq_ignore_ascii_case(want))
+        })
+}
+
+/// #549: this process is the hub service and runs the assistant's turns
+/// itself ([`local_mode`]).
+pub fn runs_here(shared: &Shared) -> bool {
+    routes_here(shared) && local_mode(&shared.config.read().unwrap())
+}
+
+/// #549: this process runs assistant turns: a task runner, or a hub service
+/// in [`local_mode`].
+pub fn turns_here(shared: &Shared) -> bool {
+    shared.role().runs_tasks() || runs_here(shared)
+}
+
+/// #549: the hub service answers this assistant line (chat or one of the
+/// assistant's commands) itself. `/watch` is about the workers' tasks and
+/// still goes to every worker.
+pub fn answers_here(shared: &Shared, text: &str) -> bool {
+    let text = text.trim();
+    let word = if text.starts_with('/') {
+        crate::telegram::strip_bot_mention(text)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+    word != "/watch" && runs_here(shared)
+}
 
 /// A `status_url` on this host (loopback).
 pub fn on_hub_host(status_url: &str) -> bool {

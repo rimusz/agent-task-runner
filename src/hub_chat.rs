@@ -111,6 +111,12 @@ pub struct Request {
 /// `meta` prefix (worker side): a chat request id ([`Request::id`]) taken,
 /// with when; kept a day.
 const META_REQ: &str = "hub_chat_req:";
+/// #549: `meta` prefix (worker side): the answer the worker gave to a chat
+/// request id, sent again for a repeat (the hub's retry after a reset), so
+/// a command's reply is not lost. Kept as long as its [`META_REQ`] row.
+const META_REPLY: &str = "hub_chat_reply:";
+/// Largest answer kept for a repeat; a longer one is repeated as empty.
+const MAX_KEPT_REPLY: usize = 64 * 1024;
 const KEEP_REQ_SECS: i64 = 86_400;
 
 /// One message of the worker's answer.
@@ -1147,11 +1153,39 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
         ));
     }
     let url = format!("{base}{ROUTE}");
-    let resp = worker_agent(false)
-        .post(&url)
-        .timeout(TIMEOUT)
-        .set("Authorization", &format!("Bearer {key}"))
-        .send_json(req);
+    // #549: a chat message carries an id, so a worker that already took it
+    // takes the retry below as a repeat (#538) and queues nothing twice.
+    let with_id;
+    let req = if req.kind == Kind::Chat && req.id.is_empty() {
+        with_id = Request {
+            id: new_chat_id(),
+            ..req.clone()
+        };
+        &with_id
+    } else {
+        req
+    };
+    // #549: a chat turn whose connection was reset (a kept connection the
+    // worker closed, a network blip) is tried once more on a new one. A task
+    // command or a tap is not: a reset after the worker read it could run
+    // it twice.
+    let mut tried = false;
+    let resp = loop {
+        let resp = worker_agent(false)
+            .post(&url)
+            .timeout(TIMEOUT)
+            .set("Authorization", &format!("Bearer {key}"))
+            .send_json(req);
+        match &resp {
+            Err(ureq::Error::Transport(t))
+                if !tried && req.kind == Kind::Chat && connection_reset(t) =>
+            {
+                tracing::info!(worker = %name, "hub: the connection to the worker was reset; sending once more");
+                tried = true;
+            }
+            _ => break resp,
+        }
+    };
     let check = " Check /status before trying again.";
     match resp {
         Ok(r) => {
@@ -1196,6 +1230,38 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
             _ => format!("no answer from worker {name} at {base} ({t}); it may or may not have done it.{check}"),
         }),
     }
+}
+
+/// #549: a new [`Request::id`] for a chat message the hub forwards: unique
+/// per hub process and time.
+fn new_chat_id() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("chat-{ms}-{}-{n}", std::process::id())
+}
+
+/// #549: a transport error from a connection the other side reset or
+/// aborted (or a write into one it had closed): worth one more try.
+fn connection_reset(t: &ureq::Transport) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind;
+    let mut src: Option<&(dyn Error + 'static)> = t.source();
+    while let Some(e) = src {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            ) {
+                return true;
+            }
+        }
+        src = e.source();
+    }
+    false
 }
 
 /// A transport error from a TLS certificate the hub does not accept (an
@@ -1404,14 +1470,21 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                 .map_or(true, |at| now - at > KEEP_REQ_SECS)
             {
                 let _ = shared.db.meta_delete(&format!("{META_REQ}{id}"));
+                let _ = shared.db.meta_delete(&format!("{META_REPLY}{id}"));
             }
         }
         if shared.db.meta_get(meta).ok().flatten().is_some() {
             tracing::info!(id = %req.id, "worker chat: the hub sent a message again that is here already; nothing changed");
-            return Reply {
-                code: 200,
-                body: json!({"ok": true, "outgoing": []}),
-            };
+            // #549: the answer it got the first time, so a reply that only
+            // rode on that lost response still reaches the chat.
+            let body = shared
+                .db
+                .meta_get(&format!("{META_REPLY}{}", req.id))
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_str::<Value>(&b).ok())
+                .unwrap_or_else(|| json!({"ok": true, "outgoing": []}));
+            return Reply { code: 200, body };
         }
     }
     let ran = crate::telegram::run_forwarded(shared, &req);
@@ -1440,10 +1513,16 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                     }
                 })
                 .collect();
-            Reply {
-                code: 200,
-                body: json!({"ok": true, "outgoing": outs}),
+            let body = json!({"ok": true, "outgoing": outs});
+            if once.is_some() {
+                let text = body.to_string();
+                if text.len() <= MAX_KEPT_REPLY {
+                    let _ = shared
+                        .db
+                        .meta_set(&format!("{META_REPLY}{}", req.id), &text);
+                }
             }
+            Reply { code: 200, body }
         }
         Err((code, why)) => err(code, &why),
     }

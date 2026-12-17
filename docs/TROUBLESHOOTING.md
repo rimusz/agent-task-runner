@@ -558,9 +558,15 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Chat from the hub's bot answers `no worker that can run the assistant is
   reachable`, `the assistant runs on worker <name> ([hub] assistant_worker):
   … not reachable`, or `Assistant is off. … (assistant on worker <name>)`:
-  the assistant runs on a worker, never in the hub service. Start that worker,
+  the assistant runs on a worker. Start that worker,
   pick another with `[hub] assistant_worker`, or turn
-  `[telegram.assistant] enabled` on in that worker's `config.toml`. An answer
+  `[telegram.assistant] enabled` on in that worker's `config.toml`. Or let the
+  hub run it itself: `[hub] assistant_worker = "local"` with
+  `[telegram.assistant]` on and its providers in `hub.toml` (#549; `atr doctor`
+  on `hub.toml` shows a `hub assistant` line,
+  [hub-and-workers.md](hub-and-workers.md#the-assistant-in-the-hub-service)).
+  With that set, `Assistant is off.` without a worker name means
+  `[telegram.assistant] enabled` is off in `hub.toml`. An answer
   that never arrives: `atr logs` on the worker shows `chat reply left to the
   hub's chat bot`, and on the hub `hub: worker chat reply sent to chat`.
 - The hub's "thinking" message stays on `⏳ queued on worker <name>: <why>`

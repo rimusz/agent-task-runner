@@ -2596,7 +2596,7 @@ On the hub:
 [hub]
 upgrade_hold = false          # true: hand out no upgrade slot (a release you roll out by hand)
 command_token_file = ""       # file with the key a worker's chat bot sends to POST /hub/command, and the hub sends to a worker's POST /worker/chat and POST /worker/task; empty = off
-assistant_worker = ""         # the worker that runs the assistant for the hub's chat bot: a [[worker]] name, "hub-host" (the worker on this host), or empty = the hub picks one and keeps it
+assistant_worker = ""         # where the hub's chat bot runs the assistant: "local" (or "hub") = in the hub service itself, a [[worker]] name, "hub-host" (the worker on this host), or empty = the hub picks a worker and keeps it
 assistant_hosts = []          # chat turn placement order, e.g. ["hub", "least_loaded"]: "hub" (the worker on this host), "least_loaded", or a [[worker]] name; empty = assistant_worker / the hub's kept pick
 assistant_move_after = "60s"  # with assistant_hosts: a turn still queued on a busy worker after this long moves to an idle one; 0 = never
 pr_watch = false              # opt-in per-PR watch (#511): default off; [[repo]] pr_watch overrides per repo
@@ -2656,6 +2656,29 @@ command_token_file` key as a bearer token (to an `https://` or loopback
 `hub_url` only): with the key the hub keeps their buttons (Confirm, Retry,
 an item's replies), without it only their links. Details:
 [hub-and-workers.md](hub-and-workers.md#the-assistant-through-the-hub).
+
+**Assistant in the hub service** (#549): `assistant_worker = "local"` (`"hub"`
+is another name for it) runs Telegram and Slack assistant turns in the hub
+service itself, with no worker and no `POST /worker/chat` hop. The hub uses
+its own `hub.toml`: `[telegram.assistant]` (turn it on there) and its
+providers (the CLIs must be installed and logged in on the hub's host),
+`[telegram.agent]` persona and memory folder, items, automations, skills and
+suggestions, its own state db for sessions and its `<worktree_root>/_src/assistant`
+workspace. Give the hub its own `worktree_root` when the worker on the same
+host also ran the assistant: `atr doctor` on `hub.toml` warns when the two
+share it. The hub's scheduler starts only these chat turns; task commands,
+listings, `/watch`, replies to task messages and taps on a worker's buttons
+still go to the workers as above, and so do `/code`, `/test`, `/add` and the
+other task commands the assistant proposes (a worker's Confirm card).
+`/providers` starts with `Chat (hub service): <order>` and the hub's own
+provider list; `atr doctor` (on `hub.toml`) has a `hub assistant` line with
+that order and warns when `[telegram.assistant]` is off or a listed provider
+is not an enabled `[[provider]]` in `hub.toml`. `assistant_hosts` is ignored
+in this mode. A `[[worker]]` named `local` or `hub` keeps the older meaning
+(the setting names that worker). A forwarded chat turn (`POST /worker/chat`)
+is sent once more when the connection is reset, with the same message id, so
+a worker that already took it does not queue it twice; a task command or a
+tap is not sent again.
 
 `assistant_hosts` (#525) places every chat turn by load instead of keeping
 one worker. The hub tries the entries in order and takes the first worker
