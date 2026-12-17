@@ -124,6 +124,93 @@ fn assistant_providers_check(checks: &mut Vec<Check>, cfg: &Config) {
     }
 }
 
+/// #549: `[hub] assistant_worker = "local"`: the hub service runs the chat
+/// assistant with this config's `[telegram.assistant]` and providers. Says
+/// the order it uses and warns about what would keep a turn from running.
+/// `worker_root`: the `worktree_root` of the worker's `config.toml` beside
+/// this file, when there is one.
+fn hub_assistant_check(checks: &mut Vec<Check>, cfg: &Config, worker_root: Option<&Path>) {
+    if !cfg.hub.enabled || !crate::hub_chat::assistant::local_mode(cfg) {
+        return;
+    }
+    let name = "hub assistant";
+    let mut warns: Vec<String> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+    if !cfg.telegram.enabled && !cfg.slack.enabled {
+        warns.push("neither [telegram] nor [slack] is on in this config".into());
+        hints.push("turn the bot on here (`atr service move-bot hub`)".into());
+    }
+    if !cfg.telegram.assistant.enabled && !(cfg.slack.enabled && cfg.telegram.agent.enabled) {
+        warns.push(
+            "[telegram.assistant] enabled = false, so chat gets the \"assistant is off\" answer"
+                .into(),
+        );
+        hints.push("set [telegram.assistant] enabled = true in this config".into());
+    }
+    let pin = cfg.telegram.assistant.provider.trim();
+    let mut wanted = cfg.assistant_order();
+    if wanted.is_empty() && !pin.is_empty() {
+        wanted.push(pin.to_string());
+    }
+    let missing: Vec<&str> = wanted
+        .iter()
+        .filter(|n| cfg.provider(n).is_none_or(|p| !p.enabled))
+        .map(String::as_str)
+        .collect();
+    if !wanted.is_empty() && missing.len() == wanted.len() {
+        warns.push(format!(
+            "no assistant provider is an enabled [[provider]] here ({})",
+            missing.join(", ")
+        ));
+        hints.push("add the provider to this config, or name one it has".into());
+    } else if !missing.is_empty() {
+        warns.push(format!(
+            "not an enabled [[provider]] here: {}",
+            missing.join(", ")
+        ));
+    }
+    if !cfg.hub.assistant_hosts.is_empty() {
+        warns.push("[hub] assistant_hosts is ignored while the hub runs the assistant".into());
+    }
+    if worker_root.is_some_and(|w| crate::config::paths_eq(w, &cfg.worktree_root)) {
+        warns.push(format!(
+            "worktree_root {} is the worker's too; the assistant's workspace and session trees would be shared",
+            cfg.worktree_root.display()
+        ));
+        hints.push(
+            "give the hub its own worktree_root (for example a folder beside its state db)".into(),
+        );
+    }
+    let order = format!(
+        "runs in the hub service ([hub] assistant_worker = {:?}); {}",
+        cfg.hub.assistant_worker.trim(),
+        crate::telegram::chat_providers_line(cfg)
+    );
+    if warns.is_empty() {
+        push(checks, name, Status::Ok, order, None);
+    } else {
+        push(
+            checks,
+            name,
+            Status::Warn,
+            format!("{order}; {}", warns.join("; ")),
+            (!hints.is_empty()).then(|| hints.join("; ")),
+        );
+    }
+}
+
+/// The `worktree_root` of the worker's `config.toml` beside `config_path`
+/// (the hub's `hub.toml`), when that file is another one and loads.
+fn worker_root_beside(config_path: &Path) -> Option<std::path::PathBuf> {
+    let beside = config_path.parent()?.join("config.toml");
+    if beside == config_path || !beside.is_file() {
+        return None;
+    }
+    crate::config::load_config(&beside)
+        .ok()
+        .map(|c| c.worktree_root)
+}
+
 /// Class lists (`[labels.<name>] providers`). A disabled name is a warning.
 /// The check does not fail the doctor run.
 fn class_list_checks(checks: &mut Vec<Check>, cfg: &Config) {
@@ -851,6 +938,7 @@ pub async fn run_with_listen(
     swarm_awareness_check(&mut checks, cfg);
     compare_check(&mut checks, cfg);
     assistant_providers_check(&mut checks, cfg);
+    hub_assistant_check(&mut checks, cfg, worker_root_beside(config_path).as_deref());
     class_list_checks(&mut checks, cfg);
 
     github_intake_check(&mut checks, cfg);
@@ -6648,6 +6736,77 @@ cli = "/bin/true"
             "{}",
             checks[0].detail
         );
+    }
+
+    /// #549: a hub that runs the assistant itself names its own order and
+    /// warns about what keeps a turn from running there.
+    #[test]
+    fn hub_assistant_line_for_a_hub_that_runs_the_assistant_itself() {
+        let mut cfg = crate::config::parse_config_toml(
+            r#"
+worktree_root = "/home/user/atr-hub-work"
+[telegram]
+enabled = true
+[telegram.assistant]
+enabled = true
+providers = ["grok", "claude"]
+[hub]
+enabled = true
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:7420/status"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#,
+        )
+        .unwrap();
+        let line = |cfg: &Config, root: Option<&Path>| {
+            let mut checks = Vec::new();
+            hub_assistant_check(&mut checks, cfg, root);
+            checks
+        };
+        // Forwarded to a worker (the default): no line.
+        assert!(line(&cfg, None).is_empty());
+        cfg.hub.assistant_worker = "local".into();
+        let c = line(&cfg, None);
+        assert_eq!(c[0].name, "hub assistant");
+        assert!(matches!(c[0].status, Status::Ok), "{}", c[0].detail);
+        assert!(
+            c[0].detail.contains("Chat: grok > claude"),
+            "{}",
+            c[0].detail
+        );
+        // The worker beside uses another folder: still fine.
+        assert!(matches!(
+            line(&cfg, Some(Path::new("/home/user/atr-work")))[0].status,
+            Status::Ok
+        ));
+        // The same folder as the worker's.
+        let c = line(&cfg, Some(Path::new("/home/user/atr-hub-work")));
+        assert!(matches!(c[0].status, Status::Warn));
+        assert!(c[0].detail.contains("worktree_root"), "{}", c[0].detail);
+        // A provider the hub does not have.
+        cfg.telegram.assistant.providers = vec!["agy".into(), "claude".into()];
+        let c = line(&cfg, None);
+        assert!(matches!(c[0].status, Status::Warn));
+        assert!(c[0]
+            .detail
+            .contains("not an enabled [[provider]] here: agy"));
+        // The assistant off.
+        cfg.telegram.assistant.providers.clear();
+        cfg.telegram.assistant.enabled = false;
+        let c = line(&cfg, None);
+        assert!(matches!(c[0].status, Status::Warn));
+        assert!(c[0].detail.contains("enabled = false"), "{}", c[0].detail);
+        // No hub here: no line.
+        cfg.hub.enabled = false;
+        assert!(line(&cfg, None).is_empty());
     }
 
     #[test]

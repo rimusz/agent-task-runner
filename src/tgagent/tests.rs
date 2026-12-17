@@ -1119,3 +1119,31 @@ fn confirming_a_brain_note_runs_off_the_poll_thread() {
     let upd = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"message_id":3,"chat":{"id":42,"type":"private"}}}});
     assert!(crate::telegram::update_is_slow(&upd));
 }
+
+/// #549: with no `[[telegram.agent.owner]]` the allow-list decides, so the
+/// prompt must not tell an allowed chat that Confirm may refuse it; with an
+/// owner listed, someone else is told the truth.
+#[test]
+fn the_speaker_block_states_the_owner_rule_as_confirm_applies_it() {
+    let no_owner = shared_with("[telegram.agent]\nenabled = true\n");
+    let cfg = no_owner.config.read().unwrap().clone();
+    assert!(cfg.telegram.agent.owners.is_empty());
+    let b = speaker_block(&cfg, "telegram:42", "tg42");
+    assert!(b.contains("the allow-list decides"), "{b}");
+    assert!(b.contains("may confirm"), "{b}");
+    assert!(!b.contains("not listed as an owner"), "{b}");
+    assert!(!b.contains("refused"), "{b}");
+    // And Confirm agrees: no owner list, no refusal.
+    assert!(crate::telegram::owner_refusal_for_test(&cfg, 42).is_none());
+
+    let owned = shared_with(
+        "[telegram.agent]\nenabled = true\n[[telegram.agent.owner]]\nname = \"the owner\"\ntelegram = 7\n",
+    );
+    let cfg = owned.config.read().unwrap().clone();
+    let b = speaker_block(&cfg, "telegram:42", "tg42");
+    assert!(b.contains("not listed as an owner"), "{b}");
+    assert!(b.contains("refused"), "{b}");
+    assert!(crate::telegram::owner_refusal_for_test(&cfg, 42).is_some());
+    let b = speaker_block(&cfg, "telegram:7", "tg7");
+    assert!(b.contains("the owner (owner)"), "{b}");
+}

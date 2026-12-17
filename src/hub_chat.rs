@@ -1147,11 +1147,23 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
         ));
     }
     let url = format!("{base}{ROUTE}");
-    let resp = worker_agent(false)
-        .post(&url)
-        .timeout(TIMEOUT)
-        .set("Authorization", &format!("Bearer {key}"))
-        .send_json(req);
+    // #549: a connection reset (a kept connection the worker closed, a
+    // network blip) is tried once more on a new connection.
+    let mut tried = false;
+    let resp = loop {
+        let resp = worker_agent(false)
+            .post(&url)
+            .timeout(TIMEOUT)
+            .set("Authorization", &format!("Bearer {key}"))
+            .send_json(req);
+        match &resp {
+            Err(ureq::Error::Transport(t)) if !tried && connection_reset(t) => {
+                tracing::info!(worker = %name, "hub: the connection to the worker was reset; sending once more");
+                tried = true;
+            }
+            _ => break resp,
+        }
+    };
     let check = " Check /status before trying again.";
     match resp {
         Ok(r) => {
@@ -1196,6 +1208,26 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
             _ => format!("no answer from worker {name} at {base} ({t}); it may or may not have done it.{check}"),
         }),
     }
+}
+
+/// #549: a transport error from a connection the other side reset or
+/// aborted (or a write into one it had closed): worth one more try.
+fn connection_reset(t: &ureq::Transport) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind;
+    let mut src: Option<&(dyn Error + 'static)> = t.source();
+    while let Some(e) = src {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            ) {
+                return true;
+            }
+        }
+        src = e.source();
+    }
+    false
 }
 
 /// A transport error from a TLS certificate the hub does not accept (an

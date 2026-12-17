@@ -108,6 +108,9 @@ pub fn route(
             if word == "/diag" && crate::telegram::diag::parse(rest).map_or(true, |c| c.hub) {
                 return Some(vec![here()]);
             }
+            // #549: the hub runs the assistant itself: its own providers
+            // are the ones a chat turn uses, so its answer comes first.
+            let hub = hub || (word == "/providers" && super::assistant::runs_here(shared));
             Some(everyone(shared, chat, word, cmd, hub.then_some(here)))
         }
     }
@@ -148,7 +151,7 @@ fn everyone(
         .map(|(w, a)| (w, a.map(|got| answer(shared, w, &req, got))))
         .collect();
     if word == "/providers" {
-        outs.push(plain(chat, chat_line(shared, &answers)));
+        outs.insert(0, plain(chat, chat_line(shared, &answers)));
     }
     if workers.is_empty() {
         outs.push(plain(
@@ -177,16 +180,21 @@ fn everyone(
 }
 
 /// #500: the chat assistant's provider order, the first line of a hub
-/// bot's `/providers`. The hub runs no assistant turn: the worker that runs
-/// it ([`super::assistant::choose`]: `[hub] assistant_worker`, else the
-/// hub's pick) uses its own `[telegram.assistant]`, so the line is the last
-/// `Chat:` line of that worker's answer.
+/// bot's `/providers`. The worker that runs the assistant
+/// ([`super::assistant::choose`]: `[hub] assistant_worker`, else the hub's
+/// pick) uses its own `[telegram.assistant]`, so the line is the last
+/// `Chat:` line of that worker's answer. #549: a hub that runs the
+/// assistant itself says its own order.
 fn chat_line(
     shared: &Shared,
     answers: &[(&WorkerEntry, std::result::Result<Vec<Outgoing>, String>)],
 ) -> String {
     use super::assistant::Choice;
     let prefix = crate::telegram::CHAT_PROVIDERS_PREFIX;
+    if super::assistant::runs_here(shared) {
+        let cfg = shared.config.read().unwrap();
+        return format!("Chat ({HUB_LABEL}): {}", cfg.telegram.assistant.display());
+    }
     let choice = match super::assistant::choose(shared, &[]) {
         Ok(c) => c,
         Err(why) => return format!("{prefix}{why}."),

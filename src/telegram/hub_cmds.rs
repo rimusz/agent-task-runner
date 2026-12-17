@@ -7,12 +7,28 @@ use super::*;
 
 #[derive(Debug, Clone)]
 pub(crate) enum HubAction {
-    Add { name: String, status_url: String },
+    Add {
+        name: String,
+        status_url: String,
+    },
     Drain(String),
     Undrain(String),
+    /// #549: `/drain` / `/undrain` as the assistant proposed it, confirmed:
+    /// applied on the hub, or sent to it from a worker ([`drain_now`]).
+    DrainNow {
+        name: String,
+        drain: bool,
+        cancel: bool,
+    },
     Remove(String),
-    Reassign { repo: String, issue: i64 },
-    Reset { repo: String, issue: i64 },
+    Reassign {
+        repo: String,
+        issue: i64,
+    },
+    Reset {
+        repo: String,
+        issue: i64,
+    },
 }
 
 pub(super) const WORKERS_USAGE: &str =
@@ -228,11 +244,14 @@ pub(super) fn drain_word<'a>(
             return text(chat, format!("unexpected {p:?}"));
         }
     }
+    text(chat, drain_now(shared, &name, drain, cancel))
+}
+
+/// `/drain` or `/undrain` (`drain`) of worker `name`: on the hub, or sent to
+/// the hub this worker reports to. The reply text.
+pub(super) fn drain_now(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {
     if crate::hub_command::hub_here(shared) {
-        return text(
-            chat,
-            crate::hub_command::apply_drain(shared, &name, drain, cancel),
-        );
+        return crate::hub_command::apply_drain(shared, name, drain, cancel);
     }
     let Some(url) = crate::hub_command::forward_target(shared) else {
         let msg = if shared.role().runs_hub() {
@@ -240,11 +259,12 @@ pub(super) fn drain_word<'a>(
         } else {
             "drain and undrain run on the hub; this worker reports to none ([hub_report] hub_url)"
         };
-        return text(chat, msg.into());
+        return msg.into();
     };
-    if !crate::config::valid_repo_name(&name) {
-        return text(chat, format!("bad worker name {name:?}"));
+    if !crate::config::valid_repo_name(name) {
+        return format!("bad worker name {name:?}");
     }
+    let name = name.to_string();
     let cfg = shared.config.read().unwrap().clone();
     let req = crate::hub_command::Request {
         command: if drain {
@@ -256,7 +276,44 @@ pub(super) fn drain_word<'a>(
         cancel,
         ..crate::hub_command::Request::bare(crate::hub_command::Command::Drain)
     };
-    text(chat, crate::hub_command::forward(&cfg, &url, &req))
+    crate::hub_command::forward(&cfg, &url, &req)
+}
+
+/// #549: the Confirm card for a `/drain <worker> [--cancel]` or `/undrain
+/// <worker>` the assistant proposed. `None`: `cmd` is neither (or has no
+/// worker name; the command's own usage line answers that).
+pub(super) fn propose_drain(chat: i64, cmd: &str) -> Option<Outgoing> {
+    let mut parts = cmd.split_whitespace();
+    let drain = match parts.next()? {
+        "/drain" => true,
+        "/undrain" => false,
+        _ => return None,
+    };
+    let name = parts.next()?.to_string();
+    let mut cancel = false;
+    for p in parts {
+        if drain && p == "--cancel" {
+            cancel = true;
+        } else {
+            return None;
+        }
+    }
+    let prompt = if !drain {
+        format!("Let {name} take lanes again?")
+    } else if cancel {
+        format!("Drain {name}? It takes no new lanes; in-flight lanes are cancelled and moved. No end time: /undrain {name} lets it take lanes again.")
+    } else {
+        format!("Drain {name}? It takes no new lanes; in-flight lanes finish. No end time: /undrain {name} lets it take lanes again.")
+    };
+    Some(super::confirm::confirm(
+        chat,
+        super::Action::Hub(HubAction::DrainNow {
+            name,
+            drain,
+            cancel,
+        }),
+        &prompt,
+    ))
 }
 
 /// Run a confirmed action. Returns the reply text.
@@ -287,6 +344,11 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> String {
             msg + &crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, &n)
         }
         HubAction::Remove(n) => apply_edit(shared, || crate::worker_cmd::remove(path, &n)),
+        HubAction::DrainNow {
+            name,
+            drain,
+            cancel,
+        } => drain_now(shared, &name, drain, cancel),
         HubAction::Reassign { repo, issue } => {
             hub_change(shared, crate::hub_command::Command::Reassign, &repo, issue)
                 .unwrap_or_else(|| crate::hub_command::reassign_text(shared, &repo, issue))

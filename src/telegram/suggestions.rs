@@ -200,7 +200,7 @@ fn ready(shared: &Shared, cfg: &Config) -> std::result::Result<Target, Skip> {
     if !cfg.telegram.assistant.enabled {
         return Err(Skip::AssistantOff);
     }
-    if !shared.role().runs_tasks() {
+    if !crate::hub_chat::assistant::turns_here(shared) {
         return Err(Skip::NoTaskRunner);
     }
     let target = target(shared, cfg).ok_or(Skip::NoChat)?;
@@ -274,8 +274,9 @@ pub fn on_tick(shared: &Shared) {
         return;
     }
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-        // The hub service runs no tasks, so no chat turn: nothing to plan.
-        if !active(shared, &cfg) || !shared.role().runs_tasks() {
+        // The hub service runs no tasks, so no chat turn: nothing to plan
+        // (#549: unless it runs the assistant itself).
+        if !active(shared, &cfg) || !crate::hub_chat::assistant::turns_here(shared) {
             return Ok(());
         }
         let now = jiff::Timestamp::now();

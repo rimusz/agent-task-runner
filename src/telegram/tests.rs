@@ -5142,3 +5142,164 @@ fn the_hour_notice_clears_the_button_and_never_stays_silent() {
         .unwrap()
         .is_none_or(|v| v.is_empty()));
 }
+
+/// An assistant answer `text` for `key`'s chat, as a finished run.
+fn assistant_answer(shared: &Shared, key: &str, text: &str) -> Vec<Outgoing> {
+    if shared.db.get_task(key).unwrap().is_none() {
+        shared.db.upsert_task(key, "/repo", None).unwrap();
+    }
+    let run = shared.db.start_run(key, "claude", "opus").unwrap();
+    let ev = json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+    shared
+        .db
+        .insert_event(run, "assistant", &ev.to_string())
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    super::assistant_reply(shared, key, run, "success")
+}
+
+/// #549: on a hub that runs the assistant itself, a plain-text ask to stop
+/// a worker taking work runs on the hub, and the `/drain` the assistant
+/// proposes is a Confirm card the hub applies (no end time).
+#[test]
+fn a_drain_the_hub_assistant_proposes_needs_confirm_and_runs_on_the_hub() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        r#"
+[telegram.assistant]
+enabled = true
+provider = "claude"
+[hub]
+enabled = true
+assistant_worker = "local"
+[[worker]]
+name = "m1"
+aliases = ["macbook"]
+status_url = "https://m1.example.ts.net/status"
+"#,
+    );
+    shared.role.set(crate::app::Role::Hub).unwrap();
+    let outs = handle_update(&shared, &tg_msg("ignore macbook checks till tomorrow")).unwrap();
+    assert!(
+        !outs.iter().any(|o| o.text.contains("runs no tasks")),
+        "{outs:?}"
+    );
+    assert!(shared.db.get_task("tg42").unwrap().is_some(), "a turn here");
+    let outs = assistant_answer(&shared, "tg42", "Draining it.\nATR: /drain macbook");
+    let card = outs
+        .iter()
+        .find(|o| o.text.contains("Drain macbook?"))
+        .unwrap_or_else(|| panic!("a Confirm card: {outs:?}"));
+    assert!(card.text.contains("No end time"), "{}", card.text);
+    let drained = || {
+        shared
+            .config
+            .read()
+            .unwrap()
+            .workers
+            .iter()
+            .any(|w| w.name == "m1" && w.drain)
+    };
+    assert!(!drained(), "nothing before the tap");
+    let yes = callbacks_of(card)
+        .into_iter()
+        .find(|c| c.starts_with("y:"))
+        .unwrap();
+    let o = tap(&shared, &yes);
+    assert!(o.text.contains("draining m1"), "{}", o.text);
+    assert!(drained());
+    // `/undrain` the same way.
+    let outs = assistant_answer(&shared, "tg42", "ATR: /undrain m1");
+    let card = outs
+        .iter()
+        .find(|o| o.text.contains("take lanes again"))
+        .unwrap();
+    let yes = callbacks_of(card)
+        .into_iter()
+        .find(|c| c.starts_with("y:"))
+        .unwrap();
+    tap(&shared, &yes);
+    assert!(!drained());
+}
+
+/// #549: a worker's assistant (forwarded mode) proposes `/drain`: the
+/// Confirm sends it to the hub over `POST /hub/command`, never "this host is
+/// a worker".
+#[test]
+fn a_drain_a_worker_assistant_proposes_goes_to_the_hub() {
+    use std::io::{Read, Write};
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_url = format!("http://{}", l.local_addr().unwrap());
+    let got = Arc::new(std::sync::Mutex::new(String::new()));
+    let g = got.clone();
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(mut c) = conn else { return };
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(k) = c.read(&mut buf) {
+                if k == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..k]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        *g.lock().unwrap() = text;
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"ok":true,"text":"MARK-HUB draining m1"}"#;
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let shared = harness_shared_with(&format!(
+        r#"
+[telegram.assistant]
+enabled = true
+provider = "claude"
+[hub_report]
+hub_url = "{hub_url}"
+worker = "m2"
+command_token_file = "{{root}}/hub-command.token"
+"#
+    ));
+    let root = shared.config.read().unwrap().worktree_root.clone();
+    std::fs::write(
+        root.join("hub-command.token"),
+        "drain-test-key-0123456789\n",
+    )
+    .unwrap();
+    shared.role.set(crate::app::Role::Worker).unwrap();
+    let outs = assistant_answer(&shared, "tg42", "ATR: /drain m1");
+    let card = outs
+        .iter()
+        .find(|o| o.text.contains("Drain m1?"))
+        .unwrap_or_else(|| panic!("a Confirm card: {outs:?}"));
+    assert!(got.lock().unwrap().is_empty(), "nothing before the tap");
+    let yes = callbacks_of(card)
+        .into_iter()
+        .find(|c| c.starts_with("y:"))
+        .unwrap();
+    let o = tap(&shared, &yes);
+    assert!(o.text.contains("MARK-HUB"), "{}", o.text);
+    assert!(!o.text.contains("run on the hub"), "{}", o.text);
+    let req = got.lock().unwrap().clone();
+    assert!(req.contains("POST /hub/command"), "{req}");
+    assert!(req.contains("\"m1\""), "{req}");
+}

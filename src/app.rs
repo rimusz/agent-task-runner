@@ -1493,8 +1493,11 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     let _stop = ServeShutdown(shared.clone());
     tokio::select! {
         r = http::serve_app(listener, http::router(http)) => r?,
-        _ = gated(role.runs_tasks(), scheduler::reconcile_loop(rec)) => {}
-        _ = gated(role.runs_tasks(), scheduler::scheduler_loop(sched)) => {}
+        // Every role (#549): the hub service runs its own assistant's turns
+        // with `[hub] assistant_worker = "local"`, and nothing else
+        // (`dispatch_matching` reads the setting live).
+        _ = scheduler::reconcile_loop(rec) => {}
+        _ = scheduler::scheduler_loop(sched) => {}
         _ = gated(role.runs_tasks(), crate::github::poll_loop(gh)) => {}
         _ = gated(role.runs_tasks(), crate::shadow::poll_loop(shadow)) => {}
         _ = crate::telegram::bot_loop(tg) => {}

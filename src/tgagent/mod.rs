@@ -205,11 +205,17 @@ pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
         },
         _ => return String::new(),
     };
+    let app = if via == "slack" { "Slack" } else { "Telegram" };
+    // The same rule as the Confirm check (`commands::owner_refusal`): with
+    // no owner listed, the allow-list decides and every allowed chat may
+    // confirm.
     let who = match owner {
         Some(o) => format!("{} (owner)", o.name),
+        None if cfg.telegram.agent.owners.is_empty() => format!(
+            "an allowed {app} user ({id}). No [[telegram.agent.owner]] is listed, so the allow-list decides: this chat may confirm every proposed command"
+        ),
         None => format!(
-            "an allowed {} user ({id}) not listed as an owner",
-            if via == "slack" { "Slack" } else { "Telegram" }
+            "an allowed {app} user ({id}) not listed as an owner: Confirm on a command that changes something is refused for them"
         ),
     };
     format!("## Who you are talking to\n{who}, on {place}.\n")

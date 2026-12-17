@@ -71,7 +71,8 @@ You are answering in Telegram about atr.\n\
 Never use the shell, edit files, or run git/gh. Do not write config.toml or shadow.env.\n\
 Propose changes only as `ATR: /command …` lines (same commands as the Telegram bot / CLI).\n\
 The chat shows no Markdown tables or headings: answer with short lists instead, one line per row (`name — value · value`), and keep lists one level deep.\n\
-Actions (retry, cancel, pause/resume, enable/disable, config) are only ever proposed that way; the owner confirms each one.\n\
+Actions (retry, cancel, pause/resume, enable/disable, config, drain/undrain) are only ever proposed that way; each one needs a Confirm tap in the chat.\n\
+To stop a worker taking new hub work propose `ATR: /drain <worker>` (`ATR: /undrain <worker>` lets it take work again, `ATR: /hosts` lists the workers). The hub applies it whichever host runs this chat. A drain has no end time: say when to undrain.\n\
 {}\
 When the person names a provider or model for a task (\"use claude for this\", \"run it with grok\"), add `--provider <name>` and `--prefer <model>`; \
 use `--model <model>` only when they say only that provider/model. With `[telegram] model_commands` on (see the features line), `/model` sets the chat's own provider/model and `/task_model` the default for tasks; when it is off, do not offer them.\n\
@@ -588,6 +589,9 @@ pub(super) fn is_driveable_command(cmd: &str) -> bool {
             | "/disable"
             | "/help"
             | "/diag"
+            | "/drain"
+            | "/undrain"
+            | "/hosts"
     )
 }
 
@@ -789,11 +793,22 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         thread_id: None,
     }];
     outs.extend(extra_cards);
+    // #549: an assistant in the hub service: a task command or listing it
+    // proposes goes to the workers, as when it is typed to the hub's bot.
+    let hub = crate::hub_chat::routes_here(shared);
     for cmd in cmds {
-        if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
+        if let Some(routed) = hub
+            .then(|| super::commands::route_to_worker(shared, chat, &cmd, None))
+            .flatten()
+        {
+            outs.extend(routed);
+        } else if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
             outs.extend(pages);
         } else if cmd == "/add" || cmd.starts_with("/add ") {
             outs.push(propose_add(shared, chat, &cmd));
+        } else if let Some(card) = super::hub_cmds::propose_drain(chat, &cmd) {
+            // #549: a typed `/drain` applies at once; proposed, it asks first.
+            outs.push(card);
         } else {
             outs.push(handle_command(shared, chat, &cmd));
         }

@@ -86,6 +86,12 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
     if shared.is_stopping() {
         return Ok(());
     }
+    // #549: the hub service runs no tasks; with `[hub] assistant_worker =
+    // "local"` it runs its own assistant's turns, and only those.
+    let hub_only = !shared.role().runs_tasks();
+    if hub_only && !crate::hub_chat::assistant::runs_here(shared) {
+        return Ok(());
+    }
     let keys = order_runnable(shared)?;
     if only.is_none() {
         // Forget slot waits of tasks that are no longer runnable.
@@ -107,6 +113,9 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         // Full-scheduler ticks (serve) skip TUI sessions so Telegram/GitHub
         // keep running without racing an in-process `atr tui` on `cli-*`.
         if only.is_none() && !serve_dispatches(&key) {
+            continue;
+        }
+        if hub_only && !crate::telegram::is_assistant_key(&key) {
             continue;
         }
         if crate::util::lock_or_recover(&shared.inflight).contains_key(&key) {
