@@ -1,7 +1,7 @@
 //! The assistant from a chat bot in the hub service (#447 part 3).
 //!
-//! The hub service runs no tasks, so an assistant turn cannot run there.
-//! Chat with the assistant (plain text, `@provider …`) and its commands
+//! The hub service runs no tasks, so by default an assistant turn does not
+//! run there (#549 below is the exception). Chat with the assistant (plain text, `@provider …`) and its commands
 //! ([`super::assistant_word`]: `/new`, `/model`, `/assistant`, the agent's,
 //! items', automations', skills' and suggestions' commands) go to ONE worker
 //! over the part 2 route (`POST /worker/chat`, kind `chat`, the same key):

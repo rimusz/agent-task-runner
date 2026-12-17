@@ -331,4 +331,9 @@ fn a_reset_on_the_retry_too_is_reported_and_not_tried_a_third_time() {
     let why = send(&m.hub, &w, &req).unwrap_err();
     assert!(why.contains("worker m1"), "{why}");
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // A task command is never sent twice: a reset after the worker read it
+    // could queue it twice.
+    let req = request(Kind::Message, 42, "/code app fix it");
+    assert!(send(&m.hub, &w, &req).is_err());
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

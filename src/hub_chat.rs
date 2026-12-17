@@ -1147,8 +1147,10 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
         ));
     }
     let url = format!("{base}{ROUTE}");
-    // #549: a connection reset (a kept connection the worker closed, a
-    // network blip) is tried once more on a new connection.
+    // #549: a chat turn whose connection was reset (a kept connection the
+    // worker closed, a network blip) is tried once more on a new one. A task
+    // command or a tap is not: a reset after the worker read it could run
+    // it twice.
     let mut tried = false;
     let resp = loop {
         let resp = worker_agent(false)
@@ -1157,7 +1159,9 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
             .set("Authorization", &format!("Bearer {key}"))
             .send_json(req);
         match &resp {
-            Err(ureq::Error::Transport(t)) if !tried && connection_reset(t) => {
+            Err(ureq::Error::Transport(t))
+                if !tried && req.kind == Kind::Chat && connection_reset(t) =>
+            {
                 tracing::info!(worker = %name, "hub: the connection to the worker was reset; sending once more");
                 tried = true;
             }

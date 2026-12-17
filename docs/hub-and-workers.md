@@ -561,7 +561,7 @@ providers = ["claude"]   # [[provider]] entries in hub.toml, logged in on the hu
 - `/providers` starts with `Chat (hub service): <order>`, then the hub service's own provider list, then each worker's. `atr doctor` on `hub.toml` has a `hub assistant` line with that order; it warns when `[telegram.assistant]` is off, a listed provider is not an enabled `[[provider]]` in `hub.toml`, or `assistant_hosts` is set (ignored in this mode).
 - A `[[worker]]` named `local` or `hub` keeps the older meaning: the setting names that worker.
 
-Without it (a hub with no provider CLIs), chat goes to a worker as above. Each forwarded `POST /worker/chat` is sent once more when the connection is reset (a kept connection the worker closed); a second reset is reported as before.
+Without it (a hub with no provider CLIs), chat goes to a worker as above. A forwarded chat turn (`POST /worker/chat`, kind `chat`) is sent once more when the connection is reset (a kept connection the worker closed); a second reset is reported as before. A task command or a tap is not sent again, so it never runs twice.
 
 `/watch [on|off|status]` goes to every enabled worker: each one watches its own tasks and posts its cards to this chat through the hub; the reply lists what each worker said. A worker needs `[telegram.watch] enabled = true` (and the assistant on, for diagnoses) in its own config.
 
