@@ -217,9 +217,15 @@ fn the_hub_dispatches_its_assistant_turns_and_nothing_else() {
     assert!(m.hub.db.list_runs(Some("app-1")).unwrap().is_empty());
 }
 
-/// A fake worker whose first connection is reset after the request
-/// arrived; the next one answers. The count of connections it took.
-fn resetting_worker() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+/// A fake worker that resets its first `resets` connections after the whole
+/// request arrived; the next one answers. The count of connections it took.
+fn resetting_worker(resets: usize) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    dropping_worker(resets, true)
+}
+
+/// [`resetting_worker`]; `rst` false: the connection is closed with no
+/// answer (a FIN, as a kept connection the worker closed).
+fn dropping_worker(resets: usize, rst: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
@@ -253,7 +259,11 @@ fn resetting_worker() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
                     }
                 }
             }
-            if n == 0 {
+            if n < resets && !rst {
+                drop(c);
+                continue;
+            }
+            if n < resets {
                 // RST instead of FIN: linger on, zero seconds.
                 use std::os::fd::AsRawFd;
                 let lg = libc::linger {
@@ -286,7 +296,19 @@ fn resetting_worker() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
 #[test]
 fn a_forwarded_request_is_sent_once_more_after_a_connection_reset() {
     let m = mesh();
-    let (url, seen) = resetting_worker();
+    let (url, seen) = resetting_worker(1);
+    let mut w = m.hub.config.read().unwrap().workers[0].clone();
+    w.status_url = format!("{url}/status");
+    let req = request(Kind::Chat, 42, "hello");
+    let outs = send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outs[0].text, "MARK-RETRIED");
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_connection_closed_without_an_answer_is_tried_once_more() {
+    let m = mesh();
+    let (url, seen) = dropping_worker(1, false);
     let mut w = m.hub.config.read().unwrap().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello");
@@ -297,36 +319,10 @@ fn a_forwarded_request_is_sent_once_more_after_a_connection_reset() {
 
 #[test]
 fn a_reset_on_the_retry_too_is_reported_and_not_tried_a_third_time() {
-    use std::io::Read;
     let m = mesh();
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = l.local_addr().unwrap();
-    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let s = seen.clone();
-    std::thread::spawn(move || {
-        for conn in l.incoming() {
-            let Ok(mut c) = conn else { return };
-            s.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut buf = [0u8; 256];
-            let _ = c.read(&mut buf);
-            use std::os::fd::AsRawFd;
-            let lg = libc::linger {
-                l_onoff: 1,
-                l_linger: 0,
-            };
-            unsafe {
-                libc::setsockopt(
-                    c.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    &lg as *const libc::linger as *const libc::c_void,
-                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
-                );
-            }
-        }
-    });
+    let (url, seen) = resetting_worker(usize::MAX);
     let mut w = m.hub.config.read().unwrap().workers[0].clone();
-    w.status_url = format!("http://{addr}/status");
+    w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello");
     let why = send(&m.hub, &w, &req).unwrap_err();
     assert!(why.contains("worker m1"), "{why}");
