@@ -433,10 +433,26 @@ fn a_retry_after_the_worker_took_the_turn_queues_nothing_twice() {
     let mut w = m.hub.config.read().unwrap().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello once");
-    send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
+    let outs = send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
     let ids = ids.lock().unwrap().clone();
     assert_eq!(ids.len(), 2, "sent once more after the reset: {ids:?}");
     assert!(!ids[0].is_empty() && ids[0] == ids[1], "{ids:?}");
     let msgs = m.worker.db.pending_messages("tg42").unwrap();
     assert_eq!(msgs.len(), 1, "one message, taken once: {msgs:?}");
+    // The repeat gets the answer of the first request (its "thinking"
+    // message), not an empty one.
+    assert!(
+        outs.iter()
+            .any(|o| o.text.starts_with(crate::telegram::INTERIM_PREFIX)),
+        "{outs:?}"
+    );
+    // A command's reply exists only in that answer: it comes back too.
+    let (url, _) = applying_then_resetting(m.worker.clone());
+    w.status_url = format!("{url}/status");
+    let first = send(&m.hub, &w, &request(Kind::Chat, 42, "/new"));
+    let outs = first.unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        outs.iter().any(|o| !o.text.trim().is_empty()),
+        "the /new reply: {outs:?}"
+    );
 }

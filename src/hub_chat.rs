@@ -111,6 +111,12 @@ pub struct Request {
 /// `meta` prefix (worker side): a chat request id ([`Request::id`]) taken,
 /// with when; kept a day.
 const META_REQ: &str = "hub_chat_req:";
+/// #549: `meta` prefix (worker side): the answer the worker gave to a chat
+/// request id, sent again for a repeat (the hub's retry after a reset), so
+/// a command's reply is not lost. Kept as long as its [`META_REQ`] row.
+const META_REPLY: &str = "hub_chat_reply:";
+/// Largest answer kept for a repeat; a longer one is repeated as empty.
+const MAX_KEPT_REPLY: usize = 64 * 1024;
 const KEEP_REQ_SECS: i64 = 86_400;
 
 /// One message of the worker's answer.
@@ -1464,14 +1470,21 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                 .map_or(true, |at| now - at > KEEP_REQ_SECS)
             {
                 let _ = shared.db.meta_delete(&format!("{META_REQ}{id}"));
+                let _ = shared.db.meta_delete(&format!("{META_REPLY}{id}"));
             }
         }
         if shared.db.meta_get(meta).ok().flatten().is_some() {
             tracing::info!(id = %req.id, "worker chat: the hub sent a message again that is here already; nothing changed");
-            return Reply {
-                code: 200,
-                body: json!({"ok": true, "outgoing": []}),
-            };
+            // #549: the answer it got the first time, so a reply that only
+            // rode on that lost response still reaches the chat.
+            let body = shared
+                .db
+                .meta_get(&format!("{META_REPLY}{}", req.id))
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_str::<Value>(&b).ok())
+                .unwrap_or_else(|| json!({"ok": true, "outgoing": []}));
+            return Reply { code: 200, body };
         }
     }
     let ran = crate::telegram::run_forwarded(shared, &req);
@@ -1500,10 +1513,16 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                     }
                 })
                 .collect();
-            Reply {
-                code: 200,
-                body: json!({"ok": true, "outgoing": outs}),
+            let body = json!({"ok": true, "outgoing": outs});
+            if once.is_some() {
+                let text = body.to_string();
+                if text.len() <= MAX_KEPT_REPLY {
+                    let _ = shared
+                        .db
+                        .meta_set(&format!("{META_REPLY}{}", req.id), &text);
+                }
             }
+            Reply { code: 200, body }
         }
         Err((code, why)) => err(code, &why),
     }
