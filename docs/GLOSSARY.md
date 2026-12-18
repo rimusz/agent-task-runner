@@ -1,0 +1,23 @@
+# Glossary
+
+Short names used in the docs. Each line says where to read more.
+
+- **Hub.** The process that claims GitHub issues and hands each one to a worker. [Hub and workers](hub-and-workers.md).
+- **Worker.** A machine that runs tasks. A host can be a worker only, or a hub and a worker. [Who serves what](hub-and-workers.md#who-serves-what).
+- **Dashboard.** The read-only web page. On a hub, `/` is the hub dashboard. A worker's own small page is on that machine only. [Dashboard](CONFIG.md#dashboard).
+- **Machine page.** This host's own dashboard (`/` when there is no hub, `/machine` on a hub). Filters and column sort change only the view.
+- **Confirm.** A chat card with Confirm and Cancel. The command runs only after Confirm. A pending confirm lasts 10 minutes, then it is dropped. It is also dropped on restart. [Telegram](CONFIG.md#telegram).
+- **Provider.** One coding CLI (Claude, Grok, Codex, and the others you configure). [Providers](HOW-IT-WORKS.md#providers).
+- **Class label.** The label that picks a provider list, such as the coding or proof class. A task has one. [Labels](HUB.md#labels).
+- **Intake label.** A label that asks the hub to claim an issue. [Claim](HUB.md#claim).
+- **Lane.** One piece of work the hub tracks for an issue (coding, proof, review). [Outcomes](HUB.md#outcomes).
+- **Cycle.** The hub's record for one issue from claim until it is finished or dropped. [Hub](HUB.md).
+- **Slot.** A worktree the worker keeps for a task so the next run can reuse the prompt cache. [Cache](CONFIG.md#cache).
+- **Held.** A task that is not running because it is waiting on a person, a dependency, or a hold you set. [Usage](USAGE.md).
+- **Needs attention.** The task stopped and a person has to look. [Troubleshooting](TROUBLESHOOTING.md).
+- **Drain.** Tell the hub to give a worker no new work. [Operate](hub-and-workers.md#operate).
+- **Pause.** `atr pause` stops GitHub intake. The dashboard Pause refresh button only stops the page from reloading. [Usage](USAGE.md).
+- **Heartbeat.** A worker's last successful `/status` read, or the report it pushes when `[hub_report]` is on. [Reports](hub-and-workers.md#reports-heartbeats-and-what-is-still-polled).
+- **Shadow.** A read-only copy of a repo used to try a task without pushing. [Shadow mode](GITHUB.md#shadow-mode-read-only-token).
+- **Proof.** A test lane, often on a simulator or emulator. [Loop count](CONFIG.md#loop-count-by-cost-proof-loop_count_).
+- **Worktree.** The git checkout a task runs in. [How it works](HOW-IT-WORKS.md).

@@ -155,7 +155,7 @@ changed with `atr config set <key> <value>`; the full list is in
 
 ## Stay informed
 
-- **Dashboard.** `atr ui` opens a read-only web page with running, queued and
+- **Dashboard.** `atr ui` opens a read-only web page (view controls only: theme, pause refresh, tabs, filters, search, sort) with running, queued and
   finished tasks, usage, cost and tokens saved; with a hub it shows every
   machine with a plain "All good / Needs attention / Down" line. On (local
   only; [REMOTE-ACCESS.md](REMOTE-ACCESS.md) to see it from other devices).
@@ -232,7 +232,7 @@ What each chat feature needs: [OPTIONAL-FEATURES.md](OPTIONAL-FEATURES.md).
 
 ## Where to go next
 
-- Install and first steps: [README](../README.md), [INSTALL.md](INSTALL.md).
+- Install and first steps: [README](../README.md), [INSTALL.md](INSTALL.md). Index of every doc: [README](README.md). Terms: [GLOSSARY.md](GLOSSARY.md).
 - Every command and the Telegram equivalents: [USAGE.md](USAGE.md).
 - Real setups, step by step: [USE-CASES.md](USE-CASES.md).
 - Every setting: [CONFIG.md](CONFIG.md). Problems: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

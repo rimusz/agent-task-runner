@@ -11,6 +11,8 @@
 
 Everything atr can do, in plain words, with what is on by default and what you turn on: [docs/WHAT-ATR-DOES.md](docs/WHAT-ATR-DOES.md).
 
+The docs have a [start-here path and an index](docs/README.md), and a [glossary](docs/GLOSSARY.md).
+
 You sign in to each CLI yourself. atr does not store API keys. `atr usage --plan` and the MCP tool `plan_usage` are the exception: read-only GETs to the usage endpoints those CLIs already call (allow-list in the source). Session tokens are not logged, returned, or written to atr's database. A provider with no proven meter is `unknown`.
 
 ## Install
