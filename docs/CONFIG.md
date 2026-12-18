@@ -2081,8 +2081,10 @@ what it keeps, with the reason for each.
   before a tree is removed the task is read again: one that got a follow-up
   or started a run in the meantime keeps its tree, with `--force` too. gc
   and a starting run take turns on a lock file beside the state db
-  (`<state_db>.tree-lock`), so an `atr gc` typed by hand is safe while
-  `atr serve` runs on the same state db.
+  (`<state_db>.tree-lock`, mode `0600`, named after the resolved path of
+  the state db), so an `atr gc` typed by hand is safe while `atr serve`
+  runs on the same state db, also when the two were given different
+  spellings of its path.
 - **`pool_idle_days`.** A pool slot (`.atr/wt/<provider>-<n>`) that nothing
   has used for this many days is removed when its tree is clean and every
   commit in it is on some branch or ref. The next task that needs the slot

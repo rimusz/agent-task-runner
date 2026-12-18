@@ -1215,8 +1215,24 @@ enum LocalGate {
 }
 
 /// The lock file of the tree gate for the state db at `state_db`.
+///
+/// The state db path is resolved first (symlinks, `.` and `..`, a relative
+/// path), so two spellings of one state db name one lock file. A state db
+/// that does not exist yet is resolved through its folder. A path that
+/// cannot be resolved is used as written.
 pub fn tree_gate_lock_path(state_db: &Path) -> PathBuf {
-    let mut name = state_db.as_os_str().to_os_string();
+    let resolved = std::fs::canonicalize(state_db)
+        .ok()
+        .or_else(|| {
+            let name = state_db.file_name()?;
+            let folder = match state_db.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            Some(std::fs::canonicalize(folder).ok()?.join(name))
+        })
+        .unwrap_or_else(|| state_db.to_path_buf());
+    let mut name = resolved.into_os_string();
     name.push(".tree-lock");
     PathBuf::from(name)
 }
@@ -1228,19 +1244,23 @@ pub fn tree_gate_lock_path(state_db: &Path) -> PathBuf {
 fn tree_gate_file(state_db: &Path, exclusive: bool) -> Option<std::fs::File> {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let path = tree_gate_lock_path(state_db);
-    let locked = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .and_then(|f| {
-            if exclusive {
-                f.lock()?;
-            } else {
-                f.lock_shared()?;
-            }
-            Ok(f)
-        });
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).truncate(false).write(true);
+    // A new lock file is the owner's only, like a state file: another local
+    // user who could open it could hold the lock and stall tree setup.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let locked = open.open(&path).and_then(|f| {
+        if exclusive {
+            f.lock()?;
+        } else {
+            f.lock_shared()?;
+        }
+        Ok(f)
+    });
     match locked {
         Ok(f) => Some(f),
         Err(e) => {

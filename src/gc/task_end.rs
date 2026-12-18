@@ -187,12 +187,14 @@ pub(super) fn settle(cfg: &Config, db: &Db, key: &str, dry_run: bool) -> Outcome
     let Some(task) = read() else {
         return Outcome::Nothing;
     };
+    // The path as the row names it now: cleared only while it still does.
+    let path = task.worktree.as_deref().unwrap_or_default();
     match plan(cfg, db, &task) {
         Plan::Nothing => Outcome::Nothing,
         Plan::Keep { dest, why } => Outcome::Kept { dest, why },
         Plan::Remove { dest } => match remove_checked(&dest, key, worktree::TreeFacts::delivered) {
             Ok(()) => {
-                super::clear_worktree_logged(db, key, &dest);
+                super::clear_removed_worktree(db, key, path, &dest);
                 Outcome::Removed { dest }
             }
             Err(e) => Outcome::Kept {
@@ -202,7 +204,7 @@ pub(super) fn settle(cfg: &Config, db: &Db, key: &str, dry_run: bool) -> Outcome
         },
         Plan::SaveRemove { dest } => match save_then_remove(&dest, key) {
             Ok(leftover) => {
-                super::clear_worktree_logged(db, key, &dest);
+                super::clear_removed_worktree(db, key, path, &dest);
                 Outcome::Saved { dest, leftover }
             }
             Err(e) => Outcome::Kept {

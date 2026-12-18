@@ -549,8 +549,18 @@ fn prune_worktree(
         return;
     }
     let _gate = crate::worktree::tree_gate_exclusive(&cfg.state_db);
-    let Some(now) = db.get_task(key).ok().flatten() else {
-        return;
+    let now = match db.get_task(key) {
+        Ok(Some(t)) => t,
+        // Deleted while gc looked: nothing names the tree any more.
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(
+                key = %key,
+                path = %dest.display(),
+                "gc kept a worktree: could not read its task again: {e:#}"
+            );
+            return;
+        }
     };
     match judge(cfg, db, &now, force, age) {
         Verdict::Remove(d) if d == dest => {}
@@ -572,7 +582,6 @@ fn prune_worktree(
             return;
         }
     }
-    report.worktrees.push(dest.display().to_string());
     let repo = now
         .repo
         .as_deref()
@@ -582,11 +591,21 @@ fn prune_worktree(
         tracing::warn!(path = %dest.display(), "gc worktree remove: {e:#}");
         return;
     }
-    // Clear the path only while the row still names it and the task still
-    // rests. A task claimed by another process that could not take the gate's
-    // lock file keeps its path; the missing-tree heal clears it later if the
-    // task comes to rest without a tree.
+    // Reported only now: a tree that could not be removed is not cleaned up.
+    report.worktrees.push(dest.display().to_string());
     let path = now.worktree.as_deref().unwrap_or_default();
+    clear_removed_worktree(db, key, path, &dest);
+}
+
+/// Clear `tasks.worktree` after gc removed the tree at `dest`, which the row
+/// read under the tree gate named as `path`.
+///
+/// The path is cleared only while the row still names it and the task still
+/// rests. A task claimed by another process that could not take the gate's
+/// lock file keeps its path; the missing-tree heal clears it later if the
+/// task comes to rest without a tree. A DB error is logged so it is visible
+/// and the next gc pass can heal the row (#349).
+pub(super) fn clear_removed_worktree(db: &Db, key: &str, path: &str, dest: &Path) {
     match db.clear_missing_worktree(key, path) {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
@@ -599,18 +618,6 @@ fn prune_worktree(
             path = %dest.display(),
             "gc removed the worktree but could not clear tasks.worktree (the next gc pass retries): {e:#}"
         ),
-    }
-}
-
-/// Clear `tasks.worktree` after gc removes a tree, logging any DB error so it
-/// is visible and the next gc pass can heal the row (#349).
-pub(super) fn clear_worktree_logged(db: &Db, key: &str, dest: &Path) {
-    if let Err(e) = db.clear_worktree(key) {
-        tracing::warn!(
-            key = %key,
-            path = %dest.display(),
-            "gc removed the worktree but could not clear tasks.worktree (the next gc pass retries): {e:#}"
-        );
     }
 }
 
@@ -1892,7 +1899,10 @@ cli = "/bin/true"
         let dir = tempfile::tempdir().unwrap();
         let state_db = dir.path().join("s.db");
         let lock = worktree::tree_gate_lock_path(&state_db);
-        assert_eq!(lock, dir.path().join("s.db.tree-lock"));
+        assert_eq!(
+            lock,
+            dir.path().canonicalize().unwrap().join("s.db.tree-lock")
+        );
         // What another process sees: its own open file on the same path.
         let other = || {
             std::fs::OpenOptions::new()
@@ -1913,7 +1923,128 @@ cli = "/bin/true"
         drop(f);
         assert!(other().try_lock().is_err(), "shared gate held");
         drop(gate);
-        assert!(other().try_lock().is_ok(), "released with the gate");
+        let f = other();
+        assert!(soon(|| f.try_lock().is_ok()), "released with the gate");
+    }
+
+    /// True once `check` holds, tried for a few seconds. A child process that
+    /// another test forks holds a copy of an open lock file until it execs,
+    /// so a lock can outlive its gate by a moment.
+    fn soon(check: impl Fn() -> bool) -> bool {
+        for _ in 0..200 {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        check()
+    }
+
+    // The lock file is the owner's only, whatever the umask allows.
+    #[cfg(unix)]
+    #[test]
+    fn tree_gate_lock_file_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state_db = dir.path().join("s.db");
+        drop(worktree::tree_gate_exclusive(&state_db));
+        let lock = worktree::tree_gate_lock_path(&state_db);
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    // Two spellings of one state db (through `.` and `..`, through a
+    // symlinked folder, before and after the db file exists) name one lock
+    // file, so processes that were given different spellings still wait for
+    // each other.
+    #[test]
+    fn tree_gate_lock_path_is_the_same_for_every_spelling_of_the_state_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("state");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let state_db = real.join("s.db");
+        let want = real.canonicalize().unwrap().join("s.db.tree-lock");
+
+        let mut spellings = vec![
+            state_db.clone(),
+            real.join(".").join("s.db"),
+            real.join("sub").join("..").join("s.db"),
+        ];
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            spellings.push(link.join("s.db"));
+        }
+        for exists in [false, true] {
+            if exists {
+                std::fs::write(&state_db, b"").unwrap();
+            }
+            for s in &spellings {
+                assert_eq!(
+                    worktree::tree_gate_lock_path(s),
+                    want,
+                    "exists={exists}: {}",
+                    s.display()
+                );
+            }
+        }
+
+        // A gate taken through one spelling holds the file of the other.
+        let gate = worktree::tree_gate_exclusive(spellings.last().unwrap());
+        let other = std::fs::OpenOptions::new()
+            .write(true)
+            .open(worktree::tree_gate_lock_path(&state_db))
+            .unwrap();
+        assert!(other.try_lock_shared().is_err(), "exclusive gate held");
+        drop(gate);
+        assert!(
+            soon(|| other.try_lock_shared().is_ok()),
+            "released with the gate"
+        );
+    }
+
+    // A tree that could not be removed is not reported as removed, and its
+    // task keeps its path.
+    #[test]
+    fn failed_remove_is_not_reported_and_keeps_the_worktree_column() {
+        let (dir, shared) = harness();
+        let wt = prunable(dir.path(), &shared, "demo-stuck");
+        let path = wt.display().to_string();
+        let seen = snapshot_row(&shared, "demo-stuck");
+
+        // The row names a folder that is no repository, so git refuses.
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        let not_a_repo = dir.path().join("not-a-repo");
+        std::fs::create_dir_all(&not_a_repo).unwrap();
+        conn.execute(
+            "UPDATE tasks SET repo = ?1 WHERE key = 'demo-stuck'",
+            [not_a_repo.display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (report, logs) = crate::util::warn_logs_of(|| prune_seen(&shared, &seen, false));
+        assert!(logs.contains("gc worktree remove"), "{logs}");
+        assert!(report.worktrees.is_empty(), "{report:?}");
+        assert!(wt.join(".git").is_file(), "tree removed");
+        assert_eq!(
+            worktree_of(&shared, "demo-stuck").as_deref(),
+            Some(path.as_str())
+        );
+
+        // With the repository back, the same tree is removed and reported.
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        conn.execute(
+            "UPDATE tasks SET repo = ?1 WHERE key = 'demo-stuck'",
+            [dir.path().join("repo").display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let report = prune_seen(&shared, &seen, false);
+        assert_eq!(report.worktrees, vec![path]);
+        assert!(!wt.exists());
+        assert_eq!(worktree_of(&shared, "demo-stuck"), None);
     }
 
     // A state db folder that cannot hold the lock file leaves the gate
