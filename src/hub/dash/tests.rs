@@ -1115,6 +1115,7 @@ fn groups_from_a_newer_worker_use_its_reasons_and_progress() {
     let r = &rows(&v, "running")[0];
     assert_eq!(r["reason"], "running cargo test");
     assert_eq!(r["since"], "15 min");
+    assert_eq!(r["since_s"], 900, "the Time sort needs seconds: {r}");
     assert!(r["details"].to_string().contains("claude / opus"));
     assert_eq!(card(&v, "mhost")["running"][0]["since"], "15 min");
 }
@@ -1596,7 +1597,7 @@ fn page_is_read_only() {
     assert_eq!(PAGE.matches("fetch(").count(), 1);
     assert!(PAGE.contains("fetch(\"hub.json?\" + rangeQuery(range)"));
     // #403: a machine card and a provider row open and close in place.
-    assert_eq!(PAGE.matches("<button").count(), 7);
+    assert_eq!(PAGE.matches("<button").count(), 8);
     assert_eq!(PAGE.matches("data-machine=").count(), 1);
     assert_eq!(PAGE.matches("data-provider=").count(), 1);
     assert_eq!(PAGE.matches("data-goto=").count(), 1);
@@ -1604,6 +1605,14 @@ fn page_is_read_only() {
     assert!(!PAGE.contains("data-days="));
     assert_eq!(PAGE.matches("data-view=").count(), 2);
     assert!(PAGE.contains("id=\"theme\""));
+    assert!(PAGE.contains("id=\"pause\""));
+    assert!(PAGE.contains("aria-label=\"Work\""));
+    assert!(PAGE.contains("aria-label=\"Filter work\""));
+    assert!(PAGE.contains("aria-label=\"Search tasks\""));
+    assert!(PAGE.contains("id=\"live\""));
+    assert!(!PAGE.contains("id=\"hero\" aria-live"));
+    assert!(PAGE.contains("captureView"));
+    assert!(PAGE.contains("data-sort="));
     // Readable on a phone, light and dark.
     assert!(PAGE.contains("width=device-width"));
     assert!(PAGE.contains("prefers-color-scheme: dark"));
@@ -2171,7 +2180,38 @@ assert.strictEqual(startTab({{running: {{total: 1}}, failed_7d: {{total: 1}}}}, 
 assert.strictEqual(startTab({{failed_7d: {{total: 0}}}}, stuck, 7), "running");
 // Opening it clears the filters, so no stuck row is hidden.
 const went = goTo({{tab: "done", picked: false, days: 30, machine: "mhost", provider: "claude", repo: "app"}}, "failed");
-assert.deepStrictEqual(went, {{tab: "failed", picked: true, days: 30, machine: "", provider: "", repo: ""}});
+assert.deepStrictEqual(went, {{tab: "failed", picked: true, days: 30, machine: "", provider: "", repo: "", q: ""}});
+// A search that misses the stuck row must not hide it after the jump.
+const miss = {{failed_7d: {{total: 1, rows: [Object.assign(row("m1", "codex", "app"), {{title: "fix login", stuck: "x"}})]}}}};
+const typed = {{tab: "running", picked: false, days: 7, machine: "", provider: "", repo: "", q: "nomatch"}};
+assert.strictEqual(workRows(miss, Object.assign({{}}, typed, {{tab: "failed"}})).length, 0);
+assert.strictEqual(workRows(miss, goTo(typed, "failed")).length, 1);
+// Search: every word, any case, any column, surrounding blanks ignored.
+const sr = {{machine: "mhost", what: "key-1", title: "Fix login", provider: "claude / opus", repo: "app", class: "coding", reason: "tests failed", note: "retry soon"}};
+const hit = q => matches(sr, {{q}});
+for (const q of ["mhost", "key-1", "login", "opus", "app", "coding", "failed", "soon", "  CLAUDE  ", "claude app", "app claude", "fix  coding"]) assert.ok(hit(q), q);
+for (const q of ["nope", "claude site", "login zzz"]) assert.ok(!hit(q), q);
+assert.ok(hit("") && hit("   "));
+// Server rows carry the model only in the "Provider" detail.
+const srv = {{machine: "m1", provider: "claude", details: [["Provider", "claude / opus"], ["Tokens", "sonnet"]]}};
+assert.ok(matches(srv, {{q: "opus"}}) && !matches(srv, {{q: "sonnet"}}));
+// The time column sorts by seconds: "12 min" before "2 h", whatever the text.
+const t0 = (since, extra) => Object.assign({{since, title: since}}, extra);
+const run = [t0("2 h", {{since_s: 7200}}), t0("12 min", {{since_s: 720}}), t0("45 s", {{since_s: 45}}), t0("3 d 4 h", {{since_s: 273600}})];
+assert.deepStrictEqual(sortRows(run, "since", 1).map(r => r.since), ["45 s", "12 min", "2 h", "3 d 4 h"]);
+assert.deepStrictEqual(sortRows(run, "since", -1).map(r => r.since), ["3 d 4 h", "2 h", "12 min", "45 s"]);
+const done = [t0("Dec 17 11:05 UTC", {{age_s: 90000}}), t0("11:05 UTC", {{age_s: 600}}), t0("", {{}}), t0("Dec 1", {{age_s: 1e6}})];
+assert.deepStrictEqual(sortRows(done, "since", 1).map(r => r.since), ["11:05 UTC", "Dec 17 11:05 UTC", "Dec 1", ""]);
+assert.deepStrictEqual(sortRows(done, "since", -1).map(r => r.since), ["Dec 1", "Dec 17 11:05 UTC", "11:05 UTC", ""]);
+// Text columns still sort by text; no column keeps the hub's order.
+assert.deepStrictEqual(sortRows([{{title: "b10"}}, {{title: "b9"}}, {{title: "a"}}], "title", 1).map(r => r.title), ["a", "b9", "b10"]);
+assert.strictEqual(sortRows(run, "", 1), run);
+// Three clicks: ascending, descending, back to the default order.
+let sv = {{sortCol: "", sortDir: 1}};
+sv = nextSort(sv, "since"); assert.deepStrictEqual(sv, {{sortCol: "since", sortDir: 1}});
+sv = nextSort(sv, "since"); assert.deepStrictEqual(sv, {{sortCol: "since", sortDir: -1}});
+sv = nextSort(sv, "since"); assert.deepStrictEqual(sv, {{sortCol: "", sortDir: 1}});
+assert.deepStrictEqual(nextSort({{sortCol: "since", sortDir: -1}}, "title"), {{sortCol: "title", sortDir: 1}});
 "#
     );
     let dir = std::env::temp_dir().join(format!("atr-hub-work-js-{}", std::process::id()));
@@ -3083,6 +3123,92 @@ status_url = "http://127.0.0.1:4/status"
     );
 }
 
+/// The page's own behaviour in headless Chrome: a hub outage is written to the
+/// polite status line once, Pause cancels the armed timer and skips a queued
+/// refresh, a refresh keeps focus on a filter select and a headline button, a
+/// headline jump clears a search, and the Time column sorts by seconds.
+#[test]
+fn the_page_announces_outages_pauses_and_keeps_focus() {
+    let t = |n: i64, secs: i64, title: &str| {
+        let mut x = task(
+            &format!("app-repo-{n}"),
+            n,
+            "running",
+            "2026-12-03T10:50:00Z",
+        );
+        x["elapsed_s"] = json!(secs);
+        x["title"] = json!(title);
+        x
+    };
+    let raw = vec![t(1, 7200, "two hours"), t(2, 720, "twelve minutes")];
+    let mut st = status(raw.clone());
+    st["groups"] = json!({"failing": [], "running": raw, "waiting": [], "done": []});
+    let v = Fix::new(
+        r#"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+"#,
+    )
+    .snap("host-a", up(st, 4))
+    .build();
+    let probe = r##"
+setTimeout(async () => {
+  const out = {};
+  let paints = 0, last = null;
+  const real = paint;
+  paint = d => { paints++; last = d; return real(d); };
+  await tick();
+  const live = () => document.getElementById("live").textContent;
+  const sortTh = () => document.querySelector('th[data-sort="since"]');
+  // Time column: "12 min" comes before "2 h" ascending; a third click resets.
+  sortTh().click();
+  out.timeAsc = [...document.querySelectorAll("#tasks tbody tr")].map(r => r.querySelector(".title").textContent);
+  sortTh().click();
+  sortTh().click();
+  out.third = sortTh().getAttribute("aria-sort");
+  // Focus survives a redraw on a filter select.
+  document.querySelector('select[data-filter="machine"]').focus();
+  paint(last);
+  out.selectFocus = !!document.activeElement.dataset && document.activeElement.dataset.filter === "machine";
+  // An outage writes the Down line, once.
+  lost("HTTP 500");
+  out.down = live();
+  const node = document.getElementById("live").firstChild;
+  lost("HTTP 500");
+  out.same = document.getElementById("live").firstChild === node;
+  // Pause clears the armed timer; a refresh queued behind a running one does not run.
+  await tick();
+  out.armed = timer !== null;
+  const p1 = tick();
+  tick();
+  document.getElementById("pause").click();
+  out.cleared = timer === null && paused === true;
+  const before = paints;
+  await p1;
+  await new Promise(r => setTimeout(r, 200));
+  out.pausedPaints = paints - before;
+  out.timerAfter = timer === null;
+  report(out);
+}, 1500);
+"##;
+    let Some(r) = chrome_probe(&v, probe, 1280, 800) else {
+        return;
+    };
+    assert_eq!(r["timeAsc"], json!(["twelve minutes", "two hours"]), "{r}");
+    assert_eq!(r["third"], "none", "{r}");
+    assert_eq!(r["selectFocus"], true, "{r}");
+    assert!(r["down"].as_str().unwrap().starts_with("Down."), "{r}");
+    assert_eq!(r["same"], true, "{r}");
+    assert_eq!(r["armed"], true, "{r}");
+    assert_eq!(r["cleared"], true, "{r}");
+    assert_eq!(
+        r["pausedPaints"], 1,
+        "the queued refresh ran while paused: {r}"
+    );
+    assert_eq!(r["timerAfter"], true, "{r}");
+}
+
 /// #403: the Work box keeps one height whatever the tab holds: 200 failed
 /// rows scroll inside it under a sticky header row, the tabs and filters stay
 /// at its top, the page never scrolls sideways, a redraw (the 10 s refresh)
@@ -3128,10 +3254,21 @@ setTimeout(() => {
   const barTop = Math.round(bar.getBoundingClientRect().top - box.getBoundingClientRect().top);
   paintWork();
   const kept = box.querySelector(".scroll").scrollTop;
+  // A search is a filter too: its matches (still more than the box holds)
+  // start at the top.
+  const q = document.getElementById("q");
+  q.value = "tests failed";
+  q.dispatchEvent(new Event("input", {bubbles: true}));
+  const searched = box.querySelector(".scroll");
+  const qrows = box.querySelectorAll("tbody tr").length;
+  const qover = searched.scrollHeight > searched.clientHeight + 50;
+  const qtop = searched.scrollTop;
+  q.value = "";
+  q.dispatchEvent(new Event("input", {bubbles: true}));
   document.querySelector('button[data-tab="done"]').click();
   const done = box.querySelector(".scroll, .empty");
   report({vw: measure().vw, bad: measure().bad, vh, height, rows, inside, stuck, barTop, kept,
-          top: done && done.scrollTop !== undefined ? done.scrollTop : 0});
+          qrows, qover, qtop, top: done && done.scrollTop !== undefined ? done.scrollTop : 0});
 }, 1500);
 "#;
     for (width, height) in [(360, 800), (1280, 900)] {
@@ -3160,6 +3297,12 @@ setTimeout(() => {
             "{width}: the tabs moved: {r}"
         );
         assert_eq!(r["kept"], 600, "{width}: a redraw lost the place: {r}");
+        assert!(r["qrows"].as_u64().unwrap() >= 30, "{width}: {r}");
+        assert_eq!(r["qover"], true, "{width}: the matches fit the box: {r}");
+        assert_eq!(
+            r["qtop"], 0,
+            "{width}: a search did not start at the top: {r}"
+        );
         assert_eq!(
             r["top"], 0,
             "{width}: another tab did not start at the top: {r}"

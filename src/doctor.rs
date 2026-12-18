@@ -40,6 +40,23 @@ impl Report {
 
     pub fn format(&self) -> String {
         let mut out = String::new();
+        let needs: Vec<&Check> = self
+            .checks
+            .iter()
+            .filter(|c| c.status != Status::Ok)
+            .collect();
+        if !needs.is_empty() {
+            out.push_str("Needs you:\n");
+            for c in &needs {
+                let tag = if c.status == Status::Fail {
+                    "FAIL"
+                } else {
+                    "warn"
+                };
+                out.push_str(&format!("  {tag}  {}  {}\n", c.name, c.detail));
+            }
+            out.push('\n');
+        }
         for c in &self.checks {
             let tag = match c.status {
                 Status::Ok => "ok  ",
@@ -3821,6 +3838,68 @@ fn telegram_digest_check(checks: &mut Vec<Check>, cfg: &Config, last_sent: Optio
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn format_lists_what_needs_you_before_the_full_report() {
+        let report = Report {
+            checks: vec![
+                Check {
+                    name: "config".into(),
+                    status: Status::Ok,
+                    detail: "present".into(),
+                    hint: None,
+                },
+                Check {
+                    name: "service".into(),
+                    status: Status::Fail,
+                    detail: "not loaded".into(),
+                    hint: Some("atr service install".into()),
+                },
+            ],
+            problems: 1,
+        };
+        let text = report.format();
+        let needs = text.find("Needs you:").unwrap();
+        let full = text.find("ok    config").unwrap();
+        assert!(needs < full, "{text}");
+        assert!(text.contains("FAIL  service  not loaded"), "{text}");
+        assert!(text.contains("1 problem\n"), "{text}");
+    }
+
+    #[test]
+    fn format_keeps_a_warn_hint_on_the_report_not_the_summary() {
+        let report = Report {
+            checks: vec![Check {
+                name: "desktop login".into(),
+                status: Status::Warn,
+                detail: "automatic login is off".into(),
+                hint: Some("turn on automatic login".into()),
+            }],
+            problems: 0,
+        };
+        let text = report.format();
+        let lines: Vec<&str> = text.lines().collect();
+        let summary = lines
+            .iter()
+            .position(|l| l.starts_with("  warn") && l.contains("desktop login"))
+            .unwrap();
+        assert!(
+            !lines[summary + 1].contains("fix:"),
+            "summary row has no hint under it: {lines:?}"
+        );
+        let report_at = lines
+            .iter()
+            .position(|l| l.starts_with("warn") && l.contains("desktop login"))
+            .unwrap();
+        assert!(
+            lines[report_at + 1]
+                .trim_start()
+                .starts_with("fix: turn on automatic login"),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     fn proof_repo_check_names_tables_that_cannot_work() {
         let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
@@ -3882,7 +3961,6 @@ mod tests {
         );
     }
 
-    use super::*;
     use jiff::SignedDuration;
 
     /// #307: what `atr doctor` says about Android. Each case is a host under

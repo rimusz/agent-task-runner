@@ -634,6 +634,37 @@ impl Db {
     /// one already recorded (a plain heartbeat carries no task report).
     pub fn hub_record_heartbeat(&self, h: &HubHeartbeat) -> Result<()> {
         let conn = self.lock();
+        Self::record_heartbeat_on(&conn, h)
+    }
+
+    /// [`Self::hub_record_heartbeat`] for a report without the hub's key:
+    /// the stored `intake_paused` (in `detail`, which the hub's watch reads)
+    /// is kept, read and written under one lock so a concurrent keyed report
+    /// is never overwritten.
+    pub fn hub_record_heartbeat_keeping_pause(&self, h: &HubHeartbeat) -> Result<()> {
+        let conn = self.lock();
+        let old: Option<String> = conn
+            .query_row(
+                "SELECT detail FROM hub_heartbeats WHERE worker = ?1",
+                params![h.worker],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let paused = old
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+            .and_then(|v| v.get("intake_paused").and_then(|p| p.as_bool()))
+            .unwrap_or(false);
+        let mut h = h.clone();
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&h.detail) {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("intake_paused".into(), paused.into());
+                h.detail = v.to_string();
+            }
+        }
+        Self::record_heartbeat_on(&conn, &h)
+    }
+
+    fn record_heartbeat_on(conn: &rusqlite::Connection, h: &HubHeartbeat) -> Result<()> {
         conn.execute(
             "INSERT INTO hub_heartbeats (worker, at, version, interval_secs, running, queued,
                  detail, last_event, last_event_at, reports)
