@@ -11,6 +11,7 @@
 
 use super::*;
 use crate::items::{self, Item, Status};
+use crate::util::ResultLogExt;
 
 pub(super) const ITEMS_OFF: &str = "items are off; set [telegram.items] enabled = true";
 const OWNER_ONLY: &str = "only an owner ([[telegram.agent.owner]]) can use items";
@@ -39,7 +40,7 @@ fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
 
 /// Run one items command (`name` from the command table, without the slash).
 pub(super) fn handle(shared: &Shared, chat: i64, name: &str, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !items::enabled(&cfg) {
         return reply(chat, ITEMS_OFF);
     }
@@ -62,7 +63,7 @@ pub(super) fn handle_for_session(
     session_key: &str,
     cmd: &str,
 ) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !items::enabled(&cfg) {
         return reply(chat, ITEMS_OFF);
     }
@@ -438,7 +439,7 @@ pub(super) fn quick_reply(
     data: &str,
     message_id: Option<i64>,
 ) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let settle = |text: String, toast: &str| Outgoing {
         chat_id: chat,
         text,
@@ -517,7 +518,7 @@ pub(super) fn quick_reply(
 /// linked to the task. None while items are off, or when it could not be
 /// made: the task is queued either way, and an error is only logged.
 pub(super) fn item_for_new_task(shared: &Shared, chat: i64, key: &str, title: &str) -> Option<i64> {
-    if !items::enabled(&shared.config.read().unwrap()) {
+    if !items::enabled(&crate::util::read_or_recover(&shared.config)) {
         return None;
     }
     let origin = super::watch::Target::here(chat).encode();
@@ -529,14 +530,17 @@ pub(super) fn item_for_new_task(shared: &Shared, chat: i64, key: &str, title: &s
         Ok(id) => Some(id),
         Err(e) => {
             tracing::warn!(task = %key, "items: no item for the new task: {e:#}");
-            let _ = shared.db.meta_set(
-                items::LAST_ERROR_KEY,
-                &format!(
-                    "{} {}",
-                    crate::db::now_rfc3339(),
-                    items::clean(&format!("{e:#}"), 300)
-                ),
-            );
+            shared
+                .db
+                .meta_set(
+                    items::LAST_ERROR_KEY,
+                    &format!(
+                        "{} {}",
+                        crate::db::now_rfc3339(),
+                        items::clean(&format!("{e:#}"), 300)
+                    ),
+                )
+                .or_log("db.meta_set");
             None
         }
     }

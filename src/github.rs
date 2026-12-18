@@ -1,4 +1,5 @@
 use crate::app::Shared;
+use crate::util::ResultLogExt;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
@@ -157,14 +158,14 @@ pub async fn poll_loop(shared: Arc<Shared>) {
     loop {
         note_poller(&shared, &mut seen);
         let (enabled, interval) = {
-            let cfg = shared.config.read().unwrap();
+            let cfg = crate::util::read_or_recover(&shared.config);
             (
                 cfg.intake_allows(crate::task::SourceKind::Github),
                 cfg.github_poll_interval,
             )
         };
         let (probe, cfg) = {
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = crate::util::read_or_recover(&shared.config).clone();
             (enabled || cfg.shadow.enabled, cfg)
         };
         if probe {
@@ -197,7 +198,7 @@ pub async fn poll_once(shared: &Shared) -> Result<()> {
         tracing::debug!("intake paused; skip github poll");
         return Ok(());
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.intake_allows(crate::task::SourceKind::Github) {
         return Ok(());
     }
@@ -351,14 +352,17 @@ async fn poll_repo(
                         .is_empty()
                     && crate::target_branch::get(&shared.db, &key).is_none()
                 {
-                    let _ = crate::target_branch::set(&shared.db, &key, t);
+                    crate::target_branch::set(&shared.db, &key, t).or_log("target_branch.set");
                 }
             }
             if lane_label.is_some() {
                 rerun_review_on_new_head(shared, &key, issue.number, &issue.head, existed)?;
             }
             if !labels.is_empty() {
-                let _ = shared.db.set_task_labels(&key, &labels.join(","));
+                shared
+                    .db
+                    .set_task_labels(&key, &labels.join(","))
+                    .or_log("db.set_task_labels");
             }
             if let Err(e) = ingest_comments(shared, cfg, gh, github, &key, issue.number).await {
                 tracing::debug!(task = %key, "comment poll: {e:#}");

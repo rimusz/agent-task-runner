@@ -14,7 +14,8 @@ use std::process::ExitCode;
 #[command(
     name = "atr",
     version = atr::VERSION,
-    about = "Agent task runner for official CLI subscriptions"
+    about = "Agent task runner for official CLI subscriptions",
+    after_help = COMMAND_AREAS
 )]
 struct Cli {
     #[arg(long, global = true, env = "ATR_CONFIG")]
@@ -37,6 +38,7 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Write config, prompt, launcher. TTY asks about the user service.
+    #[command(after_help = INIT_EXAMPLES)]
     Init {
         /// Accept defaults (non-interactive).
         #[arg(long)]
@@ -136,6 +138,7 @@ enum Cmd {
         body_file: Option<PathBuf>,
     },
     /// Enqueue a generic task (prompt + optional workspace). No issue number.
+    #[command(after_help = ADD_EXAMPLES)]
     Add {
         /// Prompt text (or use --body / --body-file / stdin).
         prompt: Option<String>,
@@ -240,6 +243,7 @@ enum Cmd {
         sess: CliSessionArgs,
     },
     /// Show providers, inflight tasks, and grouped task health.
+    #[command(after_help = STATUS_EXAMPLES)]
     Status {
         /// Print the machine-readable JSON snapshot.
         #[arg(long)]
@@ -312,7 +316,7 @@ enum Cmd {
         cmd: Option<DriverCmd>,
     },
     /// List tasks, show one, or remove finished ones.
-    #[command(subcommand_negates_reqs = true)]
+    #[command(subcommand_negates_reqs = true, after_help = TASKS_EXAMPLES)]
     Tasks {
         #[command(subcommand)]
         cmd: Option<TasksCmd>,
@@ -352,6 +356,7 @@ enum Cmd {
         json: bool,
     },
     /// One ok/warn/FAIL line per check. Missing config: offers `atr init` on a TTY.
+    #[command(after_help = DOCTOR_EXAMPLES)]
     Doctor {
         /// Render two prompts per provider and assert the cache prefix is stable.
         #[arg(long)]
@@ -382,8 +387,12 @@ enum Cmd {
     },
     /// Prune old worktrees, events, runs, and (opt-in) task rows or CLI session files.
     Gc {
+        /// Show what would be removed and change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
         /// Remove dirty worktrees too.
         #[arg(long)]
         force: bool,
@@ -465,7 +474,14 @@ enum Cmd {
     /// Restore the previous binary, config, and database; refresh the atr
     /// skill; restart the worker and then the hub. Refuses while the worker
     /// has work in flight.
-    Rollback,
+    Rollback {
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show what would be restored and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Full reset: stop and remove the service, delete atr's config, data, logs, and skills.
     Reset {
         /// Skip the confirmation prompt.
@@ -661,6 +677,12 @@ enum LessonsCmd {
         repo: String,
         #[arg(long)]
         id: Option<i64>,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show how many lessons would be removed and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Pin a lesson so pruning never drops it.
     Pin { id: i64 },
@@ -862,6 +884,9 @@ enum TasksCmd {
         keys: Vec<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -976,6 +1001,12 @@ enum ServiceCmd {
         /// Remove only this one.
         #[arg(long, value_enum)]
         only: Option<atr::service::Kind>,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show what would be removed and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Restart the worker first, then the hub. Refuses while the worker has
     /// running, queued or open-session work.
@@ -1032,7 +1063,15 @@ enum GithubTokenCmd {
     /// Owners, env var names, status and days left (never values).
     List,
     /// Remove <owner>'s mapping and its value from shadow.env.
-    Remove { owner: String },
+    Remove {
+        owner: String,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show what would be removed and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1136,12 +1175,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             atr::bootlog::trim_at_start();
             let shared = Shared::open(path)?;
             {
-                let log = shared.config.read().unwrap().log.clone();
+                let log = atr::util::read_or_recover(&shared.config).log.clone();
                 atr::logrotate::init_tracing(Some(&log));
             }
             atr::bootlog::spawn_watch();
             if import_history {
-                let cfg = shared.config.read().unwrap().clone();
+                let cfg = atr::util::read_or_recover(&shared.config).clone();
                 if cfg.hub.enabled && role != app::Role::Worker {
                     let dropped = atr::hub::import_history(&shared.db, &cfg)?;
                     tracing::warn!(
@@ -1298,7 +1337,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 read_body(body, body_file)?
             };
             let shared = open_after_init(path, "atr add").await?;
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
             atr::task::check_prompt_bytes(&text, cfg.max_prompt_bytes)?;
             // Before http_create: any error from it falls back to a local submit.
             cfg.ensure_one_class_label(&labels.join(","))?;
@@ -1514,7 +1553,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Ask { prompt, sess } => {
             let shared = open_after_init(path, "atr ask").await?;
             {
-                let log = shared.config.read().unwrap().log.clone();
+                let log = atr::util::read_or_recover(&shared.config).log.clone();
                 atr::logrotate::init_session_tracing(&log);
             }
             atr::tui::run_oneshot(shared, sess.into_tui_opts(Some(prompt), true)).await
@@ -1522,7 +1561,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Tui { prompt, sess } => {
             let shared = open_after_init(path, "atr tui").await?;
             {
-                let log = shared.config.read().unwrap().log.clone();
+                let log = atr::util::read_or_recover(&shared.config).log.clone();
                 atr::logrotate::init_session_tracing(&log);
             }
             atr::tui::run(shared, sess.into_tui_opts(prompt, false)).await
@@ -1845,8 +1884,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let shared = Shared::open(path)?;
             match cmd {
-                Some(TasksCmd::Rm { keys, dry_run }) => {
-                    app::remove_tasks(&shared, &keys, dry_run)?;
+                Some(TasksCmd::Rm { keys, dry_run, yes }) => {
+                    let preview = format!("would remove {}", keys.join(" "));
+                    if let Some(code) = confirm_or_stop("atr tasks rm", &preview, yes, dry_run)? {
+                        if dry_run {
+                            app::remove_tasks(&shared, &keys, true)?;
+                        }
+                        return Ok(code);
+                    }
+                    app::remove_tasks(&shared, &keys, false)?;
                 }
                 None => {
                     app::print_tasks(&shared, key.as_deref(), verbose, repo.as_deref())?;
@@ -1866,7 +1912,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let shared = Shared::open(path)?;
             if plan {
-                let cfg = shared.config.read().unwrap().clone();
+                let cfg = atr::util::read_or_recover(&shared.config).clone();
                 let rows = atr::plan_usage::refresh(&cfg.providers, &shared.db).await;
                 if json {
                     println!(
@@ -1926,7 +1972,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let mut report =
                 atr::doctor::run_with_probe(&cfg, &path, cache, probe_opts.as_ref()).await;
             if let Ok(shared) = Shared::open(path.clone()) {
-                let cfg = shared.config.read().unwrap().clone();
+                let cfg = atr::util::read_or_recover(&shared.config).clone();
                 atr::selfheal::push_queue_checks(&mut report.checks, &cfg, &shared);
                 report.problems = report
                     .checks
@@ -1960,6 +2006,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Gc {
             dry_run,
+            yes,
             force,
             older_than,
             history_older_than,
@@ -1977,13 +2024,26 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 .transpose()?;
             let shared = Shared::open(path)?;
             let filter = tasks.then_some(atr::gc::TaskGc { repo, status });
-            let report = atr::gc::run(&shared, dry_run, force, older, history, filter.as_ref())?;
-            print!("{}", report.text(dry_run));
+            if let Some(code) = confirm_or_stop(
+                "atr gc",
+                "would prune old worktrees, events, runs, and opted-in task rows",
+                yes,
+                dry_run,
+            )? {
+                if dry_run {
+                    let report =
+                        atr::gc::run(&shared, true, force, older, history, filter.as_ref())?;
+                    print!("{}", report.text(true));
+                }
+                return Ok(code);
+            }
+            let report = atr::gc::run(&shared, false, force, older, history, filter.as_ref())?;
+            print!("{}", report.text(false));
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Compare { cmd } => {
             let shared = Shared::open(path.clone())?;
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
             match cmd {
                 CompareCmd::Show { key, json } => {
                     if json {
@@ -1998,7 +2058,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Lessons { cmd } => {
             let shared = Shared::open(path.clone())?;
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
             let repo_name = |r: &str| -> String {
                 cfg.resolve_repo_filter(r)
                     .map(|e| e.name)
@@ -2041,8 +2101,24 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         );
                     }
                 }
-                LessonsCmd::Clear { repo, id } => {
+                LessonsCmd::Clear {
+                    repo,
+                    id,
+                    yes,
+                    dry_run,
+                } => {
                     let name = repo_name(&repo);
+                    let rows = shared.db.list_lessons(Some(&name))?;
+                    let n = match id {
+                        Some(id) => rows.iter().filter(|r| r.id == id).count(),
+                        None => rows.len(),
+                    };
+                    let preview = format!("would remove {n} lesson(s) from {name}");
+                    if let Some(code) =
+                        confirm_or_stop("atr lessons clear", &preview, yes, dry_run)?
+                    {
+                        return Ok(code);
+                    }
                     let n = shared.db.clear_lessons(&name, id)?;
                     println!("removed {n} lesson(s) from {name}");
                 }
@@ -2073,7 +2149,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     None => None,
                 };
                 let as_json = json || output.is_some();
-                let cfg = shared.config.read().unwrap().clone();
+                let cfg = atr::util::read_or_recover(&shared.config).clone();
                 let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
                 let tz = &cfg.display_timezone;
                 let text = if as_json {
@@ -2228,7 +2304,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             println!("{msg}");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Rollback => {
+        Cmd::Rollback { yes, dry_run } => {
+            if let Some(code) = confirm_or_stop(
+                "atr rollback",
+                "would restore the previous binary, config, and database, then restart services",
+                yes,
+                dry_run,
+            )? {
+                return Ok(code);
+            }
             let msg = atr::upgrade::rollback(&path)?;
             println!("{msg}");
             Ok(ExitCode::SUCCESS)
@@ -2287,7 +2371,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 ServiceCmd::Upgrade { dry_run, force } => {
                     atr::service::upgrade_cmd(&path, atr::service::UpgradeOpts { force, dry_run })?
                 }
-                ServiceCmd::Uninstall { only } => {
+                ServiceCmd::Uninstall { only, yes, dry_run } => {
+                    let which = match only {
+                        Some(k) => format!("{k:?}").to_ascii_lowercase(),
+                        None => "worker and hub".to_string(),
+                    };
+                    let preview = format!("would stop and remove the {which} service");
+                    if let Some(code) =
+                        confirm_or_stop("atr service uninstall", &preview, yes, dry_run)?
+                    {
+                        return Ok(code);
+                    }
                     atr::service::uninstall_with_ops(&pair, only, &atr::service::SystemOps)?
                 }
                 ServiceCmd::Restart { only, force } => {
@@ -2333,7 +2427,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     atr::gh_token_cli::set(&path, &owner, env_var.as_deref(), &tok)?
                 }
                 GithubTokenCmd::List => atr::gh_token_cli::list(&path)?,
-                GithubTokenCmd::Remove { owner } => atr::gh_token_cli::remove(&path, &owner)?,
+                GithubTokenCmd::Remove {
+                    owner,
+                    yes,
+                    dry_run,
+                } => {
+                    let preview = format!("would remove the GitHub token mapping for {owner}");
+                    if let Some(code) =
+                        confirm_or_stop("atr github token remove", &preview, yes, dry_run)?
+                    {
+                        return Ok(code);
+                    }
+                    atr::gh_token_cli::remove(&path, &owner)?
+                }
             };
             print!("{text}");
             Ok(ExitCode::SUCCESS)
@@ -2357,6 +2463,29 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Print `preview`, then the same confirm rules as `atr reset`.
+/// `Ok(None)` means proceed. `Ok(Some(code))` means stop (dry-run or abort).
+fn confirm_or_stop(cmd: &str, preview: &str, yes: bool, dry_run: bool) -> Result<Option<ExitCode>> {
+    println!("{preview}");
+    if dry_run {
+        println!("dry run: nothing changed");
+        return Ok(Some(ExitCode::SUCCESS));
+    }
+    let tty = std::io::stdin().is_terminal();
+    if atr::reset::confirm_named(cmd, yes, dry_run, tty)? == atr::reset::Confirm::Ask {
+        use std::io::{BufRead, Write};
+        print!("Proceed? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if !atr::reset::answer_is_yes(&line) {
+            println!("aborted; nothing changed");
+            return Ok(Some(ExitCode::FAILURE));
+        }
+    }
+    Ok(None)
 }
 
 fn read_body(body: Option<String>, file: Option<PathBuf>) -> Result<String> {
@@ -2386,6 +2515,38 @@ fn read_stdin_body() -> Result<String> {
     Ok(s)
 }
 
+const COMMAND_AREAS: &str = "\
+Commands by area:
+  Setup: init, doctor, config, providers, driver, skills, service, logs, upgrade, rollback, reset, gc, selfheal
+  Run: add, submit, ask, tui, message, serve, mcp, status, tasks, usage, slots, cancel, retry, repair, pause, resume, ui
+  Machines: repos, worker, hub
+  GitHub and chat: github, telegram, slack, shadow, lessons, compare, triage";
+
+const INIT_EXAMPLES: &str = "\
+Examples:
+  atr init
+  atr init --yes";
+
+const ADD_EXAMPLES: &str = "\
+Examples:
+  atr add \"what is 2+2?\"
+  atr add --repo example/app-repo \"fix the footer\"";
+
+const STATUS_EXAMPLES: &str = "\
+Examples:
+  atr status
+  atr status --watch";
+
+const TASKS_EXAMPLES: &str = "\
+Examples:
+  atr tasks
+  atr tasks demo-1";
+
+const DOCTOR_EXAMPLES: &str = "\
+Examples:
+  atr doctor
+  atr doctor --json";
+
 const SUBMIT_EXAMPLES: &str = "\
 Examples:
   atr submit my-task \"also fix the footer\"
@@ -2404,7 +2565,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
             provider,
         } => {
             let shared = open_after_init(path, "atr triage run").await?;
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
             atr::task::validate_overrides(&cfg, provider.as_deref(), None, &[] as &[String])?;
             let entry = cfg
                 .resolve_repo_filter(&repo)
@@ -2605,6 +2766,69 @@ mod tests {
             msg.contains("unexpected argument") || msg.contains("--nope"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn destructive_commands_take_yes_and_dry_run() {
+        let cases = [
+            ["atr", "gc", "--dry-run", "--yes", "", ""].as_slice(),
+            ["atr", "rollback", "--dry-run", "--yes", "", ""].as_slice(),
+            ["atr", "tasks", "rm", "demo-1", "--yes", "--dry-run"].as_slice(),
+            ["atr", "lessons", "clear", "--repo", "app", "--yes"].as_slice(),
+            ["atr", "github", "token", "remove", "example", "--dry-run"].as_slice(),
+            ["atr", "service", "uninstall", "--yes", "--dry-run", ""].as_slice(),
+        ];
+        for args in cases {
+            let args: Vec<&str> = args.iter().copied().filter(|s| !s.is_empty()).collect();
+            Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{}: {e}", args.join(" ")));
+        }
+        let err = atr::reset::confirm_named("atr tasks rm", false, false, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("atr tasks rm") && msg.contains("--yes"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn root_help_lists_commands_by_area() {
+        let help = Cli::try_parse_from(["atr", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("Commands by area:"), "{help}");
+        assert!(
+            help.contains("Setup:") && help.contains("selfheal"),
+            "{help}"
+        );
+        assert!(help.contains("Run:") && help.contains("submit"), "{help}");
+        assert!(
+            help.contains("Machines:") && help.contains("worker"),
+            "{help}"
+        );
+        assert!(
+            help.contains("GitHub and chat:") && help.contains("triage"),
+            "{help}"
+        );
+        // The normal command list stays, so existing names are still in --help.
+        assert!(help.contains("init"), "{help}");
+    }
+
+    #[test]
+    fn used_commands_include_examples() {
+        for (args, needle) in [
+            (["atr", "init", "--help"], "atr init --yes"),
+            (["atr", "add", "--help"], "atr add \"what is 2+2?\""),
+            (["atr", "status", "--help"], "atr status --watch"),
+            (["atr", "tasks", "--help"], "atr tasks demo-1"),
+            (["atr", "doctor", "--help"], "atr doctor --json"),
+        ] {
+            let help = Cli::try_parse_from(args).unwrap_err().to_string();
+            assert!(
+                help.contains(needle),
+                "{} missing {needle}\n{help}",
+                args.join(" ")
+            );
+        }
     }
 
     #[test]

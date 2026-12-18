@@ -21,9 +21,7 @@ static CACHE: Mutex<Option<HashMap<String, (Instant, bool)>>> = Mutex::new(None)
 /// scheduler loop does not spawn a process per tick per task.
 pub fn session_ready(check: &str) -> bool {
     let now = Instant::now();
-    if let Some((at, ok)) = CACHE
-        .lock()
-        .unwrap()
+    if let Some((at, ok)) = crate::util::lock_or_recover(&CACHE)
         .get_or_insert_with(HashMap::new)
         .get(check)
         .copied()
@@ -33,9 +31,7 @@ pub fn session_ready(check: &str) -> bool {
         }
     }
     let ok = probe(check);
-    CACHE
-        .lock()
-        .unwrap()
+    crate::util::lock_or_recover(&CACHE)
         .get_or_insert_with(HashMap::new)
         .insert(check.to_string(), (now, ok));
     ok
