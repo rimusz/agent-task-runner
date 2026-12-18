@@ -149,6 +149,36 @@ The last row is how long launchd lets a stopping service take before it kills it
 
 Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
 
+### Trust model: one shared key
+
+The hub and its workers share **one** key: the same file content in `[hub] command_token_file` on the hub and in `[hub_report] command_token_file` on every worker. There is no per-worker key and no scope. Treat every host that holds it as fully trusted, the same as the hub (#555).
+
+What the key lets its holder do:
+
+| Where | Route | With the key |
+|---|---|---|
+| hub | `POST /hub/command` | drain or undrain any worker (with `--cancel`, cancel its tasks), `/hub reassign` and `/hub reset` any cycle, read `/hosts` and `/hub cycles` |
+| hub | `POST /hub/report` | send a report as **any** `[[worker]]` name: the key is not tied to a worker, so a keyed report for another name is taken as that worker's (its chat buttons are kept, watch incidents and the stuck clock count it) |
+| every worker | `POST /worker/chat` | run any task command there (`/add`, `/code`, `/test`, `/task`, `/diff`, `/steer`, `/cancel`, `/retry`, `/approve`, `/pr`), the listings (`/tasks`, `/usage`, `/shadow`, `/repos`, `/providers`, `/doctor`, `/tokens`, `/diag`), provider switches (`/enable`, `/disable`, and `/providers` add, enable, disable, move or model), chat with its assistant, and tap its buttons |
+| every worker | `POST /worker/task` | queue any same-branch coding task on a repo and branch that worker has; `title`, `body` and `labels` come from the caller (per-PR watch uses this route for a fix) |
+
+So whoever reads one worker's key file (or takes over that host) can command the hub and every other worker. A worker cannot tell the hub from another worker, and the hub cannot tell which worker sent a keyed request.
+
+What still holds:
+
+- The key only travels over `https://` or to loopback (`http://127.0.0.1`, `localhost`, `[::1]`). The worker sends it on a report only when that check passes, and the hub's sends to a worker do the same, so atr does not send the key anywhere else and never logs or shows it. A plain-http `hub_url` to a host that is not loopback only withholds the key: the worker still sends the report. Cancels in the reply are still applied, and the reply's `hub_version`, `upgrade_slot` and `upgrade_hold` are still stored; `[upgrade] follow_hub` follows them.
+- A missing or wrong key on `POST /hub/command`, `POST /worker/chat` and `POST /worker/task` is answered 401 from the headers, before the body is read, and logged on the receiving side as `http: refused a request` with the route and the reason (`missing key` or `invalid key`; never the key). A foreign `Origin` (403) and a body over the route's size cap (413) are logged the same way ([REMOTE-ACCESS.md](REMOTE-ACCESS.md)). A wrong key on `POST /hub/report` is not a 401. The hub logs `hub: a report came with a key that is not [hub] command_token_file; taken as one without a key` and takes the report as one without a key. A report with no key is the same outcome, and that case logs nothing.
+- With or without `[hub] command_token_file` set on the hub, a report without the key is still taken from any host that can reach the hub, as the `[[worker]]` it names. It updates that worker's heartbeat and, when it carries a task event, a boot, a stored card, or a prompt or login alert, makes the hub read that worker's `/status` now. It can queue that worker's task cards (only a task card's own buttons; chat buttons need the key) and its needs_attention lines. It can clear that worker's pending hub cancels: keys the report lists as cancelled, and tasks it reports finished or failed, are dropped, and the reply still names what is left to cancel. It can be given the upgrade slot. It never decides a lane: outcomes come from the worker's `/status`. A watch auto-retry runs only for a failure that came with the key, and a report without the key does not change the text or outcome of a failure that came with the key, move the stuck clock, or say that the worker runs watch itself.
+
+Keep it that way:
+
+- Run the hub and all its workers under the same owner, and give the key file mode `0600`, outside any repo. atr does not check that mode.
+- Limit who can reach the routes: on a tailnet, an ACL that lets only the workers reach the hub's port and only the hub reach the workers' `/worker/*` (Tailscale Serve can publish just `/status` and `/worker/` paths).
+- To rotate it, write the new key into the same file on the hub and on every worker. Each request reads that file, so the new key is used on the next request. A restart or SIGHUP is needed only when the path in the config changes; saving that config file reloads it within a few seconds too. Until a host has the new key, `POST /hub/command`, `POST /worker/chat` and `POST /worker/task` are refused (401), and its reports are taken as reports without a key: they can still queue task cards and needs_attention lines, clear pending cancels and be given the upgrade slot.
+- A host you do not trust as much as the hub should not hold the key: leave `[hub_report] command_token_file` empty there. It still reports and gets work; task commands, the assistant and per-PR watch fixes through the hub then do not reach it.
+
+Per-worker or scoped keys are not built (see [Not built yet](#not-built-yet)).
+
 ## Reports, heartbeats and what is still polled
 
 | Direction | How | When |
@@ -751,6 +781,7 @@ SQLite `state_db` of the hub process:
 
 ## Not built yet
 
+- **Per-worker or scoped keys.** One shared key gives every holder full trust ([Trust model](#trust-model-one-shared-key)). Keys per worker, or keys limited to some routes, need a design (key ids, how the hub maps a key to a worker, rotation, a fallback for configs with one key) and are not built.
 - **Worker logs on the hub dashboard.** `/status` carries no log lines, so the page shows the hub's own log only. Read a worker's log on that machine with `atr logs`. A worker's pushed reports carry task keys and counts, no log lines.
 - **Shared config.** Workers do not clone a repo the hub adds (they report the missing checkout), and the version reaches a worker by its own poll, not by a push.
 - **Difficulty and routing on the main view.** The routing reason is under **Details** on a task row; there is no per-task override from the page (it is read-only).
