@@ -2,15 +2,33 @@ use super::*;
 use jiff::Timestamp;
 use std::collections::HashSet;
 
+/// First wait after a dispatch pass fails, and the cap. A pass that keeps
+/// failing (the task list cannot be read) waits this long instead of the
+/// 100ms tick, doubling each time. One task's error does not use this: that
+/// task is skipped on its own clock ([`DispatchPauses`]).
+const DISPATCH_BACKOFF_START: Duration = Duration::from_millis(500);
+const DISPATCH_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
 pub async fn scheduler_loop(shared: Arc<Shared>) {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    // A long backoff must not be followed by a burst of banked 100ms ticks.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pauses = DispatchPauses::default();
+    let mut loop_wait = Duration::ZERO;
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = shared.kick.notified() => {}
         }
-        if let Err(e) = dispatch_available(&shared).await {
+        if let Err(e) = dispatch_matching(&shared, None, &mut pauses).await {
             tracing::error!("dispatch: {e:#}");
+            loop_wait = next_dispatch_backoff(loop_wait);
+            tokio::select! {
+                _ = tokio::time::sleep(loop_wait) => {}
+                _ = shared.kick.notified() => {}
+            }
+        } else {
+            loop_wait = Duration::ZERO;
         }
         shared
             .scheduler_passes
@@ -18,8 +36,54 @@ pub async fn scheduler_loop(shared: Arc<Shared>) {
     }
 }
 
+fn next_dispatch_backoff(prev: Duration) -> Duration {
+    if prev.is_zero() {
+        DISPATCH_BACKOFF_START
+    } else {
+        prev.saturating_mul(2).min(DISPATCH_BACKOFF_CAP)
+    }
+}
+
+/// Per-task skip window after a dispatch error on that task. Other tasks
+/// keep going. The wait doubles up to [`DISPATCH_BACKOFF_CAP`].
+#[derive(Default)]
+pub(super) struct DispatchPauses {
+    keys: HashMap<String, KeyPause>,
+}
+
+struct KeyPause {
+    until: std::time::Instant,
+    /// Wait used for this pause. The next error on the key waits twice this.
+    delay: Duration,
+}
+
+impl DispatchPauses {
+    fn prune(&mut self, now: std::time::Instant) {
+        self.keys.retain(|_, p| p.until > now);
+    }
+
+    fn paused(&self, key: &str, now: std::time::Instant) -> bool {
+        self.keys.get(key).is_some_and(|p| p.until > now)
+    }
+
+    fn note(&mut self, key: &str, now: std::time::Instant) {
+        let delay = self
+            .keys
+            .get(key)
+            .map(|p| p.delay.saturating_mul(2).min(DISPATCH_BACKOFF_CAP))
+            .unwrap_or(DISPATCH_BACKOFF_START);
+        self.keys.insert(
+            key.to_string(),
+            KeyPause {
+                until: now + delay,
+                delay,
+            },
+        );
+    }
+}
+
 pub async fn dispatch_available(shared: &Arc<Shared>) -> Result<()> {
-    dispatch_matching(shared, None).await
+    dispatch_matching(shared, None, &mut DispatchPauses::default()).await
 }
 
 /// Dispatch at most the runnable work for one task key. Used by `atr tui`
@@ -31,7 +95,7 @@ pub async fn dispatch_key(shared: &Arc<Shared>, key: &str) -> Result<()> {
     // unconsumed. Reclaim first so this tick can start a real turn.
     let _ = reclaim_dead_open_run(shared, key);
     let _ = requeue_if_pending(shared, key);
-    dispatch_matching(shared, Some(key)).await
+    dispatch_matching(shared, Some(key), &mut DispatchPauses::default()).await
 }
 
 /// Serve owns daemon work. TUI sessions (`cli-*`) are started only by
@@ -81,7 +145,30 @@ fn note_host_slot_wait(shared: &Shared, key: &str, wait: &crate::slots::SlotWait
     map.insert(key.to_string(), wait.cap);
 }
 
-pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) -> Result<()> {
+/// `?` for one task. In the serve loop (`isolate`) the error is logged, that
+/// task is paused, and the loop continues with the next key. A single-key
+/// dispatch returns the error.
+macro_rules! key_try {
+    ($isolate:expr, $pauses:expr, $key:expr, $expr:expr) => {
+        match $expr {
+            Ok(v) => v,
+            Err(e) => {
+                if $isolate {
+                    tracing::warn!(task = %$key, "dispatch: {e:#}");
+                    $pauses.note($key, std::time::Instant::now());
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    };
+}
+
+pub(super) async fn dispatch_matching(
+    shared: &Arc<Shared>,
+    only: Option<&str>,
+    pauses: &mut DispatchPauses,
+) -> Result<()> {
     // `atr serve` is stopping: what is queued now is for the next start.
     if shared.is_stopping() {
         return Ok(());
@@ -92,7 +179,12 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
     if hub_only && !crate::hub_chat::assistant::runs_here(shared) {
         return Ok(());
     }
-    let keys = order_runnable(shared)?;
+    // One task's error is logged and that task waits out its own backoff.
+    // The rest of this pass still runs. `only` (one key, from the TUI) still
+    // returns the error to its caller.
+    let isolate = only.is_none();
+    pauses.prune(std::time::Instant::now());
+    let keys = order_runnable(shared, pauses)?;
     if only.is_none() {
         // Forget slot waits of tasks that are no longer runnable.
         let mut waits = crate::util::lock_or_recover(&shared.slot_wait);
@@ -118,13 +210,16 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         if hub_only && !crate::telegram::is_assistant_key(&key) {
             continue;
         }
+        if pauses.paused(&key, std::time::Instant::now()) {
+            continue;
+        }
         if crate::util::lock_or_recover(&shared.inflight).contains_key(&key) {
             continue;
         }
-        if shared.db.open_run_for_task(&key)?.is_some() {
+        if key_try!(isolate, pauses, &key, shared.db.open_run_for_task(&key)).is_some() {
             continue;
         }
-        let Some(task) = shared.db.get_task(&key)? else {
+        let Some(task) = key_try!(isolate, pauses, &key, shared.db.get_task(&key)) else {
             continue;
         };
         if task.role == "parent" || task.role == "compare" {
@@ -137,7 +232,12 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             continue;
         }
         // Dependencies (`after:`). Separate from reaping / max_parallel.
-        match crate::deps::decide(&shared.db, &task)? {
+        match key_try!(
+            isolate,
+            pauses,
+            &key,
+            crate::deps::decide(&shared.db, &task)
+        ) {
             crate::deps::Decision::Ready => {}
             crate::deps::Decision::Waiting { pending } => {
                 tracing::debug!(
@@ -191,10 +291,10 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
                 continue;
             }
         }
-        if task_over_cap(&shared.db, &cfg, &key)? {
+        if key_try!(isolate, pauses, &key, task_over_cap(&shared.db, &cfg, &key)) {
             tracing::warn!(task = %key, "per-task wall clock exceeded");
             record_task_timeout(shared, &cfg, &task);
-            shared.db.set_status(&key, "failed")?;
+            key_try!(isolate, pauses, &key, shared.db.set_status(&key, "failed"));
             let branch = crate::target_branch::get(&shared.db, &key)
                 .map(|t| t.branch)
                 .unwrap_or_default();
@@ -292,7 +392,12 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
         if !slot_recheck_due {
             continue;
         }
-        let slot_pick = pick_with_slots(&cfg, &shared.db, &inflight, &task, &Clock::system())?;
+        let slot_pick = key_try!(
+            isolate,
+            pauses,
+            &key,
+            pick_with_slots(&cfg, &shared.db, &inflight, &task, &Clock::system())
+        );
         let pick = slot_pick.pick;
         if let Some(reason) = pick.route_reason.as_deref() {
             if task.route_reason != reason {
@@ -358,6 +463,11 @@ pub(super) async fn dispatch_matching(shared: &Arc<Shared>, only: Option<&str>) 
             }
             Err(e) => {
                 shared.release_inflight(&key, &kill);
+                if isolate {
+                    tracing::warn!(task = %key, "dispatch: {e:#}");
+                    pauses.note(&key, std::time::Instant::now());
+                    continue;
+                }
                 return Err(e);
             }
         }
@@ -703,15 +813,29 @@ pub(super) fn task_over_cap(db: &Db, cfg: &Config, key: &str) -> Result<bool> {
     Ok(std::time::Duration::try_from(age).unwrap_or_default() > cfg.task_timeout)
 }
 
-pub(super) fn order_runnable(shared: &Shared) -> Result<Vec<String>> {
+pub(super) fn order_runnable(shared: &Shared, pauses: &mut DispatchPauses) -> Result<Vec<String>> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let keys = shared.db.runnable_keys()?;
     let last_provider = shared.db.latest_finished_provider().ok().flatten();
     let clock = Clock::system();
     let mut scored: Vec<(i32, u8, String, String)> = Vec::new();
+    let now = std::time::Instant::now();
     for key in keys {
-        let Some(task) = shared.db.get_task(&key)? else {
+        // A task in its backoff stays in the list (slot waits are kept) but
+        // is not read again until the wait is over.
+        if pauses.paused(&key, now) {
+            scored.push((i32::MAX, u8::MAX, String::new(), key));
             continue;
+        }
+        let task = match shared.db.get_task(&key) {
+            Ok(Some(task)) => task,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(task = %key, "dispatch: {e:#}");
+                pauses.note(&key, now);
+                scored.push((i32::MAX, u8::MAX, String::new(), key));
+                continue;
+            }
         };
         let pref = task.provider.clone().filter(|s| !s.is_empty());
         let in_window = pref.as_ref().is_some_and(|p| {
@@ -755,4 +879,64 @@ pub(super) fn last_run_in_window(db: &Db, key: &str, provider: &Provider, clock:
 /// gap (#540), as from the task-type slots (`slots::exempt`).
 fn chat_turn(key: &str) -> bool {
     crate::telegram::is_assistant_key(key) || crate::tui::is_tui_key(key)
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+
+    #[test]
+    fn one_key_error_pauses_only_that_key_and_the_wait_grows() {
+        let mut pauses = DispatchPauses::default();
+        let now = std::time::Instant::now();
+        let mut ran = Vec::new();
+        for key in ["bad", "good", "bad"] {
+            if pauses.paused(key, now) {
+                continue;
+            }
+            if key == "bad" {
+                pauses.note(key, now);
+                continue;
+            }
+            ran.push(key);
+        }
+        assert_eq!(ran, ["good"]);
+        assert!(pauses.paused("bad", now));
+        assert!(!pauses.paused("good", now));
+        let first = pauses.keys["bad"].delay;
+        assert_eq!(first, DISPATCH_BACKOFF_START);
+        // Still inside the first window: not tried, so the wait does not grow.
+        assert!(pauses.paused("bad", now + Duration::from_millis(100)));
+        let later = now + first + Duration::from_millis(1);
+        assert!(!pauses.paused("bad", later));
+        pauses.note("bad", later);
+        assert_eq!(pauses.keys["bad"].delay, first * 2);
+        assert!(pauses.paused("bad", later));
+        assert!(!pauses.paused("bad", later + first * 2 + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn a_pass_error_backs_off_and_caps() {
+        let mut wait = Duration::ZERO;
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            wait = next_dispatch_backoff(wait);
+            seen.push(wait);
+        }
+        assert_eq!(seen[0], DISPATCH_BACKOFF_START);
+        assert!(seen[1] > seen[0]);
+        assert!(seen.iter().all(|d| *d <= DISPATCH_BACKOFF_CAP));
+        assert_eq!(*seen.last().unwrap(), DISPATCH_BACKOFF_CAP);
+    }
+
+    #[test]
+    fn an_expired_pause_is_dropped_so_the_next_error_starts_again() {
+        let mut pauses = DispatchPauses::default();
+        let now = std::time::Instant::now();
+        pauses.note("bad", now);
+        pauses.prune(now + DISPATCH_BACKOFF_CAP);
+        assert!(!pauses.paused("bad", now + DISPATCH_BACKOFF_CAP));
+        pauses.note("bad", now + DISPATCH_BACKOFF_CAP);
+        assert_eq!(pauses.keys["bad"].delay, DISPATCH_BACKOFF_START);
+    }
 }

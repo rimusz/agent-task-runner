@@ -707,7 +707,7 @@ cli = "{cli}"
     shared.db.finish_run(warm_run, "success", Some(0)).unwrap();
     let grok_run = shared.db.start_run("done-grok", "grok", "m").unwrap();
     shared.db.finish_run(grok_run, "success", Some(0)).unwrap();
-    let keys = order_runnable(&shared).unwrap();
+    let keys = order_runnable(&shared, &mut DispatchPauses::default()).unwrap();
     assert_eq!(keys[0], "warm", "in-window follow-up first: {keys:?}");
     assert_eq!(
         keys[1], "batch",
@@ -1149,7 +1149,7 @@ priority = 10
         .db
         .enqueue_message("test-new", "test", "test")
         .unwrap();
-    let keys = order_runnable(&shared).unwrap();
+    let keys = order_runnable(&shared, &mut DispatchPauses::default()).unwrap();
     assert_eq!(
         keys[0], "test-new",
         "priority 0 before priority 10: {keys:?}"

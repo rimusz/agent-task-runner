@@ -62,7 +62,7 @@ use pick::{apply_task_agent, log_skips, pick_detail, pick_with_slots, waiting_fo
 use review::{maybe_review, ReviewAfter};
 
 #[cfg(test)]
-use dispatch::{order_runnable, repo_inflight_count};
+use dispatch::{order_runnable, repo_inflight_count, DispatchPauses};
 #[cfg(test)]
 use execute::{
     ensure_session, interrupted_session_resumable, is_cap_same_session_retry, low_cache_hit,
