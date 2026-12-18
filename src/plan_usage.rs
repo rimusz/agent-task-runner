@@ -642,7 +642,7 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
         req = req.set(k, v);
     }
     match req.call() {
-        Ok(resp) => resp.into_string().map_err(|e| format!("read body: {e}")),
+        Ok(resp) => crate::util::read_string(resp).map_err(|e| format!("read body: {e}")),
         Err(ureq::Error::Status(code, _)) => Err(format!("http {code}")),
         Err(e) => Err(format!("http transport: {e}")),
     }
@@ -661,9 +661,9 @@ fn http_post_json(url: &str, headers: &[(&str, &str)], body: &str) -> Result<Str
         req = req.set(k, v);
     }
     match req.send_string(body) {
-        Ok(resp) => resp.into_string().map_err(|e| format!("read body: {e}")),
+        Ok(resp) => crate::util::read_string(resp).map_err(|e| format!("read body: {e}")),
         Err(ureq::Error::Status(code, resp)) => {
-            let text = resp.into_string().unwrap_or_default();
+            let text = crate::util::read_text(resp);
             Err(refresh_http_error(code, &text))
         }
         Err(e) => Err(format!("http transport: {e}")),

@@ -46,6 +46,9 @@ pub struct Plan {
     pub hub_state_db: PathBuf,
     pub hub_text: String,
     pub worker_text: String,
+    /// The single config as the plan read it: mutations refuse a file that
+    /// changed since (#594).
+    pub worker_raw: String,
     /// The config had `[hub] enabled = true`: the single process was a hub.
     pub hub_was_on: bool,
     /// Plain-word list of every edit, for the operator.
@@ -379,6 +382,7 @@ pub fn plan(pair: &Pair, port_free: impl Fn(&str) -> bool) -> Result<Plan> {
         hub_state_db,
         hub_text,
         worker_text,
+        worker_raw: text,
         hub_was_on,
         notes,
     })
@@ -443,6 +447,18 @@ fn write_like(path: &Path, text: &str, like: &Path) -> Result<()> {
     Ok(())
 }
 
+/// [`write_like`] for a config file a plan read as `was`: refused when it
+/// changed since, under the config lock (#594).
+fn write_like_if_unchanged(path: &Path, was: &str, text: &str, like: &Path) -> Result<()> {
+    crate::config_edit::locked(path, || {
+        crate::config_edit::replace_if_unchanged(path, was, text)?;
+        if let Ok(meta) = fs::metadata(like) {
+            let _ = fs::set_permissions(path, meta.permissions());
+        }
+        Ok(())
+    })
+}
+
 fn backup(pair: &Pair, cfg: &Config, plan: &Plan) -> Result<(PathBuf, Manifest)> {
     let root = backup_root(pair);
     let stamp = jiff::Timestamp::now()
@@ -503,6 +519,39 @@ fn set_old_hub_db_aside(hub_state_db: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Put back any hub state db files that [`set_old_hub_db_aside`] moved into
+/// `dir`, removing any newly created db at `hub_state_db` first (#594).
+fn restore_old_hub_db(hub_state_db: &Path, dir: &Path) -> Result<bool> {
+    let saved: Vec<(&str, PathBuf)> = ["", "-wal", "-shm"]
+        .into_iter()
+        .map(|suf| (suf, dir.join(format!("old-hub-state.db{suf}"))))
+        .filter(|(_, p)| p.exists())
+        .collect();
+    if saved.is_empty() {
+        return Ok(false);
+    }
+    for suf in ["", "-wal", "-shm"] {
+        let mut live = hub_state_db.to_path_buf().into_os_string();
+        live.push(suf);
+        let live = PathBuf::from(live);
+        if live.exists() {
+            fs::remove_file(&live)
+                .with_context(|| format!("remove aborted hub db {}", live.display()))?;
+        }
+    }
+    if let Some(parent) = hub_state_db.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    for (suf, from) in saved {
+        let mut dest = hub_state_db.to_path_buf().into_os_string();
+        dest.push(suf);
+        let dest = PathBuf::from(dest);
+        fs::rename(&from, &dest)
+            .with_context(|| format!("restore {} -> {}", from.display(), dest.display()))?;
+    }
+    Ok(true)
+}
+
 /// The newest migration backup that has not been rolled back.
 pub fn latest_backup(pair: &Pair) -> Option<(PathBuf, Manifest)> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(backup_root(pair))
@@ -518,8 +567,21 @@ pub fn latest_backup(pair: &Pair) -> Option<(PathBuf, Manifest)> {
 }
 
 /// Put the files of a migration back and reload the old worker service.
-/// Returns what it did, line by line. State dbs are never touched.
-fn restore(pair: &Pair, dir: &Path, m: &Manifest, ops: &dyn Ops) -> Result<Vec<String>> {
+/// Returns what it did, line by line.
+///
+/// When `wrote_worker` is `Some` (undoing a failed [`install`]), the snapshot
+/// is copied back over `m.worker_cfg` only while that file still holds the
+/// snapshot or the exact text this install wrote; otherwise it is left alone
+/// so an edit made in between survives (#594). When `restore_old_db` is true,
+/// any hub state db moved aside by [`set_old_hub_db_aside`] is put back.
+fn restore(
+    pair: &Pair,
+    dir: &Path,
+    m: &Manifest,
+    ops: &dyn Ops,
+    wrote_worker: Option<&str>,
+    restore_old_db: bool,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     ops.stop(&pair.name(Kind::Hub));
     if m.hub_service_saved {
@@ -530,22 +592,56 @@ fn restore(pair: &Pair, dir: &Path, m: &Manifest, ops: &dyn Ops) -> Result<Vec<S
         out.push(format!("stopped and removed {}", pair.name(Kind::Hub)));
     }
     let saved_cfg = dir.join(SAVED_CFG);
-    write_like(
-        &m.worker_cfg,
-        &fs::read_to_string(&saved_cfg).with_context(|| format!("read {}", saved_cfg.display()))?,
-        &saved_cfg,
-    )?;
-    out.push(format!("restored {}", m.worker_cfg.display()));
+    let saved_text =
+        fs::read_to_string(&saved_cfg).with_context(|| format!("read {}", saved_cfg.display()))?;
+    let worker_outcome = crate::config_edit::locked(&m.worker_cfg, || {
+        let outcome = match wrote_worker {
+            Some(wrote) => crate::config_edit::replace_if_one_of(
+                &m.worker_cfg,
+                &[saved_text.as_str(), wrote],
+                &saved_text,
+            )?,
+            None => {
+                crate::config_edit::write_atomic(&m.worker_cfg, &saved_text)?;
+                crate::config_edit::ReplaceOutcome::Written
+            }
+        };
+        if outcome == crate::config_edit::ReplaceOutcome::Written {
+            if let Ok(meta) = fs::metadata(&saved_cfg) {
+                let _ = fs::set_permissions(&m.worker_cfg, meta.permissions());
+            }
+        }
+        Ok(outcome)
+    })?;
+    match worker_outcome {
+        crate::config_edit::ReplaceOutcome::Written => {
+            out.push(format!("restored {}", m.worker_cfg.display()));
+        }
+        crate::config_edit::ReplaceOutcome::Changed => {
+            out.push(format!(
+                "left {} as it is (changed during the install; snapshot is in {})",
+                m.worker_cfg.display(),
+                saved_cfg.display()
+            ));
+        }
+    }
     if m.hub_cfg.exists() {
         let kept = dir.join("hub.toml.rolled-back");
-        fs::rename(&m.hub_cfg, &kept).or_else(|_| {
-            crate::util::copy_file(&m.hub_cfg, &kept).and_then(|_| Ok(fs::remove_file(&m.hub_cfg)?))
+        crate::config_edit::locked(&m.hub_cfg, || {
+            fs::rename(&m.hub_cfg, &kept).or_else(|_| {
+                crate::util::copy_file(&m.hub_cfg, &kept)
+                    .and_then(|_| Ok(fs::remove_file(&m.hub_cfg)?))
+            })?;
+            Ok(())
         })?;
         out.push(format!(
             "moved {} to {}",
             m.hub_cfg.display(),
             kept.display()
         ));
+    }
+    if restore_old_db && restore_old_hub_db(&m.hub_state_db, dir)? {
+        out.push(format!("restored {}", m.hub_state_db.display()));
     }
     if m.worker_service_saved {
         crate::util::copy_file(&dir.join(SAVED_WORKER_SERVICE), &m.worker_service)?;
@@ -595,7 +691,7 @@ pub fn rollback(pair: &Pair, force: bool, ops: &dyn Ops) -> Result<String> {
             open.join(", ")
         ));
     }
-    out.extend(restore(pair, &dir, &m, ops)?);
+    out.extend(restore(pair, &dir, &m, ops, None, false)?);
     out.push(format!(
         "kept {} and the worker's state db as they are; the backup stays in {}",
         m.hub_state_db.display(),
@@ -798,22 +894,46 @@ pub fn install(pair: &Pair, opts: &InstallOpts, bin: &Path, ops: &dyn Ops) -> Re
         let _ = fs::remove_dir_all(&dir);
         return Err(e);
     }
+    // Compare under the config lock before mutating anything (hub state db,
+    // hub.toml, service files): an edit made since `plan` must survive,
+    // without running `restore` (#594).
+    if let Err(e) = crate::config_edit::check_unchanged(&pair.worker_cfg, &plan.worker_raw) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
 
     let apply = || -> Result<Vec<String>> {
         set_old_hub_db_aside(&plan.hub_state_db, &dir)?;
-        write_like(&pair.hub_cfg, &plan.hub_text, &pair.worker_cfg)?;
+        if let Some(d) = pair.hub_cfg.parent() {
+            fs::create_dir_all(d)?;
+        }
+        crate::config_edit::locked(&pair.hub_cfg, || {
+            write_like(&pair.hub_cfg, &plan.hub_text, &pair.worker_cfg)
+        })?;
         // Before the hub starts: a new hub reads this at start and claims nothing.
         let hub_db = Db::open(&plan.hub_state_db)?;
         hub_db.meta_set("intake_paused", if start_paused { "1" } else { "0" })?;
         drop(hub_db);
-        write_like(&pair.worker_cfg, &plan.worker_text, &dir.join(SAVED_CFG))?;
+        write_like_if_unchanged(
+            &pair.worker_cfg,
+            &plan.worker_raw,
+            &plan.worker_text,
+            &dir.join(SAVED_CFG),
+        )?;
         crate::service::write_launcher_for(pair, bin)?;
         load_pair(pair, bin, ops, &plan.worker_listen, &plan.hub_listen, true)
     };
     let warnings = match apply() {
         Ok(w) => w,
         Err(e) => {
-            let undone = match restore(pair, &dir, &manifest, ops) {
+            let undone = match restore(
+                pair,
+                &dir,
+                &manifest,
+                ops,
+                Some(plan.worker_text.as_str()),
+                true,
+            ) {
                 Ok(lines) => format!("Put back:\n  {}", lines.join("\n  ")),
                 Err(e2) => format!(
                     "Putting it back also failed ({e2:#}); the saved files are in {}",
@@ -1516,5 +1636,171 @@ label = "atr:go"
         let ops = RecOps::default();
         install_with_ops(&pair, &split_opts(), Path::new(BIN), &ops)
             .expect("pr_watch records must not block split install");
+    }
+
+    /// #594: if the worker config changes after backup (before mutations),
+    /// install refuses before touching hub.toml or moving the old hub state db
+    /// aside, does not run restore, and keeps the new bytes and old hub db.
+    #[test]
+    fn worker_edit_after_backup_refuses_before_mutation_and_keeps_hub_db() {
+        struct EditOnSecondGate {
+            inner: RecOps,
+            looks: std::sync::atomic::AtomicUsize,
+            worker_cfg: PathBuf,
+        }
+        impl Ops for EditOnSecondGate {
+            fn load(&self, name: &str, file: &Path) -> Result<()> {
+                self.inner.load(name, file)
+            }
+            fn stop(&self, name: &str) {
+                self.inner.stop(name)
+            }
+            fn kick(&self, name: &str) -> Result<()> {
+                self.inner.kick(name)
+            }
+            fn up(&self, listen: &str) -> bool {
+                if listen != "127.0.0.1:47533" {
+                    return false;
+                }
+                if self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    let mut text = fs::read_to_string(&self.worker_cfg).unwrap();
+                    text.push_str("\n# concurrent edit after backup\n");
+                    fs::write(&self.worker_cfg, text).unwrap();
+                }
+                true
+            }
+            fn wait_up(&self, _: &str, _: Duration) -> bool {
+                true
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47533", BOTH);
+        let cfg = load_config(&pair.worker_cfg).unwrap();
+        drop(Db::open(&cfg.state_db).unwrap());
+        let old_hub_db = cfg.state_db.parent().unwrap().join("hub/hub-state.db");
+        fs::create_dir_all(old_hub_db.parent().unwrap()).unwrap();
+        open_lane(&Db::open(&old_hub_db).unwrap());
+
+        let ops = EditOnSecondGate {
+            inner: RecOps::default(),
+            looks: Default::default(),
+            worker_cfg: pair.worker_cfg.clone(),
+        };
+        let err = install_with_ops(&pair, &split_opts(), Path::new(BIN), &ops)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            ops.looks.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the gate must have run before and after backup"
+        );
+        assert!(err.contains("changed since this plan was made"), "{err}");
+        assert!(
+            !err.contains("Put back"),
+            "must not run restore before mutation: {err}"
+        );
+        assert!(ops.inner.calls().is_empty());
+        assert!(!pair.hub_cfg.exists());
+        assert!(latest_backup(&pair).is_none());
+        assert!(
+            fs::read_to_string(&pair.worker_cfg)
+                .unwrap()
+                .contains("# concurrent edit after backup"),
+            "concurrent edit must survive"
+        );
+        // Existing hub state db is still intact in place.
+        assert_eq!(
+            open_cycles(&Db::open(&old_hub_db).unwrap()).unwrap(),
+            vec!["acme/app#7"]
+        );
+    }
+
+    /// #594: when `restore` runs after a later failure (here loading the hub
+    /// fails), it leaves a concurrently edited worker config alone and says
+    /// so, and puts a moved-aside hub state db back.
+    #[test]
+    fn failed_split_restore_keeps_concurrent_worker_edit_and_puts_hub_db_back() {
+        struct EditAndFailHubLoad {
+            inner: RecOps,
+            worker_cfg: PathBuf,
+        }
+        impl Ops for EditAndFailHubLoad {
+            fn load(&self, name: &str, file: &Path) -> Result<()> {
+                if name.contains("hub") {
+                    let mut text = fs::read_to_string(&self.worker_cfg).unwrap();
+                    text.push_str("\n# concurrent edit during load\n");
+                    fs::write(&self.worker_cfg, text).unwrap();
+                    bail!("hub load failed");
+                }
+                self.inner.load(name, file)
+            }
+            fn stop(&self, name: &str) {
+                self.inner.stop(name)
+            }
+            fn kick(&self, name: &str) -> Result<()> {
+                self.inner.kick(name)
+            }
+            fn up(&self, listen: &str) -> bool {
+                self.inner.up(listen)
+            }
+            fn wait_up(&self, _: &str, _: Duration) -> bool {
+                true
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47534", BOTH);
+        let cfg = load_config(&pair.worker_cfg).unwrap();
+        let old_hub_db = cfg.state_db.parent().unwrap().join("hub/hub-state.db");
+        fs::create_dir_all(old_hub_db.parent().unwrap()).unwrap();
+        open_lane(&Db::open(&old_hub_db).unwrap());
+
+        let ops = EditAndFailHubLoad {
+            inner: RecOps::default(),
+            worker_cfg: pair.worker_cfg.clone(),
+        };
+        let err = install_with_ops(&pair, &split_opts(), Path::new(BIN), &ops)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("split failed"), "{err}");
+        assert!(err.contains("changed during the install"), "{err}");
+        assert!(
+            fs::read_to_string(&pair.worker_cfg)
+                .unwrap()
+                .contains("# concurrent edit during load"),
+            "restore must not overwrite concurrent edit"
+        );
+        assert!(!pair.hub_cfg.exists());
+        // The moved-aside hub state db is back with its original data.
+        assert_eq!(
+            open_cycles(&Db::open(&old_hub_db).unwrap()).unwrap(),
+            vec!["acme/app#7"]
+        );
+    }
+
+    /// #594: when `restore` runs after a later failure and the worker config
+    /// is still what the install wrote, restore puts both the snapshot and a
+    /// moved-aside hub state db back.
+    #[test]
+    fn failed_split_restore_puts_unchanged_worker_and_old_hub_db_back() {
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47535", BOTH);
+        let before = fs::read_to_string(&pair.worker_cfg).unwrap();
+        let cfg = load_config(&pair.worker_cfg).unwrap();
+        let old_hub_db = cfg.state_db.parent().unwrap().join("hub/hub-state.db");
+        fs::create_dir_all(old_hub_db.parent().unwrap()).unwrap();
+        open_lane(&Db::open(&old_hub_db).unwrap());
+
+        let ops = RecOps::default();
+        *ops.fail.lock().unwrap() = Some("hub".into());
+        let err = install_with_ops(&pair, &split_opts(), Path::new(BIN), &ops)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("split failed"), "{err}");
+        assert_eq!(fs::read_to_string(&pair.worker_cfg).unwrap(), before);
+        assert!(!pair.hub_cfg.exists());
+        assert_eq!(
+            open_cycles(&Db::open(&old_hub_db).unwrap()).unwrap(),
+            vec!["acme/app#7"]
+        );
     }
 }

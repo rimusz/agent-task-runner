@@ -136,6 +136,61 @@ impl Drop for Held {
     }
 }
 
+/// Result of [`replace_if_one_of`]: whether the file still matched an
+/// expected snapshot and was replaced, or had changed in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceOutcome {
+    Written,
+    Changed,
+}
+
+/// Check under [`locked`] that the config file at `path` still holds `was`,
+/// the text a plan was made from (#594).
+pub fn check_unchanged(path: &Path, was: &str) -> Result<()> {
+    locked(path, || {
+        let now =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        if now != was {
+            bail!(
+                "{} changed since this plan was made; nothing was changed, run the command again",
+                path.display()
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Write `text` over the config file at `path` under [`locked`], but only
+/// while it still holds one of `expected` (#594): an edit in between (a
+/// chat `/drain`, `atr config set`) is never overwritten. Returns
+/// [`ReplaceOutcome::Changed`] without touching `path` when the file no
+/// longer matches any entry in `expected`.
+pub fn replace_if_one_of(path: &Path, expected: &[&str], text: &str) -> Result<ReplaceOutcome> {
+    locked(path, || {
+        let now =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        if !expected.iter().any(|e| *e == now) {
+            return Ok(ReplaceOutcome::Changed);
+        }
+        write_atomic(path, text)?;
+        Ok(ReplaceOutcome::Written)
+    })
+}
+
+/// Write `text` over the config file at `path` under [`locked`], but only
+/// while it still holds `was`, the text a plan was made from (#594): an
+/// edit in between (a chat `/drain`, `atr config set`) is never overwritten
+/// by a plan that did not see it.
+pub fn replace_if_unchanged(path: &Path, was: &str, text: &str) -> Result<()> {
+    match replace_if_one_of(path, &[was], text)? {
+        ReplaceOutcome::Written => Ok(()),
+        ReplaceOutcome::Changed => bail!(
+            "{} changed since this plan was made; nothing was written to it, run the command again",
+            path.display()
+        ),
+    }
+}
+
 /// `.<file name>.lock` beside the config file.
 fn lock_path(path: &Path) -> PathBuf {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -467,6 +522,51 @@ model = "opus"
         let nested = locked(&path, || apply_set(&path, "github.label", "for:other"));
         assert!(nested.is_ok());
         assert_eq!(get_value(&path, "github.label").unwrap(), "\"for:other\"");
+    }
+
+    /// #594: `replace_if_unchanged`, `replace_if_one_of`, and `check_unchanged`
+    /// write only when the file still matches an expected snapshot and never
+    /// overwrite an edit made in between.
+    #[test]
+    fn replace_if_unchanged_refuses_a_changed_file() {
+        let (_dir, path) = seed();
+        let orig = std::fs::read_to_string(&path).unwrap();
+        let next = format!("{orig}\n# plan v1\n");
+        let alt = format!("{orig}\n# plan v2\n");
+
+        check_unchanged(&path, &orig).unwrap();
+        replace_if_unchanged(&path, &orig, &next).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
+
+        // Concurrent edit lands after the plan read `orig`.
+        let edited = format!("{next}\n# concurrent edit\n");
+        std::fs::write(&path, &edited).unwrap();
+
+        let err = check_unchanged(&path, &next).unwrap_err().to_string();
+        assert!(err.contains("changed since this plan was made"), "{err}");
+
+        let err = replace_if_unchanged(&path, &next, &alt)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed since this plan was made"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            edited,
+            "concurrent edit must survive refusal"
+        );
+
+        // `replace_if_one_of` refuses when neither expected text matches,
+        // and writes when one of them does.
+        assert_eq!(
+            replace_if_one_of(&path, &[&orig, &next], &alt).unwrap(),
+            ReplaceOutcome::Changed
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(
+            replace_if_one_of(&path, &[&orig, &edited], &alt).unwrap(),
+            ReplaceOutcome::Written
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), alt);
     }
 
     #[test]
