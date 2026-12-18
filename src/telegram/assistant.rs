@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 use anyhow::bail;
 
 /// Session key for `chat`. Inside a private-chat topic (see [`with_thread`])
@@ -141,7 +142,7 @@ pub(super) fn parse_at_provider(text: &str) -> Option<(&str, &str)> {
 }
 
 pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &str) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if cfg.provider(name).is_none() {
         let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
         return Outgoing {
@@ -190,7 +191,7 @@ fn assistant_running(shared: &Shared, chat: i64) -> bool {
 }
 
 fn fresh_chat_text(shared: &Shared, chat: i64) -> String {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let provider = chat_assistant_provider(shared, chat)
         .unwrap_or_else(|| format!("config default: {}", cfg.telegram.assistant.display()));
     format!("Fresh chat started.\nPrevious session cleared (memory & provider {provider} kept).")
@@ -212,7 +213,10 @@ pub(super) fn reset_assistant_session(shared: &Shared, chat: i64, force: bool) -
                 shared.cancel(&key, true)?;
             }
         }
-        let _ = shared.db.clear_task_sessions(&key);
+        shared
+            .db
+            .clear_task_sessions(&key)
+            .or_log("db.clear_task_sessions");
         match shared.db.delete_task(&key) {
             Ok(()) => {}
             Err(e) => {
@@ -249,7 +253,7 @@ pub(super) fn handle_new(shared: &Shared, chat: i64) -> Outgoing {
 }
 
 fn assistant_picker(shared: &Shared, chat: i64) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let order = cfg.telegram.assistant.display();
     let pin = chat_assistant_provider(shared, chat);
     let active = pin
@@ -299,7 +303,7 @@ fn callback_name_ok(name: &str) -> bool {
 }
 
 pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if cfg.provider(name).is_none() {
         let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
         return Outgoing {
@@ -315,9 +319,10 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
     // #402: a `/model` id belongs to the provider it was chosen for; a
     // different `/assistant` pin drops it.
     if chat_assistant_provider(shared, chat).as_deref() != Some(name) {
-        let _ = shared
+        shared
             .db
-            .meta_set(&super::model_cmd::chat_model_key(chat), "");
+            .meta_set(&super::model_cmd::chat_model_key(chat), "")
+            .or_log("db.meta_set");
     }
     if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), name) {
         return Outgoing {
@@ -337,9 +342,10 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
 }
 
 pub(super) fn clear_assistant_pin(shared: &Shared, chat: i64) -> Outgoing {
-    let _ = shared
+    shared
         .db
-        .meta_set(&super::model_cmd::chat_model_key(chat), "");
+        .meta_set(&super::model_cmd::chat_model_key(chat), "")
+        .or_log("db.meta_set");
     if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), "") {
         return Outgoing {
             chat_id: chat,
@@ -379,7 +385,9 @@ pub(super) fn handle_assistant_callback(
         "auto" => clear_assistant_pin(shared, chat),
         "new" => handle_new(shared, chat),
         name if callback_name_ok(name)
-            && shared.config.read().unwrap().provider(name).is_some() =>
+            && crate::util::read_or_recover(&shared.config)
+                .provider(name)
+                .is_some() =>
         {
             set_assistant_pin(shared, chat, name)
         }
@@ -436,7 +444,7 @@ pub(super) fn handle_assistant(
     text: &str,
     provider_override: Option<&str>,
 ) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let ast = &cfg.telegram.assistant;
     if !ast.enabled && !(is_slack_transport() && cfg.telegram.agent.enabled) {
         return help_outgoing(shared, chat);
@@ -508,9 +516,10 @@ pub(super) fn handle_assistant(
             };
             crate::tgagent::record_speaker(shared, &key, &speaker);
             if !pin.is_empty() {
-                let _ = shared
+                shared
                     .db
-                    .set_provider_session(&key, Some(&pin), existing_sid.as_deref());
+                    .set_provider_session(&key, Some(&pin), existing_sid.as_deref())
+                    .or_log("db.set_provider_session");
             }
             let name = configured_agent_name(shared);
             Outgoing {
@@ -722,7 +731,11 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         .unwrap_or_else(|| super::turn::not_answered_text(super::turn::EMPTY_REPLY_OUTCOME));
     let mut cmds = parse_atr_commands(&raw);
     // telegram agent: /remember and /label are driveable only while the agent is on.
-    if shared.config.read().unwrap().telegram.agent.enabled {
+    if crate::util::read_or_recover(&shared.config)
+        .telegram
+        .agent
+        .enabled
+    {
         for extra in crate::tgagent::extra_commands(&raw) {
             if !cmds.iter().any(|c| c == &extra) {
                 cmds.push(extra);
@@ -731,13 +744,21 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     }
     // Items (#402): /items, /item and /needs_you are driveable only while
     // on, and run as the session's speaker (`items_cmds::handle_for_session`).
-    let mut item_cmds = if shared.config.read().unwrap().telegram.items.enabled {
+    let mut item_cmds = if crate::util::read_or_recover(&shared.config)
+        .telegram
+        .items
+        .enabled
+    {
         super::items_cmds::extra_commands(&raw)
     } else {
         Vec::new()
     };
     // Automations (#402): /remind, /automations, /automation, only while on.
-    let mut automation_cmds = if shared.config.read().unwrap().telegram.automations.enabled {
+    let mut automation_cmds = if crate::util::read_or_recover(&shared.config)
+        .telegram
+        .automations
+        .enabled
+    {
         super::automations_cmds::extra_commands(&raw)
     } else {
         Vec::new()
@@ -925,7 +946,7 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
     let Some(chat) = chat_from_assistant_key(key) else {
         return false;
     };
-    let full = shared.config.read().unwrap().clone();
+    let full = crate::util::read_or_recover(&shared.config).clone();
     // A private-chat topic's session answers in that topic.
     let to = tg_target(chat, thread_from_assistant_key(key));
     if !crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
@@ -974,7 +995,9 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     if deliver_through_hub(shared, key, run_id, outcome) {
         return;
     }
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     // The scheduler drops the in-flight entry before delivering, so the
     // run row names the provider (the footer said "assistant", #400).
     let provider = inflight_provider(shared, key).or_else(|| {
@@ -1094,7 +1117,7 @@ pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &
     let text = super::turn::retrying_text(provider, outcome);
     if let Some(channel) = crate::slack::channel_from_assistant_key(key) {
         tracing::info!(task = %key, %channel, "{text}");
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         let spec = crate::slack::output_spec(
             &channel,
             crate::slack::thread_from_assistant_key(key).as_deref(),
@@ -1115,7 +1138,7 @@ pub fn assistant_retrying(shared: &Shared, key: &str, provider: &str, outcome: &
     let Some(chat) = chat_from_assistant_key(key) else {
         return;
     };
-    let full = shared.config.read().unwrap().clone();
+    let full = crate::util::read_or_recover(&shared.config).clone();
     let line = sanitize(&text, &[]);
     let to = tg_target(chat, thread_from_assistant_key(key));
     if crate::hub_report::leave_chat_to_hub(shared, &full, "", &to, &line, None) {
@@ -1240,7 +1263,7 @@ fn refresh_doctor(shared: &Shared, delay: Duration) -> Option<tokio::task::JoinH
         .lock()
         .unwrap()
         .insert(path.clone(), delay);
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
     Some(tokio::spawn(async move {
         let _guard = guard;
@@ -1332,10 +1355,11 @@ fn snapshot_pending_key(key: &str) -> String {
 pub fn commit_snapshot_hash(shared: &Shared, key: &str, session: &str) {
     let pending = snapshot_pending_key(key);
     if let Some(hash) = shared.db.meta_get(&pending).ok().flatten() {
-        let _ = shared
+        shared
             .db
-            .meta_set(&snapshot_hash_key(key), &format!("{session}|{hash}"));
-        let _ = shared.db.meta_delete(&pending);
+            .meta_set(&snapshot_hash_key(key), &format!("{session}|{hash}"))
+            .or_log("db.meta_set");
+        shared.db.meta_delete(&pending).or_log("db.meta_delete");
     }
 }
 
@@ -1348,14 +1372,17 @@ pub async fn assistant_snapshot_timed(
     shared: &Shared,
     turn: Option<(&str, Option<&str>)>,
 ) -> (String, &'static str) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let status = format_status(shared, &[]);
     let (note, doctor, doctor_source) = snapshot_doctor(shared).await;
     let config = redacted_config_view(&cfg, &shared.config_path);
     let hash = crate::util::sha256_hex(format!("{doctor}\n{config}").as_bytes());
     let same = turn.is_some_and(|(key, resumed)| {
         let last = shared.db.meta_get(&snapshot_hash_key(key)).ok().flatten();
-        let _ = shared.db.meta_set(&snapshot_pending_key(key), &hash);
+        shared
+            .db
+            .meta_set(&snapshot_pending_key(key), &hash)
+            .or_log("db.meta_set");
         resumed.is_some_and(|sid| {
             !doctor.is_empty() && last.as_deref() == Some(format!("{sid}|{hash}").as_str())
         })

@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+<<<<<<< HEAD
 - Security (#553): with `[hub] command_token_file` set, a `POST /hub/report` without that key (or with a wrong one) is a doorbell only: it stores the heartbeat and asks for an early poll, and it queues no notice or card, is not read by the hub's watch, cannot change the stored `intake_paused`, cannot take, renew or release the upgrade lease and cannot clear a pending drain-cancel; its cards and `needs_attention` events come back refused so the worker sends them itself. A hub with no key set behaves as before, and the hub's own in-process worker is unaffected. LOCKSTEP: none (no wire or schema change).
+=======
+- Destructive commands now preview and confirm, the same way `atr reset` does. `atr gc`, `atr rollback`, `atr tasks rm`, `atr lessons clear`, `atr github token remove`, and `atr service uninstall` take `--dry-run` (show the plan, change nothing) and `--yes` (skip the prompt). Without a terminal and without `--yes`, they fail instead of waiting for input.
+>>>>>>> origin/main
 
 ## v0.1.95 (2026-12-17)
 

@@ -28,6 +28,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::hub_config::{IntakeKind, WorkerEntry};
 use crate::hub_task::WorkerTaskRequest;
+use crate::util::ResultLogExt;
 use anyhow::{bail, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -284,7 +285,8 @@ pub fn save_record(db: &Db, rec: &PrWatchRecord) -> Result<()> {
 }
 
 pub fn delete_record(db: &Db, repo: &str, number: i64) {
-    let _ = db.meta_delete(&item_meta_key(repo, number));
+    db.meta_delete(&item_meta_key(repo, number))
+        .or_log("db.meta_delete");
 }
 
 /// What [`reset_record`] did with a PR's watch record.
@@ -378,12 +380,14 @@ pub fn load_all_backoffs(db: &Db) -> Vec<(String, BackoffState)> {
 
 fn save_backoff_for(db: &Db, bucket: &str, b: &BackoffState) {
     if let Ok(raw) = serde_json::to_string(b) {
-        let _ = db.meta_set(&backoff_meta_key(bucket), &raw);
+        db.meta_set(&backoff_meta_key(bucket), &raw)
+            .or_log("db.meta_set");
     }
 }
 
 fn clear_backoff_for(db: &Db, bucket: &str) {
-    let _ = db.meta_delete(&backoff_meta_key(bucket));
+    db.meta_delete(&backoff_meta_key(bucket))
+        .or_log("db.meta_delete");
 }
 
 /// True when `head_repo` names the same repository as `repo` (case-insensitive).
@@ -1425,16 +1429,18 @@ impl Hub<'_> {
                             unconfirmed,
                             "hub pr_watch: releasing fix lock after repeated unknown worker status"
                         );
-                        let _ = self.db.hub_record_event(
-                            slug,
-                            pr.number,
-                            "",
-                            "pr_watch_lock_expired",
-                            &format!(
-                                "released lock on {expired_key} after {} unknown status ticks",
-                                rec.active_unknown_ticks
-                            ),
-                        );
+                        self.db
+                            .hub_record_event(
+                                slug,
+                                pr.number,
+                                "",
+                                "pr_watch_lock_expired",
+                                &format!(
+                                    "released lock on {expired_key} after {} unknown status ticks",
+                                    rec.active_unknown_ticks
+                                ),
+                            )
+                            .or_log("db.hub_record_event");
                         rec.active_task_key.clear();
                         rec.active_worker.clear();
                         rec.active_head_sha.clear();
@@ -1588,17 +1594,19 @@ impl Hub<'_> {
                                     rec.active_unknown_ticks = 0;
                                     rec.next_action = format!("fix queued ({queued_key})");
                                     acted_now = true;
-                                    let _ = self.db.hub_record_event(
-                                        slug,
-                                        pr.number,
-                                        "",
-                                        "pr_watch_fix_queued",
-                                        &format!(
+                                    self.db
+                                        .hub_record_event(
+                                            slug,
+                                            pr.number,
+                                            "",
+                                            "pr_watch_fix_queued",
+                                            &format!(
                                             "try {try_num}/{max_tries} on {} ({}): {queued_key}",
                                             worker.name,
                                             kind.as_str()
                                         ),
-                                    );
+                                        )
+                                        .or_log("db.hub_record_event");
                                     tracing::info!(
                                         repo = %slug,
                                         pr = pr.number,
@@ -1644,17 +1652,19 @@ impl Hub<'_> {
                                         max_tries,
                                         "hub pr_watch: queue same-branch fix failed: {e:#}"
                                     );
-                                    let _ = self.db.hub_record_event(
-                                        slug,
-                                        pr.number,
-                                        "",
-                                        "pr_watch_queue_failed",
-                                        &format!(
-                                            "try {try_num}/{max_tries} on {} ({}): {e}",
-                                            worker.name,
-                                            kind.as_str()
-                                        ),
-                                    );
+                                    self.db
+                                        .hub_record_event(
+                                            slug,
+                                            pr.number,
+                                            "",
+                                            "pr_watch_queue_failed",
+                                            &format!(
+                                                "try {try_num}/{max_tries} on {} ({}): {e}",
+                                                worker.name,
+                                                kind.as_str()
+                                            ),
+                                        )
+                                        .or_log("db.hub_record_event");
                                     if rec.tries_used >= max_tries {
                                         self.send_pr_back(&mut rec, max_tries);
                                     } else {
@@ -1725,16 +1735,18 @@ impl Hub<'_> {
                 rec.sent_back = true;
                 rec.sent_back_to = owner.clone();
                 rec.next_action = format!("skipped (fork PR; notified {owner})");
-                let _ = self.db.hub_record_event(
-                    &rec.repo,
-                    rec.number,
-                    "",
-                    "pr_watch_fork_skipped",
-                    &format!(
-                        "fork PR from {} -> notified {owner}",
-                        sanitize_field(head_repo)
-                    ),
-                );
+                self.db
+                    .hub_record_event(
+                        &rec.repo,
+                        rec.number,
+                        "",
+                        "pr_watch_fork_skipped",
+                        &format!(
+                            "fork PR from {} -> notified {owner}",
+                            sanitize_field(head_repo)
+                        ),
+                    )
+                    .or_log("db.hub_record_event");
                 tracing::info!(
                     repo = %rec.repo,
                     pr = rec.number,
@@ -1780,17 +1792,19 @@ impl Hub<'_> {
             Ok(()) => {
                 rec.no_progress_told = head;
                 rec.next_action = format!("told {owner} (no progress on this head)");
-                let _ = self.db.hub_record_event(
-                    &rec.repo,
-                    rec.number,
-                    "",
-                    "pr_watch_no_progress",
-                    &format!(
-                        "told {owner}: try {}/{max_tries} left head {} unchanged",
-                        rec.tries_used,
-                        short_sha(&rec.head_sha)
-                    ),
-                );
+                self.db
+                    .hub_record_event(
+                        &rec.repo,
+                        rec.number,
+                        "",
+                        "pr_watch_no_progress",
+                        &format!(
+                            "told {owner}: try {}/{max_tries} left head {} unchanged",
+                            rec.tries_used,
+                            short_sha(&rec.head_sha)
+                        ),
+                    )
+                    .or_log("db.hub_record_event");
             }
             Err(e) => {
                 tracing::warn!(
@@ -1825,16 +1839,18 @@ impl Hub<'_> {
                 rec.sent_back = true;
                 rec.sent_back_to = owner.clone();
                 rec.next_action = format!("sent back to {owner}");
-                let _ = self.db.hub_record_event(
-                    &rec.repo,
-                    rec.number,
-                    "",
-                    "pr_watch_sent_back",
-                    &format!(
-                        "sent back to {owner} after {}/{max_tries} tries",
-                        rec.tries_used
-                    ),
-                );
+                self.db
+                    .hub_record_event(
+                        &rec.repo,
+                        rec.number,
+                        "",
+                        "pr_watch_sent_back",
+                        &format!(
+                            "sent back to {owner} after {}/{max_tries} tries",
+                            rec.tries_used
+                        ),
+                    )
+                    .or_log("db.hub_record_event");
                 tracing::info!(
                     repo = %rec.repo,
                     pr = rec.number,
@@ -1879,16 +1895,18 @@ impl Hub<'_> {
         match self.env.act.notify_owner(&id, &owner, &msg, false) {
             Ok(()) => {
                 rec.quiet_pinged_for = rec.last_activity_at.clone();
-                let _ = self.db.hub_record_event(
-                    &rec.repo,
-                    rec.number,
-                    "",
-                    "pr_watch_quiet_ping",
-                    &format!(
-                        "quiet for {} -> pinged {owner}",
-                        fmt_quiet_duration(quiet_secs)
-                    ),
-                );
+                self.db
+                    .hub_record_event(
+                        &rec.repo,
+                        rec.number,
+                        "",
+                        "pr_watch_quiet_ping",
+                        &format!(
+                            "quiet for {} -> pinged {owner}",
+                            fmt_quiet_duration(quiet_secs)
+                        ),
+                    )
+                    .or_log("db.hub_record_event");
                 tracing::info!(
                     repo = %rec.repo,
                     number = rec.number,

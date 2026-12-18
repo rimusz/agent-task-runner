@@ -624,7 +624,7 @@ pub async fn reflect(
     signal: &str,
     evidence_run: Option<i64>,
 ) -> Result<ReflectReport> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let mut report = ReflectReport {
         signal: signal.to_string(),
         ..Default::default()
