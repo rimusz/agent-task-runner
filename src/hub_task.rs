@@ -116,7 +116,7 @@ pub fn submit_to_worker(
     let body = serde_json::to_vec(req).context("encode worker task request")?;
     // No redirects: the command key goes to the worker's own URL only, as on
     // the hub's other keyed POSTs (#535).
-    let resp = crate::hub_chat::worker_agent(false)
+    let resp = crate::hub_chat::worker_agent()
         .post(&url)
         .timeout(TIMEOUT)
         .set("Authorization", &format!("Bearer {key}"))
