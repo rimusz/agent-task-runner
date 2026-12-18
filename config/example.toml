@@ -82,6 +82,7 @@ github_repo = "rimusz/agent-task-runner"
 # Empty = global provider list after the session pin and --provider.
 # [tui]
 # providers = ["grok", "claude"]
+# theme = "dark"            # "dark" (default), "light", or "plain" (NO_COLOR forces "plain"; ATR_TUI_THEME overrides)
 
 [handoff]
 max_bytes = 16384

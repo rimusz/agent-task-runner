@@ -292,7 +292,10 @@ fn release_holder(shared: &Shared, holder: &SlotHolder, name: &str) -> Result<Re
     let path = Path::new(&holder.path);
     // Not at the same time as the scheduler preparing a pool tree (git in
     // the same tree).
-    let _gate = crate::worktree::tree_gate_exclusive();
+    let state_db = crate::util::read_or_recover(&shared.config)
+        .state_db
+        .clone();
+    let _gate = crate::worktree::tree_gate_exclusive(&state_db);
     // Save a copy of the work, then give up the slot in the state db. The
     // tree itself is never touched here (#364): a follow-up that claims the
     // task at any moment finds its files as they were, and the next task
