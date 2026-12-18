@@ -8,13 +8,15 @@
 //! waiting for `[hub] status_poll_interval`.
 //!
 //! A report is a doorbell, not a verdict: lane outcomes still come only from
-//! the worker's `/status`. So a forged report can make the hub poll early,
-//! show a wrong heartbeat age and, for a needs_attention left to the hub
-//! (#424), send one line of its text to an agent the hub's own config already
-//! names as a `[[repo]] owner`, and, on a hub whose chat bot is on, post a
-//! task alert card's text to the hub's own chats (#447, [`alerts`]), and
-//! nothing else; no token crosses hosts and the hub gains no write path to a
-//! worker.
+//! the worker's `/status`. So a forged report can make the hub poll early and
+//! show a wrong heartbeat age, and nothing else, when `[hub]
+//! command_token_file` is set (#553): the hub takes only the heartbeat from a
+//! report without that key and answers `doorbell: true`. Without a key a
+//! report is also taken as before: for a needs_attention left to the hub
+//! (#424) one line of its text goes to an agent the hub's own config already
+//! names as a `[[repo]] owner`, and, on a hub whose chat bot is on, a task
+//! alert card's text is posted to the hub's own chats (#447, [`alerts`]); no
+//! token crosses hosts and the hub gains no write path to a worker.
 //!
 //! A single process that is both hub and worker (`local = true`) delivers the
 //! same report in process, with no HTTP.
@@ -972,6 +974,9 @@ pub struct Reporter {
     alerts_in_flight: Vec<String>,
     /// The hub answered a report as a doorbell (no key) and this was logged.
     keyless_warned: bool,
+    /// The last answer was a doorbell: wait `retry` before the next report
+    /// instead of resending the kept events every tick.
+    doorbell: bool,
     /// Revision of `shared.prompt_alert` last sent (#510).
     prompt_alert_rev: u64,
 }
@@ -1080,7 +1085,8 @@ impl Reporter {
             }
             (Some(at), None) => at.elapsed() >= retry,
         };
-        if !due {
+        let backing_off = self.doorbell && self.last_attempt.is_some_and(|a| a.elapsed() < retry);
+        if !due || backing_off {
             return None;
         }
         self.last_attempt = Some(Instant::now());
@@ -1133,6 +1139,11 @@ impl Reporter {
                 self.held_in_flight.clear();
                 self.alerts_in_flight.clear();
                 self.hub_version = hub_version_of(reply);
+                // The hub gave no slot to a report it did not trust: a grant
+                // from an earlier keyed answer is not kept.
+                self.upgrade_slot = String::new();
+                self.upgrade_hold = reply.get("upgrade_hold").and_then(Value::as_bool);
+                self.doorbell = true;
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
@@ -1144,6 +1155,7 @@ impl Reporter {
             }
             Ok(reply) => {
                 self.keyless_warned = false;
+                self.doorbell = false;
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);

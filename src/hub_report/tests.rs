@@ -1940,6 +1940,7 @@ fn an_unkeyed_report_changes_no_hub_state_when_a_command_key_is_set() {
     queue_worker_cancels(&hub.db, "m1", &["app-1".into()]);
     let r = receive_keyed(&hub, report("0.1.90", &["app-1"]), false);
     assert_eq!(r.code, 200);
+    assert_eq!(r.body["doorbell"], true);
     assert_eq!(r.body["upgrade_slot"], false);
     assert_eq!(r.body["cancel"], json!([]));
     assert_eq!(pending_worker_cancels(&hub.db, "m1"), vec!["app-1"]);
@@ -1975,6 +1976,7 @@ fn an_unkeyed_report_changes_no_hub_state_when_a_command_key_is_set() {
 
     // Keyed: cancels cleared, card queued.
     let r = receive_keyed(&hub, report("0.1.90", &["app-1"]), true);
+    assert_eq!(r.body["doorbell"], false);
     assert_eq!(r.body["cancel"], json!([]));
     assert!(pending_worker_cancels(&hub.db, "m1").is_empty());
     assert_eq!(r.body["upgrade_slot"], true);
@@ -2149,4 +2151,54 @@ fn the_db_keeps_the_stored_pause_for_an_unkeyed_heartbeat() {
     assert!(stored(), "unkeyed cannot resume");
     hub.db.hub_record_heartbeat(&row(false)).unwrap();
     assert!(!stored());
+}
+
+/// A keyed grant of the upgrade slot followed by a doorbell answer leaves no
+/// slot on the worker: it cannot go on the stale grant.
+#[test]
+fn a_doorbell_answer_drops_a_stale_upgrade_grant() {
+    use crate::follow_hub::{decide, Input, State, Step};
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    rep.step(&s, &cfg, &tgt).expect("boot report");
+    rep.settle(&s, 0, &Ok(Value::Null));
+    rep.asked = "0.1.99".into();
+    rep.settle(
+        &s,
+        0,
+        &Ok(json!({"ok": true, "hub_version": "0.1.99", "upgrade_slot": true, "upgrade_hold": false})),
+    );
+    assert_eq!(delivery(&cfg, &s.db).unwrap().upgrade_slot, "0.1.99");
+    rep.asked = "0.1.99".into();
+    rep.settle(
+        &s,
+        0,
+        &Ok(json!({"ok": true, "doorbell": true, "hub_version": "0.1.99", "upgrade_slot": false, "upgrade_hold": false})),
+    );
+    let link = delivery(&cfg, &s.db).unwrap();
+    assert_eq!(link.upgrade_slot, "", "no stale grant");
+    assert_eq!(link.upgrade_hold, Some(false));
+    let now = Timestamp::now();
+    let (step, _) = decide(
+        &Input {
+            follow: true,
+            remote_hub: true,
+            own: "0.1.80",
+            link: Some(&link),
+            busy: None,
+            now,
+            on_disk: None,
+        },
+        &State::default(),
+    );
+    assert!(matches!(step, Step::Ask(_) | Step::Wait(_)), "{step:?}");
+    // The kept events are not resent every tick: it backs off.
+    assert!(rep.doorbell);
+    assert!(
+        rep.step(&s, &cfg, &tgt).is_none(),
+        "backs off after a doorbell"
+    );
 }
