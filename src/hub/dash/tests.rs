@@ -2179,8 +2179,8 @@ assert.strictEqual(startTab(failing, [{{text: "x", tab: "nowhere"}}], 7), "runni
 assert.strictEqual(startTab({{running: {{total: 1}}, failed_7d: {{total: 1}}}}, stuck, 7), "running");
 assert.strictEqual(startTab({{failed_7d: {{total: 0}}}}, stuck, 7), "running");
 // Opening it clears the filters, so no stuck row is hidden.
-const went = goTo({{tab: "done", picked: false, days: 30, machine: "mhost", provider: "claude", repo: "app"}}, "failed");
-assert.deepStrictEqual(went, {{tab: "failed", picked: true, days: 30, machine: "", provider: "", repo: "", q: ""}});
+const went = goTo({{tab: "done", picked: false, days: 30, machine: "mhost", provider: "claude", repo: "app", q: "x", sortCol: "title", sortDir: -1}}, "failed");
+assert.deepStrictEqual(went, {{tab: "failed", picked: true, days: 30, machine: "", provider: "", repo: "", q: "", sortCol: "", sortDir: 1}});
 // A search that misses the stuck row must not hide it after the jump.
 const miss = {{failed_7d: {{total: 1, rows: [Object.assign(row("m1", "codex", "app"), {{title: "fix login", stuck: "x"}})]}}}};
 const typed = {{tab: "running", picked: false, days: 7, machine: "", provider: "", repo: "", q: "nomatch"}};
@@ -2203,6 +2203,12 @@ assert.deepStrictEqual(sortRows(run, "since", -1).map(r => r.since), ["3 d 4 h",
 const done = [t0("Dec 17 11:05 UTC", {{age_s: 90000}}), t0("11:05 UTC", {{age_s: 600}}), t0("", {{}}), t0("Dec 1", {{age_s: 1e6}})];
 assert.deepStrictEqual(sortRows(done, "since", 1).map(r => r.since), ["11:05 UTC", "Dec 17 11:05 UTC", "Dec 1", ""]);
 assert.deepStrictEqual(sortRows(done, "since", -1).map(r => r.since), ["Dec 1", "Dec 17 11:05 UTC", "11:05 UTC", ""]);
+// Newest first is what Finished shows for seconds ascending. Announce that
+// direction, not the raw seconds. Other tabs keep the seconds direction.
+assert.strictEqual(shownDir("done", "since", 1), -1);
+assert.strictEqual(shownDir("done", "since", -1), 1);
+assert.strictEqual(shownDir("running", "since", 1), 1);
+assert.strictEqual(shownDir("failed", "title", -1), -1);
 // Text columns still sort by text; no column keeps the hub's order.
 assert.deepStrictEqual(sortRows([{{title: "b10"}}, {{title: "b9"}}, {{title: "a"}}], "title", 1).map(r => r.title), ["a", "b9", "b10"]);
 assert.strictEqual(sortRows(run, "", 1), run);
@@ -3168,11 +3174,24 @@ setTimeout(async () => {
   const live = () => document.getElementById("live").textContent;
   const sortTh = () => document.querySelector('th[data-sort="since"]');
   // Time column: "12 min" comes before "2 h" ascending; a third click resets.
+  const titles = () => [...document.querySelectorAll("#tasks tbody tr")].map(r => r.querySelector(".title").textContent);
   sortTh().click();
-  out.timeAsc = [...document.querySelectorAll("#tasks tbody tr")].map(r => r.querySelector(".title").textContent);
+  out.timeAsc = titles();
+  out.timeAria = sortTh().getAttribute("aria-sort");
   sortTh().click();
   sortTh().click();
   out.third = sortTh().getAttribute("aria-sort");
+  const beforeKeys = titles();
+  sortTh().focus();
+  sortTh().dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
+  out.enterSort = sortTh().getAttribute("aria-sort");
+  out.enterOrder = titles();
+  out.enterChanged = JSON.stringify(out.enterOrder) !== JSON.stringify(beforeKeys);
+  sortTh().dispatchEvent(new KeyboardEvent("keydown", {key: " ", bubbles: true}));
+  out.spaceSort = sortTh().getAttribute("aria-sort");
+  out.spaceOrder = titles();
+  out.spaceChanged = JSON.stringify(out.spaceOrder) !== JSON.stringify(out.enterOrder);
+  sortTh().click();
   // Focus survives a redraw on a filter select.
   document.querySelector('select[data-filter="machine"]').focus();
   paint(last);
@@ -3211,6 +3230,19 @@ setTimeout(async () => {
   out.composingKept = document.querySelectorAll("#tasks tbody tr").length === beforeRows;
   q.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true}));
   out.composedFiltered = document.querySelectorAll("#tasks tbody tr").length === 0;
+  // A refresh while composing keeps the unfinished text and caret. Clearing
+  // the cached markup forces the redraw that would otherwise rebuild #q.
+  const q2 = document.getElementById("q");
+  q2.focus();
+  q2.value = "comp";
+  q2.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true}));
+  q2.value = "comp\u4e2d";
+  q2.setSelectionRange(5, 5);
+  document.getElementById("tasks")._html = "";
+  paint(last);
+  const q3 = document.getElementById("q");
+  out.composeSurvived = q3.value === "comp\u4e2d" && q3.selectionStart === 5 && document.activeElement === q3;
+  q3.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true}));
   report(out);
 }, 1500);
 "##;
@@ -3218,7 +3250,22 @@ setTimeout(async () => {
         return;
     };
     assert_eq!(r["timeAsc"], json!(["twelve minutes", "two hours"]), "{r}");
+    assert_eq!(r["timeAria"], "ascending", "{r}");
     assert_eq!(r["third"], "none", "{r}");
+    assert_eq!(r["enterChanged"], true, "{r}");
+    assert_eq!(r["enterSort"], "ascending", "{r}");
+    assert_eq!(
+        r["enterOrder"],
+        json!(["twelve minutes", "two hours"]),
+        "{r}"
+    );
+    assert_eq!(r["spaceChanged"], true, "{r}");
+    assert_eq!(r["spaceSort"], "descending", "{r}");
+    assert_eq!(
+        r["spaceOrder"],
+        json!(["two hours", "twelve minutes"]),
+        "{r}"
+    );
     assert_eq!(r["selectFocus"], true, "{r}");
     assert!(r["down"].as_str().unwrap().starts_with("Down."), "{r}");
     assert_eq!(r["same"], true, "{r}");
@@ -3240,6 +3287,7 @@ setTimeout(async () => {
     assert_eq!(r["headlineFocus"], true, "{r}");
     assert_eq!(r["composingKept"], true, "{r}");
     assert_eq!(r["composedFiltered"], true, "{r}");
+    assert_eq!(r["composeSurvived"], true, "{r}");
 }
 
 /// #403: the Work box keeps one height whatever the tab holds: 200 failed

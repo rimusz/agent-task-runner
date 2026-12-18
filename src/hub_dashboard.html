@@ -400,7 +400,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 .meter .trend { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 0 8px; color: var(--ink-2); font-size: inherit; vertical-align: middle; }
 /* Touch screens and narrow windows: every control is at least 44 px tall. */
 @media (pointer: coarse), (max-width: 768px) {
-  button, select, input, summary, button.theme, .seg button, .work button, .work select, .rangepick select, .rangepick input { min-height: 44px; }
+  button, select, input, summary, button.theme, .seg button, .work button, .work select, .work input[type="search"], .rangepick select, .rangepick input { min-height: 44px; }
   summary { padding: 0 4px; }
 }
 </style>
@@ -823,7 +823,14 @@ function startTab(t, problems, days) {
 }
 // A headline problem opens its tab with no filter, so none of its rows is hidden.
 function goTo(st, tab) {
-  return Object.assign({}, st, {tab, picked: true, machine: "", provider: "", repo: "", q: ""});
+  return Object.assign({}, st, {tab, picked: true, machine: "", provider: "", repo: "", q: "", sortCol: "", sortDir: 1});
+}
+// On Finished, a smaller age is a newer row, so seconds ascending is newest
+// first. The announced direction follows the times on screen.
+function shownDir(tab, col, sortDir) {
+  const d = sortDir < 0 ? -1 : 1;
+  if (tab === "done" && col === "since") return -d;
+  return d;
 }
 // Sorting: the time column compares seconds (since_s: age_s, or elapsed for a
 // running row; the hub sends it as since_s), never the "12 min" / "2 h" label. Rows without one go last.
@@ -882,8 +889,9 @@ function workRow(r, when) {
 }
 function sortTh(label, key) {
   const on = work.sortCol === key;
-  const aria = on ? (work.sortDir < 0 ? "descending" : "ascending") : "none";
-  const mark = on ? (work.sortDir < 0 ? " ▾" : " ▴") : "";
+  const dir = shownDir(work.tab, key, work.sortDir);
+  const aria = on ? (dir < 0 ? "descending" : "ascending") : "none";
+  const mark = on ? (dir < 0 ? " ▾" : " ▴") : "";
   return '<th class="sortable" tabindex="0" role="columnheader" data-sort="' + key + '" aria-sort="' + aria + '">' + esc(label) + mark + "</th>";
 }
 function toggleSort(col) {
@@ -1348,12 +1356,17 @@ function applySearch(input) {
   q.focus({preventScroll: true});
   if (at != null && q.setSelectionRange) q.setSelectionRange(at, at);
 }
+let composing = false;
+$("tasks").addEventListener("compositionstart", e => {
+  if (e.target && e.target.id === "q") composing = true;
+});
 $("tasks").addEventListener("input", e => {
-  if (!e.target || e.target.id !== "q" || e.isComposing) return;
+  if (!e.target || e.target.id !== "q" || e.isComposing || composing) return;
   applySearch(e.target);
 });
 $("tasks").addEventListener("compositionend", e => {
   if (!e.target || e.target.id !== "q") return;
+  composing = false;
   applySearch(e.target);
 });
 // Another tab or filter starts at the top of its list; a refresh keeps the
@@ -1418,8 +1431,17 @@ function setHtml(el, html) {
   const boxes = el.querySelectorAll(".scroll, pre");
   const kept = [...boxes].map(x => [x.scrollLeft, x.scrollTop]);
   const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
+  // A 10 s refresh must not replace the search box mid-composition: the new
+  // node would be built from the last committed query and drop the unfinished
+  // text and caret. Keep the live input and put it back after the redraw.
+  const liveQ = composing ? el.querySelector("#q") : null;
+  if (liveQ) liveQ.remove();
   el._html = html;
   el.innerHTML = html;
+  if (liveQ) {
+    const fresh = el.querySelector("#q");
+    if (fresh) fresh.replaceWith(liveQ);
+  }
   el.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
   el.querySelectorAll(".scroll, pre").forEach((x, i) => {
     if (kept[i]) { x.scrollLeft = kept[i][0]; x.scrollTop = kept[i][1]; }
