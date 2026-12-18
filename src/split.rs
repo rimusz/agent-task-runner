@@ -46,9 +46,6 @@ pub struct Plan {
     pub hub_state_db: PathBuf,
     pub hub_text: String,
     pub worker_text: String,
-    /// The single config as the plan read it: the write refuses a file
-    /// that changed since (#555).
-    pub worker_raw: String,
     /// The config had `[hub] enabled = true`: the single process was a hub.
     pub hub_was_on: bool,
     /// Plain-word list of every edit, for the operator.
@@ -382,7 +379,6 @@ pub fn plan(pair: &Pair, port_free: impl Fn(&str) -> bool) -> Result<Plan> {
         hub_state_db,
         hub_text,
         worker_text,
-        worker_raw: text,
         hub_was_on,
         notes,
     })
@@ -434,16 +430,6 @@ pub fn backup_root(pair: &Pair) -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(BACKUP_DIR)
-}
-
-/// [`write_like`] for a config file a plan read as `was`: refused when it
-/// changed since, under the config lock (#555).
-fn write_like_if_unchanged(path: &Path, was: &str, text: &str, like: &Path) -> Result<()> {
-    crate::config_edit::replace_if_unchanged(path, was, text)?;
-    if let Ok(meta) = fs::metadata(like) {
-        let _ = fs::set_permissions(path, meta.permissions());
-    }
-    Ok(())
 }
 
 fn write_like(path: &Path, text: &str, like: &Path) -> Result<()> {
@@ -815,22 +801,12 @@ pub fn install(pair: &Pair, opts: &InstallOpts, bin: &Path, ops: &dyn Ops) -> Re
 
     let apply = || -> Result<Vec<String>> {
         set_old_hub_db_aside(&plan.hub_state_db, &dir)?;
-        if let Some(d) = pair.hub_cfg.parent() {
-            fs::create_dir_all(d)?;
-        }
-        crate::config_edit::locked(&pair.hub_cfg, || {
-            write_like(&pair.hub_cfg, &plan.hub_text, &pair.worker_cfg)
-        })?;
+        write_like(&pair.hub_cfg, &plan.hub_text, &pair.worker_cfg)?;
         // Before the hub starts: a new hub reads this at start and claims nothing.
         let hub_db = Db::open(&plan.hub_state_db)?;
         hub_db.meta_set("intake_paused", if start_paused { "1" } else { "0" })?;
         drop(hub_db);
-        write_like_if_unchanged(
-            &pair.worker_cfg,
-            &plan.worker_raw,
-            &plan.worker_text,
-            &dir.join(SAVED_CFG),
-        )?;
+        write_like(&pair.worker_cfg, &plan.worker_text, &dir.join(SAVED_CFG))?;
         crate::service::write_launcher_for(pair, bin)?;
         load_pair(pair, bin, ops, &plan.worker_listen, &plan.hub_listen, true)
     };

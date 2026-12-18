@@ -136,24 +136,6 @@ impl Drop for Held {
     }
 }
 
-/// Write `text` over the config file at `path` under [`locked`], but only
-/// while it still holds `was`, the text a plan was made from (#555): an
-/// edit in between (a chat `/drain`, `atr config set`) is never overwritten
-/// by a plan that did not see it.
-pub fn replace_if_unchanged(path: &Path, was: &str, text: &str) -> Result<()> {
-    locked(path, || {
-        let now =
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        if now != was {
-            bail!(
-                "{} changed since this plan was made; nothing was written to it, run the command again",
-                path.display()
-            );
-        }
-        write_atomic(path, text)
-    })
-}
-
 /// `.<file name>.lock` beside the config file.
 fn lock_path(path: &Path) -> PathBuf {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
