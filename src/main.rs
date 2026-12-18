@@ -39,7 +39,6 @@ struct Cli {
 enum Cmd {
     /// Write config, prompt, and launcher. On a terminal, asks before installing
     /// the user service. Ends with the config path and `atr add` for a first task.
-    /// Exit 75 is not used here.
     #[command(after_help = INIT_EXAMPLES)]
     Init {
         /// Non-interactive. Enables every signed-in CLI, writes an MCP token,

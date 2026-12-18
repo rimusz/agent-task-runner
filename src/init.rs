@@ -669,14 +669,15 @@ fn choose_picks(d: &Discovery) -> Result<Vec<ProviderPick>> {
     Ok(detect::reorder_picks(picks, &order))
 }
 
-/// Names in `order` that are not a provider we just asked about.
-/// Empty means the default order. An empty `Some` is not used.
+/// Names in `order` that are not an enabled provider we just asked about.
+/// A disabled pick is not accepted: the prompt says to choose from the
+/// enabled list. Empty means the default order. An empty `Some` is not used.
 pub(crate) fn unknown_order_names(order: &str, picks: &[ProviderPick]) -> Option<Vec<String>> {
     let bad: Vec<String> = order
         .split(',')
         .map(str::trim)
         .filter(|n| !n.is_empty())
-        .filter(|n| !picks.iter().any(|p| p.name == *n))
+        .filter(|n| !picks.iter().any(|p| p.enabled && p.name == *n))
         .map(str::to_string)
         .collect();
     if bad.is_empty() {
@@ -1094,6 +1095,12 @@ mod tests {
         assert_eq!(
             unknown_order_names("claude, nope", &picks).as_deref(),
             Some(&["nope".to_string()][..])
+        );
+        let mut off = picks;
+        off[0].enabled = false;
+        assert_eq!(
+            unknown_order_names("claude", &off).as_deref(),
+            Some(&["claude".to_string()][..])
         );
     }
 
