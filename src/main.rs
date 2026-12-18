@@ -1446,9 +1446,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 None => None,
             };
             let output_spec = webhook.or_else(|| patch.map(|p| p.display().to_string()));
+            let mut claim_guard = None;
             let key = match key {
                 Some(k) => k,
-                None => atr::task::allocate_key(&shared.db, &cfg.task_key_prefix, &title)?,
+                None => {
+                    let k = atr::task::allocate_key(&shared.db, &cfg.task_key_prefix, &title)?;
+                    claim_guard = Some(atr::db::KeyClaimGuard::new(&shared.db, k.clone()));
+                    k
+                }
             };
             let body = format!("# {title}\n\n{text}");
             if let Some(arms) = compare.as_deref() {
@@ -1471,6 +1476,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         providers,
                     },
                 )?;
+                if let Some(g) = claim_guard.as_mut() {
+                    g.keep();
+                }
                 println!("{key}");
                 eprintln!("arms: {}", keys.join(", "));
                 return Ok(ExitCode::SUCCESS);
@@ -1501,6 +1509,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 liveness_paths: liveness_paths.as_deref(),
                 target_branch: target_branch.as_ref(),
             }) {
+                if matches!(status, 200 | 202) {
+                    if let Some(g) = claim_guard.as_mut() {
+                        g.keep();
+                    }
+                }
                 println!("{key}");
                 return Ok(match status {
                     200 => ExitCode::SUCCESS,
@@ -1543,6 +1556,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 },
                 model.as_deref(),
             )?;
+            if let Some(g) = claim_guard.as_mut() {
+                g.keep();
+            }
             println!("{key}");
             match outcome {
                 SubmitOutcome::Accepted => Ok(ExitCode::SUCCESS),
@@ -2583,9 +2599,14 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
             };
             let (text, title) = triage::build_prompt(&cfg, &repo, issue, &labels)?;
             let spec = triage::format_spec(&entry.github, issue, &labels);
+            let mut claim_guard = None;
             let key = match key {
                 Some(k) => k,
-                None => atr::task::allocate_key(&shared.db, &cfg.task_key_prefix, &title)?,
+                None => {
+                    let k = atr::task::allocate_key(&shared.db, &cfg.task_key_prefix, &title)?;
+                    claim_guard = Some(atr::db::KeyClaimGuard::new(&shared.db, k.clone()));
+                    k
+                }
             };
             let repo_path = entry.path.display().to_string();
             let auth = atr::mcp::auth_header(&cfg.mcp);
@@ -2614,6 +2635,11 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 liveness_paths: None,
                 target_branch: None,
             }) {
+                if matches!(status, 200 | 202) {
+                    if let Some(g) = claim_guard.as_mut() {
+                        g.keep();
+                    }
+                }
                 println!("{key}");
                 return Ok(match status {
                     200 => ExitCode::SUCCESS,
@@ -2646,6 +2672,9 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                     ..Default::default()
                 },
             )?;
+            if let Some(g) = claim_guard.as_mut() {
+                g.keep();
+            }
             println!("{key}");
             Ok(ExitCode::SUCCESS)
         }
