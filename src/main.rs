@@ -382,8 +382,12 @@ enum Cmd {
     },
     /// Prune old worktrees, events, runs, and (opt-in) task rows or CLI session files.
     Gc {
+        /// Show what would be removed and change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
         /// Remove dirty worktrees too.
         #[arg(long)]
         force: bool,
@@ -465,7 +469,14 @@ enum Cmd {
     /// Restore the previous binary, config, and database; refresh the atr
     /// skill; restart the worker and then the hub. Refuses while the worker
     /// has work in flight.
-    Rollback,
+    Rollback {
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show what would be restored and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Full reset: stop and remove the service, delete atr's config, data, logs, and skills.
     Reset {
         /// Skip the confirmation prompt.
@@ -661,6 +672,12 @@ enum LessonsCmd {
         repo: String,
         #[arg(long)]
         id: Option<i64>,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show how many lessons would be removed and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Pin a lesson so pruning never drops it.
     Pin { id: i64 },
@@ -862,6 +879,9 @@ enum TasksCmd {
         keys: Vec<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -976,6 +996,12 @@ enum ServiceCmd {
         /// Remove only this one.
         #[arg(long, value_enum)]
         only: Option<atr::service::Kind>,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show what would be removed and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Restart the worker first, then the hub. Refuses while the worker has
     /// running, queued or open-session work.
@@ -1032,7 +1058,15 @@ enum GithubTokenCmd {
     /// Owners, env var names, status and days left (never values).
     List,
     /// Remove <owner>'s mapping and its value from shadow.env.
-    Remove { owner: String },
+    Remove {
+        owner: String,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        yes: bool,
+        /// Show what would be removed and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1845,8 +1879,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let shared = Shared::open(path)?;
             match cmd {
-                Some(TasksCmd::Rm { keys, dry_run }) => {
-                    app::remove_tasks(&shared, &keys, dry_run)?;
+                Some(TasksCmd::Rm { keys, dry_run, yes }) => {
+                    let preview = format!("would remove {}", keys.join(" "));
+                    if let Some(code) = confirm_or_stop("atr tasks rm", &preview, yes, dry_run)? {
+                        if dry_run {
+                            app::remove_tasks(&shared, &keys, true)?;
+                        }
+                        return Ok(code);
+                    }
+                    app::remove_tasks(&shared, &keys, false)?;
                 }
                 None => {
                     app::print_tasks(&shared, key.as_deref(), verbose, repo.as_deref())?;
@@ -1960,6 +2001,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Gc {
             dry_run,
+            yes,
             force,
             older_than,
             history_older_than,
@@ -1977,8 +2019,21 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 .transpose()?;
             let shared = Shared::open(path)?;
             let filter = tasks.then_some(atr::gc::TaskGc { repo, status });
-            let report = atr::gc::run(&shared, dry_run, force, older, history, filter.as_ref())?;
-            print!("{}", report.text(dry_run));
+            if let Some(code) = confirm_or_stop(
+                "atr gc",
+                "would prune old worktrees, events, runs, and opted-in task rows",
+                yes,
+                dry_run,
+            )? {
+                if dry_run {
+                    let report =
+                        atr::gc::run(&shared, true, force, older, history, filter.as_ref())?;
+                    print!("{}", report.text(true));
+                }
+                return Ok(code);
+            }
+            let report = atr::gc::run(&shared, false, force, older, history, filter.as_ref())?;
+            print!("{}", report.text(false));
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Compare { cmd } => {
@@ -2041,8 +2096,24 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         );
                     }
                 }
-                LessonsCmd::Clear { repo, id } => {
+                LessonsCmd::Clear {
+                    repo,
+                    id,
+                    yes,
+                    dry_run,
+                } => {
                     let name = repo_name(&repo);
+                    let rows = shared.db.list_lessons(Some(&name))?;
+                    let n = match id {
+                        Some(id) => rows.iter().filter(|r| r.id == id).count(),
+                        None => rows.len(),
+                    };
+                    let preview = format!("would remove {n} lesson(s) from {name}");
+                    if let Some(code) =
+                        confirm_or_stop("atr lessons clear", &preview, yes, dry_run)?
+                    {
+                        return Ok(code);
+                    }
                     let n = shared.db.clear_lessons(&name, id)?;
                     println!("removed {n} lesson(s) from {name}");
                 }
@@ -2228,7 +2299,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             println!("{msg}");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Rollback => {
+        Cmd::Rollback { yes, dry_run } => {
+            if let Some(code) = confirm_or_stop(
+                "atr rollback",
+                "would restore the previous binary, config, and database, then restart services",
+                yes,
+                dry_run,
+            )? {
+                return Ok(code);
+            }
             let msg = atr::upgrade::rollback(&path)?;
             println!("{msg}");
             Ok(ExitCode::SUCCESS)
@@ -2287,7 +2366,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 ServiceCmd::Upgrade { dry_run, force } => {
                     atr::service::upgrade_cmd(&path, atr::service::UpgradeOpts { force, dry_run })?
                 }
-                ServiceCmd::Uninstall { only } => {
+                ServiceCmd::Uninstall { only, yes, dry_run } => {
+                    let which = match only {
+                        Some(k) => format!("{k:?}").to_ascii_lowercase(),
+                        None => "worker and hub".to_string(),
+                    };
+                    let preview = format!("would stop and remove the {which} service");
+                    if let Some(code) =
+                        confirm_or_stop("atr service uninstall", &preview, yes, dry_run)?
+                    {
+                        return Ok(code);
+                    }
                     atr::service::uninstall_with_ops(&pair, only, &atr::service::SystemOps)?
                 }
                 ServiceCmd::Restart { only, force } => {
@@ -2333,7 +2422,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     atr::gh_token_cli::set(&path, &owner, env_var.as_deref(), &tok)?
                 }
                 GithubTokenCmd::List => atr::gh_token_cli::list(&path)?,
-                GithubTokenCmd::Remove { owner } => atr::gh_token_cli::remove(&path, &owner)?,
+                GithubTokenCmd::Remove {
+                    owner,
+                    yes,
+                    dry_run,
+                } => {
+                    let preview = format!("would remove the GitHub token mapping for {owner}");
+                    if let Some(code) =
+                        confirm_or_stop("atr github token remove", &preview, yes, dry_run)?
+                    {
+                        return Ok(code);
+                    }
+                    atr::gh_token_cli::remove(&path, &owner)?
+                }
             };
             print!("{text}");
             Ok(ExitCode::SUCCESS)
@@ -2357,6 +2458,29 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Print `preview`, then the same confirm rules as `atr reset`.
+/// `Ok(None)` means proceed. `Ok(Some(code))` means stop (dry-run or abort).
+fn confirm_or_stop(cmd: &str, preview: &str, yes: bool, dry_run: bool) -> Result<Option<ExitCode>> {
+    println!("{preview}");
+    if dry_run {
+        println!("dry run: nothing changed");
+        return Ok(Some(ExitCode::SUCCESS));
+    }
+    let tty = std::io::stdin().is_terminal();
+    if atr::reset::confirm_named(cmd, yes, dry_run, tty)? == atr::reset::Confirm::Ask {
+        use std::io::{BufRead, Write};
+        print!("Proceed? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if !atr::reset::answer_is_yes(&line) {
+            println!("aborted; nothing changed");
+            return Ok(Some(ExitCode::FAILURE));
+        }
+    }
+    Ok(None)
 }
 
 fn read_body(body: Option<String>, file: Option<PathBuf>) -> Result<String> {
@@ -2603,6 +2727,28 @@ mod tests {
         let msg = err.to_string();
         assert!(
             msg.contains("unexpected argument") || msg.contains("--nope"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn destructive_commands_take_yes_and_dry_run() {
+        let cases = [
+            ["atr", "gc", "--dry-run", "--yes", "", ""].as_slice(),
+            ["atr", "rollback", "--dry-run", "--yes", "", ""].as_slice(),
+            ["atr", "tasks", "rm", "demo-1", "--yes", "--dry-run"].as_slice(),
+            ["atr", "lessons", "clear", "--repo", "app", "--yes"].as_slice(),
+            ["atr", "github", "token", "remove", "example", "--dry-run"].as_slice(),
+            ["atr", "service", "uninstall", "--yes", "--dry-run", ""].as_slice(),
+        ];
+        for args in cases {
+            let args: Vec<&str> = args.iter().copied().filter(|s| !s.is_empty()).collect();
+            Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{}: {e}", args.join(" ")));
+        }
+        let err = atr::reset::confirm_named("atr tasks rm", false, false, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("atr tasks rm") && msg.contains("--yes"),
             "{msg}"
         );
     }
