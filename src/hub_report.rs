@@ -1331,7 +1331,8 @@ fn deliver(shared: &Shared, target: &Target, report: Report) -> Result<Value> {
             post_keyed(url, &report, key.as_deref())
         }
         Target::Local { .. } => {
-            let reply = receive(shared, report);
+            // In process: there is no HTTP route to forge, so it counts as keyed.
+            let reply = receive_keyed(shared, report, true);
             if reply.code == 200 {
                 Ok(reply.body)
             } else {

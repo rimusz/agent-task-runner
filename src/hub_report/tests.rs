@@ -2035,3 +2035,51 @@ fn an_unkeyed_report_cannot_change_the_stored_intake_pause() {
     receive_keyed(&hub, report(false), true);
     assert!(!stored(&hub));
 }
+
+/// The hub's own in-process worker reports through `deliver`: it counts as
+/// keyed (no HTTP route to forge) even when a command key is set, while the
+/// same worker name over HTTP without the key stays a doorbell.
+#[test]
+fn the_in_process_worker_report_is_keyed_but_a_forged_one_for_it_is_not() {
+    use crate::prompt_alert::PromptState;
+    let d = tempfile::tempdir().unwrap();
+    let cfg = HUB.replace(
+        "[hub]\nenabled = true",
+        &format!(
+            "[hub]\nenabled = true\ncommand_token_file = \"{}/key\"",
+            d.path().display()
+        ),
+    );
+    let hub = shared_with(d.path(), &cfg);
+    let report = |paused: bool| Report {
+        worker: "mhost".into(),
+        prompt_state: Some(vec![PromptState {
+            kind: "auth_prompt".into(),
+            first_seen: "2026-12-15T14:21:00Z".into(),
+        }]),
+        heartbeat: Beat {
+            intake_paused: paused,
+            ..Beat::default()
+        },
+        ..Report::default()
+    };
+    let outbox = |h: &Shared| h.db.meta_with_prefix("prompt_alert_outbox:").unwrap().len();
+    let paused = |h: &Shared| {
+        let rows = h.db.hub_heartbeats().unwrap();
+        let row = rows.iter().find(|r| r.worker == "mhost").unwrap();
+        serde_json::from_str::<Beat>(&row.detail)
+            .unwrap()
+            .intake_paused
+    };
+    // Forged, over HTTP: nothing queued, nothing paused.
+    receive_keyed(&hub, report(true), false);
+    assert_eq!(outbox(&hub), 0);
+    assert!(!paused(&hub));
+    // In process: prompt state is queued and the pause is stored.
+    let tgt = Target::Local {
+        worker: "mhost".into(),
+    };
+    deliver(&hub, &tgt, report(true)).unwrap();
+    assert!(outbox(&hub) > 0);
+    assert!(paused(&hub));
+}
