@@ -19,6 +19,29 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
+struct LiveRun {
+    run_id: i64,
+    provider: String,
+    pid: u32,
+    /// `Some(token)` for DB-sourced runs so we re-verify the OS start token
+    /// before killing; `None` for in-process `inflight` children owned by this
+    /// process.
+    pid_started: Option<String>,
+}
+
+impl LiveRun {
+    fn kill_tree(&self) {
+        if self.pid > 0
+            && self
+                .pid_started
+                .as_deref()
+                .is_none_or(|tok| crate::owner::owner_alive(i64::from(self.pid), tok))
+        {
+            terminate_tree_now(self.pid);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InFlight {
     pub provider: String,
@@ -671,35 +694,33 @@ impl Shared {
     /// unfinished task" preamble. If the run never reported a resumable
     /// session, its messages are unconsumed so a fresh run sees them again.
     pub fn interrupt_live(&self, key: &str) -> Result<InterruptOutcome> {
-        let Some((run_id, provider, pid)) = self.live_run(key)? else {
+        let Some(live) = self.live_run(key)? else {
             return Ok(InterruptOutcome::NotRunning);
         };
         let resumable = {
             let cfg = crate::util::read_or_recover(&self.config);
             cfg.providers
                 .iter()
-                .find(|p| p.name == provider)
+                .find(|p| p.name == live.provider)
                 .map(crate::providers::supports_resume)
                 .unwrap_or(false)
         };
         if !resumable {
-            tracing::info!(task = %key, %provider, "interrupt skipped; provider cannot resume");
+            tracing::info!(task = %key, provider = %live.provider, "interrupt skipped; provider cannot resume");
             return Ok(InterruptOutcome::NotResumable);
         }
-        tracing::info!(task = %key, run = run_id, "interrupt live run");
+        tracing::info!(task = %key, run = live.run_id, "interrupt live run");
         // Mark first so the scheduler reads `interrupted`, not a failure.
-        self.db.finish_run(run_id, "interrupted", Some(-2))?;
-        if pid > 0 {
-            terminate_tree_now(pid);
-        }
+        self.db.finish_run(live.run_id, "interrupted", Some(-2))?;
+        live.kill_tree();
         self.kick.notify_waiters();
         Ok(InterruptOutcome::Interrupted)
     }
 
-    /// (run id, provider, pid) of the task's live run: this process's
-    /// in-flight slot, else an open run with a live pid in the DB (the run
-    /// belongs to `atr serve` while the caller is e.g. stdio `atr mcp`).
-    fn live_run(&self, key: &str) -> Result<Option<(i64, String, u32)>> {
+    /// The task's live run: this process's in-flight slot (`pid_started: None`
+    /// — owned by this process), else an open run in the DB whose PID still
+    /// matches its OS start token (#556).
+    fn live_run(&self, key: &str) -> Result<Option<LiveRun>> {
         if let Some(info) = crate::util::lock_or_recover(&self.inflight)
             .get(key)
             .cloned()
@@ -714,7 +735,12 @@ impl Shared {
                 .and_then(|g| *g)
                 .filter(|p| *p > 0)
                 .unwrap_or(info.pid);
-            return Ok(Some((info.run_id, info.provider, pid)));
+            return Ok(Some(LiveRun {
+                run_id: info.run_id,
+                provider: info.provider,
+                pid,
+                pid_started: None,
+            }));
         }
         let Some(run_id) = self.db.open_run_for_task(key)? else {
             return Ok(None);
@@ -726,8 +752,19 @@ impl Shared {
             .rev()
             .find(|r| r.id == run_id);
         Ok(row.and_then(|r| {
-            let pid = r.pid.filter(|p| *p > 0 && crate::db::pid_alive(*p))?;
-            Some((r.id, r.provider, pid as u32))
+            if !r.pid_live() {
+                return None;
+            }
+            let pid = r
+                .pid
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|p| *p > 0)?;
+            Some(LiveRun {
+                run_id: r.id,
+                provider: r.provider,
+                pid,
+                pid_started: r.pid_started,
+            })
         }))
     }
 
@@ -763,18 +800,20 @@ impl Shared {
             return Ok(());
         }
         if let Some(task) = self.db.get_task(key)? {
-            if let Some((run_id, _prov, pid)) = self.live_run(key)? {
+            if let Some(live) = self.live_run(key)? {
                 if !force {
                     bail!(
                         "task {key} is running; re-run with --force to kill the live process group"
                     );
                 }
-                if pid > 0 {
-                    terminate_tree_now(pid);
-                }
-                let _ = self.db.finish_run(run_id, "cancelled", Some(-2));
+                live.kill_tree();
+                let _ = self.db.finish_run(live.run_id, "cancelled", Some(-2));
             } else if task.status == "running" && !force {
                 bail!("task {key} is running; re-run with --force to cancel");
+            } else if force {
+                if let Ok(Some(run_id)) = self.db.open_run_for_task(key) {
+                    let _ = self.db.finish_run_if_open(run_id, "cancelled", Some(-2));
+                }
             }
             self.db.set_status(key, "failed")?;
             let _ = self.db.release_pool_slots(key);

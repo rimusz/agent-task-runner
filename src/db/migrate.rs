@@ -6,7 +6,7 @@ const MIGRATE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 type Step = fn(&Connection) -> Result<()>;
 
 /// Every schema step, oldest first: `(the version it leaves the db at, step)`.
-const STEPS: [(i64, Step); 13] = [
+const STEPS: [(i64, Step); 14] = [
     (1, Db::migrate_v1),
     (2, Db::migrate_v2),
     (3, Db::migrate_v3),
@@ -20,6 +20,7 @@ const STEPS: [(i64, Step); 13] = [
     (11, Db::migrate_v11),
     (12, Db::migrate_v12),
     (13, Db::migrate_v13),
+    (14, Db::migrate_v14),
 ];
 
 impl Db {
@@ -118,6 +119,26 @@ impl Db {
                 ON hub_quota_samples(worker, provider, metric, at);
             "#,
         )?;
+        Ok(())
+    }
+
+    /// `runs.pid_started`: OS start token captured alongside `runs.pid`
+    /// (#556) so orphan kill and liveness checks verify process identity and
+    /// survive PID reuse. Existing rows keep `NULL` (unknown identity: never
+    /// tree-killed on a bare PID match). Additive and idempotent.
+    fn migrate_v14(conn: &Connection) -> Result<()> {
+        let have: bool = {
+            let mut st = conn.prepare("PRAGMA table_info(runs)")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for name in rows {
+                found |= name? == "pid_started";
+            }
+            found
+        };
+        if !have {
+            conn.execute("ALTER TABLE runs ADD COLUMN pid_started TEXT", [])?;
+        }
         Ok(())
     }
 

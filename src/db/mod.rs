@@ -225,7 +225,8 @@ pub(super) const TASK_SELECT: &str = "key, repo, issue, status, provider, sessio
 pub(super) const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
                           last_event_at, exit_code, session_id, handoff, prefix_hash,
                           owner_pid, owner_started,
-                          cache_class, cache_reason, cache_sig, cache_idle_secs";
+                          cache_class, cache_reason, cache_sig, cache_idle_secs,
+                          pid_started";
 
 #[derive(Debug, Clone)]
 pub struct RunRow {
@@ -234,6 +235,7 @@ pub struct RunRow {
     pub provider: String,
     pub model: Option<String>,
     pub pid: Option<i64>,
+    pub pid_started: Option<String>,
     pub started: String,
     pub ended: Option<String>,
     pub outcome: Option<String>,
@@ -261,12 +263,64 @@ pub struct PriorSessionRun {
     pub outcome: Option<String>,
 }
 
+/// Liveness and identity of a recorded child/agent PID (`runs.pid`,
+/// `runs.pid_started`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunPidState {
+    /// No positive PID was recorded on this run.
+    None,
+    /// The recorded PID is alive (not a zombie) and its OS start token still
+    /// matches `pid_started`.
+    Live,
+    /// The recorded process is gone: the PID exited (dead/zombie) or its OS
+    /// start token no longer matches `pid_started` (PID was reused).
+    Gone,
+    /// A positive PID is recorded and currently exists (not a zombie) on the
+    /// OS, but `pid_started` is missing/empty (legacy migrated row). Identity
+    /// is unknown: never tree-kill on a bare PID match alone.
+    Unknown,
+}
+
+pub fn run_pid_state(pid: Option<i64>, pid_started: Option<&str>) -> RunPidState {
+    let Some(pid) = pid.filter(|p| *p > 0) else {
+        return RunPidState::None;
+    };
+    match pid_started.filter(|s| !s.is_empty()) {
+        Some(token) => {
+            if crate::owner::owner_alive(pid, token) {
+                RunPidState::Live
+            } else {
+                RunPidState::Gone
+            }
+        }
+        None => {
+            if pid_alive(pid) && crate::owner::process_start_token(pid).is_some() {
+                RunPidState::Unknown
+            } else {
+                RunPidState::Gone
+            }
+        }
+    }
+}
+
 impl RunRow {
     pub fn owner_alive(&self) -> bool {
         crate::owner::owner_alive(
             self.owner_pid.unwrap_or(0),
             self.owner_started.as_deref().unwrap_or(""),
         )
+    }
+
+    /// Check whether the run's recorded child/agent PID is still the same
+    /// running process.
+    pub fn pid_state(&self) -> RunPidState {
+        run_pid_state(self.pid, self.pid_started.as_deref())
+    }
+
+    /// True only when a child/agent PID was recorded with a start token and
+    /// that exact process is still alive (not a zombie).
+    pub fn pid_live(&self) -> bool {
+        self.pid_state() == RunPidState::Live
     }
 }
 
@@ -690,6 +744,7 @@ pub(super) fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         provider: r.get(2)?,
         model: r.get(3)?,
         pid: r.get(4)?,
+        pid_started: r.get(19).ok().flatten(),
         started: r.get(5)?,
         ended: r.get(6)?,
         outcome: r.get(7)?,

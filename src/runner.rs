@@ -1054,10 +1054,8 @@ pub(crate) async fn run_cli_with_options(
                     desc_scan = Some(tokio::task::spawn_blocking(move || {
                         descendant_pids(pid)
                             .into_iter()
-                            .map(|p| {
-                                let tok = crate::owner::process_start_token(i64::from(p))
-                                    .unwrap_or_default();
-                                (p, tok)
+                            .filter_map(|p| {
+                                crate::owner::process_start_token(i64::from(p)).map(|tok| (p, tok))
                             })
                             .collect()
                     }));
@@ -1642,8 +1640,12 @@ fn note_descendants(root: u32, into: &mut HashMap<u32, String>) {
         return;
     }
     for p in descendant_pids(root) {
-        into.entry(p)
-            .or_insert_with(|| crate::owner::process_start_token(i64::from(p)).unwrap_or_default());
+        if into.contains_key(&p) {
+            continue;
+        }
+        if let Some(tok) = crate::owner::process_start_token(i64::from(p)) {
+            into.insert(p, tok);
+        }
     }
 }
 
@@ -1669,18 +1671,10 @@ fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
 
 async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace: Duration) {
     let snapshot: Vec<(u32, String)> = pids.iter().map(|(&p, t)| (p, t.clone())).collect();
-    let alive: Vec<u32> = tokio::task::spawn_blocking(move || {
+    let alive: Vec<(u32, String)> = tokio::task::spawn_blocking(move || {
         snapshot
             .into_iter()
-            .filter_map(|(p, token)| {
-                if p == 0 || !crate::db::pid_alive(i64::from(p)) {
-                    return None;
-                }
-                if !token.is_empty() && !crate::owner::owner_alive(i64::from(p), &token) {
-                    return None;
-                }
-                Some(p)
-            })
+            .filter(|(p, token)| *p > 0 && crate::owner::owner_alive(i64::from(*p), token))
             .collect()
     })
     .await
@@ -1693,13 +1687,13 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         n = alive.len(),
         "reaping leftover descendant processes"
     );
-    for &p in &alive {
-        if p == 0 || !crate::db::pid_alive(i64::from(p)) {
+    for (p, token) in &alive {
+        if *p == 0 || !crate::owner::owner_alive(i64::from(*p), token) {
             continue;
         }
         unsafe {
-            libc::kill(-(p as i32), libc::SIGTERM);
-            libc::kill(p as i32, libc::SIGTERM);
+            libc::kill(-(*p as i32), libc::SIGTERM);
+            libc::kill(*p as i32, libc::SIGTERM);
         }
     }
     let start = Instant::now();
@@ -1708,7 +1702,7 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         let all_dead = tokio::task::spawn_blocking(move || {
             check
                 .iter()
-                .all(|p| *p == 0 || !crate::db::pid_alive(i64::from(*p)))
+                .all(|(p, tok)| *p == 0 || !crate::owner::owner_alive(i64::from(*p), tok))
         })
         .await
         .unwrap_or(true);
@@ -1717,11 +1711,11 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         }
         sleep(Duration::from_millis(40)).await;
     }
-    for &p in &alive {
-        if p > 0 && crate::db::pid_alive(i64::from(p)) {
+    for (p, token) in &alive {
+        if *p > 0 && crate::owner::owner_alive(i64::from(*p), token) {
             unsafe {
-                libc::kill(-(p as i32), libc::SIGKILL);
-                libc::kill(p as i32, libc::SIGKILL);
+                libc::kill(-(*p as i32), libc::SIGKILL);
+                libc::kill(*p as i32, libc::SIGKILL);
             }
         }
     }

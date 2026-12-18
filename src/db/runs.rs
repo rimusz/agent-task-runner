@@ -181,11 +181,27 @@ impl Db {
         Ok(Some(id))
     }
 
+    /// Record the spawned child/agent PID together with its OS start token so
+    /// orphan cleanup and liveness checks survive PID reuse (#556).
     pub fn set_run_pid(&self, run_id: i64, pid: u32) -> Result<()> {
+        // Capture outside the DB mutex (`ps` runs on macOS).
+        let started = crate::owner::process_start_token(i64::from(pid));
+        self.set_run_pid_with_token(run_id, pid, started.as_deref())
+    }
+
+    /// Record a run's child PID with an explicit start token (`None` leaves
+    /// `pid_started` NULL, matching a migrated legacy row).
+    pub fn set_run_pid_with_token(
+        &self,
+        run_id: i64,
+        pid: u32,
+        started: Option<&str>,
+    ) -> Result<()> {
+        let started = started.filter(|s| !s.is_empty());
         let conn = self.lock();
         conn.execute(
-            "UPDATE runs SET pid = ?1 WHERE id = ?2",
-            params![pid as i64, run_id],
+            "UPDATE runs SET pid = ?1, pid_started = ?2 WHERE id = ?3",
+            params![i64::from(pid), started, run_id],
         )?;
         Ok(())
     }

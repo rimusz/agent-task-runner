@@ -610,7 +610,7 @@ fn live_run_pids(db: &Db) -> BTreeMap<u32, String> {
         let Some(pid) = run.pid.and_then(|p| u32::try_from(p).ok()) else {
             continue;
         };
-        if pid <= 1 || !crate::db::pid_alive(i64::from(pid)) {
+        if pid <= 1 || !run.pid_live() {
             continue;
         }
         out.entry(pid).or_insert_with(|| run.task_key.clone());

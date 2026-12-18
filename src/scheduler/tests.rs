@@ -1504,14 +1504,19 @@ fn reap_orphans_at_start_kills_left_over_cli_and_selfheal_requeues() {
 
 #[test]
 fn reap_orphans_at_start_leaves_unrelated_or_inflight_pids_alone() {
-    // A reused PID that is not the provider's CLI must never be killed,
-    // and neither may a run this serve is still tracking.
+    // A reused PID (start token mismatch) must never be killed, and neither
+    // may a run this serve is still tracking.
     let dir = tempfile::tempdir().unwrap();
-    let shared = shared_with_cli(dir.path(), "/bin/true");
+    let shared = shared_with_cli(dir.path(), "/bin/sleep");
     let mut child = spawn_sleeper();
     shared.db.upsert_task("task-reused", "/etc", None).unwrap();
     let run = shared.db.start_run("task-reused", "claude", "").unwrap();
-    shared.db.set_run_pid(run, child.id()).unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run, child.id(), Some("stale-start-token"))
+        .unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-reused", None).unwrap();
     assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
     assert!(child.try_wait().unwrap().is_none(), "unrelated PID killed");
 
@@ -1535,6 +1540,266 @@ fn reap_orphans_at_start_leaves_unrelated_or_inflight_pids_alone() {
     assert!(child.try_wait().unwrap().is_none(), "in-flight CLI killed");
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Spawn an unrelated process in its own process group whose command line
+/// mentions `claude` (the provider CLI name). Used to prove orphan cleanup
+/// trusts the OS start token rather than substring `ps` matching (#556).
+/// Cleans up its whole process group on drop.
+struct UnrelatedGroup(std::process::Child);
+
+impl UnrelatedGroup {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+    fn is_alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for UnrelatedGroup {
+    fn drop(&mut self) {
+        crate::runner::terminate_tree_now(self.0.id());
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_unrelated_mentioning_claude() -> UnrelatedGroup {
+    use std::os::unix::process::CommandExt;
+    UnrelatedGroup(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 60", "claude"])
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn reap_orphans_at_start_matches_by_start_token_not_cli_name() {
+    // Provider CLI name in config does not match `sleep`, yet the recorded
+    // start token matches the live orphaned child: reap kills it by token.
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/usr/local/bin/claude");
+    let mut child = spawn_sleeper();
+    shared.db.upsert_task("task-match", "/etc", None).unwrap();
+    shared.db.set_status("task-match", "running").unwrap();
+    let run = shared.db.start_run("task-match", "claude", "").unwrap();
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-match", None).unwrap();
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 1);
+    assert!(
+        wait_exit(&mut child, 5000),
+        "matching-token CLI must be killed"
+    );
+}
+
+#[test]
+fn reused_pid_mentioning_claude_is_not_killed_and_task_is_not_wedged() {
+    // Regression (#556): PID reuse by an unrelated process whose command line
+    // contains `claude` must neither tree-kill that process nor wedge the
+    // task in `running` forever.
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/usr/local/bin/claude");
+    crate::util::write_or_recover(&shared.config)
+        .selfheal
+        .enabled = false;
+    let mut unrelated = spawn_unrelated_mentioning_claude();
+    shared.db.upsert_task("task-reused", "/etc", None).unwrap();
+    shared.db.set_status("task-reused", "running").unwrap();
+    let run = shared.db.start_run("task-reused", "claude", "").unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run, unrelated.id(), Some("old-process-start-token"))
+        .unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-reused", None).unwrap();
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
+    assert!(
+        unrelated.is_alive(),
+        "unrelated process mentioning claude must not be killed"
+    );
+
+    // Reconcile treats the mismatched token as gone and fails the run/task.
+    assert!(reconcile(&shared).unwrap() >= 1);
+    let t = shared.db.get_task("task-reused").unwrap().unwrap();
+    assert_eq!(t.status, "failed", "reused PID must not wedge task running");
+    assert!(shared.db.open_runs().unwrap().is_empty());
+    assert!(
+        unrelated.is_alive(),
+        "reconcile must not kill unrelated process"
+    );
+
+    // With restart.resume enabled and a worktree present, recover_restart_orphans
+    // sees the reused PID as gone and resumes without killing the unrelated process.
+    let wt = dir.path().join("wt-reused");
+    std::fs::create_dir_all(&wt).unwrap();
+    shared
+        .db
+        .upsert_task("task-reused-resume", "/etc", None)
+        .unwrap();
+    shared
+        .db
+        .set_status("task-reused-resume", "running")
+        .unwrap();
+    shared
+        .db
+        .set_worktree("task-reused-resume", &wt.display().to_string())
+        .unwrap();
+    let run2 = shared
+        .db
+        .start_run("task-reused-resume", "claude", "")
+        .unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run2, unrelated.id(), Some("old-process-start-token"))
+        .unwrap();
+    shared.db.set_run_owner(run2, None).unwrap();
+    shared
+        .db
+        .set_task_owner("task-reused-resume", None)
+        .unwrap();
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
+    assert_eq!(
+        shared
+            .db
+            .get_task("task-reused-resume")
+            .unwrap()
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert!(unrelated.is_alive());
+
+    // Force-cancel across processes must not tree-kill on a mismatched token either.
+    shared
+        .db
+        .upsert_task("task-reused-cancel", "/etc", None)
+        .unwrap();
+    shared
+        .db
+        .set_status("task-reused-cancel", "running")
+        .unwrap();
+    let run3 = shared
+        .db
+        .start_run("task-reused-cancel", "claude", "")
+        .unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run3, unrelated.id(), Some("old-process-start-token"))
+        .unwrap();
+    shared.cancel("task-reused-cancel", true).unwrap();
+    assert!(
+        unrelated.is_alive(),
+        "force-cancel must not kill reused PID"
+    );
+    assert_eq!(
+        shared
+            .db
+            .get_task("task-reused-cancel")
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert!(shared
+        .db
+        .open_run_for_task("task-reused-cancel")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn missing_pid_start_token_is_never_killed_and_fails_cleanly() {
+    // Migrated legacy row (`pid` set, `pid_started` NULL): identity is unknown,
+    // so atr must never tree-kill on a bare PID match, must not auto-resume
+    // into a potentially active worktree, and must still fail the run/task
+    // cleanly so it does not stay running forever (#556).
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/usr/local/bin/claude");
+    let wt = dir.path().join("wt-legacy");
+    std::fs::create_dir_all(&wt).unwrap();
+    let mut unrelated = spawn_unrelated_mentioning_claude();
+    shared.db.upsert_task("task-legacy", "/etc", None).unwrap();
+    shared.db.set_status("task-legacy", "running").unwrap();
+    shared
+        .db
+        .set_worktree("task-legacy", &wt.display().to_string())
+        .unwrap();
+    let run = shared.db.start_run("task-legacy", "claude", "").unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run, unrelated.id(), None)
+        .unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-legacy", None).unwrap();
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
+    assert!(
+        unrelated.is_alive(),
+        "missing-token row must never tree-kill on bare PID"
+    );
+    assert_eq!(
+        recover_restart_orphans(&shared).unwrap(),
+        0,
+        "missing-token row with live PID must not auto-resume"
+    );
+    assert_eq!(reconcile(&shared).unwrap(), 1);
+    let t = shared.db.get_task("task-legacy").unwrap().unwrap();
+    assert_eq!(
+        t.status, "failed",
+        "missing-token row must not wedge running"
+    );
+    assert!(
+        t.result_text.contains("missing pid start token"),
+        "{}",
+        t.result_text
+    );
+    assert!(shared.db.open_runs().unwrap().is_empty());
+    assert!(
+        unrelated.is_alive(),
+        "reconcile must not kill missing-token PID"
+    );
+
+    // Force-cancel on a missing-token row also refuses to kill the bare PID.
+    shared
+        .db
+        .upsert_task("task-legacy-cancel", "/etc", None)
+        .unwrap();
+    shared
+        .db
+        .set_status("task-legacy-cancel", "running")
+        .unwrap();
+    let run2 = shared
+        .db
+        .start_run("task-legacy-cancel", "claude", "")
+        .unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run2, unrelated.id(), None)
+        .unwrap();
+    shared.cancel("task-legacy-cancel", true).unwrap();
+    assert!(
+        unrelated.is_alive(),
+        "force-cancel must never kill bare PID without start token"
+    );
+    assert_eq!(
+        shared
+            .db
+            .get_task("task-legacy-cancel")
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert!(shared
+        .db
+        .open_run_for_task("task-legacy-cancel")
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -2859,6 +3124,7 @@ fn is_cap_same_session_retry_requires_resumed_cap_run() {
         provider: "claude".into(),
         model: Some("opus".into()),
         pid: None,
+        pid_started: None,
         started: String::new(),
         ended: None,
         outcome: Some("run_timeout".into()),

@@ -33,9 +33,13 @@ the session pin, then `--provider`, then any class list, then optional
 `[tui] providers`, then this list. Serve
 never auto-dispatches `cli-*` TUI sessions. TUI and serve share `state.db`:
 each process registers as an owner (pid + start token) and stamps the runs
-it starts. `reap_orphans_at_start` and `reconcile` skip a run whose owner
-is still alive (including a `held` or retry-waiting row); a dead owner is
-still reaped. After a serve restart, `recover_restart_orphans` re-queues a
+it starts, and each spawned agent CLI records its own OS start token alongside
+its pid (`runs.pid_started`). `reap_orphans_at_start` and `reconcile` skip a run whose owner
+is still alive (including a `held` or retry-waiting row); for a dead owner,
+orphan kill verifies the recorded CLI start token before tree-killing (a
+mismatched token means the PID was reused so the unrelated process is left
+alone and the run is closed; a migrated row lacking a token is never killed on
+a bare PID match and is closed as failed). After a serve restart, `recover_restart_orphans` re-queues a
 task whose in-flight turn died only because serve exited (process gone, or
 exited and not yet collected, worktree still present, a run had started) and prepends a recovery note on
 the next resume. That restart counts as the one automatic re-queue:

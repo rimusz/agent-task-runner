@@ -2758,6 +2758,79 @@ fn migrate_v13_adds_hub_worker_samples_and_keeps_quota_samples() {
 }
 
 #[test]
+fn migrate_v14_adds_runs_pid_started_and_keeps_legacy_rows_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 13);
+    assert!(!sqlite_columns(&path, "runs")
+        .iter()
+        .any(|c| c == "pid_started"));
+    // Insert a legacy open run row that has only a bare PID.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (task_key, provider, pid, started) VALUES ('old-1', 'claude', 12345, '2026-12-01T10:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(sqlite_columns(&path, "runs")
+        .iter()
+        .any(|c| c == "pid_started"));
+    let legacy = db.list_runs(Some("old-1")).unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].pid, Some(12345));
+    assert_eq!(legacy[0].pid_started, None);
+
+    // Recording a live child PID stores its OS start token and classifies
+    // match, mismatch, missing-token, dead, and none states accurately.
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let run = db.start_run("old-1", "claude", "").unwrap();
+    db.set_run_pid(run, pid).unwrap();
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid, Some(i64::from(pid)));
+    assert!(
+        row.pid_started.as_deref().is_some_and(|s| !s.is_empty()),
+        "expected recorded start token: {:?}",
+        row.pid_started
+    );
+    assert_eq!(row.pid_state(), RunPidState::Live);
+    assert!(row.pid_live());
+
+    // Mismatched start token -> Gone (PID reused).
+    db.set_run_pid_with_token(run, pid, Some("stale-start-token"))
+        .unwrap();
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid_state(), RunPidState::Gone);
+    assert!(!row.pid_live());
+
+    // Missing start token on a live PID -> Unknown (never treated as live).
+    db.set_run_pid_with_token(run, pid, None).unwrap();
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid_state(), RunPidState::Unknown);
+    assert!(!row.pid_live());
+
+    // Missing start token on a dead PID -> Gone.
+    db.set_run_pid_with_token(run, 1_999_999_999, None).unwrap();
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid_state(), RunPidState::Gone);
+    assert!(!row.pid_live());
+
+    // No PID -> None.
+    assert_eq!(run_pid_state(None, None), RunPidState::None);
+    assert_eq!(run_pid_state(Some(0), Some("1")), RunPidState::None);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
 fn assistant_usage_counts_only_chat_runs_since() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("s.db")).unwrap();
