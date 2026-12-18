@@ -294,7 +294,7 @@ pub async fn run_with_pre_run(
     } else {
         // Test files the base branch itself changed (a fast-forward or merge
         // of the base during the run) are not the agent's edits (#235).
-        let changed = changed_protected_tests(worktree, &base, globs);
+        let changed = changed_protected_tests(worktree, &base, globs)?;
         let upstream = base_branch_moves(worktree, &base, &base_branch, &changed);
         changed
             .into_iter()
@@ -534,14 +534,23 @@ fn wildcard(pat: &[u8], text: &[u8]) -> bool {
     }
 }
 
-pub fn changed_protected_tests(worktree: &Path, base: &str, globs: &[String]) -> Vec<String> {
+/// Protected test files changed against `base`. An error when git did not
+/// answer in time: that is never read as "no test was touched" (#556).
+pub fn changed_protected_tests(
+    worktree: &Path,
+    base: &str,
+    globs: &[String],
+) -> Result<Vec<String>> {
     let out = match crate::util::git_capture()
         .current_dir(worktree)
         .args(["diff", "--name-status", "--no-renames", base, "--"])
         .git_output()
     {
         Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(anyhow::Error::new(e).context("git diff (changed test files)"));
+        }
+        _ => return Ok(Vec::new()),
     };
     let mut files = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -559,7 +568,7 @@ pub fn changed_protected_tests(worktree: &Path, base: &str, globs: &[String]) ->
     }
     files.sort();
     files.dedup();
-    files
+    Ok(files)
 }
 
 /// Tips of the base branch: the local branch and every remote's copy of it.
@@ -1488,7 +1497,7 @@ cli = "/bin/true"
         .unwrap();
         std::fs::write(dir.path().join("tests/new.spec.ts"), "new\n").unwrap();
         let globs = crate::config::default_test_globs();
-        let changed = changed_protected_tests(dir.path(), "main", &globs);
+        let changed = changed_protected_tests(dir.path(), "main", &globs).unwrap();
         assert_eq!(changed, vec!["tests/check.sh".to_string()], "{changed:?}");
         {
             let guard = TestRestore::apply(dir.path(), "main", &changed);
@@ -1586,6 +1595,25 @@ cli = "/bin/true"
     }
 
     #[test]
+    fn a_timed_out_diff_is_an_error_not_no_test_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        let globs = crate::config::default_test_globs();
+        // The index monitor hook hangs `git diff` (and `git status`).
+        assert!(std::process::Command::new("git")
+            .args(["config", "core.fsmonitor", "sleep 20 #"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let err = crate::util::with_git_timeout(std::time::Duration::from_millis(400), || {
+            changed_protected_tests(&repo, "main", &globs)
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    }
+
+    #[test]
     fn protect_tests_uses_per_repo_base_not_global_main() {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo_with_diverging_tests(dir.path());
@@ -1600,15 +1628,17 @@ cli = "/bin/true"
             std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
             "DEVELOP\n"
         );
-        let vs_main = changed_protected_tests(&repo, "main", &globs);
+        let vs_main = changed_protected_tests(&repo, "main", &globs).unwrap();
         assert_eq!(vs_main, vec!["tests/check.sh".to_string()], "{vs_main:?}");
         assert!(
-            changed_protected_tests(&repo, &base, &globs).is_empty(),
+            changed_protected_tests(&repo, &base, &globs)
+                .unwrap()
+                .is_empty(),
             "worktree matches develop; per-repo base must not flag tests"
         );
 
         std::fs::write(repo.join("tests/check.sh"), "AGENT\n").unwrap();
-        let changed = changed_protected_tests(&repo, &base, &globs);
+        let changed = changed_protected_tests(&repo, &base, &globs).unwrap();
         assert_eq!(changed, vec!["tests/check.sh".to_string()], "{changed:?}");
         {
             let guard = TestRestore::apply(&repo, &base, &changed);
@@ -1779,7 +1809,7 @@ cli = "/bin/true"
         let cfg = protect_cfg(dir.path(), &repo, &[both]);
         let globs = crate::config::default_test_globs();
         assert_eq!(
-            changed_protected_tests(&repo, "develop", &globs),
+            changed_protected_tests(&repo, "develop", &globs).unwrap(),
             vec!["tests/check.sh".to_string(), "tests/gone.sh".to_string()],
             "both files differ from the stale local develop"
         );

@@ -32,6 +32,31 @@ pub fn git_capture() -> Command {
 /// fetch or push over a slow link and still bounds a hung one (#556).
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// [`GIT_TIMEOUT`], or in a test the limit set by [`with_git_timeout`] on
+/// this thread.
+pub fn git_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_GIT_TIMEOUT.with(|c| c.get()) {
+        return d;
+    }
+    GIT_TIMEOUT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with every `git_output` on this thread limited to `timeout`, so a
+/// test can time git out without waiting for [`GIT_TIMEOUT`].
+#[cfg(test)]
+pub(crate) fn with_git_timeout<T>(timeout: Duration, f: impl FnOnce() -> T) -> T {
+    let before = TEST_GIT_TIMEOUT.with(|c| c.replace(Some(timeout)));
+    let out = f();
+    TEST_GIT_TIMEOUT.with(|c| c.set(before));
+    out
+}
+
 /// `output` and `status` for git commands with a time limit: past it the
 /// command's process group is killed (by its own pid) and the call fails with
 /// an `io::ErrorKind::TimedOut` error, so existing `io::Result` handling at
@@ -40,7 +65,7 @@ pub trait GitRun {
     fn git_output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output>;
 
     fn git_output(&mut self) -> std::io::Result<std::process::Output> {
-        self.git_output_within(GIT_TIMEOUT)
+        self.git_output_within(git_timeout())
     }
 
     fn git_status(&mut self) -> std::io::Result<std::process::ExitStatus> {

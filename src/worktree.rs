@@ -1548,6 +1548,12 @@ pub fn acquire_pool_worktree_on(
 
 /// Every worktree of `repo` that has the local branch `branch` checked out.
 pub fn trees_on_branch(repo: &Path, branch: &str) -> Vec<PathBuf> {
+    trees_on_branch_checked(repo, branch).unwrap_or_default()
+}
+
+/// [`trees_on_branch`], with an error when git did not answer (a timeout):
+/// "no tree is on the branch" must not be a guess (#556).
+pub fn trees_on_branch_checked(repo: &Path, branch: &str) -> Result<Vec<PathBuf>> {
     let out = capture_git()
         .args([
             "-C",
@@ -1556,11 +1562,12 @@ pub fn trees_on_branch(repo: &Path, branch: &str) -> Vec<PathBuf> {
             "list",
             "--porcelain",
         ])
-        .git_output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    trees_on_branch_in(&String::from_utf8_lossy(&out.stdout), branch)
+        .git_output()
+        .context("git worktree list")?;
+    Ok(trees_on_branch_in(
+        &String::from_utf8_lossy(&out.stdout),
+        branch,
+    ))
 }
 
 fn trees_on_branch_in(porcelain: &str, branch: &str) -> Vec<PathBuf> {

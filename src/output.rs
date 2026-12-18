@@ -220,23 +220,46 @@ fn git_out(wt: &Path, args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// Uncommitted changes in the worktree (`.atr/` is excluded by git).
-pub fn has_uncommitted(wt: &Path) -> bool {
-    git_out(wt, &["status", "--porcelain", "--untracked-files=all"])
-        .is_some_and(|s| !s.trim().is_empty())
+/// `git <args>` in `wt` for a decision that must not guess: the output, or
+/// an error when git did not answer in time or could not run. A command that
+/// ran and failed is also an error. A timeout is never read as "nothing
+/// there" (#556).
+fn git_read(wt: &Path, args: &[&str]) -> Result<String> {
+    let out = crate::util::git_capture()
+        .args(args)
+        .current_dir(wt)
+        .git_output()
+        .map_err(|e| anyhow::anyhow!("git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Commits on HEAD that are not on `base`.
-pub fn commits_ahead(wt: &Path, base: &str) -> u64 {
-    git_out(wt, &["rev-list", "--count", &format!("{base}..HEAD")])
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+/// Uncommitted changes in the worktree (`.atr/` is excluded by git). An error
+/// when git cannot say, which is never read as "clean".
+pub fn has_uncommitted(wt: &Path) -> Result<bool> {
+    git_read(wt, &["status", "--porcelain", "--untracked-files=all"]).map(|s| !s.trim().is_empty())
+}
+
+/// Commits on HEAD that are not on `base`. An error when git cannot say (it
+/// timed out, or `base` is not a ref here), which is never read as `0`.
+pub fn commits_ahead(wt: &Path, base: &str) -> Result<u64> {
+    let text = git_read(wt, &["rev-list", "--count", &format!("{base}..HEAD")])?;
+    text.trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("git rev-list --count printed {:?}", text.trim()))
 }
 
 /// True when the worktree has nothing to deliver: no commits past `base`
-/// and no uncommitted edits.
-pub fn worktree_unchanged(wt: &Path, base: &str) -> bool {
-    !has_uncommitted(wt) && commits_ahead(wt, base) == 0
+/// and no uncommitted edits. An error when either could not be read, so an
+/// unreadable tree is not a no-op.
+pub fn worktree_unchanged(wt: &Path, base: &str) -> Result<bool> {
+    Ok(!has_uncommitted(wt)? && commits_ahead(wt, base)? == 0)
 }
 
 /// Unambiguous build/test/tool cache directory names (lowercase) whose
@@ -418,19 +441,20 @@ fn parse_check_only_status(
 
 /// Uncommitted paths in `wt` that trip the check-only guard (tracked edits and
 /// non-artifact untracked files).
-pub fn check_only_uncommitted_paths(wt: &Path) -> Vec<String> {
+pub fn check_only_uncommitted_paths(wt: &Path) -> Result<Vec<String>> {
     check_only_uncommitted_paths_ignoring(wt, &[])
 }
 
 /// [`check_only_uncommitted_paths`] with additional exact untracked file names
 /// to ignore (e.g. task attachments materialized by atr into the worktree root).
-pub fn check_only_uncommitted_paths_ignoring(wt: &Path, extra_ignored: &[String]) -> Vec<String> {
-    let Some(status) = git_out(
+pub fn check_only_uncommitted_paths_ignoring(
+    wt: &Path,
+    extra_ignored: &[String],
+) -> Result<Vec<String>> {
+    let status = git_read(
         wt,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
-    ) else {
-        return Vec::new();
-    };
+    )?;
     let slot_ignore = crate::worktree::slot_ignore_untracked();
     let exact_ignore: Vec<String> = extra_ignored
         .iter()
@@ -438,7 +462,11 @@ pub fn check_only_uncommitted_paths_ignoring(wt: &Path, extra_ignored: &[String]
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    parse_check_only_status(&status, &slot_ignore, &exact_ignore)
+    Ok(parse_check_only_status(
+        &status,
+        &slot_ignore,
+        &exact_ignore,
+    ))
 }
 
 /// Snapshot of remote refs, HEAD reflog, and capture time taken before a
@@ -629,20 +657,23 @@ fn all_commits_before(wt: &Path, start_rev: &str, captured_at: i64) -> bool {
 /// an existing remote/PR commit as 0 commits ahead, while catching commits
 /// created locally (including real merges / `pull: Merge made by`) even if
 /// also pushed.
-pub fn check_only_commits_ahead_with_baseline(wt: &Path, baseline: &CheckOnlyBaseline) -> u64 {
-    let ahead = commits_ahead(wt, &baseline.start_rev);
+pub fn check_only_commits_ahead_with_baseline(
+    wt: &Path,
+    baseline: &CheckOnlyBaseline,
+) -> Result<u64> {
+    let ahead = commits_ahead(wt, &baseline.start_rev)?;
     if ahead == 0 {
-        return 0;
+        return Ok(0);
     }
     // A commit already reachable from pre-run remote tips or pre-run
     // FETCH_HEAD cannot have been created during this run.
     if head_reachable_from_tips(wt, &baseline.pre_remote_tips) {
-        return 0;
+        return Ok(0);
     }
     // Any local commit, real merge, pull-merge, or rebase rewrite created
     // during this run trips the guard, even if pushed or fetched back.
     if reflog_created_commits_since(wt, baseline.pre_reflog_len) {
-        return ahead;
+        return Ok(ahead);
     }
     // Allow a PR fetched during the run (`gh pr checkout`, `git fetch origin
     // pull/N/head && git checkout / merge --ff-only FETCH_HEAD`), including
@@ -658,36 +689,36 @@ pub fn check_only_commits_ahead_with_baseline(wt: &Path, baseline: &CheckOnlyBas
             .map(|s| s.trim().to_string())
             .is_some_and(|h| !h.is_empty() && head_in_fetch_head(wt, &h))
     {
-        return 0;
+        return Ok(0);
     }
     if reflog_moved_cleanly
         && git_out(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
             .is_some_and(|u| u.trim() == "0")
     {
-        return 0;
+        return Ok(0);
     }
     if (reflog_moved_cleanly || detached)
         && all_commits_before(wt, &baseline.start_rev, baseline.captured_at)
     {
-        return 0;
+        return Ok(0);
     }
-    ahead
+    Ok(ahead)
 }
 
 /// Stateless variant of [`check_only_commits_ahead_with_baseline`] when no
 /// pre-run baseline was captured. Still rejects `HEAD` created by a local
 /// commit (even after `git push`) by checking `HEAD`'s latest reflog action.
-pub fn check_only_commits_ahead(wt: &Path, start_rev: &str) -> u64 {
-    let ahead = commits_ahead(wt, start_rev);
+pub fn check_only_commits_ahead(wt: &Path, start_rev: &str) -> Result<u64> {
+    let ahead = commits_ahead(wt, start_rev)?;
     if ahead == 0 {
-        return 0;
+        return Ok(0);
     }
     let latest_reflog = latest_head_reflog_subject(wt);
     if latest_reflog
         .as_deref()
         .is_some_and(is_commit_creating_reflog)
     {
-        return ahead;
+        return Ok(ahead);
     }
     let detached = crate::worktree::current_branch(wt).is_none();
     if (detached || latest_reflog.is_some())
@@ -695,7 +726,7 @@ pub fn check_only_commits_ahead(wt: &Path, start_rev: &str) -> u64 {
             .map(|s| s.trim().to_string())
             .is_some_and(|h| !h.is_empty() && head_in_fetch_head(wt, &h))
     {
-        return 0;
+        return Ok(0);
     }
     // Without a pre-run remote snapshot, only allow a remote-tracking match
     // when HEAD is detached or its latest reflog entry confirms a non-commit
@@ -705,9 +736,9 @@ pub fn check_only_commits_ahead(wt: &Path, start_rev: &str) -> u64 {
         && git_out(wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
             .is_some_and(|u| u.trim() == "0")
     {
-        return 0;
+        return Ok(0);
     }
-    ahead
+    Ok(ahead)
 }
 
 /// What a check-only task changed in its git worktree (#312).
@@ -720,15 +751,21 @@ pub struct CheckOnlyChanges {
     pub commits_ahead: u64,
     /// The revision HEAD was compared against.
     pub start_rev: String,
+    /// Why the worktree could not be read (git timed out or failed). A tree
+    /// that could not be read is never empty, so it never passes as checked.
+    pub unreadable: Option<String>,
 }
 
 impl CheckOnlyChanges {
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.commits_ahead == 0
+        self.paths.is_empty() && self.commits_ahead == 0 && self.unreadable.is_none()
     }
 
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
+        if let Some(why) = &self.unreadable {
+            parts.push(format!("could not read the worktree ({why})"));
+        }
         if !self.paths.is_empty() {
             let mut list: Vec<&str> = self.paths.iter().take(20).map(String::as_str).collect();
             if self.paths.len() > 20 {
@@ -765,11 +802,11 @@ pub fn check_only_changes_ignoring(
     start_rev: &str,
     extra_ignored: &[String],
 ) -> CheckOnlyChanges {
-    CheckOnlyChanges {
-        paths: check_only_uncommitted_paths_ignoring(wt, extra_ignored),
-        commits_ahead: check_only_commits_ahead(wt, start_rev),
-        start_rev: start_rev.to_string(),
-    }
+    changes_from(
+        check_only_uncommitted_paths_ignoring(wt, extra_ignored),
+        check_only_commits_ahead(wt, start_rev),
+        start_rev,
+    )
 }
 
 /// Inspect `wt` for check-only guard violations relative to a pre-run
@@ -779,10 +816,34 @@ pub fn check_only_changes_with_baseline(
     baseline: &CheckOnlyBaseline,
     extra_ignored: &[String],
 ) -> CheckOnlyChanges {
+    changes_from(
+        check_only_uncommitted_paths_ignoring(wt, extra_ignored),
+        check_only_commits_ahead_with_baseline(wt, baseline),
+        &baseline.start_rev,
+    )
+}
+
+/// The two reads of a check-only inspection as [`CheckOnlyChanges`]: a read
+/// that failed leaves `unreadable` set instead of looking like no change.
+fn changes_from(
+    paths: Result<Vec<String>>,
+    commits_ahead: Result<u64>,
+    start_rev: &str,
+) -> CheckOnlyChanges {
+    let mut unreadable = Vec::new();
+    let paths = paths.unwrap_or_else(|e| {
+        unreadable.push(format!("{e:#}"));
+        Vec::new()
+    });
+    let commits_ahead = commits_ahead.unwrap_or_else(|e| {
+        unreadable.push(format!("{e:#}"));
+        0
+    });
     CheckOnlyChanges {
-        paths: check_only_uncommitted_paths_ignoring(wt, extra_ignored),
-        commits_ahead: check_only_commits_ahead_with_baseline(wt, baseline),
-        start_rev: baseline.start_rev.clone(),
+        paths,
+        commits_ahead,
+        start_rev: start_rev.to_string(),
+        unreadable: (!unreadable.is_empty()).then(|| unreadable.join("; ")),
     }
 }
 
@@ -810,7 +871,13 @@ pub fn noop_reason(cfg: &crate::config::Config, task: &Task, text: &str) -> Opti
                 return None;
             }
             let base = crate::worktree::baseline_rev(wt, &task.key, &base_branch(cfg, task));
-            if worktree_unchanged(wt, &base) {
+            // A tree git could not read (a timeout) is not a no-op: the run
+            // goes on to be verified and delivered, which read it again.
+            let unchanged = worktree_unchanged(wt, &base).unwrap_or_else(|e| {
+                tracing::warn!(task = %task.key, "could not tell whether the worktree changed: {e:#}");
+                false
+            });
+            if unchanged {
                 Some(format!(
                     "no file changes in the worktree (nothing past {}){leak}",
                     short_rev(&base)
@@ -1082,7 +1149,7 @@ pub fn pr_title(task: &Task) -> String {
 /// Commit any uncommitted worktree edits on the task branch (the model
 /// never commits). Returns true when a commit was made.
 pub fn commit_pending(wt: &Path, task: &Task) -> Result<bool> {
-    if !has_uncommitted(wt) {
+    if !has_uncommitted(wt)? {
         return Ok(false);
     }
     let add = crate::util::git_capture()
@@ -1779,7 +1846,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
         }
         base = t.base.clone();
     }
-    if commits_ahead(wt, &base) == 0 {
+    if commits_ahead(wt, &base)? == 0 {
         anyhow::bail!("no commits past {base}; nothing to open a PR for");
     }
     push_head(task, wt, None).or_log("output.push_head");
@@ -2208,6 +2275,102 @@ cli = "/bin/true"
         std::fs::read_to_string(&e.gh_log).unwrap_or_default()
     }
 
+    /// A repo whose `git status` hangs (the index monitor hook sleeps), and
+    /// a limit short enough to hit in a test: git "does not answer".
+    fn hung_status_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "t"],
+            &["commit", "-q", "--allow-empty", "-m", "init"],
+            &["config", "core.fsmonitor", "sleep 20 #"],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(repo.join("edit.txt"), "x\n").unwrap();
+        (dir, repo)
+    }
+
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(400);
+
+    #[test]
+    fn a_timed_out_status_is_an_error_not_clean_and_not_a_no_op() {
+        let e = env();
+        task(&e, "o-hang", "pr", "", "cli", "done");
+        assert!(Command::new("git")
+            .args(["config", "core.fsmonitor", "sleep 20 #"])
+            .current_dir(&e.repo)
+            .status()
+            .unwrap()
+            .success());
+        let t = e.shared.db.get_task("o-hang").unwrap().unwrap();
+        let cfg = e.shared.config.read().unwrap().clone();
+        let repo = e.repo.clone();
+        crate::util::with_git_timeout(SHORT, || {
+            let err = has_uncommitted(&repo).unwrap_err();
+            assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+            assert!(worktree_unchanged(&repo, "main").is_err());
+            assert!(check_only_uncommitted_paths_ignoring(&repo, &[]).is_err());
+            // The run is not reported as a no-op, nor the tree as clean.
+            assert_eq!(noop_reason(&cfg, &t, "done"), None);
+            // And the commit is not skipped as "nothing to commit".
+            let err = commit_pending(&repo, &t).unwrap_err();
+            assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        });
+    }
+
+    #[test]
+    fn a_check_only_tree_that_could_not_be_read_is_not_checked() {
+        let (_dir, repo) = hung_status_repo();
+        let changes = crate::util::with_git_timeout(SHORT, || check_only_changes(&repo, "main"));
+        assert!(!changes.is_empty(), "{changes:?}");
+        assert!(changes.unreadable.is_some());
+        assert!(changes.summary().contains("could not read the worktree"));
+        let baseline = CheckOnlyBaseline {
+            start_rev: "main".into(),
+            ..Default::default()
+        };
+        let with_baseline = crate::util::with_git_timeout(SHORT, || {
+            check_only_changes_with_baseline(&repo, &baseline, &[])
+        });
+        assert!(!with_baseline.is_empty());
+        // A readable, unchanged tree is still empty.
+        let (_dir2, clean) = hung_status_repo();
+        assert!(Command::new("git")
+            .args(["config", "--unset", "core.fsmonitor"])
+            .current_dir(&clean)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::remove_file(clean.join("edit.txt")).unwrap();
+        assert!(check_only_changes(&clean, "main").is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_commit_count_is_an_error_not_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not a repository (and a base that is no ref): git cannot say.
+        assert!(commits_ahead(dir.path(), "main").is_err());
+        assert!(has_uncommitted(dir.path()).is_err());
+        assert!(worktree_unchanged(dir.path(), "main").is_err());
+        let changes = check_only_changes(dir.path(), "main");
+        assert!(!changes.is_empty(), "{changes:?}");
+        assert!(check_only_commits_ahead(dir.path(), "main").is_err());
+        let baseline = CheckOnlyBaseline::default();
+        assert!(check_only_commits_ahead_with_baseline(dir.path(), &baseline).is_err());
+        // A repository where the count is readable still says 0.
+        let (_d, repo) = hung_status_repo();
+        assert_eq!(commits_ahead(&repo, "main").unwrap(), 0);
+    }
+
     #[test]
     fn assistant_telegram_reply_not_reposted_as_notification() {
         let e = env();
@@ -2286,11 +2449,11 @@ cli = "/bin/true"
             .status()
             .unwrap()
             .success());
-        assert!(has_uncommitted(&e.repo));
+        assert!(has_uncommitted(&e.repo).unwrap());
         finalize(&e.shared, "o-pr").unwrap();
         // atr committed the model's uncommitted edit itself.
-        assert!(!has_uncommitted(&e.repo));
-        assert_eq!(commits_ahead(&e.repo, "main"), 1);
+        assert!(!has_uncommitted(&e.repo).unwrap());
+        assert_eq!(commits_ahead(&e.repo, "main").unwrap(), 1);
         let calls = gh_calls(&e);
         assert!(
             calls.starts_with("pr\ncreate\n--title\nFix the thing\n--body-file\n-\n--base\nmain\n--head\natr/o-pr\n"),
@@ -2315,7 +2478,10 @@ cli = "/bin/true"
         task(&e, "gh-reply", "reply", "", "github", "done");
         finalize(&e.shared, "gh-reply").unwrap();
         assert!(gh_calls(&e).is_empty(), "reply on GitHub posts nothing");
-        assert!(has_uncommitted(&e.repo), "reply leaves the diff dirty");
+        assert!(
+            has_uncommitted(&e.repo).unwrap(),
+            "reply leaves the diff dirty"
+        );
 
         let out = crate::github::intake_output_kind(
             &e.shared.config.read().unwrap(),
@@ -2331,8 +2497,8 @@ cli = "/bin/true"
             .unwrap()
             .success());
         finalize(&e.shared, "gh-code").unwrap();
-        assert!(!has_uncommitted(&e.repo));
-        assert_eq!(commits_ahead(&e.repo, "main"), 1);
+        assert!(!has_uncommitted(&e.repo).unwrap());
+        assert_eq!(commits_ahead(&e.repo, "main").unwrap(), 1);
         let calls = gh_calls(&e);
         assert!(calls.starts_with("pr\ncreate\n"), "{calls}");
         let t = e.shared.db.get_task("gh-code").unwrap().unwrap();
@@ -2559,6 +2725,7 @@ cli = "/bin/true"
                 paths: vec!["README.md".into(), "src/lib.rs".into()],
                 commits_ahead: 2,
                 start_rev: "0123456789abcdef".into(),
+                ..Default::default()
             },
             "looks fine",
         );
@@ -3148,7 +3315,7 @@ cli = "/bin/true"
         task(&e, "o-clean", "branch", "", "cli", "x");
         // `task` dirties README. Put the tree back to the initial commit.
         std::fs::write(e.repo.join("README.md"), "test repo\n").unwrap();
-        assert!(!has_uncommitted(&e.repo));
+        assert!(!has_uncommitted(&e.repo).unwrap());
         let head = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&e.repo)
@@ -3343,7 +3510,7 @@ cli = "/bin/true"
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, "artifact\n").unwrap();
         }
-        assert!(has_uncommitted(&repo));
+        assert!(has_uncommitted(&repo).unwrap());
         assert!(
             check_only_changes(&repo, "main").is_empty(),
             "{:?}",
@@ -3476,7 +3643,7 @@ cli = "/bin/true"
             .success());
 
         // Ahead of `main` by 1, but 0 ahead of `start_rev = pr_sha`.
-        assert_eq!(commits_ahead(&repo, "main"), 1);
+        assert_eq!(commits_ahead(&repo, "main").unwrap(), 1);
         assert!(check_only_changes(&repo, &pr_sha).is_empty());
 
         // A new commit C on top of pr_sha trips the guard with count + rev.
@@ -3608,7 +3775,7 @@ cli = "/bin/true"
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, "artifact\n").unwrap();
         }
-        assert!(has_uncommitted(&repo));
+        assert!(has_uncommitted(&repo).unwrap());
         assert!(
             check_only_changes(&repo, "main").is_empty(),
             "{:?}",

@@ -3124,7 +3124,7 @@ fn claim_named_branch(
             .canonicalize()
             .unwrap_or_else(|_| cfg.worktree_root.clone()),
     ];
-    for other in worktree::trees_on_branch(repo, branch) {
+    for other in worktree::trees_on_branch_checked(repo, branch)? {
         if crate::config::paths_eq(&other, own) {
             continue;
         }
