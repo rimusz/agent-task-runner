@@ -1,3 +1,4 @@
+use crate::bounded_lines::BoundedLines;
 use crate::config::{Config, Provider};
 use crate::db::Db;
 use crate::providers::{
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{sleep, Instant};
 
@@ -870,7 +871,7 @@ pub(crate) async fn run_cli_with_options(
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_clone = err_buf.clone();
     let stderr_handle = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
+        let mut lines = BoundedLines::new(BufReader::new(stderr));
         while let Ok(Some(line)) = lines.next_line().await {
             if let Ok(mut buf) = err_clone.lock() {
                 push_capped_tail(&mut buf, &line, MAX_STDERR_BYTES);
@@ -880,7 +881,7 @@ pub(crate) async fn run_cli_with_options(
 
     let _stdin_writer = spawn_stdin_writer(spec.stdin_text, child.stdin.take(), task_key, run_id);
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BoundedLines::new(BufReader::new(stdout));
     let mut usage = UsageNumbers::default();
     let mut usage_raw = Vec::new();
     let mut session_id_found = session.map(|s| s.to_string());
