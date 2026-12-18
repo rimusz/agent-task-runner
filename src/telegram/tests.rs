@@ -2019,6 +2019,7 @@ mod send_retry {
                 Pending {
                     chat_id: 77,
                     action: Action::Pause,
+                    prompt: "Pause intake?".into(),
                     expires: Instant::now() - Duration::from_secs(5),
                 },
             );
@@ -2030,6 +2031,9 @@ mod send_retry {
             assert!(map.contains_key(&fresh_id));
         }
         assert!(take_pending(fresh_id, 999).is_none());
+        // A wrong chat guessing the id must not burn the owner's confirmation.
+        assert!(take_pending(fresh_id, 77).is_some());
+        assert!(take_pending(fresh_id, 77).is_none());
         // Re-insert for matching chat and verify take removes it cleanly.
         let fresh_id2 = insert_pending(77, Action::Resume);
         assert!(take_pending(fresh_id2, 77).is_some());
@@ -5308,4 +5312,334 @@ command_token_file = "{{root}}/hub-command.token"
     let req = got.lock().unwrap().clone();
     assert!(req.contains("POST /hub/command"), "{req}");
     assert!(req.contains("\"m1\""), "{req}");
+}
+
+#[test]
+fn confirm_cards_name_action_state_expiry_and_keep_context_on_settle() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+
+    // 1. /pause: action button label ("Pause intake"), expiry line from PENDING_TTL,
+    //    and confirmed card keeps original prompt context.
+    let card = handle_update(&shared, &priv_msg("/pause")).unwrap();
+    let expected_ttl = pending_ttl_label();
+    assert!(
+        card[0]
+            .text
+            .contains(&format!("Expires in {expected_ttl}.")),
+        "missing expiry footer: {}",
+        card[0].text
+    );
+    let kb = card[0].markup.as_ref().unwrap()["inline_keyboard"][0]
+        .as_array()
+        .unwrap();
+    assert_eq!(kb[0]["text"].as_str(), Some("Pause intake"));
+    assert_eq!(kb[1]["text"].as_str(), Some("Cancel"));
+    let y = kb[0]["callback_data"].as_str().unwrap().to_string();
+    let confirmed = tap(&shared, &y);
+    assert!(
+        confirmed
+            .text
+            .contains("Pause intake (GitHub/shadow/inbox pollers)?"),
+        "confirmed card must keep context: {}",
+        confirmed.text
+    );
+    assert!(
+        !confirmed.text.contains("Expires in"),
+        "settled card drops expiry line: {}",
+        confirmed.text
+    );
+    assert!(
+        confirmed.text.contains("✅ Confirmed — intake paused"),
+        "{}",
+        confirmed.text
+    );
+    assert_eq!(confirmed.callback_toast.as_deref(), Some("Confirmed"));
+
+    // 2. /cancel: positive button names the action ("Cancel task"), negative says "Dismiss",
+    //    and cancelling keeps original prompt context.
+    let c_card = handle_update(&shared, &priv_msg("/cancel demo-9")).unwrap();
+    let c_kb = c_card[0].markup.as_ref().unwrap()["inline_keyboard"][0]
+        .as_array()
+        .unwrap();
+    assert_eq!(c_kb[0]["text"].as_str(), Some("Cancel task"));
+    assert_eq!(c_kb[1]["text"].as_str(), Some("Dismiss"));
+    let n = c_kb[1]["callback_data"].as_str().unwrap().to_string();
+    let cancelled = tap(&shared, &n);
+    assert!(
+        cancelled.text.contains("Cancel demo-9?"),
+        "cancelled card must keep context: {}",
+        cancelled.text
+    );
+    assert!(
+        cancelled.text.contains("✖️ Cancelled"),
+        "{}",
+        cancelled.text
+    );
+    assert_eq!(cancelled.callback_toast.as_deref(), Some("Cancelled"));
+
+    // 3. Expired card keeps original prompt context (both from expired prompt cache
+    //    and from callback message text after restart).
+    let e_card = handle_update(&shared, &priv_msg("/resume")).unwrap();
+    let e_y = callbacks_of(&e_card[0])[0].clone();
+    let e_id: u64 = e_y.strip_prefix("y:").unwrap().parse().unwrap();
+    expire_pending_for_test(e_id);
+    let expired = tap(&shared, &e_y);
+    assert!(
+        expired.text.contains("Resume intake?"),
+        "expired card must keep context: {}",
+        expired.text
+    );
+    assert!(expired.text.contains("✖️ Expired"), "{}", expired.text);
+    assert_eq!(expired.callback_toast.as_deref(), Some("Expired"));
+
+    // After restart (unknown id), callback message text still preserves context.
+    let cb = json!({"callback_query": {
+        "from": {"id": 42},
+        "data": "y:999999",
+        "message": {
+            "message_id": 88,
+            "chat": {"id": 42, "type": "private"},
+            "text": "Disable claude?\n\nExpires in 10 min."
+        }
+    }});
+    let restarted = handle_update(&shared, &cb).unwrap();
+    assert!(
+        restarted[0].text.contains("Disable claude?")
+            && restarted[0].text.contains("✖️ Expired")
+            && !restarted[0].text.contains("Expires in"),
+        "{}",
+        restarted[0].text
+    );
+}
+
+#[test]
+fn failed_confirm_action_shows_failure_never_confirmed_check() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+
+    // Retrying a non-existent task fails on apply.
+    let card = handle_update(&shared, &priv_msg("/retry does-not-exist")).unwrap();
+    let y = callbacks_of(&card[0])[0].clone();
+    let res = tap(&shared, &y);
+    assert!(
+        !res.text.contains("✅") && !res.text.contains("Confirmed"),
+        "failed action must never show Confirmed check: {}",
+        res.text
+    );
+    assert!(res.text.contains("✖️ Failed"), "{}", res.text);
+    assert!(res.text.contains("Retry does-not-exist?"), "{}", res.text);
+    assert_eq!(res.callback_toast.as_deref(), Some("Failed"));
+
+    // Cancelling a non-existent task also fails without a Confirmed check.
+    let c_card = handle_update(&shared, &priv_msg("/cancel missing-1")).unwrap();
+    let c_y = callbacks_of(&c_card[0])[0].clone();
+    let c_res = tap(&shared, &c_y);
+    assert!(
+        !c_res.text.contains("✅") && !c_res.text.contains("Confirmed"),
+        "failed cancel must never show Confirmed check: {}",
+        c_res.text
+    );
+    assert!(c_res.text.contains("✖️ Failed"), "{}", c_res.text);
+    assert_eq!(c_res.callback_toast.as_deref(), Some("Failed"));
+
+    // Queuing a task while intake is paused fails without a Confirmed check.
+    shared.set_intake_paused(true);
+    let a_card = handle_update(&shared, &priv_msg("/add what is 2+2?")).unwrap();
+    let a_y = callbacks_of(&a_card[0])[0].clone();
+    let a_res = tap(&shared, &a_y);
+    assert!(
+        !a_res.text.contains("✅") && !a_res.text.contains("Confirmed"),
+        "paused /add must show failure, not Confirmed: {}",
+        a_res.text
+    );
+    assert!(
+        a_res.text.contains("✖️ Failed") && a_res.text.contains("paused"),
+        "{}",
+        a_res.text
+    );
+    assert_eq!(a_res.callback_toast.as_deref(), Some("Failed"));
+}
+
+#[test]
+fn unknown_command_suggests_closest_and_chat_model_alias_works() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().telegram.model_commands = true;
+
+    let close = handle_update(&shared, &tg_msg("/statu")).unwrap();
+    assert!(
+        close[0].text.contains("did you mean /status?"),
+        "{}",
+        close[0].text
+    );
+    let hyphen = handle_update(&shared, &tg_msg("/task-model")).unwrap();
+    assert!(
+        hyphen[0].text.contains("did you mean /task_model?"),
+        "{}",
+        hyphen[0].text
+    );
+
+    // /chat_model runs the same handler as /model without breaking /model.
+    let m1 = handle_update(&shared, &tg_msg("/model")).unwrap();
+    let m2 = handle_update(&shared, &tg_msg("/chat_model")).unwrap();
+    assert_eq!(m1[0].text, m2[0].text);
+    assert!(m1[0].text.contains("/task_model"), "{}", m1[0].text);
+}
+
+#[test]
+fn forwarded_hub_command_apply_failure_settles_as_failed_not_confirmed() {
+    use std::io::{Read, Write};
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let hub = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+command_token_file = "{root}/hub-command.token"
+[[worker]]
+name = "m1"
+label = "atr:m1"
+status_url = "http://127.0.0.1:9/status"
+"#,
+    );
+    let hub_root = hub.config.read().unwrap().worktree_root.clone();
+    std::fs::write(
+        hub_root.join("hub-command.token"),
+        "shared-key-0123456789abcdef\n",
+    )
+    .unwrap();
+    hub.role.set(crate::app::Role::Hub).unwrap();
+
+    // Serve real `hub_command::receive` over loopback.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_url = format!("http://{}", listener.local_addr().unwrap());
+    let hub_srv = std::sync::Arc::clone(&hub);
+    let srv = std::thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = c.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                if raw.len() >= he + content_len {
+                    break;
+                }
+            }
+        }
+        let he = header_end.unwrap_or(raw.len());
+        let hdr = String::from_utf8_lossy(&raw[..he]).to_string();
+        let auth = hdr.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("authorization")
+                .then(|| v.trim().to_string())
+        });
+        let reply = crate::hub_command::receive(&hub_srv, auth.as_deref(), &raw[he..]);
+        let body = reply.body.to_string();
+        let _ = write!(
+            c,
+            "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            reply.code,
+            body.len()
+        );
+    });
+
+    let worker = harness_shared_with(&format!(
+        r#"
+[telegram.assistant]
+enabled = true
+provider = "claude"
+[hub_report]
+hub_url = "{hub_url}"
+worker = "m1"
+command_token_file = "{{root}}/hub-command.token"
+"#
+    ));
+    let w_root = worker.config.read().unwrap().worktree_root.clone();
+    std::fs::write(
+        w_root.join("hub-command.token"),
+        "shared-key-0123456789abcdef\n",
+    )
+    .unwrap();
+    worker.role.set(crate::app::Role::Worker).unwrap();
+
+    // Unknown worker fails on the hub inside receive -> HTTP 200 {"ok": false, "text": "failed: ..."}.
+    let outs = assistant_answer(&worker, "tg42", "ATR: /drain unknown-host");
+    let card = outs
+        .iter()
+        .find(|o| o.text.contains("Drain unknown-host?"))
+        .unwrap_or_else(|| panic!("expected Confirm card: {outs:?}"));
+    let yes = callbacks_of(card)
+        .into_iter()
+        .find(|c| c.starts_with("y:"))
+        .unwrap();
+    let settled = tap(&worker, &yes);
+    srv.join().unwrap();
+
+    assert!(
+        settled.text.contains("✖️ Failed"),
+        "forwarded apply failure must settle as Failed: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("✅ Confirmed"),
+        "forwarded apply failure must never show Confirmed check: {}",
+        settled.text
+    );
+    assert!(
+        settled.text.contains("Drain unknown-host?"),
+        "settled card must keep original context: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("the hub refused it") && !settled.text.contains("Nothing changed"),
+        "must preserve the hub's own sentence: {}",
+        settled.text
+    );
+    assert_eq!(settled.callback_toast.as_deref(), Some("Failed"));
+}
+
+#[test]
+fn forwarded_callback_keeps_message_text_context_after_restart() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let worker = harness_shared();
+    let req = crate::hub_chat::Request {
+        kind: crate::hub_chat::Kind::Callback,
+        chat: 42,
+        text: "y:999998".into(),
+        key: String::new(),
+        message_id: Some(77),
+        message_text: Some("Pause intake?\n\nExpires in 10 min.".into()),
+        slack: None,
+        thread: None,
+        id: String::new(),
+    };
+    let (outs, _) = run_forwarded(&worker, &req).unwrap();
+    assert_eq!(outs.len(), 1);
+    assert!(
+        outs[0].text.contains("Pause intake?")
+            && outs[0].text.contains("✖️ Expired")
+            && !outs[0].text.contains("Expires in"),
+        "{}",
+        outs[0].text
+    );
 }
