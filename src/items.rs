@@ -14,6 +14,7 @@
 //! (see `db/items.rs`).
 
 use crate::config::Config;
+use crate::util::ResultLogExt;
 
 /// Longest stored title, in characters.
 pub const TITLE_MAX: usize = 200;
@@ -300,10 +301,13 @@ pub fn on_task_event(
         Err(_) => "the items hook panicked".to_string(),
     };
     tracing::warn!(task = %task.key, "items: task event not applied: {err}");
-    let _ = shared.db.meta_set(
-        LAST_ERROR_KEY,
-        &format!("{} {}", crate::db::now_rfc3339(), clean(&err, 300)),
-    );
+    shared
+        .db
+        .meta_set(
+            LAST_ERROR_KEY,
+            &format!("{} {}", crate::db::now_rfc3339(), clean(&err, 300)),
+        )
+        .or_log("db.meta_set");
 }
 
 /// The question asked when a linked task finished.

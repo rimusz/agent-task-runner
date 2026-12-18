@@ -20,6 +20,7 @@
 
 use super::assistant::{on_hub_host, META_PICK};
 use super::*;
+use crate::util::ResultLogExt;
 
 /// `[hub] assistant_hosts` entry: the worker on the hub's own host.
 pub const HUB: &str = "hub";
@@ -432,7 +433,7 @@ impl Turn {
 
     fn save(&self, db: &crate::db::Db) {
         if let Ok(s) = serde_json::to_string(self) {
-            let _ = db.meta_set(&self.meta_key(), &s);
+            db.meta_set(&self.meta_key(), &s).or_log("db.meta_set");
         }
     }
 }
@@ -473,11 +474,12 @@ pub fn last_for(db: &crate::db::Db, chat: i64, thread: Option<i64>) -> Option<St
 /// Remember `worker` as the one `chat` (topic `thread`) runs on, and as the
 /// hub's last pick.
 pub fn keep_for(db: &crate::db::Db, chat: i64, thread: Option<i64>, worker: &str) {
-    let _ = db.meta_set(
+    db.meta_set(
         &format!("{META_CHAT_PICK}{}", chat_id(chat, thread)),
         worker,
-    );
-    let _ = db.meta_set(META_PICK, worker);
+    )
+    .or_log("db.meta_set");
+    db.meta_set(META_PICK, worker).or_log("db.meta_set");
 }
 
 /// One lock per chat and topic: a message routed to a worker, and the
@@ -523,10 +525,7 @@ pub fn holder(shared: &Shared, chat: i64, skip: &[String]) -> Option<WorkerEntry
     if skip.contains(&turn.worker) {
         return None;
     }
-    shared
-        .config
-        .read()
-        .unwrap()
+    crate::util::read_or_recover(&shared.config)
         .workers
         .iter()
         .find(|w| w.enabled && !w.local && w.name == turn.worker)
@@ -661,7 +660,10 @@ pub fn answer_ends_interim(
         // Messages still kept on the hub keep the record until they reach
         // the worker ([`tend`]); a new message waits behind them.
         if turn.held.is_empty() {
-            let _ = shared.db.meta_delete(&turn.meta_key());
+            shared
+                .db
+                .meta_delete(&turn.meta_key())
+                .or_log("db.meta_delete");
         }
         kept.insert(id);
         return true;
@@ -696,7 +698,7 @@ pub fn settle_before_routing(shared: &Shared, chat: i64, thread: Option<i64>, te
     else {
         return false;
     };
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let Some(w) = cfg
         .workers
         .iter()
@@ -793,12 +795,12 @@ fn fresh_view_within(
 /// Hub side: look at every turn the hub tends once. Shows its state on its
 /// "thinking" message and moves one queued too long. Blocking.
 pub fn tend_turns(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let turns = shared.db.meta_with_prefix(META_TURN).unwrap_or_default();
     for (id, raw) in turns {
         let meta = format!("{META_TURN}{id}");
         let Ok(turn) = serde_json::from_str::<Turn>(&raw) else {
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         };
         // #541: its worker's `/status` is read before the chat's lock, so a
@@ -838,7 +840,7 @@ pub fn tend_turns(shared: &Shared) {
                     },
                 );
             }
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
         }
     }
 }
@@ -1439,7 +1441,7 @@ pub async fn tend_loop(shared: std::sync::Arc<Shared>) {
         tokio::time::sleep(TEND_EVERY).await;
         // #549: a hub that runs the assistant itself places no turn.
         let on = routes_here(&shared) && {
-            let cfg = shared.config.read().unwrap();
+            let cfg = crate::util::read_or_recover(&shared.config);
             !cfg.hub.assistant_hosts.is_empty() && !super::assistant::local_mode(&cfg)
         };
         if !on {

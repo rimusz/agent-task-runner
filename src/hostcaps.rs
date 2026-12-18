@@ -112,7 +112,7 @@ static CAPS: Mutex<Option<(Instant, Capabilities)>> = Mutex::new(None);
 
 /// Cached for ten minutes: the probe spawns `xcrun`.
 pub fn capabilities() -> Capabilities {
-    let mut g = CAPS.lock().unwrap();
+    let mut g = crate::util::lock_or_recover(&CAPS);
     if let Some((at, c)) = *g {
         if at.elapsed() < CAPS_TTL {
             return c;

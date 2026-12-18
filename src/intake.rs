@@ -355,7 +355,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
     if body.is_empty() {
         return Err(CreateError::BadRequest("missing body".into()));
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     task::check_prompt_bytes(body, cfg.max_prompt_bytes)
         .map_err(|e| CreateError::BadRequest(e.to_string()))?;
     let title = spec

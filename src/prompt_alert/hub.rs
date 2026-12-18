@@ -18,6 +18,7 @@ use crate::app::Shared;
 use crate::config::Config;
 use crate::db::Db;
 use crate::notify::{DeliveryOutcome, Event};
+use crate::util::ResultLogExt;
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -143,16 +144,16 @@ pub fn flush_hub_alerts_with_timeout(
     for (id, raw) in rows {
         let key = format!("{META_OUTBOX_PREFIX}{id}");
         let Ok(mut alert) = serde_json::from_str::<HubAlert>(&raw) else {
-            let _ = shared.db.meta_delete(&key);
+            shared.db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         };
         let Ok(event) = Event::parse_in(&alert.event, "prompt_alert") else {
-            let _ = shared.db.meta_delete(&key);
+            shared.db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         };
         let persist = |a: &HubAlert| {
             if let Ok(text) = serde_json::to_string(a) {
-                let _ = shared.db.meta_set(&key, &text);
+                shared.db.meta_set(&key, &text).or_log("db.meta_set");
             }
         };
 
@@ -170,7 +171,7 @@ pub fn flush_hub_alerts_with_timeout(
                 key = %alert.task_key,
                 "hub: prompt/login alert dropped after 24h in outbox"
             );
-            let _ = shared.db.meta_delete(&key);
+            shared.db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         }
 
@@ -293,7 +294,7 @@ pub fn flush_hub_alerts_with_timeout(
                     "hub: prompt/login alert delivered"
                 );
             }
-            let _ = shared.db.meta_delete(&key);
+            shared.db.meta_delete(&key).or_log("db.meta_delete");
         } else {
             let err = retry_errs.join("; ");
             let age =
@@ -304,7 +305,7 @@ pub fn flush_hub_alerts_with_timeout(
                     key = %alert.task_key,
                     "hub: prompt/login alert dropped after 24h of retryable failures: {err}"
                 );
-                let _ = shared.db.meta_delete(&key);
+                shared.db.meta_delete(&key).or_log("db.meta_delete");
             } else {
                 alert.tries = alert.tries.saturating_add(1);
                 let max_backoff: i64 = 15 * 60;

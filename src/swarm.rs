@@ -15,6 +15,7 @@ use crate::app::Shared;
 use crate::config::{Config, Provider};
 use crate::db::{Db, Task};
 use crate::task::WorkspaceKind;
+use crate::util::ResultLogExt;
 use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -497,7 +498,8 @@ impl SwarmTracker {
                 "kind": provider.kind,
                 "reason": reason,
             });
-            let _ = db.insert_event(run_id, UNSUPPORTED_EVENT, &detail.to_string());
+            db.insert_event(run_id, UNSUPPORTED_EVENT, &detail.to_string())
+                .or_log("db.insert_event");
         }
 
         let mut st = crate::util::lock_or_recover(&self.state);
@@ -869,11 +871,10 @@ pub fn check_overlaps_sync(shared: &Shared, only_repo: Option<&Path>) -> usize {
                                 "stat": file.stat,
                                 "message_id": msg_id,
                             });
-                            let _ = shared.db.insert_event(
-                                recip.run_id,
-                                OVERLAP_EVENT,
-                                &detail.to_string(),
-                            );
+                            shared
+                                .db
+                                .insert_event(recip.run_id, OVERLAP_EVENT, &detail.to_string())
+                                .or_log("db.insert_event");
                             tracing::info!(
                                 recipient = %recip.key,
                                 editor = %editor.key,
@@ -1113,9 +1114,10 @@ pub fn send_task_message(shared: &Shared, req: TaskMessageRequest) -> Result<Tas
                 "body": body,
                 "message_id": msg_id,
             });
-            let _ = shared
+            shared
                 .db
-                .insert_event(rid, MESSAGE_IN_EVENT, &ev.to_string());
+                .insert_event(rid, MESSAGE_IN_EVENT, &ev.to_string())
+                .or_log("db.insert_event");
         }
         if let Some(sid) = sender_run {
             let ev = json!({
@@ -1126,9 +1128,10 @@ pub fn send_task_message(shared: &Shared, req: TaskMessageRequest) -> Result<Tas
                 "body": body,
                 "message_id": msg_id,
             });
-            let _ = shared
+            shared
                 .db
-                .insert_event(sid, MESSAGE_OUT_EVENT, &ev.to_string());
+                .insert_event(sid, MESSAGE_OUT_EVENT, &ev.to_string())
+                .or_log("db.insert_event");
         }
     }
 
@@ -1142,9 +1145,10 @@ pub fn send_task_message(shared: &Shared, req: TaskMessageRequest) -> Result<Tas
                 "body": body,
                 "delivered": [],
             });
-            let _ = shared
+            shared
                 .db
-                .insert_event(sid, MESSAGE_OUT_EVENT, &ev.to_string());
+                .insert_event(sid, MESSAGE_OUT_EVENT, &ev.to_string())
+                .or_log("db.insert_event");
         }
     }
 

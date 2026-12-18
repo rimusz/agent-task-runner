@@ -175,7 +175,7 @@ pub fn ensure_soul(cfg: &Config, seed: &str) -> Result<()> {
     if !cfg.telegram.agent.memory.enabled || soul_path(cfg).exists() {
         return Ok(());
     }
-    let _g = LOCK.lock().unwrap();
+    let _g = crate::util::lock_or_recover(&LOCK);
     ensure_locked(cfg)?;
     let path = soul_path(cfg);
     if !path.exists() {
@@ -191,7 +191,7 @@ pub fn edit_soul(cfg: &Config, text: &str, replace: bool) -> Result<String, Stri
         return Err("memory is off: SOUL.md lives in the memory dir".into());
     }
     let text = accept_text(text).map_err(str::to_string)?;
-    let _g = LOCK.lock().unwrap();
+    let _g = crate::util::lock_or_recover(&LOCK);
     ensure_locked(cfg).map_err(|e| e.to_string())?;
     let path = soul_path(cfg);
     let body = if replace {
@@ -232,7 +232,7 @@ pub fn note(cfg: &Config, topic: &str, text: &str) -> Result<String, String> {
         return Err("usage: /note <topic> <text> (topic: a-z, 0-9, -)".into());
     }
     let text = accept_text(text).map_err(str::to_string)?;
-    let _g = LOCK.lock().unwrap();
+    let _g = crate::util::lock_or_recover(&LOCK);
     ensure_locked(cfg).map_err(|e| e.to_string())?;
     let path = dir_of(cfg).join(format!("{topic}.md"));
     let mut body = fs::read_to_string(&path).unwrap_or_else(|_| format!("# {topic}\n"));
@@ -307,7 +307,7 @@ pub fn fact_count(cfg: &Config) -> usize {
 
 pub fn remember(cfg: &Config, text: &str) -> Result<String, String> {
     let text = accept_text(text).map_err(str::to_string)?;
-    let _g = LOCK.lock().unwrap();
+    let _g = crate::util::lock_or_recover(&LOCK);
     ensure_locked(cfg).map_err(|e| e.to_string())?;
     let path = dir_of(cfg).join("MEMORY.md");
     let mut body = fs::read_to_string(&path).unwrap_or_else(|_| "# Memory\n".into());
@@ -329,7 +329,7 @@ pub fn preview_fact(cfg: &Config, n: usize) -> Result<String, String> {
 }
 
 pub fn forget(cfg: &Config, n: usize) -> Result<String, String> {
-    let _g = LOCK.lock().unwrap();
+    let _g = crate::util::lock_or_recover(&LOCK);
     ensure_locked(cfg).map_err(|e| e.to_string())?;
     let path = dir_of(cfg).join("MEMORY.md");
     let body = fs::read_to_string(&path).unwrap_or_default();
@@ -463,7 +463,7 @@ pub fn append_log(cfg: &Config, line: &str) -> Result<()> {
     if !cfg.telegram.agent.memory.enabled {
         return Ok(());
     }
-    let _g = LOCK.lock().unwrap();
+    let _g = crate::util::lock_or_recover(&LOCK);
     ensure_locked(cfg)?;
     append_log_locked(cfg, line)
 }

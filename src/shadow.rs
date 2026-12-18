@@ -4,6 +4,7 @@ use crate::db::{now_rfc3339, Db, ShadowResult};
 use crate::github::{ingest_parsed_comments, parse_slurped_comments, Issue};
 use crate::handoff;
 use crate::providers::cache_hit_ratio;
+use crate::util::ResultLogExt;
 use anyhow::{bail, Context, Result};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
@@ -428,7 +429,7 @@ exec "$real" "$@"
 pub async fn poll_loop(shared: Arc<Shared>) {
     loop {
         let (enabled, interval) = {
-            let cfg = shared.config.read().unwrap();
+            let cfg = crate::util::read_or_recover(&shared.config);
             (cfg.shadow.enabled, cfg.shadow.poll_interval)
         };
         if enabled {
@@ -445,7 +446,7 @@ pub async fn poll_once(shared: &Shared) -> Result<()> {
         tracing::debug!("intake paused; skip shadow poll");
         return Ok(());
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.shadow.enabled {
         return Ok(());
     }
@@ -530,7 +531,10 @@ pub async fn poll_once(shared: &Shared) -> Result<()> {
             }
             let names: Vec<_> = issue.labels.iter().map(|l| l.name.as_str()).collect();
             if !names.is_empty() {
-                let _ = shared.db.set_task_labels(&key, &names.join(","));
+                shared
+                    .db
+                    .set_task_labels(&key, &names.join(","))
+                    .or_log("db.set_task_labels");
             }
             if let Err(e) =
                 ingest_comments(shared, &cfg, &gh, &repo, &repo_path, &key, issue.number).await
