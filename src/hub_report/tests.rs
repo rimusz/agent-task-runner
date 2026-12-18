@@ -1995,3 +1995,43 @@ fn without_a_command_key_an_unkeyed_report_still_takes_the_slot() {
     };
     assert_eq!(receive(&hub, r).body["upgrade_slot"], true);
 }
+
+/// An unkeyed report cannot flip the stored `intake_paused` the hub's watch
+/// reads; a keyed one can.
+#[test]
+fn an_unkeyed_report_cannot_change_the_stored_intake_pause() {
+    let d = tempfile::tempdir().unwrap();
+    let cfg = HUB.replace(
+        "[hub]\nenabled = true",
+        &format!(
+            "[hub]\nenabled = true\ncommand_token_file = \"{}/key\"",
+            d.path().display()
+        ),
+    );
+    let hub = shared_with(d.path(), &cfg);
+    let report = |paused: bool| Report {
+        worker: "m1".into(),
+        heartbeat: Beat {
+            intake_paused: paused,
+            ..Beat::default()
+        },
+        ..Report::default()
+    };
+    let stored = |h: &Shared| {
+        let rows = h.db.hub_heartbeats().unwrap();
+        let row = rows.iter().find(|r| r.worker == "m1").unwrap();
+        serde_json::from_str::<Beat>(&row.detail)
+            .unwrap()
+            .intake_paused
+    };
+    receive_keyed(&hub, report(false), false);
+    assert!(!stored(&hub));
+    receive_keyed(&hub, report(true), false);
+    assert!(!stored(&hub), "unkeyed cannot pause");
+    receive_keyed(&hub, report(true), true);
+    assert!(stored(&hub));
+    receive_keyed(&hub, report(false), false);
+    assert!(stored(&hub), "unkeyed cannot resume");
+    receive_keyed(&hub, report(false), true);
+    assert!(!stored(&hub));
+}

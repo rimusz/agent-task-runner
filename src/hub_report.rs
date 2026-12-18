@@ -1735,6 +1735,19 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
     {
         beat.slots = None;
     }
+    // The hub's watch reads `intake_paused` from the stored heartbeat: an
+    // unkeyed report keeps the last stored value instead of setting it.
+    let trusted = keyed || cfg.hub.command_token_file.is_none();
+    if !trusted {
+        beat.intake_paused = shared
+            .db
+            .hub_heartbeats()
+            .unwrap_or_default()
+            .iter()
+            .find(|h| h.worker == worker.name)
+            .and_then(|h| serde_json::from_str::<Beat>(&h.detail).ok())
+            .is_some_and(|b| b.intake_paused);
+    }
     let now = crate::db::now_rfc3339();
     let last = events.last();
     let row = HubHeartbeat {
@@ -1778,7 +1791,6 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
     // With `[hub] command_token_file` set, a report without the key is a
     // doorbell: heartbeat and an early poll, nothing that changes hub
     // state. What it carries the worker keeps and sends itself.
-    let trusted = keyed || cfg.hub.command_token_file.is_none();
     let (sent_back_stored, sent_back_refused) = if trusted {
         match send_back(&cfg, &shared.db, worker, &events) {
             Ok(r) => r,
