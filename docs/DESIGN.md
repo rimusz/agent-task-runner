@@ -309,7 +309,10 @@ ANSI colour in the file). `[gc]` (and `atr gc [--dry-run] [--force]
   `held`, dirty and undelivered trees stay.
 - Worktrees of tasks `waiting`/`failed`/`done`/`cancelled` older than
   `worktree_retention`. Skip dirty trees unless `--force`. Never prune a
-  shadow worktree younger than `shadow_min_age`.
+  shadow worktree younger than `shadow_min_age`. The task is read again
+  under the tree gate right before its tree goes; the gate is also a lock
+  file beside the state db, so a separate `atr gc` process and the serving
+  one take turns (#554).
 - Pool slots unused for `pool_idle_days`: removed when clean and not held;
   otherwise only git-ignored build output under `pool_clean` goes. Then
   `git gc --auto` in the repo.
