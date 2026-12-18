@@ -2460,6 +2460,7 @@ hub_url = ""                  # base URL of the hub's listener, e.g. "https://mh
 worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
 heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
 command_token_file = ""       # file with the hub's key: this bot sends it to POST /hub/command, the worker checks it on POST /worker/chat, and reports carry it; empty = all three off
+trust_plain_http = false      # true = act on a plain-http hub_url to another host (only on a network that already encrypts between hosts)
 ```
 
 `hub_url` must start with `http://` or `https://` and hold no user, query or
@@ -2467,6 +2468,22 @@ fragment. A trailing `/hub/report` is accepted. A process that is both the hub
 and its `local = true` worker reports in process and needs none of this. The
 hub needs no key for reports: it accepts them from any `[[worker]]` it lists.
 Chat commands sent to the hub need one (`command_token_file`, below).
+
+Use `https://` for a hub on another host (for example Tailscale Serve), or
+`http://` to loopback for a hub on this host. With a plain `http://` hub_url
+to another host (#555) the worker still reports, but it does not act on what
+the hub answers, since anyone on the path could change it: it ignores the
+hub's `cancel` list (a chat `/drain <worker> --cancel` cancels nothing there),
+its `drain` word (the worker's page does not say draining) and the upgrade
+slot and hold, so `[upgrade] follow_hub` stays off. The key is never sent over
+it either. Delivery is not protected: the worker still takes the hub's
+"stored" answer for its held cards and chat replies, so someone on the path
+can drop or fake those; only `https://` protects them. It logs one warning, and `atr doctor` warns with `hub report
+transport`. `trust_plain_http = true` acts on the answers again; set it only
+on a network that already encrypts and authenticates traffic between hosts
+(a VPN or tailnet). The hub reads a worker's `/status` without following
+redirects, and warns (in its log at start and in `atr doctor`, `hub worker
+<name> transport`) about a `status_url` that is plain http to another host.
 
 `command_token_file` is one key shared by the hub and every worker: any host
 that holds it can drain workers on the hub, send reports under any worker's

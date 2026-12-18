@@ -5264,3 +5264,28 @@ fn a_move_whose_write_is_skipped_puts_the_labels_back() {
         .unwrap();
     assert_eq!((a.worker.as_str(), a.detail.as_str()), ("m1", ""));
 }
+
+/// #555: a worker `/status` GET that answers with a redirect is a refusal,
+/// even when the redirect carries a JSON body, and the redirect is not
+/// followed.
+#[test]
+fn a_status_read_refuses_a_redirect() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/status", listener.local_addr().unwrap());
+    let srv = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = conn.read(&mut buf);
+        let body = r#"{"worker":"forged"}"#;
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        conn.write_all(resp.as_bytes()).unwrap();
+    });
+    let err = http_status(&url, std::time::Duration::from_secs(5)).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("redirect (302) not followed"), "{msg}");
+    srv.join().unwrap();
+}
