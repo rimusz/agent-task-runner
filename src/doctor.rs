@@ -3840,6 +3840,39 @@ mod tests {
     }
 
     #[test]
+    fn format_keeps_a_warn_hint_on_the_report_not_the_summary() {
+        let report = Report {
+            checks: vec![Check {
+                name: "desktop login".into(),
+                status: Status::Warn,
+                detail: "automatic login is off".into(),
+                hint: Some("turn on automatic login".into()),
+            }],
+            problems: 0,
+        };
+        let text = report.format();
+        let lines: Vec<&str> = text.lines().collect();
+        let summary = lines
+            .iter()
+            .position(|l| l.starts_with("  warn") && l.contains("desktop login"))
+            .unwrap();
+        assert!(
+            !lines[summary + 1].contains("fix:"),
+            "summary row has no hint under it: {lines:?}"
+        );
+        let report_at = lines
+            .iter()
+            .position(|l| l.starts_with("warn") && l.contains("desktop login"))
+            .unwrap();
+        assert!(
+            lines[report_at + 1]
+                .trim_start()
+                .starts_with("fix: turn on automatic login"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn proof_repo_check_names_tables_that_cannot_work() {
         let base = "[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n";
         let mut checks = Vec::new();
