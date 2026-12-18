@@ -5,6 +5,7 @@ use super::{bot_token, client, sanitize, secrets_for};
 use crate::app::Shared;
 use crate::config::{Config, SlackConfig};
 use crate::notify::Event;
+use crate::util::ResultLogExt;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -284,7 +285,7 @@ pub fn deliver_task_reply(cfg: &Config, channel: &str, body: &str) {
 /// Post daily summary to `[slack.alerts] channel` once per day when `[slack] daily_summary` is set.
 /// Unfiltered by `[slack] events`, matching Telegram.
 pub fn maybe_daily(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let spec = cfg.slack.daily_summary.trim();
     if spec.is_empty() || !cfg.slack.enabled || cfg.slack.alerts.channel.trim().is_empty() {
         return;
@@ -300,7 +301,10 @@ pub fn maybe_daily(shared: &Shared) {
     if shared.db.meta_get("slack_daily").ok().flatten().as_deref() == Some(today.as_str()) {
         return;
     }
-    let _ = shared.db.meta_set("slack_daily", &today);
+    shared
+        .db
+        .meta_set("slack_daily", &today)
+        .or_log("db.meta_set");
     let text = crate::telegram::daily_summary_text_for(shared, &tz);
     let Some(token) = bot_token(&cfg.slack) else {
         return;

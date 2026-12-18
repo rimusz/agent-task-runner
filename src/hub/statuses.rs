@@ -12,6 +12,7 @@
 //! `hub_notes` kind `commit_status` remembers what was sent.
 
 use super::*;
+use crate::util::ResultLogExt;
 
 pub const IOS_CONTEXT: &str = "atr/ios";
 pub const ANDROID_CONTEXT: &str = "atr/android";
@@ -185,9 +186,9 @@ impl Hub<'_> {
             .set_status(&lane.repo, sha, &context, state, &description)
         {
             Ok(()) => {
-                let _ = self
-                    .db
-                    .hub_note_latest(&lane.repo, lane.issue, NOTE_STATUS, &sig);
+                self.db
+                    .hub_note_latest(&lane.repo, lane.issue, NOTE_STATUS, &sig)
+                    .or_log("db.hub_note_latest");
                 tracing::info!(repo = %lane.repo, issue = lane.issue, %context, %state, sha = %short_sha(sha), "hub: commit status");
             }
             Err(e) => {

@@ -1,7 +1,10 @@
 use super::*;
+use crate::util::ResultLogExt;
 
 pub(super) fn send_all(shared: &Shared, text: &str, markup: Option<Value>) {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };
@@ -459,7 +462,7 @@ pub fn interim_working_text(agent_name: Option<&str>) -> String {
 }
 
 pub fn configured_agent_name(shared: &Shared) -> String {
-    let cfg = shared.config.read().unwrap();
+    let cfg = crate::util::read_or_recover(&shared.config);
     let name = cfg.telegram.agent.name.trim();
     if name.is_empty() {
         THINKING_NAME_FALLBACK.to_string()
@@ -484,10 +487,7 @@ pub fn assistant_footer_html(provider: &str, secs: u64) -> String {
 }
 
 pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
-    shared
-        .inflight
-        .lock()
-        .unwrap()
+    crate::util::lock_or_recover(&shared.inflight)
         .get(key)
         .map(|f| f.provider.clone())
         .filter(|p| !p.is_empty())
@@ -604,9 +604,10 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
     if interim {
         if let Ok(Some(id)) = mid {
             let now = Timestamp::now().as_second();
-            let _ = shared
+            shared
                 .db
-                .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"));
+                .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"))
+                .or_log("db.meta_set");
         }
         // #541: the "thinking" message first, then "typing": the chat sees
         // it one round trip sooner (and a message sent clears "typing").
@@ -645,7 +646,9 @@ pub fn edit_hub_interim(
         let Some((id, t, _)) = interim_get(shared, chat) else {
             return false;
         };
-        let cfg = shared.config.read().unwrap().telegram.clone();
+        let cfg = crate::util::read_or_recover(&shared.config)
+            .telegram
+            .clone();
         let Some(token) = bot_token(&cfg) else {
             return false;
         };
@@ -653,16 +656,19 @@ pub fn edit_hub_interim(
         if !edit_message(&cfg, &token, chat, id, &body, markup, None) {
             return false;
         }
-        let _ = shared
+        shared
             .db
-            .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{body}"));
+            .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{body}"))
+            .or_log("db.meta_set");
         true
     })
 }
 
 /// #525, hub side: send a message a worker answered outside a chat update.
 pub fn send_from_hub(shared: &Shared, o: Outgoing) {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     send_outgoing(shared, &cfg, o);
 }
 
@@ -685,7 +691,9 @@ fn assistant_started_inner(shared: &Shared, key: &str, provider: &str) {
     let Some(chat) = chat_from_assistant_key(key) else {
         return;
     };
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };
@@ -705,9 +713,10 @@ fn assistant_started_inner(shared: &Shared, key: &str, provider: &str) {
             None,
         )
     {
-        let _ = shared
+        shared
             .db
-            .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{text}"));
+            .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{text}"))
+            .or_log("db.meta_set");
     }
 }
 
@@ -725,7 +734,10 @@ pub(super) fn finish_interim(
         disarm_typing(chat);
         return None;
     };
-    let _ = shared.db.meta_set(&interim_meta_key(chat), "");
+    shared
+        .db
+        .meta_set(&interim_meta_key(chat), "")
+        .or_log("db.meta_set");
     disarm_typing(chat);
     let secs = (Timestamp::now().as_second() - t).max(0) as u64;
     let provider = provider.unwrap_or("assistant").to_string();

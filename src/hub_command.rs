@@ -9,6 +9,7 @@
 //! `/drain` does. The key is never logged or shown.
 
 use crate::app::Shared;
+use crate::util::ResultLogExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -84,7 +85,7 @@ pub fn read_key(path: &Path) -> Option<String> {
 
 /// This process runs the hub (and so applies a chat command itself).
 pub fn hub_here(shared: &Shared) -> bool {
-    shared.role().runs_hub() && shared.config.read().unwrap().hub.enabled
+    shared.role().runs_hub() && crate::util::read_or_recover(&shared.config).hub.enabled
 }
 
 /// The hub to forward a chat command to: this process does not run the hub
@@ -93,7 +94,10 @@ pub fn forward_target(shared: &Shared) -> Option<String> {
     if hub_here(shared) {
         return None;
     }
-    let url = shared.config.read().unwrap().hub_report.hub_url.clone();
+    let url = crate::util::read_or_recover(&shared.config)
+        .hub_report
+        .hub_url
+        .clone();
     (!url.is_empty()).then_some(url)
 }
 
@@ -292,7 +296,10 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     if !hub_here(shared) {
         return err(409, "this atr does not run the hub");
     }
-    let path = shared.config.read().unwrap().hub.command_token_file.clone();
+    let path = crate::util::read_or_recover(&shared.config)
+        .hub
+        .command_token_file
+        .clone();
     let Some(path) = path else {
         return err(503, "[hub] command_token_file is not set on the hub");
     };
@@ -399,7 +406,9 @@ pub fn cycles_text(shared: &Shared) -> String {
         }
     }
     if !watch.is_empty() {
-        let max_tries = shared.config.read().unwrap().hub.pr_watch_max_tries;
+        let max_tries = crate::util::read_or_recover(&shared.config)
+            .hub
+            .pr_watch_max_tries;
         if !out.is_empty() {
             out.push('\n');
         }
@@ -444,9 +453,10 @@ pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> Stri
                 Ok(w) => w,
                 Err(e) => {
                     if n > 0 {
-                        let _ = shared
+                        shared
                             .db
-                            .hub_record_event(repo, issue, "", "cycle_reset", source);
+                            .hub_record_event(repo, issue, "", "cycle_reset", source)
+                            .or_log("db.hub_record_event");
                     }
                     return format!(
                         "{repo}#{issue}: dropped {n} hub row(s); PR-watch record not cleared: {e:#}"
@@ -455,9 +465,10 @@ pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> Stri
             };
             let had_watch = watch != WatchReset::None;
             if n > 0 || had_watch {
-                let _ = shared
+                shared
                     .db
-                    .hub_record_event(repo, issue, "", "cycle_reset", source);
+                    .hub_record_event(repo, issue, "", "cycle_reset", source)
+                    .or_log("db.hub_record_event");
             }
             let cleared = match &watch {
                 WatchReset::KeptLock(key) => format!(
@@ -494,7 +505,7 @@ pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> St
         Err(e) => format!("{msg}(reload: {e:#})"),
     };
     let wname = {
-        let cfg = shared.config.read().unwrap();
+        let cfg = crate::util::read_or_recover(&shared.config);
         match crate::hub_config::find_worker(&cfg.workers, name) {
             Ok(w) => w.name.clone(),
             Err(_) => return msg,
@@ -529,7 +540,7 @@ pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> St
     if !drain {
         // Back in service: lanes a `--cancel` left waiting for a free worker
         // stay here and follow the usual retry.
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         out.push_str(&crate::worker_cmd::undrain_cleanup(
             &cfg, &shared.db, &wname,
         ));
@@ -544,10 +555,7 @@ pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> St
         .filter(|l| !l.task_key.is_empty())
         .map(|l| l.task_key.clone())
         .collect();
-    let local = shared
-        .config
-        .read()
-        .unwrap()
+    let local = crate::util::read_or_recover(&shared.config)
         .workers
         .iter()
         .find(|w| w.name == wname)
