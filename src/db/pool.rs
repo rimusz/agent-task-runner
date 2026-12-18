@@ -1,4 +1,5 @@
 use super::*;
+use std::path::PathBuf;
 
 impl Db {
     /// Claim one pool slot for `task_key`, or `None` when every candidate is
@@ -11,6 +12,8 @@ impl Db {
     /// `waiting` / `needs_attention` with undelivered git work still in that
     /// tree (#183). Other idle finished tasks are dropped here. When
     /// `candidates` is empty the pool has no room.
+    ///
+    /// `git` never runs inside the transaction (#556): see [`Db::checked_tx`].
     pub fn allocate_pool_slot(
         &self,
         task_key: &str,
@@ -18,45 +21,77 @@ impl Db {
         preferred: Option<&Path>,
         inflight: &[String],
     ) -> Result<Option<u32>> {
+        self.allocate_pool_slot_with(
+            task_key,
+            candidates,
+            preferred,
+            inflight,
+            &crate::worktree::undelivered_work,
+        )
+    }
+
+    /// [`Db::allocate_pool_slot`] with the tree check (`git`) given.
+    pub(crate) fn allocate_pool_slot_with(
+        &self,
+        task_key: &str,
+        candidates: &[(u32, &Path)],
+        preferred: Option<&Path>,
+        inflight: &[String],
+        undelivered: &dyn Fn(&Path, &str) -> bool,
+    ) -> Result<Option<u32>> {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let mut conn = self.lock();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        reconcile_pool_slots(&tx, candidates, inflight, task_key)?;
-        let rows = load_pool_slots(&tx)?;
-        if let Some(slot) = owned_candidate(&rows, task_key, candidates) {
-            tx.commit()?;
-            return Ok(Some(slot));
-        }
-        let taken = |path: &Path| {
-            rows.iter().any(|r| {
-                r.task_key != task_key && crate::config::paths_eq(Path::new(&r.path), path)
-            })
-        };
-        if let Some(pref) = preferred {
-            if let Some((slot, path)) = candidates
-                .iter()
-                .find(|(_, path)| crate::config::paths_eq(path, pref))
-            {
-                if !taken(path) {
-                    claim_pool_slot(&tx, task_key, *slot, path)?;
-                    tx.commit()?;
-                    return Ok(Some(*slot));
-                }
-            }
-        }
-        for (slot, path) in candidates {
-            if !taken(path) {
-                claim_pool_slot(&tx, task_key, *slot, path)?;
-                tx.commit()?;
-                return Ok(Some(*slot));
-            }
-        }
-        tx.commit()?;
-        Ok(None)
+        self.checked_tx(undelivered, |tx, undelivered| {
+            allocate_in_tx(tx, task_key, candidates, preferred, inflight, undelivered)
+        })
     }
 
+    /// Run `f` in a `BEGIN IMMEDIATE` transaction whose tree checks never
+    /// run `git` under the db lock (#556). `f` asks `undelivered`, which
+    /// answers from a snapshot taken outside the lock; a tree not in it yet
+    /// (or whose task row changed since: the key is `(path, task)`) is
+    /// answered "held" and noted. If anything was noted, the transaction is
+    /// rolled back, the lock is released, `git` runs for the noted trees and
+    /// `f` runs again against the fuller snapshot. After a few rounds the
+    /// last one commits with the still-unknown trees held, which at worst
+    /// leaves a slot taken until the next tick.
+    pub(crate) fn checked_tx<T>(
+        &self,
+        real: &dyn Fn(&Path, &str) -> bool,
+        f: impl Fn(&rusqlite::Transaction<'_>, &dyn Fn(&Path, &str) -> bool) -> Result<T>,
+    ) -> Result<T> {
+        const ROUNDS: usize = 4;
+        let mut known: HashMap<(PathBuf, String), bool> = HashMap::new();
+        for round in 0..ROUNDS {
+            let unknown = std::cell::RefCell::new(Vec::new());
+            {
+                let ask =
+                    |path: &Path, key: &str| match known.get(&(path.to_path_buf(), key.into())) {
+                        Some(held) => *held,
+                        None => {
+                            unknown
+                                .borrow_mut()
+                                .push((path.to_path_buf(), key.to_string()));
+                            true
+                        }
+                    };
+                let mut conn = self.lock();
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let out = f(&tx, &ask)?;
+                if unknown.borrow().is_empty() || round + 1 == ROUNDS {
+                    tx.commit()?;
+                    return Ok(out);
+                }
+            }
+            for (path, key) in unknown.into_inner() {
+                let held = real(&path, &key);
+                known.insert((path, key), held);
+            }
+        }
+        unreachable!("the last round returns")
+    }
     /// Reserve `path` for a task that will resume on it (serve restart).
     /// Does not steal a slot another live task already holds.
     pub fn hold_pool_slot(
@@ -66,36 +101,32 @@ impl Db {
         path: &Path,
         inflight: &[String],
     ) -> Result<bool> {
-        let mut conn = self.lock();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let rows = load_pool_slots(&tx)?;
-        for r in &rows {
-            if r.task_key == task_key && crate::config::paths_eq(Path::new(&r.path), path) {
-                tx.commit()?;
-                return Ok(true);
+        self.checked_tx(&crate::worktree::undelivered_work, |tx, undelivered| {
+            let rows = load_pool_slots(tx)?;
+            for r in &rows {
+                if r.task_key == task_key && crate::config::paths_eq(Path::new(&r.path), path) {
+                    return Ok(true);
+                }
             }
-        }
-        for r in &rows {
-            if r.task_key != task_key
-                && crate::config::paths_eq(Path::new(&r.path), path)
-                && pool_slot_held(&tx, &r.task_key, path, inflight)?
+            for r in &rows {
+                if r.task_key != task_key
+                    && crate::config::paths_eq(Path::new(&r.path), path)
+                    && pool_slot_held(tx, &r.task_key, path, inflight, undelivered)?
+                {
+                    return Ok(false);
+                }
+            }
+            let mut live = live_worktrees(tx, inflight)?;
+            live.extend(undelivered_holders(tx, &[path], undelivered)?);
+            if live
+                .iter()
+                .any(|(key, wt)| key != task_key && crate::config::paths_eq(Path::new(wt), path))
             {
-                tx.commit()?;
                 return Ok(false);
             }
-        }
-        let mut live = live_worktrees(&tx, inflight)?;
-        live.extend(undelivered_holders(&tx, &[path])?);
-        if live
-            .iter()
-            .any(|(key, wt)| key != task_key && crate::config::paths_eq(Path::new(wt), path))
-        {
-            tx.commit()?;
-            return Ok(false);
-        }
-        claim_pool_slot(&tx, task_key, slot, path)?;
-        tx.commit()?;
-        Ok(true)
+            claim_pool_slot(tx, task_key, slot, path)?;
+            Ok(true)
+        })
     }
 
     /// Another live task that owns `path`, or whose worktree is `path`.
@@ -105,24 +136,25 @@ impl Db {
         task_key: &str,
         inflight: &[String],
     ) -> Result<Option<String>> {
-        let conn = self.lock();
-        let rows = load_pool_slots(&conn)?;
-        for r in &rows {
-            if r.task_key != task_key
-                && crate::config::paths_eq(Path::new(&r.path), path)
-                && pool_slot_held(&conn, &r.task_key, path, inflight)?
-            {
-                return Ok(Some(r.task_key.clone()));
+        self.checked_tx(&crate::worktree::undelivered_work, |tx, undelivered| {
+            let rows = load_pool_slots(tx)?;
+            for r in &rows {
+                if r.task_key != task_key
+                    && crate::config::paths_eq(Path::new(&r.path), path)
+                    && pool_slot_held(tx, &r.task_key, path, inflight, undelivered)?
+                {
+                    return Ok(Some(r.task_key.clone()));
+                }
             }
-        }
-        let mut live = live_worktrees(&conn, inflight)?;
-        live.extend(undelivered_holders(&conn, &[path])?);
-        for (key, wt) in live {
-            if key != task_key && crate::config::paths_eq(Path::new(&wt), path) {
-                return Ok(Some(key));
+            let mut live = live_worktrees(tx, inflight)?;
+            live.extend(undelivered_holders(tx, &[path], undelivered)?);
+            for (key, wt) in live {
+                if key != task_key && crate::config::paths_eq(Path::new(&wt), path) {
+                    return Ok(Some(key));
+                }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 
     /// Another task whose worktree is `path`, whatever its status: a named
@@ -512,6 +544,44 @@ pub struct SlotHolder {
     pub acquired: String,
 }
 
+/// The choice and the claim of [`Db::allocate_pool_slot`], inside `tx`.
+fn allocate_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_key: &str,
+    candidates: &[(u32, &Path)],
+    preferred: Option<&Path>,
+    inflight: &[String],
+    undelivered: &dyn Fn(&Path, &str) -> bool,
+) -> Result<Option<u32>> {
+    reconcile_pool_slots(tx, candidates, inflight, task_key, undelivered)?;
+    let rows = load_pool_slots(tx)?;
+    if let Some(slot) = owned_candidate(&rows, task_key, candidates) {
+        return Ok(Some(slot));
+    }
+    let taken = |path: &Path| {
+        rows.iter()
+            .any(|r| r.task_key != task_key && crate::config::paths_eq(Path::new(&r.path), path))
+    };
+    if let Some(pref) = preferred {
+        if let Some((slot, path)) = candidates
+            .iter()
+            .find(|(_, path)| crate::config::paths_eq(path, pref))
+        {
+            if !taken(path) {
+                claim_pool_slot(tx, task_key, *slot, path)?;
+                return Ok(Some(*slot));
+            }
+        }
+    }
+    for (slot, path) in candidates {
+        if !taken(path) {
+            claim_pool_slot(tx, task_key, *slot, path)?;
+            return Ok(Some(*slot));
+        }
+    }
+    Ok(None)
+}
+
 struct PoolSlotRow {
     path: String,
     task_key: String,
@@ -567,8 +637,9 @@ fn pool_slot_held(
     task_key: &str,
     path: &Path,
     inflight: &[String],
+    undelivered: &dyn Fn(&Path, &str) -> bool,
 ) -> Result<bool> {
-    Ok(pool_slot_hold(conn, task_key, path, inflight)?.0 != Hold::No)
+    Ok(pool_slot_hold(conn, task_key, path, inflight, undelivered)?.0 != Hold::No)
 }
 
 /// How `task_key` holds `path`, and its status (empty when the task is gone).
@@ -577,12 +648,9 @@ fn pool_slot_hold(
     task_key: &str,
     path: &Path,
     inflight: &[String],
+    undelivered: &dyn Fn(&Path, &str) -> bool,
 ) -> Result<(Hold, String)> {
-    Ok(hold_facts(conn, task_key, path, inflight)?.resolve(
-        task_key,
-        path,
-        &crate::worktree::undelivered_work,
-    ))
+    Ok(hold_facts(conn, task_key, path, inflight)?.resolve(task_key, path, undelivered))
 }
 
 /// What the db says about how a task holds a path. The rest (is an open
@@ -790,11 +858,15 @@ fn parked_rows(conn: &Connection) -> Result<Vec<ParkedRow>> {
 }
 
 /// Tasks parked on one of `paths` with undelivered work there (#183).
-fn undelivered_holders(conn: &Connection, paths: &[&Path]) -> Result<Vec<(String, String)>> {
+fn undelivered_holders(
+    conn: &Connection,
+    paths: &[&Path],
+    undelivered: &dyn Fn(&Path, &str) -> bool,
+) -> Result<Vec<(String, String)>> {
     Ok(undelivered_holders_from(
         &parked_rows(conn)?,
         paths,
-        &crate::worktree::undelivered_work,
+        undelivered,
     ))
 }
 
@@ -1023,16 +1095,17 @@ fn reconcile_pool_slots(
     candidates: &[(u32, &Path)],
     inflight: &[String],
     caller: &str,
+    undelivered: &dyn Fn(&Path, &str) -> bool,
 ) -> Result<()> {
     let rows = load_pool_slots(conn)?;
     for r in &rows {
-        if !pool_slot_held(conn, &r.task_key, Path::new(&r.path), inflight)? {
+        if !pool_slot_held(conn, &r.task_key, Path::new(&r.path), inflight, undelivered)? {
             conn.execute("DELETE FROM pool_slots WHERE path = ?1", params![r.path])?;
         }
     }
     let mut live = live_worktrees(conn, inflight)?;
     let paths: Vec<&Path> = candidates.iter().map(|(_, p)| *p).collect();
-    live.extend(undelivered_holders(conn, &paths)?);
+    live.extend(undelivered_holders(conn, &paths, undelivered)?);
     let rows = load_pool_slots(conn)?;
     for (slot, path) in candidates {
         if rows

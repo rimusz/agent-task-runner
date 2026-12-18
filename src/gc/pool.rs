@@ -20,6 +20,7 @@
 use super::{disk, GcReport};
 use crate::config::Config;
 use crate::db::{Db, SlotHolder, Task};
+use crate::util::GitRun;
 use crate::worktree;
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
@@ -352,7 +353,7 @@ fn clean(
             free && crate::util::git_command()
                 .args(["clean", "-fdXq", "--", rel])
                 .current_dir(slot)
-                .status()
+                .git_status()
                 .is_ok_and(|s| s.success())
         };
         if !done {
@@ -371,7 +372,7 @@ fn would_clean(slot: &Path, rel: &str) -> bool {
     crate::util::git_capture()
         .args(["clean", "-ndX", "--", rel])
         .current_dir(slot)
-        .output()
+        .git_output()
         .is_ok_and(|o| o.status.success() && !o.stdout.iter().all(u8::is_ascii_whitespace))
 }
 

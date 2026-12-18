@@ -2989,3 +2989,59 @@ fn held_pool_slots_unknown_branch_is_treated_like_a_detached_head() {
     assert_eq!(unknown.len(), 1);
     assert_eq!(unknown[0].task, "park-2");
 }
+
+/// A task parked on `path` with undelivered work (as far as the db goes: the
+/// tree check is given by the test).
+fn park_task(db: &Db, key: &str, path: &Path) {
+    db.upsert_task(key, "/repo", None).unwrap();
+    db.set_worktree(key, &path.display().to_string()).unwrap();
+    db.set_status(key, "waiting").unwrap();
+}
+
+#[test]
+fn pool_allocation_runs_git_outside_the_db_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let (s0, s1) = claude_slots(dir.path());
+    let candidates = [(0u32, s0.as_path()), (1u32, s1.as_path())];
+    park_task(&db, "parked-1", &s0);
+    db.upsert_task("new-1", "/repo", None).unwrap();
+    db.set_status("new-1", "running").unwrap();
+
+    let calls = std::cell::Cell::new(0u32);
+    let tree_check = |_: &Path, _: &str| {
+        calls.set(calls.get() + 1);
+        // A slow git here must not block other db users: the lock is free.
+        assert!(db.conn.try_lock().is_ok(), "the db lock is held across git");
+        true
+    };
+    let slot = db
+        .allocate_pool_slot_with("new-1", &candidates, None, &[], &tree_check)
+        .unwrap();
+    assert_eq!(slot, Some(1), "the parked tree keeps slot 0");
+    assert!(calls.get() >= 1, "the tree was checked");
+    // One check per (tree, task): later rounds use the snapshot.
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn pool_allocation_revalidates_a_row_that_changed_during_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let (s0, s1) = claude_slots(dir.path());
+    let candidates = [(0u32, s0.as_path()), (1u32, s1.as_path())];
+    park_task(&db, "parked-1", &s0);
+    db.upsert_task("new-1", "/repo", None).unwrap();
+    db.set_status("new-1", "running").unwrap();
+
+    // While git runs, the parked task is delivered and finishes: its tree no
+    // longer holds the slot, whatever git said about the tree.
+    let tree_check = |_: &Path, _: &str| {
+        db.set_status("parked-1", "done").unwrap();
+        true
+    };
+    let slot = db
+        .allocate_pool_slot_with("new-1", &candidates, Some(&s0), &[], &tree_check)
+        .unwrap();
+    assert_eq!(slot, Some(0), "the slot is free once its holder is done");
+}

@@ -3,6 +3,7 @@
 use crate::app::Shared;
 use crate::db::Task;
 use crate::task::{OutputKind, SourceKind, WorkspaceKind};
+use crate::util::GitRun;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -210,7 +211,7 @@ fn git_out(wt: &Path, args: &[&str]) -> Option<String> {
     crate::util::git_capture()
         .args(args)
         .current_dir(wt)
-        .output()
+        .git_output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -543,25 +544,16 @@ fn latest_head_reflog_subject(wt: &Path) -> Option<String> {
 /// True when every commit reachable from `HEAD` is also reachable from at least
 /// one of `tips` (passing revisions on stdin to avoid OS argv limits).
 fn head_reachable_from_tips(wt: &Path, tips: &[String]) -> bool {
-    use std::io::Write;
-    use std::process::Stdio;
     if tips.is_empty() {
         return false;
     }
-    let mut cmd = crate::util::git_capture();
-    cmd.args(["rev-list", "--count", "--stdin"])
-        .current_dir(wt)
-        .stdin(Stdio::piped());
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "HEAD");
-        for tip in tips {
-            let _ = writeln!(stdin, "^{tip}");
-        }
+    let mut input = String::from("HEAD\n");
+    for tip in tips {
+        input.push_str(&format!("^{tip}\n"));
     }
-    let Ok(out) = child.wait_with_output() else {
+    let mut cmd = crate::util::git_capture();
+    cmd.args(["rev-list", "--count", "--stdin"]).current_dir(wt);
+    let Ok(out) = cmd.git_output_stdin(input.into_bytes()) else {
         return false;
     };
     out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "0"
@@ -1093,7 +1085,7 @@ pub fn commit_pending(wt: &Path, task: &Task) -> Result<bool> {
     let add = crate::util::git_capture()
         .args(["add", "-A", "--", "."])
         .current_dir(wt)
-        .output()?;
+        .git_output()?;
     if !add.status.success() {
         anyhow::bail!("git add: {}", String::from_utf8_lossy(&add.stderr).trim());
     }
@@ -1106,15 +1098,7 @@ pub fn commit_pending(wt: &Path, task: &Task) -> Result<bool> {
     let out = commit
         .args(["commit", "--no-verify", "-q", "-F", "-"])
         .current_dir(wt)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .and_then(|mut c| {
-            use std::io::Write;
-            if let Some(mut w) = c.stdin.take() {
-                w.write_all(msg.as_bytes())?;
-            }
-            c.wait_with_output()
-        })?;
+        .git_output_stdin(msg.into_bytes())?;
     if !out.status.success() {
         anyhow::bail!(
             "git commit: {}",
@@ -1420,7 +1404,7 @@ fn is_ancestor(wt: &Path, ancestor: &str, descendant: &str) -> bool {
     crate::util::git_capture()
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(wt)
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success())
 }
 
@@ -1479,7 +1463,7 @@ fn push_head(task: &Task, wt: &Path, target: Option<&crate::target_branch::Targe
     let out = crate::util::git_capture()
         .args(["push", "-u", "origin", &refspec])
         .current_dir(wt)
-        .output();
+        .git_output();
     match out {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => {

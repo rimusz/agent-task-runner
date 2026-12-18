@@ -8,6 +8,7 @@ use crate::config::{
     expand_path, parse_github_slug, repo_short_name, valid_repo_name, Config, DEFAULT_GITHUB_LABEL,
 };
 use crate::util::sighup_daemon_for;
+use crate::util::GitRun;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -362,7 +363,7 @@ fn clone_repo(github: &str, dest: &Path) -> Result<()> {
     let https = format!("https://github.com/{github}.git");
     let st = Command::new("git")
         .args(["clone", &https, &dest_s])
-        .status()
+        .git_status()
         .with_context(|| format!("git clone {https}"))?;
     if st.success() {
         return Ok(());
@@ -370,7 +371,7 @@ fn clone_repo(github: &str, dest: &Path) -> Result<()> {
     let ssh = format!("git@github.com:{github}.git");
     let st = Command::new("git")
         .args(["clone", &ssh, &dest_s])
-        .status()
+        .git_status()
         .with_context(|| format!("git clone {ssh}"))?;
     if st.success() {
         return Ok(());
@@ -390,7 +391,7 @@ fn sighup_ok(path: &Path) {
 pub fn detect_cwd_git() -> Option<(PathBuf, Option<String>)> {
     let out = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
-        .output()
+        .git_output()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -407,7 +408,7 @@ pub fn detect_cwd_git() -> Option<(PathBuf, Option<String>)> {
             "get-url",
             "origin",
         ])
-        .output()
+        .git_output()
         .ok();
     let github = origin.and_then(|o| {
         if !o.status.success() {

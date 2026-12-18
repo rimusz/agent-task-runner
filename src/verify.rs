@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::db::{now_rfc3339, Db, Task, VerifyCheck};
+use crate::util::GitRun;
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -164,7 +165,7 @@ impl PreRunTestSnapshot {
             if let Ok(out) = crate::util::git_capture()
                 .current_dir(worktree)
                 .args(["diff", "--name-status", "--no-renames", "HEAD", "--"])
-                .output()
+                .git_output()
             {
                 if out.status.success() {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -183,7 +184,7 @@ impl PreRunTestSnapshot {
         if let Ok(out) = crate::util::git_capture()
             .current_dir(worktree)
             .args(["ls-files", "--others", "--exclude-standard"])
-            .output()
+            .git_output()
         {
             if out.status.success() {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -231,7 +232,7 @@ fn git_blob_at(worktree: &Path, rev: &str, rel: &str) -> Option<Vec<u8>> {
     let out = crate::util::git_capture()
         .current_dir(worktree)
         .args(["cat-file", "blob", &spec])
-        .output()
+        .git_output()
         .ok()?;
     out.status.success().then_some(out.stdout)
 }
@@ -537,7 +538,7 @@ pub fn changed_protected_tests(worktree: &Path, base: &str, globs: &[String]) ->
     let out = match crate::util::git_capture()
         .current_dir(worktree)
         .args(["diff", "--name-status", "--no-renames", base, "--"])
-        .output()
+        .git_output()
     {
         Ok(o) if o.status.success() => o,
         _ => return Vec::new(),
@@ -571,7 +572,7 @@ fn base_branch_tips(worktree: &Path, base_branch: &str) -> Vec<String> {
     if let Ok(out) = crate::util::git_capture()
         .current_dir(worktree)
         .args(["for-each-ref", "--format=%(objectname)", &pattern])
-        .output()
+        .git_output()
     {
         if out.status.success() {
             for sha in String::from_utf8_lossy(&out.stdout).lines() {
@@ -589,7 +590,7 @@ fn merge_base(worktree: &Path, a: &str, b: &str) -> Option<String> {
     let out = crate::util::git_capture()
         .current_dir(worktree)
         .args(["merge-base", a, b])
-        .output()
+        .git_output()
         .ok()?;
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !sha.is_empty()).then_some(sha)
@@ -605,7 +606,7 @@ fn diff_names(worktree: &Path, revs: &[&str], files: &[String]) -> Option<HashSe
     for f in files {
         cmd.arg(f);
     }
-    let out = cmd.output().ok()?;
+    let out = cmd.git_output().ok()?;
     out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -690,7 +691,7 @@ pub fn diff_numstat_for(worktree: &Path, base: &str, files: &[String]) -> Vec<(S
     for f in files {
         cmd.arg(f);
     }
-    if let Ok(o) = cmd.output() {
+    if let Ok(o) = cmd.git_output() {
         if o.status.success() {
             for line in String::from_utf8_lossy(&o.stdout).lines() {
                 let mut parts = line.splitn(3, '\t');
@@ -764,7 +765,7 @@ fn scratch_index_path(worktree: &Path) -> Option<std::path::PathBuf> {
     let out = crate::util::git_capture()
         .current_dir(worktree)
         .args(["rev-parse", "--git-path", "atr-protect-index"])
-        .output()
+        .git_output()
         .ok()?;
     let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || rel.is_empty() {
@@ -814,7 +815,7 @@ impl TestRestore {
                 if let Some(idx) = scratch_index.as_ref() {
                     cmd.env("GIT_INDEX_FILE", idx);
                 }
-                let _ = cmd.status();
+                let _ = cmd.git_status();
             }
         }
         if let Some(idx) = scratch_index.as_ref() {

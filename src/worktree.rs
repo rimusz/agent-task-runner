@@ -1,3 +1,4 @@
+use crate::util::GitRun;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -166,7 +167,7 @@ fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
     let out = capture_git()
         .args(["merge-base", a, b])
         .current_dir(repo)
-        .output()
+        .git_output()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -221,7 +222,7 @@ pub fn clear_proof_start(repo: &Path, key: &str) {
         let _ = quiet_git()
             .args(["update-ref", "-d", &name])
             .current_dir(repo)
-            .status();
+            .git_status();
     }
 }
 
@@ -241,7 +242,7 @@ pub fn refresh_stale_index(dest: &Path) -> bool {
     let same_as_head = quiet_git()
         .args(["diff", "--quiet", "HEAD", "--"])
         .current_dir(dest)
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success());
     if !same_as_head {
         return false;
@@ -249,7 +250,7 @@ pub fn refresh_stale_index(dest: &Path) -> bool {
     let Ok(staged) = capture_git()
         .args(["diff", "--cached", "--name-status", "--no-renames"])
         .current_dir(dest)
-        .output()
+        .git_output()
     else {
         return false;
     };
@@ -264,7 +265,7 @@ pub fn refresh_stale_index(dest: &Path) -> bool {
     let _ = quiet_git()
         .args(["update-index", "-q", "--refresh"])
         .current_dir(dest)
-        .status();
+        .git_status();
     true
 }
 
@@ -273,7 +274,7 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Option<String> {
     let out = capture_git()
         .args(["rev-parse", "--verify", "--quiet", &spec])
         .current_dir(repo)
-        .output()
+        .git_output()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -317,7 +318,7 @@ fn worktree_registered(repo: &Path, dest: &Path) -> bool {
             "list",
             "--porcelain",
         ])
-        .output()
+        .git_output()
     else {
         return false;
     };
@@ -335,7 +336,7 @@ fn worktree_registered(repo: &Path, dest: &Path) -> bool {
 fn git_worktree_prune(repo: &Path) -> bool {
     quiet_git()
         .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success())
 }
 
@@ -518,7 +519,7 @@ fn git_worktree_add(
             cmd.arg("-f");
         }
         cmd.args(flags_before_dest).arg(dest).arg(rev);
-        cmd.output().context("git worktree add")
+        cmd.git_output().context("git worktree add")
     };
     let _ = prune_if_registered_missing(repo, dest);
     let out = once(false)?;
@@ -686,7 +687,7 @@ pub fn current_branch(dest: &Path) -> Option<String> {
     let out = capture_git()
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -1017,7 +1018,7 @@ fn unpushed_commits(wt: &Path, key: &str, own: Option<&str>) -> u64 {
     capture_git()
         .args(unpushed_args(key, own))
         .current_dir(wt)
-        .output()
+        .git_output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| {
@@ -1097,7 +1098,7 @@ pub fn tree_facts_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Result<Tr
             .args(args)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .current_dir(wt)
-            .output()
+            .git_output()
             .with_context(|| format!("git {}", args.join(" ")))?;
         if !o.status.success() {
             bail!(
@@ -1162,7 +1163,7 @@ pub fn is_merged_into(repo: &Path, rev: &str, base: &str) -> bool {
     quiet_git()
         .args(["merge-base", "--is-ancestor", rev, base])
         .current_dir(repo)
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success())
 }
 
@@ -1176,7 +1177,7 @@ pub fn linked_common_dir(dest: &Path) -> Option<PathBuf> {
     let out = capture_git()
         .args(["rev-parse", "--git-common-dir"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .ok()
         .filter(|o| o.status.success())?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1227,7 +1228,7 @@ fn dest_is_valid_git(dest: &Path) -> bool {
         .env_remove("GIT_INDEX_FILE")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dest)
-        .output()
+        .git_output()
     else {
         return false;
     };
@@ -1455,7 +1456,7 @@ pub fn trees_on_branch(repo: &Path, branch: &str) -> Vec<PathBuf> {
             "list",
             "--porcelain",
         ])
-        .output();
+        .git_output();
     let Ok(out) = out else {
         return Vec::new();
     };
@@ -1487,7 +1488,7 @@ fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
         let _ = quiet_git()
             .args(["checkout", "--detach"])
             .current_dir(&path)
-            .status();
+            .git_status();
     }
 }
 
@@ -1499,7 +1500,7 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
         let st = quiet_git()
             .args(args)
             .current_dir(dest)
-            .status()
+            .git_status()
             .with_context(|| format!("git {} in {}", args.join(" "), dest_s))?;
         if !st.success() {
             bail!("git {} failed in {} ({st})", args.join(" "), dest_s);
@@ -1526,16 +1527,16 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
     let _ = quiet_git()
         .args(["reset", "--hard"])
         .current_dir(dest)
-        .status();
+        .git_status();
     let _ = quiet_git()
         .args(["clean", "-fd"])
         .current_dir(dest)
-        .status();
+        .git_status();
     // Detach first so -B can recreate the task branch on this slot.
     let _ = quiet_git()
         .args(["checkout", "--detach"])
         .current_dir(dest)
-        .status();
+        .git_status();
     run(&["checkout", "-B", branch, main])?;
     run(&["reset", "--hard", main])?;
     run(&["clean", "-fd"])?;
@@ -1558,7 +1559,7 @@ pub fn is_dirty(dest: &Path) -> bool {
     capture_git()
         .args(["status", "--porcelain"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .is_ok_and(|o| o.status.success() && !o.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
@@ -1591,7 +1592,7 @@ pub fn save_leftovers_ignoring(
     let st = capture_git()
         .args(["status", "--porcelain", "-z", "--untracked-files=all"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .context("git status")?;
     if !st.status.success()
         || changed_paths(&String::from_utf8_lossy(&st.stdout), ignore).is_empty()
@@ -1601,7 +1602,7 @@ pub fn save_leftovers_ignoring(
     let idx_path = capture_git()
         .args(["rev-parse", "--git-path", "atr-leftover-index"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .context("git rev-parse")?;
     let idx = String::from_utf8_lossy(&idx_path.stdout).trim().to_string();
     let idx = if Path::new(&idx).is_absolute() {
@@ -1619,7 +1620,7 @@ pub fn save_leftovers_ignoring(
             .env("GIT_COMMITTER_NAME", "atr")
             .env("GIT_COMMITTER_EMAIL", "atr@localhost")
             .current_dir(dest)
-            .output()
+            .git_output()
             .with_context(|| format!("git {}", args.join(" ")))?;
         if !out.status.success() {
             bail!(
@@ -1671,7 +1672,7 @@ pub fn save_slot_work(dest: &Path, key: &str) -> Result<Option<String>> {
     let out = capture_git()
         .args(["update-ref", &name, "HEAD"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .context("git update-ref")?;
     if !out.status.success() {
         bail!(
@@ -1692,7 +1693,7 @@ pub fn clean_slot_tree(dest: &Path) -> Result<()> {
         let st = quiet_git()
             .args(args)
             .current_dir(dest)
-            .status()
+            .git_status()
             .with_context(|| format!("git {}", args.join(" ")))?;
         if !st.success() {
             bail!("git {} failed in {}", args.join(" "), dest.display());
@@ -1726,7 +1727,7 @@ pub fn ensure_atr_exclude(worktree: &Path) -> Result<()> {
     let out = capture_git()
         .current_dir(worktree)
         .args(["rev-parse", "--git-path", "info/exclude"])
-        .output()
+        .git_output()
         .context("git rev-parse info/exclude")?;
     if !out.status.success() {
         bail!(
@@ -1800,13 +1801,13 @@ pub fn clear_worktree_no_push(worktree: &Path) -> Result<()> {
     let _ = quiet_git()
         .current_dir(worktree)
         .args(["config", "--worktree", "--unset", "core.hooksPath"])
-        .status();
+        .git_status();
     for remote in remote_names(worktree)? {
         let key = format!("remote.{remote}.pushurl");
         let _ = quiet_git()
             .current_dir(worktree)
             .args(["config", "--worktree", "--unset-all", &key])
-            .status();
+            .git_status();
     }
     let _ = std::fs::remove_file(worktree.join(".atr").join("hooks").join("pre-push"));
     let _ = std::fs::remove_file(worktree.join(".atr").join("bin").join("gh"));
@@ -1831,7 +1832,7 @@ fn remote_names(worktree: &Path) -> Result<Vec<String>> {
     let remotes = capture_git()
         .current_dir(worktree)
         .args(["remote"])
-        .output()
+        .git_output()
         .context("git remote")?;
     let mut names: Vec<String> = String::from_utf8_lossy(&remotes.stdout)
         .lines()
@@ -1848,7 +1849,7 @@ fn git_ok(worktree: &Path, args: &[&str]) -> Result<()> {
     let st = quiet_git()
         .current_dir(worktree)
         .args(args)
-        .status()
+        .git_status()
         .with_context(|| format!("git {}", args.join(" ")))?;
     if !st.success() {
         bail!("git {} failed in {}", args.join(" "), worktree.display());
@@ -1872,7 +1873,7 @@ pub fn remove_worktree(repo: &Path, dest: &Path, force: bool) -> Result<()> {
         let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         let st = quiet_git()
             .args(&strs)
-            .status()
+            .git_status()
             .context("git worktree remove")?;
         if st.success() {
             return Ok(());
@@ -1882,7 +1883,7 @@ pub fn remove_worktree(repo: &Path, dest: &Path, force: bool) -> Result<()> {
                 .with_context(|| format!("remove worktree {}", dest.display()))?;
             let _ = quiet_git()
                 .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
-                .status();
+                .git_status();
             return Ok(());
         }
         bail!("git worktree remove failed for {} ({st})", dest.display());
@@ -1906,7 +1907,7 @@ pub fn init_sample_repo(path: &Path) -> Result<()> {
         let st = quiet_git()
             .current_dir(path)
             .args(args)
-            .status()
+            .git_status()
             .with_context(|| format!("git {}", args.join(" ")))?;
         if !st.success() {
             bail!("git {} failed: {st}", args.join(" "));

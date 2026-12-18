@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::GitRun;
 
 pub(super) async fn run_claimed(
     shared: Arc<Shared>,
@@ -381,267 +382,225 @@ pub(super) async fn run_claimed_with_proof_timings(
     // A task on a named branch holds the gate alone from its check of the
     // other trees on the branch until its own tree is on it: two tasks on
     // the same branch cannot both pass the check (#302).
-    let tree_gate = if target.is_some() {
-        (None, Some(worktree::tree_gate_exclusive()))
-    } else {
-        (Some(worktree::tree_gate_shared()), None)
-    };
-    let wt = match ws_kind {
-        crate::task::WorkspaceKind::None => {
-            worktree::ensure_none_workspace(&cfg.worktree_root, &key)?
-        }
-        crate::task::WorkspaceKind::Dir => {
-            let path = if repo.as_os_str().is_empty() {
-                anyhow::bail!("dir workspace for {key} has no path");
+    // The tree work below is git and disk, which can take a while: it must
+    // not stall the runtime's other tasks (#556).
+    let prepared = crate::util::blocking_here(
+        || -> anyhow::Result<Option<(std::path::PathBuf, Option<worktree::KeptStart>)>> {
+            let tree_gate = if target.is_some() {
+                (None, Some(worktree::tree_gate_exclusive()))
             } else {
-                repo.clone()
+                (Some(worktree::tree_gate_shared()), None)
             };
-            worktree::ensure_dir_workspace(&path)?
-        }
-        crate::task::WorkspaceKind::Git => {
-            if !worktree::is_git_repo(&repo) && repo.as_os_str().is_empty() {
-                anyhow::bail!("git workspace for {key} has no repo path");
-            }
-            // Compare arms get their own worktree (never a pool slot), and a
-            // promoted compare parent keeps the winner's tree.
-            // Never reuse an answer-only `_none` scratch path as a git tree.
-            let own_tree = task.worktree.as_deref().filter(|w| {
-                !task.compare_decision.is_empty()
-                    && std::path::Path::new(w).exists()
-                    && !worktree::is_none_workspace(std::path::Path::new(w))
-            });
-            if let Some(w) = own_tree {
-                std::path::PathBuf::from(w)
-            } else if task.role == crate::compare::ARM_ROLE {
-                fresh_tree = !worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
-                worktree::ensure_worktree_on(&repo, &cfg.worktree_root, &key, &branch, &start_rev)?
-            } else if cfg.cache.worktree_pool && target.is_none() {
-                // A task on a named branch (#302) never takes a pool slot: the
-                // branch is only ever checked out in that task's own tree.
-                let existing_wt = task.worktree.as_deref().filter(|w| {
-                    !w.is_empty() && !worktree::is_none_workspace(std::path::Path::new(w))
-                });
-                let inflight_keys: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
-                    .keys()
-                    .cloned()
-                    .collect();
-                let Some((slot, dest)) = prepare_pool_slot(
-                    &shared.db,
-                    &cfg.worktree_root,
-                    &repo,
-                    &provider.name,
-                    &key,
-                    existing_wt.map(std::path::Path::new),
-                    cfg.provider_pool_width(provider.max_parallel),
-                    &inflight_keys,
-                )?
-                else {
-                    // The dispatcher checks slots before the claim (#212), so
-                    // this is a slot taken in between, or a shadow task. Same
-                    // short pause before the next look.
-                    tracing::info!(
-                        task = %key,
-                        provider = %provider.name,
-                        "worktree slots full; waiting"
-                    );
-                    crate::util::lock_or_recover(&shared.slot_wait).insert(
-                        key.clone(),
-                        crate::app::SlotWait {
-                            next_check: std::time::Instant::now() + super::dispatch::SLOT_RECHECK,
-                            reason: "worktree slots full".into(),
-                        },
-                    );
-                    let _ = shared.db.set_status(&key, "queued");
-                    return Ok(());
-                };
-                // Same task/session (stall retry, resume, fork, follow-up):
-                // reuse the tree as-is, including detached HEAD. Reset only
-                // when this slot is going to a different task.
-                let keep = worktree::keep_pool_worktree_on(&dest, &branch, existing_wt);
-                // The task comes back to its own slot and gc removed the
-                // idle tree meanwhile: continue on the task's branch.
-                let own_slot_gone = !keep
-                    && !dest.exists()
-                    && existing_wt
-                        .is_some_and(|w| crate::config::paths_eq(std::path::Path::new(w), &dest));
-                let resume = own_slot_gone
-                    .then(|| {
-                        resume_branch(
-                            &shared.db,
-                            &repo,
-                            &branch_prefix,
-                            &key,
-                            &start_rev,
-                            &base_branch,
-                        )
-                    })
-                    .flatten();
-                fresh_tree = !keep && resume.is_none();
-                worktree::acquire_pool_worktree_on(
-                    &repo,
-                    &cfg.worktree_root,
-                    &provider.name,
-                    slot,
-                    &key,
-                    &branch,
-                    resume.as_deref().unwrap_or(&start_rev),
-                    !keep,
-                    false,
-                )?
-            } else {
-                let exists = worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
-                // gc removes the tree of a finished task (#282). The branch
-                // stays, and a follow-up continues there. A task on a named
-                // branch starts again at that branch's tip on origin.
-                let resume = (!exists && target.is_none())
-                    .then(|| {
-                        resume_branch(
-                            &shared.db,
-                            &repo,
-                            &branch_prefix,
-                            &key,
-                            &start_rev,
-                            &base_branch,
-                        )
-                    })
-                    .flatten();
-                fresh_tree = !exists && resume.is_none();
-                if target.is_some() {
-                    let own = worktree::task_tree_path(&repo, &cfg.worktree_root, &key);
-                    claim_named_branch(&shared.db, &cfg, &repo, &key, &branch, &own)?;
+            let wt = match ws_kind {
+                crate::task::WorkspaceKind::None => {
+                    worktree::ensure_none_workspace(&cfg.worktree_root, &key)?
                 }
-                worktree::ensure_worktree_on(
-                    &repo,
-                    &cfg.worktree_root,
-                    &key,
-                    &branch,
-                    resume.as_deref().unwrap_or(&start_rev),
-                )?
-            }
-        }
-    };
-    if let Some(t) = target.as_ref() {
-        // On record before the gate opens: the next task's check of the
-        // branch must see this tree as a running task's, not an idle one.
-        shared.db.set_worktree(&key, &wt.display().to_string())?;
-        worktree::record_task_branch(&wt, &key, &t.branch)?;
-        // A kept tree may have been detached by another task on the branch,
-        // or be behind what was pushed since: back on the branch at the tip.
-        if let Some(tip) = branch_tip.as_deref() {
-            if !fresh_tree && worktree::align_named_branch(&wt, &t.branch, tip)? {
-                tracing::info!(task = %key, branch = %t.branch, head = %tip, "kept tree moved to the tip of its branch on origin");
-            }
-            // Every run starts at the tip it fetched: what earlier turns
-            // pushed is on origin and not this run's work (no-op, delivery,
-            // protect_tests). Without the note they would count, so a
-            // failure here fails the run.
-            worktree::record_proof_start(&repo, &key, tip)
-                .map_err(|e| e.context("record the start commit of the named branch"))?;
-        }
-    }
-    // A review lane (#356) got its kept tree back for a follow-up after a
-    // new push: it reviews the new pull request head, not the old one.
-    if let Some(head) = pr_head.as_deref() {
-        if !fresh_tree
-            && crate::slots::is_review_lane(&task)
-            && worktree::resolve_commit(&wt, "HEAD").as_deref() != Some(head)
-        {
-            worktree::reset_read_only_tree(&wt, head)
-                .map_err(|e| e.context("reset the review tree to the pull request head"))?;
-            fresh_tree = true;
-            tracing::info!(task = %key, head = %head, "review lane: kept tree reset to the new pull request head");
-        }
-    }
-    // A proof lane on a kept tree (its pool slot or own tree from an earlier
-    // turn) is checked against the pull request head before it runs. A tree
-    // that holds none of the pull request started at the base branch, e.g.
-    // in a planning turn that was not a proof lane (#480): it is reset to
-    // the head like a fresh tree, not tested as it is.
-    let mut kept_start = None;
-    if let (Some(head), None, false) = (pr_head.as_deref(), branch_tip.as_deref(), fresh_tree) {
-        match worktree::proof_start_on_kept_tree(&repo, &wt, &key, head, &base_branch) {
-            worktree::KeptStart::OffPr(why) => {
-                tracing::warn!(task = %key, head = %head, "proof lane: kept tree is not on the pull request, resetting it to the head: {why}");
-                let saved =
-                    worktree::reset_kept_tree(&repo, &wt, &key, &branch, head, &base_branch)
-                        .map_err(|e| e.context("reset the kept tree to the pull request head"))?;
-                if let Some(r) = saved {
-                    tracing::warn!(task = %key, leftover_ref = %r, "saved the kept tree's commits before the reset (git log {r})");
-                }
-                fresh_tree = true;
-            }
-            other => kept_start = Some(other),
-        }
-    }
-    drop(tree_gate);
-    if ws_kind == crate::task::WorkspaceKind::Git {
-        if fresh_tree {
-            // `protect_tests` compares with the commit the tree started at.
-            // For a pull request head that is not the base branch, so it is
-            // written down; a tree reset to anything else drops the old note.
-            // A task on a named branch starts at that branch's tip: the
-            // same note, so verify and the no-op check see only its commits.
-            // The named branch wins: its tip is where the tree was made.
-            match branch_tip.as_deref().or(pr_head.as_deref()) {
-                Some(head) => {
-                    if let Err(e) = worktree::record_proof_start(&repo, &key, head) {
-                        tracing::warn!(task = %key, "could not record the start commit: {e:#}");
-                    }
-                    if branch_tip.is_some() {
-                        tracing::info!(task = %key, branch = %branch, head = %head, "task starts at the tip of its branch on origin");
+                crate::task::WorkspaceKind::Dir => {
+                    let path = if repo.as_os_str().is_empty() {
+                        anyhow::bail!("dir workspace for {key} has no path");
                     } else {
-                        tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
+                        repo.clone()
+                    };
+                    worktree::ensure_dir_workspace(&path)?
+                }
+                crate::task::WorkspaceKind::Git => {
+                    if !worktree::is_git_repo(&repo) && repo.as_os_str().is_empty() {
+                        anyhow::bail!("git workspace for {key} has no repo path");
+                    }
+                    // Compare arms get their own worktree (never a pool slot), and a
+                    // promoted compare parent keeps the winner's tree.
+                    // Never reuse an answer-only `_none` scratch path as a git tree.
+                    let own_tree = task.worktree.as_deref().filter(|w| {
+                        !task.compare_decision.is_empty()
+                            && std::path::Path::new(w).exists()
+                            && !worktree::is_none_workspace(std::path::Path::new(w))
+                    });
+                    if let Some(w) = own_tree {
+                        std::path::PathBuf::from(w)
+                    } else if task.role == crate::compare::ARM_ROLE {
+                        fresh_tree = !worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
+                        worktree::ensure_worktree_on(
+                            &repo,
+                            &cfg.worktree_root,
+                            &key,
+                            &branch,
+                            &start_rev,
+                        )?
+                    } else if cfg.cache.worktree_pool && target.is_none() {
+                        // A task on a named branch (#302) never takes a pool slot: the
+                        // branch is only ever checked out in that task's own tree.
+                        let existing_wt = task.worktree.as_deref().filter(|w| {
+                            !w.is_empty() && !worktree::is_none_workspace(std::path::Path::new(w))
+                        });
+                        let inflight_keys: Vec<String> =
+                            crate::util::lock_or_recover(&shared.inflight)
+                                .keys()
+                                .cloned()
+                                .collect();
+                        let Some((slot, dest)) = prepare_pool_slot(
+                            &shared.db,
+                            &cfg.worktree_root,
+                            &repo,
+                            &provider.name,
+                            &key,
+                            existing_wt.map(std::path::Path::new),
+                            cfg.provider_pool_width(provider.max_parallel),
+                            &inflight_keys,
+                        )?
+                        else {
+                            // The dispatcher checks slots before the claim (#212), so
+                            // this is a slot taken in between, or a shadow task. Same
+                            // short pause before the next look.
+                            tracing::info!(
+                                task = %key,
+                                provider = %provider.name,
+                                "worktree slots full; waiting"
+                            );
+                            crate::util::lock_or_recover(&shared.slot_wait).insert(
+                                key.clone(),
+                                crate::app::SlotWait {
+                                    next_check: std::time::Instant::now()
+                                        + super::dispatch::SLOT_RECHECK,
+                                    reason: "worktree slots full".into(),
+                                },
+                            );
+                            let _ = shared.db.set_status(&key, "queued");
+                            return Ok(None);
+                        };
+                        // Same task/session (stall retry, resume, fork, follow-up):
+                        // reuse the tree as-is, including detached HEAD. Reset only
+                        // when this slot is going to a different task.
+                        let keep = worktree::keep_pool_worktree_on(&dest, &branch, existing_wt);
+                        // The task comes back to its own slot and gc removed the
+                        // idle tree meanwhile: continue on the task's branch.
+                        let own_slot_gone = !keep
+                            && !dest.exists()
+                            && existing_wt.is_some_and(|w| {
+                                crate::config::paths_eq(std::path::Path::new(w), &dest)
+                            });
+                        let resume = own_slot_gone
+                            .then(|| {
+                                resume_branch(
+                                    &shared.db,
+                                    &repo,
+                                    &branch_prefix,
+                                    &key,
+                                    &start_rev,
+                                    &base_branch,
+                                )
+                            })
+                            .flatten();
+                        fresh_tree = !keep && resume.is_none();
+                        worktree::acquire_pool_worktree_on(
+                            &repo,
+                            &cfg.worktree_root,
+                            &provider.name,
+                            slot,
+                            &key,
+                            &branch,
+                            resume.as_deref().unwrap_or(&start_rev),
+                            !keep,
+                            false,
+                        )?
+                    } else {
+                        let exists = worktree::task_tree_exists(&repo, &cfg.worktree_root, &key);
+                        // gc removes the tree of a finished task (#282). The branch
+                        // stays, and a follow-up continues there. A task on a named
+                        // branch starts again at that branch's tip on origin.
+                        let resume = (!exists && target.is_none())
+                            .then(|| {
+                                resume_branch(
+                                    &shared.db,
+                                    &repo,
+                                    &branch_prefix,
+                                    &key,
+                                    &start_rev,
+                                    &base_branch,
+                                )
+                            })
+                            .flatten();
+                        fresh_tree = !exists && resume.is_none();
+                        if target.is_some() {
+                            let own = worktree::task_tree_path(&repo, &cfg.worktree_root, &key);
+                            claim_named_branch(&shared.db, &cfg, &repo, &key, &branch, &own)?;
+                        }
+                        worktree::ensure_worktree_on(
+                            &repo,
+                            &cfg.worktree_root,
+                            &key,
+                            &branch,
+                            resume.as_deref().unwrap_or(&start_rev),
+                        )?
                     }
                 }
-                None => worktree::clear_proof_start(&repo, &key),
-            }
-        } else {
-            // A kept tree (the task's pool slot or its own tree from an
-            // earlier turn) is not reset, but it needs the note as much as a
-            // fresh one: without it `protect_tests` diffs against the base
-            // branch and blames the pull request's own test edits (#404).
-            // A named branch wrote its note above.
-            if let (Some(head), Some(start)) = (pr_head.as_deref(), kept_start) {
-                match start {
-                    worktree::KeptStart::Noted(_) => {}
-                    worktree::KeptStart::Recorded { sha, at_head: true } => {
-                        tracing::info!(task = %key, head = %sha, "proof lane starts at the pull request head (kept tree)");
+            };
+            if let Some(t) = target.as_ref() {
+                // On record before the gate opens: the next task's check of the
+                // branch must see this tree as a running task's, not an idle one.
+                shared.db.set_worktree(&key, &wt.display().to_string())?;
+                worktree::record_task_branch(&wt, &key, &t.branch)?;
+                // A kept tree may have been detached by another task on the branch,
+                // or be behind what was pushed since: back on the branch at the tip.
+                if let Some(tip) = branch_tip.as_deref() {
+                    if !fresh_tree && worktree::align_named_branch(&wt, &t.branch, tip)? {
+                        tracing::info!(task = %key, branch = %t.branch, head = %tip, "kept tree moved to the tip of its branch on origin");
                     }
-                    worktree::KeptStart::Recorded {
-                        sha,
-                        at_head: false,
-                    } => {
-                        tracing::info!(task = %key, start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
-                    }
-                    // Reset to the head above.
-                    worktree::KeptStart::OffPr(_) => {}
-                    // The tree holds the pull request; only the note failed.
-                    // It is not reset: that could drop its commits.
-                    worktree::KeptStart::Base(why) => {
-                        tracing::warn!(task = %key, head = %head, "proof lane: kept tree has no start commit, protect_tests compares with the base branch: {why}");
-                    }
+                    // Every run starts at the tip it fetched: what earlier turns
+                    // pushed is on origin and not this run's work (no-op, delivery,
+                    // protect_tests). Without the note they would count, so a
+                    // failure here fails the run.
+                    worktree::record_proof_start(&repo, &key, tip)
+                        .map_err(|e| e.context("record the start commit of the named branch"))?;
                 }
             }
-            if worktree::refresh_stale_index(&wt) {
-                tracing::info!(
-                task = %key,
-                worktree = %wt.display(),
-                "index only held stale blobs of files equal to HEAD; refreshed it"
-                );
+            // A review lane (#356) got its kept tree back for a follow-up after a
+            // new push: it reviews the new pull request head, not the old one.
+            if let Some(head) = pr_head.as_deref() {
+                if !fresh_tree
+                    && crate::slots::is_review_lane(&task)
+                    && worktree::resolve_commit(&wt, "HEAD").as_deref() != Some(head)
+                {
+                    worktree::reset_read_only_tree(&wt, head)
+                        .map_err(|e| e.context("reset the review tree to the pull request head"))?;
+                    fresh_tree = true;
+                    tracing::info!(task = %key, head = %head, "review lane: kept tree reset to the new pull request head");
+                }
             }
-        }
-    }
-    let check_only_baseline = if task.check_only
-        && ws_kind == crate::task::WorkspaceKind::Git
-        && crate::worktree::is_git_repo(&wt)
-    {
-        let check_start_rev = worktree::baseline_rev(&wt, &key, &start_rev);
-        Some(crate::output::CheckOnlyBaseline::capture(
-            &wt,
-            &check_start_rev,
-        ))
-    } else {
-        None
+            // A proof lane on a kept tree (its pool slot or own tree from an earlier
+            // turn) is checked against the pull request head before it runs. A tree
+            // that holds none of the pull request started at the base branch, e.g.
+            // in a planning turn that was not a proof lane (#480): it is reset to
+            // the head like a fresh tree, not tested as it is.
+            let mut kept_start = None;
+            if let (Some(head), None, false) =
+                (pr_head.as_deref(), branch_tip.as_deref(), fresh_tree)
+            {
+                match worktree::proof_start_on_kept_tree(&repo, &wt, &key, head, &base_branch) {
+                    worktree::KeptStart::OffPr(why) => {
+                        tracing::warn!(task = %key, head = %head, "proof lane: kept tree is not on the pull request, resetting it to the head: {why}");
+                        let saved = worktree::reset_kept_tree(
+                            &repo,
+                            &wt,
+                            &key,
+                            &branch,
+                            head,
+                            &base_branch,
+                        )
+                        .map_err(|e| e.context("reset the kept tree to the pull request head"))?;
+                        if let Some(r) = saved {
+                            tracing::warn!(task = %key, leftover_ref = %r, "saved the kept tree's commits before the reset (git log {r})");
+                        }
+                        fresh_tree = true;
+                    }
+                    other => kept_start = Some(other),
+                }
+            }
+            drop(tree_gate);
+            Ok(Some((wt, kept_start)))
+        },
+    )?;
+    let Some((wt, kept_start)) = prepared else {
+        return Ok(());
     };
     // Compare arms are hardened like shadow runs (no push, gh wrapper), but
     // in their own worktree config: they share the user's repo. A hub review
@@ -651,11 +610,83 @@ pub(super) async fn run_claimed_with_proof_timings(
     // Shadow runs and compare arms are compared afterwards; a review lane is
     // not, so it leaves no `shadow_results` row.
     let records_shadow = task.shadow || task.role == crate::compare::ARM_ROLE;
-    if task.shadow {
-        worktree::ensure_shadow_no_push(&wt)?;
-    } else if hardened {
-        worktree::ensure_worktree_no_push(&wt)?;
-    }
+    let check_only_baseline = crate::util::blocking_here(|| -> anyhow::Result<_> {
+        if ws_kind == crate::task::WorkspaceKind::Git {
+            if fresh_tree {
+                // `protect_tests` compares with the commit the tree started at.
+                // For a pull request head that is not the base branch, so it is
+                // written down; a tree reset to anything else drops the old note.
+                // A task on a named branch starts at that branch's tip: the
+                // same note, so verify and the no-op check see only its commits.
+                // The named branch wins: its tip is where the tree was made.
+                match branch_tip.as_deref().or(pr_head.as_deref()) {
+                    Some(head) => {
+                        if let Err(e) = worktree::record_proof_start(&repo, &key, head) {
+                            tracing::warn!(task = %key, "could not record the start commit: {e:#}");
+                        }
+                        if branch_tip.is_some() {
+                            tracing::info!(task = %key, branch = %branch, head = %head, "task starts at the tip of its branch on origin");
+                        } else {
+                            tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
+                        }
+                    }
+                    None => worktree::clear_proof_start(&repo, &key),
+                }
+            } else {
+                // A kept tree (the task's pool slot or its own tree from an
+                // earlier turn) is not reset, but it needs the note as much as a
+                // fresh one: without it `protect_tests` diffs against the base
+                // branch and blames the pull request's own test edits (#404).
+                // A named branch wrote its note above.
+                if let (Some(head), Some(start)) = (pr_head.as_deref(), kept_start) {
+                    match start {
+                        worktree::KeptStart::Noted(_) => {}
+                        worktree::KeptStart::Recorded { sha, at_head: true } => {
+                            tracing::info!(task = %key, head = %sha, "proof lane starts at the pull request head (kept tree)");
+                        }
+                        worktree::KeptStart::Recorded {
+                            sha,
+                            at_head: false,
+                        } => {
+                            tracing::info!(task = %key, start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
+                        }
+                        // Reset to the head above.
+                        worktree::KeptStart::OffPr(_) => {}
+                        // The tree holds the pull request; only the note failed.
+                        // It is not reset: that could drop its commits.
+                        worktree::KeptStart::Base(why) => {
+                            tracing::warn!(task = %key, head = %head, "proof lane: kept tree has no start commit, protect_tests compares with the base branch: {why}");
+                        }
+                    }
+                }
+                if worktree::refresh_stale_index(&wt) {
+                    tracing::info!(
+                    task = %key,
+                    worktree = %wt.display(),
+                    "index only held stale blobs of files equal to HEAD; refreshed it"
+                    );
+                }
+            }
+        }
+        if task.shadow {
+            worktree::ensure_shadow_no_push(&wt)?;
+        } else if hardened {
+            worktree::ensure_worktree_no_push(&wt)?;
+        }
+        let baseline = if task.check_only
+            && ws_kind == crate::task::WorkspaceKind::Git
+            && crate::worktree::is_git_repo(&wt)
+        {
+            let check_start_rev = worktree::baseline_rev(&wt, &key, &start_rev);
+            Some(crate::output::CheckOnlyBaseline::capture(
+                &wt,
+                &check_start_rev,
+            ))
+        } else {
+            None
+        };
+        Ok(baseline)
+    })?;
     shared.db.set_worktree(&key, &wt.display().to_string())?;
     if spawn_workspace_changed(task.worktree.as_deref(), &wt) {
         let _ = shared
@@ -2543,7 +2574,7 @@ pub(super) fn git_diff(wt: &std::path::Path) -> String {
     let out = crate::util::git_capture()
         .args(["diff", "HEAD"])
         .current_dir(wt)
-        .output();
+        .git_output();
     match out {
         Ok(o) => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();

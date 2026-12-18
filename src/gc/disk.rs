@@ -4,6 +4,7 @@
 use super::pool;
 use crate::config::Config;
 use crate::db::Db;
+use crate::util::GitRun;
 use crate::worktree;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -197,7 +198,7 @@ pub fn leftover_refs(common: &Path) -> u64 {
     crate::util::git_capture()
         .args(["for-each-ref", "--format=%(refname)", "refs/atr/leftover"])
         .current_dir(common)
-        .output()
+        .git_output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {

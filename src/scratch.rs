@@ -26,6 +26,7 @@
 //! issue about `slugify` came back with `README.md` rewritten. Reverted paths
 //! go to `.atr/reverted-tracked.txt` and the PR body.
 
+use crate::util::GitRun;
 use std::path::Path;
 
 /// Where atr records what it dropped for the current task (inside `.atr/`,
@@ -186,7 +187,7 @@ pub fn untracked_files(wt: &Path) -> Vec<String> {
     let out = crate::util::git_capture()
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .current_dir(wt)
-        .output();
+        .git_output();
     match out {
         Ok(o) if o.status.success() => o
             .stdout
@@ -313,7 +314,7 @@ pub fn changed_tracked(wt: &Path) -> Vec<(char, String)> {
     let out = crate::util::git_capture()
         .args(["diff", "--name-status", "--no-renames", "-z", "HEAD", "--"])
         .current_dir(wt)
-        .output();
+        .git_output();
     let Ok(o) = out else { return Vec::new() };
     if !o.status.success() {
         return Vec::new();
@@ -360,7 +361,7 @@ pub fn revert_unrequested(wt: &Path, task: &str) -> Vec<String> {
         let ok = crate::util::git_capture()
             .args(["checkout", "HEAD", "--", rel])
             .current_dir(wt)
-            .output()
+            .git_output()
             .map(|o| o.status.success())
             .unwrap_or(false);
         if !ok {

@@ -1,6 +1,7 @@
 use crate::app::Shared;
 use crate::config::Config;
 use crate::db::Db;
+use crate::util::GitRun;
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
 use std::collections::HashSet;
@@ -577,7 +578,7 @@ fn is_dirty(worktree: &Path) -> bool {
     let out = std::process::Command::new("git")
         .current_dir(worktree)
         .args(["status", "--porcelain"])
-        .output();
+        .git_output();
     match out {
         Ok(o) if o.status.success() => !String::from_utf8_lossy(&o.stdout).trim().is_empty(),
         _ => true,

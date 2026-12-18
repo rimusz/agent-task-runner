@@ -13,6 +13,7 @@ use super::{under_root, GcReport};
 use crate::app::Shared;
 use crate::config::{Config, TaskEndGc};
 use crate::db::{Db, Task};
+use crate::util::GitRun;
 use crate::worktree;
 use jiff::{SignedDuration, Timestamp};
 use std::path::{Path, PathBuf};
@@ -228,7 +229,7 @@ fn save_then_remove(dest: &Path, key: &str) -> anyhow::Result<String> {
     let contains = crate::util::git_command()
         .args(["merge-base", "--is-ancestor", &head, &tip])
         .current_dir(&common)
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success());
     if !contains {
         anyhow::bail!("{saved} does not contain HEAD of {}", dest.display());

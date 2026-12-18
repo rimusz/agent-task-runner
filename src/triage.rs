@@ -8,6 +8,7 @@
 //! sanitized comment through `gh` with argv/stdin (never a shell string).
 
 use crate::config::Config;
+use crate::util::GitRun;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -770,7 +771,7 @@ pub fn build_prompt(
     let log = crate::util::git_capture()
         .args(["log", "--oneline", "-n", "40", &base])
         .current_dir(&entry.path)
-        .output()
+        .git_output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
