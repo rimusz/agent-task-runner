@@ -8,6 +8,8 @@ updates:
     open-pull-requests-limit: 5
     groups:
       rust-minor-patch:
+        patterns:
+          - "*"
         update-types:
           - minor
           - patch
