@@ -486,7 +486,7 @@ function hero(o, lost, vers) {
   return mark(lv) + "<div>" +
     '<p class="headline">' + esc(lost ? "Down" : o.headline) + "</p>" +
     '<p class="summary">' + esc(lost || o.summary) + "</p>" +
-    (probs.length ? "<ul>" + probs.map(p => "<li>" + mark(p.level) + problemText(p) + "</li>").join("") + "</ul>" : "") +
+    (probs.length ? "<ul>" + probs.map((p, i) => "<li>" + mark(p.level) + problemText(p, i) + "</li>").join("") + "</ul>" : "") +
     (lost ? "" : versionsLine(vers)) +
     "</div>";
 }
@@ -757,9 +757,11 @@ function machine(w, i) {
 
 // A problem line that has rows behind it (#365) is a button that opens the
 // Work tab holding them (`tab`); the rows there carry a "stuck" badge.
-function problemText(p) {
+function problemText(p, i) {
   if (!p.tab || !TABS.some(x => x[0] === p.tab)) return "<span>" + esc(p.text) + "</span>";
-  return '<button type="button" class="goto" data-goto="' + esc(p.tab) + '" title="Show these tasks">' + esc(p.text) + "</button>";
+  // Several lines can share a tab (every stuck line is "failed"). The index
+  // is stable for a given headline, so a refresh puts focus back on this button.
+  return '<button type="button" class="goto" id="goto-' + i + '" data-goto="' + esc(p.tab) + '" title="Show these tasks">' + esc(p.text) + "</button>";
 }
 
 // Work tabs. The tab and the filters are kept between refreshes; Done and
@@ -1336,16 +1338,23 @@ $("tasks").addEventListener("keydown", e => {
   e.preventDefault();
   toggleSort(th.dataset.sort);
 });
-$("tasks").addEventListener("input", e => {
-  if (!e.target || e.target.id !== "q") return;
-  work.q = e.target.value;
-  const at = e.target.selectionStart;
+function applySearch(input) {
+  work.q = input.value;
+  const at = input.selectionStart;
   paintWork();
   toTop();
   const q = $("q");
   if (!q) return;
   q.focus({preventScroll: true});
   if (at != null && q.setSelectionRange) q.setSelectionRange(at, at);
+}
+$("tasks").addEventListener("input", e => {
+  if (!e.target || e.target.id !== "q" || e.isComposing) return;
+  applySearch(e.target);
+});
+$("tasks").addEventListener("compositionend", e => {
+  if (!e.target || e.target.id !== "q") return;
+  applySearch(e.target);
 });
 // Another tab or filter starts at the top of its list; a refresh keeps the
 // place (setHtml restores the box's scroll).

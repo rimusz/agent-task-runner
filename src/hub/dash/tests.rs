@@ -3140,9 +3140,15 @@ fn the_page_announces_outages_pauses_and_keeps_focus() {
         x["title"] = json!(title);
         x
     };
-    let raw = vec![t(1, 7200, "two hours"), t(2, 720, "twelve minutes")];
-    let mut st = status(raw.clone());
-    st["groups"] = json!({"failing": [], "running": raw, "waiting": [], "done": []});
+    let mut rows = vec![t(1, 7200, "two hours"), t(2, 720, "twelve minutes")];
+    rows.push(task("app-repo-9", 9, "failed", "2026-12-03T10:50:00Z"));
+    rows.push(task(
+        "app-repo-8",
+        8,
+        "needs_attention",
+        "2026-12-03T10:50:00Z",
+    ));
+    let st = status(rows);
     let v = Fix::new(
         r#"
 [[worker]]
@@ -3189,6 +3195,22 @@ setTimeout(async () => {
   await new Promise(r => setTimeout(r, 200));
   out.pausedPaints = paints - before;
   out.timerAfter = timer === null;
+  // Two stuck lines share data-goto="failed". Focus stays on the later button.
+  await tick();
+  const gotos = () => [...document.querySelectorAll("button.goto")];
+  out.gotoIds = gotos().map(b => b.id);
+  const second = gotos()[1];
+  second.focus();
+  paint(last);
+  out.headlineFocus = document.activeElement === document.getElementById(second.id) && second.id !== gotos()[0].id;
+  // An IME composition does not rebuild the list until it ends.
+  const q = document.getElementById("q");
+  const beforeRows = document.querySelectorAll("#tasks tbody tr").length;
+  q.value = "zzzz-no-such-task";
+  q.dispatchEvent(new InputEvent("input", {bubbles: true, isComposing: true}));
+  out.composingKept = document.querySelectorAll("#tasks tbody tr").length === beforeRows;
+  q.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true}));
+  out.composedFiltered = document.querySelectorAll("#tasks tbody tr").length === 0;
   report(out);
 }, 1500);
 "##;
@@ -3207,6 +3229,17 @@ setTimeout(async () => {
         "the queued refresh ran while paused: {r}"
     );
     assert_eq!(r["timerAfter"], true, "{r}");
+    let ids = r["gotoIds"].as_array().expect("goto ids");
+    assert!(ids.len() >= 2, "{r}");
+    assert_ne!(ids[0], ids[1], "{r}");
+    assert!(
+        ids.iter()
+            .all(|id| id.as_str().is_some_and(|s| s.starts_with("goto-"))),
+        "{r}"
+    );
+    assert_eq!(r["headlineFocus"], true, "{r}");
+    assert_eq!(r["composingKept"], true, "{r}");
+    assert_eq!(r["composedFiltered"], true, "{r}");
 }
 
 /// #403: the Work box keeps one height whatever the tab holds: 200 failed
