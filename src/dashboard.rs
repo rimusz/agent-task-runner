@@ -202,7 +202,7 @@ pub async fn json(shared: std::sync::Arc<Shared>, query: Option<&str>, local: bo
     if !allowed {
         return (StatusCode::NOT_FOUND, Json(json!({"ok": false}))).into_response();
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let _ = crate::plan_usage::refresh(&cfg.providers, &shared.db).await;
     let period = crate::usage::period_from_query(query);
     let repo = crate::usage::repo_from_query(query);
@@ -230,9 +230,9 @@ pub fn snapshot_period(
     period: &crate::usage::Period,
     repo: Option<&str>,
 ) -> Value {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
-    let inflight = shared.inflight.lock().unwrap().clone();
+    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
     let tasks = shared.db.list_tasks().unwrap_or_default();
     let runs = shared.db.list_runs(None).unwrap_or_default();
     let secrets = collect_secrets_with_path(&cfg, Some(&shared.config_path));

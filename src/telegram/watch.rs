@@ -14,6 +14,7 @@
 use super::*;
 use crate::db::Task;
 use crate::notify::Event;
+use crate::util::ResultLogExt;
 
 /// Message source of a watch turn in the assistant chat.
 pub const WATCH_SOURCE: &str = "watch";
@@ -351,9 +352,10 @@ fn recently_told(shared: &Shared, key: &str) -> bool {
 }
 
 fn mark_told(shared: &Shared, key: &str) {
-    let _ = shared
+    shared
         .db
-        .meta_set(&format!("watch.last.{key}"), &crate::db::now_rfc3339());
+        .meta_set(&format!("watch.last.{key}"), &crate::db::now_rfc3339())
+        .or_log("db.meta_set");
 }
 
 /// An atr task event. Called from the scheduler's notify path; when this
@@ -429,7 +431,10 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
             &format!("{}|{}", task.key, kind.tag()),
         );
         // Recorded only once it is sent: a held one is not "told" yet.
-        let _ = shared.db.meta_set(&ready_key(url), sha);
+        shared
+            .db
+            .meta_set(&ready_key(url), sha)
+            .or_log("db.meta_set");
         return Outcome::Posted;
     }
 
@@ -453,7 +458,10 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
         // task's in-flight slot (a retry is refused then): the retry waits
         // for the next tick, once the slot is free.
         if in_flight(shared, &task.key) {
-            let _ = shared.db.meta_set(&retry_pending_key(&task.key), "1");
+            shared
+                .db
+                .meta_set(&retry_pending_key(&task.key), "1")
+                .or_log("db.meta_set");
             return Outcome::RetryPending;
         }
         if auto_retry(shared, cfg, &target, task, &output) {
@@ -493,7 +501,10 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
         if on && quiet_now(cfg) {
             continue;
         }
-        let _ = shared.db.meta_set(&retry_pending_key(&t.key), "");
+        shared
+            .db
+            .meta_set(&retry_pending_key(&t.key), "")
+            .or_log("db.meta_set");
         if t.status != "failed" {
             continue;
         }
@@ -579,7 +590,10 @@ fn release_held_to_atr(shared: &Shared, cfg: &Config) {
         let Some(json) = meta(shared, &held_key(&t.key)) else {
             continue;
         };
-        let _ = shared.db.meta_set(&held_key(&t.key), "");
+        shared
+            .db
+            .meta_set(&held_key(&t.key), "")
+            .or_log("db.meta_set");
         let Ok(kind) = serde_json::from_str::<Kind>(&json) else {
             continue;
         };
@@ -616,9 +630,10 @@ fn auto_retry(shared: &Shared, cfg: &Config, target: &Target, task: &Task, outpu
     if shared.retry(&task.key).is_err() {
         return false;
     }
-    let _ = shared
+    shared
         .db
-        .meta_set(&format!("watch.autoretry.{}", task.key), "1");
+        .meta_set(&format!("watch.autoretry.{}", task.key), "1")
+        .or_log("db.meta_set");
     post(
         shared,
         cfg,
@@ -656,7 +671,10 @@ fn take_turn(shared: &Shared, cfg: &Config) -> bool {
     if used >= cfg.telegram.watch.max_turns_per_day {
         return false;
     }
-    let _ = shared.db.meta_set(&key, &(used + 1).to_string());
+    shared
+        .db
+        .meta_set(&key, &(used + 1).to_string())
+        .or_log("db.meta_set");
     true
 }
 
@@ -890,7 +908,7 @@ fn sent_for_test(_target: &Target, _o: &Outgoing) {
 
 /// The cheap tick: stuck tasks, held incidents after quiet hours, ready PRs.
 pub fn on_tick(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     drain_pending_retries(shared, &cfg);
     if !enabled(shared, &cfg) {
         release_held_to_atr(shared, &cfg);
@@ -904,7 +922,10 @@ pub fn on_tick(shared: &Shared) {
         let Some(json) = meta(shared, &held_key(&t.key)) else {
             continue;
         };
-        let _ = shared.db.meta_set(&held_key(&t.key), "");
+        shared
+            .db
+            .meta_set(&held_key(&t.key), "")
+            .or_log("db.meta_set");
         let Ok(kind) = serde_json::from_str::<Kind>(&json) else {
             continue;
         };
@@ -921,7 +942,10 @@ pub fn on_tick(shared: &Shared) {
             Kind::ReadyToMerge { .. } => !matches!(t.status.as_str(), "cancelled" | "done"),
         };
         if still {
-            let _ = shared.db.meta_set(&format!("watch.last.{}", t.key), "");
+            shared
+                .db
+                .meta_set(&format!("watch.last.{}", t.key), "")
+                .or_log("db.meta_set");
             incident(shared, &cfg, &t, kind);
         }
     }
@@ -950,7 +974,7 @@ pub fn on_tick(shared: &Shared) {
             // limit is checked again on a later tick.
             let out = incident(shared, &cfg, &t, Kind::Stuck(age as u64));
             if !matches!(out, Outcome::Quiet(_)) {
-                let _ = shared.db.meta_set(&once, "1");
+                shared.db.meta_set(&once, "1").or_log("db.meta_set");
             }
         }
     }
@@ -1101,7 +1125,7 @@ pub fn ready_from_json(v: &Value, review_context: &str) -> Option<Ready> {
 
 /// `/watch`, `/watch on`, `/watch off`.
 pub(super) fn handle_watch(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let reply = |text: String| Outgoing {
         chat_id: chat,
         text,
@@ -1123,10 +1147,16 @@ pub(super) fn handle_watch(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
                     "watch is off in the config; set [telegram.watch] enabled = true".into(),
                 );
             }
-            let _ = shared.db.meta_set(META_ON, if on { "on" } else { "off" });
+            shared
+                .db
+                .meta_set(META_ON, if on { "on" } else { "off" })
+                .or_log("db.meta_set");
             if on {
                 let here = Target::here(chat);
-                let _ = shared.db.meta_set(META_TARGET, &here.encode());
+                shared
+                    .db
+                    .meta_set(META_TARGET, &here.encode())
+                    .or_log("db.meta_set");
             }
             reply(status_text(shared, &cfg))
         }

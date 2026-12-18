@@ -110,7 +110,7 @@ fn proof_line(line: &str) -> Option<(String, Option<u32>, Option<u32>)> {
 /// commit (a pull request head). Other tasks, and an answer that names no
 /// verdict, record nothing.
 pub fn note_proof(shared: &Shared, task: &Task, text: &str) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !crate::slots::is_proof_lane(&cfg, task) {
         return;
     }

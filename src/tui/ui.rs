@@ -16,6 +16,7 @@ use super::{
 use crate::app::Shared;
 use crate::scheduler;
 use crate::tz::DisplayTz;
+use crate::util::ResultLogExt;
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -302,7 +303,7 @@ async fn event_loop(
         owner_ticks += 1;
         if owner_ticks >= 50 {
             owner_ticks = 0;
-            let _ = shared.db.touch_owner();
+            shared.db.touch_owner().or_log("db.touch_owner");
         }
         sync_model_picker(app, shared, key, ws);
         chrome.poll(shared, key, ws).await;
@@ -1044,7 +1045,9 @@ fn draw(f: &mut Frame, app: &App, shared: &Shared, key: &str, chrome: &ChromeSna
 
     let width = chunks[1].width.max(1);
     let height = chunks[1].height.max(1);
-    let tz = shared.config.read().unwrap().display_timezone.clone();
+    let tz = crate::util::read_or_recover(&shared.config)
+        .display_timezone
+        .clone();
     let body = transcript_lines(app, width, &tz);
     let scroll = scroll_pair_for_len(app, height, body.len());
     // Lines are already wrapped to `width`; wrap stays on as a safety net.

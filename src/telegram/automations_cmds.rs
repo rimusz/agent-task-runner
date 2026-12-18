@@ -42,7 +42,7 @@ impl Scope<'_> {
 
 /// A typed command (`name` from the command table, without the slash).
 pub(super) fn handle(shared: &Shared, chat: i64, name: &str, rest: &str) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !automations::enabled(&cfg) {
         return reply(chat, AUTOMATIONS_OFF);
     }
@@ -70,7 +70,7 @@ pub(super) fn handle_for_session(
     session_key: &str,
     cmd: &str,
 ) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !automations::enabled(&cfg) {
         return reply(chat, AUTOMATIONS_OFF);
     }

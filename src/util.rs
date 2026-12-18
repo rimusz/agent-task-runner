@@ -828,7 +828,7 @@ pub fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
 }
 
 /// Lock a mutex, recovering the inner value if a previous holder panicked.
-pub(crate) fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| {
         tracing::warn!("recovering poisoned mutex lock");
         e.into_inner()
@@ -836,7 +836,7 @@ pub(crate) fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGua
 }
 
 /// Acquire a read guard on an `RwLock`, recovering if a previous writer panicked.
-pub(crate) fn read_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+pub fn read_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     rw.read().unwrap_or_else(|e| {
         tracing::warn!("recovering poisoned rwlock read");
         e.into_inner()
@@ -844,11 +844,48 @@ pub(crate) fn read_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLock
 }
 
 /// Acquire a write guard on an `RwLock`, recovering if a previous writer panicked.
-pub(crate) fn write_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+pub fn write_or_recover<T>(rw: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     rw.write().unwrap_or_else(|e| {
         tracing::warn!("recovering poisoned rwlock write");
         e.into_inner()
     })
+}
+
+/// Log the error of a best-effort `Result` instead of silently discarding it
+/// with `let _ =`.
+pub trait ResultLogExt<T> {
+    /// Discard the `Ok` value, logging any `Err` at `warn` level with `context`.
+    fn or_log(self, context: &str);
+    /// Discard the `Ok` value, logging any `Err` at `debug` level with `context`.
+    fn or_log_debug(self, context: &str);
+}
+
+impl<T, E: std::fmt::Display> ResultLogExt<T> for Result<T, E> {
+    #[track_caller]
+    fn or_log(self, context: &str) {
+        if let Err(err) = self {
+            let loc = std::panic::Location::caller();
+            tracing::warn!(
+                file = loc.file(),
+                line = loc.line(),
+                error = %err,
+                "{context}"
+            );
+        }
+    }
+
+    #[track_caller]
+    fn or_log_debug(self, context: &str) {
+        if let Err(err) = self {
+            let loc = std::panic::Location::caller();
+            tracing::debug!(
+                file = loc.file(),
+                line = loc.line(),
+                error = %err,
+                "{context}"
+            );
+        }
+    }
 }
 
 /// Error when any existing component of `path` below `base` is a symlink
@@ -1732,5 +1769,42 @@ printf hello
         let mut long = Command::new("gh");
         long.arg("x".repeat(200));
         assert_eq!(command_name(&long), format!("gh {}", "x".repeat(40)));
+    }
+
+    #[test]
+    fn or_log_logs_err_with_context_and_is_silent_on_ok() {
+        let ((), ok_log) = logged(|| {
+            let ok: Result<i32, &str> = Ok(42);
+            ok.or_log("should not log");
+        });
+        assert!(ok_log.is_empty(), "unexpected log on Ok: {ok_log}");
+
+        let ((), err_log) = logged(|| {
+            let err: Result<(), &str> = Err("disk full");
+            err.or_log("db meta_set");
+        });
+        assert!(
+            err_log.contains("WARN")
+                && err_log.contains("db meta_set")
+                && err_log.contains("disk full")
+                && err_log.contains("util.rs"),
+            "missing warn fields: {err_log}"
+        );
+    }
+
+    #[test]
+    fn or_log_debug_is_silent_on_ok_and_accepts_err() {
+        let ((), ok_log) = logged(|| {
+            let ok: Result<(), &str> = Ok(());
+            ok.or_log_debug("debug ctx");
+        });
+        assert!(ok_log.is_empty(), "{ok_log}");
+
+        // `logged` captures WARN+, so `or_log_debug` must not emit at WARN.
+        let ((), err_log) = logged(|| {
+            let err: Result<(), &str> = Err("minor");
+            err.or_log_debug("debug ctx");
+        });
+        assert!(!err_log.contains("WARN"), "{err_log}");
     }
 }

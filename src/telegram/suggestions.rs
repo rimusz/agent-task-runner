@@ -12,6 +12,7 @@
 
 use super::watch::Target;
 use super::*;
+use crate::util::ResultLogExt;
 
 /// Message source of a suggestions turn (its reply drives no command).
 pub const SOURCE: &str = "suggestions";
@@ -188,10 +189,13 @@ pub(super) fn claim_pass(shared: &Shared, seen: Option<&str>, later: &str) -> Re
 
 /// Give a turn back when its pass could not be queued.
 fn refund_turn(shared: &Shared, now: jiff::Timestamp) {
-    let _ = shared.db.meta_update(&turns_key(now), |old| {
-        let used: u32 = old.and_then(|s| s.parse().ok()).unwrap_or(0);
-        (used > 0).then(|| (used - 1).to_string())
-    });
+    shared
+        .db
+        .meta_update(&turns_key(now), |old| {
+            let used: u32 = old.and_then(|s| s.parse().ok()).unwrap_or(0);
+            (used > 0).then(|| (used - 1).to_string())
+        })
+        .or_log("db.meta_update");
 }
 
 /// The checks before a pass: the assistant is on, there is a chat, and it
@@ -252,9 +256,12 @@ pub(super) fn pass_now_from(
 /// caller set. An empty value is the same as no plan: the next tick plans
 /// the first pass again.
 pub(super) fn unclaim_pass(shared: &Shared, seen: Option<&str>, later: &str) {
-    let _ = shared.db.meta_update(META_NEXT, |old| {
-        (old == Some(later)).then(|| seen.unwrap_or_default().to_string())
-    });
+    shared
+        .db
+        .meta_update(META_NEXT, |old| {
+            (old == Some(later)).then(|| seen.unwrap_or_default().to_string())
+        })
+        .or_log("db.meta_update");
 }
 
 fn every(cfg: &Config) -> jiff::SignedDuration {
@@ -269,7 +276,7 @@ fn every(cfg: &Config) -> jiff::SignedDuration {
 /// on does not wait a full `every`); a used-up budget waits a full `every`.
 /// Errors go to the log and `atr doctor`, never to a task.
 pub fn on_tick(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.telegram.suggestions.enabled {
         return;
     }
@@ -325,14 +332,17 @@ pub fn on_tick(shared: &Shared) {
         Err(_) => "the suggestions tick panicked".to_string(),
     };
     tracing::warn!("suggestions: {err}");
-    let _ = shared.db.meta_set(
-        LAST_ERROR_KEY,
-        &format!(
-            "{} {}",
-            crate::db::now_rfc3339(),
-            crate::items::clean(&err, 300)
-        ),
-    );
+    shared
+        .db
+        .meta_set(
+            LAST_ERROR_KEY,
+            &format!(
+                "{} {}",
+                crate::db::now_rfc3339(),
+                crate::items::clean(&err, 300)
+            ),
+        )
+        .or_log("db.meta_set");
 }
 
 fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
@@ -379,7 +389,7 @@ fn status_text(shared: &Shared, cfg: &Config) -> String {
 
 /// `/suggestions [status|on|off|now]`.
 pub(super) fn handle(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.telegram.suggestions.enabled {
         return reply(
             chat,
@@ -397,14 +407,15 @@ pub(super) fn handle(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
             }
             match args[0] {
                 "on" => {
-                    let _ = shared.db.meta_set(META_ON, "on");
-                    let _ = shared
+                    shared.db.meta_set(META_ON, "on").or_log("db.meta_set");
+                    shared
                         .db
-                        .meta_set(META_TARGET, &Target::here(chat).encode());
+                        .meta_set(META_TARGET, &Target::here(chat).encode())
+                        .or_log("db.meta_set");
                     reply(chat, status_text(shared, &cfg))
                 }
                 "off" => {
-                    let _ = shared.db.meta_set(META_ON, "off");
+                    shared.db.meta_set(META_ON, "off").or_log("db.meta_set");
                     reply(chat, status_text(shared, &cfg))
                 }
                 _ => match pass_now(shared, &cfg) {
