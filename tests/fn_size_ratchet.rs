@@ -22,7 +22,8 @@ const ALLOWLIST: &[(&str, &str, usize)] = &[
     ("src/telegram/commands.rs", "handle_command", 324),
     ("src/scheduler/dispatch.rs", "dispatch_matching", 318),
     ("src/hub/mod.rs", "claim_with_intake", 315),
-    ("src/hub/dash.rs", "worker_rows", 313),
+    // #560 squash added the since_s sort key inside worker_rows (10 lines).
+    ("src/hub/dash.rs", "worker_rows", 323),
 ];
 
 fn repo_src_files() -> Vec<PathBuf> {
