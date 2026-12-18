@@ -82,9 +82,8 @@ fn post_json(
 }
 
 fn extract_error_field(resp: ureq::Response) -> Option<String> {
-    resp.into_string()
+    serde_json::from_str::<serde_json::Value>(&atr::util::read_text(resp))
         .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
 }
 

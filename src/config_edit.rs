@@ -95,10 +95,6 @@ fn apply_set_unlocked(path: &Path, key: &str, value: &str) -> Result<Change> {
 /// waits too. Re-entrant on one thread: an edit that calls another edit of
 /// the same file does not wait for itself.
 pub fn locked<R>(path: &Path, f: impl FnOnce() -> Result<R>) -> Result<R> {
-    thread_local! {
-        static HELD: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
-            std::cell::RefCell::new(std::collections::HashSet::new());
-    }
     let lock_path = lock_path(path);
     if HELD.with(|h| h.borrow().contains(&lock_path)) {
         return f();
@@ -112,10 +108,50 @@ pub fn locked<R>(path: &Path, f: impl FnOnce() -> Result<R>) -> Result<R> {
     file.lock()
         .with_context(|| format!("lock {}", lock_path.display()))?;
     HELD.with(|h| h.borrow_mut().insert(lock_path.clone()));
-    let out = f();
-    HELD.with(|h| h.borrow_mut().remove(&lock_path));
-    let _ = file.unlock();
-    out
+    // Given back on drop, so a panic in `f` (caught by `spawn_blocking`,
+    // which reuses the thread) does not leave the path marked held.
+    let _held = Held {
+        path: lock_path,
+        file,
+    };
+    f()
+}
+
+thread_local! {
+    /// The lock files this thread holds now ([`locked`]).
+    static HELD: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// One lock taken by [`locked`]: unmarked and unlocked on drop.
+struct Held {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|h| h.borrow_mut().remove(&self.path));
+        let _ = self.file.unlock();
+    }
+}
+
+/// Write `text` over the config file at `path` under [`locked`], but only
+/// while it still holds `was`, the text a plan was made from (#555): an
+/// edit in between (a chat `/drain`, `atr config set`) is never overwritten
+/// by a plan that did not see it.
+pub fn replace_if_unchanged(path: &Path, was: &str, text: &str) -> Result<()> {
+    locked(path, || {
+        let now =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        if now != was {
+            bail!(
+                "{} changed since this plan was made; nothing was written to it, run the command again",
+                path.display()
+            );
+        }
+        write_atomic(path, text)
+    })
 }
 
 /// `.<file name>.lock` beside the config file.

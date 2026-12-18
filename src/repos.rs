@@ -203,6 +203,10 @@ pub enum MigrateOutcome {
 /// Convert `repo_path` + `[github].repo` into a `[[repo]]` block.
 /// Never deletes the shorthand keys (an existing host keeps its values).
 pub fn migrate(config_path: &Path) -> Result<MigrateOutcome> {
+    crate::config_edit::locked(config_path, || migrate_unlocked(config_path))
+}
+
+fn migrate_unlocked(config_path: &Path) -> Result<MigrateOutcome> {
     if has_explicit_repos(config_path)? {
         return Ok(MigrateOutcome::Already);
     }
@@ -333,7 +337,7 @@ fn read_doc(path: &Path) -> Result<DocumentMut> {
 }
 
 fn write_doc(path: &Path, doc: &DocumentMut) -> Result<()> {
-    std::fs::write(path, doc.to_string()).with_context(|| format!("write {}", path.display()))?;
+    crate::config_edit::write_atomic(path, &doc.to_string())?;
     crate::config::parse_config_toml(&std::fs::read_to_string(path)?)?;
     Ok(())
 }

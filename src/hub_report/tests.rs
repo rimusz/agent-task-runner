@@ -1547,7 +1547,12 @@ fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
     s.db.set_status("app-done", "done").unwrap();
     assert_eq!(s.db.get_task("app-q").unwrap().unwrap().status, "queued");
 
-    let acked = apply_hub_cancel(&s, &json!({"cancel": ["app-q", "app-done", "nope", ""]}));
+    let mut backlog = CancelBacklog::default();
+    let acked = apply_hub_cancel(
+        &s,
+        &json!({"cancel": ["app-q", "app-done", "nope", ""]}),
+        &mut backlog,
+    );
     assert_eq!(acked, vec!["app-q", "app-done", "nope"]);
     assert_eq!(s.db.get_task("app-q").unwrap().unwrap().status, "failed");
     assert_eq!(
@@ -1555,7 +1560,7 @@ fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
         "done",
         "a task that ended meanwhile keeps its result"
     );
-    assert!(apply_hub_cancel(&s, &json!({"ok": true})).is_empty());
+    assert!(apply_hub_cancel(&s, &json!({"ok": true}), &mut backlog).is_empty());
 
     let cfg = s.config.read().unwrap().clone();
     let tgt = target(&cfg).unwrap();
@@ -1927,4 +1932,44 @@ fn a_report_with_long_lists_is_cut_to_what_a_worker_sends() {
     assert_eq!(r.cancelled.len(), MAX_CANCELS);
     assert_eq!(r.heartbeat.running.len(), MAX_RUNNING_KEYS);
     assert_eq!(r.events[0].task, "t0", "the first ones are kept");
+}
+
+/// #555 review: at most MAX_CANCELS hub cancels per reply, and keys that
+/// keep failing at the front of the hub's list do not hold back the rest:
+/// the next reply tries the untried keys first, then the failed ones again.
+#[test]
+fn a_failing_hub_cancel_does_not_starve_the_keys_behind_it() {
+    let keys: Vec<String> = (0..250).map(|i| format!("k{i}")).collect();
+    let reply = json!({ "cancel": keys });
+    let bad = |k: &str| k.trim_start_matches('k').parse::<usize>().unwrap() < MAX_CANCELS;
+    let mut backlog = CancelBacklog::default();
+    let mut tried = Vec::new();
+    let acks = apply_cancels(&reply, &mut backlog, |k| {
+        tried.push(k.to_string());
+        !bad(k)
+    });
+    assert_eq!(tried.len(), MAX_CANCELS, "capped");
+    assert!(acks.is_empty(), "the first 100 all fail");
+    // The hub asks again for all 250: the 150 never tried come first.
+    let mut tried = Vec::new();
+    let acks = apply_cancels(&reply, &mut backlog, |k| {
+        tried.push(k.to_string());
+        !bad(k)
+    });
+    assert_eq!(acks.len(), MAX_CANCELS);
+    assert_eq!(acks[0], "k100");
+    // The acked ones leave the hub's list; the last 50 good ones go next,
+    // then the failed ones are tried again.
+    let left: Vec<&String> = keys.iter().filter(|k| !acks.contains(k)).collect();
+    let mut tried = Vec::new();
+    let acks = apply_cancels(&json!({ "cancel": left }), &mut backlog, |k| {
+        tried.push(k.to_string());
+        !bad(k)
+    });
+    assert_eq!(acks.len(), 50, "{acks:?}");
+    assert_eq!(tried.len(), MAX_CANCELS);
+    assert_eq!(
+        tried[50], "k0",
+        "a failed key is tried again after the rest"
+    );
 }

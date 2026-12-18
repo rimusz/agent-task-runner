@@ -232,6 +232,10 @@ pub struct Plan {
     pub already_on: Vec<Bot>,
     pub from_text: String,
     pub to_text: String,
+    /// Both files as the plan read them: a write refuses a file that
+    /// changed since (#555).
+    pub from_raw: String,
+    pub to_raw: String,
     /// Plain-word list of every edit, for the operator.
     pub notes: Vec<String>,
     /// The backup folder of an earlier move that stopped before it wrote
@@ -490,6 +494,8 @@ pub fn plan(pair: &Pair, to: Kind) -> Result<Plan> {
         already_on,
         from_text,
         to_text,
+        from_raw,
+        to_raw,
         notes,
         resumes,
     })
@@ -653,7 +659,9 @@ pub fn move_bot(
     // the next one.
     mark_pending(&dir, to, &what, None)
         .with_context(|| format!("write {}", dir.join(PENDING).display()))?;
-    if let Err(e) = crate::config_edit::write_atomic(from_path, &plan.from_text) {
+    if let Err(e) =
+        crate::config_edit::replace_if_unchanged(from_path, &plan.from_raw, &plan.from_text)
+    {
         let _ = fs::remove_file(dir.join(PENDING));
         return Err(e)
             .with_context(|| format!("write {}; nothing was changed", from_path.display()));
@@ -687,7 +695,7 @@ pub fn move_bot(
             to.as_str()
         ));
     }
-    if let Err(e) = crate::config_edit::write_atomic(to_path, &plan.to_text) {
+    if let Err(e) = crate::config_edit::replace_if_unchanged(to_path, &plan.to_raw, &plan.to_text) {
         // Put the bot back where it was: never leave it off in both files.
         let saved = dir.join(&fname);
         let undo = crate::util::copy_file(&saved, from_path);

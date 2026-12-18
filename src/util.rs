@@ -56,6 +56,22 @@ pub fn read_json<T: serde::de::DeserializeOwned>(resp: ureq::Response) -> std::i
     read_json_capped(resp.into_reader(), MAX_JSON_RESPONSE)
 }
 
+/// Longest error body read from another atr or service ([`read_text`]).
+pub const MAX_ERROR_BODY: u64 = 64 * 1024;
+
+/// A response body as text, cut at [`MAX_ERROR_BODY`] bytes (#555): for
+/// error bodies that are only shown or searched for an `error` field. Empty
+/// when it cannot be read.
+pub fn read_text(resp: ureq::Response) -> String {
+    use std::io::Read;
+    let mut body = Vec::new();
+    let _ = resp
+        .into_reader()
+        .take(MAX_ERROR_BODY)
+        .read_to_end(&mut body);
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 /// [`read_json`] over any reader with its own cap.
 pub fn read_json_capped<T: serde::de::DeserializeOwned>(
     reader: impl std::io::Read,
@@ -952,6 +968,16 @@ pub fn refuse_symlinks_near(path: &std::path::Path, parents: usize) -> anyhow::R
 
 #[cfg(test)]
 mod tests {
+    /// #555: an error body from a peer is read up to a cap, not whole.
+    #[test]
+    fn an_error_body_is_read_up_to_the_cap() {
+        let big = "x".repeat(super::MAX_ERROR_BODY as usize + 10);
+        let resp: ureq::Response = format!("HTTP/1.1 500 X\r\n\r\n{big}").parse().unwrap();
+        assert_eq!(super::read_text(resp).len() as u64, super::MAX_ERROR_BODY);
+        let resp: ureq::Response = "HTTP/1.1 400 X\r\n\r\n{\"error\":\"no\"}".parse().unwrap();
+        assert_eq!(super::read_text(resp), r#"{"error":"no"}"#);
+    }
+
     /// #541: calls with the same timeout share one client, so a second call
     /// to the same host reuses the connection (no new TCP or TLS handshake).
     #[test]

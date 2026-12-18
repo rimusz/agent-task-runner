@@ -117,18 +117,51 @@ pub(crate) fn cancel_for_hub(shared: &Shared, key: &str) -> bool {
     }
 }
 
+/// Hub cancels that failed here, so the next reply tries the others first
+/// (#555): one that always fails does not hold back the keys behind it.
+#[derive(Debug, Default)]
+pub(crate) struct CancelBacklog {
+    /// Key -> the reply round its cancel last failed in.
+    failed: HashMap<String, u64>,
+    round: u64,
+}
+
 /// Apply the `cancel` list of a hub reply. Returns the keys to ack.
-fn apply_hub_cancel(shared: &Shared, reply: &Value) -> Vec<String> {
+fn apply_hub_cancel(shared: &Shared, reply: &Value, backlog: &mut CancelBacklog) -> Vec<String> {
+    apply_cancels(reply, backlog, |k| cancel_for_hub(shared, k))
+}
+
+/// [`apply_hub_cancel`] with the cancel itself passed in. At most
+/// [`MAX_CANCELS`] per reply (#555); the hub asks again for the rest. Keys
+/// that never failed go first, in the hub's order, then failed ones, the
+/// longest untried first.
+fn apply_cancels(
+    reply: &Value,
+    backlog: &mut CancelBacklog,
+    mut cancel: impl FnMut(&str) -> bool,
+) -> Vec<String> {
     let Some(keys) = reply.get("cancel").and_then(Value::as_array) else {
         return Vec::new();
     };
-    // At most MAX_CANCELS per reply (#555); the hub asks again for the rest.
-    keys.iter()
-        .take(MAX_CANCELS)
+    backlog.round += 1;
+    let mut keys: Vec<&str> = keys
+        .iter()
         .filter_map(|k| k.as_str().map(str::trim).filter(|k| !k.is_empty()))
-        .filter(|k| cancel_for_hub(shared, k))
-        .map(str::to_string)
-        .collect()
+        .collect();
+    let asked: std::collections::HashSet<&str> = keys.iter().copied().collect();
+    // A key the hub no longer asks for is forgotten.
+    backlog.failed.retain(|k, _| asked.contains(k.as_str()));
+    keys.sort_by_key(|k| backlog.failed.get(*k).map_or((0, 0), |r| (1, *r)));
+    let mut acks = Vec::new();
+    for k in keys.into_iter().take(MAX_CANCELS) {
+        if cancel(k) {
+            backlog.failed.remove(k);
+            acks.push(k.to_string());
+        } else {
+            backlog.failed.insert(k.to_string(), backlog.round);
+        }
+    }
+    acks
 }
 
 /// The hub route workers POST to.
@@ -955,6 +988,8 @@ pub struct Reporter {
     /// Hub cancels dealt with and not yet acked (`Report::cancelled`). They
     /// stay until a report carrying them is delivered.
     cancel_acks: Vec<String>,
+    /// Hub cancels that failed here, tried after the others (#555).
+    cancel_backlog: CancelBacklog,
     /// `upgrade_to` of the report in flight (#418).
     asked: String,
     /// The version the hub's last answer gave this worker the upgrade slot
@@ -1135,7 +1170,7 @@ impl Reporter {
                 self.drain = reply.get("drain").and_then(Value::as_bool);
                 // The acks went out with this report; the hub forgot them
                 // before it answered, so new ones only come from this reply.
-                self.cancel_acks = apply_hub_cancel(shared, reply);
+                self.cancel_acks = apply_hub_cancel(shared, reply, &mut self.cancel_backlog);
                 self.hub_version = hub_version_of(reply);
                 self.upgrade_hold = reply.get("upgrade_hold").and_then(Value::as_bool);
                 self.upgrade_slot =

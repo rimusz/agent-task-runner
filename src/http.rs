@@ -88,6 +88,7 @@ async fn require_valid_host(
             let ok = host_header_allowed(raw_host, &allowed, None)
                 || host_header_allowed(raw_host, &allowed, tailscale_magic_dns().as_deref());
             if !ok {
+                log_refused(req.uri().path(), "host header denied");
                 drain_body(req).await;
                 return (
                     StatusCode::FORBIDDEN,
@@ -584,7 +585,10 @@ async fn keyed_body(
     }
     match axum::body::to_bytes(req.into_body(), limit).await {
         Ok(body) => Ok((auth, body)),
-        Err(_) => Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
+        Err(_) => {
+            log_refused(route, "request too large");
+            Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "request too large"))
+        }
     }
 }
 

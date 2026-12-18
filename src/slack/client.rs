@@ -35,7 +35,7 @@ fn call_slack_json(
     let resp = match resp {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
-            let txt = r.into_string().unwrap_or_default();
+            let txt = crate::util::read_text(r);
             let clean = redact(&format!("HTTP {code}: {txt}"), &[token]);
             return Err(clean);
         }
