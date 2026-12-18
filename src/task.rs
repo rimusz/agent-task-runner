@@ -1000,10 +1000,8 @@ mod allocate_tests {
         // 1. Committed task row releases the claim; once the task is deleted,
         // the same key is available again.
         let key = allocate_key(&db, "task", "Reusable Title").unwrap();
-        assert_eq!(
-            db.meta_get(&format!("alloc:{key}")).unwrap().as_deref(),
-            Some("1")
-        );
+        let stamp = db.meta_get(&format!("alloc:{key}")).unwrap().unwrap();
+        assert!(stamp.parse::<jiff::Timestamp>().is_ok(), "{stamp}");
         db.upsert_task(&key, "/repo", None).unwrap();
         assert_eq!(
             db.meta_get(&format!("alloc:{key}")).unwrap(),

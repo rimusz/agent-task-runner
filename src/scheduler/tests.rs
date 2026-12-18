@@ -707,7 +707,7 @@ cli = "{cli}"
     shared.db.finish_run(warm_run, "success", Some(0)).unwrap();
     let grok_run = shared.db.start_run("done-grok", "grok", "m").unwrap();
     shared.db.finish_run(grok_run, "success", Some(0)).unwrap();
-    let keys = order_runnable(&shared, &mut DispatchPauses::default(), true).unwrap();
+    let keys = order_runnable(&shared, &mut DispatchPauses::default(), None).unwrap();
     assert_eq!(keys[0], "warm", "in-window follow-up first: {keys:?}");
     assert_eq!(
         keys[1], "batch",
@@ -1149,7 +1149,7 @@ priority = 10
         .db
         .enqueue_message("test-new", "test", "test")
         .unwrap();
-    let keys = order_runnable(&shared, &mut DispatchPauses::default(), true).unwrap();
+    let keys = order_runnable(&shared, &mut DispatchPauses::default(), None).unwrap();
     assert_eq!(
         keys[0], "test-new",
         "priority 0 before priority 10: {keys:?}"
@@ -1158,7 +1158,7 @@ priority = 10
 }
 
 #[tokio::test]
-async fn order_runnable_isolates_full_pass_but_single_key_dispatch_returns_error() {
+async fn order_runnable_isolates_full_pass_and_single_key_sees_only_its_own_error() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = class_cfg(dir.path(), "");
     let shared = Arc::new(crate::app::Shared::from_config(dir.path().join("c.toml"), cfg).unwrap());
@@ -1178,14 +1178,20 @@ async fn order_runnable_isolates_full_pass_but_single_key_dispatch_returns_error
 
     // Full pass (isolate = true): logs, pauses cli-bad, and keeps good-1 first.
     let mut pauses = DispatchPauses::default();
-    let keys = order_runnable(&shared, &mut pauses, true).unwrap();
+    let keys = order_runnable(&shared, &mut pauses, None).unwrap();
     assert_eq!(keys, vec!["good-1".to_string(), "cli-bad".to_string()]);
 
-    // Single-key path (isolate = false): order_runnable and dispatch_key return Err.
+    // Single-key path: the asked key's own error comes back, and dispatch_key
+    // surfaces it.
     assert!(
-        order_runnable(&shared, &mut DispatchPauses::default(), false).is_err(),
-        "non-isolated order_runnable must return get_task error"
+        order_runnable(&shared, &mut DispatchPauses::default(), Some("cli-bad")).is_err(),
+        "single-key order_runnable must return that key's get_task error"
     );
+    // Another key's poisoned row does not fail a single-key pass.
+    let mut one = DispatchPauses::default();
+    let keys = order_runnable(&shared, &mut one, Some("good-1")).unwrap();
+    assert_eq!(keys, vec!["good-1".to_string()]);
+    assert!(!one.paused("cli-bad", std::time::Instant::now()));
     assert!(
         dispatch_key(&shared, "cli-bad").await.is_err(),
         "single-key dispatch_key must surface get_task error to TUI/ask"

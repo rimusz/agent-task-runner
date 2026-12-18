@@ -4,6 +4,21 @@ fn alloc_claim_key(key: &str) -> String {
     format!("alloc:{key}")
 }
 
+/// An `alloc:<key>` claim with no task row that is older than this is taken
+/// as left over from a crash between the claim and the task insert, and the
+/// key is handed out again. A create finishes well inside this window.
+pub const ALLOC_CLAIM_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(10);
+
+/// True when a claim value (the time it was taken) is older than the grace
+/// period. A value that is not a time (`1`, written by older builds) counts as
+/// stale too.
+fn alloc_claim_is_stale(value: &str, now: Timestamp) -> bool {
+    match value.parse::<Timestamp>() {
+        Ok(at) => now.duration_since(at) > ALLOC_CLAIM_GRACE,
+        Err(_) => true,
+    }
+}
+
 fn is_key_conflict(err: &rusqlite::Error) -> bool {
     match err {
         rusqlite::Error::SqliteFailure(code, msg) => {
@@ -61,8 +76,19 @@ impl Db {
     /// the task itself is still written by the create that follows. Two
     /// creators that pick the same slug cannot both take it: the unique meta
     /// key is inserted here, and a constraint conflict tries the next
-    /// candidate.
+    /// candidate, unless that claim is older than [`ALLOC_CLAIM_GRACE`]: a
+    /// claim with no task row that old is left over from a crash, and it is
+    /// taken over.
     pub fn claim_allocated_key(&self, candidates: &[String]) -> Result<Option<String>> {
+        self.claim_allocated_key_at(candidates, Timestamp::now())
+    }
+
+    fn claim_allocated_key_at(
+        &self,
+        candidates: &[String],
+        now: Timestamp,
+    ) -> Result<Option<String>> {
+        let stamp = crate::rfc3339::millis(now);
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut chosen = None;
@@ -77,14 +103,28 @@ impl Db {
             }
             let claim = alloc_claim_key(k);
             match tx.execute(
-                "INSERT INTO meta (key, value) VALUES (?1, '1')",
-                params![claim],
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                params![claim, stamp],
             ) {
                 Ok(_) => {
                     chosen = Some(k.clone());
                     break;
                 }
-                Err(e) if is_key_conflict(&e) => continue,
+                Err(e) if is_key_conflict(&e) => {
+                    let held: Option<String> = tx
+                        .query_row("SELECT value FROM meta WHERE key = ?1", [&claim], |r| {
+                            r.get(0)
+                        })
+                        .optional()?;
+                    if held.is_some_and(|v| alloc_claim_is_stale(&v, now)) {
+                        tx.execute(
+                            "UPDATE meta SET value = ?2 WHERE key = ?1",
+                            params![claim, stamp],
+                        )?;
+                        chosen = Some(k.clone());
+                        break;
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1321,6 +1361,47 @@ pub(super) fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> 
 #[cfg(test)]
 mod conflict_tests {
     use super::*;
+
+    #[test]
+    fn a_claim_with_no_task_row_past_the_grace_period_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let keys = vec!["task-a".to_string(), "task-b".to_string()];
+        let t0 = crate::clock::utc(2026, 10, 13, 12, 0, 0);
+
+        // A live claim is skipped: the next candidate is handed out.
+        assert_eq!(
+            db.claim_allocated_key_at(&keys, t0).unwrap().as_deref(),
+            Some("task-a")
+        );
+        let soon = t0 + SignedDuration::from_mins(5);
+        assert_eq!(
+            db.claim_allocated_key_at(&keys, soon).unwrap().as_deref(),
+            Some("task-b")
+        );
+
+        // Past the grace period, a claim with no task row (a crash between
+        // the claim and the insert) is reused and its time is renewed.
+        let late = t0 + ALLOC_CLAIM_GRACE + SignedDuration::from_secs(1);
+        assert_eq!(
+            db.claim_allocated_key_at(&keys, late).unwrap().as_deref(),
+            Some("task-a")
+        );
+        assert_eq!(
+            db.meta_get("alloc:task-a").unwrap().as_deref(),
+            Some(crate::rfc3339::millis(late).as_str())
+        );
+
+        // A legacy `1` claim counts as stale; a key with a task row never is.
+        db.meta_set("alloc:task-c", "1").unwrap();
+        db.upsert_task("task-d", "/repo", None).unwrap();
+        db.meta_set("alloc:task-d", "1").unwrap();
+        let more = vec!["task-d".to_string(), "task-c".to_string()];
+        assert_eq!(
+            db.claim_allocated_key_at(&more, late).unwrap().as_deref(),
+            Some("task-c")
+        );
+    }
 
     #[test]
     fn is_key_conflict_matches_only_meta_key_uniqueness() {

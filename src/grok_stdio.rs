@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::Instant;
 
@@ -99,7 +99,7 @@ pub async fn run(
         .await?;
     let _ = stdin.flush().await;
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::bounded_lines::BoundedLines::new(BufReader::new(stdout));
     let mut session_id = session.map(|s| s.to_string());
     let mut usage = UsageNumbers::default();
     let mut snippet = String::new();

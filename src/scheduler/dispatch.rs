@@ -79,7 +79,7 @@ impl DispatchPauses {
         self.keys.remove(key);
     }
 
-    fn paused(&self, key: &str, now: std::time::Instant) -> bool {
+    pub(super) fn paused(&self, key: &str, now: std::time::Instant) -> bool {
         self.keys
             .get(key)
             .and_then(|p| p.until)
@@ -184,6 +184,56 @@ macro_rules! key_try {
     };
 }
 
+/// Slot and host waits, and backoffs, of tasks no longer runnable are dropped.
+fn forget_unrunnable(shared: &Shared, pauses: &mut DispatchPauses, keys: &[String]) {
+    pauses.retain_keys(keys);
+    let mut waits = crate::util::lock_or_recover(&shared.slot_wait);
+    if !waits.is_empty() {
+        waits.retain(|k, _| keys.iter().any(|r| r == k));
+    }
+    drop(waits);
+    let mut host_waits = crate::util::lock_or_recover(&shared.host_slot_wait);
+    if !host_waits.is_empty() {
+        host_waits.retain(|k, _| keys.iter().any(|r| r == k));
+    }
+}
+
+/// A task past `task_timeout` is failed, with its PR comment and notify.
+fn fail_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db::Task) -> Result<()> {
+    let key = task.key.as_str();
+    tracing::warn!(task = %key, "per-task wall clock exceeded");
+    record_task_timeout(shared, cfg, task);
+    shared.db.set_status(key, "failed")?;
+    let branch = crate::target_branch::get(&shared.db, key)
+        .map(|t| t.branch)
+        .unwrap_or_default();
+    crate::output::maybe_post_code_pr_comment(
+        shared,
+        cfg,
+        key,
+        &crate::output::CodeEnding::NotDelivered {
+            branch,
+            reason: format!(
+                "per-task wall-clock cap exceeded ({}s)",
+                cfg.task_timeout.as_secs()
+            ),
+            model_text: crate::output::last_text(shared, key),
+        },
+    );
+    notify_run(
+        shared,
+        cfg,
+        notify::Event::Failed,
+        &format!("failed {key} (task timeout)"),
+        task,
+    );
+    notify_held_dependents(shared, cfg, key, task.shadow);
+    if task.role == crate::compare::ARM_ROLE {
+        crate::compare::after_arm(shared, key);
+    }
+    Ok(())
+}
+
 pub(super) async fn dispatch_matching(
     shared: &Arc<Shared>,
     only: Option<&str>,
@@ -204,19 +254,9 @@ pub(super) async fn dispatch_matching(
     // returns the error to its caller.
     let isolate = only.is_none();
     pauses.prune(std::time::Instant::now());
-    let keys = order_runnable(shared, pauses, isolate)?;
+    let keys = order_runnable(shared, pauses, only)?;
     if only.is_none() {
-        pauses.retain_keys(&keys);
-        // Forget slot waits of tasks that are no longer runnable.
-        let mut waits = crate::util::lock_or_recover(&shared.slot_wait);
-        if !waits.is_empty() {
-            waits.retain(|k, _| keys.iter().any(|r| r == k));
-        }
-        drop(waits);
-        let mut host_waits = crate::util::lock_or_recover(&shared.host_slot_wait);
-        if !host_waits.is_empty() {
-            host_waits.retain(|k, _| keys.iter().any(|r| r == k));
-        }
+        forget_unrunnable(shared, pauses, &keys);
     }
     let mut external_heavy: Option<u32> = None;
     for key in keys {
@@ -313,36 +353,12 @@ pub(super) async fn dispatch_matching(
             }
         }
         if key_try!(isolate, pauses, &key, task_over_cap(&shared.db, &cfg, &key)) {
-            tracing::warn!(task = %key, "per-task wall clock exceeded");
-            record_task_timeout(shared, &cfg, &task);
-            key_try!(isolate, pauses, &key, shared.db.set_status(&key, "failed"));
-            let branch = crate::target_branch::get(&shared.db, &key)
-                .map(|t| t.branch)
-                .unwrap_or_default();
-            crate::output::maybe_post_code_pr_comment(
-                shared,
-                &cfg,
+            key_try!(
+                isolate,
+                pauses,
                 &key,
-                &crate::output::CodeEnding::NotDelivered {
-                    branch,
-                    reason: format!(
-                        "per-task wall-clock cap exceeded ({}s)",
-                        cfg.task_timeout.as_secs()
-                    ),
-                    model_text: crate::output::last_text(shared, &key),
-                },
+                fail_task_timeout(shared, &cfg, &task)
             );
-            notify_run(
-                shared,
-                &cfg,
-                notify::Event::Failed,
-                &format!("failed {key} (task timeout)"),
-                &task,
-            );
-            notify_held_dependents(shared, &cfg, &key, task.shadow);
-            if task.role == crate::compare::ARM_ROLE {
-                crate::compare::after_arm(shared, &key);
-            }
             continue;
         }
         let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
@@ -869,8 +885,12 @@ pub(super) fn task_over_cap(db: &Db, cfg: &Config, key: &str) -> Result<bool> {
 pub(super) fn order_runnable(
     shared: &Shared,
     pauses: &mut DispatchPauses,
-    isolate: bool,
+    only: Option<&str>,
 ) -> Result<Vec<String>> {
+    // Full pass: one task's read error is logged and that task waits out its
+    // backoff. One key asked for: only that key is read, so another key's bad
+    // row cannot fail it, and its own error goes back to the caller.
+    let isolate = only.is_none();
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let keys = shared.db.runnable_keys()?;
     let last_provider = shared.db.latest_finished_provider().ok().flatten();
@@ -878,6 +898,9 @@ pub(super) fn order_runnable(
     let mut scored: Vec<(i32, u8, String, String)> = Vec::new();
     let now = std::time::Instant::now();
     for key in keys {
+        if only.is_some_and(|want| want != key) {
+            continue;
+        }
         // A task in its backoff stays in the list (slot waits are kept) but
         // is not read again until the wait is over.
         if pauses.paused(&key, now) {

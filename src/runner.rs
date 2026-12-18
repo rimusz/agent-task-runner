@@ -1,3 +1,4 @@
+use crate::bounded_lines::BoundedLines;
 use crate::config::{Config, Provider};
 use crate::db::Db;
 use crate::providers::{
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{sleep, Instant};
 
@@ -1657,77 +1658,6 @@ fn note_descendants(root: u32, into: &mut HashMap<u32, String>) {
 
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_STDOUT_BLOB_BYTES: usize = 4 * 1024 * 1024;
-/// One line from a child CLI. Longer input is cut here and the rest of the
-/// line is discarded, so a missing newline cannot grow memory without a bound.
-const MAX_CHILD_LINE: usize = 64 * 1024;
-const CHILD_LINE_MARK: &str = "…[truncated]";
-
-struct BoundedLines<R> {
-    inner: R,
-    buf: Vec<u8>,
-    truncated: bool,
-}
-
-impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLines<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            buf: Vec::new(),
-            truncated: false,
-        }
-    }
-
-    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
-        loop {
-            let step = {
-                let avail = self.inner.fill_buf().await?;
-                if avail.is_empty() {
-                    None
-                } else {
-                    let nl = avail.iter().position(|b| *b == b'\n');
-                    let end = nl.unwrap_or(avail.len());
-                    let take = if self.truncated {
-                        0
-                    } else {
-                        end.min(MAX_CHILD_LINE.saturating_sub(self.buf.len()))
-                    };
-                    Some((nl, end, avail[..take].to_vec()))
-                }
-            };
-            let Some((nl, end, chunk)) = step else {
-                if self.buf.is_empty() && !self.truncated {
-                    return Ok(None);
-                }
-                return Ok(Some(self.finish()));
-            };
-            if !chunk.is_empty() {
-                self.buf.extend_from_slice(&chunk);
-            }
-            if chunk.len() < end {
-                self.truncated = true;
-            }
-            if let Some(i) = nl {
-                self.inner.consume(i + 1);
-                return Ok(Some(self.finish()));
-            }
-            self.inner.consume(end);
-        }
-    }
-
-    fn finish(&mut self) -> String {
-        let bytes = std::mem::take(&mut self.buf);
-        let truncated = self.truncated;
-        self.truncated = false;
-        let mut s = String::from_utf8_lossy(&bytes).into_owned();
-        if s.ends_with('\r') {
-            s.pop();
-        }
-        if truncated {
-            s.push_str(CHILD_LINE_MARK);
-        }
-        s
-    }
-}
 
 fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
     buf.push_str(line);
@@ -1877,40 +1807,6 @@ fn display_args(spec: &CommandSpec) -> Vec<String> {
 mod tests {
     use super::*;
     use std::process::{Command as StdCommand, Stdio as StdStdio};
-
-    #[tokio::test]
-    async fn a_child_line_without_a_newline_is_capped_and_the_next_line_is_kept() {
-        let mut raw = vec![b'a'; MAX_CHILD_LINE + 1000];
-        raw.extend(b"\nsecond\n");
-        let mut lines = BoundedLines::new(tokio::io::BufReader::new(std::io::Cursor::new(raw)));
-        let first = lines.next_line().await.unwrap().unwrap();
-        assert!(first.ends_with(CHILD_LINE_MARK), "{first}");
-        assert!(first.len() < MAX_CHILD_LINE + CHILD_LINE_MARK.len() + 8);
-        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("second"));
-        assert!(lines.next_line().await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn a_child_line_ending_at_eof_without_newline_is_capped() {
-        let raw = vec![b'b'; MAX_CHILD_LINE + 4096];
-        let mut lines = BoundedLines::new(tokio::io::BufReader::with_capacity(
-            8192,
-            std::io::Cursor::new(raw),
-        ));
-        let line = lines.next_line().await.unwrap().unwrap();
-        assert!(line.ends_with(CHILD_LINE_MARK));
-        assert_eq!(line.len(), MAX_CHILD_LINE + CHILD_LINE_MARK.len());
-        assert!(lines.next_line().await.unwrap().is_none());
-
-        let mut short = BoundedLines::new(tokio::io::BufReader::new(std::io::Cursor::new(
-            b"tail-without-nl".to_vec(),
-        )));
-        assert_eq!(
-            short.next_line().await.unwrap().as_deref(),
-            Some("tail-without-nl")
-        );
-        assert!(short.next_line().await.unwrap().is_none());
-    }
 
     #[test]
     fn kill_process_tree_reaches_setsid_grandchild() {
