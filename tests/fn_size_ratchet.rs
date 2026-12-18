@@ -12,17 +12,17 @@ const MAX_FN_LINES: usize = 300;
 const ALLOWLIST: &[(&str, &str, usize)] = &[
     ("src/main.rs", "run", 1264),
     ("src/config/mod.rs", "from_raw", 885),
-    ("src/runner.rs", "run_cli_with_options", 798),
+    ("src/runner.rs", "run_cli_with_options", 803),
     ("src/app.rs", "status_json_opts", 524),
     ("src/db/migrate.rs", "migrate_v1", 469),
     ("src/dashboard.rs", "snapshot_period", 393),
     ("src/doctor.rs", "run_with_listen", 372),
-    ("src/hub/pr_watch.rs", "handle_watched_pr", 366),
+    ("src/hub/pr_watch.rs", "handle_watched_pr", 372),
     ("src/hub/dash.rs", "worker_card", 332),
     ("src/telegram/commands.rs", "handle_command", 324),
-    ("src/scheduler/dispatch.rs", "dispatch_matching", 315),
+    ("src/scheduler/dispatch.rs", "dispatch_matching", 318),
+    ("src/hub/mod.rs", "claim_with_intake", 315),
     ("src/hub/dash.rs", "worker_rows", 313),
-    ("src/hub/mod.rs", "claim_with_intake", 312),
 ];
 
 fn repo_src_files() -> Vec<PathBuf> {

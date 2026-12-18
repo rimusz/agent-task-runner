@@ -147,7 +147,7 @@ fn reply(chat: i64, text: String) -> Outgoing {
 
 /// Both settings for this chat, in words.
 pub(super) fn settings_text(shared: &Shared, chat: i64) -> String {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let chat_line = match super::assistant::chat_assistant_provider(shared, chat) {
         Some(p) => format!(
             "{p}{}",
@@ -166,7 +166,7 @@ pub(super) fn settings_text(shared: &Shared, chat: i64) -> String {
 
 /// `/model`, `/model <provider> [model]`, `/model reset`.
 pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     // Changing it is owner-only, like `/assistant` (#402); showing it is not.
     if !args.is_empty() && super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(
@@ -236,7 +236,7 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
 
 /// `/task_model`, `/task_model <provider> [model]`, `/task_model reset`.
 pub(super) fn handle_task_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     // Changing it is owner-only, like `/assistant` (#402); showing it is not.
     if !args.is_empty() && super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(
