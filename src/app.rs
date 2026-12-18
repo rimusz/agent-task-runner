@@ -1910,6 +1910,7 @@ pub fn print_tasks(
     }
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
+    println!("key\trepo\tstatus\tprovider\tsession\tworktree\tshadow\tupdated");
     // Sampled once for the whole list, on the first queued task.
     let mut view: Option<QueuedWaitView> = None;
     for t in shared.db.list_tasks()? {
@@ -2552,6 +2553,12 @@ fn snapshot_for_command(shared: &Shared, cli: &StatusCli) -> Value {
     v
 }
 
+/// Clear the screen and print `body` as one write, so a slow snapshot
+/// never leaves a blank terminal between the two.
+fn watch_redraw(body: &str) -> String {
+    format!("\x1b[H\x1b[2J{body}")
+}
+
 fn print_status_once(shared: &Shared, cli: &StatusCli) -> Value {
     let v = snapshot_for_command(shared, cli);
     if cli.json {
@@ -2614,8 +2621,19 @@ pub fn run_status(shared: &Shared, cli: &StatusCli) -> ExitCode {
             });
         }
         let interval = Duration::from_secs(secs);
+        let redraw = io::stdout().is_terminal();
         loop {
-            let last = print_status_once(shared, cli);
+            // Build the frame before clearing. A hub fetch can take seconds,
+            // and wiping first would leave the terminal blank until it returns.
+            let last = if redraw {
+                let v = snapshot_for_command(shared, cli);
+                let body = format_status_table_from(shared, cli, &v);
+                print!("{}", watch_redraw(&body));
+                let _ = io::stdout().flush();
+                v
+            } else {
+                print_status_once(shared, cli)
+            };
             if sleep_or_stdin_eof(interval, &rx, tty) {
                 return check_exit(cli, &last);
             }
@@ -2961,6 +2979,12 @@ cli = "/bin/true"
             task_slot_wait_in(&shared, &cfg, &t, &view).as_deref(),
             Some("waiting: CPU load high")
         );
+    }
+
+    #[test]
+    fn watch_redraw_clears_and_prints_in_one_string() {
+        let frame = watch_redraw("Needs you: 1 failing, 0 waiting\n");
+        assert!(frame.starts_with("\x1b[H\x1b[2JNeeds you:"), "{frame}");
     }
 
     #[test]
