@@ -420,7 +420,9 @@ github = "example/app-repo"
         let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let worker_url = format!("http://{}", redirector.local_addr().unwrap());
         let red_srv = tokio::spawn(async move {
-            let app = axum::Router::new().fallback(move || {
+            // Read the POST body before redirecting, so the server never
+            // closes with bytes unread (a reset on macOS, not the 307).
+            let app = axum::Router::new().fallback(move |_body: axum::body::Bytes| {
                 let to = to.clone();
                 async move { axum::response::Redirect::temporary(&to) }
             });
