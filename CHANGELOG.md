@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Dispatch no longer stops the whole pass when one task errors, and that task is skipped with a growing wait (from 500ms, capped at 30s) instead of being tried again every 100ms. A pass that cannot read the task list waits the same way. A migration statement that fails for a reason other than "already exists" or a duplicate column now stops startup and names the statement. A new task key is reserved in one database transaction, so two creates with the same title cannot take one key. A line read from an agent CLI is capped (64KiB, then `…[truncated]`), including a line with no newline. `atr add` sends `Idempotency-Key` on `POST /tasks`. LOCKSTEP: none.
+- Destructive commands now preview and confirm, the same way `atr reset` does. `atr gc`, `atr rollback`, `atr tasks rm`, `atr lessons clear`, `atr github token remove`, and `atr service uninstall` take `--dry-run` (show the plan, change nothing) and `--yes` (skip the prompt). Without a terminal and without `--yes`, they fail instead of waiting for input.
 
 ## v0.1.95 (2026-12-17)
 
