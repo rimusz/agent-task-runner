@@ -2614,9 +2614,25 @@ sleep 30
         run_timeout: Duration,
         prompt: &str,
     ) -> RunResult {
+        run_cli_with_stdin_prompt_and_startup(
+            script_body,
+            run_timeout,
+            Duration::from_secs(5),
+            prompt,
+        )
+        .await
+    }
+
+    async fn run_cli_with_stdin_prompt_and_startup(
+        script_body: &str,
+        run_timeout: Duration,
+        startup_timeout: Duration,
+        prompt: &str,
+    ) -> RunResult {
         let (_dir, db, cfg, mut provider, wt, files_dir, run_id, turn_id) =
             make_runner_test_env(script_body, Duration::from_secs(5), run_timeout);
         provider.prompt_mode = "stdin".into();
+        provider.health.startup_timeout = startup_timeout;
         tokio::time::timeout(
             Duration::from_secs(30),
             run_cli_with_wakeup_grace(
@@ -2717,6 +2733,55 @@ exit 3
         assert_eq!(res.outcome, "failed");
         assert_eq!(res.exit_code, Some(3));
         assert!(res.stderr.contains("bad flag"), "stderr: {}", res.stderr);
+    }
+
+    #[tokio::test]
+    async fn run_cli_cli_quiet_until_it_has_read_a_large_prompt_succeeds() {
+        // Nothing on stdout until the whole prompt is read: the write must
+        // not need any output from the CLI to make progress.
+        let prompt = big_prompt();
+        let res = run_cli_with_stdin_prompt(
+            r#"
+n=$(wc -c | tr -d ' ')
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"stdin bytes: $n\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}"
+"#,
+            Duration::from_secs(20),
+            &prompt,
+        )
+        .await;
+        assert_eq!(res.outcome, "success", "stderr: {}", res.stderr);
+        assert!(
+            res.snippet
+                .contains(&format!("stdin bytes: {}", prompt.len())),
+            "{:?}",
+            res.snippet
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_startup_timeout_covers_a_cli_slow_to_read_a_large_prompt() {
+        // The startup timeout counts while the prompt is still being written:
+        // a CLI with no stdout by then is `unavailable`, even though it would
+        // have read its stdin and answered later.
+        let started = Instant::now();
+        let res = run_cli_with_stdin_prompt_and_startup(
+            r#"
+sleep 5
+cat > /dev/null
+echo '{"type":"result","subtype":"success","result":"late","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+            Duration::from_secs(20),
+            Duration::from_millis(400),
+            &big_prompt(),
+        )
+        .await;
+        assert_eq!(res.outcome, "unavailable");
+        assert_eq!(res.classified, Some(ErrorClass::Unavailable));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "startup timeout must fire before the CLI reads, elapsed={:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
