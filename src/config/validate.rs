@@ -66,7 +66,7 @@ pub fn unknown_keys(text: &str) -> Vec<UnknownKey> {
 
 pub(super) fn parse_raw(text: &str) -> Result<(RawConfig, Vec<UnknownKey>)> {
     let mut paths = Vec::new();
-    let de = toml::Deserializer::new(text);
+    let de = toml::Deserializer::parse(text).context("parse config toml")?;
     let raw: RawConfig = serde_ignored::deserialize(de, |path| paths.push(path.to_string()))
         .context("parse config toml")?;
     let known = known_field_names();
