@@ -14,7 +14,7 @@ mod pool;
 mod task_end;
 
 pub use disk::{below_min, free_mb, human, usage, Usage};
-pub use task_end::{on_task_end, Outcome};
+pub use task_end::{on_task_end, settle_ended, Outcome};
 
 #[derive(Debug, Default, Clone)]
 pub struct GcReport {

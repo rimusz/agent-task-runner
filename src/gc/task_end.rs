@@ -278,6 +278,15 @@ pub fn on_task_end(shared: &Shared, key: &str) -> Outcome {
     outcome
 }
 
+/// [`on_task_end`] for `key` with the config and db given, for a caller that
+/// has no `Shared` (a task about to take the branch another finished task's
+/// tree is still on). Does nothing unless every rule in [`plan`] holds.
+pub fn settle_ended(cfg: &Config, db: &Db, key: &str) -> Outcome {
+    let outcome = settle(cfg, db, key, false);
+    log_outcome(key, &outcome, false);
+    outcome
+}
+
 /// Tasks that came to rest in the last `window` without a run ending (a
 /// cancel from another process, the task timeout, a reconcile).
 pub(super) fn sweep_recent(shared: &Shared, window: Duration) {

@@ -382,6 +382,16 @@ pub(super) async fn run_claimed_with_proof_timings(
     // A task on a named branch holds the gate alone from its check of the
     // other trees on the branch until its own tree is on it: two tasks on
     // the same branch cannot both pass the check (#302).
+    // A finished task's own tree may still be on the branch: gc removes it
+    // after the task's slot is released, a moment after this task could be
+    // claimed. Let gc finish that first, so the check below sees the branch
+    // as it will be (a tree that still holds undelivered work stays and
+    // refuses the task, as before).
+    if target.is_some() && ws_kind == crate::task::WorkspaceKind::Git {
+        crate::util::blocking_here(|| {
+            settle_branch_holders(&shared.db, &cfg, &repo, &key, &branch);
+        });
+    }
     // The tree work below is git and disk, which can take a while: it must
     // not stall the runtime's other tasks (#556).
     let prepared = crate::util::blocking_here(
@@ -2434,6 +2444,22 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
     shared.kick.notify_waiters();
     Ok(())
+}
+
+/// Settle (gc) every other task whose tree is on `branch`: a task that ended
+/// and whose tree gc has not removed yet must not count as another tree.
+fn settle_branch_holders(
+    db: &crate::db::Db,
+    cfg: &Config,
+    repo: &std::path::Path,
+    key: &str,
+    branch: &str,
+) {
+    for other in worktree::trees_on_branch(repo, branch) {
+        if let Ok(Some(task)) = db.task_on_worktree(&other, key) {
+            let _ = crate::gc::settle_ended(cfg, db, &task);
+        }
+    }
 }
 
 /// Close a proof lane whose GitHub issue or pull request is already merged or
