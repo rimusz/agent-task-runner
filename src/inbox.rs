@@ -47,7 +47,7 @@ struct InboxFile {
 pub async fn poll_loop(shared: Arc<Shared>) {
     loop {
         let interval = {
-            let cfg = shared.config.read().unwrap();
+            let cfg = crate::util::read_or_recover(&shared.config);
             cfg.inbox_sources()
                 .iter()
                 .map(|s| s.poll_interval)
@@ -67,7 +67,7 @@ pub fn poll_once(shared: &Shared) -> Result<()> {
         tracing::debug!("intake paused; skip inbox poll");
         return Ok(());
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.intake_allows(SourceKind::Inbox) {
         return Ok(());
     }
@@ -116,8 +116,10 @@ fn poll_dir(shared: &Shared, dir: &Path, max_bytes: u64) -> Result<()> {
             Err(e) => {
                 tracing::warn!(file = %path.display(), "inbox reject: {e:#}");
                 let dest = unique_dest(&dir.join("failed"), &path);
-                let _ = fs::rename(&path, &dest);
-                let _ = fs::write(dest.with_extension("error.txt"), format!("{e:#}\n"));
+                use crate::util::ResultLogExt;
+                fs::rename(&path, &dest).or_log("inbox.rename_failed");
+                fs::write(dest.with_extension("error.txt"), format!("{e:#}\n"))
+                    .or_log("inbox.write_error");
             }
         }
     }
@@ -158,7 +160,7 @@ fn ingest_file(shared: &Shared, inbox: &Path, path: &Path, max_bytes: u64) -> Re
     if prompt.is_empty() {
         bail!("missing prompt");
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     task::check_prompt_bytes(&prompt, cfg.max_prompt_bytes.min(max_bytes))?;
     let title = if spec.title.trim().is_empty() {
         task::title_from_prompt(&prompt)
@@ -268,10 +270,11 @@ pub fn write_result_file(inbox_or_results: &Path, key: &str, payload: &serde_jso
     } else {
         inbox_or_results.join("results")
     };
-    let _ = fs::create_dir_all(&dir);
+    use crate::util::ResultLogExt;
+    fs::create_dir_all(&dir).or_log("inbox.create_results_dir");
     let path = dir.join(format!("{key}.json"));
     if let Ok(text) = serde_json::to_string_pretty(payload) {
-        let _ = fs::write(path, text);
+        fs::write(path, text).or_log("inbox.write_result");
     }
 }
 

@@ -164,11 +164,16 @@ pub enum Confirm {
 }
 
 pub fn confirm_mode(yes: bool, dry_run: bool, tty: bool) -> Result<Confirm> {
+    confirm_named("atr reset", yes, dry_run, tty)
+}
+
+/// Same rules as [`confirm_mode`], with the command name in the error.
+pub fn confirm_named(cmd: &str, yes: bool, dry_run: bool, tty: bool) -> Result<Confirm> {
     if yes || dry_run {
         return Ok(Confirm::Skip);
     }
     if !tty {
-        bail!("atr reset needs confirmation; re-run in a terminal or pass --yes");
+        bail!("{cmd} needs confirmation; re-run in a terminal or pass --yes");
     }
     Ok(Confirm::Ask)
 }
@@ -194,6 +199,14 @@ mod tests {
         assert_eq!(confirm_mode(false, false, true).unwrap(), Confirm::Ask);
         assert!(confirm_mode(false, false, false).is_err());
         assert!(answer_is_yes(" Y\n") && answer_is_yes("yes") && !answer_is_yes("n"));
+        let err = confirm_named("atr gc", false, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("atr gc") && err.contains("--yes"), "{err}");
+        assert_eq!(
+            confirm_named("atr gc", true, false, false).unwrap(),
+            Confirm::Skip
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::db::{Db, HubLane};
+use crate::util::ResultLogExt;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -356,7 +357,8 @@ pub fn reset(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("manual reset");
-    let _ = db.hub_record_event(&repo, issue, "", "cycle_reset", why);
+    db.hub_record_event(&repo, issue, "", "cycle_reset", why)
+        .or_log("db.hub_record_event");
     let kept = match &watch {
         WatchReset::KeptLock(key) => {
             format!("; kept the lock on fix {key} until the worker says it finished")

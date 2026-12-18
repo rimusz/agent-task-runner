@@ -11,6 +11,7 @@ use crate::doctor::{self, Check, Report, Status};
 use crate::prompt;
 use crate::rfc3339;
 use crate::scheduler;
+use crate::util::ResultLogExt;
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -55,7 +56,7 @@ pub struct TickReport {
 
 /// Serve / tests: reap, settle, cleanup once. Health is [`check_and_write`].
 pub fn tick(shared: &Shared) -> Result<TickReport> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.selfheal.enabled {
         return Ok(TickReport::default());
     }
@@ -79,7 +80,7 @@ pub fn tick(shared: &Shared) -> Result<TickReport> {
 pub async fn selfheal_loop(shared: Arc<Shared>) {
     let mut last_check = Timestamp::now() - SignedDuration::from_mins(60);
     loop {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         let interval = if cfg.selfheal.enabled {
             cfg.selfheal.interval.max(Duration::from_secs(1))
         } else {
@@ -113,7 +114,7 @@ pub async fn selfheal_loop(shared: Arc<Shared>) {
 /// Reap one dead open run. First death (and not already `restarted`/`reaped`)
 /// re-queues; a second death marks `needs_attention`. Never kills a live PID.
 pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
-    if shared.inflight.lock().unwrap().contains_key(key) {
+    if crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
         return Ok(false);
     }
     if !scheduler::serve_dispatches(key) {
@@ -130,7 +131,7 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
         crate::db::RunPidState::Live | crate::db::RunPidState::Unknown => return Ok(false),
         crate::db::RunPidState::Gone | crate::db::RunPidState::None => {}
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if run.pid.filter(|p| *p > 0).is_none()
         && !age_exceeds(run.started.as_str(), cfg.selfheal.stuck_timeout)
     {
@@ -155,7 +156,10 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
             .enqueue_message(key, prompt::REAP_CONTINUE, "selfheal")?;
     }
     if task.result_text.is_empty() {
-        let _ = shared.db.set_task_result(key, REAP_RESULT, "", None);
+        shared
+            .db
+            .set_task_result(key, REAP_RESULT, "", None)
+            .or_log("db.set_task_result");
     }
     shared.db.set_status(key, "queued")?;
     record(shared, "requeue", key, "agent process gone; re-queued once");
@@ -170,7 +174,7 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
 
 /// Running with no open run (setup died). Same once/exhaust rules.
 pub fn reap_running_without_run(shared: &Shared, task: &Task) -> Result<bool> {
-    if shared.inflight.lock().unwrap().contains_key(&task.key) {
+    if crate::util::lock_or_recover(&shared.inflight).contains_key(&task.key) {
         return Ok(false);
     }
     if !scheduler::serve_dispatches(&task.key) {
@@ -195,7 +199,10 @@ pub fn reap_running_without_run(shared: &Shared, task: &Task) -> Result<bool> {
             .enqueue_message(&task.key, prompt::REAP_CONTINUE, "selfheal")?;
     }
     if task.result_text.is_empty() {
-        let _ = shared.db.set_task_result(&task.key, REAP_RESULT, "", None);
+        shared
+            .db
+            .set_task_result(&task.key, REAP_RESULT, "", None)
+            .or_log("db.set_task_result");
     }
     shared.db.set_status(&task.key, "queued")?;
     record(
@@ -222,7 +229,10 @@ fn exhaust_task(shared: &Shared, key: &str, reason: &str) -> Result<bool> {
         let cfg = crate::util::read_or_recover(&shared.config).clone();
         crate::runnerlock::release_for_task(&cfg, key);
     }
-    let _ = shared.db.set_task_result(key, reason, "", None);
+    shared
+        .db
+        .set_task_result(key, reason, "", None)
+        .or_log("db.set_task_result");
     shared.db.set_status(key, "needs_attention")?;
     record(shared, "needs_attention", key, reason);
     tracing::info!(task = %key, reason, "selfheal needs_attention");
@@ -266,7 +276,7 @@ fn settle_waiting(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Res
         if crate::telegram::is_assistant_key(&t.key) || crate::tui::is_tui_key(&t.key) {
             continue;
         }
-        if shared.inflight.lock().unwrap().contains_key(&t.key) {
+        if crate::util::lock_or_recover(&shared.inflight).contains_key(&t.key) {
             continue;
         }
         if !shared.db.pending_messages(&t.key)?.is_empty() {
@@ -280,7 +290,10 @@ fn settle_waiting(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Res
         }
         shared.db.set_status(&t.key, "done")?;
         if t.result_text.is_empty() {
-            let _ = shared.db.set_task_result(&t.key, SETTLE_REASON, "", None);
+            shared
+                .db
+                .set_task_result(&t.key, SETTLE_REASON, "", None)
+                .or_log("db.set_task_result");
         }
         record(shared, "settle", &t.key, SETTLE_REASON);
         tracing::info!(
@@ -393,7 +406,7 @@ fn keep_pool_slot(t: &Task, shared: &Shared, cfg: &Config) -> bool {
     if t.status == "running" || t.status == "queued" {
         return true;
     }
-    if shared.inflight.lock().unwrap().contains_key(&t.key) {
+    if crate::util::lock_or_recover(&shared.inflight).contains_key(&t.key) {
         return true;
     }
     !age_exceeds(&t.updated, cfg.selfheal.slot_grace)
@@ -577,7 +590,10 @@ fn live_run_pids(db: &Db) -> Result<Vec<i64>> {
 }
 
 fn running_keys(shared: &Shared) -> Vec<String> {
-    let inflight: Vec<String> = shared.inflight.lock().unwrap().keys().cloned().collect();
+    let inflight: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
+        .keys()
+        .cloned()
+        .collect();
     let mut keys = inflight;
     if let Ok(tasks) = shared.db.list_tasks() {
         for t in tasks {
@@ -594,7 +610,9 @@ fn belongs_to_running_task(shared: &Shared, path: &Path) -> bool {
         return false;
     };
     for t in tasks {
-        if t.status != "running" && !shared.inflight.lock().unwrap().contains_key(&t.key) {
+        if t.status != "running"
+            && !crate::util::lock_or_recover(&shared.inflight).contains_key(&t.key)
+        {
             continue;
         }
         if let Some(wt) = t.worktree.as_deref().filter(|s| !s.is_empty()) {
@@ -637,7 +655,7 @@ fn record(shared: &Shared, kind: &str, task: &str, reason: &str) {
         acts.drain(..skip);
     }
     if let Ok(s) = serde_json::to_string(&acts) {
-        let _ = shared.db.meta_set(ACTIONS_META, &s);
+        shared.db.meta_set(ACTIONS_META, &s).or_log("db.meta_set");
     }
 }
 
@@ -665,7 +683,7 @@ pub fn load_health_file(cfg: &SelfhealConfig) -> Option<Value> {
 /// Doctor checks plus queue/disk checks; write health.json and health.txt.
 /// Notify `[notify] command` on a new FAIL or recovery, de-duplicated.
 pub async fn check_and_write(shared: &Shared) -> Result<Value> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let mut report = doctor::run_with_listen(
         &cfg,
         &shared.config_path,
@@ -698,7 +716,7 @@ pub fn push_queue_checks(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared)
 
 fn stuck_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
     let mut stuck = Vec::new();
-    let inflight = shared.inflight.lock().unwrap().clone();
+    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
     if let Ok(tasks) = shared.db.list_tasks() {
         for t in tasks {
             if t.status != "running" {
@@ -1017,7 +1035,7 @@ fn maybe_alert(shared: &Shared, cfg: &Config, snap: &Value) {
         .ok()
         .flatten()
         .unwrap_or_else(|| "ok".into());
-    let _ = shared.db.meta_set(ALERT_META, now);
+    shared.db.meta_set(ALERT_META, now).or_log("db.meta_set");
     let kind = if prev != "fail" && now == "fail" {
         Some("selfheal_failed")
     } else if prev == "fail" && now != "fail" {
@@ -1047,7 +1065,7 @@ fn maybe_alert(shared: &Shared, cfg: &Config, snap: &Value) {
 }
 
 pub fn status_json(shared: &Shared) -> Value {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let file = load_health_file(&cfg.selfheal).unwrap_or(json!(null));
     json!({
         "enabled": cfg.selfheal.enabled,

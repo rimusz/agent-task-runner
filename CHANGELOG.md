@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Orphan CLI reaping and run-PID liveness checks now record and verify an OS process start token (`runs.pid_started`, schema 14) instead of trusting bare PIDs and substring `ps` command matching (#556). When a recorded PID's start token no longer matches (PID reuse), atr leaves the unrelated process alone and closes/recovers the run instead of wedging the task in `running`; while a process still exists at a recorded PID whose identity cannot be checked (a migrated row without a start token, or a failed token read), atr never kills it and keeps the run open: the task is parked in `needs_attention`, its worktree and pool slot stay held, pending messages are not dispatched and `atr cancel --force` refuses, until that process exits; then the run is reclaimed as usual. Leftover-descendant and dev-server reaping also signal a pid only while its start token still matches. LOCKSTEP: additive state db schema 14 (`runs.pid_started`).
+- Destructive commands now preview and confirm, the same way `atr reset` does. `atr gc`, `atr rollback`, `atr tasks rm`, `atr lessons clear`, `atr github token remove`, and `atr service uninstall` take `--dry-run` (show the plan, change nothing) and `--yes` (skip the prompt). Without a terminal and without `--yes`, they fail instead of waiting for input.
 
 ## v0.1.95 (2026-12-17)
 

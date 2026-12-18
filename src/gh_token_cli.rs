@@ -290,7 +290,8 @@ pub fn set(config_path: &Path, owner: &str, env_var: Option<&str>, token: &str) 
     let replaced = write_env_atomic(&shadow, &env, Some(token))?;
     write_config(config_path, &new_text)?;
     if let Some(p) = prev.filter(|p| *p != env) {
-        let _ = write_env_atomic(&shadow, &p, None);
+        use crate::util::ResultLogExt;
+        write_env_atomic(&shadow, &p, None).or_log("gh_token.write_env_atomic");
     }
     let mut out = format!(
         "{} {env} in {} (0600); [github.tokens] {owner} = \"{env}\"\n",

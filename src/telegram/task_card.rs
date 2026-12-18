@@ -103,7 +103,7 @@ pub(super) fn diffstat(diff: &str) -> (usize, usize, usize, Vec<(String, usize, 
 }
 
 fn secrets_for(shared: &Shared) -> Vec<String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path))
 }
 
@@ -173,7 +173,7 @@ fn task_card_with(
     fresh: &str,
     delivered: bool,
 ) -> Option<(String, Option<Value>)> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
     let t = shared.db.get_task(key).ok().flatten()?;
     let last = shared
@@ -546,7 +546,9 @@ fn send_doc_note(shared: &Shared, chat: i64, name: &str, bytes: &[u8], caption: 
             None,
         );
     }
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let sent = match bot_token(&cfg) {
         Some(token) if allowed_chats(&cfg).contains(&chat) => {
             super::client::send_document(&cfg, &token, chat, name, bytes, caption).is_ok()
@@ -635,7 +637,7 @@ pub(super) fn task_callback(
             &format!("Retry {key}?"),
         ),
         "sp" => {
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = crate::util::read_or_recover(&shared.config).clone();
             match super::watch::next_provider(shared, &cfg, &key) {
                 Some(p) => confirm(
                     chat,
@@ -670,7 +672,9 @@ pub(super) fn reply_chat(cfg: &TelegramConfig, task: &Task) -> Option<i64> {
 /// action buttons. Built straight from the task so the caller can send it
 /// without going through the `[telegram] events` filter.
 pub(super) fn task_reply_outgoing(shared: &Shared, task: &Task, text: &str) -> Option<Outgoing> {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let chat = reply_chat(&cfg, task)?;
     let mut t = task.clone();
     if t.result_text.trim().is_empty() {
@@ -694,7 +698,7 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
     let Some(o) = task_reply_outgoing(shared, task, text) else {
         return false;
     };
-    let full = shared.config.read().unwrap().clone();
+    let full = crate::util::read_or_recover(&shared.config).clone();
     // #447 part 2: the hub's bot sends it when this worker has none.
     if crate::hub_report::leave_reply_to_hub(
         shared,

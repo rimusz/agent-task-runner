@@ -5,6 +5,7 @@ use crate::providers::{check_version, hit_ratio_from_sums, VersionCheck};
 use crate::runner::terminate_tree_now;
 use crate::scheduler::{self, reconcile};
 use crate::status::{self, Caps, Enrich, GroupFilter, GroupRow};
+use crate::util::ResultLogExt;
 use anyhow::{bail, Result};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
@@ -475,7 +476,9 @@ impl Shared {
             (!keeps_source).then_some(source_kind.as_str()),
         )?;
         if let Some(title) = opts.title.as_deref().filter(|s| !s.is_empty()) {
-            let _ = self.db.set_task_title(key, title);
+            self.db
+                .set_task_title(key, title)
+                .or_log("db.set_task_title");
         }
         if shadow {
             self.db.mark_shadow(key)?;
@@ -522,7 +525,9 @@ impl Shared {
                 .get_task(key)?
                 .is_some_and(|t| crate::slots::never_plans(&cfg, &t))
         {
-            let _ = self.db.set_task_role(key, "plan");
+            self.db
+                .set_task_role(key, "plan")
+                .or_log("db.set_task_role");
         }
         if let Some(t) = opts.target_branch.as_ref() {
             crate::target_branch::set(&self.db, key, t)?;
@@ -565,7 +570,8 @@ impl Shared {
         if !opts.after.is_empty() {
             crate::deps::set_after(&self.db, key, &opts.after)?;
         }
-        let _ = crate::scheduler::reclaim_dead_open_run(self, key);
+        crate::scheduler::reclaim_dead_open_run(self, key)
+            .or_log("scheduler.reclaim_dead_open_run");
         let running = crate::util::lock_or_recover(&self.inflight).contains_key(key)
             || self.db.task_is_running(key)?
             || self.db.open_run_for_task(key)?.is_some();
@@ -600,9 +606,9 @@ impl Shared {
 
     pub fn set_intake_paused(&self, paused: bool) {
         self.intake_paused.store(paused, Ordering::Relaxed);
-        let _ = self
-            .db
-            .meta_set("intake_paused", if paused { "1" } else { "0" });
+        self.db
+            .meta_set("intake_paused", if paused { "1" } else { "0" })
+            .or_log("db.meta_set");
         self.github_wake.notify_one();
     }
 
@@ -624,10 +630,7 @@ impl Shared {
         // session tends to say "already done" and stop. Providers with a shell
         // resume their session as in v0.1.34, except a planning run: its session
         // is read-only and the next run must not inherit it. The worktree is kept.
-        let no_shell = self
-            .config
-            .read()
-            .unwrap()
+        let no_shell = crate::util::read_or_recover(&self.config)
             .provider(t.provider.as_deref().unwrap_or_default())
             .is_some_and(|p| !p.has_shell());
         if (no_shell || t.role == "plan") && !crate::telegram::is_assistant_key(key) {
@@ -650,7 +653,7 @@ impl Shared {
         }
         self.db.set_status(key, "queued")?;
         // Dependents held because this task failed go back to waiting.
-        let _ = crate::deps::release_dependents(&self.db, key);
+        crate::deps::release_dependents(&self.db, key).or_log("deps.release_dependents");
         self.kick.notify_waiters();
         Ok(())
     }
@@ -805,10 +808,12 @@ impl Shared {
             }
             self.db.finish_run(info.run_id, "cancelled", Some(-2))?;
             self.db.set_status(key, "failed")?;
-            let _ = self.db.release_pool_slots(key);
+            self.db
+                .release_pool_slots(key)
+                .or_log("db.release_pool_slots");
             self.release_inflight(key, &info.kill);
             self.swarm.prune_if_settled(&self.db, key);
-            let _ = crate::deps::hold_dependents(&self.db, key);
+            crate::deps::hold_dependents(&self.db, key).or_log("deps.hold_dependents");
             {
                 let cfg = crate::util::read_or_recover(&self.config).clone();
                 crate::runnerlock::release_for_task(&cfg, key);
@@ -823,7 +828,9 @@ impl Shared {
                     );
                 }
                 live.kill_tree();
-                let _ = self.db.finish_run(live.run_id, "cancelled", Some(-2));
+                self.db
+                    .finish_run(live.run_id, "cancelled", Some(-2))
+                    .or_log("db.finish_run");
             } else if let Some(pid) = self.unverified_run_pid(key)? {
                 // Cannot kill it safely and must not free its worktree (#556).
                 bail!(
@@ -833,12 +840,16 @@ impl Shared {
                 bail!("task {key} is running; re-run with --force to cancel");
             } else if force {
                 if let Ok(Some(run_id)) = self.db.open_run_for_task(key) {
-                    let _ = self.db.finish_run_if_open(run_id, "cancelled", Some(-2));
+                    self.db
+                        .finish_run_if_open(run_id, "cancelled", Some(-2))
+                        .or_log("db.finish_run_if_open");
                 }
             }
             self.db.set_status(key, "failed")?;
-            let _ = self.db.release_pool_slots(key);
-            let _ = crate::deps::hold_dependents(&self.db, key);
+            self.db
+                .release_pool_slots(key)
+                .or_log("db.release_pool_slots");
+            crate::deps::hold_dependents(&self.db, key).or_log("deps.hold_dependents");
             {
                 let cfg = crate::util::read_or_recover(&self.config).clone();
                 crate::runnerlock::release_for_task(&cfg, key);
@@ -1412,7 +1423,10 @@ async fn prepare_serve(
     }
     crate::opencode_cfg::apply_ollama_keep_alive(&cfg);
     crate::util::write_pid_for(&cfg, &shared.config_path)?;
-    let _ = shared.db.register_owner(crate::owner::KIND_SERVE);
+    shared
+        .db
+        .register_owner(crate::owner::KIND_SERVE)
+        .or_log("db.register_owner");
     if cfg.shadow.enabled {
         crate::shadow::validate_github_cli(&cfg.github.cli)?;
     }
@@ -2559,10 +2573,7 @@ fn snapshot_for_cli(shared: &Shared, cli: &StatusCli) -> Value {
 }
 
 fn unknown_repo_message(shared: &Shared, repo: &str) -> String {
-    let names: Vec<String> = shared
-        .config
-        .read()
-        .unwrap()
+    let names: Vec<String> = crate::util::read_or_recover(&shared.config)
         .effective_repos()
         .into_iter()
         .map(|r| r.name)
@@ -2635,10 +2646,7 @@ fn sleep_or_stdin_eof(dur: Duration, eof: &std::sync::mpsc::Receiver<()>, tty: b
 /// shown failing section is non-empty.
 pub fn run_status(shared: &Shared, cli: &StatusCli) -> ExitCode {
     if let Some(repo) = cli.repo.as_deref() {
-        if shared
-            .config
-            .read()
-            .unwrap()
+        if crate::util::read_or_recover(&shared.config)
             .resolve_repo_filter(repo)
             .is_none()
         {

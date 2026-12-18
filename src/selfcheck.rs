@@ -21,6 +21,7 @@ use crate::config::Config;
 use crate::db::{Db, Task, HUB_REASSIGN_MARK};
 use crate::doctor::{Check, Report, Status};
 use crate::hub_config::WorkerEntry;
+use crate::util::ResultLogExt;
 use anyhow::Result;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -192,7 +193,7 @@ fn load_set(db: &Db, key: &str) -> BTreeSet<String> {
 
 fn save_set(db: &Db, key: &str, set: &BTreeSet<String>) {
     if let Ok(s) = serde_json::to_string(set) {
-        let _ = db.meta_set(key, &s);
+        db.meta_set(key, &s).or_log("db.meta_set");
     }
 }
 
@@ -270,7 +271,7 @@ pub fn sweep(shared: &Shared, cfg: &Config, io: &dyn Io) -> Sweep {
         alerted,
     };
     if let Ok(j) = serde_json::to_string(&s) {
-        let _ = shared.db.meta_set(LAST_META, &j);
+        shared.db.meta_set(LAST_META, &j).or_log("db.meta_set");
     }
     s
 }
@@ -631,7 +632,7 @@ fn alert(shared: &Shared, cfg: &Config, io: &dyn Io, findings: &[Finding]) -> us
 pub async fn run_loop(shared: Arc<Shared>) {
     let mut first = true;
     loop {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         let wait = if !cfg.selfcheck.enabled {
             Duration::from_secs(60)
         } else if first {
@@ -640,7 +641,7 @@ pub async fn run_loop(shared: Arc<Shared>) {
             cfg.selfcheck.interval
         };
         tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         if !cfg.selfcheck.enabled {
             continue;
         }

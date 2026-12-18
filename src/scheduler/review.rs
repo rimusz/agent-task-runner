@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 
 pub(super) enum ReviewAfter {
     Skip,
@@ -31,10 +32,7 @@ pub(super) async fn maybe_review(
     let prompt = crate::review::review_prompt(key, &diff);
     let run_id = shared.db.start_run(key, &driver.name, &driver.model)?;
     let turn_id = shared.db.start_turn(run_id, key)?;
-    let pid_slot = shared
-        .inflight
-        .lock()
-        .unwrap()
+    let pid_slot = crate::util::lock_or_recover(&shared.inflight)
         .get(key)
         .map(|slot| slot.kill.clone())
         .unwrap_or_else(|| Arc::new(Mutex::new(None)));
@@ -65,8 +63,14 @@ pub(super) async fn maybe_review(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(task = %key, "review: {e:#}");
-            let _ = shared.db.finish_run(run_id, "failed", None);
-            let _ = shared.db.finish_turn(turn_id, "failed");
+            shared
+                .db
+                .finish_run(run_id, "failed", None)
+                .or_log("db.finish_run");
+            shared
+                .db
+                .finish_turn(turn_id, "failed")
+                .or_log("db.finish_turn");
             return Ok(ReviewAfter::Skip);
         }
     };
