@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Destructive commands now preview and confirm, the same way `atr reset` does. `atr gc`, `atr rollback`, `atr tasks rm`, `atr lessons clear`, `atr github token remove`, and `atr service uninstall` take `--dry-run` (show the plan, change nothing) and `--yes` (skip the prompt). Without a terminal and without `--yes`, they fail instead of waiting for input.
+- `atr init`, `atr add`, `atr status`, `atr tasks`, and `atr doctor` include short examples in `--help`. No command or flag was renamed or removed.
 
 ## v0.1.95 (2026-12-17)
 
