@@ -30,24 +30,11 @@ pub fn router(shared: Arc<Shared>) -> Router {
                 4 * crate::hub_report::MAX_BODY,
             )),
         )
-        .route(
-            crate::hub_command::ROUTE,
-            post(hub_command).layer(axum::extract::DefaultBodyLimit::max(
-                crate::hub_command::MAX_BODY,
-            )),
-        )
-        .route(
-            crate::hub_chat::ROUTE,
-            post(worker_chat).layer(axum::extract::DefaultBodyLimit::max(
-                crate::hub_chat::MAX_BODY,
-            )),
-        )
-        .route(
-            crate::hub_task::ROUTE,
-            post(worker_task).layer(axum::extract::DefaultBodyLimit::max(
-                crate::hub_task::MAX_BODY,
-            )),
-        )
+        // The keyed routes check the key from the headers, then read their
+        // own capped body (`keyed_body`, #555).
+        .route(crate::hub_command::ROUTE, post(hub_command))
+        .route(crate::hub_chat::ROUTE, post(worker_chat))
+        .route(crate::hub_task::ROUTE, post(worker_task))
         .route("/tasks/:key", get(get_task))
         .route("/tasks/:key/result", get(get_result))
         .route("/mcp", post(mcp_post).get(mcp_get))
@@ -102,6 +89,7 @@ async fn require_valid_host(
             let ok = host_header_allowed(raw_host, &allowed, None)
                 || host_header_allowed(raw_host, &allowed, tailscale_magic_dns().as_deref());
             if !ok {
+                log_refused(req.uri().path(), "host header denied");
                 drain_body(req).await;
                 return (
                     StatusCode::FORBIDDEN,
@@ -240,10 +228,22 @@ async fn require_write_auth(
 ) -> Response {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     if let Some(deny) = auth_failure(&cfg, req.headers()) {
+        log_refused(req.uri().path(), &refusal_reason(&deny));
         drain_body(req).await;
         return deny;
     }
     next.run(req).await
+}
+
+/// Why [`auth_failure`] refused, for the log (#555): its status code in
+/// words, never the token.
+fn refusal_reason(deny: &Response) -> String {
+    match deny.status() {
+        StatusCode::FORBIDDEN => "origin denied".into(),
+        StatusCode::UNAUTHORIZED => "missing or invalid bearer token".into(),
+        StatusCode::SERVICE_UNAVAILABLE => "no token configured".into(),
+        other => format!("HTTP {}", other.as_u16()),
+    }
 }
 
 fn deny(code: StatusCode, error: String) -> Option<Response> {
@@ -531,28 +531,91 @@ async fn hub_report(
     }
 }
 
+/// The key file a hub route checks (`[hub] command_token_file`).
+fn hub_key(cfg: &crate::config::Config) -> Option<std::path::PathBuf> {
+    cfg.hub.command_token_file.clone()
+}
+
+/// The key file a worker route checks (`[hub_report] command_token_file`).
+fn worker_key(cfg: &crate::config::Config) -> Option<std::path::PathBuf> {
+    cfg.hub_report.command_token_file.clone()
+}
+
+/// A keyed POST route (#555): refuse a foreign `Origin`, and a missing or
+/// wrong bearer key when the key file is set and readable, from the headers
+/// alone, before the body is read; then read at most `limit` bytes. Every
+/// refusal is logged (never the key). The route's own `receive` checks the
+/// key again and answers the cases left (no key file: 503). Returns the
+/// `Authorization` header and the body.
+async fn keyed_body(
+    shared: &Arc<Shared>,
+    req: axum::extract::Request,
+    limit: usize,
+    key_file: fn(&crate::config::Config) -> Option<std::path::PathBuf>,
+    route: &'static str,
+) -> std::result::Result<(Option<String>, Bytes), Box<Response>> {
+    let (listen, path) = {
+        let cfg = crate::util::read_or_recover(&shared.config);
+        (cfg.listen.clone(), key_file(&cfg))
+    };
+    let refuse = |code: StatusCode, why: &str| {
+        Box::new((code, Json(json!({"ok": false, "error": why}))).into_response())
+    };
+    let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+    if !crate::mcp::origin_allowed(origin, &listen) {
+        log_refused(route, "origin denied");
+        drain_body(req).await;
+        return Err(refuse(StatusCode::FORBIDDEN, "origin denied"));
+    }
+    let auth = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if let Some(want) = path.as_deref().and_then(crate::hub_command::read_key) {
+        let why = match auth.as_deref().and_then(crate::mcp::bearer_token) {
+            None => Some("missing key"),
+            Some(got) if !crate::mcp::tokens_equal(&got, &want) => Some("invalid key"),
+            Some(_) => None,
+        };
+        if let Some(why) = why {
+            log_refused(route, why);
+            drain_body(req).await;
+            return Err(refuse(StatusCode::UNAUTHORIZED, why));
+        }
+    }
+    match axum::body::to_bytes(req.into_body(), limit).await {
+        Ok(body) => Ok((auth, body)),
+        Err(_) => {
+            log_refused(route, "request too large");
+            Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "request too large"))
+        }
+    }
+}
+
+/// #555: one log line per refused request: the route and why, never a key
+/// or token.
+fn log_refused(route: &str, why: &str) {
+    tracing::warn!(route, why, "http: refused a request");
+}
+
 /// Hub only: `/drain`, `/undrain` and `/hosts` from a chat bot that runs
 /// in another process (`[hub_report] command_token_file` on its side). Needs
 /// the key in `[hub] command_token_file`; off while that is empty. A browser
 /// page cannot post here (foreign `Origin` is refused).
-async fn hub_command(
-    State(shared): State<Arc<Shared>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let listen = crate::util::read_or_recover(&shared.config).listen.clone();
-    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    if !crate::mcp::origin_allowed(origin, &listen) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"ok": false, "error": "origin denied"})),
-        )
-            .into_response();
-    }
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+async fn hub_command(State(shared): State<Arc<Shared>>, req: axum::extract::Request) -> Response {
+    let (auth, body) = match keyed_body(
+        &shared,
+        req,
+        crate::hub_command::MAX_BODY,
+        hub_key,
+        "hub command",
+    )
+    .await
+    {
+        Ok(got) => got,
+        Err(deny) => return *deny,
+    };
     match tokio::task::spawn_blocking(move || {
         crate::hub_command::receive(&shared, auth.as_deref(), &body)
     })
@@ -574,24 +637,19 @@ async fn hub_command(
 /// Worker only: a task command from the chat bot in the hub service (#447).
 /// Needs the key in `[hub_report] command_token_file`; off while that is
 /// empty. A browser page cannot post here (foreign `Origin` is refused).
-async fn worker_chat(
-    State(shared): State<Arc<Shared>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let listen = crate::util::read_or_recover(&shared.config).listen.clone();
-    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    if !crate::mcp::origin_allowed(origin, &listen) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"ok": false, "error": "origin denied"})),
-        )
-            .into_response();
-    }
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+async fn worker_chat(State(shared): State<Arc<Shared>>, req: axum::extract::Request) -> Response {
+    let (auth, body) = match keyed_body(
+        &shared,
+        req,
+        crate::hub_chat::MAX_BODY,
+        worker_key,
+        "worker chat",
+    )
+    .await
+    {
+        Ok(got) => got,
+        Err(deny) => return *deny,
+    };
     match tokio::task::spawn_blocking(move || {
         crate::hub_chat::receive(&shared, auth.as_deref(), &body)
     })
@@ -613,24 +671,19 @@ async fn worker_chat(
 /// Worker only: a same-branch task queued by the hub's per-PR watch (#511).
 /// Needs the key in `[hub_report] command_token_file`; off while that is
 /// empty. A browser page cannot post here (foreign `Origin` is refused).
-async fn worker_task(
-    State(shared): State<Arc<Shared>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let listen = crate::util::read_or_recover(&shared.config).listen.clone();
-    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    if !crate::mcp::origin_allowed(origin, &listen) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"ok": false, "error": "origin denied"})),
-        )
-            .into_response();
-    }
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+async fn worker_task(State(shared): State<Arc<Shared>>, req: axum::extract::Request) -> Response {
+    let (auth, body) = match keyed_body(
+        &shared,
+        req,
+        crate::hub_task::MAX_BODY,
+        worker_key,
+        "worker task",
+    )
+    .await
+    {
+        Ok(got) => got,
+        Err(deny) => return *deny,
+    };
     match tokio::task::spawn_blocking(move || {
         crate::hub_task::receive(&shared, auth.as_deref(), &body)
     })
@@ -894,13 +947,29 @@ async fn get_task(State(shared): State<Arc<Shared>>, Path(key): Path<String>) ->
     }
 }
 
+/// A task's result and diff. Needs the bearer token (as `/mcp`), unless
+/// the request is local (#555): a diff can hold code and data that the open
+/// `/status` and dashboard never show.
 async fn get_result(
     State(shared): State<Arc<Shared>>,
     Path(key): Path<String>,
-) -> impl IntoResponse {
-    match shared.db.get_task(&key) {
+    peer: Peer,
+    headers: HeaderMap,
+) -> Response {
+    if !is_local(&headers, peer) {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        if let Some(deny) = auth_failure(&cfg, &headers) {
+            log_refused("/tasks/:key/result", &refusal_reason(&deny));
+            return deny;
+        }
+    }
+    result_of(&shared, &key).await.into_response()
+}
+
+async fn result_of(shared: &Arc<Shared>, key: &str) -> impl IntoResponse {
+    match shared.db.get_task(key) {
         Ok(Some(t)) => {
-            let sh = Arc::clone(&shared);
+            let sh = Arc::clone(shared);
             let mut payload =
                 tokio::task::spawn_blocking(move || crate::output::result_payload(&sh, &t))
                     .await
@@ -1118,6 +1187,7 @@ async fn mcp_post(State(shared): State<Arc<Shared>>, req: axum::extract::Request
             .into_response();
     }
     if let Some(deny) = auth_failure(&cfg, req.headers()) {
+        log_refused("/mcp", &refusal_reason(&deny));
         drain_body(req).await;
         return deny;
     }
@@ -1163,7 +1233,49 @@ pub fn dashboard_only(shared: Arc<Shared>) -> Router {
         .route("/tasks/:key/result", get(get_result))
         .method_not_allowed_fallback(drain_method_not_allowed)
         .fallback(drain_not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            require_dashboard_host,
+        ))
         .with_state(shared)
+}
+
+/// The `Host` guard of the extra `[dashboard] bind` listener (#555): the
+/// same DNS-rebinding defence as [`require_valid_host`] on loopback. A page
+/// on another site that rebinds its name to the bind address still sends
+/// its own name as `Host`, which is refused. Accepted: the bind address or
+/// name itself, loopback, an exact `allowed_hosts` entry and this machine's
+/// Tailscale MagicDNS name. A request without `Host` (HTTP/1.0) passes, as
+/// on the main listener.
+async fn require_dashboard_host(
+    State(shared): State<Arc<Shared>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (bind, allowed) = {
+        let cfg = crate::util::read_or_recover(&shared.config);
+        (cfg.dashboard.bind.clone(), cfg.allowed_hosts.clone())
+    };
+    if let Some(raw_host) = req.headers().get("host").and_then(|v| v.to_str().ok()) {
+        let ok = dashboard_host_allowed(raw_host, &bind, &allowed)
+            || host_header_allowed(raw_host, &allowed, tailscale_magic_dns().as_deref());
+        if !ok {
+            log_refused("dashboard bind", "host header denied");
+            drain_body(req).await;
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"ok": false, "error": "host header denied"})),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// `raw_host` is the `[dashboard] bind` host, loopback or an
+/// `allowed_hosts` entry.
+fn dashboard_host_allowed(raw_host: &str, bind: &str, allowed: &[String]) -> bool {
+    host_header_allowed(raw_host, allowed, None) || host_names_eq(bind, raw_host)
 }
 
 #[cfg(test)]
@@ -2706,6 +2818,124 @@ token_file = "{token}"
             assert!(text.contains(want), "{fields}: {text}");
         }
         assert!(s.db.get_task("ov-bad").unwrap().is_none());
+    }
+
+    /// #555: a keyed route refuses a missing or wrong key from the headers,
+    /// before it reads the body: a body over the route's limit still gets
+    /// 401, not 413. With the key, the limit applies.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_keyed_route_refuses_a_bad_key_before_it_reads_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("hub.key");
+        std::fs::write(&key, "hub-route-key\n").unwrap();
+        let s = shared(
+            dir.path(),
+            &format!("[hub_report]\ncommand_token_file = \"{}\"\n", key.display()),
+        );
+        let base = listen(s).await;
+        // (status, body); 0 = the connection failed (a reset on macOS).
+        let post = |route: &'static str, auth: Option<&'static str>, body: String| {
+            let url = format!("{base}{route}");
+            tokio::task::spawn_blocking(move || {
+                let mut r = ureq::post(&url);
+                if let Some(a) = auth {
+                    r = r.set("Authorization", a);
+                }
+                match r.send_string(&body) {
+                    Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+                    Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap_or_default()),
+                    Err(ureq::Error::Transport(_)) => (0, String::new()),
+                }
+            })
+        };
+        // Over the 16 KiB chat limit, under what a refusal drains.
+        let big = "x".repeat(2 * crate::hub_chat::MAX_BODY);
+        let route = crate::hub_chat::ROUTE;
+        assert_eq!(
+            post(route, None, big.clone()).await.unwrap(),
+            (401, r#"{"error":"missing key","ok":false}"#.into())
+        );
+        let wrong = post(route, Some("Bearer not-the-key"), big.clone())
+            .await
+            .unwrap();
+        assert_eq!(wrong.0, 401);
+        // With the key the body is read, up to the limit: refused, never run
+        // (a reset connection on macOS, else 413).
+        let (code, _) = post(route, Some("Bearer hub-route-key"), big)
+            .await
+            .unwrap();
+        assert!(
+            code == 413 || code == 0,
+            "an oversized body was taken: {code}"
+        );
+        // A small body with the key reaches the route's own checks.
+        for route in [crate::hub_task::ROUTE, crate::hub_chat::ROUTE] {
+            let bad = post(route, Some("Bearer hub-route-key"), "not json".into())
+                .await
+                .unwrap();
+            assert_eq!(bad.0, 400, "{route}");
+            let wrong = post(route, Some("Bearer nope"), "{}".into()).await.unwrap();
+            assert_eq!(wrong.0, 401, "{route}");
+        }
+    }
+
+    /// #555: `/tasks/<key>/result` (the diff) needs the token unless the
+    /// request is local; a request through a proxy is not local.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_needs_the_token_unless_the_request_is_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        s.db.upsert_task("res-1", "app-repo", None).unwrap();
+        let base = listen(s).await;
+        let url = format!("{base}/tasks/res-1/result");
+        let local = ureq::get(&url).call().unwrap();
+        assert_eq!(local.status(), 200);
+        let proxied = ureq::get(&url)
+            .set("X-Forwarded-For", "192.0.2.7")
+            .call()
+            .unwrap_err();
+        assert_eq!(status(proxied), 401);
+        let wrong = ureq::get(&url)
+            .set("X-Forwarded-For", "192.0.2.7")
+            .set("Authorization", "Bearer wrong")
+            .call()
+            .unwrap_err();
+        assert_eq!(status(wrong), 401);
+        let keyed = ureq::get(&url)
+            .set("X-Forwarded-For", "192.0.2.7")
+            .set("Authorization", &format!("Bearer {TEST_TOKEN}"))
+            .call()
+            .unwrap();
+        assert_eq!(keyed.status(), 200);
+        let body: serde_json::Value = keyed.into_json().unwrap();
+        assert_eq!(body["key"], "res-1");
+    }
+
+    /// #555: the extra `[dashboard] bind` listener has a `Host` guard too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dashboard_bind_listener_refuses_a_foreign_host_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(
+            dir.path(),
+            "allowed_hosts = [\"dash.example\"]\n[dashboard]\nbind = \"192.0.2.10\"\n",
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            serve_app(listener, dashboard_only(s)).await.ok();
+        });
+        let url = format!("http://{addr}/health");
+        let foreign = ureq::get(&url)
+            .set("Host", "evil.example:7420")
+            .call()
+            .unwrap_err();
+        assert_eq!(status(foreign), 403);
+        for host in ["192.0.2.10:7420", "dash.example", "127.0.0.1:7420"] {
+            let ok = ureq::get(&url).set("Host", host).call().unwrap();
+            assert_eq!(ok.status(), 200, "{host}");
+        }
+        assert!(dashboard_host_allowed("[::1]:7420", "192.0.2.10", &[]));
+        assert!(!dashboard_host_allowed("192.0.2.11", "192.0.2.10", &[]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

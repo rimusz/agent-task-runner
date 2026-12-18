@@ -133,7 +133,7 @@ pub fn submit_to_worker(
             )
         }
         Ok(r) => {
-            let v: Value = r.into_json().context("decode worker task reply")?;
+            let v: Value = crate::util::read_json(r).context("decode worker task reply")?;
             let task_key = v
                 .get("key")
                 .and_then(Value::as_str)
@@ -143,7 +143,7 @@ pub fn submit_to_worker(
             Ok(task_key.to_string())
         }
         Err(ureq::Error::Status(code, r)) => {
-            let text = r.into_string().unwrap_or_default();
+            let text = crate::util::read_text(r);
             let detail = serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))

@@ -384,7 +384,7 @@ pub fn http_status(url: &str, timeout: Duration) -> Result<Value> {
     if (300..400).contains(&resp.status()) {
         anyhow::bail!("GET {url}: redirect ({}) not followed", resp.status());
     }
-    Ok(resp.into_json()?)
+    Ok(crate::util::read_json(resp)?)
 }
 
 /// Read one worker's `/status` (the local worker: this process) and record the
