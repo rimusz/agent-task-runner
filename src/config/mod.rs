@@ -1028,6 +1028,42 @@ impl Default for HostConfig {
     }
 }
 
+fn build_presets(raw_presets: Vec<RawPreset>) -> Result<Vec<Preset>> {
+    let mut presets = Vec::with_capacity(raw_presets.len());
+    let mut preset_names = std::collections::HashSet::new();
+    for pr in raw_presets {
+        if !preset_names.insert(pr.name.clone()) {
+            bail!("duplicate preset name {:?}", pr.name);
+        }
+        if !is_known_kind(&pr.kind) {
+            bail!(
+                "preset {:?} has unknown kind {}; use {}",
+                pr.name,
+                pr.kind,
+                known_kinds_hint()
+            );
+        }
+        presets.push(Preset {
+            name: pr.name,
+            kind: pr.kind,
+            model: pr.model,
+            cli: pr.cli,
+        });
+    }
+    Ok(presets)
+}
+
+fn display_tz_raw(ui_timezone: &str, display_timezone: &str) -> String {
+    {
+        let ui = ui_timezone.trim();
+        if !ui.is_empty() {
+            ui.to_string()
+        } else {
+            display_timezone.trim().to_string()
+        }
+    }
+}
+
 impl Config {
     /// Provider concurrency passed to `try_start_run`. `max_parallel = 0` defers
     /// to host slots (no per-provider cap).
@@ -1544,27 +1580,7 @@ impl Config {
         if raw.providers.is_empty() {
             bail!("config has no [[provider]] entries; order must be set in TOML");
         }
-        let mut presets = Vec::with_capacity(raw.presets.len());
-        let mut preset_names = std::collections::HashSet::new();
-        for pr in raw.presets {
-            if !preset_names.insert(pr.name.clone()) {
-                bail!("duplicate preset name {:?}", pr.name);
-            }
-            if !is_known_kind(&pr.kind) {
-                bail!(
-                    "preset {:?} has unknown kind {}; use {}",
-                    pr.name,
-                    pr.kind,
-                    known_kinds_hint()
-                );
-            }
-            presets.push(Preset {
-                name: pr.name,
-                kind: pr.kind,
-                model: pr.model,
-                cli: pr.cli,
-            });
-        }
+        let presets = build_presets(raw.presets)?;
         let mut providers = Vec::with_capacity(raw.providers.len());
         let mut seen = std::collections::HashSet::new();
         for p in raw.providers {
@@ -1782,14 +1798,7 @@ impl Config {
             });
         }
         let github_label = raw.github.label.clone();
-        let tz_raw = {
-            let ui = raw.ui.timezone.trim();
-            if !ui.is_empty() {
-                ui.to_string()
-            } else {
-                raw.display_timezone.trim().to_string()
-            }
-        };
+        let tz_raw = display_tz_raw(&raw.ui.timezone, &raw.display_timezone);
         let (display_timezone, timezone_error) = match crate::tz::DisplayTz::parse(&tz_raw) {
             Ok(tz) => (tz, None),
             Err(e) => (crate::tz::DisplayTz::system(), Some(e.to_string())),
