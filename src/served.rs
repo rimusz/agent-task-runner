@@ -54,8 +54,7 @@ pub fn fetch(listen: &str, timeout: Duration) -> Result<Value, String> {
                     .to_string()
             }
         })?;
-    resp.into_json::<Value>()
-        .map_err(|e| format!("its /status is not JSON ({e})"))
+    crate::util::read_json::<Value>(resp).map_err(|e| format!("its /status is not JSON ({e})"))
 }
 
 /// Put the served [`KEYS`] into the command's own snapshot `v`. `served` is
