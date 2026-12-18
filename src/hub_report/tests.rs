@@ -66,6 +66,7 @@ fn settings_are_off_by_default_and_validate_the_url_and_worker() {
         worker: worker.into(),
         heartbeat_interval: every.into(),
         command_token_file: String::new(),
+        trust_plain_http: false,
     };
     // A trailing slash or the full route is accepted and normalised.
     for url in [
@@ -1579,6 +1580,57 @@ fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
         .unwrap()
         .get("cancelled")
         .is_none());
+}
+
+/// #555: a worker whose hub_url is plain http to another host reports as
+/// before but acts on nothing the hub answers (cancels, drain, the upgrade
+/// slot) unless `trust_plain_http = true`.
+#[test]
+fn a_plain_http_hub_on_another_host_is_not_obeyed_unless_trusted() {
+    let reply = json!({
+        "ok": true,
+        "cancel": ["app-q"],
+        "drain": true,
+        "upgrade_slot": true,
+        "upgrade_hold": false,
+        "hub_version": "9.9.9",
+    });
+    for (trust, obeyed) in [("false", false), ("true", true)] {
+        let d = tempfile::tempdir().unwrap();
+        let s = shared_with(
+            d.path(),
+            &format!("[hub_report]\nhub_url = \"http://hub-a.example:7421\"\nworker = \"m1\"\ntrust_plain_http = {trust}\n"),
+        );
+        s.db.upsert_task("app-q", "app-repo", Some(7)).unwrap();
+        let cfg = s.config.read().unwrap().clone();
+        assert_eq!(hub_trusted(&cfg), obeyed);
+        let finding = transport_finding(&cfg).expect("doctor names plain http");
+        assert_eq!(finding.0.contains("ignores"), !obeyed, "{}", finding.0);
+        let tgt = target(&cfg).unwrap();
+        let mut rep = Reporter::default();
+        rep.step(&s, &cfg, &tgt).unwrap();
+        rep.asked = "9.9.9".into();
+        rep.settle(&s, 0, &Ok(reply.clone()));
+        let status = s.db.get_task("app-q").unwrap().unwrap().status;
+        assert_eq!(status != "queued", obeyed, "trust {trust}: {status}");
+        assert_eq!(rep.drain, obeyed.then_some(true));
+        assert_eq!(rep.upgrade_slot.is_empty(), !obeyed);
+        assert_eq!(rep.upgrade_hold, obeyed.then_some(false));
+        assert_eq!(rep.cancel_acks.is_empty(), !obeyed);
+        // The version is still shown (it is only words on the worker's page).
+        assert_eq!(rep.hub_version, "9.9.9");
+    }
+    // https and loopback are trusted with nothing set, and doctor is quiet.
+    for url in ["https://hub-a.example", "http://127.0.0.1:7421"] {
+        let d = tempfile::tempdir().unwrap();
+        let s = shared_with(
+            d.path(),
+            &format!("[hub_report]\nhub_url = \"{url}\"\nworker = \"m1\"\n"),
+        );
+        let cfg = s.config.read().unwrap().clone();
+        assert!(hub_trusted(&cfg), "{url}");
+        assert!(transport_finding(&cfg).is_none(), "{url}");
+    }
 }
 
 /// A late heartbeat is no fault on a worker's weekend off or outside its

@@ -1107,6 +1107,16 @@ pub async fn run_with_listen(
         }
     }
 
+    // #555: plain http to a hub on another host.
+    if let Some((detail, hint)) = crate::hub_report::transport_finding(cfg) {
+        push(
+            &mut checks,
+            "hub report transport",
+            Status::Warn,
+            detail,
+            Some(hint),
+        );
+    }
     // Worker -> hub reports (#211): this worker's last delivery, and on a
     // hub each worker's last heartbeat. Both read from the state db.
     // Nothing is opened (or created) unless this host is a hub or reports to one.
@@ -3442,6 +3452,18 @@ fn hub_check(
                 None,
             );
             continue;
+        }
+        if w.plain_http_status() {
+            push(
+                checks,
+                &format!("{name} transport"),
+                Status::Warn,
+                format!(
+                    "status_url {} is plain http to another host: anyone on the path can change what it reports",
+                    w.status_url
+                ),
+                Some("serve the worker over https (for example Tailscale Serve) and use that URL".into()),
+            );
         }
         match fetch(w) {
             Ok(st) => {

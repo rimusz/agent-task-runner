@@ -371,9 +371,10 @@ pub struct RealStatus {
     pub shared: Arc<crate::app::Shared>,
 }
 
-/// GET a worker's `/status` (no token; tailnet only). Blocking.
+/// GET a worker's `/status` (no token; tailnet only). Blocking. No
+/// redirects (#555).
 pub fn http_status(url: &str, timeout: Duration) -> Result<Value> {
-    let resp = crate::hub_chat::worker_agent(true)
+    let resp = crate::hub_chat::worker_agent()
         .get(url)
         .timeout(timeout)
         .call()

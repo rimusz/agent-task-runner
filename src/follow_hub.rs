@@ -195,6 +195,9 @@ pub struct Input<'a> {
     pub follow: bool,
     /// This worker reports to a hub over HTTP (`[hub_report] hub_url`).
     pub remote_hub: bool,
+    /// The hub's answers may be acted on (#555, `hub_report::hub_trusted`):
+    /// false for plain http to another host without `trust_plain_http`.
+    pub trusted_hub: bool,
     /// This atr's version.
     pub own: &'a str,
     pub link: Option<&'a Link>,
@@ -251,6 +254,13 @@ fn decide_inner(i: &Input, st: &mut State) -> Step {
     if !i.remote_hub {
         return Step::Off(
             "on, but this host reports to no hub over HTTP ([hub_report] hub_url)".into(),
+        );
+    }
+    if !i.trusted_hub {
+        // #555: a version (and an upgrade slot) read over plain http from
+        // another host could have been changed on the way.
+        return Step::Off(
+            "on, but [hub_report] hub_url is plain http to another host: use https, or set [hub_report] trust_plain_http = true".into(),
         );
     }
     let own = release(i.own);
@@ -512,7 +522,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
             ],
         );
     }
-    let busy = if cfg.upgrade.follow_hub && remote_hub {
+    let busy = if cfg.upgrade.follow_hub && remote_hub && crate::hub_report::hub_trusted(cfg) {
         match crate::idle::busy_of(&shared.db, true) {
             Ok(b) if b.is_idle() => None,
             Ok(b) => Some(b.text()),
@@ -527,6 +537,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
     let input = Input {
         follow: cfg.upgrade.follow_hub,
         remote_hub,
+        trusted_hub: crate::hub_report::hub_trusted(cfg),
         own: crate::VERSION,
         link: link.as_ref(),
         busy,

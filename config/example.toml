@@ -385,6 +385,7 @@ bind = "127.0.0.1"
 # worker = "mhost"                     # this machine's [[worker]] name in hub.toml
 # heartbeat_interval = "30s"          # 5s to 10m
 # command_token_file = ""             # same key as the hub's [hub] command_token_file: chat /drain, /undrain, /hosts, /hub cycles|reassign|reset go to the hub, a bot in the hub service hands task commands and assistant chat here, and reports carry it
+# trust_plain_http = false            # true = act on the hub's cancels, drain and upgrade slot over a plain-http hub_url to another host; only on a network that already encrypts between hosts
 #
 # Opt-in per-worker checks for macOS prompts waiting on a human (text only;
 # no screen capture) and daily CLI login health. Both default to off and
