@@ -723,13 +723,13 @@ fn a_report_without_the_key_cannot_silence_the_hubs_watch() {
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].1.contains("w1/app-32 failed"));
-    // An unkeyed card's `incident` neither marks the incident told nor is
-    // dropped as a duplicate.
+    // An unkeyed card is not posted at all (the worker sends it itself), and
+    // its `incident` neither marks the incident told nor silences the hub.
     let mut wc = card("app-33", "finished", "⚠️ app-33 failed (provider claude).");
     wc.reply_to = "tg:42".into();
     wc.incident = "app-33|failed".into();
     h.report_keyed(report(vec![], vec![wc], false), false);
-    assert_eq!(h.outbox().len(), 1, "sent as an ordinary reply");
+    assert!(h.outbox().is_empty(), "an unkeyed card is not posted");
     h.report(report(vec![fail("app-33", "boom")], vec![], false));
     h.tick();
     let got = sent();

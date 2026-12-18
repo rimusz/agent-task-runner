@@ -1905,3 +1905,93 @@ fn a_fail_report_carries_the_error_and_the_heartbeat_says_whether_watch_runs_her
     let start = serde_json::to_value(TaskEvent::default()).unwrap();
     assert!(start.get("error").is_none() && start.get("outcome").is_none());
 }
+
+/// With `[hub] command_token_file` set, a report without the key is a
+/// doorbell: it stores the heartbeat and nothing else. A keyed one (and any
+/// report when no key is set) still does the rest.
+#[test]
+fn an_unkeyed_report_changes_no_hub_state_when_a_command_key_is_set() {
+    use crate::prompt_alert::PromptState;
+    let d = tempfile::tempdir().unwrap();
+    let cfg = HUB.replace(
+        "[hub]\nenabled = true",
+        &format!(
+            "[hub]\nenabled = true\ncommand_token_file = \"{}/key\"",
+            d.path().display()
+        ),
+    );
+    let hub = shared_with(d.path(), &cfg);
+    assert!(hub.config.read().unwrap().hub.command_token_file.is_some());
+    let report = |ask: &str, cancelled: &[&str]| Report {
+        worker: "m1".into(),
+        version: "0.1.80".into(),
+        interval_secs: 30,
+        upgrade_to: ask.into(),
+        cancelled: cancelled.iter().map(|s| s.to_string()).collect(),
+        prompt_state: Some(vec![PromptState {
+            kind: "auth_prompt".into(),
+            first_seen: "2026-12-15T14:21:00Z".into(),
+        }]),
+        ..Report::default()
+    };
+    let outbox = |h: &Shared| h.db.meta_with_prefix("prompt_alert_outbox:").unwrap().len();
+
+    // Unkeyed: heartbeat stored, no lease, no cancel cleared, no card.
+    queue_worker_cancels(&hub.db, "m1", &["app-1".into()]);
+    let r = receive_keyed(&hub, report("0.1.90", &["app-1"]), false);
+    assert_eq!(r.code, 200);
+    assert_eq!(r.body["upgrade_slot"], false);
+    assert_eq!(r.body["cancel"], json!([]));
+    assert_eq!(pending_worker_cancels(&hub.db, "m1"), vec!["app-1"]);
+    assert!(upgrade_holder(&hub.db, Timestamp::now()).is_none());
+    assert_eq!(outbox(&hub), 0);
+    assert!(hub
+        .db
+        .hub_heartbeats()
+        .unwrap()
+        .iter()
+        .any(|h| h.worker == "m1"));
+
+    // A forged report cannot release a real lease either.
+    assert_eq!(
+        receive_keyed(&hub, report("0.1.90", &[]), true).body["upgrade_slot"],
+        true
+    );
+    receive_keyed(&hub, report("", &[]), false);
+    assert_eq!(
+        upgrade_holder(&hub.db, Timestamp::now()).map(|h| h.0),
+        Some("m1".to_string())
+    );
+    // ... nor squat a free one for another worker.
+    let other = Report {
+        worker: "mhost".into(),
+        upgrade_to: "0.1.90".into(),
+        ..Report::default()
+    };
+    assert_eq!(
+        receive_keyed(&hub, other, false).body["upgrade_slot"],
+        false
+    );
+
+    // Keyed: cancels cleared, card queued.
+    let r = receive_keyed(&hub, report("0.1.90", &["app-1"]), true);
+    assert_eq!(r.body["cancel"], json!([]));
+    assert!(pending_worker_cancels(&hub.db, "m1").is_empty());
+    assert_eq!(r.body["upgrade_slot"], true);
+    assert!(outbox(&hub) > 0);
+}
+
+/// Without a command key the hub cannot tell reports apart: they keep
+/// working as before.
+#[test]
+fn without_a_command_key_an_unkeyed_report_still_takes_the_slot() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let r = Report {
+        worker: "m1".into(),
+        version: "0.1.80".into(),
+        upgrade_to: "0.1.90".into(),
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, r).body["upgrade_slot"], true);
+}
