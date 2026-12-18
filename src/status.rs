@@ -1362,6 +1362,10 @@ mod tests {
         // No owner anywhere: the header is as before.
         let plain = json!({"failing": [groups["failing"][2].clone()]});
         let cli = format_cli_task_sections(&plain, GroupFilter::all(), cli_caps(true, None));
-        assert!(cli.starts_with("failing (1)\n"), "{cli}");
+        assert!(cli.contains("failing (1)\n"), "{cli}");
+        assert!(
+            cli.starts_with("Needs you: 1 failing, 0 waiting\n"),
+            "{cli}"
+        );
     }
 }
