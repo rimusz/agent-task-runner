@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 
 /// Visible on the task while it waits to resume after an atr restart.
 pub(super) const RESTART_RESULT: &str = "interrupted by atr restart; resuming";
@@ -77,7 +78,10 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
         );
         // Drop the previous "resuming" note so reconcile's fail reason is visible.
         if task.result_text == RESTART_RESULT {
-            let _ = shared.db.set_task_result(&run.task_key, "", "", None);
+            shared
+                .db
+                .set_task_result(&run.task_key, "", "", None)
+                .or_log("db.set_task_result");
         }
         // A continue queued by the first resume must not requeue the task
         // after this fail (window between start_run and mark_consumed).
@@ -118,9 +122,10 @@ pub(super) fn requeue_restarted(
             .db
             .enqueue_message(&task.key, prompt::RESTART_CONTINUE, "restart")?;
     }
-    let _ = shared
+    shared
         .db
-        .set_task_result(&task.key, RESTART_RESULT, "", None);
+        .set_task_result(&task.key, RESTART_RESULT, "", None)
+        .or_log("db.set_task_result");
     shared.db.set_status(&task.key, "queued")?;
     reserve_restart_pool_slot(shared, task, provider);
     Ok(())
@@ -280,7 +285,7 @@ pub(super) fn pid_looks_like(pid: i64, cli: &std::path::Path) -> bool {
 pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        let _ = shared.db.touch_owner();
+        shared.db.touch_owner().or_log("db.touch_owner");
         match reconcile(&shared) {
             Ok(n) if n > 0 => tracing::warn!(n, "reconciled orphan runs"),
             Ok(_) => {}
@@ -339,9 +344,10 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
             shared.db.set_status(key, "failed")?;
         }
         if t.result_text.is_empty() {
-            let _ = shared
+            shared
                 .db
-                .set_task_result(key, "orphaned run (process gone)", "", None);
+                .set_task_result(key, "orphaned run (process gone)", "", None)
+                .or_log("db.set_task_result");
         }
     }
     Ok(true)
@@ -427,22 +433,28 @@ pub fn reconcile(shared: &Shared) -> Result<usize> {
         tracing::warn!(task = %t.key, "reconciling orphaned running task");
         crate::runnerlock::release_for_task(&cfg, &t.key);
         if let Ok(Some(run_id)) = shared.db.open_run_for_task(&t.key) {
-            let _ = shared.db.finish_run(run_id, "failed", Some(-1));
+            shared
+                .db
+                .finish_run(run_id, "failed", Some(-1))
+                .or_log("db.finish_run");
         }
         if t.result_text.is_empty() {
-            let _ = shared.db.set_task_result(
-                &t.key,
-                "orphaned running task (process gone or workspace setup failed)",
-                "",
-                None,
-            );
+            shared
+                .db
+                .set_task_result(
+                    &t.key,
+                    "orphaned running task (process gone or workspace setup failed)",
+                    "",
+                    None,
+                )
+                .or_log("db.set_task_result");
         }
         shared.db.set_status(&t.key, "failed")?;
         n += 1;
         touched.push(t.key);
     }
     for key in touched {
-        let _ = requeue_if_pending(shared, &key);
+        requeue_if_pending(shared, &key).or_log("scheduler.requeue_if_pending");
     }
     Ok(n)
 }

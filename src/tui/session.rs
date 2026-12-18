@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 
 pub fn is_tui_key(key: &str) -> bool {
     key.strip_prefix(SESSION_PREFIX)
@@ -86,10 +87,7 @@ pub fn session_provider_now(shared: &Shared, key: &str) -> Option<String> {
             return Some(p);
         }
     }
-    shared
-        .config
-        .read()
-        .unwrap()
+    crate::util::read_or_recover(&shared.config)
         .providers
         .iter()
         .find(|p| p.enabled)
@@ -118,7 +116,10 @@ pub fn tui_provider_now(shared: &Shared, key: &str) -> Option<String> {
             return Some(pin.to_string());
         }
     }
-    let names = shared.config.read().unwrap().tui.providers.clone();
+    let names = crate::util::read_or_recover(&shared.config)
+        .tui
+        .providers
+        .clone();
     if names.is_empty() {
         return None;
     }
@@ -244,10 +245,7 @@ pub(super) fn store_session_model(shared: &Shared, key: &str, model: &str) -> Re
         bail!("no provider for session {key}");
     };
     let model = model.trim();
-    let kind = shared
-        .config
-        .read()
-        .unwrap()
+    let kind = crate::util::read_or_recover(&shared.config)
         .provider(&provider)
         .map(|p| p.kind.clone());
     if let Some(kind) = kind {
@@ -311,7 +309,7 @@ pub(super) fn resolve_repo_spec(shared: &Shared, spec: &str) -> Result<Workspace
             repo: Some(root.display().to_string()),
         });
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if let Some(entry) = cfg.resolve_repo_filter(spec) {
         if crate::worktree::is_git_repo(&entry.path) {
             return Ok(Workspace {
@@ -379,7 +377,8 @@ pub(super) fn reconcile_task_workspace(shared: &Shared, key: &str, ws: &Workspac
     if workspace_matches_task(&t, ws) {
         return Ok(());
     }
-    let running = t.status == "running" || shared.inflight.lock().unwrap().contains_key(key);
+    let running =
+        t.status == "running" || crate::util::lock_or_recover(&shared.inflight).contains_key(key);
     if running {
         return Ok(());
     }
@@ -412,11 +411,17 @@ pub(super) fn workspace_matches_task(t: &crate::db::Task, ws: &Workspace) -> boo
 }
 
 pub(super) fn forget_task_sessions(shared: &Shared, key: &str) -> Result<()> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     for p in &cfg.providers {
-        let _ = shared.db.set_provider_session(key, Some(&p.name), None);
+        shared
+            .db
+            .set_provider_session(key, Some(&p.name), None)
+            .or_log("db.set_provider_session");
     }
-    let _ = shared.db.set_provider_session(key, None, None);
+    shared
+        .db
+        .set_provider_session(key, None, None)
+        .or_log("db.set_provider_session");
     Ok(())
 }
 
@@ -426,9 +431,10 @@ pub(super) fn save_workspace(shared: &Shared, key: &str, ws: &Workspace) {
         WorkspaceKind::Dir => format!("dir\t{}", ws.repo.as_deref().unwrap_or("")),
         WorkspaceKind::Git => format!("git\t{}", ws.repo.as_deref().unwrap_or("")),
     };
-    let _ = shared
+    shared
         .db
-        .meta_set(&format!("{WS_META_PREFIX}{key}"), &value);
+        .meta_set(&format!("{WS_META_PREFIX}{key}"), &value)
+        .or_log("db.meta_set");
 }
 
 pub(super) fn load_workspace(shared: &Shared, key: &str) -> Option<Workspace> {
@@ -485,13 +491,16 @@ pub(super) fn remember_recent_repo(shared: &Shared, path: &str) {
     items.retain(|p| !crate::config::paths_eq(Path::new(p), Path::new(path)));
     items.insert(0, path.to_string());
     items.truncate(REPO_RECENT_MAX);
-    let _ = shared.db.meta_set(REPO_RECENT_META, &items.join("\n"));
+    shared
+        .db
+        .meta_set(REPO_RECENT_META, &items.join("\n"))
+        .or_log("db.meta_set");
 }
 
 /// Queued TUI turn whose preferred provider is at `max_parallel` (serve and
 /// TUI share the limit). Shown in chrome; the turn waits.
 pub fn provider_at_limit(shared: &Shared, key: &str) -> bool {
-    let inflight = shared.inflight.lock().unwrap().contains_key(key);
+    let inflight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
     let status = shared
         .db
         .get_task(key)
@@ -506,8 +515,8 @@ pub fn provider_at_limit(shared: &Shared, key: &str) -> bool {
 }
 
 pub(super) fn provider_block_reason(shared: &Shared, key: &str) -> Option<&'static str> {
-    let cfg = shared.config.read().unwrap().clone();
-    let inflight = shared.inflight.lock().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
     shared.db.get_task(key).ok().flatten()?;
     let name = session_provider_now(shared, key)?;
     let p = cfg.provider(&name)?;
@@ -525,7 +534,8 @@ pub(super) fn provider_block_reason(shared: &Shared, key: &str) -> Option<&'stat
 
 pub(super) fn reset_session(shared: &Shared, key: &str) -> Result<()> {
     if let Some(t) = shared.db.get_task(key)? {
-        if t.status == "running" || shared.inflight.lock().unwrap().contains_key(key) {
+        if t.status == "running" || crate::util::lock_or_recover(&shared.inflight).contains_key(key)
+        {
             bail!("session {key} is running");
         }
         if t.status == "queued" {
@@ -539,10 +549,16 @@ pub(super) fn reset_session(shared: &Shared, key: &str) -> Result<()> {
             shared.db.delete_task(key)?;
         }
     }
-    let _ = shared.db.meta_set(&model_meta_legacy_key(key), "");
-    let cfg = shared.config.read().unwrap().clone();
+    shared
+        .db
+        .meta_set(&model_meta_legacy_key(key), "")
+        .or_log("db.meta_set");
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     for p in &cfg.providers {
-        let _ = shared.db.meta_set(&model_meta_key(key, &p.name), "");
+        shared
+            .db
+            .meta_set(&model_meta_key(key, &p.name), "")
+            .or_log("db.meta_set");
         knobs::clear_session_knobs(&shared.db, key, &p.name);
     }
     Ok(())
@@ -561,7 +577,7 @@ pub(super) fn pin_session_provider(shared: &Shared, key: &str, name: &str) -> Re
 }
 
 pub(super) fn set_session_provider(shared: &Shared, key: &str, name: &str) -> Result<()> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if cfg.provider(name).is_none() {
         bail!("provider {name:?} is not in config");
     }
@@ -591,7 +607,7 @@ pub(crate) fn enqueue_turn(
     text: &str,
     launch_pin: Option<&str>,
 ) -> Result<()> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     task::check_prompt_bytes(text, cfg.max_prompt_bytes)?;
     let none = ws.kind == WorkspaceKind::None;
     reconcile_task_workspace(shared, key, ws)?;
@@ -619,14 +635,17 @@ pub(crate) fn enqueue_turn(
         },
     )?;
     if shared.db.get_task(key)?.is_some_and(|t| t.role == "plan") {
-        let _ = shared.db.set_task_role(key, "");
+        shared.db.set_task_role(key, "").or_log("db.set_task_role");
     }
     if let Some(p) = launch_pin {
         pin_session_provider(shared, key, p)?;
     } else if let Ok(Some(pending)) = shared.db.meta_get(&format!("tui-pin:{key}")) {
         if !pending.trim().is_empty() {
             pin_session_provider(shared, key, pending.trim())?;
-            let _ = shared.db.meta_set(&format!("tui-pin:{key}"), "");
+            shared
+                .db
+                .meta_set(&format!("tui-pin:{key}"), "")
+                .or_log("db.meta_set");
         }
     }
     Ok(())
@@ -644,7 +663,7 @@ pub(super) async fn wait_turn(shared: &Arc<Shared>, key: &str) -> Result<()> {
         if ticks >= 3 {
             check_provider_available(shared, key)?;
         }
-        let _ = shared.db.touch_owner();
+        shared.db.touch_owner().or_log("db.touch_owner");
         if tokio::time::Instant::now() > deadline {
             bail!("timed out waiting for session {key}");
         }
@@ -656,7 +675,7 @@ pub(super) async fn wait_turn(shared: &Arc<Shared>, key: &str) -> Result<()> {
 }
 
 pub(crate) fn turn_is_idle(shared: &Shared, key: &str) -> Result<bool> {
-    let inflight = shared.inflight.lock().unwrap().contains_key(key);
+    let inflight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
     let task = shared.db.get_task(key)?;
     let status = task.as_ref().map(|t| t.status.as_str()).unwrap_or("");
     let pending = shared.db.pending_messages(key).ok().unwrap_or_default();
@@ -669,13 +688,13 @@ pub(crate) fn turn_is_idle(shared: &Shared, key: &str) -> Result<bool> {
 }
 
 pub fn check_provider_available(shared: &Shared, key: &str) -> Result<()> {
-    let inflight = shared.inflight.lock().unwrap().contains_key(key);
+    let inflight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
     let task = shared.db.get_task(key)?;
     let status = task.as_ref().map(|t| t.status.as_str()).unwrap_or("");
     if inflight || status != "queued" {
         return Ok(());
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let empty = std::collections::HashMap::new();
     if let Some(t) = &task {
         if scheduler::pick_provider(&cfg, &shared.db, &empty, t, &crate::clock::Clock::system())?

@@ -13,6 +13,7 @@
 //! its tree to the parent (branch renamed to `<prefix>/K`, output delivered
 //! from there), and removes the loser.
 
+use crate::util::ResultLogExt;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -469,7 +470,9 @@ fn after_arm_inner(shared: &Shared, arm_key: &str) -> Result<()> {
     impl Drop for ClaimGuard<'_> {
         fn drop(&mut self) {
             if !self.disarmed {
-                let _ = self.db.set_compare_decision(self.key, "");
+                self.db
+                    .set_compare_decision(self.key, "")
+                    .or_log("db.set_compare_decision");
             }
         }
     }
@@ -652,12 +655,13 @@ fn promote(
             .map(|m| m.id)
             .collect();
         db.mark_consumed(&ids, last.id)?;
-        let _ = db.insert_event(
+        db.insert_event(
             last.id,
             "compare",
             &serde_json::json!({"type": "compare", "result": "won", "parent": parent.key})
                 .to_string(),
-        );
+        )
+        .or_log("db.insert_event");
     }
     db.clear_worktree(&winner.key)?;
     db.set_status(&winner.key, "done")?;
@@ -704,20 +708,21 @@ fn cleanup_loser(shared: &Shared, cfg: &Config, loser: &Task) {
         if let Some(b) = branch.filter(|b| b.ends_with(&format!("/{}", loser.key))) {
             let _ = git_in(&repo, &["branch", "-D", &b]);
         }
-        let _ = db.clear_worktree(&loser.key);
+        db.clear_worktree(&loser.key).or_log("db.clear_worktree");
     }
     if let Some(last) = db
         .list_runs(Some(&loser.key))
         .ok()
         .and_then(|r| r.last().cloned())
     {
-        let _ = db.insert_event(
+        db.insert_event(
             last.id,
             "compare",
             &serde_json::json!({"type": "compare", "result": "lost"}).to_string(),
-        );
+        )
+        .or_log("db.insert_event");
     }
-    let _ = db.set_status(&loser.key, "done");
+    db.set_status(&loser.key, "done").or_log("db.set_status");
 }
 
 /// Validate and create a compare task from the CLI: two usable providers,

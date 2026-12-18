@@ -317,7 +317,7 @@ pub(crate) struct ProviderChoice {
 }
 
 pub(crate) fn list_providers(shared: &Shared, key: &str) -> Vec<ProviderChoice> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let current = tui_provider_now(shared, key).or_else(|| {
         cfg.providers
             .iter()
