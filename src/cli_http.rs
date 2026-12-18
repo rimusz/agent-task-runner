@@ -259,26 +259,47 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let serve = std::thread::spawn(move || {
+            use std::io::{Read, Write};
             let (mut sock, _) = listener.accept().unwrap();
             sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut buf = Vec::new();
             let mut tmp = [0u8; 1024];
+            let mut header_end = None;
+            let mut content_len = 0usize;
             loop {
-                match std::io::Read::read(&mut sock, &mut tmp) {
+                match sock.read(&mut tmp) {
                     Ok(0) => break,
                     Ok(n) => {
                         buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&buf[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if buf.len() >= end + content_len {
+                                break;
+                            }
                         }
                     }
                     Err(_) => break,
                 }
             }
-            let _ = std::io::Write::write_all(
-                &mut sock,
+            let _ = sock.write_all(
                 b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
             );
+            let _ = sock.flush();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            while matches!(sock.read(&mut tmp), Ok(n) if n > 0) {}
             String::from_utf8_lossy(&buf).to_string()
         });
         let status = http_create(HttpCreateReq {
