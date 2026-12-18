@@ -183,8 +183,11 @@ fn ingest_file(shared: &Shared, inbox: &Path, path: &Path, max_bytes: u64) -> Re
     } else {
         inbox.join("results").display().to_string()
     };
+    let mut claim_guard = None;
     let key = if spec.key.trim().is_empty() {
-        task::allocate_key(&shared.db, &cfg.task_key_prefix, &title)?
+        let k = task::allocate_key(&shared.db, &cfg.task_key_prefix, &title)?;
+        claim_guard = Some(crate::db::KeyClaimGuard::new(&shared.db, k.clone()));
+        k
     } else {
         spec.key.trim().to_string()
     };
@@ -216,6 +219,9 @@ fn ingest_file(shared: &Shared, inbox: &Path, path: &Path, max_bytes: u64) -> Re
             ..Default::default()
         },
     )?;
+    if let Some(g) = claim_guard.as_mut() {
+        g.keep();
+    }
     let _ = outcome;
     Ok(key)
 }

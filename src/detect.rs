@@ -474,9 +474,8 @@ fn probe_grok_billing_sync(cli: &Path) -> Auth {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        let mut lines = BufReader::new(stdout).lines();
-        while let Some(Ok(line)) = lines.next() {
+        let mut lines = crate::bounded_lines::BoundedLines::new(std::io::BufReader::new(stdout));
+        while let Ok(Some(line)) = lines.next_line_blocking() {
             if tx.send(line).is_err() {
                 break;
             }

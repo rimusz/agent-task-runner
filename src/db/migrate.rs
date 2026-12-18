@@ -5,6 +5,24 @@ const MIGRATE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 type Step = fn(&Connection) -> Result<()>;
 
+/// Run one migration statement. "already exists" and "duplicate column" are
+/// the idempotent case (the column or table was added by an earlier step).
+/// Any other error fails startup with the statement in the message, instead
+/// of being ignored.
+fn ddl(conn: &Connection, sql: &str) -> Result<()> {
+    match conn.execute(sql, []) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let msg = e.to_string().to_ascii_lowercase();
+            if msg.contains("already exists") || msg.contains("duplicate column") {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("migration failed ({sql}): {e}"))
+            }
+        }
+    }
+}
+
 /// Every schema step, oldest first: `(the version it leaves the db at, step)`.
 const STEPS: [(i64, Step); 14] = [
     (1, Db::migrate_v1),
@@ -518,29 +536,29 @@ impl Db {
             );
             "#,
         )?;
-        let _ = conn.execute(
+        ddl(
+            conn,
             "ALTER TABLE provider_state ADD COLUMN degraded_until TEXT",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE runs ADD COLUMN handoff TEXT", []);
-        let _ = conn.execute(
+        )?;
+        ddl(conn, "ALTER TABLE runs ADD COLUMN handoff TEXT")?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN shadow INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE shadow_results ADD COLUMN diffstat TEXT", []);
-        let _ = conn.execute(
+        )?;
+        ddl(conn, "ALTER TABLE shadow_results ADD COLUMN diffstat TEXT")?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN verify_retries INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE shadow_results ADD COLUMN verify TEXT", []);
-        let _ = conn.execute(
+        )?;
+        ddl(conn, "ALTER TABLE shadow_results ADD COLUMN verify TEXT")?;
+        ddl(
+            conn,
             "ALTER TABLE provider_state ADD COLUMN quota_reset_at TEXT",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE provider_state ADD COLUMN last_limit_at TEXT",
-            [],
-        );
+        )?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS provider_limits (
@@ -557,21 +575,21 @@ impl Db {
             );
             "#,
         )?;
-        let _ = conn.execute(
+        ddl(
+            conn,
             "ALTER TABLE provider_state ADD COLUMN enabled_override INTEGER",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE runs ADD COLUMN prefix_hash TEXT", []);
-        let _ = conn.execute(
+        )?;
+        ddl(conn, "ALTER TABLE runs ADD COLUMN prefix_hash TEXT")?;
+        ddl(
+            conn,
             "ALTER TABLE usage ADD COLUMN is_resume INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN protect_tests_skip INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN labels TEXT", []);
-        let _ = conn.execute("ALTER TABLE runs ADD COLUMN checklist TEXT", []);
+        )?;
+        ddl(conn, "ALTER TABLE tasks ADD COLUMN labels TEXT")?;
+        ddl(conn, "ALTER TABLE runs ADD COLUMN checklist TEXT")?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS provider_usage (
@@ -587,75 +605,75 @@ impl Db {
             );
             "#,
         )?;
-        let _ = conn.execute(
+        ddl(
+            conn,
             "ALTER TABLE provider_usage ADD COLUMN credit_usage_percent REAL",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "DELETE FROM usage WHERE id NOT IN (SELECT MAX(id) FROM usage GROUP BY run_id)",
-            [],
-        );
+        )?;
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS usage_one_per_run ON usage(run_id)",
             [],
         )?;
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN parent_key TEXT", []);
-        let _ = conn.execute(
+        ddl(conn, "ALTER TABLE tasks ADD COLUMN parent_key TEXT")?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN role TEXT NOT NULL DEFAULT 'worker'",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN deps TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN review_rounds INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN provider_hint TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN model_override TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN title TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN needs TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN workspace_kind TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN output_kind TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN output_spec TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN source_kind TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN result_text TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN result_diff TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN result_pr_url TEXT NOT NULL DEFAULT ''",
-            [],
-        );
+        )?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS lessons (
@@ -674,43 +692,43 @@ impl Db {
             CREATE INDEX IF NOT EXISTS lessons_repo ON lessons(repo);
             "#,
         )?;
-        let _ = conn.execute("ALTER TABLE runs ADD COLUMN lessons TEXT", []);
-        let _ = conn.execute(
+        ddl(conn, "ALTER TABLE runs ADD COLUMN lessons TEXT")?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN pin_strict INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN compare_decision TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN clock_started TEXT NOT NULL DEFAULT ''",
-            [],
-        );
+        )?;
         // Retry/hold (retry-deps-gating) and owner stamps (tui-serve-coexist)
         // are additive: each `ALTER` / `CREATE TABLE IF NOT EXISTS` is
         // idempotent, so a v0.1.31 `state.db` upgrades regardless of which
         // feature's DDL ran first.
-        let _ = conn.execute(
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN retry_attempt INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN retry_next_at TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN retry_reason TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN hold_reason TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN hold_notified INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        )?;
         conn.execute_batch(
             r#"
             UPDATE tasks SET workspace_kind = CASE
@@ -741,33 +759,33 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idempotency_task ON idempotency(task_key);
             "#,
         )?;
-        let _ = conn.execute("ALTER TABLE runs ADD COLUMN owner_pid INTEGER", []);
-        let _ = conn.execute("ALTER TABLE runs ADD COLUMN owner_started TEXT", []);
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN owner_pid INTEGER", []);
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN owner_started TEXT", []);
-        let _ = conn.execute(
+        ddl(conn, "ALTER TABLE runs ADD COLUMN owner_pid INTEGER")?;
+        ddl(conn, "ALTER TABLE runs ADD COLUMN owner_started TEXT")?;
+        ddl(conn, "ALTER TABLE tasks ADD COLUMN owner_pid INTEGER")?;
+        ddl(conn, "ALTER TABLE tasks ADD COLUMN owner_started TEXT")?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN check_only INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN run_timeout TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN stall_resumes INTEGER", []);
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN overflow_on_cap INTEGER", []);
-        let _ = conn.execute(
+        )?;
+        ddl(conn, "ALTER TABLE tasks ADD COLUMN stall_resumes INTEGER")?;
+        ddl(conn, "ALTER TABLE tasks ADD COLUMN overflow_on_cap INTEGER")?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN loop_flows TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN loop_flows_note TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN liveness_paths TEXT", []);
-        let _ = conn.execute(
+        )?;
+        ddl(conn, "ALTER TABLE tasks ADD COLUMN liveness_paths TEXT")?;
+        ddl(
+            conn,
             "ALTER TABLE tasks ADD COLUMN route_reason TEXT NOT NULL DEFAULT ''",
-            [],
-        );
+        )?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS owners (
@@ -1095,4 +1113,23 @@ fn recover_grok_cost_from_raw(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ddl_tests {
+    use super::ddl;
+
+    #[test]
+    fn duplicate_column_is_kept_and_any_other_error_names_the_statement() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (id INTEGER);").unwrap();
+        ddl(&conn, "ALTER TABLE t ADD COLUMN extra TEXT").unwrap();
+        ddl(&conn, "ALTER TABLE t ADD COLUMN extra TEXT").unwrap();
+        let err = ddl(&conn, "ALTER TABLE missing ADD COLUMN extra TEXT").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("migration failed"), "{msg}");
+        assert!(msg.contains("ALTER TABLE missing"), "{msg}");
+        let err = ddl(&conn, "NOT SQL AT ALL").unwrap_err();
+        assert!(err.to_string().contains("migration failed"), "{err}");
+    }
 }

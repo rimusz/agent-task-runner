@@ -3049,7 +3049,9 @@ same `idempotency_key` and `files` arguments.
 
 `atr submit` talks to the local HTTP API (`127.0.0.1:7420`). If serve is down
 it writes SQLite directly. Exit `0` = accepted, `75` = the task was busy so
-the message was queued, `1` = error. `atr add` uses `POST /tasks` the same way.
+the message was queued, `1` = error. `atr add` uses `POST /tasks` the same way
+and sends a fresh `Idempotency-Key` on that create, so one add is one task if
+the request is delivered twice.
 
 ## Service and edits
 

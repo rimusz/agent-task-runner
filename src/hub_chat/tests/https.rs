@@ -25,6 +25,9 @@ struct Pki {
     untrusted: Arc<rustls::ServerConfig>,
 }
 
+// The ring provider is deprecated since rustls 0.23.48 (no post-quantum key
+// exchange); the tests use the same provider as the build.
+#[allow(deprecated)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

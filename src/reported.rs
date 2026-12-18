@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -663,7 +663,7 @@ async fn probe_grok_billing_inner(cli: &Path) -> Result<UsageWindow> {
         .await?;
     let _ = stdin.flush().await;
     // Keep stdin open: grok exits on EOF before the billing reply (several seconds).
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::bounded_lines::BoundedLines::new(BufReader::new(stdout));
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
