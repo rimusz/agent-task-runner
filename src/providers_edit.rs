@@ -132,6 +132,10 @@ pub fn list_text(cfg: &Config, shared: Option<&crate::app::Shared>) -> String {
 }
 
 pub fn add(path: &Path, name: &str, opts: AddOpts<'_>) -> Result<()> {
+    crate::config_edit::locked(path, || add_unlocked(path, name, opts))
+}
+
+fn add_unlocked(path: &Path, name: &str, opts: AddOpts<'_>) -> Result<()> {
     let cfg = crate::config::load_config(path).ok();
     let plan = resolve_add(cfg.as_ref(), name, opts.kind, opts.model, opts.cli)?;
     if let Some(bp) = plan.builtin {
@@ -310,6 +314,10 @@ pub fn preview_add(
 }
 
 pub fn move_to(path: &Path, name: &str, to: usize) -> Result<()> {
+    crate::config_edit::locked(path, || move_to_unlocked(path, name, to))
+}
+
+fn move_to_unlocked(path: &Path, name: &str, to: usize) -> Result<()> {
     if to == 0 {
         bail!("--to is 1-based");
     }
