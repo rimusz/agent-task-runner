@@ -43,7 +43,7 @@ fn text(chat: i64, t: String) -> Outgoing {
 /// `/config shared`: the lists, their version, and (on the hub) every
 /// worker's state from a live `/status` read.
 pub(super) fn show(shared: &Shared, chat: i64) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let drifts = if cfg.shared_config.serve {
         crate::worker_cmd::shared_drifts(
             &cfg,
@@ -61,7 +61,7 @@ pub(super) fn show(shared: &Shared, chat: i64) -> Outgoing {
 
 /// `/config pull` (worker): ask the hub now and apply a new version.
 fn pull(shared: &Shared, chat: i64) -> Outgoing {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let result = crate::shared_config::pull(&cfg);
     shared.shared_cfg.record_pull(&result);
     let msg = match result {
@@ -175,10 +175,7 @@ pub(super) fn handle<'a>(
                     )
                 }
                 "remove" | "rm" => {
-                    let known = shared
-                        .config
-                        .read()
-                        .unwrap()
+                    let known = crate::util::read_or_recover(&shared.config)
                         .repos
                         .iter()
                         .any(|r| r.name == first);
@@ -221,7 +218,7 @@ pub(super) fn handle<'a>(
 pub(super) fn apply(shared: &Shared, action: SharedAction) -> std::result::Result<String, String> {
     let path = &shared.config_path;
     let published = |msg: String| -> String {
-        let cfg = shared.config.read().unwrap();
+        let cfg = crate::util::read_or_recover(&shared.config);
         if cfg.shared_config.serve {
             let v = crate::shared_config::Published::from_config(&cfg).version;
             format!("{msg}\nshared config is now {v}; workers pull it on their next poll")
@@ -250,10 +247,7 @@ pub(super) fn apply(shared: &Shared, action: SharedAction) -> std::result::Resul
             name,
         } => {
             // The hub host's own worker labels, never an intake label.
-            let label = shared
-                .config
-                .read()
-                .unwrap()
+            let label = crate::util::read_or_recover(&shared.config)
                 .workers
                 .iter()
                 .find(|w| w.local)
@@ -271,7 +265,7 @@ pub(super) fn apply(shared: &Shared, action: SharedAction) -> std::result::Resul
                 )
                 .map(|m| m.trim_end().to_string())
             })?;
-            let cfg = shared.config.read().unwrap();
+            let cfg = crate::util::read_or_recover(&shared.config);
             let listed = cfg
                 .repos
                 .iter()

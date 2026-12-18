@@ -679,7 +679,7 @@ fn arg_issue(args: &Value) -> Result<Option<i64>, String> {
 
 fn add_task(shared: &Shared, args: &Value) -> Result<Value, String> {
     let body = arg_str(args, &["body", "prompt", "text", "message"]).ok_or("missing body")?;
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let files = crate::intake::files_from_args(args, cfg.max_prompt_bytes)?;
     let out = crate::intake::create(
         shared,
@@ -794,7 +794,7 @@ async fn get_result(shared: &Shared, args: &Value) -> Result<Value, String> {
 }
 
 fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let repo = arg_str(args, &["repo"]);
     let status = arg_str(args, &["status"]);
     let role = arg_str(args, &["role"]);
@@ -848,7 +848,7 @@ fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
 
 fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
     let key = arg_str(args, &["key"]).ok_or("missing key")?;
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let t = shared
         .db
         .get_task(&key)
@@ -989,7 +989,7 @@ fn cancel_task(shared: &Shared, args: &Value) -> Result<Value, String> {
 }
 
 fn list_repos(shared: &Shared) -> Result<Value, String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let repos: Vec<Value> = cfg
         .effective_repos()
         .iter()
@@ -1042,7 +1042,7 @@ fn usage_summary(shared: &Shared, args: &Value) -> Result<Value, String> {
 }
 
 async fn doctor(shared: &Shared, args: &Value) -> Result<Value, String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let cache = args.get("cache").and_then(|v| v.as_bool()).unwrap_or(false);
     let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
     let report =
@@ -1052,7 +1052,7 @@ async fn doctor(shared: &Shared, args: &Value) -> Result<Value, String> {
 }
 
 fn config_get(shared: &Shared) -> Result<Value, String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let token_configured = read_token(&cfg.mcp).is_some();
     Ok(json!({
         "file": shared.config_path.display().to_string(),

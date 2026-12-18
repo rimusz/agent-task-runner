@@ -5,6 +5,7 @@
 //! the table) leaves every existing path unchanged. Delete this module and
 //! the marked hook calls to compile back to today's behaviour.
 
+use crate::util::ResultLogExt;
 pub mod brain;
 mod label;
 mod memory;
@@ -181,7 +182,10 @@ pub fn speaker_key(task_key: &str) -> String {
 /// `telegram:<chat>` or `slack:<user>` for [`speaker_key`].
 pub fn record_speaker(shared: &Shared, task_key: &str, speaker: &str) {
     if !speaker.is_empty() {
-        let _ = shared.db.meta_set(&speaker_key(task_key), speaker);
+        shared
+            .db
+            .meta_set(&speaker_key(task_key), speaker)
+            .or_log("db.meta_set");
     }
 }
 
@@ -225,7 +229,7 @@ pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
 /// `VARIABLE_MARKER`; stable memory and the shared brain are in
 /// [`stable_context`].
 pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
@@ -253,7 +257,7 @@ pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
 }
 
 pub fn on_assistant_turn(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return;
     }
@@ -287,14 +291,14 @@ pub fn on_assistant_turn(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     } else {
         proposed.join("; ")
     };
-    let _ = memory::log_turn(&cfg, &provider, &user, &reply, &proposed, "-");
-    let _ = memory::settle(&cfg, &shared.db);
+    memory::log_turn(&cfg, &provider, &user, &reply, &proposed, "-").or_log("memory.log_turn");
+    memory::settle(&cfg, &shared.db).or_log("memory.settle");
 }
 
 pub fn on_notify_tick(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if cfg.telegram.agent.enabled && cfg.telegram.agent.memory.enabled {
-        let _ = memory::settle(&cfg, &shared.db);
+        memory::settle(&cfg, &shared.db).or_log("memory.settle");
     }
     brain::maybe_sync(&cfg, false);
 }
@@ -306,7 +310,7 @@ pub fn on_session_start(cfg: &Config) {
 }
 
 pub fn note_queued(shared: &Shared, key: &str) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let _ = memory::note_queued(&cfg, key);
 }
 
@@ -394,7 +398,7 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
 /// Typed commands and `ATR:` lines. `None` when the agent is off or the
 /// command is not an agent command (caller keeps today's path).
 pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.telegram.agent.enabled {
         return None;
     }
@@ -652,7 +656,7 @@ pub fn apply_confirmed_result(
     shared: &Shared,
     action: AgentAction,
 ) -> std::result::Result<String, String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let res = match action {
         AgentAction::Remember { text } => memory::remember(&cfg, &text),
         AgentAction::Forget { n } => memory::forget(&cfg, n),

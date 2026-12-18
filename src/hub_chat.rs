@@ -24,6 +24,7 @@
 use crate::app::Shared;
 use crate::hub_config::WorkerEntry;
 use crate::telegram::Outgoing;
+use crate::util::ResultLogExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -349,7 +350,7 @@ pub(crate) const WARM_SECS: i64 = 30;
 /// [`WARM_SECS`] (in parallel), so placing a chat turn uses what the hub
 /// already read instead of reading inside the turn. Blocking.
 pub fn warm_views(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let t = now();
     let seen = shared.hub_view.snapshot();
     let stale: Vec<&WorkerEntry> = cfg
@@ -374,7 +375,7 @@ pub fn warm_views(shared: &Shared) {
 /// Every enabled remote worker, read again when its last read is older than
 /// [`FRESH_SECS`] (in parallel, [`PLACE_TIMEOUT`] at most). Blocking.
 pub fn views(shared: &Shared) -> Vec<View> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let workers: Vec<WorkerEntry> = cfg
         .workers
         .iter()
@@ -630,10 +631,11 @@ pub fn note_task(db: &crate::db::Db, worker: &str, key: &str) {
     if worker.is_empty() || key.is_empty() || key.len() > 200 || key.contains('|') {
         return;
     }
-    let _ = db.meta_set(
+    db.meta_set(
         &format!("{META_TASK}{key}"),
         &format!("{worker}|{}", crate::db::now_rfc3339()),
-    );
+    )
+    .or_log("db.meta_set");
 }
 
 /// The worker that runs `tok` (`<worker>/<key>` or a bare key) and the key
@@ -642,7 +644,7 @@ pub fn resolve_key(
     shared: &Shared,
     tok: &str,
 ) -> std::result::Result<(WorkerEntry, String), String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let remote: Vec<&WorkerEntry> = cfg
         .workers
         .iter()
@@ -704,7 +706,8 @@ pub fn resolve_key(
 pub fn keep_callback(db: &crate::db::Db, worker: &str, data: &str) -> String {
     let id = &crate::util::sha256_hex(format!("{worker}\n{data}").as_bytes())[..16];
     let row = json!({"w": worker, "d": data, "at": crate::db::now_rfc3339()});
-    let _ = db.meta_set(&format!("{META_CB}{id}"), &row.to_string());
+    db.meta_set(&format!("{META_CB}{id}"), &row.to_string())
+        .or_log("db.meta_set");
     format!("{CB_PREFIX}{id}")
 }
 
@@ -768,7 +771,7 @@ pub fn mark_labelled(db: &crate::db::Db, markup: &Value) {
             continue;
         };
         row["l"] = json!(true);
-        let _ = db.meta_set(&key, &row.to_string());
+        db.meta_set(&key, &row.to_string()).or_log("db.meta_set");
     }
 }
 
@@ -792,13 +795,15 @@ pub fn prune(db: &crate::db::Db) {
             .and_then(|v| v.get("at").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
         if old(&at, KEEP_CB_SECS) {
-            let _ = db.meta_delete(&format!("{META_CB}{id}"));
+            db.meta_delete(&format!("{META_CB}{id}"))
+                .or_log("db.meta_delete");
         }
     }
     for (key, raw) in db.meta_with_prefix(META_TASK).unwrap_or_default() {
         let at = raw.split_once('|').map(|(_, a)| a).unwrap_or("");
         if old(at, KEEP_TASK_SECS) {
-            let _ = db.meta_delete(&format!("{META_TASK}{key}"));
+            db.meta_delete(&format!("{META_TASK}{key}"))
+                .or_log("db.meta_delete");
         }
     }
 }
@@ -866,7 +871,7 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
 /// with a repo named by its `owner/repo` written as the hub's own name.
 pub fn test_on_hub(shared: &Shared, rest: &str) -> Option<String> {
     let toks: Vec<&str> = rest.split_whitespace().collect();
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let is_ref = |t: &str| t.starts_with('#') || t.contains("github.com/");
     let by_slug = |slug: &str| {
         cfg.effective_repos()
@@ -927,7 +932,7 @@ pub fn forward_reply(
     text: &str,
 ) -> Vec<Outgoing> {
     let w = {
-        let cfg = shared.config.read().unwrap();
+        let cfg = crate::util::read_or_recover(&shared.config);
         crate::hub_config::find_worker(&cfg.workers, worker)
             .ok()
             .cloned()
@@ -962,7 +967,7 @@ pub fn forward_callback(
         return toast("that button has expired; send the command again", "Expired");
     };
     let w = {
-        let cfg = shared.config.read().unwrap();
+        let cfg = crate::util::read_or_recover(&shared.config);
         crate::hub_config::find_worker(&cfg.workers, &worker)
             .ok()
             .cloned()
@@ -1015,7 +1020,7 @@ pub fn command(
     let (chat, slack) = match to {
         crate::telegram::watch::Target::Telegram(c) => (*c, None),
         crate::telegram::watch::Target::Slack { channel, thread } => {
-            let cfg = shared.config.read().unwrap();
+            let cfg = crate::util::read_or_recover(&shared.config);
             let user = cfg
                 .telegram
                 .agent
@@ -1109,7 +1114,7 @@ fn send_doc(shared: &Shared, req: &Request, worker: &str, d: &Doc) -> String {
             d.text.len().div_ceil(1024)
         );
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if crate::telegram::send_document_to(
         &cfg.telegram,
         req.chat,
@@ -1140,7 +1145,7 @@ fn what(req: &Request) -> &'static str {
 }
 
 fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<Vec<Out>, String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let name = &w.name;
     let unchanged = what(req);
     let Some(path) = cfg.hub.command_token_file.as_deref() else {
@@ -1373,10 +1378,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     if !shared.role().runs_tasks() {
         return err(409, "this atr runs no tasks");
     }
-    let path = shared
-        .config
-        .read()
-        .unwrap()
+    let path = crate::util::read_or_recover(&shared.config)
         .hub_report
         .command_token_file
         .clone();
@@ -1477,8 +1479,14 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                 .parse::<i64>()
                 .map_or(true, |at| now - at > KEEP_REQ_SECS)
             {
-                let _ = shared.db.meta_delete(&format!("{META_REQ}{id}"));
-                let _ = shared.db.meta_delete(&format!("{META_REPLY}{id}"));
+                shared
+                    .db
+                    .meta_delete(&format!("{META_REQ}{id}"))
+                    .or_log("db.meta_delete");
+                shared
+                    .db
+                    .meta_delete(&format!("{META_REPLY}{id}"))
+                    .or_log("db.meta_delete");
             }
         }
         if shared.db.meta_get(meta).ok().flatten().is_some() {
@@ -1499,7 +1507,10 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     // Recorded once it is taken: a stop in between can at worst take a
     // repeat again, never lose the message.
     if let (Ok(_), Some(meta)) = (&ran, &once) {
-        let _ = shared.db.meta_set(meta, &now().as_second().to_string());
+        shared
+            .db
+            .meta_set(meta, &now().as_second().to_string())
+            .or_log("db.meta_set");
     }
     match ran {
         Ok((outs, docs)) => {
@@ -1525,9 +1536,10 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
             if once.is_some() {
                 let text = body.to_string();
                 if text.len() <= MAX_KEPT_REPLY {
-                    let _ = shared
+                    shared
                         .db
-                        .meta_set(&format!("{META_REPLY}{}", req.id), &text);
+                        .meta_set(&format!("{META_REPLY}{}", req.id), &text)
+                        .or_log("db.meta_set");
                 }
             }
             Reply { code: 200, body }

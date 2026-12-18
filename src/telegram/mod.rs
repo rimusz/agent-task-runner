@@ -1,3 +1,4 @@
+use crate::util::ResultLogExt;
 pub(crate) mod alert;
 mod assistant;
 mod automations_cmds;
@@ -229,7 +230,10 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
     for (rest, raw) in shared.db.meta_with_prefix(prefix).unwrap_or_default() {
         // A record an answer already ended: nothing to keep.
         if raw.is_empty() {
-            let _ = shared.db.meta_delete(&format!("{prefix}{rest}"));
+            shared
+                .db
+                .meta_delete(&format!("{prefix}{rest}"))
+                .or_log("db.meta_delete");
             continue;
         }
         let mut it = raw.splitn(3, ':');
@@ -283,7 +287,10 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
                 "hub: a \"thinking\" message with no answer could not be changed for a day; let go"
             );
         }
-        let _ = shared.db.meta_delete(&format!("{prefix}{rest}"));
+        shared
+            .db
+            .meta_delete(&format!("{prefix}{rest}"))
+            .or_log("db.meta_delete");
         disarm_typing(chat);
         if told {
             tracing::warn!(
@@ -359,7 +366,10 @@ pub(crate) fn fail_hub_interim(
         };
         if client::interim_get(shared, chat).map(|(i, _, _)| i) == Some(id) {
             disarm_typing(chat);
-            let _ = shared.db.meta_set(&client::interim_meta_key(chat), "");
+            shared
+                .db
+                .meta_set(&client::interim_meta_key(chat), "")
+                .or_log("db.meta_set");
         }
         if let Some(token) = bot_token(cfg) {
             client::edit_message(cfg, &token, chat, id, UNDELIVERED_TEXT, None, None);
@@ -464,7 +474,7 @@ pub(crate) fn current_slack_user() -> Option<String> {
 /// Whose dashboard `/ui` and the `/help` button link to: the hub's on a host
 /// that runs a hub service beside this process (#258), else this process's.
 pub(super) fn dashboard_link_source(shared: &Shared) -> crate::ui::LinkSource {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     crate::ui::link_source(&cfg, &shared.config_path, shared.role())
 }
 
@@ -770,7 +780,9 @@ pub async fn bot_loop(shared: Arc<Shared>) {
     // One poller per bot token on this host (#447): see `bot_lock`.
     let mut lock = crate::bot_lock::Holder::new(crate::bot_lock::Kind::Telegram);
     loop {
-        let cfg = shared.config.read().unwrap().telegram.clone();
+        let cfg = crate::util::read_or_recover(&shared.config)
+            .telegram
+            .clone();
         if !cfg.enabled {
             err_streak = 0;
             lock.release();
@@ -803,7 +815,11 @@ pub async fn bot_loop(shared: Arc<Shared>) {
         }
         let shared2 = shared.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            register_commands_once(&shared2.config.read().unwrap().telegram.clone());
+            register_commands_once(
+                &crate::util::read_or_recover(&shared2.config)
+                    .telegram
+                    .clone(),
+            );
             let out = poll_once(&shared2);
             maybe_daily(&shared2);
             flush_due(&shared2);
@@ -833,7 +849,10 @@ pub async fn bot_loop(shared: Arc<Shared>) {
 pub(super) async fn backoff_while_on(shared: &Shared, dur: Duration) -> bool {
     let end = tokio::time::Instant::now() + dur;
     loop {
-        if !shared.config.read().unwrap().telegram.enabled {
+        if !crate::util::read_or_recover(&shared.config)
+            .telegram
+            .enabled
+        {
             return true;
         }
         let now = tokio::time::Instant::now();
@@ -981,7 +1000,9 @@ pub(super) fn draft_id_for(run_id: i64) -> i64 {
 /// No-op unless `[telegram] stream_drafts`; stops quietly when Telegram does
 /// not know `sendMessageDraft` (the interim message keeps working).
 pub(super) fn pulse_drafts(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     if !cfg.stream_drafts || !drafts_supported() {
         return;
     }
@@ -1041,7 +1062,9 @@ pub(super) fn pulse_drafts(shared: &Shared) {
 }
 
 pub(super) fn pulse_typing(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };
@@ -1160,7 +1183,9 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
 /// Run an update a worker answers (#447), then answer its button tap with
 /// the worker's toast and send what the worker said.
 fn run_worker_update(shared: Arc<Shared>, update: Value) {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let outs = handle_update(&shared, &update).unwrap_or_default();
     #[cfg(test)]
     if let Some(id) = update.get("update_id").and_then(|n| n.as_i64()) {
@@ -1305,7 +1330,9 @@ fn run_slow_update(shared: Arc<Shared>, update: Value) {
             barrier.wait();
         }
     }
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let outs = handle_update(&shared, &update).unwrap_or_default();
     #[cfg(test)]
     if let Some(id) = update_id {
@@ -1332,7 +1359,9 @@ fn run_slow_update(shared: Arc<Shared>, update: Value) {
 /// Handle one polled update. Slow commands return immediately after arming
 /// typing; the result is sent from a blocking task.
 pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bool {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let allowed = update_allowed(&cfg, update);
     if allowed && update_goes_to_worker(shared, update) {
         // #540: when the update reached this bot, and how old Telegram says
@@ -1415,7 +1444,9 @@ pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bo
 }
 
 pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let Some(token) = bot_token(&cfg) else {
         return PollOutcome::Ok;
     };
@@ -1434,7 +1465,7 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
         offset
     );
     let agent = crate::util::ureq_agent(poll_http_timeout());
-    let full_cfg = shared.config.read().unwrap().clone();
+    let full_cfg = crate::util::read_or_recover(&shared.config).clone();
     let resp = match agent.get(&url).call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
@@ -1485,7 +1516,10 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
             let next = id + 1;
             if next > offset {
                 offset = next;
-                let _ = shared.db.meta_set("telegram_offset", &offset.to_string());
+                shared
+                    .db
+                    .meta_set("telegram_offset", &offset.to_string())
+                    .or_log("db.meta_set");
             }
         }
     }
@@ -1566,7 +1600,7 @@ pub fn doctor_problems_text(report: &crate::doctor::Report) -> String {
 }
 
 pub(super) fn run_doctor_text(shared: &Shared) -> String {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let path = shared.config_path.clone();
     let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
     let fut = async move { crate::doctor::run_with_listen(&cfg, &path, false, None, listen).await };
