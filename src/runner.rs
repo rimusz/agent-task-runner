@@ -796,33 +796,7 @@ pub(crate) async fn run_cli_with_options(
         cmd.env(name, value);
     }
     if let Some(extra) = path_prepend {
-        let mut path = extra.display().to_string();
-        if let Ok(old) = std::env::var("PATH") {
-            path.push(':');
-            path.push_str(&old);
-        }
-        cmd.env("PATH", path);
-        cmd.env("ATR_SHADOW", "1");
-        cmd.env(
-            "ATR_SHADOW_GH_LOG",
-            worktree.join(".atr").join("gh.log").display().to_string(),
-        );
-        cmd.env_remove("GH_TOKEN");
-        cmd.env_remove("GITHUB_TOKEN");
-        if !cfg.shadow.gh_token_env.is_empty() {
-            cmd.env_remove(&cfg.shadow.gh_token_env);
-        }
-        if !cfg.github.cli.is_empty() {
-            match crate::shadow::resolve_github_cli(&cfg.github.cli) {
-                Ok(real) => {
-                    cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
-                }
-                Err(e) => {
-                    tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
-                    anyhow::bail!("{e:#}");
-                }
-            }
-        }
+        apply_shadow_env(&mut cmd, cfg, worktree, task_key, extra)?;
     }
     // Busy host: cap cargo build/test parallelism for this agent's builds.
     {
@@ -862,6 +836,9 @@ pub(crate) async fn run_cli_with_options(
     let mut child = crate::util::retry_exec_busy(|| cmd.spawn())
         .with_context(|| format!("spawn {} ({})", spec.program.display(), provider.name))?;
     let pid = child.id().unwrap_or(0);
+    // The run's wall-clock starts at spawn, so the cap covers everything
+    // after it, the prompt write included.
+    let started = Instant::now();
     let mut seen_descendants: HashMap<u32, String> = HashMap::new();
     let mut last_activity = HashMap::new();
     let mut window_start = SystemTime::now();
@@ -884,14 +861,10 @@ pub(crate) async fn run_cli_with_options(
         None
     };
 
-    if let Some(text) = spec.stdin_text {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes()).await;
-        }
-    } else {
-        drop(child.stdin.take());
-    }
-
+    // Readers first, then the prompt. Writing the prompt before anything
+    // drains stdout and stderr deadlocks against a CLI that prints more than
+    // a pipe buffer before it reads its stdin: each side blocks on a full
+    // pipe, and no timeout below would ever run.
     let stdout = child.stdout.take().context("cli stdout")?;
     let stderr = child.stderr.take().context("cli stderr")?;
     let err_buf = Arc::new(Mutex::new(String::new()));
@@ -904,6 +877,8 @@ pub(crate) async fn run_cli_with_options(
             }
         }
     });
+
+    let _stdin_writer = spawn_stdin_writer(spec.stdin_text, child.stdin.take(), task_key, run_id);
 
     let mut lines = BufReader::new(stdout).lines();
     let mut usage = UsageNumbers::default();
@@ -925,7 +900,6 @@ pub(crate) async fn run_cli_with_options(
         heartbeat
     };
     let run_cap = provider.run_timeout;
-    let started = Instant::now();
     let mut saw_output = false;
     let mut next_beat = Instant::now() + startup;
     let mut desc_tick = tokio::time::interval(Duration::from_millis(400));
@@ -1452,6 +1426,84 @@ pub(crate) async fn run_cli_with_options(
         classified,
         stderr_text,
     ))
+}
+
+/// Shadow mode: put the `gh` shim first on PATH, drop GitHub tokens from the
+/// agent's env and point the shim at the real `gh`.
+fn apply_shadow_env(
+    cmd: &mut Command,
+    cfg: &Config,
+    worktree: &Path,
+    task_key: &str,
+    extra: &Path,
+) -> Result<()> {
+    let mut path = extra.display().to_string();
+    if let Ok(old) = std::env::var("PATH") {
+        path.push(':');
+        path.push_str(&old);
+    }
+    cmd.env("PATH", path);
+    cmd.env("ATR_SHADOW", "1");
+    cmd.env(
+        "ATR_SHADOW_GH_LOG",
+        worktree.join(".atr").join("gh.log").display().to_string(),
+    );
+    cmd.env_remove("GH_TOKEN");
+    cmd.env_remove("GITHUB_TOKEN");
+    if !cfg.shadow.gh_token_env.is_empty() {
+        cmd.env_remove(&cfg.shadow.gh_token_env);
+    }
+    if !cfg.github.cli.is_empty() {
+        match crate::shadow::resolve_github_cli(&cfg.github.cli) {
+            Ok(real) => {
+                cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
+            }
+            Err(e) => {
+                tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
+                anyhow::bail!("{e:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Aborts the task it holds when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The prompt goes in from its own task, so the read loop in
+/// `run_cli_with_options` keeps draining output and keeps its timeouts while the CLI is slow to read. Dropping
+/// the handle closes stdin (EOF for the CLI). A write error is a CLI that
+/// exited or closed stdin early (broken pipe): its exit status and stderr
+/// say why, so the error is only logged. The guard aborts a writer still
+/// blocked when this function returns, e.g. after a timeout kill where a
+/// leftover process keeps the pipe open.
+fn spawn_stdin_writer(
+    text: Option<String>,
+    stdin: Option<tokio::process::ChildStdin>,
+    task_key: &str,
+    run_id: i64,
+) -> Option<AbortOnDrop> {
+    match (text, stdin) {
+        (Some(text), Some(mut stdin)) => {
+            let task = task_key.to_string();
+            Some(AbortOnDrop(tokio::spawn(async move {
+                let res = async {
+                    stdin.write_all(text.as_bytes()).await?;
+                    stdin.shutdown().await
+                }
+                .await;
+                if let Err(e) = res {
+                    tracing::debug!(task = %task, run_id, "stdin write: {e}");
+                }
+            })))
+        }
+        _ => None,
+    }
 }
 
 fn codex_home() -> Option<PathBuf> {
@@ -2613,6 +2665,188 @@ sleep 30
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "wakeup must never outlive run_timeout, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A prompt several times larger than a pipe buffer (64 KiB on Linux).
+    fn big_prompt() -> String {
+        "prompt line for the fake cli\n".repeat(12_000)
+    }
+
+    /// Runs the fake CLI with `prompt` on its stdin. A run that deadlocks
+    /// fails here instead of hanging the test binary.
+    async fn run_cli_with_stdin_prompt(
+        script_body: &str,
+        run_timeout: Duration,
+        prompt: &str,
+    ) -> RunResult {
+        run_cli_with_stdin_prompt_and_startup(
+            script_body,
+            run_timeout,
+            Duration::from_secs(5),
+            prompt,
+        )
+        .await
+    }
+
+    async fn run_cli_with_stdin_prompt_and_startup(
+        script_body: &str,
+        run_timeout: Duration,
+        startup_timeout: Duration,
+        prompt: &str,
+    ) -> RunResult {
+        let (_dir, db, cfg, mut provider, wt, files_dir, run_id, turn_id) =
+            make_runner_test_env(script_body, Duration::from_secs(5), run_timeout);
+        provider.prompt_mode = "stdin".into();
+        provider.health.startup_timeout = startup_timeout;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_cli_with_wakeup_grace(
+                &db,
+                &cfg,
+                &provider,
+                &wt,
+                prompt,
+                None,
+                true,
+                run_id,
+                turn_id,
+                "t-1",
+                Arc::new(Mutex::new(None)),
+                None,
+                None,
+                None,
+                true,
+                &files_dir,
+                &[],
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("run_cli must not hang on the stdin write")
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_cli_large_prompt_does_not_deadlock_on_cli_that_prints_first() {
+        // The CLI fills stderr and stdout well past a pipe buffer before it
+        // reads a byte of stdin, then reports how much stdin it got.
+        let prompt = big_prompt();
+        assert!(prompt.len() > 256 * 1024);
+        let res = run_cli_with_stdin_prompt(
+            r#"
+line=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+i=0
+while [ "$i" -lt 3000 ]; do
+  echo "$line" >&2
+  i=$((i + 1))
+done
+i=0
+while [ "$i" -lt 3000 ]; do
+  echo "$line"
+  i=$((i + 1))
+done
+n=$(wc -c | tr -d ' ')
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"stdin bytes: $n\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}"
+"#,
+            Duration::from_secs(20),
+            &prompt,
+        )
+        .await;
+        assert_eq!(res.outcome, "success", "stderr: {}", res.stderr);
+        assert_eq!(res.exit_code, Some(0));
+        assert!(
+            res.snippet
+                .contains(&format!("stdin bytes: {}", prompt.len())),
+            "the CLI must get the whole prompt and then EOF, got {:?}",
+            res.snippet
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_run_timeout_fires_while_cli_never_reads_large_prompt() {
+        let started = Instant::now();
+        let res = run_cli_with_stdin_prompt(
+            r#"
+echo '{"type":"system","subtype":"init","session_id":"s-no-read"}'
+sleep 30
+"#,
+            Duration::from_millis(700),
+            &big_prompt(),
+        )
+        .await;
+        assert_eq!(res.outcome, crate::config::RUN_TIMEOUT_OUTCOME);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the run cap must cover the stdin write, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_keeps_exit_status_of_cli_that_exits_before_reading_stdin() {
+        // The prompt write ends in a broken pipe; the run must still report
+        // the CLI's own exit code and stderr.
+        let res = run_cli_with_stdin_prompt(
+            r#"
+echo 'fake cli: bad flag' >&2
+exit 3
+"#,
+            Duration::from_secs(20),
+            &big_prompt(),
+        )
+        .await;
+        assert_eq!(res.outcome, "failed");
+        assert_eq!(res.exit_code, Some(3));
+        assert!(res.stderr.contains("bad flag"), "stderr: {}", res.stderr);
+    }
+
+    #[tokio::test]
+    async fn run_cli_cli_quiet_until_it_has_read_a_large_prompt_succeeds() {
+        // Nothing on stdout until the whole prompt is read: the write must
+        // not need any output from the CLI to make progress.
+        let prompt = big_prompt();
+        let res = run_cli_with_stdin_prompt(
+            r#"
+n=$(wc -c | tr -d ' ')
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"stdin bytes: $n\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}"
+"#,
+            Duration::from_secs(20),
+            &prompt,
+        )
+        .await;
+        assert_eq!(res.outcome, "success", "stderr: {}", res.stderr);
+        assert!(
+            res.snippet
+                .contains(&format!("stdin bytes: {}", prompt.len())),
+            "{:?}",
+            res.snippet
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_startup_timeout_covers_a_cli_slow_to_read_a_large_prompt() {
+        // The startup timeout counts while the prompt is still being written:
+        // a CLI with no stdout by then is `unavailable`, even though it would
+        // have read its stdin and answered later.
+        let started = Instant::now();
+        let res = run_cli_with_stdin_prompt_and_startup(
+            r#"
+sleep 5
+cat > /dev/null
+echo '{"type":"result","subtype":"success","result":"late","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+            Duration::from_secs(20),
+            Duration::from_millis(400),
+            &big_prompt(),
+        )
+        .await;
+        assert_eq!(res.outcome, "unavailable");
+        assert_eq!(res.classified, Some(ErrorClass::Unavailable));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "startup timeout must fire before the CLI reads, elapsed={:?}",
             started.elapsed()
         );
     }

@@ -1721,6 +1721,40 @@ kind = "claude"
         assert!(PAGE.contains("Token savings"));
         assert!(PAGE.contains("id=\"period\""));
         assert!(PAGE.contains("<svg"));
+        assert!(PAGE.contains("prefers-color-scheme: dark"));
+        assert!(PAGE.contains("color-scheme: light"));
+        assert!(!PAGE.contains("id=\"statusText\">Online"));
+        assert!(PAGE.contains("Loading…"));
+        assert!(PAGE.contains("aria-sort="));
+        assert!(PAGE.contains("keydown"));
+        assert!(PAGE.contains("tabindex=\"0\""));
+    }
+
+    /// Light is the default theme: the failure banner and the savings chart
+    /// take their colours from the theme variables, and the pale dark-theme
+    /// text colour appears only inside the dark media query.
+    #[test]
+    fn banner_and_chart_follow_the_theme() {
+        let dark = PAGE.find("@media (prefers-color-scheme: dark)").unwrap();
+        let base = PAGE
+            .lines()
+            .find(|l| l.starts_with(".banner.fail"))
+            .expect("base banner rule");
+        assert!(base.contains("color: var(--fail)"), "{base}");
+        assert!(!base.contains("#ffa198"), "{base}");
+        for (at, _) in PAGE.match_indices("#ffa198") {
+            let close = PAGE[dark..].find("\n}\n").unwrap() + dark;
+            assert!(
+                at > dark && at < close,
+                "dark-only colour outside the dark block"
+            );
+        }
+        let spark = &PAGE[PAGE.find("function sparkBars").unwrap()..];
+        let spark = &spark[..spark.find("\n}\n").unwrap()];
+        for hex in ["#30363d", "#8b949e", "#4c8bf5", "#e3b341"] {
+            assert!(!spark.contains(hex), "chart hard-codes {hex}");
+        }
+        assert!(spark.contains("var(--muted)") && spark.contains("var(--border)"));
     }
 
     #[tokio::test]
