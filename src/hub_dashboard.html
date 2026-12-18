@@ -892,15 +892,13 @@ function tasks(t) {
     select("machine", "All machines", filterValues(t, "machine"), work.machine) +
     select("provider", "All providers", filterValues(t, "provider"), work.provider) +
     select("repo", "All repos", filterValues(t, "repo"), work.repo) + "</div></div>" +
-    '<div id="workpanel" role="tabpanel" aria-labelledby="tab-' + esc(work.tab) + '">' +
     (rows.length
-      ? '<div class="scroll"><table><thead><tr>' +
+      ? '<div class="scroll" id="workpanel" role="tabpanel" aria-labelledby="tab-' + esc(work.tab) + '"><table><thead><tr>' +
         sortTh("Machine", "machine") + sortTh("Task", "task") + sortTh("Title", "title") +
         sortTh("Provider", "provider") + sortTh("Class", "class") + sortTh(whenHead, whenKey) +
         sortTh("Reason", "reason") + "</tr></thead><tbody>" + rows.map(r => workRow(r, whenHead)).join("") + "</tbody></table></div>"
-      : '<div class="empty">' + esc(none) + "</div>") +
-    (hidden > 0 ? '<div class="more">and ' + hidden + (work.tab === "done" ? " more that finished earlier in this range" : " more") + "</div>" : "") +
-    "</div>";
+      : '<div class="empty" id="workpanel" role="tabpanel" aria-labelledby="tab-' + esc(work.tab) + '">' + esc(none) + "</div>") +
+    (hidden > 0 ? '<div class="more">and ' + hidden + (work.tab === "done" ? " more that finished earlier in this range" : " more") + "</div>" : "");
 }
 
 // BEGIN items helpers (pure; tested under node by src/hub/dash/tests.rs)
@@ -1263,9 +1261,11 @@ function paintRange() {
   const d = lastData || {};
   const h = d.history;
   const n = bucketCount(h);
+  const view = captureView();
   setHtml($("kpis"), kpis(h, n));
   $("usage-range").textContent = h && h.label ? h.label + ", all machines" : "";
-  keepFocus(() => setHtml($("usage"), usage(d.usage || {}, h, n)));
+  setHtml($("usage"), usage(d.usage || {}, h, n));
+  restoreView(view);
 }
 function showRange() {
   $("period").value = range.period;
@@ -1404,7 +1404,12 @@ function captureView() {
   const a = document.activeElement;
   let spec = null;
   if (a && a !== document.body && a !== document.documentElement) {
-    if (a.id) spec = {id: a.id, s: a.selectionStart, e: a.selectionEnd};
+    if (a.id) {
+      // Date and button controls throw when selectionStart is read.
+      let s = null, e = null;
+      try { s = a.selectionStart; e = a.selectionEnd; } catch (err) {}
+      spec = {id: a.id, s: s, e: e};
+    }
     else if (a.dataset) {
       const k = ["machine", "provider", "view", "tab", "sort"].find(name => a.dataset[name] != null);
       if (k) spec = {k, v: a.dataset[k]};
