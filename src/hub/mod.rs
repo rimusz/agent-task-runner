@@ -2883,7 +2883,26 @@ impl Hub<'_> {
 /// to the chat at once, not after that pass's GitHub and worker reads (#540).
 /// Both stop together when this future is dropped.
 pub async fn run_loop(shared: Arc<crate::app::Shared>) {
+    warn_plain_http_workers(&crate::util::read_or_recover(&shared.config).clone());
     tokio::join!(pass_loop(shared.clone()), chat_reply_loop(shared));
+}
+
+/// #555: one warning at hub start per remote worker read over plain http.
+fn warn_plain_http_workers(cfg: &crate::config::Config) {
+    if !cfg.hub.enabled {
+        return;
+    }
+    for w in cfg
+        .workers
+        .iter()
+        .filter(|w| w.enabled && w.plain_http_status())
+    {
+        tracing::warn!(
+            worker = %w.name,
+            "hub: [[worker]] status_url {} is plain http to another host: anyone on the path can change what it reports. Use https (for example Tailscale Serve)",
+            w.status_url
+        );
+    }
 }
 
 /// Hand a worker's chat reply (an assistant answer) to this hub's bot as

@@ -436,6 +436,7 @@ label = "atr:${W},atr:${W}:ios,atr:${W}:android"
 hub_url = "http://${LEAD_IP}:17500"
 worker = "$W"
 heartbeat_interval = "10s"
+trust_plain_http = true   # plain http over the tailnet: without it the worker ignores the hub's drain and cancels (#555)
 TOML
 
 start; sleep 5
