@@ -1195,16 +1195,82 @@ pub fn linked_common_dir(dest: &Path) -> Option<PathBuf> {
 /// it alone while it reads the task again and removes the tree. So gc never
 /// removes a tree a run was just given, and a run that waited for gc gets a
 /// new tree.
+///
+/// This half works inside one process. [`TreeGate`] adds a lock file beside
+/// the state db, so an `atr gc` started by hand waits for a serving atr on
+/// the same state db, and the other way round.
 static TREE_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// The tree gate, held until dropped. Never hold it across an `.await`.
+pub struct TreeGate {
+    // Dropped first: the lock file is released before the in-process lock.
+    _file: Option<std::fs::File>,
+    _local: LocalGate,
+}
+
+#[allow(dead_code)]
+enum LocalGate {
+    Shared(std::sync::RwLockReadGuard<'static, ()>),
+    Exclusive(std::sync::RwLockWriteGuard<'static, ()>),
+}
+
+/// The lock file of the tree gate for the state db at `state_db`.
+pub fn tree_gate_lock_path(state_db: &Path) -> PathBuf {
+    let mut name = state_db.as_os_str().to_os_string();
+    name.push(".tree-lock");
+    PathBuf::from(name)
+}
+
+/// Lock the gate's file, waiting for another process that holds it. A lock
+/// file that cannot be opened or locked (a read-only folder, a filesystem
+/// without file locks) is warned about once; the gate then serializes this
+/// process only, as it did before the file existed.
+fn tree_gate_file(state_db: &Path, exclusive: bool) -> Option<std::fs::File> {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let path = tree_gate_lock_path(state_db);
+    let locked = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .and_then(|f| {
+            if exclusive {
+                f.lock()?;
+            } else {
+                f.lock_shared()?;
+            }
+            Ok(f)
+        });
+    match locked {
+        Ok(f) => Some(f),
+        Err(e) => {
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    path = %path.display(),
+                    "tree gate lock file is not usable; gc and runs of other atr processes on this state db are not serialized: {e}"
+                );
+            }
+            None
+        }
+    }
+}
+
 /// Held by the scheduler while it prepares a task's worktree.
-pub fn tree_gate_shared() -> std::sync::RwLockReadGuard<'static, ()> {
-    TREE_GATE.read().unwrap_or_else(|e| e.into_inner())
+pub fn tree_gate_shared(state_db: &Path) -> TreeGate {
+    let local = LocalGate::Shared(TREE_GATE.read().unwrap_or_else(|e| e.into_inner()));
+    TreeGate {
+        _file: tree_gate_file(state_db, false),
+        _local: local,
+    }
 }
 
 /// Held by gc from its last look at the state db until the tree is gone.
-pub fn tree_gate_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
-    TREE_GATE.write().unwrap_or_else(|e| e.into_inner())
+pub fn tree_gate_exclusive(state_db: &Path) -> TreeGate {
+    let local = LocalGate::Exclusive(TREE_GATE.write().unwrap_or_else(|e| e.into_inner()));
+    TreeGate {
+        _file: tree_gate_file(state_db, true),
+        _local: local,
+    }
 }
 
 fn dest_is_git(dest: &Path) -> bool {

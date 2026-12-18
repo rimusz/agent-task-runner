@@ -183,7 +183,7 @@ pub(super) fn settle(cfg: &Config, db: &Db, key: &str, dry_run: bool) -> Outcome
     }
     // From this look at the state db until the tree is gone, the scheduler
     // cannot hand the tree to a run (see `worktree::tree_gate_shared`).
-    let _gate = worktree::tree_gate_exclusive();
+    let _gate = worktree::tree_gate_exclusive(&cfg.state_db);
     let Some(task) = read() else {
         return Outcome::Nothing;
     };
