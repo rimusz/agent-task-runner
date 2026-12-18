@@ -12,11 +12,11 @@ Short names used in the docs. Each line says where to read more.
 - **Intake label.** A label that asks the hub to claim an issue. [Claim](HUB.md#claim).
 - **Lane.** One piece of work the hub tracks for an issue (coding, proof, review). [Outcomes](HUB.md#outcomes).
 - **Cycle.** The hub's record for one issue from claim until it is finished or dropped. [Hub](HUB.md).
-- **Slot.** A worktree the worker keeps for a task so the next run can reuse the prompt cache. [Cache](CONFIG.md#cache).
+- **Slot.** A worktree-pool slot: a worktree the worker keeps for a task so the next run can reuse the prompt cache. It is not the host's coding, testing or research slots, which limit how many tasks of a kind run at once. [Cache](CONFIG.md#cache).
 - **Held.** A task that is not running because it is waiting on a person, a dependency, or a hold you set. [Usage](USAGE.md).
 - **Needs attention.** The task stopped and a person has to look. [Troubleshooting](TROUBLESHOOTING.md).
 - **Drain.** Tell the hub to give a worker no new work. [Operate](hub-and-workers.md#operate).
-- **Pause.** `atr pause` stops GitHub intake. [Usage](USAGE.md).
+- **Pause.** `atr pause` stops GitHub intake and the shadow and inbox pollers. [Usage](USAGE.md).
 - **Heartbeat.** A worker's last successful `/status` read, or the report it pushes when `[hub_report]` is on. [Reports](hub-and-workers.md#reports-heartbeats-and-what-is-still-polled).
 - **Shadow.** A read-only copy of a repo used to try a task without pushing. [Shadow mode](GITHUB.md#shadow-mode-read-only-token).
 - **Proof.** A test lane, often on a simulator or emulator. [Loop count](CONFIG.md#loop-count-by-cost-proof-loop_count_).

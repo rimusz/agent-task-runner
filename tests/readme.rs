@@ -1000,11 +1000,30 @@ fn config_md_key_index_matches_the_example_config() {
             t.to_string()
         }
     };
-    let example: BTreeSet<(String, String)> = toml_keys(&repo_file("config/example.toml"))
-        .into_iter()
-        .filter(|(_, k)| plain(k))
-        .map(|(t, k)| (norm(&t), k))
-        .collect();
+    // An uncommented key belongs to the last uncommented table header (a
+    // commented `# [table]` does not open a table for a real parse); a
+    // commented example key belongs to the last header of either kind.
+    let example: BTreeSet<(String, String)> = {
+        let (mut live, mut any) = (String::new(), String::new());
+        let mut out = BTreeSet::new();
+        for line in repo_file("config/example.toml").lines() {
+            let commented = line.trim_start().starts_with('#');
+            match toml_item(line) {
+                Some(TomlItem::Table(t)) => {
+                    if !commented {
+                        live = t.clone();
+                    }
+                    any = t;
+                }
+                Some(TomlItem::Key(k)) if plain(&k) => {
+                    let t = if commented { &any } else { &live };
+                    out.insert((norm(t), k));
+                }
+                _ => {}
+            }
+        }
+        out
+    };
 
     let md = repo_file("docs/CONFIG.md");
     let section: Vec<&str> = md
@@ -1044,5 +1063,47 @@ fn config_md_key_index_matches_the_example_config() {
     assert!(
         missing.is_empty() && extra.is_empty(),
         "CONFIG.md key index vs config/example.toml: missing {missing:?}, not in the example {extra:?}"
+    );
+
+    // Every indexed (table, key) is a real field: a one-line document for
+    // that table has no unknown key. A key that is not a field is reported
+    // whatever its value; a real one is not (a wrong value type is a parse
+    // error, which reports nothing). `[t]` and `[[t]]` are both tried
+    // because the index does not say which a table is.
+    let unknown_in = |table: &str, key: &str| {
+        let table = table.replace("<name>", "x");
+        let docs = if table.is_empty() {
+            vec![format!("{key} = 1\n")]
+        } else {
+            vec![
+                format!("[{table}]\n{key} = 1\n"),
+                format!("[[{table}]]\n{key} = 1\n"),
+            ]
+        };
+        docs.iter()
+            .any(|d| !atr::config::unknown_keys(d).is_empty())
+    };
+    // A table where a made-up key is not reported (a map of user-chosen
+    // names, or a table the doctor check cannot see into) cannot be checked.
+    let tables: BTreeSet<&String> = index.iter().map(|(t, _)| t).collect();
+    let checked: BTreeSet<&String> = tables
+        .iter()
+        .copied()
+        .filter(|t| unknown_in(t, "zz_not_a_key"))
+        .collect();
+    for t in ["", "ui", "selfheal", "update"] {
+        assert!(
+            checked.iter().any(|c| c.as_str() == t),
+            "the schema check cannot tell a bad key in [{t}]; fix the check"
+        );
+    }
+    let wrong: Vec<_> = index
+        .iter()
+        .filter(|(t, k)| checked.contains(t) && unknown_in(t, k))
+        .map(|(t, k)| format!("[{t}] {k}"))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "CONFIG.md key index names keys that are not fields of that table: {wrong:?}"
     );
 }

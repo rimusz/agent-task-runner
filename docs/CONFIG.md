@@ -41,11 +41,12 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `task_key_prefix` — [Top level](#useful-keys)
 - `max_prompt_bytes` — [Top level](#useful-keys)
 - `display_timezone` — [Top level](#useful-keys)
+- `driver` — [Top level](#choosing-the-driver-provider-and-model)
+- `overflow_on_cap` — [Top level](#run-wall-clock-cap)
 
 **[ui]** — [[ui]](#display-timezone)
 
 - `[ui] timezone` — [[ui]](#display-timezone)
-- `[ui] driver` — [[ui]](#display-timezone)
 
 **[planner]** — [[planner]](#choosing-the-driver-provider-and-model)
 
@@ -60,9 +61,9 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[review] max_rounds` — [[review]](#choosing-the-driver-provider-and-model)
 - `[review] max_turns` — [[review]](#choosing-the-driver-provider-and-model)
 
-**[plugin]** — [[plugin]](#useful-keys)
+**[plugin]** — [[plugin]](HOW-IT-WORKS.md)
 
-- `[plugin] test_command` — [[plugin]](#useful-keys)
+- `[plugin] test_command` — [[plugin]](HOW-IT-WORKS.md)
 
 **[mcp]** — [[mcp]](#mcp)
 
@@ -81,26 +82,26 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[worktree] held_slot_release_after` — [[worktree]](#held-worktree-slots-worktree)
 - `[worktree] held_slot_idle_release` — [[worktree]](#held-worktree-slots-worktree)
 
-**[update]** — [[update]](#useful-keys)
+**[update]** — [[update]](INSTALL.md)
 
-- `[update] github_repo` — [[update]](#useful-keys)
+- `[update] github_repo` — [[update]](INSTALL.md)
 
 **[tui]** — [[tui]](#useful-keys)
 
 - `[tui] providers` — [[tui]](#useful-keys)
 
-**[handoff]** — [[handoff]](#useful-keys)
+**[handoff]** — [[handoff]](DESIGN.md)
 
-- `[handoff] max_bytes` — [[handoff]](#useful-keys)
-- `[handoff] include_diff` — [[handoff]](#useful-keys)
+- `[handoff] max_bytes` — [[handoff]](DESIGN.md)
+- `[handoff] include_diff` — [[handoff]](DESIGN.md)
 
-**[github]** — [[github]](#github-token)
+**[github]** — [[github]](#repos)
 
-- `[github] enabled` — [[github]](#github-token)
-- `[github] cli` — [[github]](#github-token)
-- `[github] repo` — [[github]](#github-token)
-- `[github] label` — [[github]](#github-token)
-- `[github] poll_interval` — [[github]](#github-token)
+- `[github] enabled` — [[github]](#repos)
+- `[github] cli` — [[github]](#repos)
+- `[github] repo` — [[github]](#repos)
+- `[github] label` — [[github]](#repos)
+- `[github] poll_interval` — [[github]](#repos)
 
 **[[repo]]** — [[[repo]]](#repos)
 
@@ -131,7 +132,6 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[shadow] key_prefix` — [[shadow]](#sources)
 - `[shadow] repo_path` — [[shadow]](#sources)
 - `[shadow] gh_token_env` — [[shadow]](#sources)
-- `[shadow] record` — [[shadow]](#sources)
 - `[shadow] verify_mode` — [[shadow]](#sources)
 
 **[verify]** — [[verify]](#verify-retries)
@@ -158,10 +158,10 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[scratch] revert_docs` — [[scratch]](#scratch-files)
 - `[scratch] scope` — [[scratch]](#scratch-files)
 
-**[checklist]** — [[checklist]](#useful-keys)
+**[checklist]** — [[checklist]](DESIGN.md)
 
-- `[checklist] enabled` — [[checklist]](#useful-keys)
-- `[checklist] max_bytes` — [[checklist]](#useful-keys)
+- `[checklist] enabled` — [[checklist]](DESIGN.md)
+- `[checklist] max_bytes` — [[checklist]](DESIGN.md)
 
 **[telegram]** — [[telegram]](#telegram)
 
@@ -334,11 +334,11 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 
 - `[upgrade] follow_hub` — [[upgrade]](#follow-the-hubs-version-upgrade-follow_hub)
 
-**[log]** — [[log]](#useful-keys)
+**[log]** — [[log]](#service-stderr-file)
 
-- `[log] path` — [[log]](#useful-keys)
-- `[log] max_bytes` — [[log]](#useful-keys)
-- `[log] keep` — [[log]](#useful-keys)
+- `[log] path` — [[log]](#service-stderr-file)
+- `[log] max_bytes` — [[log]](#service-stderr-file)
+- `[log] keep` — [[log]](#service-stderr-file)
 
 **[retry]** — [[retry]](#transient-retries)
 
@@ -367,13 +367,12 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[selfheal] lock_files` — [[selfheal]](#self-heal)
 - `[selfheal] prune_dirs` — [[selfheal]](#self-heal)
 - `[selfheal] summary_names` — [[selfheal]](#self-heal)
-- `[selfheal] overflow_on_cap` — [[selfheal]](#self-heal)
 
-**[labels.<name>]** — [[labels.<name>]](#useful-keys)
+**[labels.<name>]** — [[labels.<name>]](#run-wall-clock-cap)
 
-- `[labels.<name>] run_timeout` — [[labels.<name>]](#useful-keys)
-- `[labels.<name>] stall_resumes` — [[labels.<name>]](#useful-keys)
-- `[labels.<name>] notify_agent` — [[labels.<name>]](#useful-keys)
+- `[labels.<name>] run_timeout` — [[labels.<name>]](#run-wall-clock-cap)
+- `[labels.<name>] stall_resumes` — [[labels.<name>]](#run-wall-clock-cap)
+- `[labels.<name>] notify_agent` — [[labels.<name>]](#run-wall-clock-cap)
 
 **[host]** — [[host]](#host-resource-gate)
 
