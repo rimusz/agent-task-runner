@@ -1019,25 +1019,29 @@ fn unpushed_args(key: &str, own: Option<&str>) -> Vec<String> {
 /// A count git did not answer in time is an error, never `0`: "unknown" must
 /// keep the work, not release it (#556).
 fn unpushed_commits(wt: &Path, key: &str, own: Option<&str>) -> Result<u64> {
-    let out = capture_git()
-        .args(unpushed_args(key, own))
-        .current_dir(wt)
-        .git_output();
-    let out = match out {
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            return Err(anyhow::Error::new(e).context("git rev-list (unpushed commits)"));
-        }
-        other => other.ok(),
-    };
-    Ok(out
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u64>()
-                .ok()
-        })
-        .unwrap_or(0))
+    unpushed_count(
+        capture_git()
+            .args(unpushed_args(key, own))
+            .current_dir(wt)
+            .git_output(),
+    )
+}
+
+/// The count `git rev-list --count` printed. Anything else (a timeout, a
+/// failed command, text that is not a number) is an error, never `0`: an
+/// unknown count must keep the work, not release it (#556).
+fn unpushed_count(out: std::io::Result<std::process::Output>) -> Result<u64> {
+    let out = out.context("git rev-list (unpushed commits)")?;
+    if !out.status.success() {
+        bail!(
+            "git rev-list (unpushed commits) failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .parse::<u64>()
+        .with_context(|| format!("git rev-list (unpushed commits) printed {:?}", text.trim()))
 }
 
 /// What gc must know before it removes a tree, read strictly (#282): every
@@ -1505,7 +1509,14 @@ fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
 /// `key` is the task the slot is being prepared for; it only names the task
 /// in the log lines.
 fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<()> {
-    reset_pool_slot_with(dest, key, branch, main, &|| save_leftovers(dest, branch))
+    reset_pool_slot_with(
+        dest,
+        key,
+        branch,
+        main,
+        &|| save_leftovers(dest, branch),
+        &|args| quiet_git().args(args).current_dir(dest).git_status(),
+    )
 }
 
 /// [`reset_pool_slot`] with the save of the tree's leftovers given.
@@ -1515,6 +1526,7 @@ fn reset_pool_slot_with(
     branch: &str,
     main: &str,
     save: &dyn Fn() -> Result<Option<String>>,
+    step: &dyn Fn(&[&str]) -> std::io::Result<std::process::ExitStatus>,
 ) -> Result<()> {
     let dest_s = dest.to_string_lossy();
     let run = |args: &[&str]| -> Result<()> {
@@ -1554,19 +1566,25 @@ fn reset_pool_slot_with(
             )));
         }
     }
-    let _ = quiet_git()
-        .args(["reset", "--hard"])
-        .current_dir(dest)
-        .git_status();
-    let _ = quiet_git()
-        .args(["clean", "-fd"])
-        .current_dir(dest)
-        .git_status();
+    // These three clear the tree for `checkout -B`; their failure is not
+    // fatal (the steps below say so if it matters). A command that was
+    // killed for taking too long may have left the tree half-updated, so
+    // that stops the reset (#556).
     // Detach first so -B can recreate the task branch on this slot.
-    let _ = quiet_git()
-        .args(["checkout", "--detach"])
-        .current_dir(dest)
-        .git_status();
+    for args in [
+        &["reset", "--hard"][..],
+        &["clean", "-fd"][..],
+        &["checkout", "--detach"][..],
+    ] {
+        if let Err(e) = step(args) {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "git {} timed out in {dest_s}; not switching the slot's branch",
+                    args.join(" ")
+                )));
+            }
+        }
+    }
     run(&["checkout", "-B", branch, main])?;
     run(&["reset", "--hard", main])?;
     run(&["clean", "-fd"])?;
@@ -1696,6 +1714,13 @@ pub fn save_leftovers_ignoring(
 /// not delivered gets the same kind of ref pointing at HEAD. Returns the
 /// ref, or `None` when there was nothing to save.
 pub fn save_slot_work(dest: &Path, key: &str) -> Result<Option<String>> {
+    save_slot_work_with(dest, &|| {
+        unpushed_commits(dest, key, noted_task_branch(dest, key).as_deref())
+    })
+}
+
+/// [`save_slot_work`] with the count of unpushed commits given.
+fn save_slot_work_with(dest: &Path, unpushed: &dyn Fn() -> Result<u64>) -> Result<Option<String>> {
     if !dest_is_git(dest) {
         return Ok(None);
     }
@@ -1703,7 +1728,7 @@ pub fn save_slot_work(dest: &Path, key: &str) -> Result<Option<String>> {
     if let Some(saved) = save_leftovers(dest, &branch)? {
         return Ok(Some(saved));
     }
-    if unpushed_commits(dest, key, noted_task_branch(dest, key).as_deref())? == 0 {
+    if unpushed()? == 0 {
         return Ok(None);
     }
     let name = leftover_ref_name(dest);
@@ -2405,7 +2430,10 @@ mod tests {
             ))
             .context("git status"))
         };
-        let err = reset_pool_slot_with(&wt, "k", "atr/k", "main", &timed_out).unwrap_err();
+        let err = reset_pool_slot_with(&wt, "k", "atr/k", "main", &timed_out, &|_| {
+            unreachable!("no git runs")
+        })
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("not resetting the slot"),
             "{err:#}"
@@ -2417,6 +2445,72 @@ mod tests {
             Some("atr/k"),
             "no checkout -B"
         );
+    }
+
+    #[test]
+    fn a_timed_out_reset_step_stops_before_checkout_b() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        let head = resolve_commit(&wt, "HEAD").unwrap();
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let step = |args: &[&str]| -> std::io::Result<std::process::ExitStatus> {
+            seen.borrow_mut().push(args.join(" "));
+            if args == ["clean", "-fd"] {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "command timed out",
+                ));
+            }
+            quiet_git().args(args).current_dir(&wt).git_status()
+        };
+        let err = reset_pool_slot_with(&wt, "k", "atr/k", "main", &|| Ok(None), &step).unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        assert_eq!(*seen.borrow(), ["reset --hard", "clean -fd"]);
+        assert_eq!(resolve_commit(&wt, "HEAD").unwrap(), head);
+        assert_ne!(
+            current_branch(&wt).as_deref(),
+            Some("atr/k"),
+            "no checkout -B"
+        );
+    }
+
+    #[test]
+    fn an_unknown_unpushed_count_keeps_the_work_and_the_slot() {
+        let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+        assert!(unpushed_count(Err(timed_out())).is_err());
+        let out = |code: i32, stdout: &str| std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: b"fatal".to_vec(),
+        };
+        assert_eq!(unpushed_count(Ok(out(0, "3\n"))).unwrap(), 3);
+        assert_eq!(unpushed_count(Ok(out(0, "0\n"))).unwrap(), 0);
+        assert!(unpushed_count(Ok(out(128, ""))).is_err(), "failed command");
+        assert!(unpushed_count(Ok(out(0, "oops"))).is_err(), "not a number");
+
+        // A tree with a commit nothing else has, and a count that timed out:
+        // nothing is saved or released, and the tree is as it was.
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        git_ok(&wt, &["checkout", "-q", "-b", "atr/k"]).unwrap();
+        std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+        git_ok(&wt, &["add", "new.txt"]).unwrap();
+        git_ok(&wt, &["commit", "-qm", "work"]).unwrap();
+        let head = resolve_commit(&wt, "HEAD").unwrap();
+        let err = save_slot_work_with(&wt, &|| unpushed_count(Err(timed_out()))).unwrap_err();
+        assert!(format!("{err:#}").contains("unpushed commits"), "{err:#}");
+        assert_eq!(resolve_commit(&wt, "HEAD").unwrap(), head);
+        assert_eq!(current_branch(&wt).as_deref(), Some("atr/k"));
+        let refs = quiet_git()
+            .args(["for-each-ref", "refs/atr/leftover"])
+            .current_dir(&wt)
+            .git_output()
+            .unwrap();
+        assert!(refs.stdout.is_empty(), "nothing was saved");
+        // A count that did come back saves the commit.
+        assert!(save_slot_work_with(&wt, &|| Ok(1)).unwrap().is_some());
     }
 
     #[test]

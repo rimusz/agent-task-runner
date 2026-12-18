@@ -347,20 +347,27 @@ fn display_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// A clone can legitimately take minutes, but not forever (#556).
+const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn clone_repo(github: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let dest_s = dest.display().to_string();
-    let gh = Command::new("gh")
-        .args(["repo", "clone", github, &dest_s])
-        .status();
-    if let Ok(st) = gh {
-        if st.success() {
+    let existed = dest.exists();
+    let gh = crate::util::output_with_timeout(
+        Command::new("gh").args(["repo", "clone", github, &dest_s]),
+        CLONE_TIMEOUT,
+    );
+    if let Ok(o) = gh {
+        if o.status.success() {
             return Ok(());
         }
     }
-    let existed = dest.exists();
+    if !existed {
+        let _ = std::fs::remove_dir_all(dest);
+    }
     for url in [
         format!("https://github.com/{github}.git"),
         format!("git@github.com:{github}.git"),
@@ -370,15 +377,19 @@ fn clone_repo(github: &str, dest: &Path) -> Result<()> {
         // address starts clean.
         let out = Command::new("git")
             .args(["clone", &url, &dest_s])
-            .git_output_within(std::time::Duration::from_secs(600));
+            .git_output_within(CLONE_TIMEOUT);
         match out {
             Ok(o) if o.status.success() => return Ok(()),
             Ok(o) => eprintln!(
                 "git clone {} failed: {}",
                 crate::util::strip_url_userinfo(&url),
-                String::from_utf8_lossy(&o.stderr).trim()
+                crate::util::strip_url_userinfo(String::from_utf8_lossy(&o.stderr).trim())
             ),
-            Err(e) => eprintln!("git clone {url}: {e}"),
+            Err(e) => eprintln!(
+                "git clone {}: {}",
+                crate::util::strip_url_userinfo(&url),
+                crate::util::strip_url_userinfo(&e.to_string())
+            ),
         }
         if !existed {
             let _ = std::fs::remove_dir_all(dest);

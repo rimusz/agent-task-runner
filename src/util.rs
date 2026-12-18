@@ -69,6 +69,11 @@ impl GitRun for Command {
     }
 
     fn git_output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output> {
+        // A read-only git (status, diff, rev-list) must not take the index
+        // lock to refresh it: when the time is up the command is killed, and
+        // a killed holder leaves `index.lock` behind. Writers (reset,
+        // checkout, commit) take their locks whatever this says.
+        self.env("GIT_OPTIONAL_LOCKS", "0");
         output_with_timeout(self, timeout).map_err(|e| match e.downcast::<std::io::Error>() {
             Ok(io) => io,
             Err(e) => match e.downcast_ref::<TimedOut>() {
@@ -1844,6 +1849,14 @@ printf hello
             .git_output_within(Duration::from_millis(100))
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn git_run_keeps_a_read_only_git_from_taking_the_index_lock() {
+        let mut env = Command::new("sh");
+        env.args(["-c", "printf %s \"$GIT_OPTIONAL_LOCKS\""]);
+        let out = env.git_output().unwrap();
+        assert_eq!(out.stdout, b"0");
     }
 
     #[test]
