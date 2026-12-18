@@ -33,6 +33,7 @@
     --warn: #d29922;
     --fail: #f85149;
   }
+  .banner.fail { background: #f8514922; color: #ffa198; }
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { overflow-x: hidden; }
@@ -169,7 +170,7 @@ pre {
 }
 .empty { color: var(--muted); }
 .banner { padding: .65rem .9rem; border-radius: var(--radius); margin: 0 0 12px; font-weight: 600; }
-.banner.fail { background: #f8514922; border: 1px solid var(--fail); color: #ffa198; }
+.banner.fail { background: #cf222e14; border: 1px solid var(--fail); color: var(--fail); }
 .banner.warn { background: #d2992222; border: 1px solid var(--warn); color: var(--orange); }
 .badges { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 12px; }
 .badge { font-size: .75rem; padding: .15rem .55rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
@@ -719,7 +720,7 @@ function sparkBars(days, key, title, subtitle, color) {
   const w = 560, h = 168, padL = 44, padR = 10, top = 8, bottom = 28;
   const max = Math.max(1, ...days.map(d => Number(d[key]) || 0));
   const bw = (w - padL - padR) / Math.max(1, days.length);
-  const fill = color === "orange" ? "#e3b341" : "#4c8bf5";
+  const fill = color === "orange" ? "var(--orange)" : "var(--blue)";
   let s = '<div class="chart-block"><div class="chart-title">' + esc(title) + '</div>';
   s += '<div class="chart-sub">' + esc(subtitle) + '</div>';
   s += '<svg viewBox="0 0 ' + w + ' ' + h + '" width="100%" height="' + h +
@@ -727,9 +728,9 @@ function sparkBars(days, key, title, subtitle, color) {
   for (let g = 0; g <= 3; g++) {
     const gy = top + (h - top - bottom) * g / 3;
     s += '<line x1="' + padL + '" x2="' + (w - padR) + '" y1="' + gy.toFixed(1) +
-      '" y2="' + gy.toFixed(1) + '" stroke="#30363d" stroke-width="1"/>';
+      '" y2="' + gy.toFixed(1) + '" style="stroke:var(--border)" stroke-width="1"/>';
     s += '<text x="' + (padL - 6) + '" y="' + (gy + 3).toFixed(1) +
-      '" text-anchor="end" font-size="10" fill="#8b949e" font-family="ui-monospace,monospace">' +
+      '" text-anchor="end" font-size="10" style="fill:var(--muted)" font-family="ui-monospace,monospace">' +
       compact(max * (1 - g / 3)) + "</text>";
   }
   days.forEach((d, i) => {
@@ -740,11 +741,11 @@ function sparkBars(days, key, title, subtitle, color) {
     const barW = Math.max(2, bw * 0.55);
     const barX = x + (bw - barW) / 2;
     s += '<rect x="' + barX.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' +
-      barW.toFixed(1) + '" height="' + Math.max(0, bh).toFixed(1) + '" rx="2" fill="' + fill + '"><title>' +
+      barW.toFixed(1) + '" height="' + Math.max(0, bh).toFixed(1) + '" rx="2" style="fill:' + fill + '"><title>' +
       esc(d.day) + ": " + num(v) + "</title></rect>";
     if (days.length <= 14 || i % Math.ceil(days.length / 7) === 0) {
       s += '<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (h - 8) +
-        '" text-anchor="middle" font-size="10" fill="#8b949e">' + esc(String(d.day || "").slice(5)) + "</text>";
+        '" text-anchor="middle" font-size="10" style="fill:var(--muted)">' + esc(String(d.day || "").slice(5)) + "</text>";
     }
   });
   return s + "</svg></div>";

@@ -1115,6 +1115,7 @@ fn groups_from_a_newer_worker_use_its_reasons_and_progress() {
     let r = &rows(&v, "running")[0];
     assert_eq!(r["reason"], "running cargo test");
     assert_eq!(r["since"], "15 min");
+    assert_eq!(r["since_s"], 900, "the Time sort needs seconds: {r}");
     assert!(r["details"].to_string().contains("claude / opus"));
     assert_eq!(card(&v, "mhost")["running"][0]["since"], "15 min");
 }
@@ -2179,7 +2180,35 @@ assert.strictEqual(startTab({{running: {{total: 1}}, failed_7d: {{total: 1}}}}, 
 assert.strictEqual(startTab({{failed_7d: {{total: 0}}}}, stuck, 7), "running");
 // Opening it clears the filters, so no stuck row is hidden.
 const went = goTo({{tab: "done", picked: false, days: 30, machine: "mhost", provider: "claude", repo: "app"}}, "failed");
-assert.deepStrictEqual(went, {{tab: "failed", picked: true, days: 30, machine: "", provider: "", repo: ""}});
+assert.deepStrictEqual(went, {{tab: "failed", picked: true, days: 30, machine: "", provider: "", repo: "", q: ""}});
+// A search that misses the stuck row must not hide it after the jump.
+const miss = {{failed_7d: {{total: 1, rows: [Object.assign(row("m1", "codex", "app"), {{title: "fix login", stuck: "x"}})]}}}};
+const typed = {{tab: "running", picked: false, days: 7, machine: "", provider: "", repo: "", q: "nomatch"}};
+assert.strictEqual(workRows(miss, Object.assign({{}}, typed, {{tab: "failed"}})).length, 0);
+assert.strictEqual(workRows(miss, goTo(typed, "failed")).length, 1);
+// Search: every word, any case, any column, surrounding blanks ignored.
+const sr = {{machine: "mhost", what: "key-1", title: "Fix login", provider: "claude / opus", repo: "app", class: "coding", reason: "tests failed", note: "retry soon"}};
+const hit = q => matches(sr, {{q}});
+for (const q of ["mhost", "key-1", "login", "opus", "app", "coding", "failed", "soon", "  CLAUDE  ", "claude app", "app claude", "fix  coding"]) assert.ok(hit(q), q);
+for (const q of ["nope", "claude site", "login zzz"]) assert.ok(!hit(q), q);
+assert.ok(hit("") && hit("   "));
+// The time column sorts by seconds: "12 min" before "2 h", whatever the text.
+const t0 = (since, extra) => Object.assign({{since, title: since}}, extra);
+const run = [t0("2 h", {{since_s: 7200}}), t0("12 min", {{since_s: 720}}), t0("45 s", {{since_s: 45}}), t0("3 d 4 h", {{since_s: 273600}})];
+assert.deepStrictEqual(sortRows(run, "since", 1).map(r => r.since), ["45 s", "12 min", "2 h", "3 d 4 h"]);
+assert.deepStrictEqual(sortRows(run, "since", -1).map(r => r.since), ["3 d 4 h", "2 h", "12 min", "45 s"]);
+const done = [t0("Dec 17 11:05 UTC", {{age_s: 90000}}), t0("11:05 UTC", {{age_s: 600}}), t0("", {{}}), t0("Dec 1", {{age_s: 1e6}})];
+assert.deepStrictEqual(sortRows(done, "since", 1).map(r => r.since), ["11:05 UTC", "Dec 17 11:05 UTC", "Dec 1", ""]);
+assert.deepStrictEqual(sortRows(done, "since", -1).map(r => r.since), ["Dec 1", "Dec 17 11:05 UTC", "11:05 UTC", ""]);
+// Text columns still sort by text; no column keeps the hub's order.
+assert.deepStrictEqual(sortRows([{{title: "b10"}}, {{title: "b9"}}, {{title: "a"}}], "title", 1).map(r => r.title), ["a", "b9", "b10"]);
+assert.strictEqual(sortRows(run, "", 1), run);
+// Three clicks: ascending, descending, back to the default order.
+let sv = {{sortCol: "", sortDir: 1}};
+sv = nextSort(sv, "since"); assert.deepStrictEqual(sv, {{sortCol: "since", sortDir: 1}});
+sv = nextSort(sv, "since"); assert.deepStrictEqual(sv, {{sortCol: "since", sortDir: -1}});
+sv = nextSort(sv, "since"); assert.deepStrictEqual(sv, {{sortCol: "", sortDir: 1}});
+assert.deepStrictEqual(nextSort({{sortCol: "since", sortDir: -1}}, "title"), {{sortCol: "title", sortDir: 1}});
 "#
     );
     let dir = std::env::temp_dir().join(format!("atr-hub-work-js-{}", std::process::id()));
@@ -3089,6 +3118,92 @@ status_url = "http://127.0.0.1:4/status"
         json!([]),
         "with Custom open these stick out at 360 px: {r}"
     );
+}
+
+/// The page's own behaviour in headless Chrome: a hub outage is written to the
+/// polite status line once, Pause cancels the armed timer and skips a queued
+/// refresh, a refresh keeps focus on a filter select and a headline button, a
+/// headline jump clears a search, and the Time column sorts by seconds.
+#[test]
+fn the_page_announces_outages_pauses_and_keeps_focus() {
+    let t = |n: i64, secs: i64, title: &str| {
+        let mut x = task(
+            &format!("app-repo-{n}"),
+            n,
+            "running",
+            "2026-12-03T10:50:00Z",
+        );
+        x["elapsed_s"] = json!(secs);
+        x["title"] = json!(title);
+        x
+    };
+    let raw = vec![t(1, 7200, "two hours"), t(2, 720, "twelve minutes")];
+    let mut st = status(raw.clone());
+    st["groups"] = json!({"failing": [], "running": raw, "waiting": [], "done": []});
+    let v = Fix::new(
+        r#"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+"#,
+    )
+    .snap("host-a", up(st, 4))
+    .build();
+    let probe = r##"
+setTimeout(async () => {
+  const out = {};
+  let paints = 0, last = null;
+  const real = paint;
+  paint = d => { paints++; last = d; return real(d); };
+  await tick();
+  const live = () => document.getElementById("live").textContent;
+  const sortTh = () => document.querySelector('th[data-sort="since"]');
+  // Time column: "12 min" comes before "2 h" ascending; a third click resets.
+  sortTh().click();
+  out.timeAsc = [...document.querySelectorAll("#tasks tbody tr")].map(r => r.querySelector(".title").textContent);
+  sortTh().click();
+  sortTh().click();
+  out.third = sortTh().getAttribute("aria-sort");
+  // Focus survives a redraw on a filter select.
+  document.querySelector('select[data-filter="machine"]').focus();
+  paint(last);
+  out.selectFocus = !!document.activeElement.dataset && document.activeElement.dataset.filter === "machine";
+  // An outage writes the Down line, once.
+  lost("HTTP 500");
+  out.down = live();
+  const node = document.getElementById("live").firstChild;
+  lost("HTTP 500");
+  out.same = document.getElementById("live").firstChild === node;
+  // Pause clears the armed timer; a refresh queued behind a running one does not run.
+  await tick();
+  out.armed = timer !== null;
+  const p1 = tick();
+  tick();
+  document.getElementById("pause").click();
+  out.cleared = timer === null && paused === true;
+  const before = paints;
+  await p1;
+  await new Promise(r => setTimeout(r, 200));
+  out.pausedPaints = paints - before;
+  out.timerAfter = timer === null;
+  report(out);
+}, 1500);
+"##;
+    let Some(r) = chrome_probe(&v, probe, 1280, 800) else {
+        return;
+    };
+    assert_eq!(r["timeAsc"], json!(["twelve minutes", "two hours"]), "{r}");
+    assert_eq!(r["third"], "none", "{r}");
+    assert_eq!(r["selectFocus"], true, "{r}");
+    assert!(r["down"].as_str().unwrap().starts_with("Down."), "{r}");
+    assert_eq!(r["same"], true, "{r}");
+    assert_eq!(r["armed"], true, "{r}");
+    assert_eq!(r["cleared"], true, "{r}");
+    assert_eq!(
+        r["pausedPaints"], 1,
+        "the queued refresh ran while paused: {r}"
+    );
+    assert_eq!(r["timerAfter"], true, "{r}");
 }
 
 /// #403: the Work box keeps one height whatever the tab holds: 200 failed

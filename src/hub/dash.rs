@@ -2561,6 +2561,16 @@ fn worker_rows(
                     ("Last change", at.map(|a| when.stamp(a)).unwrap_or_default()),
                 ]),
             });
+            // The Time column sorts on seconds, not on its text: a running
+            // row counts from its start, the others from their last change.
+            row["since_s"] = if matches!(bucket, Bucket::Running) {
+                t.get("elapsed_s")
+                    .and_then(Value::as_i64)
+                    .filter(|&s| s >= 0)
+                    .into()
+            } else {
+                row["age_s"].clone()
+            };
             if finished {
                 row["elapsed_s"] = json!(elapsed_s);
                 row["tokens"] = json!(tokens);

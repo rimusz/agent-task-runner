@@ -797,8 +797,9 @@ function emptyText(t, key, days) {
 function providerName(r) { return String(r.provider || "").split(" / ")[0]; }
 function matches(r, f) {
   if (f.q) {
+    // Every word must appear somewhere in the row ("claude app" finds provider claude, repo app).
     const blob = [r.machine, r.what, r.title, r.provider, r.repo, r.class, r.reason, r.note].join("\n").toLowerCase();
-    if (!blob.includes(String(f.q).trim().toLowerCase())) return false;
+    if (!String(f.q).toLowerCase().split(/\s+/).filter(Boolean).every(w => blob.includes(w))) return false;
   }
   return (!f.machine || r.machine === f.machine) &&
     (!f.provider || providerName(r) === f.provider) &&
@@ -818,7 +819,32 @@ function startTab(t, problems, days) {
 }
 // A headline problem opens its tab with no filter, so none of its rows is hidden.
 function goTo(st, tab) {
-  return Object.assign({}, st, {tab, picked: true, machine: "", provider: "", repo: ""});
+  return Object.assign({}, st, {tab, picked: true, machine: "", provider: "", repo: "", q: ""});
+}
+// Sorting: the time column compares seconds (since_s: age_s, or elapsed for a
+// running row; the hub sends it as since_s), never the "12 min" / "2 h" label. Rows without one go last.
+function sortKey(r, col) {
+  if (col === "since") {
+    const n = r.since_s != null ? r.since_s : r.age_s;
+    return n == null ? null : Number(n);
+  }
+  if (col === "task") return ((r.what || "") + " " + (r.title || "")).trim();
+  return String(r[col] || "");
+}
+function sortRows(rows, col, dir) {
+  if (!col) return rows;
+  const d = dir || 1;
+  return rows.slice().sort((a, b) => {
+    const x = sortKey(a, col), y = sortKey(b, col);
+    if (x === null || y === null) return x === y ? 0 : x === null ? 1 : -1;
+    if (col === "since") return d * (x - y);
+    return d * x.localeCompare(y, undefined, {numeric: true, sensitivity: "base"});
+  });
+}
+// A column click: first ascending, then descending, then back to the hub's order.
+function nextSort(st, col) {
+  if (st.sortCol !== col) return {sortCol: col, sortDir: 1};
+  return st.sortDir > 0 ? {sortCol: col, sortDir: -1} : {sortCol: "", sortDir: 1};
 }
 // END work helpers
 function filterValues(t, field) {
@@ -850,15 +876,6 @@ function workRow(r, when) {
     cell(when, esc(r.since || ""), "nowrap") +
     '<td data-label="Reason">' + stuck + esc(r.reason) + (r.note ? '<div class="small muted">' + esc(r.note) + "</div>" : "") + "</td></tr>";
 }
-function sortKey(r, col) {
-  if (col === "task") return ((r.what || "") + " " + (r.title || "")).trim();
-  return String(r[col] || "");
-}
-function sortedRows(rows) {
-  if (!work.sortCol) return rows;
-  const col = work.sortCol, dir = work.sortDir || 1;
-  return rows.slice().sort((a, b) => dir * sortKey(a, col).localeCompare(sortKey(b, col), undefined, {numeric: true, sensitivity: "base"}));
-}
 function sortTh(label, key) {
   const on = work.sortCol === key;
   const aria = on ? (work.sortDir < 0 ? "descending" : "ascending") : "none";
@@ -867,8 +884,7 @@ function sortTh(label, key) {
 }
 function toggleSort(col) {
   if (!col) return;
-  if (work.sortCol === col) work.sortDir = work.sortDir < 0 ? 1 : -1;
-  else { work.sortCol = col; work.sortDir = 1; }
+  Object.assign(work, nextSort(work, col));
   paintWork();
   const again = document.querySelector('#tasks th[data-sort="' + col + '"]');
   if (again) again.focus({preventScroll: true});
@@ -881,7 +897,7 @@ function tasks(t) {
       esc(label) + '<span class="count">' + (g.total || 0) + "</span></button>";
   }).join("");
   const g = tabGroup(t, work.tab, work.days);
-  const rows = sortedRows(workRows(t, work));
+  const rows = sortRows(workRows(t, work), work.sortCol, work.sortDir);
   const hidden = (g.total || 0) - (g.rows || []).length;
   const none = emptyText(t, work.tab, work.days);
   const whenHead = work.tab === "failed" ? "Failed" : work.tab === "done" ? "Finished" : work.tab === "running" ? "For" : "Waiting";
@@ -1398,7 +1414,7 @@ function setHtml(el, html) {
   });
 }
 // A refresh redraws sections. Remember the focused control (by id, or by
-// data-machine / data-provider / data-view / data-tab / data-sort) and the
+// data-machine / data-provider / data-view / data-tab / data-sort / data-filter / data-goto) and the
 // window scroll, then put them back. setHtml keeps a box's own scroll.
 function captureView() {
   const a = document.activeElement;
@@ -1411,7 +1427,7 @@ function captureView() {
       spec = {id: a.id, s: s, e: e};
     }
     else if (a.dataset) {
-      const k = ["machine", "provider", "view", "tab", "sort"].find(name => a.dataset[name] != null);
+      const k = ["machine", "provider", "view", "tab", "sort", "filter", "goto"].find(name => a.dataset[name] != null);
       if (k) spec = {k, v: a.dataset[k]};
     }
   }
@@ -1479,18 +1495,24 @@ function paint(d) {
   document.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
   document.title = (d.overall.level === "ok" ? "" : d.overall.headline + " · ") + "atr hub";
   const said = (d.overall.headline || "") + ". " + (d.overall.summary || "");
-  const live = $("live");
-  if (live && live.textContent !== said) live.textContent = said;
+  say(said);
   restoreView(view);
+}
+// The polite status line: only a changed text is written, so it is read once.
+function say(text) {
+  const live = $("live");
+  if (live && live.textContent !== text) live.textContent = text;
 }
 function lost(err) {
   $("root").classList.add("stale");
   const h = $("hero");
   h.className = "card hero down";
   h._html = null;
-  h.innerHTML = hero({}, "This page cannot reach the hub (" + err + ")." +
-    (lastGood ? " Showing what it said at " + lastGood + "." : ""));
+  const msg = "This page cannot reach the hub (" + err + ")." +
+    (lastGood ? " Showing what it said at " + lastGood + "." : "");
+  h.innerHTML = hero({}, msg);
   document.title = "Down · atr hub";
+  say("Down. " + msg);
 }
 let busy = false, again = false, every = 10, timer = null;
 async function tick() {
@@ -1508,7 +1530,7 @@ async function tick() {
     lost(e && e.message ? e.message : e);
   } finally {
     busy = false;
-    if (again) { again = false; tick(); }
+    if (again) { again = false; if (!paused) tick(); }
     else if (!paused) timer = setTimeout(tick, every * 1000);
   }
 }
@@ -1517,7 +1539,8 @@ $("pause").addEventListener("click", () => {
   paused = !paused;
   $("pause").setAttribute("aria-pressed", String(paused));
   $("pause").textContent = paused ? "Resume refresh" : "Pause refresh";
-  if (!paused) tick();
+  if (paused) { clearTimeout(timer); timer = null; }
+  else tick();
 });
 
 // Theme: auto follows the device; the choice is kept on this device.
