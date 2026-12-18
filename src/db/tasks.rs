@@ -1,6 +1,55 @@
 use super::*;
 
+fn is_key_conflict(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(code, _) => {
+            code.code == rusqlite::ErrorCode::ConstraintViolation
+        }
+        _ => false,
+    }
+}
+
 impl Db {
+    /// Reserve a task key that no task and no other claim has, in one
+    /// immediate transaction. The claim is a `meta` row (`alloc:<key>`), so
+    /// the task itself is still written by the create that follows. Two
+    /// creators that pick the same slug cannot both take it: the unique meta
+    /// key is inserted here, and a constraint conflict tries the next
+    /// candidate.
+    pub fn claim_allocated_key(&self, candidates: &[String]) -> Result<Option<String>> {
+        let conn = self.lock();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let outcome = (|| -> Result<Option<String>> {
+            for k in candidates {
+                let taken: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE key = ?1",
+                    [k.as_str()],
+                    |r| r.get(0),
+                )?;
+                if taken != 0 {
+                    continue;
+                }
+                let claim = format!("alloc:{k}");
+                match conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, '1')",
+                    params![claim],
+                ) {
+                    Ok(_) => return Ok(Some(k.clone())),
+                    Err(e) if is_key_conflict(&e) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(None)
+        })();
+        match &outcome {
+            Ok(_) => conn.execute_batch("COMMIT")?,
+            Err(_) => {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
+        outcome
+    }
+
     pub fn upsert_task(&self, key: &str, repo: &str, issue: Option<i64>) -> Result<Task> {
         self.upsert_task_spec(key, repo, issue, None, None, None, None)
     }

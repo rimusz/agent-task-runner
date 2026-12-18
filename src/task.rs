@@ -174,16 +174,13 @@ pub fn allocate_key(db: &crate::db::Db, prefix: &str, title: &str) -> Result<Str
     };
     let slug = slugify(title);
     let base = format!("{prefix}-{slug}");
-    if db.get_task(&base)?.is_none() {
-        return Ok(base);
-    }
+    let mut candidates = Vec::with_capacity(99);
+    candidates.push(base.clone());
     for i in 2..100 {
-        let k = format!("{base}-{i}");
-        if db.get_task(&k)?.is_none() {
-            return Ok(k);
-        }
+        candidates.push(format!("{base}-{i}"));
     }
-    bail!("could not allocate a unique task key")
+    db.claim_allocated_key(&candidates)?
+        .ok_or_else(|| anyhow::anyhow!("could not allocate a unique task key"))
 }
 
 /// Default cap for prompts and inbox task files (256 KiB).
@@ -945,5 +942,53 @@ cli = "/bin/true"
         t.model_override.clear();
         t.pin_strict = true;
         assert!(pinned_provider(&t));
+    }
+}
+
+#[cfg(test)]
+mod allocate_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn parallel_allocators_do_not_share_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.path().join("s.db")).unwrap());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut keys = Vec::new();
+                for _ in 0..10 {
+                    keys.push(allocate_key(&db, "task", "Same Title").unwrap());
+                }
+                keys
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        let mut sorted = all.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), all.len(), "duplicate keys: {all:?}");
+        assert!(db.list_tasks().unwrap().is_empty(), "a claim is not a task");
+    }
+
+    #[test]
+    fn a_claimed_key_is_not_handed_out_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let key = allocate_key(&db, "task", "Fix the thing").unwrap();
+        assert!(db.list_tasks().unwrap().is_empty());
+        db.upsert_task(&key, "/repo", None).unwrap();
+        assert_eq!(db.list_tasks().unwrap().len(), 1);
+        assert_eq!(
+            db.get_task(&key).unwrap().unwrap().repo.as_deref(),
+            Some("/repo")
+        );
+        let next = allocate_key(&db, "task", "Fix the thing").unwrap();
+        assert_ne!(next, key);
     }
 }
