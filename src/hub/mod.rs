@@ -4,6 +4,7 @@
 //! I/O sits behind three small traits (`GhApi`, `StatusApi`, `Actions`), so the
 //! tests run with no network. See `docs/HUB.md`.
 
+use crate::util::ResultLogExt;
 mod baseline;
 pub mod dash;
 pub mod history;
@@ -275,11 +276,11 @@ fn foreign_lock_update(db: &Db, worker: &str, status: Option<&Value>) -> Option<
     let prev = db.meta_get(&key).ok().flatten().filter(|s| !s.is_empty());
     match crate::runnerlock::foreign_sig(status) {
         Some(sig) if prev.as_deref() != Some(sig.as_str()) => {
-            let _ = db.meta_set(&key, &sig);
+            db.meta_set(&key, &sig).or_log("db.meta_set");
             Some(crate::runnerlock::foreign_alert(worker, &sig))
         }
         None if prev.is_some() => {
-            let _ = db.meta_set(&key, "");
+            db.meta_set(&key, "").or_log("db.meta_set");
             None
         }
         _ => None,
@@ -512,9 +513,9 @@ impl Hub<'_> {
             .iter()
             .any(|l| issue.has(l) && self.is_review_side(l) == review);
         if !present {
-            let _ = self
-                .db
-                .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+            self.db
+                .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE)
+                .or_log("db.hub_notes_clear");
             return None;
         }
         Some(review)
@@ -680,16 +681,18 @@ impl Hub<'_> {
                 }
             } else {
                 // Hub labels were stripped and nothing asks for work: close the old cycle.
-                let _ = self
-                    .db
-                    .hub_record_event(&repo, issue_num, "", "cycle_superseded", &reason);
+                self.db
+                    .hub_record_event(&repo, issue_num, "", "cycle_superseded", &reason)
+                    .or_log("db.hub_record_event");
                 tracing::info!(%repo, issue = issue_num, %reason, "hub: labels removed; closing open cycle");
                 let stale_labels: Vec<String> = lanes
                     .iter()
                     .map(|l| l.label.clone())
                     .filter(|l| !l.is_empty() && issue.has(l))
                     .collect();
-                let _ = self.db.hub_reset_issue(&repo, issue_num);
+                self.db
+                    .hub_reset_issue(&repo, issue_num)
+                    .or_log("db.hub_reset_issue");
                 if let Err(e) = self.edit_labels_if_any(&repo, issue_num, &[], &stale_labels) {
                     tracing::warn!(%repo, issue = issue_num, "hub: remove stale labels failed: {e:#}");
                 }
@@ -1139,9 +1142,9 @@ impl Hub<'_> {
         );
         match self.edit_labels_if_any(repo, issue.number, &[], &labels) {
             Ok(()) => {
-                let _ =
-                    self.db
-                        .hub_record_event(repo, issue.number, "", "worker_not_allowed", &detail);
+                self.db
+                    .hub_record_event(repo, issue.number, "", "worker_not_allowed", &detail)
+                    .or_log("db.hub_record_event");
                 tracing::info!(repo, issue = issue.number, %detail, "hub: explicit worker label refused");
             }
             Err(e) => {
@@ -1246,7 +1249,8 @@ impl Hub<'_> {
         let previous_wake = self.db.hub_wake_record(repo, issue.number)?;
         self.db.hub_replace_issue(repo, issue.number, &lanes)?;
         if let Err(e) = self.edit_labels_if_any(repo, issue.number, &add, &remove) {
-            let _ = self.restore_replaced(repo, issue.number, old_lanes, previous_wake.as_ref());
+            self.restore_replaced(repo, issue.number, old_lanes, previous_wake.as_ref())
+                .or_log("hub.restore_replaced");
             return Err(e.context("gh issue edit"));
         }
         tracing::info!(
@@ -1316,9 +1320,9 @@ impl Hub<'_> {
         if self.cycle_open(repo, issue.number)? {
             let old_lanes = self.db.hub_lanes_for(repo, issue.number)?;
             if let Some(reason) = self.detect_cycle_change(&old_lanes, issue) {
-                let _ =
-                    self.db
-                        .hub_record_event(repo, issue.number, "", "cycle_superseded", &reason);
+                self.db
+                    .hub_record_event(repo, issue.number, "", "cycle_superseded", &reason)
+                    .or_log("db.hub_record_event");
                 tracing::info!(
                     repo,
                     issue = issue.number,
@@ -1482,15 +1486,17 @@ impl Hub<'_> {
                     }
                     match self.edit_labels_if_any(repo, issue.number, &add, &remove) {
                         Ok(()) => {
-                            let _ = self
-                                .db
-                                .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
-                            let _ = self.db.hub_note(
-                                repo,
-                                issue.number,
-                                NOTE_RESTART_SIDE,
-                                if review { "review" } else { "other" },
-                            );
+                            self.db
+                                .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE)
+                                .or_log("db.hub_notes_clear");
+                            self.db
+                                .hub_note(
+                                    repo,
+                                    issue.number,
+                                    NOTE_RESTART_SIDE,
+                                    if review { "review" } else { "other" },
+                                )
+                                .or_log("db.hub_note");
                         }
                         Err(e) => tracing::warn!(
                             repo,
@@ -1586,13 +1592,14 @@ impl Hub<'_> {
         };
         self.db.hub_replace_issue(repo, issue.number, &lanes)?;
         if let Err(e) = self.edit_labels_if_any(repo, issue.number, &add, &remove) {
-            let _ = self.restore_replaced(repo, issue.number, &previous, previous_wake.as_ref());
+            self.restore_replaced(repo, issue.number, &previous, previous_wake.as_ref())
+                .or_log("hub.restore_replaced");
             return Err(e.context("gh issue edit"));
         }
         tracing::info!(repo, issue = issue.number, labels = %add.join(","), "hub: assigned");
-        let _ = self
-            .db
-            .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE);
+        self.db
+            .hub_notes_clear(repo, issue.number, NOTE_RESTART_SIDE)
+            .or_log("db.hub_notes_clear");
         self.on_claimed(repo, issue, &lanes);
         if hub.audit_comment {
             let what = lanes
@@ -1645,9 +1652,9 @@ impl Hub<'_> {
                 self.db.hub_update_lane(&l)?;
             }
         }
-        let _ = self
-            .db
-            .hub_record_event(repo, issue, "", "cycle_expired", &reason);
+        self.db
+            .hub_record_event(repo, issue, "", "cycle_expired", &reason)
+            .or_log("db.hub_record_event");
         tracing::warn!(repo, issue, %reason, "hub: closed stale cycle");
         Ok(true)
     }
@@ -1699,9 +1706,9 @@ impl Hub<'_> {
         self.memo.clear_wait(repo, issue);
         let n = self.db.hub_reset_issue(repo, issue)?;
         if n > 0 {
-            let _ = self
-                .db
-                .hub_record_event(repo, issue, "", "issue_closed", state.word());
+            self.db
+                .hub_record_event(repo, issue, "", "issue_closed", state.word())
+                .or_log("db.hub_record_event");
             tracing::info!(
                 %repo,
                 issue,
@@ -2084,7 +2091,9 @@ impl Hub<'_> {
         old_lanes: &[HubLane],
         statuses: &Statuses,
     ) {
-        let _ = self.db.hub_notes_clear(repo, issue, NOTE_REVIEW_STALE);
+        self.db
+            .hub_notes_clear(repo, issue, NOTE_REVIEW_STALE)
+            .or_log("db.hub_notes_clear");
         for lane in old_lanes.iter().filter(|l| l.kind == "review") {
             let Some(st) = statuses.get(&lane.worker).and_then(|s| s.as_ref()) else {
                 continue;
@@ -2095,12 +2104,14 @@ impl Hub<'_> {
             if let (Some(_), LaneOutcome::Pending) =
                 lane_outcome_kind(st, &names, issue, l, None, &lane.kind)
             {
-                let _ = self.db.hub_note(
-                    repo,
-                    issue,
-                    NOTE_REVIEW_STALE,
-                    &stale_review_id(&lane.lane, &lane.worker),
-                );
+                self.db
+                    .hub_note(
+                        repo,
+                        issue,
+                        NOTE_REVIEW_STALE,
+                        &stale_review_id(&lane.lane, &lane.worker),
+                    )
+                    .or_log("db.hub_note");
             }
         }
     }
@@ -2143,21 +2154,23 @@ impl Hub<'_> {
                 let Some(at) = at else {
                     return LaneOutcome::Pending;
                 };
-                let _ = self
-                    .db
-                    .hub_note_forget(&lane.repo, lane.issue, NOTE_REVIEW_STALE, n);
+                self.db
+                    .hub_note_forget(&lane.repo, lane.issue, NOTE_REVIEW_STALE, n)
+                    .or_log("db.hub_note_forget");
                 let created = crate::rfc3339::parse(&lane.created);
                 if created.is_some_and(|c| at < c) {
                     // It ended before this lane was claimed (a restart that
                     // waited): `since` already leaves it out.
                     return o;
                 }
-                let _ = self.db.hub_note(
-                    &lane.repo,
-                    lane.issue,
-                    NOTE_REVIEW_STALE,
-                    &format!("{id}|{at}"),
-                );
+                self.db
+                    .hub_note(
+                        &lane.repo,
+                        lane.issue,
+                        NOTE_REVIEW_STALE,
+                        &format!("{id}|{at}"),
+                    )
+                    .or_log("db.hub_note");
                 return LaneOutcome::Pending;
             }
             let ended = n
@@ -2348,13 +2361,15 @@ impl Hub<'_> {
             waited_secs = waited,
             "hub: unacked lane not reassigned: ended failed, not run in this cycle"
         );
-        let _ = self.db.hub_record_event(
-            &lane.repo,
-            lane.issue,
-            &lane.lane,
-            "ack_prior_outcome",
-            &lane.detail,
-        );
+        self.db
+            .hub_record_event(
+                &lane.repo,
+                lane.issue,
+                &lane.lane,
+                "ack_prior_outcome",
+                &lane.detail,
+            )
+            .or_log("db.hub_record_event");
         Ok(())
     }
 
@@ -2542,13 +2557,15 @@ impl Hub<'_> {
                                 &lane.label,
                             )?;
                             let ev_detail = format!("{prev_worker} -> {}: {why}", lane.worker);
-                            let _ = self.db.hub_record_event(
-                                &lane.repo,
-                                lane.issue,
-                                &lane.lane,
-                                "ack_timeout_reassigned",
-                                &ev_detail,
-                            );
+                            self.db
+                                .hub_record_event(
+                                    &lane.repo,
+                                    lane.issue,
+                                    &lane.lane,
+                                    "ack_timeout_reassigned",
+                                    &ev_detail,
+                                )
+                                .or_log("db.hub_record_event");
                             let agent = self.cfg.hub_notify_agent(&lane.repo);
                             let msg = format!(
                                 "atr-hub: {}#{} {} ack timeout; reassigned {prev_worker} -> {} ({why})\nissue: https://github.com/{}/issues/{}",
@@ -2604,13 +2621,15 @@ impl Hub<'_> {
                 }
                 let _ = self.update_sig_after_move(&lane.repo, lane.issue, &prev_label, "");
             }
-            let _ = self.db.hub_record_event(
-                &lane.repo,
-                lane.issue,
-                &lane.lane,
-                "ack_timeout_released",
-                &lane.detail,
-            );
+            self.db
+                .hub_record_event(
+                    &lane.repo,
+                    lane.issue,
+                    &lane.lane,
+                    "ack_timeout_released",
+                    &lane.detail,
+                )
+                .or_log("db.hub_record_event");
             return Ok(());
         }
 
@@ -2672,13 +2691,15 @@ impl Hub<'_> {
                             } else {
                                 "lane_moved"
                             };
-                            let _ = self.db.hub_record_event(
-                                &lane.repo,
-                                lane.issue,
-                                &lane.lane,
-                                kind,
-                                &format!("{prev_worker} -> {}: {why}", lane.worker),
-                            );
+                            self.db
+                                .hub_record_event(
+                                    &lane.repo,
+                                    lane.issue,
+                                    &lane.lane,
+                                    kind,
+                                    &format!("{prev_worker} -> {}: {why}", lane.worker),
+                                )
+                                .or_log("db.hub_record_event");
                             return Ok(());
                         }
                         Err(e) => tracing::warn!("hub move failed: {e:#}"),
@@ -2862,7 +2883,7 @@ impl Hub<'_> {
 /// to the chat at once, not after that pass's GitHub and worker reads (#540).
 /// Both stop together when this future is dropped.
 pub async fn run_loop(shared: Arc<crate::app::Shared>) {
-    warn_plain_http_workers(&shared.config.read().unwrap().clone());
+    warn_plain_http_workers(&crate::util::read_or_recover(&shared.config).clone());
     tokio::join!(pass_loop(shared.clone()), chat_reply_loop(shared));
 }
 
@@ -2900,7 +2921,7 @@ pub(crate) async fn chat_reply_loop(shared: Arc<crate::app::Shared>) {
         } else {
             shared.hub_link.chat_pushed().await;
         }
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         if !cfg.hub.enabled {
             retry = false;
             continue;
@@ -2929,7 +2950,7 @@ async fn pass_loop(shared: Arc<crate::app::Shared>) {
     let mut last_pr_watch: Option<Instant> = None;
     let mut announced = false;
     loop {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         if !cfg.hub.enabled {
             last_intake = None;
             last_outcome = None;

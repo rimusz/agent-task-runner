@@ -8,6 +8,7 @@
 //! from atr: no LLM runs for it, so it uses no tokens and no slot.
 
 use crate::config::Config;
+use crate::util::ResultLogExt;
 use anyhow::{bail, Result};
 use jiff::Timestamp;
 
@@ -260,7 +261,7 @@ pub fn until(now: Timestamp, at: Timestamp) -> String {
 /// for `atr doctor`. A reminder is marked sent before it is sent, so it
 /// goes at most once: a send that Telegram or Slack drops is not retried.
 pub fn on_tick(shared: &crate::app::Shared) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !enabled(&cfg) {
         return;
     }
@@ -275,10 +276,13 @@ pub fn on_tick(shared: &crate::app::Shared) {
         Err(_) => "the automations tick panicked".to_string(),
     };
     tracing::warn!("automations: tick failed: {err}");
-    let _ = shared.db.meta_set(
-        LAST_ERROR_KEY,
-        &format!("{} {}", crate::db::now_rfc3339(), clean(&err, 300)),
-    );
+    shared
+        .db
+        .meta_set(
+            LAST_ERROR_KEY,
+            &format!("{} {}", crate::db::now_rfc3339(), clean(&err, 300)),
+        )
+        .or_log("db.meta_set");
 }
 
 fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
@@ -831,10 +835,13 @@ pub fn on_task_event(
         Err(_) => "the automations task hook panicked".to_string(),
     };
     tracing::warn!(task = %task.key, "automations: task event not applied: {err}");
-    let _ = shared.db.meta_set(
-        LAST_ERROR_KEY,
-        &format!("{} {}", crate::db::now_rfc3339(), clean(&err, 300)),
-    );
+    shared
+        .db
+        .meta_set(
+            LAST_ERROR_KEY,
+            &format!("{} {}", crate::db::now_rfc3339(), clean(&err, 300)),
+        )
+        .or_log("db.meta_set");
 }
 
 /// `atr doctor` detail while automations are on: how many are active, and

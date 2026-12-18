@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Plain-HTTP hub links are no longer trusted (#555). A worker whose `[hub_report] hub_url` is plain `http://` to another host (not loopback, not `https://`) still reports to the hub, but now ignores what the hub answers: the `cancel` list (`/drain <worker> --cancel`), `drain`, and the upgrade slot and hold, so `[upgrade] follow_hub` stays off with `on, but [hub_report] hub_url is plain http to another host`. It logs one warning, and `atr doctor` adds a `hub report transport` warning. Behaviour change: a worker that relied on these over plain http must move `hub_url` to `https://` (for example Tailscale Serve) or set the new `[hub_report] trust_plain_http = true` (default `false`) on a network that already encrypts traffic between hosts. The hub's `/status` reads of its workers no longer follow redirects, and the hub warns at start and in `atr doctor` (`hub worker <name> transport`) about a `status_url` that is plain http to another host; it still reads and places work there. LOCKSTEP: none (a worker-side check; no wire change).
+- Destructive commands now preview and confirm, the same way `atr reset` does. `atr gc`, `atr rollback`, `atr tasks rm`, `atr lessons clear`, `atr github token remove`, and `atr service uninstall` take `--dry-run` (show the plan, change nothing) and `--yes` (skip the prompt). Without a terminal and without `--yes`, they fail instead of waiting for input.
 
 ## v0.1.95 (2026-12-17)
 

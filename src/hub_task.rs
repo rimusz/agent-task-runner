@@ -162,10 +162,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     if !shared.role().runs_tasks() {
         return err(409, "this atr runs no tasks");
     }
-    let path = shared
-        .config
-        .read()
-        .unwrap()
+    let path = crate::util::read_or_recover(&shared.config)
         .hub_report
         .command_token_file
         .clone();

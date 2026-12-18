@@ -21,6 +21,7 @@
 use crate::config::Config;
 use crate::db::Db;
 use crate::hostcaps::RunnerLock;
+use crate::util::ResultLogExt;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -431,7 +432,7 @@ fn judge(cfg: &Config, db: &Db) -> Verdict {
         .flatten()
         .is_some_and(|s| !s.is_empty())
     {
-        let _ = db.meta_set(BLOCKED_META, "");
+        db.meta_set(BLOCKED_META, "").or_log("db.meta_set");
     }
     if verdict.lock.stale {
         clean_stale_locked(cfg, db);
@@ -660,7 +661,7 @@ fn report_foreign(db: &Db, lock: &RunnerLock) {
     if db.meta_get(BLOCKED_META).ok().flatten().as_deref() == Some(sig.as_str()) {
         return;
     }
-    let _ = db.meta_set(BLOCKED_META, &sig);
+    db.meta_set(BLOCKED_META, &sig).or_log("db.meta_set");
     tracing::warn!(
         owner = %owner,
         since = %since,
@@ -677,7 +678,7 @@ fn report_blocked(db: &Db, lock: &RunnerLock, hit: &LiveHit) {
     if db.meta_get(BLOCKED_META).ok().flatten().as_deref() == Some(sig.as_str()) {
         return;
     }
-    let _ = db.meta_set(BLOCKED_META, &sig);
+    db.meta_set(BLOCKED_META, &sig).or_log("db.meta_set");
     tracing::warn!(
         owner = %owner,
         live_pid = hit.pid,
@@ -984,7 +985,7 @@ fn sanitize(key: &str) -> String {
 fn write_persist(cfg: &Config, key: &str, seen: &BTreeMap<u32, Option<String>>, port: Option<u16>) {
     let path = reap_path(cfg, key);
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).or_log("runnerlock.create_persist_dir");
     }
     let mut body = format!("task={key}\n");
     if let Some(port) = port {
@@ -998,7 +999,7 @@ fn write_persist(cfg: &Config, key: &str, seen: &BTreeMap<u32, Option<String>>, 
     }
     let tmp = path.with_extension("tmp");
     if fs::write(&tmp, body).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+        fs::rename(&tmp, &path).or_log("runnerlock.rename_persist");
     }
 }
 
