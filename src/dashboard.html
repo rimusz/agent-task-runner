@@ -6,18 +6,34 @@
 <title>atr</title>
 <style>
 :root {
-  color-scheme: dark;
-  --bg: #0d1117;
-  --card: #161b22;
-  --border: #30363d;
-  --text: #e6edf3;
-  --muted: #8b949e;
-  --blue: #4c8bf5;
-  --orange: #e3b341;
-  --ok: #3fb950;
-  --warn: #d29922;
-  --fail: #f85149;
+  color-scheme: light;
+  --bg: #f6f5f2;
+  --card: #fffcf8;
+  --border: #e1e0d9;
+  --text: #1a1a18;
+  --muted: #5c5a55;
+  --blue: #1d5fbf;
+  --orange: #9a6700;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --fail: #cf222e;
   --radius: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --card: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --blue: #4c8bf5;
+    --orange: #e3b341;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --fail: #f85149;
+  }
+  .banner.fail { background: #f8514922; color: #ffa198; }
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { overflow-x: hidden; }
@@ -42,6 +58,7 @@ h2 { font-size: 0.95rem; font-weight: 600; margin: 0 0 10px; }
   width: 8px; height: 8px; border-radius: 50%;
   display: inline-block; background: var(--ok); flex-shrink: 0;
 }
+.dot.wait { background: var(--muted); }
 .dot.warn { background: var(--warn); }
 .dot.fail { background: var(--fail); }
 .meta { color: var(--muted); font-size: .85rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
@@ -153,8 +170,8 @@ pre {
 }
 .empty { color: var(--muted); }
 .banner { padding: .65rem .9rem; border-radius: var(--radius); margin: 0 0 12px; font-weight: 600; }
-.banner.fail { background: #f8514922; border: 1px solid var(--fail); color: #ffa198; }
-.banner.warn { background: #d2992222; border: 1px solid var(--warn); color: var(--orange); }
+.banner.fail { background: #cf222e14; border: 1px solid var(--fail); color: var(--fail); }
+.banner.warn { background: color-mix(in srgb, var(--warn) 14%, transparent); border: 1px solid var(--warn); color: var(--orange); }
 .badges { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 12px; }
 .badge { font-size: .75rem; padding: .15rem .55rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
 .badge.ok { border-color: var(--ok); color: var(--ok); }
@@ -162,6 +179,7 @@ pre {
 .badge.fail { border-color: var(--fail); color: var(--fail); }
 th.sortable { cursor: pointer; user-select: none; }
 th.sortable:hover { text-decoration: underline; }
+th.sortable:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
 tr.total td { font-weight: 700; border-top: 2px solid var(--border); }
 .bar {
   display: inline-block; height: .55rem; background: var(--blue);
@@ -202,7 +220,7 @@ a { color: inherit; }
 <div class="page">
 <header class="hdr">
   <h1>atr</h1>
-  <span class="online"><span class="dot" id="statusDot"></span><span id="statusText">Online</span></span>:
+  <span class="online"><span class="dot wait" id="statusDot"></span><span id="statusText">Loading…</span></span>:
   <span class="meta" id="ver"></span>
   <span class="meta" id="meta">loading…</span>
 </header>
@@ -211,11 +229,11 @@ a { color: inherit; }
 <div id="tghealth" class="banner" hidden></div>
 <div id="sharedcfg" class="banner" hidden></div>
 <div class="kpis" id="kpis"></div>
-<div class="filters">
-  <label>repo <select id="repoFilter"><option value="">all</option></select></label>
-  <label>status <select id="statusFilter"><option value="">all</option><option>success</option><option>failed</option><option>cancelled</option><option>running</option><option>queued</option><option>held</option></select></label>
-  <label>provider <select id="providerFilter"><option value="">all</option></select></label>
-  <label>window <select id="windowFilter"><option value="">all</option><option value="24">24 hours</option><option value="168">7 days</option><option value="720">30 days</option></select></label>
+<div class="filters" role="group" aria-label="Filter tasks">
+  <label>repo <select id="repoFilter" aria-label="Repo"><option value="">all</option></select></label>
+  <label>status <select id="statusFilter" aria-label="Status"><option value="">all</option><option>success</option><option>failed</option><option>cancelled</option><option>running</option><option>queued</option><option>held</option></select></label>
+  <label>provider <select id="providerFilter" aria-label="Provider"><option value="">all</option></select></label>
+  <label>window <select id="windowFilter" aria-label="Time window"><option value="">all</option><option value="24">24 hours</option><option value="168">7 days</option><option value="720">30 days</option></select></label>
 </div>
 <section class="card">
   <h2>Repos</h2>
@@ -323,9 +341,14 @@ function cmpSort(a, b) {
 function rows(id, headers, items, cells, totalRow, colCls, yScroll) {
   if ((!items || !items.length) && !totalRow) return '<p class="empty">(none)</p>';
   const hs = headers.map(h => typeof h === "string" ? {t: h} : h);
-  let h = '<div class="scroll' + (yScroll ? ' list-scroll' : '') + '"><table data-id="' + id + '"><thead><tr>' + hs.map((x, i) =>
-    '<th class="sortable' + (x.num ? ' num' : '') + '" data-col="' + i + '"' + (x.tip ? ' title="' + esc(x.tip) + '"' : '') + '>' +
-    (x.tip ? '<abbr>' + esc(x.t) + '</abbr>' : esc(x.t)) + "</th>").join("") + "</tr></thead><tbody>";
+  let h = '<div class="scroll' + (yScroll ? ' list-scroll' : '') + '"><table data-id="' + id + '"><thead><tr>' + hs.map((x, i) => {
+    const st = sortState[id];
+    const on = st && st.col === i;
+    const aria = on ? (st.dir < 0 ? "descending" : "ascending") : "none";
+    const mark = on ? (st.dir < 0 ? " ▾" : " ▴") : "";
+    return '<th class="sortable' + (x.num ? ' num' : '') + '" tabindex="0" role="columnheader" data-col="' + i + '" aria-sort="' + aria + '"' + (x.tip ? ' title="' + esc(x.tip) + '"' : '') + '>' +
+    (x.tip ? '<abbr>' + esc(x.t) + '</abbr>' : esc(x.t)) + mark + "</th>";
+  }).join("") + "</tr></thead><tbody>";
   const cellHtml = (cs) => cs.map((x, i) => {
     const c = [(hs[i] && hs[i].num) ? "num" : "", (colCls && colCls[i]) || ""].filter(Boolean).join(" ");
     return '<td' + (c ? ' class="' + c + '"' : '') + '>' + x + "</td>";
@@ -339,13 +362,23 @@ function rows(id, headers, items, cells, totalRow, colCls, yScroll) {
   if (totalRow) h += '<tr class="total">' + cellHtml(cells(totalRow)) + "</tr>";
   return h + "</tbody></table></div>";
 }
-document.addEventListener("click", e => {
-  const th = e.target.closest("th.sortable");
-  if (!th) return;
+function sortByHeader(th) {
   const id = th.closest("table").dataset.id, col = Number(th.dataset.col);
   const cur = sortState[id];
   sortState[id] = {col, dir: cur && cur.col === col ? -cur.dir : 1};
   if (last) paint(last);
+  const again = document.querySelector('table[data-id="' + id + '"] th[data-col="' + col + '"]');
+  if (again) again.focus({preventScroll: true});
+}
+document.addEventListener("click", e => {
+  const th = e.target.closest("th.sortable");
+  if (th) sortByHeader(th);
+});
+document.addEventListener("keydown", e => {
+  const th = e.target.closest && e.target.closest("th.sortable");
+  if (!th || (e.key !== "Enter" && e.key !== " ")) return;
+  e.preventDefault();
+  sortByHeader(th);
 });
 function cls(state) {
   const s = String(state || "").toLowerCase();
@@ -687,7 +720,7 @@ function sparkBars(days, key, title, subtitle, color) {
   const w = 560, h = 168, padL = 44, padR = 10, top = 8, bottom = 28;
   const max = Math.max(1, ...days.map(d => Number(d[key]) || 0));
   const bw = (w - padL - padR) / Math.max(1, days.length);
-  const fill = color === "orange" ? "#e3b341" : "#4c8bf5";
+  const fill = color === "orange" ? "var(--orange)" : "var(--blue)";
   let s = '<div class="chart-block"><div class="chart-title">' + esc(title) + '</div>';
   s += '<div class="chart-sub">' + esc(subtitle) + '</div>';
   s += '<svg viewBox="0 0 ' + w + ' ' + h + '" width="100%" height="' + h +
@@ -695,9 +728,9 @@ function sparkBars(days, key, title, subtitle, color) {
   for (let g = 0; g <= 3; g++) {
     const gy = top + (h - top - bottom) * g / 3;
     s += '<line x1="' + padL + '" x2="' + (w - padR) + '" y1="' + gy.toFixed(1) +
-      '" y2="' + gy.toFixed(1) + '" stroke="#30363d" stroke-width="1"/>';
+      '" y2="' + gy.toFixed(1) + '" style="stroke:var(--border)" stroke-width="1"/>';
     s += '<text x="' + (padL - 6) + '" y="' + (gy + 3).toFixed(1) +
-      '" text-anchor="end" font-size="10" fill="#8b949e" font-family="ui-monospace,monospace">' +
+      '" text-anchor="end" font-size="10" style="fill:var(--muted)" font-family="ui-monospace,monospace">' +
       compact(max * (1 - g / 3)) + "</text>";
   }
   days.forEach((d, i) => {
@@ -708,11 +741,11 @@ function sparkBars(days, key, title, subtitle, color) {
     const barW = Math.max(2, bw * 0.55);
     const barX = x + (bw - barW) / 2;
     s += '<rect x="' + barX.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' +
-      barW.toFixed(1) + '" height="' + Math.max(0, bh).toFixed(1) + '" rx="2" fill="' + fill + '"><title>' +
+      barW.toFixed(1) + '" height="' + Math.max(0, bh).toFixed(1) + '" rx="2" style="fill:' + fill + '"><title>' +
       esc(d.day) + ": " + num(v) + "</title></rect>";
     if (days.length <= 14 || i % Math.ceil(days.length / 7) === 0) {
       s += '<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (h - 8) +
-        '" text-anchor="middle" font-size="10" fill="#8b949e">' + esc(String(d.day || "").slice(5)) + "</text>";
+        '" text-anchor="middle" font-size="10" style="fill:var(--muted)">' + esc(String(d.day || "").slice(5)) + "</text>";
     }
   });
   return s + "</svg></div>";
