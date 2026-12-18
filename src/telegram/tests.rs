@@ -5797,6 +5797,11 @@ status_url = "http://127.0.0.1:9/status"
         "settled text must name the failed task cancel: {}",
         settled.text
     );
+    assert!(
+        !settled.text.contains("cancel requested"),
+        "failed remote cancel must not also say cancel requested: {}",
+        settled.text
+    );
     assert_eq!(settled.callback_toast.as_deref(), Some("Failed"));
 }
 
@@ -5841,8 +5846,8 @@ drain = true
     });
     let err = res.expect_err("reload failure must still return Err");
     assert!(
-        err.contains("reload: simulated reload failure"),
-        "error should report reload failure: {err}"
+        err.contains(" (reload: simulated reload failure)"),
+        "error should report reload failure with apply_edit spacing: {err}"
     );
     assert!(
         err.contains("1 lane(s) no longer waiting to move"),

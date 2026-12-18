@@ -604,23 +604,28 @@ pub fn apply_drain_result(
         failed = true;
         out.push_str(&format!("reassign: {e:#}\n"));
     }
+    let mut cancel_failed = false;
     if local {
         for k in &keys {
             if !crate::hub_report::cancel_for_hub(shared, k) {
                 failed = true;
+                cancel_failed = true;
                 out.push_str(&format!("cancel {k}: failed (see the log)\n"));
             }
         }
     } else if !keys.is_empty() {
         for k in crate::hub_report::queue_worker_cancels(&shared.db, &wname, &keys) {
             failed = true;
+            cancel_failed = true;
             out.push_str(&format!("cancel {k}: failed (see the log)\n"));
         }
     }
     shared.hub_link.push();
-    out.push_str(
-        "cancel requested. The hub moves a lane when another worker may take that repo.\n",
-    );
+    if !cancel_failed {
+        out.push_str(
+            "cancel requested. The hub moves a lane when another worker may take that repo.\n",
+        );
+    }
     if failed {
         Err(out)
     } else {

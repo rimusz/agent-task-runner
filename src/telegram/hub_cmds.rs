@@ -377,7 +377,7 @@ pub(super) fn apply_undrain_with(
     };
     let (failed, mut out) = match reload(shared) {
         Ok(_) => (false, msg),
-        Err(e) => (true, format!("{msg}(reload: {e:#})")),
+        Err(e) => (true, format!("{msg} (reload: {e:#})")),
     };
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let cleanup = crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, name);
