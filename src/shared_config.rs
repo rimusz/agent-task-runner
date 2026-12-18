@@ -15,6 +15,7 @@
 use crate::config::{Config, LabelPolicy};
 use crate::config_edit::Change;
 use crate::db::Db;
+use crate::util::ResultLogExt;
 use anyhow::{bail, Context, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -403,9 +404,12 @@ pub fn stamp(db: &Db, p: &mut Published, record: bool) {
         }
         revision += 1;
         updated = crate::rfc3339::secs(Timestamp::now());
-        let _ = db.meta_set("shared_config_version", &p.version);
-        let _ = db.meta_set("shared_config_revision", &revision.to_string());
-        let _ = db.meta_set("shared_config_updated", &updated);
+        db.meta_set("shared_config_version", &p.version)
+            .or_log("db.meta_set");
+        db.meta_set("shared_config_revision", &revision.to_string())
+            .or_log("db.meta_set");
+        db.meta_set("shared_config_updated", &updated)
+            .or_log("db.meta_set");
     }
     p.revision = revision;
     p.updated = updated;

@@ -320,7 +320,7 @@ pub fn after_turn(shared: &Shared, key: &str, run_id: i64, answer: &str) -> Foll
         tracing::info!(task = %key, "assistant diagnosis round limit reached");
         return Followup::Limit;
     }
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let secrets = super::assistant::snapshot_secrets(&cfg);
     let mut results = Vec::new();
     let mut refused = Vec::new();

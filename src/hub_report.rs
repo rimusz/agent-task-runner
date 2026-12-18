@@ -22,6 +22,7 @@
 use crate::app::Shared;
 use crate::config::Config;
 use crate::db::{HubHeartbeat, TaskReportRow};
+use crate::util::ResultLogExt;
 use anyhow::{bail, Context, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -87,7 +88,8 @@ fn cancels_for_reply(db: &crate::db::Db, worker: &str, report: &Report) -> Vec<S
             .map(|e| e.task.as_str()),
     );
     for key in done.map(str::trim).filter(|k| !k.is_empty()) {
-        let _ = db.hub_note_forget(worker, 0, CANCEL_NOTE, key);
+        db.hub_note_forget(worker, 0, CANCEL_NOTE, key)
+            .or_log("db.hub_note_forget");
     }
     pending_worker_cancels(db, worker)
 }
@@ -504,23 +506,23 @@ fn held_events(shared: &Shared, cfg: &Config) -> Vec<TaskEvent> {
         let task = shared.db.get_task(&key).ok().flatten();
         let held = serde_json::from_str::<Held>(&raw).ok();
         let (Some(task), Some(held)) = (task, held) else {
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         };
         if task.status != "needs_attention" {
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         }
         let Some(owner) = crate::notify::task_sent_back_to(cfg, &shared.db, &task) else {
             notify_here(shared, cfg, &task, &held);
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         };
         let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
         if age.is_none_or(|a| a > HELD_FALLBACK_SECS) {
             tracing::warn!(task = %key, "the hub did not take a needs_attention in time; sending it from this worker");
             notify_here(shared, cfg, &task, &held);
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         }
         let class = crate::notify::task_class(&shared.db, &task);
@@ -581,13 +583,13 @@ fn settle_held(shared: &Shared, sent: &[(String, String)], reply: &Value) {
             continue;
         };
         if stored.contains(&id) {
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
         } else if refused.contains(&id) {
             tracing::warn!(task = %task, "the hub will not send this needs_attention; sending it from this worker");
             if let Some(t) = shared.db.get_task(task).ok().flatten() {
                 notify_here(shared, &cfg, &t, &held);
             }
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
         }
     }
 }
@@ -791,13 +793,14 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
     let age = |at: &str| crate::rfc3339::parse(at).map(|t| now.duration_since(t).as_secs());
     for (id, at) in db.meta_with_prefix(SENT).unwrap_or_default() {
         if age(&at).is_none_or(|a| a > KEEP_SECS) {
-            let _ = db.meta_delete(&format!("{SENT}{id}"));
+            db.meta_delete(&format!("{SENT}{id}"))
+                .or_log("db.meta_delete");
         }
     }
     for (id, raw) in db.meta_with_prefix(OUTBOX).unwrap_or_default() {
         let key = format!("{OUTBOX}{id}");
         let Ok(mut out) = serde_json::from_str::<Outgoing>(&raw) else {
-            let _ = db.meta_delete(&key);
+            db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         };
         if crate::rfc3339::parse(&out.next).is_some_and(|t| t > now) {
@@ -805,19 +808,20 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
         }
         // Sent already (its outbox row was not removed): do not send twice.
         if db.meta_get(&format!("{SENT}{id}")).ok().flatten().is_some() {
-            let _ = db.meta_delete(&key);
+            db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         }
         let urgent = out.urgent.unwrap_or(cfg.notify.tincan.urgent);
         match crate::tincan::send_message(cfg, &out.owner, &out.message, urgent) {
             Ok(()) => {
                 tracing::info!(owner = %out.owner, id = %id, "hub: needs_attention sent back to the repo owner");
-                let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());
-                let _ = db.meta_delete(&key);
+                db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339())
+                    .or_log("db.meta_set");
+                db.meta_delete(&key).or_log("db.meta_delete");
             }
             Err(e) if age(&out.at).is_none_or(|a| a > GIVE_UP_SECS) => {
                 tracing::warn!(owner = %out.owner, id = %id, "hub: needs_attention for the repo owner dropped after a day: {e:#}");
-                let _ = db.meta_delete(&key);
+                db.meta_delete(&key).or_log("db.meta_delete");
             }
             Err(e) => {
                 out.tries += 1;
@@ -825,7 +829,7 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
                 out.next = crate::rfc3339::secs(now + jiff::SignedDuration::from_secs(wait));
                 tracing::warn!(owner = %out.owner, id = %id, tries = out.tries, "hub: needs_attention for the repo owner not sent yet: {e:#}");
                 if let Ok(text) = serde_json::to_string(&out) {
-                    let _ = db.meta_set(&key, &text);
+                    db.meta_set(&key, &text).or_log("db.meta_set");
                 }
             }
         }
@@ -1184,7 +1188,7 @@ impl Reporter {
         // In the state db, not in memory: `atr status` and `atr doctor` are
         // other processes and must see the same delivery state as `/status`.
         if let Ok(text) = serde_json::to_string(&link) {
-            let _ = shared.db.meta_set(META_STATE, &text);
+            shared.db.meta_set(META_STATE, &text).or_log("db.meta_set");
         }
     }
 }
@@ -1361,7 +1365,7 @@ pub async fn report_loop(shared: Arc<Shared>, hub_here: bool) {
         let Some(tgt) = tgt else {
             if rep.target.is_some() {
                 rep = Reporter::default();
-                let _ = shared.db.meta_set(META_STATE, "");
+                shared.db.meta_set(META_STATE, "").or_log("db.meta_set");
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
             continue;

@@ -932,7 +932,7 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
 
 /// [`undelivered_ignoring`] with each git call bounded by `timeout`. A
 /// status or unpushed count that does not answer in time keeps the tree
-/// (`timed_out`); a status that fails means nothing to hold.
+/// (`timed_out`); so does a status that fails, since the tree is unknown.
 fn undelivered_within(
     wt: &Path,
     key: &str,
@@ -961,8 +961,9 @@ fn undelivered_within(
         timeout,
     ) {
         Ok(Some(s)) => s,
-        Ok(None) => return None,
-        Err(InspectTimedOut) => return Some(unknown),
+        // A status that fails (corrupt index, lock, permissions, full disk)
+        // says nothing about the tree: keep it, like a timeout.
+        Ok(None) | Err(InspectTimedOut) => return Some(unknown),
     };
     let changed = changed_paths(&status, ignore).len();
     let args = unpushed_args(key, own.as_deref());
@@ -1595,6 +1596,8 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
     // Leftovers from a cancelled/failed run would make `checkout -B` fail
     // ("local changes would be overwritten"): save them under a named ref,
     // then clean, before switching.
+    // If the tree cannot be read or saved its state is unknown, and
+    // resetting it could destroy the only copy of the work: fail instead.
     match save_leftovers(dest, branch) {
         Ok(Some(r)) => tracing::warn!(
             task = %key,
@@ -1603,11 +1606,17 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
             "saved uncommitted leftovers before reusing slot (git show {r})"
         ),
         Ok(None) => {}
-        Err(e) => tracing::warn!(
-            task = %key,
-            worktree = %dest.display(),
-            "could not save leftovers: {e:#}"
-        ),
+        Err(e) => {
+            tracing::error!(
+                task = %key,
+                worktree = %dest.display(),
+                "could not save leftovers; slot left untouched: {e:#}"
+            );
+            return Err(e.context(format!(
+                "could not save leftovers in {}; not resetting the slot",
+                dest.display()
+            )));
+        }
     }
     let _ = quiet_git()
         .args(["reset", "--hard"])
@@ -1661,7 +1670,8 @@ pub fn clean_idle_slot(dest: &Path) -> Result<Option<String>> {
 /// Snapshot tracked + untracked changes (not `.atr/`, which is excluded) as a
 /// commit under `refs/atr/leftover/<slot>-<unix-ts>` without touching the
 /// shared stash stack or the worktree's real index. Returns the ref name, or
-/// `None` when the worktree is clean.
+/// `None` when the worktree is clean. An error means the state is unknown
+/// (status or the snapshot failed): callers must not reset the tree.
 pub fn save_leftovers(dest: &Path, branch: &str) -> Result<Option<String>> {
     save_leftovers_ignoring(dest, branch, &slot_ignore_untracked())
 }
@@ -1679,9 +1689,16 @@ pub fn save_leftovers_ignoring(
         .current_dir(dest)
         .output()
         .context("git status")?;
-    if !st.status.success()
-        || changed_paths(&String::from_utf8_lossy(&st.stdout), ignore).is_empty()
-    {
+    // Unknown is not clean: a status that fails (corrupt index, stale lock,
+    // permissions, full disk) is an error so no caller resets the tree.
+    if !st.status.success() {
+        bail!(
+            "git status failed in {}: {}",
+            dest.display(),
+            String::from_utf8_lossy(&st.stderr).trim()
+        );
+    }
+    if changed_paths(&String::from_utf8_lossy(&st.stdout), ignore).is_empty() {
         return Ok(None);
     }
     let idx_path = capture_git()
@@ -2217,16 +2234,16 @@ mod tests {
         );
     }
 
-    /// #479 review: a `git status` that fails at once (a corrupt index)
-    /// is not a timeout: nothing is held, as before.
+    /// A `git status` that fails at once (a corrupt index) leaves the tree
+    /// unknown, so it is kept rather than read as clean (#552).
     #[test]
-    fn failing_status_releases_the_tree() {
+    fn failing_status_keeps_the_tree() {
         let dir = tempfile::tempdir().unwrap();
         let wt = task_tree(dir.path());
         std::fs::write(wt.join("README.md"), "changed\n").unwrap();
         let git_dir = git_out(&wt, &["rev-parse", "--absolute-git-dir"]);
         std::fs::write(Path::new(&git_dir).join("index"), "not an index").unwrap();
-        assert_eq!(undelivered_within(&wt, "k", &[], INSPECT_GIT_TIMEOUT), None);
+        assert!(undelivered_within(&wt, "k", &[], INSPECT_GIT_TIMEOUT).is_some_and(|u| u.timed_out));
     }
 
     /// #479: the bounded lookup names the same branch as the plain one,
@@ -2720,6 +2737,94 @@ mod tests {
         assert_eq!(get(&b, "core.hooksPath"), "");
         assert_eq!(get(&b, "remote.origin.pushurl"), "");
         assert!(!b.join(".atr/hooks/pre-push").exists());
+    }
+
+    /// A slot whose index git cannot read has an unknown state: reuse fails
+    /// and the uncommitted work stays in the tree.
+    #[test]
+    fn pool_reuse_keeps_tree_when_status_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let a = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-a", "atr", "main", true, false,
+        )
+        .unwrap();
+        std::fs::write(a.join("README.md"), "precious edit\n").unwrap();
+        std::fs::write(a.join("new.txt"), "precious new\n").unwrap();
+        let idx = git_out(&a, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::write(Path::new(&idx).join("index"), "not an index\n").unwrap();
+        let err = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-b", "atr", "main", true, false,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not resetting"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(a.join("README.md")).unwrap(),
+            "precious edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(a.join("new.txt")).unwrap(),
+            "precious new\n"
+        );
+        assert!(undelivered(&a, "task-a").is_some_and(|u| u.timed_out));
+    }
+
+    /// A stale `index.lock` must never turn into a reset that loses work.
+    #[test]
+    fn pool_reuse_keeps_work_with_stale_index_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let a = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-a", "atr", "main", true, false,
+        )
+        .unwrap();
+        std::fs::write(a.join("new.txt"), "precious new\n").unwrap();
+        let gitdir = git_out(&a, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::write(Path::new(&gitdir).join("index.lock"), "").unwrap();
+        let res = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-b", "atr", "main", true, false,
+        );
+        let kept = a.join("new.txt").exists();
+        let saved = !git_out(&repo, &["for-each-ref", "refs/atr/leftover"]).is_empty();
+        assert!(
+            kept || saved,
+            "work must survive in the tree or under a leftover ref: {res:?}"
+        );
+    }
+
+    /// A clean slot is reused, and one with work saves it before the reset.
+    #[test]
+    fn pool_reuse_saves_leftovers_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let a = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-a", "atr", "main", true, false,
+        )
+        .unwrap();
+        let b = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-b", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(git_out(&repo, &["for-each-ref", "refs/atr/leftover"]), "");
+        std::fs::write(b.join("work.txt"), "saved\n").unwrap();
+        let c = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-c", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert!(!c.join("work.txt").exists());
+        let refs = git_out(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/atr/leftover"],
+        );
+        let r = refs.lines().next().expect("a leftover ref");
+        assert_eq!(git_out(&repo, &["show", &format!("{r}:work.txt")]), "saved");
     }
 
     #[test]

@@ -444,7 +444,9 @@ impl Db {
         drop(conn);
         if stale_flag {
             // Window expired, or leftover degraded=1 with a NULL until.
-            let _ = self.set_degraded_until(name, None);
+            use crate::util::ResultLogExt;
+            self.set_degraded_until(name, None)
+                .or_log("db.set_degraded_until");
         }
         Ok((cooling, degraded))
     }

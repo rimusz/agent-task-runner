@@ -40,7 +40,7 @@ pub fn note_worker_poll(cfg: &Config, statuses: &HashMap<String, Option<Value>>)
     if !cfg.hub.enabled {
         return;
     }
-    let _ops = CACHE_OPS.lock().unwrap();
+    let _ops = crate::util::lock_or_recover(&CACHE_OPS);
     let now = Timestamp::now();
     let mut workers = Vec::new();
     for w in cfg.workers.iter().filter(|w| w.enabled) {
@@ -61,7 +61,7 @@ pub fn note_worker_poll(cfg: &Config, statuses: &HashMap<String, Option<Value>>)
             memory: worker_memory(st),
         });
     }
-    *CACHE.lock().unwrap() = Some(Cache {
+    *crate::util::lock_or_recover(&CACHE) = Some(Cache {
         at: Timestamp::now(),
         workers,
     });
@@ -156,14 +156,14 @@ fn caps_line(caps: &[String], st: Option<&Value>) -> String {
 
 #[doc(hidden)]
 pub fn set_worker_cache_for_test(at: Timestamp, workers: Vec<PolledWorker>) {
-    let _ops = CACHE_OPS.lock().unwrap();
-    *CACHE.lock().unwrap() = Some(Cache { at, workers });
+    let _ops = crate::util::lock_or_recover(&CACHE_OPS);
+    *crate::util::lock_or_recover(&CACHE) = Some(Cache { at, workers });
 }
 
 #[doc(hidden)]
 pub fn clear_worker_cache_for_test() {
-    let _ops = CACHE_OPS.lock().unwrap();
-    *CACHE.lock().unwrap() = None;
+    let _ops = crate::util::lock_or_recover(&CACHE_OPS);
+    *crate::util::lock_or_recover(&CACHE) = None;
 }
 
 /// Hold the writer lock, install `workers`, run `f`, then restore the previous cache.
@@ -173,11 +173,11 @@ pub fn with_worker_cache_for_test<R>(
     workers: Vec<PolledWorker>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let _ops = CACHE_OPS.lock().unwrap();
-    let prev = CACHE.lock().unwrap().clone();
-    *CACHE.lock().unwrap() = Some(Cache { at, workers });
+    let _ops = crate::util::lock_or_recover(&CACHE_OPS);
+    let prev = crate::util::lock_or_recover(&CACHE).clone();
+    *crate::util::lock_or_recover(&CACHE) = Some(Cache { at, workers });
     let out = f();
-    *CACHE.lock().unwrap() = prev;
+    *crate::util::lock_or_recover(&CACHE) = prev;
     out
 }
 
@@ -204,7 +204,7 @@ fn swarm(cfg: &Config) -> Swarm {
             workers: Vec::new(),
         };
     }
-    let cache = CACHE.lock().unwrap().clone();
+    let cache = crate::util::lock_or_recover(&CACHE).clone();
     let Some(c) = cache else {
         return Swarm {
             hub: true,
@@ -257,7 +257,7 @@ fn skip_key(key: &str) -> bool {
 
 /// Full `## atr status (live)` block, capped.
 pub fn live_block(shared: &crate::app::Shared) -> String {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
@@ -276,7 +276,7 @@ fn esc(s: &str) -> String {
 /// workers and providers. The robotic `enabled=true inflight 1/2 ok` text
 /// stays in [`live_block`] for the LLM only.
 pub fn hosts_html(shared: &crate::app::Shared) -> String {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let now = Timestamp::now();
     let since = crate::period::DEFAULT.since(now).unwrap_or(now);
     let mut out = format!("<b>🖥 Hosts &amp; Hub · {}</b>\n", esc(&fmt_utc_dubai(now)));
@@ -436,7 +436,7 @@ fn header(cfg: &Config) -> String {
 }
 
 fn format_full(shared: &crate::app::Shared) -> String {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     format!(
         "## atr status (live)\n{}\n{}\n{}",
         header(&cfg),

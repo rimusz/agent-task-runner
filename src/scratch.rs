@@ -385,11 +385,12 @@ fn append_list(wt: &Path, rel: &str, add: &[String]) {
             all.push(p.clone());
         }
     }
+    use crate::util::ResultLogExt;
     let file = wt.join(rel);
     if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).or_log("scratch.create_dir");
     }
-    let _ = std::fs::write(&file, all.join("\n") + "\n");
+    std::fs::write(&file, all.join("\n") + "\n").or_log("scratch.write_list");
 }
 
 fn read_list(wt: &Path, rel: &str) -> Vec<String> {
