@@ -309,7 +309,7 @@ pub(super) fn prune(
 /// Remove an idle slot. The state db is read again under the tree gate, so
 /// a task that took the slot a moment ago keeps it.
 fn remove(cfg: &Config, db: &Db, slot: &Path, now: Timestamp) -> Result<bool> {
-    let _gate = worktree::tree_gate_exclusive();
+    let _gate = worktree::tree_gate_exclusive(&cfg.state_db);
     let view = View::load(db)?;
     if classify(cfg, db, &view, slot, now) != SlotState::Idle {
         return Ok(false);
@@ -345,7 +345,7 @@ fn clean(
             continue;
         }
         let done = {
-            let _gate = worktree::tree_gate_exclusive();
+            let _gate = worktree::tree_gate_exclusive(&cfg.state_db);
             let free = View::load(db).is_ok_and(|view| {
                 let state = classify(cfg, db, &view, slot, now);
                 state == SlotState::Idle || (!idle && state == SlotState::Recent)

@@ -398,10 +398,12 @@ pub(super) async fn run_claimed_with_proof_timings(
     // not stall the runtime's other tasks (#556).
     let prepared = crate::util::blocking_here(
         || -> anyhow::Result<Option<(std::path::PathBuf, Option<worktree::KeptStart>)>> {
+            // The gate also locks a file beside the state db, so a separate
+            // `atr gc` process waits here too (#554).
             let tree_gate = if target.is_some() {
-                (None, Some(worktree::tree_gate_exclusive()))
+                worktree::tree_gate_exclusive(&cfg.state_db)
             } else {
-                (Some(worktree::tree_gate_shared()), None)
+                worktree::tree_gate_shared(&cfg.state_db)
             };
             let wt = match ws_kind {
                 crate::task::WorkspaceKind::None => {
