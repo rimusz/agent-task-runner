@@ -499,9 +499,24 @@ pub(crate) fn run_gh_with_env(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn {}", gh.display()))?;
+    // A test writes a fake `gh` and execs it at once. Linux and macOS can
+    // return ETXTBSY (os error 26) until that write finishes. Retry only that.
+    let mut child = None;
+    for attempt in 0..6 {
+        match cmd.spawn() {
+            Ok(spawned) => {
+                child = Some(spawned);
+                break;
+            }
+            Err(err) if err.raw_os_error() == Some(26) && attempt < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("spawn {}", gh.display()));
+            }
+        }
+    }
+    let mut child = child.with_context(|| format!("spawn {}", gh.display()))?;
     if let Some(text) = stdin {
         if let Some(mut w) = child.stdin.take() {
             w.write_all(text.as_bytes())?;
