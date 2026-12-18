@@ -149,6 +149,36 @@ The last row is how long launchd lets a stopping service take before it kills it
 
 Everything else: [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker).
 
+### Trust model: one shared key
+
+The hub and its workers share **one** key: the same file content in `[hub] command_token_file` on the hub and in `[hub_report] command_token_file` on every worker. There is no per-worker key and no scope. Treat every host that holds it as fully trusted, the same as the hub (#555).
+
+What the key lets its holder do:
+
+| Where | Route | With the key |
+|---|---|---|
+| hub | `POST /hub/command` | drain or undrain any worker (with `--cancel`, cancel its tasks), `/hub reassign` and `/hub reset` any cycle, read `/hosts` and `/hub cycles` |
+| hub | `POST /hub/report` | send a report as **any** `[[worker]]` name: the key is not tied to a worker, so a keyed report for another name is taken as that worker's (its chat buttons are kept, watch incidents and the stuck clock count it) |
+| every worker | `POST /worker/chat` | run task commands there (`/code`, `/add`, `/cancel`, `/retry`, …), chat with its assistant, tap its buttons |
+| every worker | `POST /worker/task` | queue a same-branch fix task on any repo and branch that worker has |
+
+So whoever reads one worker's key file (or takes over that host) can command the hub and every other worker. A worker cannot tell the hub from another worker, and the hub cannot tell which worker sent a keyed request.
+
+What still holds:
+
+- The key only travels over `https://` or to loopback (`http://127.0.0.1`, `localhost`, `[::1]`); atr refuses to send it anywhere else, and never logs or shows it. A worker with a plain-http `hub_url` to another host does not act on the hub's answers ([CONFIG.md](CONFIG.md#hub-mode-hub-and-worker), `trust_plain_http`).
+- A refused key is logged on the receiving side (`http: refused a request`, route and reason).
+- Without the key a report is still taken from any host that can reach the hub, as the worker it names: it updates that worker's heartbeat, makes the hub read that worker's `/status` now, and can queue its task cards (with only a task card's own buttons) and needs_attention lines. It never decides a lane: outcomes come from the worker's `/status`.
+
+Keep it that way:
+
+- Run the hub and all its workers under the same owner, and give the key file mode `0600`, outside any repo.
+- Limit who can reach the routes: on a tailnet, an ACL that lets only the workers reach the hub's port and only the hub reach the workers' `/worker/*` (Tailscale Serve can publish just `/status` and `/worker/` paths).
+- To rotate it, write a new key to the file on the hub and on every worker, then `atr service restart` (or SIGHUP) each. Until a host has the new key, its chat commands and task commands are refused (401) and its reports are taken as reports without a key.
+- A host you do not trust as much as the hub should not hold the key: leave `[hub_report] command_token_file` empty there. It still reports and gets work; task commands, the assistant and per-PR watch fixes through the hub then do not reach it.
+
+Per-worker or scoped keys are not built (see [Not built yet](#not-built-yet)).
+
 ## Reports, heartbeats and what is still polled
 
 | Direction | How | When |
@@ -751,6 +781,7 @@ SQLite `state_db` of the hub process:
 
 ## Not built yet
 
+- **Per-worker or scoped keys.** One shared key gives every holder full trust ([Trust model](#trust-model-one-shared-key)). Keys per worker, or keys limited to some routes, need a design (key ids, how the hub maps a key to a worker, rotation, a fallback for configs with one key) and are not built.
 - **Worker logs on the hub dashboard.** `/status` carries no log lines, so the page shows the hub's own log only. Read a worker's log on that machine with `atr logs`. A worker's pushed reports carry task keys and counts, no log lines.
 - **Shared config.** Workers do not clone a repo the hub adds (they report the missing checkout), and the version reaches a worker by its own poll, not by a push.
 - **Difficulty and routing on the main view.** The routing reason is under **Details** on a task row; there is no per-task override from the page (it is read-only).
