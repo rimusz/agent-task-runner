@@ -372,13 +372,17 @@ pub struct RealStatus {
 }
 
 /// GET a worker's `/status` (no token; tailnet only). Blocking. No
-/// redirects (#555).
+/// redirects (#555): a 3xx is a refusal whatever its body, as in
+/// `hub_task::submit_to_worker`.
 pub fn http_status(url: &str, timeout: Duration) -> Result<Value> {
     let resp = crate::hub_chat::worker_agent()
         .get(url)
         .timeout(timeout)
         .call()
         .map_err(|e| anyhow::anyhow!("GET {url}: {e}"))?;
+    if (300..400).contains(&resp.status()) {
+        anyhow::bail!("GET {url}: redirect ({}) not followed", resp.status());
+    }
     Ok(resp.into_json()?)
 }
 

@@ -1594,6 +1594,9 @@ fn a_plain_http_hub_on_another_host_is_not_obeyed_unless_trusted() {
         "upgrade_slot": true,
         "upgrade_hold": false,
         "hub_version": "9.9.9",
+        "chat_alerts": true,
+        "chat_replies": ["telegram"],
+        "alerts_stored": ["app-q|t0|failed"],
     });
     for (trust, obeyed) in [("false", false), ("true", true)] {
         let d = tempfile::tempdir().unwrap();
@@ -1619,6 +1622,17 @@ fn a_plain_http_hub_on_another_host_is_not_obeyed_unless_trusted() {
         assert_eq!(rep.cancel_acks.is_empty(), !obeyed);
         // The version is still shown (it is only words on the worker's page).
         assert_eq!(rep.hub_version, "9.9.9");
+        // Delivery state is kept either way: ignoring it would send every
+        // card twice, or never, for a worker whose chat goes through the hub
+        // (see `Reporter::settle`).
+        assert_eq!(
+            s.db.meta_get(alerts::META_CHAT).unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            s.db.meta_get(alerts::META_REPLIES).unwrap().as_deref(),
+            Some("telegram")
+        );
     }
     // https and loopback are trusted with nothing set, and doctor is quiet.
     for url in ["https://hub-a.example", "http://127.0.0.1:7421"] {

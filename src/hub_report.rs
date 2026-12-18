@@ -1220,10 +1220,16 @@ impl Reporter {
                     // #555: a plain-HTTP answer from another host may have
                     // been changed on the way. Nothing in it that commands
                     // this worker (cancel, drain, upgrade) is acted on. Its
-                    // delivery acks above still are: kept unacked, held
-                    // cards would ride every report and block new ones.
-                    // Someone on the path can fake those acks, as they can
-                    // drop the reports; only https protects delivery.
+                    // delivery state above still is (`sent_back_*`,
+                    // `alerts_*`, `chat_alerts`, `chat_replies`): ignored,
+                    // a held card would ride every report until the
+                    // fallback sent it a second time, a full report of them
+                    // would hold back every newer card, and a worker with no bot of
+                    // its own (its chat goes through the hub) could send
+                    // none at all. A `refused` ack only makes this worker
+                    // send the card itself. Someone on the path can fake a
+                    // `stored` ack or the chat flags, as they can drop the
+                    // reports; only https protects delivery.
                     self.ignore_untrusted(reply);
                 } else {
                     self.drain = reply.get("drain").and_then(Value::as_bool);
