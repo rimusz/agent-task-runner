@@ -58,15 +58,13 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
     if run.owner_alive() {
         return Ok(false);
     }
-    // Do not resume while the recorded CLI is still alive, or when a
-    // migrated legacy row lacks a start token for a live PID (reap refused to
-    // kill it, so leave it for reconcile to fail safely without double-running
-    // in the worktree). A gone/zombie process or a reused PID (start token
-    // mismatch) counts as gone (#379, #556).
-    if matches!(
-        run.pid_state(),
-        crate::db::RunPidState::Live | crate::db::RunPidState::Unknown
-    ) {
+    // Do not resume while the recorded CLI is still alive, or while its PID
+    // is alive but cannot be verified (legacy row without a start token, or
+    // a failed token read): reap refused to kill it, and reconcile parks the
+    // task with the run open so nothing double-runs in the worktree. A
+    // gone/zombie process or a reused PID (start token mismatch) counts as
+    // gone (#379, #556).
+    if run.pid_state().occupies() {
         return Ok(false);
     }
     let Some(task) = shared.db.get_task(&run.task_key)? else {
@@ -242,6 +240,11 @@ pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
                 let Some(token) = r.pid_started.clone().filter(|s| !s.is_empty()) else {
                     continue;
                 };
+                // Re-check right before the kill: the PID may have been
+                // reused since `pid_state` looked (#556).
+                if !crate::owner::owner_alive(pid, &token) {
+                    continue;
+                }
                 tracing::warn!(
                     run = r.id,
                     task = %r.task_key,

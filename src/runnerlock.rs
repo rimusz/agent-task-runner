@@ -356,6 +356,17 @@ fn task_run_live(db: &Db, key: &str) -> bool {
     let Ok(Some(task)) = db.get_task(key) else {
         return false;
     };
+    // An open run whose process still sits at its PID keeps its pids, even
+    // with the task parked in `needs_attention` because that PID cannot be
+    // verified (#556).
+    if let Ok(Some(id)) = db.open_run_for_task(key) {
+        if db
+            .list_runs(Some(key))
+            .is_ok_and(|rows| rows.iter().any(|r| r.id == id && r.pid_state().occupies()))
+        {
+            return true;
+        }
+    }
     if task.status != "running" && task.status != "queued" {
         return false;
     }
@@ -601,7 +612,8 @@ fn live_hit(db: &Db, path: &Path) -> Option<LiveHit> {
     })
 }
 
-/// Pid -> task key for every open run whose CLI is alive, plus its descendants.
+/// Pid -> task key for every open run whose CLI is alive (or alive and not
+/// verifiable), plus its descendants.
 fn live_run_pids(db: &Db) -> BTreeMap<u32, String> {
     let mut out = BTreeMap::new();
     let Ok(runs) = db.open_runs() else {
@@ -611,7 +623,9 @@ fn live_run_pids(db: &Db) -> BTreeMap<u32, String> {
         let Some(pid) = run.pid.and_then(|p| u32::try_from(p).ok()) else {
             continue;
         };
-        if pid <= 1 || !run.pid_live() {
+        // `occupies`: also a live PID whose identity cannot be verified
+        // (legacy row, failed token read). It is never signalled (#556).
+        if pid <= 1 || !run.pid_state().occupies() {
             continue;
         }
         out.entry(pid).or_insert_with(|| run.task_key.clone());
@@ -2222,6 +2236,51 @@ except Exception:
         maintain(&w.cfg, &w.shared.db);
         wait_dead(pid);
         assert!(!reap_path(&w.cfg, &w.key).exists());
+    }
+
+    /// #556: an open run whose PID is alive but has no start token (legacy
+    /// row) is parked by `reconcile`, not finished. The runner lock sweep and
+    /// the abandoned-pid sweep must leave its CLI and the lock's dev server
+    /// alone, though the task is no longer `running`.
+    #[test]
+    fn unverified_live_run_pid_in_lock_is_not_signalled() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "running").unwrap();
+        let run_id = w.shared.db.start_run(&w.key, "claude", "").unwrap();
+        let cli = spawn_sleeper(&w.kills);
+        w.shared
+            .db
+            .set_run_pid_with_token(run_id, cli, None)
+            .unwrap();
+        w.shared.db.set_run_owner(run_id, None).unwrap();
+        w.shared.db.set_task_owner(&w.key, None).unwrap();
+        let metro = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, &w.key, cli, &[metro]);
+        let mut seen = BTreeMap::new();
+        seen.insert(cli, pid_identity(cli));
+        seen.insert(metro, pid_identity(metro));
+        write_persist(&w.cfg, &w.key, &seen, None);
+
+        crate::scheduler::reconcile(&w.shared).unwrap();
+        assert_eq!(
+            w.shared.db.get_task(&w.key).unwrap().unwrap().status,
+            "needs_attention"
+        );
+        let logs = capture_logs(|| {
+            maintain(&w.cfg, &w.shared.db);
+            maintain(&w.cfg, &w.shared.db);
+            let snap = status_snapshot(&w.shared.db, &w.cfg);
+            assert!(!snap.stale, "{snap:?}");
+        });
+        assert!(crate::db::pid_alive(i64::from(cli)), "CLI was signalled");
+        assert!(
+            crate::db::pid_alive(i64::from(metro)),
+            "dev server was signalled"
+        );
+        assert!(w.lock.is_dir());
+        assert!(reap_path(&w.cfg, &w.key).exists());
+        assert!(!logs.contains("stopped task dev server"), "{logs}");
+        assert!(!logs.contains("runner lock reap"), "{logs}");
     }
 
     #[test]

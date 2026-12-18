@@ -834,7 +834,7 @@ impl Shared {
             } else if let Some(pid) = self.unverified_run_pid(key)? {
                 // Cannot kill it safely and must not free its worktree (#556).
                 bail!(
-                    "task {key}: its run process (pid {pid}) is still alive but has no verifiable start token; stop that process yourself, then cancel again"
+                    "task {key}: a process still runs at its run pid {pid}, which atr cannot verify (no start token; the pid may have been reused). Check that it is the agent before stopping it, then cancel again"
                 );
             } else if task.status == "running" && !force {
                 bail!("task {key} is running; re-run with --force to cancel");
