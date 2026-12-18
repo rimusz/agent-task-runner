@@ -1,3 +1,4 @@
+use crate::util::ResultLogExt;
 mod dispatch;
 mod execute;
 mod failover;
@@ -347,7 +348,10 @@ pub(super) fn record_cap_hit(
             crate::duration::format_duration(policy.run_timeout)
         );
         let model_text = crate::output::last_text(shared, key);
-        let _ = shared.db.set_task_result(key, &msg, "", None);
+        shared
+            .db
+            .set_task_result(key, &msg, "", None)
+            .or_log("db.set_task_result");
         shared.db.set_status(key, "needs_attention")?;
         notify_run(
             shared,
@@ -391,7 +395,10 @@ pub(super) fn hold_blocked(shared: &Shared, cfg: &Config, task: &crate::db::Task
         &format!("held {} ({reason})", task.key),
         task,
     );
-    let _ = shared.db.set_hold(&task.key, reason, true);
+    shared
+        .db
+        .set_hold(&task.key, reason, true)
+        .or_log("db.set_hold");
 }
 
 pub(super) fn notify_held_dependents(shared: &Shared, cfg: &Config, key: &str, shadow: bool) {
@@ -420,7 +427,10 @@ pub(super) fn notify_held_dependents(shared: &Shared, cfg: &Config, key: &str, s
             &child,
             shadow,
         );
-        let _ = shared.db.set_hold(&child, &reason, true);
+        shared
+            .db
+            .set_hold(&child, &reason, true)
+            .or_log("db.set_hold");
     }
 }
 
@@ -706,12 +716,21 @@ pub(crate) fn fail_claimed(shared: &Shared, key: &str, err: &anyhow::Error) {
     tracing::error!(task = %key, "run failed: {reason}");
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     crate::runnerlock::release_for_task(&cfg, key);
-    let _ = shared.db.release_pool_slots(key);
+    shared
+        .db
+        .release_pool_slots(key)
+        .or_log("db.release_pool_slots");
     if let Ok(Some(run_id)) = shared.db.open_run_for_task(key) {
-        let _ = shared.db.finish_run(run_id, "failed", Some(-1));
+        shared
+            .db
+            .finish_run(run_id, "failed", Some(-1))
+            .or_log("db.finish_run");
     }
-    let _ = shared.db.set_task_result(key, &reason, "", None);
-    let _ = shared.db.set_status(key, "failed");
+    shared
+        .db
+        .set_task_result(key, &reason, "", None)
+        .or_log("db.set_task_result");
+    shared.db.set_status(key, "failed").or_log("db.set_status");
     let branch = crate::target_branch::get(&shared.db, key)
         .map(|t| t.branch)
         .unwrap_or_default();

@@ -514,7 +514,10 @@ impl<'a> ForeignKeysOff<'a> {
 
 impl Drop for ForeignKeysOff<'_> {
     fn drop(&mut self) {
-        let _ = self.0.pragma_update(None, "foreign_keys", "ON");
+        use crate::util::ResultLogExt;
+        self.0
+            .pragma_update(None, "foreign_keys", "ON")
+            .or_log("db.pragma_update foreign_keys=ON");
     }
 }
 

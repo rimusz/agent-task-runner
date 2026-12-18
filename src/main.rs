@@ -1136,12 +1136,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             atr::bootlog::trim_at_start();
             let shared = Shared::open(path)?;
             {
-                let log = shared.config.read().unwrap().log.clone();
+                let log = atr::util::read_or_recover(&shared.config).log.clone();
                 atr::logrotate::init_tracing(Some(&log));
             }
             atr::bootlog::spawn_watch();
             if import_history {
-                let cfg = shared.config.read().unwrap().clone();
+                let cfg = atr::util::read_or_recover(&shared.config).clone();
                 if cfg.hub.enabled && role != app::Role::Worker {
                     let dropped = atr::hub::import_history(&shared.db, &cfg)?;
                     tracing::warn!(
@@ -1298,7 +1298,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 read_body(body, body_file)?
             };
             let shared = open_after_init(path, "atr add").await?;
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
             atr::task::check_prompt_bytes(&text, cfg.max_prompt_bytes)?;
             // Before http_create: any error from it falls back to a local submit.
             cfg.ensure_one_class_label(&labels.join(","))?;
@@ -1530,7 +1530,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Ask { prompt, sess } => {
             let shared = open_after_init(path, "atr ask").await?;
             {
-                let log = shared.config.read().unwrap().log.clone();
+                let log = atr::util::read_or_recover(&shared.config).log.clone();
                 atr::logrotate::init_session_tracing(&log);
             }
             atr::tui::run_oneshot(shared, sess.into_tui_opts(Some(prompt), true)).await
@@ -1538,7 +1538,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Tui { prompt, sess } => {
             let shared = open_after_init(path, "atr tui").await?;
             {
-                let log = shared.config.read().unwrap().log.clone();
+                let log = atr::util::read_or_recover(&shared.config).log.clone();
                 atr::logrotate::init_session_tracing(&log);
             }
             atr::tui::run(shared, sess.into_tui_opts(prompt, false)).await
@@ -1882,7 +1882,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let shared = Shared::open(path)?;
             if plan {
-                let cfg = shared.config.read().unwrap().clone();
+                let cfg = atr::util::read_or_recover(&shared.config).clone();
                 let rows = atr::plan_usage::refresh(&cfg.providers, &shared.db).await;
                 if json {
                     println!(
@@ -1942,7 +1942,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let mut report =
                 atr::doctor::run_with_probe(&cfg, &path, cache, probe_opts.as_ref()).await;
             if let Ok(shared) = Shared::open(path.clone()) {
-                let cfg = shared.config.read().unwrap().clone();
+                let cfg = atr::util::read_or_recover(&shared.config).clone();
                 atr::selfheal::push_queue_checks(&mut report.checks, &cfg, &shared);
                 report.problems = report
                     .checks
@@ -1999,7 +1999,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Compare { cmd } => {
             let shared = Shared::open(path.clone())?;
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
             match cmd {
                 CompareCmd::Show { key, json } => {
                     if json {
@@ -2014,7 +2014,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Lessons { cmd } => {
             let shared = Shared::open(path.clone())?;
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
             let repo_name = |r: &str| -> String {
                 cfg.resolve_repo_filter(r)
                     .map(|e| e.name)
@@ -2089,7 +2089,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     None => None,
                 };
                 let as_json = json || output.is_some();
-                let cfg = shared.config.read().unwrap().clone();
+                let cfg = atr::util::read_or_recover(&shared.config).clone();
                 let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
                 let tz = &cfg.display_timezone;
                 let text = if as_json {
@@ -2420,7 +2420,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
             provider,
         } => {
             let shared = open_after_init(path, "atr triage run").await?;
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
             atr::task::validate_overrides(&cfg, provider.as_deref(), None, &[] as &[String])?;
             let entry = cfg
                 .resolve_repo_filter(&repo)

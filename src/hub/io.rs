@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 
 // ---------------------------------------------------------------- GitHub
 
@@ -416,10 +417,10 @@ impl StatusApi for RealStatus {
         let st = fetch_worker(&self.shared, w, Duration::from_secs(10))?;
         // Every status poll of the hub loop leaves one load/memory sample.
         if let Some(sample) = super::dash::worker_sample(&w.name, &st, jiff::Timestamp::now()) {
-            let _ = self
-                .shared
+            self.shared
                 .db
-                .hub_record_worker_sample(&sample, super::dash::SAMPLE_KEEP);
+                .hub_record_worker_sample(&sample, super::dash::SAMPLE_KEEP)
+                .or_log("db.hub_record_worker_sample");
         }
         Ok(st)
     }

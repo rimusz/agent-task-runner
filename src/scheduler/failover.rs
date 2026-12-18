@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 
 pub(super) async fn handle_failover(
     shared: &Shared,
@@ -59,8 +60,14 @@ pub(super) async fn handle_failover(
         )
     });
     shared.db.set_handoff(key, Some(&brief))?;
-    let _ = shared.db.set_run_handoff(run_id, &brief);
-    let _ = shared.db.release_pool_slots(key);
+    shared
+        .db
+        .set_run_handoff(run_id, &brief)
+        .or_log("db.set_run_handoff");
+    shared
+        .db
+        .release_pool_slots(key)
+        .or_log("db.release_pool_slots");
     shared.db.set_status(key, "queued")?;
 
     let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
@@ -83,7 +90,10 @@ pub(super) async fn handle_failover(
                 .clone()
                 .unwrap_or_else(|| "no remaining provider".into());
             if picked.strict_reason.is_some() {
-                let _ = shared.db.set_task_result(key, &why, "", None);
+                shared
+                    .db
+                    .set_task_result(key, &why, "", None)
+                    .or_log("db.set_task_result");
             }
             notify_run(
                 shared,

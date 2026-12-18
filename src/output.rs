@@ -3,6 +3,7 @@
 use crate::app::Shared;
 use crate::db::Task;
 use crate::task::{OutputKind, SourceKind, WorkspaceKind};
+use crate::util::ResultLogExt;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ pub async fn result_payload_async(shared: &Shared, task: &Task) -> Value {
 }
 
 fn build_result_payload(shared: &Shared, task: &Task, raw_diff: String) -> Value {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
     let raw_text = if task.result_text.trim().is_empty() {
         last_text(shared, &task.key)
@@ -154,7 +155,9 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
             SourceKind::from_message_source(&task.source_kind),
             SourceKind::Telegram | SourceKind::Slack
         );
-        let report_back = shared.config.read().unwrap().telegram.report_back;
+        let report_back = crate::util::read_or_recover(&shared.config)
+            .telegram
+            .report_back;
         if !(report_back && chat_started && task.output_kind == "reply") {
             return Ok(());
         }
@@ -181,7 +184,7 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
                     }
                 }
                 Ok(Some(url)) if source == SourceKind::Slack && !task.shadow => {
-                    let cfg = shared.config.read().unwrap().clone();
+                    let cfg = crate::util::read_or_recover(&shared.config).clone();
                     let ch = task.output_spec.trim();
                     if !ch.is_empty() {
                         let body = format!("{}: PR opened\n{url}", task.key);
@@ -1247,7 +1250,7 @@ fn deliver_reply(shared: &Shared, task: &Task, source: SourceKind, payload: &Val
             if crate::telegram::is_assistant_key(&task.key) {
                 return Ok(());
             }
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = crate::util::read_or_recover(&shared.config).clone();
             let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
             // Straight to the task's own chat: the `[telegram] events` filter
             // is for background notifications and must not swallow a reply the
@@ -1278,7 +1281,7 @@ fn deliver_reply(shared: &Shared, task: &Task, source: SourceKind, payload: &Val
             if crate::telegram::is_assistant_key(&task.key) {
                 return Ok(());
             }
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = crate::util::read_or_recover(&shared.config).clone();
             let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
             if !task.shadow {
                 let ch = task.output_spec.trim();
@@ -1353,7 +1356,7 @@ fn patch_path(task: &Task) -> PathBuf {
 /// Scratch cleanup (same scope as a PR) then `commit_pending`. A clean tree
 /// makes no commit. Commit errors are logged; delivery still tries to push.
 fn commit_for_delivery(shared: &Shared, task: &Task, wt: &Path) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if cfg
         .scratch
         .applies_to(task.provider.as_deref().and_then(|p| cfg.provider(p)))
@@ -1732,7 +1735,7 @@ pub(crate) fn push_target_branch(
 /// the push is the update, and its address is recorded. A new one is opened
 /// only against the task's `--base`, and never for an existing PR task.
 pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<Option<String>> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let Some(wt) = task.worktree.as_deref().map(Path::new) else {
         return Ok(None);
     };
@@ -1778,12 +1781,10 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
         };
         if let Some(url) = resolved_url {
             tracing::info!(task = %task.key, branch = %t.branch, pr = %url, "pushed to the branch of an open pull request");
-            let _ = shared.db.set_task_result(
-                &task.key,
-                &task.result_text,
-                &task.result_diff,
-                Some(&url),
-            );
+            shared
+                .db
+                .set_task_result(&task.key, &task.result_text, &task.result_diff, Some(&url))
+                .or_log("db.set_task_result");
             return Ok(Some(url));
         }
         if t.is_existing_pr() || t.base.is_empty() {
@@ -1797,7 +1798,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
     if commits_ahead(wt, &base) == 0 {
         anyhow::bail!("no commits past {base}; nothing to open a PR for");
     }
-    let _ = push_head(task, wt, None);
+    push_head(task, wt, None).or_log("output.push_head");
     let title = pr_title(task);
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let diffstat = git_out(wt, &["diff", "--stat", &format!("{base}...HEAD")]).unwrap_or_default();
@@ -1857,12 +1858,10 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
             if url.is_empty() {
                 return Ok(None);
             }
-            let _ = shared.db.set_task_result(
-                &task.key,
-                &task.result_text,
-                &task.result_diff,
-                Some(&url),
-            );
+            shared
+                .db
+                .set_task_result(&task.key, &task.result_text, &task.result_diff, Some(&url))
+                .or_log("db.set_task_result");
             Ok(Some(url))
         }
         Ok(o) => {
@@ -1883,7 +1882,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
 
 /// Suggest-only triage: write the suggestion to the local review list.
 fn record_triage(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let provider = task.provider.clone().unwrap_or_default();
     match crate::triage::record(&cfg, &task.key, &task.output_spec, text, &provider) {
@@ -1902,7 +1901,7 @@ fn issue_comment(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
         tracing::warn!(task = %task.key, "issue_comment output needs an issue number");
         return Ok(());
     };
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
         .unwrap_or_else(|_| PathBuf::from(&cfg.github.cli));
     let body = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");

@@ -22,6 +22,7 @@
 //! their buttons, one without keeps only a task card's own.
 
 use super::*;
+use crate::util::ResultLogExt;
 
 /// One task alert card a worker leaves to its hub's chat bot. Additive on
 /// the wire: an older hub ignores [`Report::alerts`], an older worker never
@@ -379,12 +380,12 @@ fn send_here(cfg: &Config, held: &HeldAlert) -> bool {
 fn settle_here(shared: &Shared, meta: &str, held: &HeldAlert, sent: bool, now: Timestamp) -> bool {
     let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
     if sent {
-        let _ = shared.db.meta_delete(meta);
+        shared.db.meta_delete(meta).or_log("db.meta_delete");
         return true;
     }
     if age.is_none_or(|a| a > KEEP_SECS) {
         tracing::warn!(task = %held.alert.task, "a task reply could not be sent for a day (no hub took it and this worker has no bot token); dropping it");
-        let _ = shared.db.meta_delete(meta);
+        shared.db.meta_delete(meta).or_log("db.meta_delete");
         return true;
     }
     tracing::debug!(task = %held.alert.task, "task reply not sent from this worker; kept for the hub");
@@ -401,7 +402,7 @@ pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
     for (id, raw) in shared.db.meta_with_prefix(HELD).unwrap_or_default() {
         let meta = format!("{HELD}{id}");
         let Ok(held) = serde_json::from_str::<HeldAlert>(&raw) else {
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         };
         let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
@@ -438,7 +439,10 @@ pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
 /// the ones it refused from here.
 pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
     let takes = reply.get("chat_alerts").and_then(Value::as_bool) == Some(true);
-    let _ = shared.db.meta_set(META_CHAT, if takes { "1" } else { "0" });
+    shared
+        .db
+        .meta_set(META_CHAT, if takes { "1" } else { "0" })
+        .or_log("db.meta_set");
     let fronts: Vec<&str> = if takes {
         reply
             .get("chat_replies")
@@ -453,7 +457,10 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
     } else {
         Vec::new()
     };
-    let _ = shared.db.meta_set(META_REPLIES, &fronts.join(","));
+    shared
+        .db
+        .meta_set(META_REPLIES, &fronts.join(","))
+        .or_log("db.meta_set");
     let ids = |k: &str| -> Vec<String> {
         reply
             .get(k)
@@ -471,7 +478,7 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
     for id in sent {
         let meta = format!("{HELD}{id}");
         if stored.contains(id) {
-            let _ = shared.db.meta_delete(&meta);
+            shared.db.meta_delete(&meta).or_log("db.meta_delete");
         } else if refused.contains(id) {
             let held = shared
                 .db
@@ -488,7 +495,7 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
                     settle_here(shared, &meta, &held, sent, Timestamp::now());
                 }
                 None => {
-                    let _ = shared.db.meta_delete(&meta);
+                    shared.db.meta_delete(&meta).or_log("db.meta_delete");
                 }
             }
         }
@@ -688,7 +695,8 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
         let old =
             crate::rfc3339::parse(&at).is_none_or(|t| now.duration_since(t).as_secs() > KEEP_SECS);
         if old {
-            let _ = db.meta_delete(&format!("{SENT}{id}"));
+            db.meta_delete(&format!("{SENT}{id}"))
+                .or_log("db.meta_delete");
         }
     }
     let mut kept = std::collections::HashSet::new();
@@ -753,7 +761,8 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                     kept_any = true;
                     continue;
                 }
-                let _ = db.meta_delete(&format!("{TRIES}{id}"));
+                db.meta_delete(&format!("{TRIES}{id}"))
+                    .or_log("db.meta_delete");
                 // Not in the chat for sure: given up, or refused (never
                 // sent again either: it would be refused again).
                 let refused = delivery == crate::telegram::Delivery::Refused;
@@ -793,7 +802,7 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                         && db.meta_get(&seen).ok().flatten().as_deref() == Some(a.answer.as_str());
                     if !again {
                         if !a.answer.is_empty() {
-                            let _ = db.meta_set(&seen, &a.answer);
+                            db.meta_set(&seen, &a.answer).or_log("db.meta_set");
                         }
                         // #525: kept for a follow-up that waited behind it.
                         if crate::hub_chat::placement::answer_ends_interim(
@@ -820,9 +829,10 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                     }
                 }
             }
-            let _ = db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339());
+            db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339())
+                .or_log("db.meta_set");
         }
-        let _ = db.meta_delete(&key);
+        db.meta_delete(&key).or_log("db.meta_delete");
     }
     kept_any
 }
@@ -848,7 +858,7 @@ fn keep_for_retry(db: &crate::db::Db, id: &str) -> bool {
         .unwrap_or(0)
         + 1;
     if tries >= MAX_SEND_TRIES {
-        let _ = db.meta_delete(&meta);
+        db.meta_delete(&meta).or_log("db.meta_delete");
         return false;
     }
     db.meta_set(&meta, &tries.to_string()).is_ok()

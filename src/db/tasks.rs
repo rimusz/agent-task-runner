@@ -36,7 +36,10 @@ impl<'a> KeyClaimGuard<'a> {
     /// Release now (for example, when an idempotency replay picks another key).
     pub fn release(&mut self) {
         if let Some(key) = self.key.take() {
-            let _ = self.db.release_allocated_key(&key);
+            use crate::util::ResultLogExt;
+            self.db
+                .release_allocated_key(&key)
+                .or_log("db.release_allocated_key");
         }
     }
 

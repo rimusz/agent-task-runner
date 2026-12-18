@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 use jiff::Timestamp;
 use std::collections::HashSet;
 
@@ -112,8 +113,8 @@ pub async fn dispatch_key(shared: &Arc<Shared>, key: &str) -> Result<()> {
     // TUI / ask never run `reconcile_loop`. A dead CLI with `outcome` NULL
     // would block forever (`open_run_for_task` → skip) while messages sit
     // unconsumed. Reclaim first so this tick can start a real turn.
-    let _ = reclaim_dead_open_run(shared, key);
-    let _ = requeue_if_pending(shared, key);
+    reclaim_dead_open_run(shared, key).or_log("scheduler.reclaim_dead_open_run");
+    requeue_if_pending(shared, key).or_log("scheduler.requeue_if_pending");
     dispatch_matching(shared, Some(key), &mut DispatchPauses::default()).await
 }
 
@@ -421,7 +422,10 @@ pub(super) async fn dispatch_matching(
         let pick = slot_pick.pick;
         if let Some(reason) = pick.route_reason.as_deref() {
             if task.route_reason != reason {
-                let _ = shared.db.set_task_route_reason(&key, reason);
+                shared
+                    .db
+                    .set_task_route_reason(&key, reason)
+                    .or_log("db.set_task_route_reason");
             }
         }
         if let Some(block) = slot_pick.blocked.as_ref() {
@@ -634,11 +638,15 @@ pub fn record_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db:
         "runs": runs,
         "provider": provider,
     });
-    let _ = shared
+    shared
         .db
-        .insert_event(run_id, "task_timeout", &detail.to_string());
-    let _ = shared.db.finish_run(run_id, "task_timeout", None);
-    let _ = crate::output::capture(shared, key);
+        .insert_event(run_id, "task_timeout", &detail.to_string())
+        .or_log("db.insert_event");
+    shared
+        .db
+        .finish_run(run_id, "task_timeout", None)
+        .or_log("db.finish_run");
+    crate::output::capture(shared, key).or_log("output.capture");
     if cfg.lessons_enabled_for(task) {
         crate::lessons::spawn_reflect(
             shared.clone(),
@@ -742,18 +750,27 @@ pub(super) fn fail_model_pin(
     let detail = serde_json::json!({"type": MODEL_PIN_EVENT, "reason": text}).to_string();
     match run_id {
         Some(id) => {
-            let _ = shared.db.insert_event(id, MODEL_PIN_EVENT, &detail);
+            shared
+                .db
+                .insert_event(id, MODEL_PIN_EVENT, &detail)
+                .or_log("db.insert_event");
         }
         None => {
             let provider = marker_provider(Some(&task.provider_hint));
             if let Ok(id) = shared.db.start_run(key, &provider, "") {
-                let _ = shared.db.insert_event(id, MODEL_PIN_EVENT, &detail);
-                let _ = shared.db.finish_run(id, MODEL_PIN_EVENT, None);
+                shared
+                    .db
+                    .insert_event(id, MODEL_PIN_EVENT, &detail)
+                    .or_log("db.insert_event");
+                shared
+                    .db
+                    .finish_run(id, MODEL_PIN_EVENT, None)
+                    .or_log("db.finish_run");
             }
         }
     }
-    let _ = shared.db.set_status(key, "failed");
-    let _ = crate::output::capture_with(shared, key, Some(&text));
+    shared.db.set_status(key, "failed").or_log("db.set_status");
+    crate::output::capture_with(shared, key, Some(&text)).or_log("output.capture_with");
     notify_run(
         shared,
         cfg,
@@ -780,18 +797,27 @@ pub fn fail_strict_arm(
     let detail = serde_json::json!({"type": "arm_unavailable", "reason": reason}).to_string();
     match run_id {
         Some(id) => {
-            let _ = shared.db.insert_event(id, "arm_unavailable", &detail);
+            shared
+                .db
+                .insert_event(id, "arm_unavailable", &detail)
+                .or_log("db.insert_event");
         }
         None => {
             let provider = marker_provider(task.provider.as_deref());
             if let Ok(id) = shared.db.start_run(key, &provider, "") {
-                let _ = shared.db.insert_event(id, "arm_unavailable", &detail);
-                let _ = shared.db.finish_run(id, "arm_unavailable", None);
+                shared
+                    .db
+                    .insert_event(id, "arm_unavailable", &detail)
+                    .or_log("db.insert_event");
+                shared
+                    .db
+                    .finish_run(id, "arm_unavailable", None)
+                    .or_log("db.finish_run");
             }
         }
     }
-    let _ = shared.db.set_status(key, "failed");
-    let _ = crate::output::capture(shared, key);
+    shared.db.set_status(key, "failed").or_log("db.set_status");
+    crate::output::capture(shared, key).or_log("output.capture");
     notify_run(
         shared,
         cfg,
@@ -812,8 +838,14 @@ pub(super) fn park_multi_class(
 ) {
     let reason = crate::config::one_class_label_reason(names);
     tracing::warn!(task = %task.key, "{reason}");
-    let _ = shared.db.set_task_result(&task.key, &reason, "", None);
-    let _ = shared.db.set_status(&task.key, "needs_attention");
+    shared
+        .db
+        .set_task_result(&task.key, &reason, "", None)
+        .or_log("db.set_task_result");
+    shared
+        .db
+        .set_status(&task.key, "needs_attention")
+        .or_log("db.set_status");
     notify_run(shared, cfg, notify::Event::NeedsAttention, &reason, task);
     notify_held_dependents(shared, cfg, &task.key, task.shadow);
     if task.role == crate::compare::ARM_ROLE {
