@@ -796,33 +796,7 @@ pub(crate) async fn run_cli_with_options(
         cmd.env(name, value);
     }
     if let Some(extra) = path_prepend {
-        let mut path = extra.display().to_string();
-        if let Ok(old) = std::env::var("PATH") {
-            path.push(':');
-            path.push_str(&old);
-        }
-        cmd.env("PATH", path);
-        cmd.env("ATR_SHADOW", "1");
-        cmd.env(
-            "ATR_SHADOW_GH_LOG",
-            worktree.join(".atr").join("gh.log").display().to_string(),
-        );
-        cmd.env_remove("GH_TOKEN");
-        cmd.env_remove("GITHUB_TOKEN");
-        if !cfg.shadow.gh_token_env.is_empty() {
-            cmd.env_remove(&cfg.shadow.gh_token_env);
-        }
-        if !cfg.github.cli.is_empty() {
-            match crate::shadow::resolve_github_cli(&cfg.github.cli) {
-                Ok(real) => {
-                    cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
-                }
-                Err(e) => {
-                    tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
-                    anyhow::bail!("{e:#}");
-                }
-            }
-        }
+        apply_shadow_env(&mut cmd, cfg, worktree, task_key, extra)?;
     }
     // Busy host: cap cargo build/test parallelism for this agent's builds.
     {
@@ -904,36 +878,7 @@ pub(crate) async fn run_cli_with_options(
         }
     });
 
-    // The prompt goes in from its own task, so the loop below keeps draining
-    // output and keeps its timeouts while the CLI is slow to read. Dropping
-    // the handle closes stdin (EOF for the CLI). A write error is a CLI that
-    // exited or closed stdin early (broken pipe): its exit status and stderr
-    // say why, so the error is only logged. The guard aborts a writer still
-    // blocked when this function returns, e.g. after a timeout kill where a
-    // leftover process keeps the pipe open.
-    struct AbortOnDrop(tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let stdin = child.stdin.take();
-    let _stdin_writer = match (spec.stdin_text, stdin) {
-        (Some(text), Some(mut stdin)) => {
-            let task = task_key.to_string();
-            Some(AbortOnDrop(tokio::spawn(async move {
-                let res = async {
-                    stdin.write_all(text.as_bytes()).await?;
-                    stdin.shutdown().await
-                }
-                .await;
-                if let Err(e) = res {
-                    tracing::debug!(task = %task, run_id, "stdin write: {e}");
-                }
-            })))
-        }
-        _ => None,
-    };
+    let _stdin_writer = spawn_stdin_writer(spec.stdin_text, child.stdin.take(), task_key, run_id);
 
     let mut lines = BufReader::new(stdout).lines();
     let mut usage = UsageNumbers::default();
@@ -1483,6 +1428,84 @@ pub(crate) async fn run_cli_with_options(
         classified,
         stderr_text,
     ))
+}
+
+/// Shadow mode: put the `gh` shim first on PATH, drop GitHub tokens from the
+/// agent's env and point the shim at the real `gh`.
+fn apply_shadow_env(
+    cmd: &mut Command,
+    cfg: &Config,
+    worktree: &Path,
+    task_key: &str,
+    extra: &Path,
+) -> Result<()> {
+    let mut path = extra.display().to_string();
+    if let Ok(old) = std::env::var("PATH") {
+        path.push(':');
+        path.push_str(&old);
+    }
+    cmd.env("PATH", path);
+    cmd.env("ATR_SHADOW", "1");
+    cmd.env(
+        "ATR_SHADOW_GH_LOG",
+        worktree.join(".atr").join("gh.log").display().to_string(),
+    );
+    cmd.env_remove("GH_TOKEN");
+    cmd.env_remove("GITHUB_TOKEN");
+    if !cfg.shadow.gh_token_env.is_empty() {
+        cmd.env_remove(&cfg.shadow.gh_token_env);
+    }
+    if !cfg.github.cli.is_empty() {
+        match crate::shadow::resolve_github_cli(&cfg.github.cli) {
+            Ok(real) => {
+                cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
+            }
+            Err(e) => {
+                tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
+                anyhow::bail!("{e:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Aborts the task it holds when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The prompt goes in from its own task, so the read loop in
+/// `run_cli_with_options` keeps draining output and keeps its timeouts while the CLI is slow to read. Dropping
+/// the handle closes stdin (EOF for the CLI). A write error is a CLI that
+/// exited or closed stdin early (broken pipe): its exit status and stderr
+/// say why, so the error is only logged. The guard aborts a writer still
+/// blocked when this function returns, e.g. after a timeout kill where a
+/// leftover process keeps the pipe open.
+fn spawn_stdin_writer(
+    text: Option<String>,
+    stdin: Option<tokio::process::ChildStdin>,
+    task_key: &str,
+    run_id: i64,
+) -> Option<AbortOnDrop> {
+    match (text, stdin) {
+        (Some(text), Some(mut stdin)) => {
+            let task = task_key.to_string();
+            Some(AbortOnDrop(tokio::spawn(async move {
+                let res = async {
+                    stdin.write_all(text.as_bytes()).await?;
+                    stdin.shutdown().await
+                }
+                .await;
+                if let Err(e) = res {
+                    tracing::debug!(task = %task, run_id, "stdin write: {e}");
+                }
+            })))
+        }
+        _ => None,
+    }
 }
 
 fn codex_home() -> Option<PathBuf> {
