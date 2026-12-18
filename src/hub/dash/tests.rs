@@ -1596,7 +1596,7 @@ fn page_is_read_only() {
     assert_eq!(PAGE.matches("fetch(").count(), 1);
     assert!(PAGE.contains("fetch(\"hub.json?\" + rangeQuery(range)"));
     // #403: a machine card and a provider row open and close in place.
-    assert_eq!(PAGE.matches("<button").count(), 7);
+    assert_eq!(PAGE.matches("<button").count(), 8);
     assert_eq!(PAGE.matches("data-machine=").count(), 1);
     assert_eq!(PAGE.matches("data-provider=").count(), 1);
     assert_eq!(PAGE.matches("data-goto=").count(), 1);
@@ -1604,6 +1604,14 @@ fn page_is_read_only() {
     assert!(!PAGE.contains("data-days="));
     assert_eq!(PAGE.matches("data-view=").count(), 2);
     assert!(PAGE.contains("id=\"theme\""));
+    assert!(PAGE.contains("id=\"pause\""));
+    assert!(PAGE.contains("aria-label=\"Work\""));
+    assert!(PAGE.contains("aria-label=\"Filter work\""));
+    assert!(PAGE.contains("aria-label=\"Search tasks\""));
+    assert!(PAGE.contains("id=\"live\""));
+    assert!(!PAGE.contains("id=\"hero\" aria-live"));
+    assert!(PAGE.contains("captureView"));
+    assert!(PAGE.contains("data-sort="));
     // Readable on a phone, light and dark.
     assert!(PAGE.contains("width=device-width"));
     assert!(PAGE.contains("prefers-color-scheme: dark"));

@@ -1721,6 +1721,13 @@ kind = "claude"
         assert!(PAGE.contains("Token savings"));
         assert!(PAGE.contains("id=\"period\""));
         assert!(PAGE.contains("<svg"));
+        assert!(PAGE.contains("prefers-color-scheme: dark"));
+        assert!(PAGE.contains("color-scheme: light"));
+        assert!(!PAGE.contains("id=\"statusText\">Online"));
+        assert!(PAGE.contains("Loading…"));
+        assert!(PAGE.contains("aria-sort="));
+        assert!(PAGE.contains("keydown"));
+        assert!(PAGE.contains("tabindex=\"0\""));
     }
 
     #[tokio::test]
