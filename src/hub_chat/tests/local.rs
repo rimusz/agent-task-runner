@@ -456,3 +456,55 @@ fn a_retry_after_the_worker_took_the_turn_queues_nothing_twice() {
         "the /new reply: {outs:?}"
     );
 }
+
+/// #555 review: the hub's retry arrives while the first copy of the chat
+/// message still runs on the worker. The retry waits for the first copy and
+/// answers with its reply, so nothing that only rode on that answer is lost,
+/// and the message is taken once.
+#[test]
+fn a_copy_that_comes_while_the_first_runs_gets_the_first_copys_answer() {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    let m = mesh_with(ASSISTANT);
+    let mut req = request(Kind::Chat, 42, "hello overlap");
+    req.id = "overlap-555".into();
+    let body = serde_json::to_vec(&req).unwrap();
+    let auth = format!("Bearer {KEY}");
+    let (claimed_tx, claimed_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    *crate::util::lock_or_recover(&crate::hub_chat::AFTER_CLAIM) = Some((
+        req.id.clone(),
+        Box::new(move || {
+            let _ = claimed_tx.send(());
+            let _ = go_rx.recv_timeout(Duration::from_secs(30));
+        }),
+    ));
+    let call = |w: Arc<Shared>, auth: String, body: Vec<u8>| {
+        std::thread::spawn(move || receive(&w, Some(&auth), &body))
+    };
+    let first = call(m.worker.clone(), auth.clone(), body.clone());
+    claimed_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first copy took the claim");
+    let slot = crate::util::lock_or_recover(&crate::hub_chat::RUNNING_IDS)
+        .get(&format!("{}{}", crate::hub_chat::META_REQ, req.id))
+        .cloned()
+        .expect("the first copy runs");
+    let second = call(m.worker.clone(), auth, body);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while slot.waiting.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < until, "the second copy waits");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!second.is_finished(), "no answer while the first copy runs");
+    go_tx.send(()).unwrap();
+    let a = first.join().unwrap();
+    let b = second.join().unwrap();
+    assert_eq!(a.code, 200, "{:?}", a.body);
+    assert_eq!(b.code, 200, "{:?}", b.body);
+    let outs = a.body["outgoing"].as_array().cloned().unwrap_or_default();
+    assert!(!outs.is_empty(), "{:?}", a.body);
+    assert_eq!(a.body, b.body, "the retry gets the first copy's answer");
+    let msgs = m.worker.db.pending_messages("tg42").unwrap();
+    assert_eq!(msgs.len(), 1, "one message, taken once: {msgs:?}");
+}

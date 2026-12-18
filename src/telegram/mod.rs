@@ -1469,7 +1469,7 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
     let resp = match agent.get(&url).call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
-            let body_val = r.into_json::<Value>().ok();
+            let body_val = crate::util::read_json::<Value>(r).ok();
             let retry_after = (code == 429)
                 .then(|| {
                     body_val.as_ref().and_then(|v| {
@@ -1497,7 +1497,7 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
         }
     };
     crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, None);
-    let v: Value = match resp.into_json() {
+    let v: Value = match crate::util::read_json(resp) {
         Ok(v) => v,
         Err(_) => return PollOutcome::Backoff(None),
     };
