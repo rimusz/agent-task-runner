@@ -94,6 +94,10 @@ pub struct Request {
     /// The message a button sits on (edited in place).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<i64>,
+    /// Original text of the card a button sits on, so a restarted worker keeps
+    /// card context when settling an expired confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<SlackFrom>,
     /// #447 part 3: the Telegram private-chat topic (`message_thread_id`)
@@ -909,6 +913,7 @@ fn request(kind: Kind, chat: i64, text: &str) -> Request {
         text: text.to_string(),
         key: String::new(),
         message_id: None,
+        message_text: None,
         thread: slack
             .is_none()
             .then(crate::telegram::current_topic)
@@ -949,6 +954,7 @@ pub fn forward_callback(
     chat: i64,
     data: &str,
     message_id: Option<i64>,
+    original_text: Option<&str>,
 ) -> Vec<Outgoing> {
     let toast = |text: &str, t: &str| {
         vec![Outgoing {
@@ -976,6 +982,7 @@ pub fn forward_callback(
     let label = kept_labelled(&shared.db, data);
     let mut req = request(Kind::Callback, chat, &d);
     req.message_id = message_id;
+    req.message_text = original_text.map(str::to_string);
     let mut outs = forward(shared, &w, req);
     if label {
         fanout::label_tap(shared, &mut outs, &w.name);
@@ -1038,6 +1045,7 @@ pub fn command(
         text: text.to_string(),
         key: String::new(),
         message_id: None,
+        message_text: None,
         slack,
         thread: None,
         id: String::new(),
