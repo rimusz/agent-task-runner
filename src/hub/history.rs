@@ -336,8 +336,7 @@ fn get_json(url: &str) -> Result<Value, FetchError> {
         .get(url)
         .call()
     {
-        Ok(resp) => resp
-            .into_json::<Value>()
+        Ok(resp) => crate::util::read_json::<Value>(resp)
             .map_err(|e| FetchError::Other(format!("GET {url}: {e}"))),
         Err(ureq::Error::Status(404, _)) => Err(FetchError::NotFound),
         Err(e) => Err(FetchError::Other(format!("GET {url}: {e}"))),
