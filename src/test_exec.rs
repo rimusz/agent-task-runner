@@ -37,6 +37,7 @@ pub fn try_write_exec(path: &Path, body: &[u8]) -> std::io::Result<()> {
         .arg(r#"cat > "$1" && chmod 755 "$1""#)
         .arg("sh")
         .arg(path)
+        .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
