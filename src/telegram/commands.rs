@@ -782,15 +782,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 .telegram
                 .model_commands =>
         {
-            Outgoing {
-                chat_id: chat,
-                text: "model choice from the chat is off; set [telegram] model_commands = true".into(),
-                markup: None,
-                edit_message_id: None,
-                callback_toast: None,
-                task_key: None,
-                thread_id: None,
-            }
+            model_commands_off_outgoing(chat)
         }
         "/model" | "/chat_model" => {
             super::model_cmd::handle_model(shared, chat, &parts.collect::<Vec<_>>())
@@ -1093,18 +1085,31 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             let name = cmd.trim_start_matches('/').replace('-', "_");
             super::items_cmds::handle(shared, chat, &name, &parts.collect::<Vec<_>>())
         }
-        other => {
-            let name: String = other.chars().take(32).collect();
-            let shown = super::command_table::Shown::of(
-                &crate::util::read_or_recover(&shared.config).telegram,
-            );
-            let msg = match super::command_table::suggest(other, shown) {
-                Some(best) => format!("Unknown command {name} — did you mean /{best}? (or /help)"),
-                None => format!("Unknown command {name} — try /help"),
-            };
-            plain(chat, msg)
-        }
+        other => unknown_command_outgoing(shared, chat, other),
     }
+}
+
+fn model_commands_off_outgoing(chat: i64) -> Outgoing {
+    Outgoing {
+        chat_id: chat,
+        text: "model choice from the chat is off; set [telegram] model_commands = true".into(),
+        markup: None,
+        edit_message_id: None,
+        callback_toast: None,
+        task_key: None,
+        thread_id: None,
+    }
+}
+
+fn unknown_command_outgoing(shared: &Shared, chat: i64, other: &str) -> Outgoing {
+    let name: String = other.chars().take(32).collect();
+    let shown =
+        super::command_table::Shown::of(&crate::util::read_or_recover(&shared.config).telegram);
+    let msg = match super::command_table::suggest(other, shown) {
+        Some(best) => format!("Unknown command {name} — did you mean /{best}? (or /help)"),
+        None => format!("Unknown command {name} — try /help"),
+    };
+    plain(chat, msg)
 }
 
 pub(super) fn hosts_outgoing(shared: &Shared, chat: i64, edit: Option<i64>) -> Outgoing {
