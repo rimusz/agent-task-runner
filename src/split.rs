@@ -520,7 +520,8 @@ fn set_old_hub_db_aside(hub_state_db: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Put back any hub state db files that [`set_old_hub_db_aside`] moved into
-/// `dir`, removing any newly created db at `hub_state_db` first (#594).
+/// `dir`, replacing only the suffixes that were actually moved aside so a
+/// partial set-aside never deletes an unmoved live `-wal` or `-shm` (#594).
 fn restore_old_hub_db(hub_state_db: &Path, dir: &Path) -> Result<bool> {
     let saved: Vec<(&str, PathBuf)> = ["", "-wal", "-shm"]
         .into_iter()
@@ -530,15 +531,6 @@ fn restore_old_hub_db(hub_state_db: &Path, dir: &Path) -> Result<bool> {
     if saved.is_empty() {
         return Ok(false);
     }
-    for suf in ["", "-wal", "-shm"] {
-        let mut live = hub_state_db.to_path_buf().into_os_string();
-        live.push(suf);
-        let live = PathBuf::from(live);
-        if live.exists() {
-            fs::remove_file(&live)
-                .with_context(|| format!("remove aborted hub db {}", live.display()))?;
-        }
-    }
     if let Some(parent) = hub_state_db.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -546,6 +538,10 @@ fn restore_old_hub_db(hub_state_db: &Path, dir: &Path) -> Result<bool> {
         let mut dest = hub_state_db.to_path_buf().into_os_string();
         dest.push(suf);
         let dest = PathBuf::from(dest);
+        if dest.exists() {
+            fs::remove_file(&dest)
+                .with_context(|| format!("remove aborted hub db {}", dest.display()))?;
+        }
         fs::rename(&from, &dest)
             .with_context(|| format!("restore {} -> {}", from.display(), dest.display()))?;
     }
@@ -894,36 +890,58 @@ pub fn install(pair: &Pair, opts: &InstallOpts, bin: &Path, ops: &dyn Ops) -> Re
         let _ = fs::remove_dir_all(&dir);
         return Err(e);
     }
-    // Compare under the config lock before mutating anything (hub state db,
-    // hub.toml, service files): an edit made since `plan` must survive,
-    // without running `restore` (#594).
-    if let Err(e) = crate::config_edit::check_unchanged(&pair.worker_cfg, &plan.worker_raw) {
-        let _ = fs::remove_dir_all(&dir);
-        return Err(e);
+    enum Stage {
+        Changed(anyhow::Error),
+        Wrote(Result<()>),
     }
-
-    let apply = || -> Result<Vec<String>> {
-        set_old_hub_db_aside(&plan.hub_state_db, &dir)?;
-        if let Some(d) = pair.hub_cfg.parent() {
-            fs::create_dir_all(d)?;
+    // Compare under the config lock before mutating anything (hub state db,
+    // hub.toml, service files), and hold the lock through writing `worker_cfg`
+    // so a locked concurrent edit cannot slip in between; an edit seen at the
+    // compare removes the backup and stops without running `restore` (#594).
+    let stage = match crate::config_edit::locked(&pair.worker_cfg, || {
+        if let Err(e) = crate::config_edit::check_unchanged(&pair.worker_cfg, &plan.worker_raw) {
+            return Ok(Stage::Changed(e));
         }
-        crate::config_edit::locked(&pair.hub_cfg, || {
-            write_like(&pair.hub_cfg, &plan.hub_text, &pair.worker_cfg)
-        })?;
-        // Before the hub starts: a new hub reads this at start and claims nothing.
-        let hub_db = Db::open(&plan.hub_state_db)?;
-        hub_db.meta_set("intake_paused", if start_paused { "1" } else { "0" })?;
-        drop(hub_db);
-        write_like_if_unchanged(
-            &pair.worker_cfg,
-            &plan.worker_raw,
-            &plan.worker_text,
-            &dir.join(SAVED_CFG),
-        )?;
-        crate::service::write_launcher_for(pair, bin)?;
-        load_pair(pair, bin, ops, &plan.worker_listen, &plan.hub_listen, true)
+        let res = (|| -> Result<()> {
+            set_old_hub_db_aside(&plan.hub_state_db, &dir)?;
+            if let Some(d) = pair.hub_cfg.parent() {
+                fs::create_dir_all(d)?;
+            }
+            crate::config_edit::locked(&pair.hub_cfg, || {
+                write_like(&pair.hub_cfg, &plan.hub_text, &pair.worker_cfg)
+            })?;
+            // Before the hub starts: a new hub reads this at start and claims nothing.
+            let hub_db = Db::open(&plan.hub_state_db)?;
+            hub_db.meta_set("intake_paused", if start_paused { "1" } else { "0" })?;
+            drop(hub_db);
+            write_like_if_unchanged(
+                &pair.worker_cfg,
+                &plan.worker_raw,
+                &plan.worker_text,
+                &dir.join(SAVED_CFG),
+            )?;
+            Ok(())
+        })();
+        Ok(Stage::Wrote(res))
+    }) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
     };
-    let warnings = match apply() {
+    let outcome = match stage {
+        Stage::Changed(e) => {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        Stage::Wrote(Err(e)) => Err(e),
+        Stage::Wrote(Ok(())) => (|| -> Result<Vec<String>> {
+            crate::service::write_launcher_for(pair, bin)?;
+            load_pair(pair, bin, ops, &plan.worker_listen, &plan.hub_listen, true)
+        })(),
+    };
+    let warnings = match outcome {
         Ok(w) => w,
         Err(e) => {
             let undone = match restore(
@@ -1802,5 +1820,106 @@ label = "atr:go"
             open_cycles(&Db::open(&old_hub_db).unwrap()).unwrap(),
             vec!["acme/app#7"]
         );
+    }
+
+    /// #594: `restore_old_hub_db` replaces only suffixes that reached the backup
+    /// dir, so a partial set-aside never removes an unmoved live `-wal` or `-shm`.
+    #[test]
+    fn restore_old_hub_db_keeps_unmoved_live_wal_and_shm() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_db = dir.path().join("hub/hub-state.db");
+        let hub_wal = dir.path().join("hub/hub-state.db-wal");
+        let hub_shm = dir.path().join("hub/hub-state.db-shm");
+        let backup = dir.path().join("backup");
+        fs::create_dir_all(hub_db.parent().unwrap()).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+
+        // Partial set-aside: only the main db was moved aside; live -wal/-shm remain.
+        fs::write(backup.join("old-hub-state.db"), b"saved-main").unwrap();
+        fs::write(&hub_db, b"aborted-main").unwrap();
+        fs::write(&hub_wal, b"live-wal-uncheckpointed").unwrap();
+        fs::write(&hub_shm, b"live-shm-uncheckpointed").unwrap();
+
+        assert!(restore_old_hub_db(&hub_db, &backup).unwrap());
+        assert_eq!(fs::read(&hub_db).unwrap(), b"saved-main");
+        assert!(!backup.join("old-hub-state.db").exists());
+        assert_eq!(
+            fs::read(&hub_wal).unwrap(),
+            b"live-wal-uncheckpointed",
+            "live -wal without a backup must not be deleted"
+        );
+        assert_eq!(
+            fs::read(&hub_shm).unwrap(),
+            b"live-shm-uncheckpointed",
+            "live -shm without a backup must not be deleted"
+        );
+
+        // Full set-aside: all three suffixes are restored and overwrite live files.
+        fs::write(backup.join("old-hub-state.db"), b"saved-main-2").unwrap();
+        fs::write(backup.join("old-hub-state.db-wal"), b"saved-wal-2").unwrap();
+        fs::write(backup.join("old-hub-state.db-shm"), b"saved-shm-2").unwrap();
+        fs::write(&hub_db, b"aborted-main-2").unwrap();
+        fs::write(&hub_wal, b"aborted-wal-2").unwrap();
+        fs::write(&hub_shm, b"aborted-shm-2").unwrap();
+
+        assert!(restore_old_hub_db(&hub_db, &backup).unwrap());
+        assert_eq!(fs::read(&hub_db).unwrap(), b"saved-main-2");
+        assert_eq!(fs::read(&hub_wal).unwrap(), b"saved-wal-2");
+        assert_eq!(fs::read(&hub_shm).unwrap(), b"saved-shm-2");
+    }
+
+    /// #594: `install` keeps the worker-config lock held from `check_unchanged`
+    /// through writing `worker_cfg`, so a locked concurrent edit cannot slip in
+    /// between the compare and the write.
+    #[test]
+    fn install_holds_worker_config_lock_across_compare_and_write() {
+        let home = tempfile::tempdir().unwrap();
+        let pair = pair_in(home.path(), "127.0.0.1:47536", BOTH);
+        let cfg = load_config(&pair.worker_cfg).unwrap();
+        let old_hub_db = cfg.state_db.parent().unwrap().join("hub/hub-state.db");
+        fs::create_dir_all(old_hub_db.parent().unwrap()).unwrap();
+        open_lane(&Db::open(&old_hub_db).unwrap());
+
+        // Hold the hub-config lock so `install` pauses after `set_old_hub_db_aside`
+        // (strictly after `check_unchanged`) and before `write_like_if_unchanged`.
+        let hub_lock_path = pair.hub_cfg.with_file_name(".hub.toml.lock");
+        let hub_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&hub_lock_path)
+            .unwrap();
+        hub_lock.lock().unwrap();
+
+        let worker_lock_path = pair.worker_cfg.with_file_name(".config.toml.lock");
+        let pair_clone = pair.clone();
+        let handle = std::thread::spawn(move || {
+            let ops = RecOps::default();
+            install_with_ops(&pair_clone, &split_opts(), Path::new(BIN), &ops)
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while old_hub_db.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "install did not reach set_old_hub_db_aside"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let probe = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&worker_lock_path)
+            .unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "worker config lock must stay held between check_unchanged and worker write"
+        );
+        drop(probe);
+
+        drop(hub_lock);
+        handle.join().unwrap().unwrap();
     }
 }

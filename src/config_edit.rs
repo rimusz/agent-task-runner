@@ -145,7 +145,9 @@ pub enum ReplaceOutcome {
 }
 
 /// Check under [`locked`] that the config file at `path` still holds `was`,
-/// the text a plan was made from (#594).
+/// the text a plan was made from (#594). Callers guarding a subsequent
+/// mutation should hold [`locked`] across both this check and the mutation
+/// (it is re-entrant on one thread) so an edit cannot slip in between.
 pub fn check_unchanged(path: &Path, was: &str) -> Result<()> {
     locked(path, || {
         let now =
@@ -213,9 +215,32 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
             .unwrap_or("config.toml"),
         std::process::id()
     ));
-    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    let prev_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(ref perms) = prev_perms {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(perms.mode() & 0o777);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    let res = (|| -> Result<()> {
+        std::io::Write::write_all(&mut f, text.as_bytes())
+            .with_context(|| format!("write {}", tmp.display()))?;
+        drop(f);
+        if let Some(perms) = prev_perms {
+            std::fs::set_permissions(&tmp, perms)
+                .with_context(|| format!("chmod {}", tmp.display()))?;
+        }
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn normalize_key(key: &str) -> Result<String> {
@@ -567,6 +592,34 @@ model = "opus"
             ReplaceOutcome::Written
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), alt);
+    }
+
+    /// #594: `write_atomic` preserves the existing file's mode when replacing it
+    /// and leaves no temp file behind.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_previous_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "listen = \"127.0.0.1:0\"\n").unwrap();
+
+        for mode in [0o600, 0o640] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let next = format!("listen = \"127.0.0.1:0\"\n# mode {mode:o}\n");
+            write_atomic(&path, &next).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
+            let got = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(got, mode, "expected mode {mode:o}, got {got:o}");
+        }
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 
     #[test]

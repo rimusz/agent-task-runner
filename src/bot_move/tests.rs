@@ -730,3 +730,34 @@ fn move_bot_undo_leaves_source_alone_when_source_changed_during_the_wait() {
     );
     assert!(backups(&pair).iter().all(|d| !d.join(PENDING).exists()));
 }
+
+/// #594: `move_bot` holds both config locks across the initial compare, backup,
+/// and source write so a locked concurrent edit cannot slip in between and leave
+/// a stray backup behind.
+#[test]
+fn move_bot_holds_config_locks_across_compare_and_source_write() {
+    let (_h, pair) = host(TG_ON, TG_OFF);
+    let worker_lock = pair.worker_cfg.with_file_name(".config.toml.lock");
+    let hub_lock = pair.hub_cfg.with_file_name(".hub.toml.lock");
+    let mut saw_backup = false;
+    move_bot(&pair, Kind::Hub, fast(), &mut |line| {
+        if line.contains("saved both files") {
+            saw_backup = true;
+            for lock_path in [&worker_lock, &hub_lock] {
+                let f = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(lock_path)
+                    .unwrap();
+                assert!(
+                    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                    "expected {} to be held between compare and source write",
+                    lock_path.display()
+                );
+            }
+        }
+    })
+    .unwrap();
+    assert!(saw_backup, "expected backup progress line");
+}

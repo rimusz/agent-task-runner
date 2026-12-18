@@ -649,28 +649,43 @@ pub fn move_bot(
         .filter(|b| !locks.iter().any(|(l, _)| l == b))
         .collect();
 
-    // Compare under the config lock before any mutation (backup, marker,
-    // writes): an edit that landed since `plan` must survive (#594).
-    crate::config_edit::check_unchanged(from_path, &plan.from_raw)?;
-    crate::config_edit::check_unchanged(to_path, &plan.to_raw)?;
+    // Compare both configs under their locks (in path order to avoid deadlock)
+    // and keep the locks held through the backup and the first write so a
+    // locked concurrent edit cannot slip in between and leave a stray backup
+    // behind (#594). Released before waiting on the bot lock.
+    let (first_lock, second_lock) = if from_path <= to_path {
+        (from_path, to_path)
+    } else {
+        (to_path, from_path)
+    };
+    let dir = crate::config_edit::locked(first_lock, || {
+        crate::config_edit::locked(second_lock, || {
+            crate::config_edit::check_unchanged(from_path, &plan.from_raw)?;
+            crate::config_edit::check_unchanged(to_path, &plan.to_raw)?;
 
-    let dir = backup(pair)?;
-    say(&format!("{head}:"));
-    for n in &plan.notes {
-        say(&format!("  {n}"));
-    }
-    say(&format!("saved both files in {}", dir.display()));
-    // Before the first write: a run stopped from here on is finished by
-    // the next one.
-    mark_pending(&dir, to, &what, None)
-        .with_context(|| format!("write {}", dir.join(PENDING).display()))?;
-    if let Err(e) =
-        crate::config_edit::replace_if_unchanged(from_path, &plan.from_raw, &plan.from_text)
-    {
-        let _ = fs::remove_file(dir.join(PENDING));
-        return Err(e)
-            .with_context(|| format!("write {}; nothing was changed", from_path.display()));
-    }
+            let dir = backup(pair)?;
+            say(&format!("{head}:"));
+            for n in &plan.notes {
+                say(&format!("  {n}"));
+            }
+            say(&format!("saved both files in {}", dir.display()));
+            // Before the first write: a run stopped from here on is finished by
+            // the next one.
+            if let Err(e) = mark_pending(&dir, to, &what, None) {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(e).with_context(|| format!("write {}", dir.join(PENDING).display()));
+            }
+            if let Err(e) =
+                crate::config_edit::replace_if_unchanged(from_path, &plan.from_raw, &plan.from_text)
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(e).with_context(|| {
+                    format!("write {}; nothing was changed", from_path.display())
+                });
+            }
+            Ok(dir)
+        })
+    })?;
     // With the time of that write, so a hand edit later makes it stale.
     if let Err(e) = mark_pending(&dir, to, &what, Some(from_path)) {
         say(&format!(
