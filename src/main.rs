@@ -14,7 +14,8 @@ use std::process::ExitCode;
 #[command(
     name = "atr",
     version = atr::VERSION,
-    about = "Agent task runner for official CLI subscriptions"
+    about = "Agent task runner for official CLI subscriptions",
+    after_help = COMMAND_AREAS
 )]
 struct Cli {
     #[arg(long, global = true, env = "ATR_CONFIG")]
@@ -2514,6 +2515,13 @@ fn read_stdin_body() -> Result<String> {
     Ok(s)
 }
 
+const COMMAND_AREAS: &str = "\
+Commands by area:
+  Setup: init, doctor, config, providers, driver, skills, service, logs, upgrade, rollback, reset, gc, selfheal
+  Run: add, submit, ask, tui, message, serve, mcp, status, tasks, usage, slots, cancel, retry, repair, pause, resume, ui
+  Machines: repos, worker, hub
+  GitHub and chat: github, telegram, slack, shadow, lessons, compare, triage";
+
 const INIT_EXAMPLES: &str = "\
 Examples:
   atr init
@@ -2780,6 +2788,29 @@ mod tests {
             msg.contains("atr tasks rm") && msg.contains("--yes"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn root_help_lists_commands_by_area() {
+        let help = Cli::try_parse_from(["atr", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("Commands by area:"), "{help}");
+        assert!(
+            help.contains("Setup:") && help.contains("selfheal"),
+            "{help}"
+        );
+        assert!(help.contains("Run:") && help.contains("submit"), "{help}");
+        assert!(
+            help.contains("Machines:") && help.contains("worker"),
+            "{help}"
+        );
+        assert!(
+            help.contains("GitHub and chat:") && help.contains("triage"),
+            "{help}"
+        );
+        // The normal command list stays, so existing names are still in --help.
+        assert!(help.contains("init"), "{help}");
     }
 
     #[test]
