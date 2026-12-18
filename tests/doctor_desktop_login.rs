@@ -133,7 +133,11 @@ impl Mac {
         self.defaults(answer);
         let (_, out) = self.atr(&["doctor"]);
         let lines: Vec<&str> = out.lines().collect();
-        let at = lines.iter().position(|l| l.contains("desktop login"));
+        // The summary repeats the name. The report line is unindented, and
+        // its next line is the `fix:` hint.
+        let at = lines
+            .iter()
+            .position(|l| !l.starts_with(' ') && l.contains("desktop login"));
         let line = at.map(|i| {
             let (status, rest) = lines[i].split_once("desktop login").unwrap();
             (status.trim().to_string(), rest.trim().to_string())
@@ -143,7 +147,7 @@ impl Mac {
             .and_then(|l| l.trim_start().strip_prefix("fix: "))
             .map(str::to_string);
         assert!(
-            out.lines().filter(|l| l.contains("desktop login")).count() <= 1,
+            out.lines().filter(|l| l.contains("desktop login")).count() <= 2,
             "{out}"
         );
         (line, fix, out)

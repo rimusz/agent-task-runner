@@ -2312,34 +2312,7 @@ fn worker_rows(
             ))
         })
         .collect();
-    // #362: a proof lane that ended green without `VERDICT: PASS` did not
-    // pass. Only a row with a `verdict` field (a proof lane on a worker that
-    // reads verdicts) is judged.
-    let proof_miss: HashMap<&str, String> = st
-        .get("tasks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|t| {
-            let verdict = t.get("verdict")?;
-            let key = t.get("key")?.as_str()?;
-            use crate::lane_verdict::Verdict;
-            let word = verdict.as_str().unwrap_or("").trim();
-            let parsed = Verdict::from_word(word);
-            if parsed == Some(Verdict::Pass) {
-                return None;
-            }
-            let line = clip(s(t, "verdict_line"), 160);
-            let reason = match (parsed, line.is_empty()) {
-                _ if word.is_empty() => "not proven: its last message has no verdict".to_string(),
-                (Some(Verdict::Fail), true) => "proof failed".to_string(),
-                (Some(Verdict::Fail), false) => format!("proof failed: {line}"),
-                (_, true) => format!("not proven: {}", word.to_lowercase()),
-                (_, false) => format!("not proven: {line}"),
-            };
-            Some((key, reason))
-        })
-        .collect();
+    let proof_miss = proof_misses(st);
     let name_of = |key: &str| {
         issue_names
             .get(key)
@@ -2561,6 +2534,16 @@ fn worker_rows(
                     ("Last change", at.map(|a| when.stamp(a)).unwrap_or_default()),
                 ]),
             });
+            // The Time column sorts on seconds, not on its text: a running
+            // row counts from its start, the others from their last change.
+            row["since_s"] = if matches!(bucket, Bucket::Running) {
+                t.get("elapsed_s")
+                    .and_then(Value::as_i64)
+                    .filter(|&s| s >= 0)
+                    .into()
+            } else {
+                row["age_s"].clone()
+            };
             if finished {
                 row["elapsed_s"] = json!(elapsed_s);
                 row["tokens"] = json!(tokens);
@@ -2593,6 +2576,36 @@ fn worker_rows(
             group.push(row);
         }
     }
+}
+
+/// #362: a proof lane that ended green without `VERDICT: PASS` did not
+/// pass. Only a row with a `verdict` field (a proof lane on a worker that
+/// reads verdicts) is judged.
+fn proof_misses(st: &Value) -> HashMap<&str, String> {
+    st.get("tasks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let verdict = t.get("verdict")?;
+            let key = t.get("key")?.as_str()?;
+            use crate::lane_verdict::Verdict;
+            let word = verdict.as_str().unwrap_or("").trim();
+            let parsed = Verdict::from_word(word);
+            if parsed == Some(Verdict::Pass) {
+                return None;
+            }
+            let line = clip(s(t, "verdict_line"), 160);
+            let reason = match (parsed, line.is_empty()) {
+                _ if word.is_empty() => "not proven: its last message has no verdict".to_string(),
+                (Some(Verdict::Fail), true) => "proof failed".to_string(),
+                (Some(Verdict::Fail), false) => format!("proof failed: {line}"),
+                (_, true) => format!("not proven: {}", word.to_lowercase()),
+                (_, false) => format!("not proven: {line}"),
+            };
+            Some((key, reason))
+        })
+        .collect()
 }
 
 /// The hub's last move for the lane a worker task belongs to, if recent.
