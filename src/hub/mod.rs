@@ -2437,7 +2437,7 @@ impl Hub<'_> {
                 tracing::warn!(task = %lane.task_key, "hub: drained run not stopped; it may keep running there");
             }
         } else {
-            crate::hub_report::queue_worker_cancels(
+            let _ = crate::hub_report::queue_worker_cancels(
                 self.db,
                 &w.name,
                 std::slice::from_ref(&lane.task_key),

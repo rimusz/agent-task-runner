@@ -796,7 +796,7 @@ pub(crate) fn classify_send(r: std::result::Result<ureq::Response, ureq::Error>)
     match r {
         Ok(_) => SendOutcome::Sent,
         Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
+            let body = crate::util::read_text(resp);
             classify_status(code, &body)
         }
         Err(ureq::Error::Transport(t)) => classify_transport(t.kind(), t.to_string()),
