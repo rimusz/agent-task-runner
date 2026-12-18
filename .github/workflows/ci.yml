@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Decide what changed. Docs-only changes skip the Rust jobs. A job skipped
   # by `if:` reports "skipped", which counts as passing for required checks
@@ -68,6 +75,9 @@ jobs:
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: readme
       - name: readme test
         run: cargo test --test readme
       - name: Job timing
@@ -139,6 +149,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -177,6 +190,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: unit and doc tests
@@ -211,6 +227,9 @@ jobs:
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-integration
       - name: integration tests
         run: cargo test --test '*' -- --test-threads=4
       - name: tests left the checkout clean
@@ -265,6 +284,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: coverage
         run: |
@@ -303,9 +325,14 @@ jobs:
         run: |
           set -euo pipefail
           ver=8.24.3
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" \
-            | tar -xz -C /tmp gitleaks
-          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          sha256=9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -sSfL -o "${tmp}/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz"
+          echo "${sha256}  ${tmp}/gitleaks.tar.gz" | sha256sum -c -
+          tar -xz -C "$tmp" -f "${tmp}/gitleaks.tar.gz" gitleaks
+          sudo install -m 0755 "${tmp}/gitleaks" /usr/local/bin/gitleaks
           gitleaks version
       - name: Scan
         run: gitleaks detect --source . --verbose --redact --config .gitleaks.toml
@@ -330,6 +357,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-cross
       - name: extra linux targets
         run: |
           set -euo pipefail
