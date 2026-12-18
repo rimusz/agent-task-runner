@@ -2478,6 +2478,12 @@ on a network that already encrypts and authenticates traffic between hosts
 redirects, and warns (in its log at start and in `atr doctor`, `hub worker
 <name> transport`) about a `status_url` that is plain http to another host.
 
+`command_token_file` is one key shared by the hub and every worker: any host
+that holds it can drain workers on the hub, send reports under any worker's
+name, and on every worker run task commands, listings and provider switches,
+and queue same-branch tasks. Treat every holder as fully trusted
+([hub-and-workers.md](hub-and-workers.md#trust-model-one-shared-key)).
+
 Compute-aware placement (all optional; see [HUB.md](HUB.md#compute-aware-placement)):
 
 ```toml

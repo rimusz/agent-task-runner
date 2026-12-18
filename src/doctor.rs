@@ -1107,41 +1107,7 @@ pub async fn run_with_listen(
         }
     }
 
-    // #555: plain http to a hub on another host.
-    if let Some((detail, hint)) = crate::hub_report::transport_finding(cfg) {
-        push(
-            &mut checks,
-            "hub report transport",
-            Status::Warn,
-            detail,
-            Some(hint),
-        );
-    }
-    // Worker -> hub reports (#211): this worker's last delivery, and on a
-    // hub each worker's last heartbeat. Both read from the state db.
-    // Nothing is opened (or created) unless this host is a hub or reports to one.
-    if (cfg.hub.enabled || !cfg.hub_report.hub_url.is_empty()) && cfg.state_db.exists() {
-        if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
-            for (name, ok, detail, hint) in
-                crate::hub_report::doctor_findings(cfg, &db, jiff::Timestamp::now())
-            {
-                let status = if ok { Status::Ok } else { Status::Warn };
-                push(&mut checks, &name, status, detail, hint);
-            }
-        }
-    }
-    // #418: `[upgrade] follow_hub` on this worker, also when no hub is set
-    // (the line then says following cannot work here).
-    if cfg.upgrade.follow_hub && cfg.state_db.exists() {
-        if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
-            if let Some((ok, detail, hint)) =
-                crate::follow_hub::doctor_line(cfg, &db, jiff::Timestamp::now())
-            {
-                let status = if ok { Status::Ok } else { Status::Warn };
-                push(&mut checks, "follow hub", status, detail, hint);
-            }
-        }
-    }
+    push_hub_report_checks(&mut checks, cfg);
 
     if !cfg.system_prompt_file.exists() {
         push(
@@ -1889,6 +1855,46 @@ fn token_api_verdict(
         }
     }
     (status, detail, hint)
+}
+
+/// The worker -> hub checks: the transport (#555), the last report and
+/// heartbeats (#211) and `[upgrade] follow_hub` (#418).
+fn push_hub_report_checks(checks: &mut Vec<Check>, cfg: &Config) {
+    // #555: plain http to a hub on another host.
+    if let Some((detail, hint)) = crate::hub_report::transport_finding(cfg) {
+        push(
+            checks,
+            "hub report transport",
+            Status::Warn,
+            detail,
+            Some(hint),
+        );
+    }
+    // Worker -> hub reports (#211): this worker's last delivery, and on a
+    // hub each worker's last heartbeat. Both read from the state db.
+    // Nothing is opened (or created) unless this host is a hub or reports to one.
+    if (cfg.hub.enabled || !cfg.hub_report.hub_url.is_empty()) && cfg.state_db.exists() {
+        if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
+            for (name, ok, detail, hint) in
+                crate::hub_report::doctor_findings(cfg, &db, jiff::Timestamp::now())
+            {
+                let status = if ok { Status::Ok } else { Status::Warn };
+                push(checks, &name, status, detail, hint);
+            }
+        }
+    }
+    // #418: `[upgrade] follow_hub` on this worker, also when no hub is set
+    // (the line then says following cannot work here).
+    if cfg.upgrade.follow_hub && cfg.state_db.exists() {
+        if let Ok(db) = crate::db::Db::open(&cfg.state_db) {
+            if let Some((ok, detail, hint)) =
+                crate::follow_hub::doctor_line(cfg, &db, jiff::Timestamp::now())
+            {
+                let status = if ok { Status::Ok } else { Status::Warn };
+                push(checks, "follow hub", status, detail, hint);
+            }
+        }
+    }
 }
 
 fn push_github_auth_checks(
