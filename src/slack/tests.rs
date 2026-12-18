@@ -2581,7 +2581,45 @@ mention_channels = ["C_ALLOWED"]
     assert_eq!(outs[0].ephemeral_user.as_deref(), Some("U_OWNER"));
     assert!(outs[0].text.contains("DM"), "{}", outs[0].text);
 
-    // 6. Strangers on wrong surfaces stay completely silent.
+    // 6. Disabled optional command groups (/memory, /remind) stay silent in channels.
+    for cmd in ["/memory", "/remind 10m ping"] {
+        let disabled_cmd = json!({
+            "envelope_id": "e3b",
+            "type": "events_api",
+            "payload": {"event": {
+                "type": "message",
+                "channel_type": "channel",
+                "channel": "C_ALLOWED",
+                "user": "U_OWNER",
+                "text": cmd
+            }}
+        });
+        assert!(
+            handle_envelope(&shared, &disabled_cmd).is_empty(),
+            "disabled optional command {cmd} must not trigger a hint"
+        );
+    }
+    shared.config.write().unwrap().telegram.automations.enabled = true;
+    let enabled_remind = json!({
+        "envelope_id": "e3c",
+        "type": "events_api",
+        "payload": {"event": {
+            "type": "message",
+            "channel_type": "channel",
+            "channel": "C_ALLOWED",
+            "user": "U_OWNER",
+            "text": "/remind 10m ping"
+        }}
+    });
+    let outs = handle_envelope(&shared, &enabled_remind);
+    assert_eq!(
+        outs.len(),
+        1,
+        "enabled optional command should hint: {outs:?}"
+    );
+    assert_eq!(outs[0].ephemeral_user.as_deref(), Some("U_OWNER"));
+
+    // 7. Strangers on wrong surfaces stay completely silent.
     let stranger_slash = json!({
         "envelope_id": "e4",
         "type": "slash_commands",

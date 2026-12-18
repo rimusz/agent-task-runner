@@ -218,7 +218,7 @@ fn dispatch_callback(
                 ..plain_outgoing(chat, &why)
             }];
         }
-        return crate::hub_chat::forward_callback(shared, chat, data, message_id);
+        return crate::hub_chat::forward_callback(shared, chat, data, message_id, original_text);
     }
     if ["st:", "ts:", "ti:", "us:", "ho:", "hp:"]
         .iter()
@@ -458,9 +458,13 @@ pub(crate) fn run_forwarded(
                     req.chat,
                     &strip_bot_mention(&req.text),
                 )],
-                Kind::Callback => {
-                    dispatch_callback(shared, req.chat, &req.text, req.message_id, None)
-                }
+                Kind::Callback => dispatch_callback(
+                    shared,
+                    req.chat,
+                    &req.text,
+                    req.message_id,
+                    req.message_text.as_deref(),
+                ),
                 Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
                 // #525: `hub_chat::receive` answers a move itself.
                 Kind::Move => Vec::new(),

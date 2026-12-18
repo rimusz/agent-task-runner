@@ -2031,6 +2031,9 @@ mod send_retry {
             assert!(map.contains_key(&fresh_id));
         }
         assert!(take_pending(fresh_id, 999).is_none());
+        // A wrong chat guessing the id must not burn the owner's confirmation.
+        assert!(take_pending(fresh_id, 77).is_some());
+        assert!(take_pending(fresh_id, 77).is_none());
         // Re-insert for matching chat and verify take removes it cleanly.
         let fresh_id2 = insert_pending(77, Action::Resume);
         assert!(take_pending(fresh_id2, 77).is_some());
@@ -5482,4 +5485,161 @@ fn unknown_command_suggests_closest_and_chat_model_alias_works() {
     let m2 = handle_update(&shared, &tg_msg("/chat_model")).unwrap();
     assert_eq!(m1[0].text, m2[0].text);
     assert!(m1[0].text.contains("/task_model"), "{}", m1[0].text);
+}
+
+#[test]
+fn forwarded_hub_command_apply_failure_settles_as_failed_not_confirmed() {
+    use std::io::{Read, Write};
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let hub = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+command_token_file = "{root}/hub-command.token"
+[[worker]]
+name = "m1"
+label = "atr:m1"
+status_url = "http://127.0.0.1:9/status"
+"#,
+    );
+    let hub_root = hub.config.read().unwrap().worktree_root.clone();
+    std::fs::write(
+        hub_root.join("hub-command.token"),
+        "shared-key-0123456789abcdef\n",
+    )
+    .unwrap();
+    hub.role.set(crate::app::Role::Hub).unwrap();
+
+    // Serve real `hub_command::receive` over loopback.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_url = format!("http://{}", listener.local_addr().unwrap());
+    let hub_srv = std::sync::Arc::clone(&hub);
+    let srv = std::thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = c.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                if raw.len() >= he + content_len {
+                    break;
+                }
+            }
+        }
+        let he = header_end.unwrap_or(raw.len());
+        let hdr = String::from_utf8_lossy(&raw[..he]).to_string();
+        let auth = hdr.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("authorization")
+                .then(|| v.trim().to_string())
+        });
+        let reply = crate::hub_command::receive(&hub_srv, auth.as_deref(), &raw[he..]);
+        let body = reply.body.to_string();
+        let _ = write!(
+            c,
+            "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            reply.code,
+            body.len()
+        );
+    });
+
+    let worker = harness_shared_with(&format!(
+        r#"
+[telegram.assistant]
+enabled = true
+provider = "claude"
+[hub_report]
+hub_url = "{hub_url}"
+worker = "m1"
+command_token_file = "{{root}}/hub-command.token"
+"#
+    ));
+    let w_root = worker.config.read().unwrap().worktree_root.clone();
+    std::fs::write(
+        w_root.join("hub-command.token"),
+        "shared-key-0123456789abcdef\n",
+    )
+    .unwrap();
+    worker.role.set(crate::app::Role::Worker).unwrap();
+
+    // Unknown worker fails on the hub inside receive -> HTTP 200 {"ok": false, "text": "failed: ..."}.
+    let outs = assistant_answer(&worker, "tg42", "ATR: /drain unknown-host");
+    let card = outs
+        .iter()
+        .find(|o| o.text.contains("Drain unknown-host?"))
+        .unwrap_or_else(|| panic!("expected Confirm card: {outs:?}"));
+    let yes = callbacks_of(card)
+        .into_iter()
+        .find(|c| c.starts_with("y:"))
+        .unwrap();
+    let settled = tap(&worker, &yes);
+    srv.join().unwrap();
+
+    assert!(
+        settled.text.contains("✖️ Failed"),
+        "forwarded apply failure must settle as Failed: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("✅ Confirmed"),
+        "forwarded apply failure must never show Confirmed check: {}",
+        settled.text
+    );
+    assert!(
+        settled.text.contains("Drain unknown-host?"),
+        "settled card must keep original context: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("the hub refused it") && !settled.text.contains("Nothing changed"),
+        "must preserve the hub's own sentence: {}",
+        settled.text
+    );
+    assert_eq!(settled.callback_toast.as_deref(), Some("Failed"));
+}
+
+#[test]
+fn forwarded_callback_keeps_message_text_context_after_restart() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let worker = harness_shared();
+    let req = crate::hub_chat::Request {
+        kind: crate::hub_chat::Kind::Callback,
+        chat: 42,
+        text: "y:999998".into(),
+        key: String::new(),
+        message_id: Some(77),
+        message_text: Some("Pause intake?\n\nExpires in 10 min.".into()),
+        slack: None,
+        thread: None,
+        id: String::new(),
+    };
+    let (outs, _) = run_forwarded(&worker, &req).unwrap();
+    assert_eq!(outs.len(), 1);
+    assert!(
+        outs[0].text.contains("Pause intake?")
+            && outs[0].text.contains("✖️ Expired")
+            && !outs[0].text.contains("Expires in"),
+        "{}",
+        outs[0].text
+    );
 }

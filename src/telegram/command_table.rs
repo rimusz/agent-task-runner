@@ -339,7 +339,7 @@ impl Shown {
         }
     }
 
-    fn has(self, g: Group) -> bool {
+    pub fn has(self, g: Group) -> bool {
         match g {
             Agent => self.agent,
             Items => self.items,

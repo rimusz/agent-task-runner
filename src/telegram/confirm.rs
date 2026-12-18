@@ -87,14 +87,16 @@ pub(super) fn take_pending_status(id: u64, chat_id: i64) -> TakePending {
     let now = Instant::now();
     let mut map = pending().lock().unwrap_or_else(|e| e.into_inner());
     sweep_expired_pending(&mut map, now);
+    // Check chat ownership before removing so another chat guessing an id
+    // cannot burn the owner's pending confirmation.
+    if map.get(&id).is_some_and(|p| p.chat_id != chat_id) {
+        return TakePending::Expired(None);
+    }
     if let Some(p) = map.remove(&id) {
-        if p.chat_id == chat_id && p.expires >= now {
+        if p.expires >= now {
             return TakePending::Valid(p);
         }
-        if p.chat_id == chat_id {
-            return TakePending::Expired(Some(p.prompt));
-        }
-        return TakePending::Expired(None);
+        return TakePending::Expired(Some(p.prompt));
     }
     drop(map);
     TakePending::Expired(take_expired_prompt(id, chat_id))
@@ -1083,7 +1085,7 @@ pub(super) fn apply_edit(
     match f() {
         Ok(msg) => {
             if let Err(e) = shared.reload() {
-                Ok(format!("{msg} (reload: {e:#})"))
+                Err(format!("{msg} (reload: {e:#})"))
             } else {
                 Ok(msg)
             }

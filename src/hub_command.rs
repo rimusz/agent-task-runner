@@ -143,8 +143,10 @@ pub fn send(
     match resp {
         Ok(r) if r.status() == 200 => {
             let body: Value = r.into_json().unwrap_or(Value::Null);
+            let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(true);
             match body.get("text").and_then(Value::as_str) {
-                Some(t) => Ok(t.to_string()),
+                Some(t) if ok => Ok(t.to_string()),
+                Some(t) => Err(t.to_string()),
                 None if req.command.read_only() => {
                     Err("the hub answered without a result".into())
                 }
@@ -310,9 +312,9 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         Ok(r) => r,
         Err(e) => return err(400, &format!("bad request: {e}")),
     };
-    let text = match req.command {
-        Command::Hosts => crate::tgagent::hosts_html(shared),
-        Command::Cycles => cycles_text(shared),
+    let result = match req.command {
+        Command::Hosts => Ok(crate::tgagent::hosts_html(shared)),
+        Command::Cycles => Ok(cycles_text(shared)),
         Command::Reassign | Command::Reset => {
             let Some(repo) = repo_slug(&req.repo) else {
                 return err(400, "bad repo (owner/repo)");
@@ -328,9 +330,9 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                 "hub command from a chat bot"
             );
             if reassign {
-                reassign_text(shared, repo, req.issue)
+                reassign_result(shared, repo, req.issue)
             } else {
-                reset_text(shared, repo, req.issue, "chat /hub reset")
+                reset_result(shared, repo, req.issue, "chat /hub reset")
             }
         }
         Command::Drain | Command::Undrain => {
@@ -345,12 +347,16 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                 cancel = req.cancel,
                 "hub command from a chat bot"
             );
-            apply_drain(shared, name, drain, drain && req.cancel)
+            apply_drain_result(shared, name, drain, drain && req.cancel)
         }
+    };
+    let (ok, text) = match result {
+        Ok(t) => (true, t),
+        Err(e) => (false, e),
     };
     Reply {
         code: 200,
-        body: json!({"ok": true, "text": text}),
+        body: json!({"ok": ok, "text": text}),
     }
 }
 
@@ -517,15 +523,19 @@ pub fn apply_drain_result(
         Ok(m) => m,
         Err(e) => return Err(format!("failed: {e:#}")),
     };
+    let mut failed = false;
     let msg = match shared.reload() {
         Ok(_) => msg,
-        Err(e) => format!("{msg}(reload: {e:#})"),
+        Err(e) => {
+            failed = true;
+            format!("{msg}(reload: {e:#})")
+        }
     };
     let wname = {
         let cfg = shared.config.read().unwrap();
         match crate::hub_config::find_worker(&cfg.workers, name) {
             Ok(w) => w.name.clone(),
-            Err(_) => return Ok(msg),
+            Err(_) => return if failed { Err(msg) } else { Ok(msg) },
         }
     };
     let mine: Vec<crate::db::HubLane> = shared
@@ -561,11 +571,11 @@ pub fn apply_drain_result(
         out.push_str(&crate::worker_cmd::undrain_cleanup(
             &cfg, &shared.db, &wname,
         ));
-        return Ok(out);
+        return if failed { Err(out) } else { Ok(out) };
     }
     if !cancel {
         out.push_str("those finish unless you pass --cancel\n");
-        return Ok(out);
+        return if failed { Err(out) } else { Ok(out) };
     }
     let keys: Vec<String> = mine
         .iter()
@@ -583,11 +593,13 @@ pub fn apply_drain_result(
     // Mark first: the next outcome pass then moves each lane, started or
     // not, whatever its retry budget, when the cancelled run shows up.
     if let Err(e) = shared.db.hub_mark_reassign_worker(&wname) {
+        failed = true;
         out.push_str(&format!("reassign: {e:#}\n"));
     }
     if local {
         for k in &keys {
             if !crate::hub_report::cancel_for_hub(shared, k) {
+                failed = true;
                 out.push_str(&format!("cancel {k}: failed (see the log)\n"));
             }
         }
@@ -598,7 +610,11 @@ pub fn apply_drain_result(
     out.push_str(
         "cancel requested. The hub moves a lane when another worker may take that repo.\n",
     );
-    Ok(out)
+    if failed {
+        Err(out)
+    } else {
+        Ok(out)
+    }
 }
 
 pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {

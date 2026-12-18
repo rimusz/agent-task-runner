@@ -514,9 +514,21 @@ fn strip_mentions(text: &str) -> String {
 /// Short ephemeral hint for an allow-listed user who invoked atr on a surface
 /// that `parse_inbound` refuses (e.g. `/atr` in a channel, `@mention` in an
 /// unconfigured channel or group DM, top-level channel button, or `/command`
-/// typed directly in a non-DM). Strangers, bots, subtypes and ordinary channel
-/// chat always stay silent.
+/// typed directly in a non-DM). Strangers, bots, subtypes, disabled command
+/// groups, and ordinary channel chat always stay silent.
 pub fn wrong_surface_hint(cfg: &SlackConfig, envelope: &Value) -> Option<SlackOutgoing> {
+    wrong_surface_hint_with_shown(
+        cfg,
+        crate::telegram::command_table::Shown::default(),
+        envelope,
+    )
+}
+
+pub fn wrong_surface_hint_with_shown(
+    cfg: &SlackConfig,
+    shown: crate::telegram::command_table::Shown,
+    envelope: &Value,
+) -> Option<SlackOutgoing> {
     let kind = envelope.get("type").and_then(|v| v.as_str())?;
     let payload = envelope.get("payload")?;
     let ephemeral = |channel: &str, user: &str, thread_ts: Option<String>, text: String| {
@@ -644,7 +656,8 @@ pub fn wrong_surface_hint(cfg: &SlackConfig, envelope: &Value) -> Option<SlackOu
                     let first = trimmed.split_whitespace().next().unwrap_or("");
                     let is_atr_slash = first.starts_with('/')
                         && (first.eq_ignore_ascii_case("/atr")
-                            || crate::telegram::command_table::lookup(first).is_some());
+                            || crate::telegram::command_table::lookup(first)
+                                .is_some_and(|c| shown.has(c.group)));
                     if !is_atr_slash {
                         return None;
                     }
@@ -667,9 +680,17 @@ pub fn wrong_surface_hint(cfg: &SlackConfig, envelope: &Value) -> Option<SlackOu
 /// Process one Socket Mode envelope through the shared Telegram/tgagent core.
 /// Public for unit tests.
 pub fn handle_envelope(shared: &Shared, envelope: &Value) -> Vec<SlackOutgoing> {
-    let cfg = shared.config.read().unwrap().slack.clone();
+    let (cfg, shown) = {
+        let full = shared.config.read().unwrap();
+        (
+            full.slack.clone(),
+            crate::telegram::command_table::Shown::of(&full.telegram),
+        )
+    };
     let Some(inbound) = parse_inbound(&cfg, envelope) else {
-        return wrong_surface_hint(&cfg, envelope).into_iter().collect();
+        return wrong_surface_hint_with_shown(&cfg, shown, envelope)
+            .into_iter()
+            .collect();
     };
     let secrets = secrets_for(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
