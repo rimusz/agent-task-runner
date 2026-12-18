@@ -1218,7 +1218,12 @@ impl Reporter {
                 self.hub_version = hub_version_of(reply);
                 if self.untrusted {
                     // #555: a plain-HTTP answer from another host may have
-                    // been changed on the way. Nothing in it is acted on.
+                    // been changed on the way. Nothing in it that commands
+                    // this worker (cancel, drain, upgrade) is acted on. Its
+                    // delivery acks above still are: kept unacked, held
+                    // cards would ride every report and block new ones.
+                    // Someone on the path can fake those acks, as they can
+                    // drop the reports; only https protects delivery.
                     self.ignore_untrusted(reply);
                 } else {
                     self.drain = reply.get("drain").and_then(Value::as_bool);

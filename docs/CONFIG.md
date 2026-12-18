@@ -2462,7 +2462,9 @@ the hub answers, since anyone on the path could change it: it ignores the
 hub's `cancel` list (a chat `/drain <worker> --cancel` cancels nothing there),
 its `drain` word (the worker's page does not say draining) and the upgrade
 slot and hold, so `[upgrade] follow_hub` stays off. The key is never sent over
-it either. It logs one warning, and `atr doctor` warns with `hub report
+it either. Delivery is not protected: the worker still takes the hub's
+"stored" answer for its held cards and chat replies, so someone on the path
+can drop or fake those; only `https://` protects them. It logs one warning, and `atr doctor` warns with `hub report
 transport`. `trust_plain_http = true` acts on the answers again; set it only
 on a network that already encrypts and authenticates traffic between hosts
 (a VPN or tailnet). The hub reads a worker's `/status` without following
