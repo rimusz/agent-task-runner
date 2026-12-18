@@ -132,25 +132,27 @@ pub fn add(config_path: &Path, github: &str, opts: AddOpts<'_>) -> Result<String
         }
     }
 
-    let mut doc = read_doc(config_path)?;
-    let arr = repo_array(&mut doc)?;
-    for t in arr.iter() {
-        if t.get("name").and_then(|v| v.as_str()) == Some(name.as_str()) {
-            bail!("repo {name} already exists");
+    crate::config_edit::locked(config_path, || {
+        let mut doc = read_doc(config_path)?;
+        let arr = repo_array(&mut doc)?;
+        for t in arr.iter() {
+            if t.get("name").and_then(|v| v.as_str()) == Some(name.as_str()) {
+                bail!("repo {name} already exists");
+            }
+            if t.get("github").and_then(|v| v.as_str()) == Some(slug.as_str()) {
+                bail!("repo {slug} already exists");
+            }
         }
-        if t.get("github").and_then(|v| v.as_str()) == Some(slug.as_str()) {
-            bail!("repo {slug} already exists");
-        }
-    }
-    let mut table = Table::new();
-    table["name"] = value_str(&name);
-    table["path"] = value_str(&dest_raw);
-    table["github"] = value_str(&slug);
-    table["label"] = value_str(label);
-    table["enabled"] = Item::Value(Value::from(true));
-    crate::config_edit::backup_config(config_path)?;
-    arr.push(table);
-    write_doc(config_path, &doc)?;
+        let mut table = Table::new();
+        table["name"] = value_str(&name);
+        table["path"] = value_str(&dest_raw);
+        table["github"] = value_str(&slug);
+        table["label"] = value_str(label);
+        table["enabled"] = Item::Value(Value::from(true));
+        crate::config_edit::backup_config(config_path)?;
+        arr.push(table);
+        write_doc(config_path, &doc)
+    })?;
     sighup_ok(config_path);
     notes.push_str(&format!(
         "added repo {name} ({slug}) at {}\n",
@@ -173,6 +175,10 @@ pub fn set_enabled(config_path: &Path, name: &str, enabled: bool) -> Result<Stri
 }
 
 pub fn remove(config_path: &Path, name: &str) -> Result<String> {
+    crate::config_edit::locked(config_path, || remove_unlocked(config_path, name))
+}
+
+fn remove_unlocked(config_path: &Path, name: &str) -> Result<String> {
     ensure_explicit(config_path, name)?;
     crate::config_edit::backup_config(config_path)?;
     let mut doc = read_doc(config_path)?;

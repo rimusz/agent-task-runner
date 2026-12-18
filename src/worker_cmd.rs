@@ -204,6 +204,10 @@ pub fn add(
 }
 
 pub fn remove(config_path: &Path, name: &str) -> Result<String> {
+    crate::config_edit::locked(config_path, || remove_unlocked(config_path, name))
+}
+
+fn remove_unlocked(config_path: &Path, name: &str) -> Result<String> {
     let mut doc = read_doc(config_path)?;
     let arr = doc
         .get_mut("worker")
@@ -236,6 +240,10 @@ pub fn remove(config_path: &Path, name: &str) -> Result<String> {
 /// does not clear it; only undrain does. `drain` stays in step so a config
 /// that only reads `drain` still sees the worker as drained.
 pub fn set_drain(config_path: &Path, name: &str, drain: bool) -> Result<String> {
+    crate::config_edit::locked(config_path, || set_drain_unlocked(config_path, name, drain))
+}
+
+fn set_drain_unlocked(config_path: &Path, name: &str, drain: bool) -> Result<String> {
     let cfg = crate::config::load_config(config_path)?;
     let worker = crate::hub_config::find_worker(&cfg.workers, name)?;
     let canonical = worker.name.clone();

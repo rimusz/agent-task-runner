@@ -72,6 +72,10 @@ pub fn preview_set(path: &Path, key: &str, value: &str) -> Result<Change> {
 }
 
 pub fn apply_set(path: &Path, key: &str, value: &str) -> Result<Change> {
+    locked(path, || apply_set_unlocked(path, key, value))
+}
+
+fn apply_set_unlocked(path: &Path, key: &str, value: &str) -> Result<Change> {
     let change = preview_set(path, key, value)?;
     backup_config(path)?;
     let mut doc = read_doc(path)?;
@@ -84,10 +88,53 @@ pub fn apply_set(path: &Path, key: &str, value: &str) -> Result<Change> {
     Ok(change)
 }
 
+/// Run one read-modify-write of the config file at `path` with an exclusive
+/// lock on `.<file name>.lock` beside it (#555): two edits at once (a chat
+/// `/drain` on the hub, `atr config set` in a shell, a second chat command)
+/// each read the file the other wrote, and none is lost. Another process
+/// waits too. Re-entrant on one thread: an edit that calls another edit of
+/// the same file does not wait for itself.
+pub fn locked<R>(path: &Path, f: impl FnOnce() -> Result<R>) -> Result<R> {
+    thread_local! {
+        static HELD: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
+    }
+    let lock_path = lock_path(path);
+    if HELD.with(|h| h.borrow().contains(&lock_path)) {
+        return f();
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+    HELD.with(|h| h.borrow_mut().insert(lock_path.clone()));
+    let out = f();
+    HELD.with(|h| h.borrow_mut().remove(&lock_path));
+    let _ = file.unlock();
+    out
+}
+
+/// `.<file name>.lock` beside the config file.
+fn lock_path(path: &Path) -> PathBuf {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    dir.join(format!(".{name}.lock"))
+}
+
 pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    // Per process and call (#555): two threads never share a temp file.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{seq}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.toml"),
@@ -372,6 +419,36 @@ model = "opus"
         .unwrap();
         std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
         (dir, path)
+    }
+
+    /// #555: edits from many threads at once each read what the others
+    /// wrote: none is lost. A nested edit of the same file does not wait
+    /// for itself.
+    #[test]
+    fn concurrent_edits_are_serialized_and_none_is_lost() {
+        let (_dir, path) = seed();
+        let edits = [
+            ("github.label", "for:atr"),
+            ("provider.claude.model", "sonnet"),
+            ("telegram.allowed_chat_ids", "[42, 99]"),
+            ("listen", "127.0.0.1:1"),
+        ];
+        let threads: Vec<_> = edits
+            .iter()
+            .map(|(k, v)| {
+                let (p, k, v) = (path.clone(), k.to_string(), v.to_string());
+                std::thread::spawn(move || apply_set(&p, &k, &v))
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        for (k, v) in edits {
+            assert_eq!(get_value(&path, k).unwrap().trim_matches('"'), v, "{k}");
+        }
+        let nested = locked(&path, || apply_set(&path, "github.label", "for:other"));
+        assert!(nested.is_ok());
+        assert_eq!(get_value(&path, "github.label").unwrap(), "\"for:other\"");
     }
 
     #[test]

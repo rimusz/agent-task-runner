@@ -46,6 +46,33 @@ pub fn ureq_agent(timeout: Duration) -> ureq::Agent {
         .clone()
 }
 
+/// Largest JSON response atr reads from another atr or a service (#555).
+/// ureq's `into_json` reads without a limit; a peer could send without end.
+pub const MAX_JSON_RESPONSE: u64 = 16 * 1024 * 1024;
+
+/// The JSON body of `resp`, read up to [`MAX_JSON_RESPONSE`] bytes; a longer
+/// body is an error. Use instead of `ureq::Response::into_json`.
+pub fn read_json<T: serde::de::DeserializeOwned>(resp: ureq::Response) -> std::io::Result<T> {
+    read_json_capped(resp.into_reader(), MAX_JSON_RESPONSE)
+}
+
+/// [`read_json`] over any reader with its own cap.
+pub fn read_json_capped<T: serde::de::DeserializeOwned>(
+    reader: impl std::io::Read,
+    max: u64,
+) -> std::io::Result<T> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    reader.take(max.saturating_add(1)).read_to_end(&mut body)?;
+    if body.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("response body over {max} bytes"),
+        ));
+    }
+    serde_json::from_slice(&body).map_err(std::io::Error::from)
+}
+
 /// Spawning a script right after it was written can fail with ETXTBSY
 /// ("Text file busy"): a child forked by another thread at that moment still
 /// holds the write fd until it execs. The fd closes within milliseconds, so
@@ -1732,5 +1759,19 @@ printf hello
         let mut long = Command::new("gh");
         long.arg("x".repeat(200));
         assert_eq!(command_name(&long), format!("gh {}", "x".repeat(40)));
+    }
+}
+
+#[cfg(test)]
+mod read_json_tests {
+    /// #555: a JSON body is read up to the cap; a longer one is an error.
+    #[test]
+    fn a_json_body_over_the_cap_is_refused() {
+        let v: serde_json::Value = super::read_json_capped(&br#"{"ok":true}"#[..], 64).unwrap();
+        assert_eq!(v["ok"], true);
+        let big = format!(r#"{{"x":"{}"}}"#, "a".repeat(100));
+        let err = super::read_json_capped::<serde_json::Value>(big.as_bytes(), 64).unwrap_err();
+        assert!(err.to_string().contains("over 64 bytes"), "{err}");
+        assert!(super::read_json_capped::<serde_json::Value>(&b"not json"[..], 64).is_err());
     }
 }

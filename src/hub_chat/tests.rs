@@ -1033,3 +1033,23 @@ mod layouts;
 mod listings;
 mod local;
 mod placement;
+
+/// #555: one copy of a chat message id runs at a time; the claim is given
+/// back when the copy is done.
+#[test]
+fn a_chat_message_id_runs_once_at_a_time() {
+    let first = super::RunningId::claim("chat-555-a").expect("first copy runs");
+    assert!(
+        super::RunningId::claim("chat-555-a").is_none(),
+        "second copy waits out"
+    );
+    assert!(
+        super::RunningId::claim("chat-555-b").is_some(),
+        "another id runs"
+    );
+    drop(first);
+    assert!(
+        super::RunningId::claim("chat-555-a").is_some(),
+        "free again"
+    );
+}

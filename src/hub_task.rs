@@ -133,7 +133,7 @@ pub fn submit_to_worker(
             )
         }
         Ok(r) => {
-            let v: Value = r.into_json().context("decode worker task reply")?;
+            let v: Value = crate::util::read_json(r).context("decode worker task reply")?;
             let task_key = v
                 .get("key")
                 .and_then(Value::as_str)

@@ -41,8 +41,7 @@ fn call_slack_json(
         }
         Err(e) => return Err(redact(&e.to_string(), &[token])),
     };
-    let val: Value = resp
-        .into_json()
+    let val: Value = crate::util::read_json(resp)
         .map_err(|e| redact(&format!("invalid json: {e}"), &[token]))?;
     if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let err = val

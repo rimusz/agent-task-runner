@@ -1905,3 +1905,26 @@ fn a_fail_report_carries_the_error_and_the_heartbeat_says_whether_watch_runs_her
     let start = serde_json::to_value(TaskEvent::default()).unwrap();
     assert!(start.get("error").is_none() && start.get("outcome").is_none());
 }
+
+/// #555: a received report is cut to what a worker sends: thousands of tiny
+/// entries in a 64 KiB body are not each logged or stored.
+#[test]
+fn a_report_with_long_lists_is_cut_to_what_a_worker_sends() {
+    let ev = |i: usize| TaskEvent {
+        kind: "queue".into(),
+        task: format!("t{i}"),
+        ..TaskEvent::default()
+    };
+    let mut r = Report {
+        worker: "m1".into(),
+        events: (0..1000).map(ev).collect(),
+        cancelled: (0..1000).map(|i| format!("c{i}")).collect(),
+        ..Report::default()
+    };
+    r.heartbeat.running = (0..1000).map(|i| format!("r{i}")).collect();
+    bound(&mut r);
+    assert_eq!(r.events.len(), MAX_REPORT_EVENTS);
+    assert_eq!(r.cancelled.len(), MAX_CANCELS);
+    assert_eq!(r.heartbeat.running.len(), MAX_RUNNING_KEYS);
+    assert_eq!(r.events[0].task, "t0", "the first ones are kept");
+}

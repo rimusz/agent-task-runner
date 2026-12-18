@@ -176,7 +176,7 @@ pub fn discover_chat_id(token: &str, api_base: &str, wait: Duration) -> Result<i
         let url = format!("{host}/bot{token}/getUpdates?timeout={long_poll}&offset={offset}");
         match agent.get(&url).call() {
             Ok(r) => {
-                let v: Value = r.into_json().unwrap_or_else(|_| serde_json::json!({}));
+                let v: Value = crate::util::read_json(r).unwrap_or_else(|_| serde_json::json!({}));
                 if v.get("ok") == Some(&Value::Bool(false)) {
                     let desc = v
                         .get("description")

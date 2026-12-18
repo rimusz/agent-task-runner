@@ -378,7 +378,7 @@ pub fn http_status(url: &str, timeout: Duration) -> Result<Value> {
         .timeout(timeout)
         .call()
         .map_err(|e| anyhow::anyhow!("GET {url}: {e}"))?;
-    Ok(resp.into_json()?)
+    Ok(crate::util::read_json(resp)?)
 }
 
 /// Read one worker's `/status` (the local worker: this process) and record the

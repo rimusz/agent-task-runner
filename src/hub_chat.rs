@@ -1189,14 +1189,14 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
     let check = " Check /status before trying again.";
     match resp {
         Ok(r) => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             match body.get("outgoing").cloned().map(serde_json::from_value::<Vec<Out>>) {
                 Some(Ok(outs)) => Ok(outs),
                 _ => Err(format!("worker {name} answered without a result.{check}")),
             }
         }
         Err(ureq::Error::Status(code, r)) => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             let why = body.get("error").and_then(Value::as_str).unwrap_or("");
             Err(match code {
                 401 => format!("worker {name} refused the key: its [hub_report] command_token_file must hold the same key as [hub] command_token_file on the hub.{unchanged}"),
@@ -1462,6 +1462,22 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     // when its answer was lost, and a repeat changes nothing.
     let once =
         (req.kind == Kind::Chat && !req.id.is_empty()).then(|| format!("{META_REQ}{}", req.id));
+    // #555: one copy of a message id runs at a time. Two copies that arrive
+    // together (the hub's retry over a new connection while the first still
+    // runs) would both pass the read below and both queue it. Held until the
+    // reply is built; the row below is written after the message is taken,
+    // so a stop in between can at worst take a repeat again, never lose it.
+    let _running = match once.as_deref().map(RunningId::claim) {
+        Some(None) => {
+            tracing::info!(id = %req.id, "worker chat: the hub sent a message again while the first copy still runs; nothing changed");
+            return Reply {
+                code: 200,
+                body: json!({"ok": true, "outgoing": []}),
+            };
+        }
+        Some(Some(guard)) => Some(guard),
+        None => None,
+    };
     if let Some(meta) = &once {
         let now = now().as_second();
         for (id, at) in shared.db.meta_with_prefix(META_REQ).unwrap_or_default() {
@@ -1525,6 +1541,28 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
             Reply { code: 200, body }
         }
         Err((code, why)) => err(code, &why),
+    }
+}
+
+/// A chat message id that runs in this process now (#555): the claim is
+/// taken and checked in one step under a lock, and given back on drop.
+struct RunningId(String);
+
+static RUNNING_IDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl RunningId {
+    /// `None` when another copy of `id` runs now.
+    fn claim(id: &str) -> Option<RunningId> {
+        crate::util::lock_or_recover(&RUNNING_IDS)
+            .insert(id.to_string())
+            .then(|| RunningId(id.to_string()))
+    }
+}
+
+impl Drop for RunningId {
+    fn drop(&mut self) {
+        crate::util::lock_or_recover(&RUNNING_IDS).remove(&self.0);
     }
 }
 

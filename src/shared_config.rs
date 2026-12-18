@@ -1301,9 +1301,12 @@ pub fn set_class(
     providers: &[String],
     strict: Option<bool>,
 ) -> Result<Change> {
-    let (text, change) = edit_class(path, name, providers, strict)?;
-    crate::config_edit::backup_config(path)?;
-    crate::config_edit::write_atomic(path, &text)?;
+    let change = crate::config_edit::locked(path, || {
+        let (text, change) = edit_class(path, name, providers, strict)?;
+        crate::config_edit::backup_config(path)?;
+        crate::config_edit::write_atomic(path, &text)?;
+        Ok(change)
+    })?;
     crate::config_edit::sighup_ok(path);
     Ok(change)
 }

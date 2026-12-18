@@ -200,7 +200,7 @@ pub(crate) fn http_post_json(
     let url = format!("http://{}/{route}", cfg.listen);
     let auth = atr::mcp::auth_header(&cfg.mcp);
     match post_json(&url, auth.as_deref(), serde_json::json!({})) {
-        Ok(resp) => Ok(resp.into_json().unwrap_or(serde_json::Value::Null)),
+        Ok(resp) => Ok(atr::util::read_json(resp).unwrap_or(serde_json::Value::Null)),
         Err(err) => match *err {
             ureq::Error::Status(code, resp) => {
                 let msg = extract_error_field(resp).unwrap_or_else(|| format!("HTTP {code}"));

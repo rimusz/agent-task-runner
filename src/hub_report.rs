@@ -122,7 +122,9 @@ fn apply_hub_cancel(shared: &Shared, reply: &Value) -> Vec<String> {
     let Some(keys) = reply.get("cancel").and_then(Value::as_array) else {
         return Vec::new();
     };
+    // At most MAX_CANCELS per reply (#555); the hub asks again for the rest.
     keys.iter()
+        .take(MAX_CANCELS)
         .filter_map(|k| k.as_str().map(str::trim).filter(|k| !k.is_empty()))
         .filter(|k| cancel_for_hub(shared, k))
         .map(str::to_string)
@@ -1282,10 +1284,10 @@ pub fn post_keyed(url: &str, report: &Report, key: Option<&str>) -> Result<Value
     }
     let resp = req.send_json(report);
     match resp {
-        Ok(r) if r.status() == 200 => Ok(r.into_json().unwrap_or(Value::Null)),
+        Ok(r) if r.status() == 200 => Ok(crate::util::read_json(r).unwrap_or(Value::Null)),
         Ok(r) => bail!("POST {url}: HTTP {}", r.status()),
         Err(ureq::Error::Status(code, r)) => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             let why = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
             bail!("POST {url}: HTTP {code} {why}")
         }
@@ -1699,9 +1701,34 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     receive_keyed(shared, report, false)
 }
 
+/// Most entries of a list in a report or a reply that are looked at (#555):
+/// the body limit alone lets a report carry thousands of tiny entries, each
+/// a log line or a write. A worker never sends more than these.
+const MAX_REPORT_EVENTS: usize = MAX_QUEUED_EVENTS + MAX_HELD_PER_REPORT;
+/// Cancels a worker acks, or applies from one reply.
+pub(crate) const MAX_CANCELS: usize = 100;
+/// Prompt and login entries (one per provider and kind).
+const MAX_PROMPT_ENTRIES: usize = 64;
+
+/// Cut every list of a received report to what a worker sends (#555).
+fn bound(report: &mut Report) {
+    report.events.truncate(MAX_REPORT_EVENTS);
+    report.cancelled.truncate(MAX_CANCELS);
+    report.alerts.truncate(alerts::MAX_PER_REPORT * 4);
+    report.heartbeat.running.truncate(MAX_RUNNING_KEYS);
+    report.heartbeat.live.truncate(MAX_RUNNING_KEYS);
+    if let Some(p) = report.prompt_state.as_mut() {
+        p.truncate(MAX_PROMPT_ENTRIES);
+    }
+    if let Some(l) = report.login_health.as_mut() {
+        l.truncate(MAX_PROMPT_ENTRIES);
+    }
+}
+
 /// [`receive`]; `keyed`: the report came with the hub's key
 /// ([`report_keyed`]), so the buttons of its chat messages are kept.
-pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
+pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply {
+    bound(&mut report);
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.hub.enabled {
         return refuse(404, "this atr is not a hub ([hub] enabled is off)");

@@ -520,6 +520,13 @@ enabled = true
 bind = "<tailscale-ip>"
 ```
 
+The extra listener a `bind` other than `listen` opens is read-only and checks
+`Host` (#555): the bind address or name, loopback, an exact `allowed_hosts`
+entry and the machine's MagicDNS name are taken; any other name gets 403. Its
+`tasks/<key>/result` links need the bearer token (the `/mcp` token): a task's
+result and diff answer without it only to a request made on the machine
+itself.
+
 `public_url` (optional) is the link Telegram `/ui` sends. Unset: atr tries
 `tailscale serve status --json`, then falls back to the local URL. Which
 file the key is read from depends on the host: see the table below.
@@ -3016,7 +3023,7 @@ with the reason in `<name>.error.txt` if it could not be parsed or queued
 
 `atr add "…"` (optional `--dir` / `--repo` / `--output`) and `POST /tasks`
 enqueue a generic task. `GET /tasks/{key}` and `GET /tasks/{key}/result` read
-it back. Output kinds: `reply` (default, answer the source), `pr`,
+it back (`/result` needs the bearer token unless asked on the machine itself, #555). Output kinds: `reply` (default, answer the source), `pr`,
 `issue_comment`, `branch`, `patch`, `text`, `webhook`.
 `POST /tasks` accepts optional header `Idempotency-Key` (JSON `idempotency_key`
 is a fallback) and optional `files` / `attachments` (`name` plus `text` or
