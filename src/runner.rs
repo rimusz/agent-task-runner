@@ -4,6 +4,7 @@ use crate::providers::{
     cache_hit_ratio, classify_error_value, parse_blob, parse_line, result_needs_attention,
     session_id, CommandSpec, ErrorClass, ParsedEvent, UsageNumbers,
 };
+use crate::util::ResultLogExt;
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1012,11 +1013,12 @@ pub(crate) async fn run_cli_with_options(
                 reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
                 let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let _ = db.insert_event(
+                db.insert_event(
                     run_id,
                     crate::config::PROOF_HARD_FAIL_OUTCOME,
                     &hit.event_json().to_string(),
-                );
+                )
+                .or_log("db.insert_event");
                 return Ok(finish(
                     crate::config::PROOF_HARD_FAIL_OUTCOME,
                     None,
@@ -1134,7 +1136,7 @@ pub(crate) async fn run_cli_with_options(
                         saw_output = true;
                         next_beat = line_now + heartbeat;
                         window_start = SystemTime::now();
-                        let _ = db.touch_run(run_id);
+                        db.touch_run(run_id).or_log("db.touch_run");
                         if crate::live_state::stream_line_waits(&provider.kind, &line)
                             && crate::live_state::mark_waiting(db, task_key, run_id)
                         {
@@ -1149,12 +1151,13 @@ pub(crate) async fn run_cli_with_options(
                         if let Some(w) = proof_watch.as_mut() {
                             w.observe_text(&line);
                         }
-                        let _ = crate::reported::store_claude_line(
+                        crate::reported::store_claude_line(
                             db,
                             provider,
                             &line,
                             &crate::clock::Clock::system(),
-                        );
+                        )
+                        .or_log("reported.store_claude_line");
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                             if let Some(sw) = swarm.as_ref() {
                                 sw.observe_json(task_key, &provider.kind, &v, worktree);
@@ -1169,20 +1172,20 @@ pub(crate) async fn run_cli_with_options(
                                 wakeup_grace,
                             );
                             if crate::handoff::should_store_event(&v) {
-                                let _ = db.insert_event(
+                                db.insert_event(
                                     run_id,
                                     &crate::handoff::event_kind(&v),
                                     &line,
-                                );
+                                ).or_log("db.insert_event");
                             }
                             if let Some(id) = session_id(&v) {
                                 session_id_found = Some(id.clone());
-                                let _ = db.set_run_session(run_id, &id);
-                                let _ = db.set_provider_session(
+                                db.set_run_session(run_id, &id).or_log("db.set_run_session");
+                                db.set_provider_session(
                                     task_key,
                                     Some(&provider.name),
                                     Some(&id),
-                                );
+                                ).or_log("db.set_provider_session");
                             }
                         }
                         if let Some(ev) = parse_line(&provider.kind, &line) {
@@ -1261,7 +1264,7 @@ pub(crate) async fn run_cli_with_options(
                         schedule_wakeup = wakeup_live,
                         "heartbeat silence; liveness signal active"
                     );
-                    let _ = db.touch_run(run_id);
+                    db.touch_run(run_id).or_log("db.touch_run");
                     let sample_done = Instant::now();
                     let mut next = sample_done + heartbeat;
                     if !grew && !files {
@@ -1370,14 +1373,16 @@ pub(crate) async fn run_cli_with_options(
         }
     }
     if db.events_for_run(run_id).unwrap_or_default().is_empty() && !stdout_blob.trim().is_empty() {
-        let _ = db.insert_event(run_id, "stdout", stdout_blob.trim());
+        db.insert_event(run_id, "stdout", stdout_blob.trim())
+            .or_log("db.insert_event");
     }
-    let _ = crate::reported::store_claude_transcript(
+    crate::reported::store_claude_transcript(
         db,
         provider,
         &stdout_blob,
         &crate::clock::Clock::system(),
-    );
+    )
+    .or_log("reported.store_claude_transcript");
     // Limit/auth only from structured error events, and only when the CLI
     // failed or emitted an error/result event that says so.
     if !saw_error_event && status.success() {
@@ -1435,8 +1440,9 @@ pub(crate) async fn run_cli_with_options(
     }
 
     if let Some(sid) = &session_id_found {
-        let _ = db.set_run_session(run_id, sid);
-        let _ = db.set_provider_session(task_key, Some(&provider.name), Some(sid));
+        db.set_run_session(run_id, sid).or_log("db.set_run_session");
+        db.set_provider_session(task_key, Some(&provider.name), Some(sid))
+            .or_log("db.set_provider_session");
         if provider.kind == "codex" && provider.model.trim().is_empty() {
             // `codex exec --json` never names the model; its rollout does.
             let home = codex_home();
@@ -1445,7 +1451,7 @@ pub(crate) async fn run_cli_with_options(
                 tokio::task::spawn_blocking(move || codex_model_from_rollout(&home?, &sid_owned))
                     .await
             {
-                let _ = db.set_run_model(run_id, &model);
+                db.set_run_model(run_id, &model).or_log("db.set_run_model");
             }
         }
         if provider.kind == "grok" {
@@ -1568,8 +1574,9 @@ fn apply_event(
         ParsedEvent::Heartbeat => {}
         ParsedEvent::Session(id) => {
             *session_id_found = Some(id.clone());
-            let _ = db.set_run_session(run_id, &id);
-            let _ = db.set_provider_session(task_key, Some(provider), Some(&id));
+            db.set_run_session(run_id, &id).or_log("db.set_run_session");
+            db.set_provider_session(task_key, Some(provider), Some(&id))
+                .or_log("db.set_provider_session");
         }
         ParsedEvent::Usage {
             usage: u,
@@ -1579,8 +1586,9 @@ fn apply_event(
         } => {
             if let Some(id) = session_id(&raw) {
                 *session_id_found = Some(id.clone());
-                let _ = db.set_run_session(run_id, &id);
-                let _ = db.set_provider_session(task_key, Some(provider), Some(&id));
+                db.set_run_session(run_id, &id).or_log("db.set_run_session");
+                db.set_provider_session(task_key, Some(provider), Some(&id))
+                    .or_log("db.set_provider_session");
             }
             if is_error {
                 *saw_error_event = true;

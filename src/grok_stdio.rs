@@ -5,6 +5,7 @@ use crate::config::Provider;
 use crate::db::Db;
 use crate::providers::{ErrorClass, UsageNumbers};
 use crate::runner::RunResult;
+use crate::util::ResultLogExt;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -80,7 +81,7 @@ pub async fn run(
     let pid = child.id().unwrap_or(0);
     if pid > 0 {
         db.set_run_pid(run_id, pid)?;
-        *inflight_pid.lock().unwrap() = Some(pid);
+        *crate::util::lock_or_recover(&inflight_pid) = Some(pid);
     }
 
     // Readers first, then the requests (#554). Writing a prompt larger than a
@@ -173,11 +174,11 @@ pub async fn run(
         }
         if let Some(id) = crate::providers::session_id(&v) {
             session_id = Some(id.clone());
-            let _ = db.set_run_session(run_id, &id);
+            db.set_run_session(run_id, &id).or_log("db.set_run_session");
         }
         if let Some(id) = v.pointer("/result/sessionId").and_then(|x| x.as_str()) {
             session_id = Some(id.to_string());
-            let _ = db.set_run_session(run_id, id);
+            db.set_run_session(run_id, id).or_log("db.set_run_session");
         }
         if v.get("id") == Some(&Value::from(3)) {
             if let Some(err) = v.get("error") {
@@ -195,7 +196,8 @@ pub async fn run(
             }
             break;
         }
-        let _ = db.insert_event(run_id, crate::handoff::event_kind(&v).as_str(), &line);
+        db.insert_event(run_id, crate::handoff::event_kind(&v).as_str(), &line)
+            .or_log("db.insert_event");
     }
     // Close stdin (the writer owns it) before waiting for the CLI to exit.
     writer.0.abort();

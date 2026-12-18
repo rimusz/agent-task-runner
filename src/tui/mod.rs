@@ -29,6 +29,7 @@
 //! `atr init`) when config is missing, then continues. Non-TTY / CI
 //! fails with a pointer to `atr init` / `atr init --yes`.
 
+use crate::util::ResultLogExt;
 mod chrome;
 mod history;
 mod knobs;
@@ -142,12 +143,15 @@ pub async fn run(shared: Arc<Shared>, opts: TuiOpts) -> Result<ExitCode> {
     let key = tui_task_key(session_name)?;
     let pin = launch_provider(opts.provider.as_deref());
     if let Some(p) = pin.as_deref() {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         if cfg.provider(p).is_none() {
             bail!("provider {p:?} is not in config");
         }
     }
-    let _ = shared.db.register_owner(crate::owner::KIND_TUI);
+    shared
+        .db
+        .register_owner(crate::owner::KIND_TUI)
+        .or_log("db.register_owner");
     if opts.new {
         reset_session(&shared, &key)?;
         save_workspace(
@@ -480,7 +484,7 @@ pub(super) fn repo_picker_text(shared: &Shared, ws: &Workspace) -> String {
 }
 
 pub(crate) fn repo_choices(shared: &Shared, ws: &Workspace) -> Vec<slash::RepoChoice> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let current = ws
         .repo
         .as_deref()

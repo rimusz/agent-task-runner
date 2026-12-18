@@ -9,6 +9,7 @@
 
 use crate::config::Provider;
 use crate::db::Db;
+use crate::util::ResultLogExt;
 
 const EFFORT_META: &str = "tui-effort:";
 const CONTEXT_META: &str = "tui-context:";
@@ -192,8 +193,10 @@ pub(crate) fn store_knob(
 }
 
 pub(crate) fn clear_session_knobs(db: &Db, key: &str, provider: &str) {
-    let _ = db.meta_set(&effort_meta_key(key, provider), "");
-    let _ = db.meta_set(&context_meta_key(key, provider), "");
+    db.meta_set(&effort_meta_key(key, provider), "")
+        .or_log("db.meta_set");
+    db.meta_set(&context_meta_key(key, provider), "")
+        .or_log("db.meta_set");
 }
 
 /// Apply stored `/effort` / `/context` onto the provider used for this turn.

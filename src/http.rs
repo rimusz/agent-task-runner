@@ -1,4 +1,5 @@
 use crate::app::{Shared, SubmitOutcome};
+use crate::util::ResultLogExt;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -237,7 +238,7 @@ async fn require_write_auth(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if let Some(deny) = auth_failure(&cfg, req.headers()) {
         drain_body(req).await;
         return deny;
@@ -339,7 +340,7 @@ async fn dashboard_json(
 }
 
 async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    let running = shared.inflight.lock().unwrap().len();
+    let running = crate::util::lock_or_recover(&shared.inflight).len();
     Json(json!({
         "ok": true,
         "running": running,
@@ -357,7 +358,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     // Blocking DB/host work runs on the blocking pool, not the async workers.
     let built = tokio::task::spawn_blocking(move || {
         let raw = shared.status_json();
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
         crate::dashboard::redact_secret_values(&raw.to_string(), &secrets)
     })
@@ -779,7 +780,7 @@ async fn create_task(
             Json(json!({"ok": false, "error": "missing body"})),
         );
     };
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let files = match crate::intake::parse_files(payload.files, cfg.max_prompt_bytes) {
         Ok(f) => f,
         Err(e) => {
@@ -862,7 +863,7 @@ async fn create_task(
 async fn get_task(State(shared): State<Arc<Shared>>, Path(key): Path<String>) -> impl IntoResponse {
     match shared.db.get_task(&key) {
         Ok(Some(t)) => {
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = crate::util::read_or_recover(&shared.config).clone();
             let files = crate::intake::list_attachment_names(&cfg.state_db, &t.key);
             let mut body = json!({
                 "ok": true,
@@ -1063,12 +1064,15 @@ async fn plugin_hook(
     };
     if let Some(id) = run_id {
         let raw = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
-        let _ = shared.db.insert_event(id, kind, &raw);
+        shared
+            .db
+            .insert_event(id, kind, &raw)
+            .or_log("db.insert_event");
     }
     if crate::live_state::hook_means_waiting(kind) {
         // Only a live run can wait; an unknown task or run is accepted and ignored.
         if let (Some(id), false) = (run_id, task.is_empty()) {
-            let cfg = shared.config.read().unwrap().clone();
+            let cfg = crate::util::read_or_recover(&shared.config).clone();
             let shared = shared.clone();
             let task = task.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1083,7 +1087,7 @@ async fn plugin_hook(
         && !task.is_empty()
         && !crate::telegram::is_assistant_key(&task)
     {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         let row = shared.db.get_task(&task).ok().flatten();
         let shadow = row.as_ref().is_some_and(|t| t.shadow);
         let msg = format!("hook {kind} {task}");
@@ -1104,7 +1108,7 @@ async fn mcp_get() -> impl IntoResponse {
 }
 
 async fn mcp_post(State(shared): State<Arc<Shared>>, req: axum::extract::Request) -> Response {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.mcp.enabled {
         drain_body(req).await;
         return (

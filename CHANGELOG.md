@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Destructive commands now preview and confirm, the same way `atr reset` does. `atr gc`, `atr rollback`, `atr tasks rm`, `atr lessons clear`, `atr github token remove`, and `atr service uninstall` take `--dry-run` (show the plan, change nothing) and `--yes` (skip the prompt). Without a terminal and without `--yes`, they fail instead of waiting for input.
 - A run no longer hangs on a large prompt sent on stdin (#554). The runner wrote the whole prompt to the CLI before it started to read the CLI's stdout and stderr, and no timeout covered the write. A CLI that printed more than a pipe buffer (about 64 KiB) before it read its stdin, given a prompt larger than a pipe buffer, blocked forever with the runner and kept its slot. The runner now reads stdout and stderr first and writes the prompt from its own task, then closes stdin; the run wall-clock (`run_timeout`) starts when the CLI is spawned, and the startup and heartbeat timeouts apply while the prompt is still being written. A CLI that exits before it reads its stdin still ends with its own exit code and stderr. A CLI with nothing on stdout by the startup timeout is `unavailable` even while it is still reading a large prompt. Grok plugin sessions (`plugin = true`, the stdio adapter) had the same order and get the same fix: stdout is read and stderr drained while the requests are written, the run cap counts from spawn and is checked when it is due (not only every 30 s), and a failed request write no longer hides the CLI's exit code. LOCKSTEP: none.
 
 ## v0.1.95 (2026-12-17)
