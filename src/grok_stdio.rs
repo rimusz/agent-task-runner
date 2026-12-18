@@ -84,20 +84,44 @@ pub async fn run(
         *crate::util::lock_or_recover(&inflight_pid) = Some(pid);
     }
 
+    // Readers first, then the requests (#554). Writing a prompt larger than a
+    // pipe buffer before anything drains stdout and stderr deadlocks against
+    // a CLI that prints more than a pipe buffer before it reads its stdin.
     let mut stdin = child.stdin.take().context("grok stdio stdin")?;
     let stdout = child.stdout.take().context("grok stdio stdout")?;
-    stdin
-        .write_all(
-            format!(
-                "{}\n{}\n{}\n",
-                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
-                json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd": worktree.display().to_string(),"mcpServers":[]}}),
-                json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"text": prompt}}),
-            )
-            .as_bytes(),
-        )
-        .await?;
-    let _ = stdin.flush().await;
+    // Nothing reads stderr's text here, but a full stderr pipe blocks the CLI.
+    let _stderr_drain = child.stderr.take().map(|stderr| {
+        AbortOnDrop(tokio::spawn(async move {
+            let mut stderr = stderr;
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        }))
+    });
+    let requests = format!(
+        "{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd": worktree.display().to_string(),"mcpServers":[]}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"text": prompt}}),
+    );
+    // The requests go in from their own task, so the loop below keeps reading
+    // and keeps the run cap while the CLI is slow to read. The task then
+    // holds stdin open (the CLI answers on an open session) until it is
+    // aborted: after the answer, or when this function returns. A write
+    // error is a CLI that exited or closed stdin early; its exit status says
+    // why, so the error is only logged.
+    let mut writer = {
+        let task = task_key.to_string();
+        AbortOnDrop(tokio::spawn(async move {
+            let res = async {
+                stdin.write_all(requests.as_bytes()).await?;
+                stdin.flush().await
+            }
+            .await;
+            if let Err(e) = res {
+                tracing::debug!(task = %task, run_id, "grok stdio stdin write: {e}");
+            }
+            std::future::pending::<()>().await;
+        }))
+    };
 
     let mut lines = BufReader::new(stdout).lines();
     let mut session_id = session.map(|s| s.to_string());
@@ -105,11 +129,12 @@ pub async fn run(
     let mut snippet = String::new();
     let mut classified = None;
     let mut saw_error = false;
-    let started = Instant::now();
+    // The run cap counts from spawn, so it covers the request write too.
+    let started = spawned;
     let mut saw_output = false;
 
     loop {
-        if started.elapsed() > run_timeout {
+        if started.elapsed() >= run_timeout {
             let _ = child.kill().await;
             return Ok(finish(
                 crate::config::RUN_TIMEOUT_OUTCOME,
@@ -120,7 +145,8 @@ pub async fn run(
                 Some(ErrorClass::Other),
             ));
         }
-        let line = match tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await {
+        let wait = Duration::from_secs(30).min(run_timeout.saturating_sub(started.elapsed()));
+        let line = match tokio::time::timeout(wait, lines.next_line()).await {
             Ok(Ok(Some(l))) => {
                 if !saw_output {
                     saw_output = true;
@@ -173,7 +199,9 @@ pub async fn run(
         db.insert_event(run_id, crate::handoff::event_kind(&v).as_str(), &line)
             .or_log("db.insert_event");
     }
-    drop(stdin);
+    // Close stdin (the writer owns it) before waiting for the CLI to exit.
+    writer.0.abort();
+    let _ = (&mut writer.0).await;
     let status = child.wait().await.ok();
     let code = status.and_then(|s| s.code());
     let outcome = if saw_error {
@@ -191,6 +219,16 @@ pub async fn run(
     Ok(finish(
         outcome, code, session_id, usage, snippet, classified,
     ))
+}
+
+/// Aborts the task when dropped, so a blocked stdin write or a stderr reader
+/// never outlives the run.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn finish(
@@ -263,24 +301,45 @@ plugin = true
         db: &Db,
         run_id: i64,
     ) -> crate::runner::RunResult {
-        run(
-            db,
-            p,
-            dir.path(),
-            &dir.path().join("plugins"),
-            "do it",
-            None,
-            run_id,
-            "g-1",
-            "http://127.0.0.1:1/hook",
-            &[],
-            "true",
-            Arc::new(Mutex::new(None)),
-            Duration::from_secs(60),
-            None,
+        go_with(dir, p, db, run_id, "do it", Duration::from_secs(60)).await
+    }
+
+    /// A run that deadlocks fails here instead of hanging the test binary.
+    async fn go_with(
+        dir: &tempfile::TempDir,
+        p: &crate::config::Provider,
+        db: &Db,
+        run_id: i64,
+        prompt: &str,
+        run_timeout: Duration,
+    ) -> crate::runner::RunResult {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run(
+                db,
+                p,
+                dir.path(),
+                &dir.path().join("plugins"),
+                prompt,
+                None,
+                run_id,
+                "g-1",
+                "http://127.0.0.1:1/hook",
+                &[],
+                "true",
+                Arc::new(Mutex::new(None)),
+                run_timeout,
+                None,
+            ),
         )
         .await
+        .expect("the stdio run must not hang")
         .unwrap()
+    }
+
+    /// A prompt several times larger than a pipe buffer (64 KiB on Linux).
+    fn big_prompt() -> String {
+        "prompt line for the fake cli ".repeat(12_000)
     }
 
     const OK: &str = r#"#!/bin/sh
@@ -297,15 +356,26 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{"totalT
     /// first answered, as a CLI the runner reads itself does.
     #[test]
     fn stdio_logs_the_first_output() {
-        let (dir, p, db, run_id) = setup(OK);
-        let (r, logs) = crate::util::logs_of(tracing::Level::INFO, || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(go(&dir, &p, &db, run_id))
-        });
-        assert_eq!(r.outcome, "success");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The line's callsite caches whether anyone listens. When another
+        // test's thread reaches it first while this one captures, it is
+        // cached as disabled and the line is lost; a new capture rebuilds
+        // that cache, so a lost line is tried again.
+        let mut logs = String::new();
+        for _ in 0..5 {
+            let (dir, p, db, run_id) = setup(OK);
+            let (r, got) = crate::util::logs_of(tracing::Level::INFO, || {
+                rt.block_on(go(&dir, &p, &db, run_id))
+            });
+            assert_eq!(r.outcome, "success");
+            logs = got;
+            if logs.contains("first output from the CLI") {
+                break;
+            }
+        }
         assert_eq!(
             logs.matches("first output from the CLI").count(),
             1,
@@ -348,6 +418,81 @@ echo '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"boom"}}'
         assert_eq!(r.outcome, "failed");
         assert_eq!(r.exit_code, Some(3));
     }
+
+    /// #554: the CLI fills stderr and stdout well past a pipe buffer before
+    /// it reads a byte of stdin, then answers with the size of the prompt
+    /// request it read.
+    #[tokio::test]
+    async fn stdio_large_prompt_does_not_deadlock_on_cli_that_prints_first() {
+        let body = r#"#!/bin/sh
+line=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+i=0
+while [ "$i" -lt 3000 ]; do
+  echo "$line" >&2
+  i=$((i + 1))
+done
+i=0
+while [ "$i" -lt 3000 ]; do
+  echo "$line"
+  i=$((i + 1))
+done
+read a; read b
+n=$(head -n 1 | wc -c | tr -d ' ')
+echo "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"read $n\"}}"
+"#;
+        let (dir, p, db, run_id) = setup(body);
+        let prompt = big_prompt();
+        assert!(prompt.len() > 256 * 1024);
+        let r = go_with(&dir, &p, &db, run_id, &prompt, Duration::from_secs(20)).await;
+        assert_eq!(r.outcome, "success");
+        let n: usize = r
+            .snippet
+            .strip_prefix("read ")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("snippet {:?}", r.snippet));
+        assert!(n > prompt.len(), "the CLI must get the whole prompt: {n}");
+    }
+
+    /// #554: the run cap counts from spawn and fires while the request write
+    /// is still blocked on a CLI that never reads its stdin.
+    #[tokio::test]
+    async fn stdio_run_timeout_fires_while_cli_never_reads_large_prompt() {
+        let (dir, p, db, run_id) = setup("#!/bin/sh\nexec sleep 30\n");
+        let started = std::time::Instant::now();
+        let r = go_with(
+            &dir,
+            &p,
+            &db,
+            run_id,
+            &big_prompt(),
+            Duration::from_millis(700),
+        )
+        .await;
+        assert_eq!(r.outcome, crate::config::RUN_TIMEOUT_OUTCOME);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #554: a broken pipe on the request write does not hide the exit code.
+    #[tokio::test]
+    async fn stdio_keeps_exit_status_of_cli_that_exits_before_reading_stdin() {
+        let (dir, p, db, run_id) = setup("#!/bin/sh\nexit 3\n");
+        let r = go_with(
+            &dir,
+            &p,
+            &db,
+            run_id,
+            &big_prompt(),
+            Duration::from_secs(20),
+        )
+        .await;
+        assert_eq!(r.outcome, "failed");
+        assert_eq!(r.exit_code, Some(3));
+    }
+
     #[test]
     fn plugin_dir_flag_is_agent_not_p() {
         let args = [
