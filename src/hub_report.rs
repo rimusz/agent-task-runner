@@ -119,16 +119,51 @@ pub(crate) fn cancel_for_hub(shared: &Shared, key: &str) -> bool {
     }
 }
 
+/// Hub cancels that failed here, so the next reply tries the others first
+/// (#555): one that always fails does not hold back the keys behind it.
+#[derive(Debug, Default)]
+pub(crate) struct CancelBacklog {
+    /// Key -> the reply round its cancel last failed in.
+    failed: HashMap<String, u64>,
+    round: u64,
+}
+
 /// Apply the `cancel` list of a hub reply. Returns the keys to ack.
-fn apply_hub_cancel(shared: &Shared, reply: &Value) -> Vec<String> {
+fn apply_hub_cancel(shared: &Shared, reply: &Value, backlog: &mut CancelBacklog) -> Vec<String> {
+    apply_cancels(reply, backlog, |k| cancel_for_hub(shared, k))
+}
+
+/// [`apply_hub_cancel`] with the cancel itself passed in. At most
+/// [`MAX_CANCELS`] per reply (#555); the hub asks again for the rest. Keys
+/// that never failed go first, in the hub's order, then failed ones, the
+/// longest untried first.
+fn apply_cancels(
+    reply: &Value,
+    backlog: &mut CancelBacklog,
+    mut cancel: impl FnMut(&str) -> bool,
+) -> Vec<String> {
     let Some(keys) = reply.get("cancel").and_then(Value::as_array) else {
         return Vec::new();
     };
-    keys.iter()
+    backlog.round += 1;
+    let mut keys: Vec<&str> = keys
+        .iter()
         .filter_map(|k| k.as_str().map(str::trim).filter(|k| !k.is_empty()))
-        .filter(|k| cancel_for_hub(shared, k))
-        .map(str::to_string)
-        .collect()
+        .collect();
+    let asked: std::collections::HashSet<&str> = keys.iter().copied().collect();
+    // A key the hub no longer asks for is forgotten.
+    backlog.failed.retain(|k, _| asked.contains(k.as_str()));
+    keys.sort_by_key(|k| backlog.failed.get(*k).map_or((0, 0), |r| (1, *r)));
+    let mut acks = Vec::new();
+    for k in keys.into_iter().take(MAX_CANCELS) {
+        if cancel(k) {
+            backlog.failed.remove(k);
+            acks.push(k.to_string());
+        } else {
+            backlog.failed.insert(k.to_string(), backlog.round);
+        }
+    }
+    acks
 }
 
 /// The hub route workers POST to.
@@ -957,6 +992,8 @@ pub struct Reporter {
     /// Hub cancels dealt with and not yet acked (`Report::cancelled`). They
     /// stay until a report carrying them is delivered.
     cancel_acks: Vec<String>,
+    /// Hub cancels that failed here, tried after the others (#555).
+    cancel_backlog: CancelBacklog,
     /// `upgrade_to` of the report in flight (#418).
     asked: String,
     /// The version the hub's last answer gave this worker the upgrade slot
@@ -1137,7 +1174,7 @@ impl Reporter {
                 self.drain = reply.get("drain").and_then(Value::as_bool);
                 // The acks went out with this report; the hub forgot them
                 // before it answered, so new ones only come from this reply.
-                self.cancel_acks = apply_hub_cancel(shared, reply);
+                self.cancel_acks = apply_hub_cancel(shared, reply, &mut self.cancel_backlog);
                 self.hub_version = hub_version_of(reply);
                 self.upgrade_hold = reply.get("upgrade_hold").and_then(Value::as_bool);
                 self.upgrade_slot =
@@ -1286,10 +1323,10 @@ pub fn post_keyed(url: &str, report: &Report, key: Option<&str>) -> Result<Value
     }
     let resp = req.send_json(report);
     match resp {
-        Ok(r) if r.status() == 200 => Ok(r.into_json().unwrap_or(Value::Null)),
+        Ok(r) if r.status() == 200 => Ok(crate::util::read_json(r).unwrap_or(Value::Null)),
         Ok(r) => bail!("POST {url}: HTTP {}", r.status()),
         Err(ureq::Error::Status(code, r)) => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             let why = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
             bail!("POST {url}: HTTP {code} {why}")
         }
@@ -1703,9 +1740,34 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     receive_keyed(shared, report, false)
 }
 
+/// Most entries of a list in a report or a reply that are looked at (#555):
+/// the body limit alone lets a report carry thousands of tiny entries, each
+/// a log line or a write. A worker never sends more than these.
+const MAX_REPORT_EVENTS: usize = MAX_QUEUED_EVENTS + MAX_HELD_PER_REPORT;
+/// Cancels a worker acks, or applies from one reply.
+pub(crate) const MAX_CANCELS: usize = 100;
+/// Prompt and login entries (one per provider and kind).
+const MAX_PROMPT_ENTRIES: usize = 64;
+
+/// Cut every list of a received report to what a worker sends (#555).
+fn bound(report: &mut Report) {
+    report.events.truncate(MAX_REPORT_EVENTS);
+    report.cancelled.truncate(MAX_CANCELS);
+    report.alerts.truncate(alerts::MAX_PER_REPORT * 4);
+    report.heartbeat.running.truncate(MAX_RUNNING_KEYS);
+    report.heartbeat.live.truncate(MAX_RUNNING_KEYS);
+    if let Some(p) = report.prompt_state.as_mut() {
+        p.truncate(MAX_PROMPT_ENTRIES);
+    }
+    if let Some(l) = report.login_health.as_mut() {
+        l.truncate(MAX_PROMPT_ENTRIES);
+    }
+}
+
 /// [`receive`]; `keyed`: the report came with the hub's key
 /// ([`report_keyed`]), so the buttons of its chat messages are kept.
-pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
+pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply {
+    bound(&mut report);
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.hub.enabled {
         return refuse(404, "this atr is not a hub ([hub] enabled is off)");

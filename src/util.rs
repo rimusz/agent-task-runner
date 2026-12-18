@@ -46,6 +46,49 @@ pub fn ureq_agent(timeout: Duration) -> ureq::Agent {
         .clone()
 }
 
+/// Largest JSON response atr reads from another atr or a service (#555).
+/// ureq's `into_json` reads without a limit; a peer could send without end.
+pub const MAX_JSON_RESPONSE: u64 = 16 * 1024 * 1024;
+
+/// The JSON body of `resp`, read up to [`MAX_JSON_RESPONSE`] bytes; a longer
+/// body is an error. Use instead of `ureq::Response::into_json`.
+pub fn read_json<T: serde::de::DeserializeOwned>(resp: ureq::Response) -> std::io::Result<T> {
+    read_json_capped(resp.into_reader(), MAX_JSON_RESPONSE)
+}
+
+/// Longest error body read from another atr or service ([`read_text`]).
+pub const MAX_ERROR_BODY: u64 = 64 * 1024;
+
+/// A response body as text, cut at [`MAX_ERROR_BODY`] bytes (#555): for
+/// error bodies that are only shown or searched for an `error` field. Empty
+/// when it cannot be read.
+pub fn read_text(resp: ureq::Response) -> String {
+    use std::io::Read;
+    let mut body = Vec::new();
+    let _ = resp
+        .into_reader()
+        .take(MAX_ERROR_BODY)
+        .read_to_end(&mut body);
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// [`read_json`] over any reader with its own cap.
+pub fn read_json_capped<T: serde::de::DeserializeOwned>(
+    reader: impl std::io::Read,
+    max: u64,
+) -> std::io::Result<T> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    reader.take(max.saturating_add(1)).read_to_end(&mut body)?;
+    if body.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("response body over {max} bytes"),
+        ));
+    }
+    serde_json::from_slice(&body).map_err(std::io::Error::from)
+}
+
 /// Spawning a script right after it was written can fail with ETXTBSY
 /// ("Text file busy"): a child forked by another thread at that moment still
 /// holds the write fd until it execs. The fd closes within milliseconds, so
@@ -962,6 +1005,16 @@ pub fn refuse_symlinks_near(path: &std::path::Path, parents: usize) -> anyhow::R
 
 #[cfg(test)]
 mod tests {
+    /// #555: an error body from a peer is read up to a cap, not whole.
+    #[test]
+    fn an_error_body_is_read_up_to_the_cap() {
+        let big = "x".repeat(super::MAX_ERROR_BODY as usize + 10);
+        let resp: ureq::Response = format!("HTTP/1.1 500 X\r\n\r\n{big}").parse().unwrap();
+        assert_eq!(super::read_text(resp).len() as u64, super::MAX_ERROR_BODY);
+        let resp: ureq::Response = "HTTP/1.1 400 X\r\n\r\n{\"error\":\"no\"}".parse().unwrap();
+        assert_eq!(super::read_text(resp), r#"{"error":"no"}"#);
+    }
+
     /// #541: calls with the same timeout share one client, so a second call
     /// to the same host reuses the connection (no new TCP or TLS handshake).
     #[test]
@@ -1806,5 +1859,19 @@ printf hello
             err.or_log_debug("debug ctx");
         });
         assert!(!err_log.contains("WARN"), "{err_log}");
+    }
+}
+
+#[cfg(test)]
+mod read_json_tests {
+    /// #555: a JSON body is read up to the cap; a longer one is an error.
+    #[test]
+    fn a_json_body_over_the_cap_is_refused() {
+        let v: serde_json::Value = super::read_json_capped(&br#"{"ok":true}"#[..], 64).unwrap();
+        assert_eq!(v["ok"], true);
+        let big = format!(r#"{{"x":"{}"}}"#, "a".repeat(100));
+        let err = super::read_json_capped::<serde_json::Value>(big.as_bytes(), 64).unwrap_err();
+        assert!(err.to_string().contains("over 64 bytes"), "{err}");
+        assert!(super::read_json_capped::<serde_json::Value>(&b"not json"[..], 64).is_err());
     }
 }

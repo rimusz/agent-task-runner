@@ -327,8 +327,7 @@ pub(super) fn send_message_mode(
         token,
         || match agent.post(&url).send_json(payload.clone()) {
             Ok(resp) => {
-                message_id = resp
-                    .into_json::<Value>()
+                message_id = crate::util::read_json::<Value>(resp)
                     .ok()
                     .and_then(|v| v.pointer("/result/message_id").and_then(|n| n.as_i64()));
                 SendOutcome::Sent

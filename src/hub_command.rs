@@ -146,7 +146,7 @@ pub fn send(
     let check = check_hint(req);
     match resp {
         Ok(r) if r.status() == 200 => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             match body.get("text").and_then(Value::as_str) {
                 Some(t) => Ok(t.to_string()),
                 None if req.command.read_only() => {
@@ -161,7 +161,7 @@ pub fn send(
             r.status()
         )),
         Err(ureq::Error::Status(code, r)) => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             let why = body.get("error").and_then(Value::as_str).unwrap_or("");
             Err(match code {
                 // A hub from before this command: serde names the variant.

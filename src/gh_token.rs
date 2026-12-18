@@ -673,7 +673,7 @@ pub fn get(token: &str, path: &str) -> Probe {
     let expires_at = resp
         .header("github-authentication-token-expiration")
         .and_then(parse_expiration);
-    let body: serde_json::Value = resp.into_json().unwrap_or(serde_json::Value::Null);
+    let body: serde_json::Value = crate::util::read_json(resp).unwrap_or(serde_json::Value::Null);
     Probe {
         status,
         login: body.get("login").and_then(|v| v.as_str()).map(String::from),
