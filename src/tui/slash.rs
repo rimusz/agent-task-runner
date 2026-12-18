@@ -269,9 +269,10 @@ pub(crate) fn slash_help() -> &'static str {
 atr tui — interactive session host
 
 Chat
-  Type a message and press Enter. Each turn runs the selected provider
-  CLI headless (same engine as `atr ask`): stream-json / -p / exec, not
-  that CLI's own full-screen TUI.
+  Type a message and press Enter. Use Shift+Enter, Alt+Enter, or Ctrl+J
+  to insert a newline; bracketed paste keeps multi-line text in the box.
+  Each turn runs the selected provider CLI headless (same engine as
+  `atr ask`): stream-json / -p / exec, not that CLI's own full-screen TUI.
 
 atr (this host)
   /provider [name]   list / pick atr providers (enabled · current)
@@ -285,8 +286,9 @@ atr (this host)
   /new               fresh atr session (same key)
   /cli               open the provider's own interactive TUI
   /quit              leave atr  (/exit /q)
-  Ctrl+C             leave atr
-  Esc                dismiss menus / pickers (never quits)
+  Ctrl+C             cancel active turn (if any) and leave atr
+  Ctrl+D             leave atr when input is empty
+  Esc                dismiss menus / pickers, or interrupt a running turn (stays in atr)
 
   `/model` `/effort` `/context` are atr-local. They are never sent as chat.
   `/effort` and `/context` only offer values that kind can pass on argv.
@@ -294,6 +296,7 @@ atr (this host)
   `/cli` is the full native experience (Grok/Claude's own /model picker).
   `/atr …` namespaces host commands if a provider slash collides.
   `atr tui --repo …` / `--dir …` set the launch workspace; omit for answer-only.
+  Theme: `[tui] theme = \"dark\"|\"light\"|\"plain\"` (or `ATR_TUI_THEME`); `NO_COLOR` forces plain.
 
 Provider CLI slashes
   Other /commands (/compact, /plan, skills, …) go to the current

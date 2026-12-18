@@ -14,10 +14,14 @@ use super::{
     EscAction, PendingTurns, Step, Workspace,
 };
 use crate::app::Shared;
+use crate::config::TuiTheme;
 use crate::scheduler;
 use crate::tz::DisplayTz;
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -35,8 +39,161 @@ use std::sync::Arc;
 use std::time::Duration;
 
 enum LoopEnd {
-    Quit(ExitCode),
+    Quit {
+        code: ExitCode,
+        note: Option<String>,
+    },
     Native,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitReason {
+    CtrlC,
+    CtrlD,
+    QuitCmd,
+}
+
+const MAX_COMPOSER_TEXT_ROWS: u16 = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct Palette {
+    title: Style,
+    composer_well: Style,
+    composer_hint: Style,
+    composer_prompt: Style,
+    strip_primary: Style,
+    strip_secondary: Style,
+    overlay_border: Style,
+    overlay_highlight: Style,
+    system: Style,
+    error: Style,
+    user_bar: Style,
+    user_dim: Style,
+    md_h1: Style,
+    md_h3: Style,
+    md_bullet: Style,
+    divider: Style,
+    divider_scrolled: Style,
+}
+
+impl Palette {
+    fn for_theme(theme: TuiTheme) -> Self {
+        match theme {
+            TuiTheme::Dark => Self {
+                title: Style::default()
+                    .fg(Color::Gray)
+                    .add_modifier(Modifier::BOLD),
+                composer_well: Style::default().bg(Color::Rgb(18, 18, 22)),
+                composer_hint: Style::default().fg(Color::DarkGray),
+                composer_prompt: Style::default().fg(Color::Cyan),
+                strip_primary: Style::default().fg(Color::Gray),
+                strip_secondary: Style::default().fg(Color::DarkGray),
+                overlay_border: Style::default().fg(Color::DarkGray),
+                overlay_highlight: Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+                system: Style::default().fg(Color::DarkGray),
+                error: Style::default().fg(Color::Red),
+                user_bar: Style::default().bg(Color::Rgb(28, 28, 32)),
+                user_dim: Style::default().fg(Color::DarkGray),
+                md_h1: Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+                md_h3: Style::default()
+                    .fg(Color::Gray)
+                    .add_modifier(Modifier::BOLD),
+                md_bullet: Style::default().fg(Color::Gray),
+                divider: Style::default().fg(Color::DarkGray),
+                divider_scrolled: Style::default().fg(Color::Gray),
+            },
+            TuiTheme::Light => Self {
+                title: Style::default()
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+                composer_well: Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Rgb(238, 238, 242)),
+                composer_hint: Style::default().fg(Color::DarkGray),
+                composer_prompt: Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+                strip_primary: Style::default().fg(Color::Black),
+                strip_secondary: Style::default().fg(Color::DarkGray),
+                overlay_border: Style::default().fg(Color::DarkGray),
+                overlay_highlight: Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+                system: Style::default().fg(Color::DarkGray),
+                error: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                user_bar: Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Rgb(232, 234, 240)),
+                user_dim: Style::default().fg(Color::DarkGray),
+                md_h1: Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
+                md_h3: Style::default()
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+                md_bullet: Style::default().fg(Color::DarkGray),
+                divider: Style::default().fg(Color::DarkGray),
+                divider_scrolled: Style::default()
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            },
+            TuiTheme::Plain => Self {
+                title: Style::default().add_modifier(Modifier::BOLD),
+                composer_well: Style::default(),
+                composer_hint: Style::default().add_modifier(Modifier::DIM),
+                composer_prompt: Style::default().add_modifier(Modifier::BOLD),
+                strip_primary: Style::default(),
+                strip_secondary: Style::default().add_modifier(Modifier::DIM),
+                overlay_border: Style::default().add_modifier(Modifier::DIM),
+                overlay_highlight: Style::default()
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                system: Style::default().add_modifier(Modifier::DIM),
+                error: Style::default().add_modifier(Modifier::BOLD),
+                user_bar: Style::default(),
+                user_dim: Style::default().add_modifier(Modifier::DIM),
+                md_h1: Style::default().add_modifier(Modifier::BOLD),
+                md_h3: Style::default().add_modifier(Modifier::BOLD),
+                md_bullet: Style::default(),
+                divider: Style::default().add_modifier(Modifier::DIM),
+                divider_scrolled: Style::default().add_modifier(Modifier::BOLD),
+            },
+        }
+    }
+}
+
+/// Honour `NO_COLOR` (https://no-color.org/: any non-empty value disables
+/// colour), then `ATR_TUI_THEME`, then `[tui] theme` from config.
+fn resolve_theme(
+    configured: TuiTheme,
+    no_color: Option<&str>,
+    env_theme: Option<&str>,
+) -> TuiTheme {
+    if no_color.is_some_and(|v| !v.is_empty()) {
+        return TuiTheme::Plain;
+    }
+    if let Some(raw) = env_theme.filter(|s| !s.trim().is_empty()) {
+        if let Ok(t) = TuiTheme::parse(raw) {
+            return t;
+        }
+    }
+    configured
+}
+
+fn current_palette(shared: &Shared) -> Palette {
+    let configured = shared.config.read().unwrap().tui.theme;
+    let no_color = std::env::var("NO_COLOR").ok();
+    let env_theme = std::env::var("ATR_TUI_THEME").ok();
+    Palette::for_theme(resolve_theme(
+        configured,
+        no_color.as_deref(),
+        env_theme.as_deref(),
+    ))
 }
 
 struct TerminalGuard;
@@ -75,7 +232,12 @@ pub(crate) async fn run(
         let end = event_loop(&mut term, &shared, &key, &mut ws, pin.as_deref(), &mut app).await;
         drop(_guard);
         match end? {
-            LoopEnd::Quit(code) => return Ok(code),
+            LoopEnd::Quit { code, note } => {
+                if let Some(msg) = note {
+                    eprintln!("{msg}");
+                }
+                return Ok(code);
+            }
             LoopEnd::Native => {
                 let sh = Arc::clone(&shared);
                 let k = key.clone();
@@ -99,7 +261,7 @@ fn setup() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     let mut out = io::stdout();
     // No mouse capture: the terminal keeps native selection for copy/paste.
     // Scroll is keyboard-only (PgUp/PgDn). Do not EnableMouseCapture.
-    execute!(out, EnterAlternateScreen).context("enter alt screen")?;
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste).context("enter alt screen")?;
     let backend = CrosstermBackend::new(out);
     Terminal::new(backend).context("ratatui terminal")
 }
@@ -107,7 +269,12 @@ fn setup() -> Result<Terminal<CrosstermBackend<Stdout>>> {
 fn restore() -> Result<()> {
     let _ = disable_raw_mode();
     let mut out = io::stdout();
-    let _ = execute!(out, LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = execute!(
+        out,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
     Ok(())
 }
 
@@ -115,6 +282,7 @@ struct App {
     messages: Vec<Msg>,
     input: String,
     cursor: usize,
+    composer_scroll: usize,
     scroll: u16,
     follow: bool,
     busy: bool,
@@ -184,6 +352,7 @@ impl App {
             }],
             input: String::new(),
             cursor: 0,
+            composer_scroll: 0,
             scroll: 0,
             follow: true,
             busy: false,
@@ -359,10 +528,16 @@ async fn event_loop(
             Event::Key(k) if key_down(&k) => {
                 chrome.dirty = true;
                 match handle_key(app, shared, key, ws, pin, k)? {
-                    Some(LoopEnd::Quit(code)) => return Ok(LoopEnd::Quit(code)),
+                    Some(LoopEnd::Quit { code, note }) => {
+                        return Ok(LoopEnd::Quit { code, note });
+                    }
                     Some(LoopEnd::Native) => return Ok(LoopEnd::Native),
                     None => {}
                 }
+            }
+            Event::Paste(text) => {
+                chrome.dirty = true;
+                handle_paste(app, &text);
             }
             Event::Resize(_, _) => {}
             _ => {}
@@ -387,11 +562,7 @@ fn handle_key(
     }
     if ev.modifiers.contains(KeyModifiers::CONTROL) && matches!(ev.code, KeyCode::Char('d')) {
         if app.input.is_empty() && app.picker.is_none() {
-            if app.busy {
-                let _ = shared.cancel(key, true);
-                app.busy = false;
-            }
-            return Ok(Some(LoopEnd::Quit(ExitCode::SUCCESS)));
+            return Ok(Some(quit_with_cancel(app, shared, key, ExitReason::CtrlD)));
         }
         return Ok(None);
     }
@@ -415,6 +586,19 @@ fn handle_key(
         return handle_picker(app, shared, key, ws, ev);
     }
     match ev.code {
+        KeyCode::Enter
+            if ev.modifiers.contains(KeyModifiers::SHIFT)
+                || ev.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            insert_char(app, '\n');
+            refresh_slash_menu(app);
+            Ok(None)
+        }
+        KeyCode::Char('j') if ev.modifiers.contains(KeyModifiers::CONTROL) => {
+            insert_char(app, '\n');
+            refresh_slash_menu(app);
+            Ok(None)
+        }
         KeyCode::Enter => submit_or_queue(app, shared, key, ws, pin),
         KeyCode::Tab => {
             complete_slash(app);
@@ -439,15 +623,23 @@ fn handle_key(
             Ok(None)
         }
         KeyCode::Home => {
-            app.cursor = 0;
+            move_line_start(app);
             Ok(None)
         }
         KeyCode::End => {
-            app.cursor = app.input.len();
+            move_line_end(app);
+            Ok(None)
+        }
+        KeyCode::Char('a') if ev.modifiers.contains(KeyModifiers::CONTROL) => {
+            move_line_start(app);
+            Ok(None)
+        }
+        KeyCode::Char('e') if ev.modifiers.contains(KeyModifiers::CONTROL) => {
+            move_line_end(app);
             Ok(None)
         }
         KeyCode::Up => {
-            if !slash_nav(app, -1) {
+            if !slash_nav(app, -1) && !move_cursor_line(app, -1) {
                 if let Some(line) = app.history.up(&app.input) {
                     set_input(app, &line);
                     refresh_slash_menu(app);
@@ -456,7 +648,7 @@ fn handle_key(
             Ok(None)
         }
         KeyCode::Down => {
-            if !slash_nav(app, 1) {
+            if !slash_nav(app, 1) && !move_cursor_line(app, 1) {
                 if let Some(line) = app.history.down() {
                     set_input(app, &line);
                     refresh_slash_menu(app);
@@ -479,7 +671,7 @@ fn handle_key(
             refresh_slash_menu(app);
             Ok(None)
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c) if !ev.modifiers.contains(KeyModifiers::CONTROL) => {
             insert_char(app, c);
             refresh_slash_menu(app);
             Ok(None)
@@ -522,14 +714,77 @@ fn esc_interrupt(
 }
 
 fn ctrl_c(app: &mut App, shared: &Shared, key: &str) -> Result<Option<LoopEnd>> {
-    // Ctrl+C always leaves atr. Best-effort cancel so a live CLI does
-    // not outlive the process. Mid-turn cancel without quit is a later key.
+    // Ctrl+C always leaves atr; report what it cancelled after leaving the
+    // alternate screen so cancellation is never silent.
     debug_assert_eq!(super::classify_interrupt(), "quit");
-    if app.busy {
-        let _ = shared.cancel(key, true);
+    Ok(Some(quit_with_cancel(app, shared, key, ExitReason::CtrlC)))
+}
+
+fn quit_with_cancel(app: &mut App, shared: &Shared, key: &str, reason: ExitReason) -> LoopEnd {
+    let was_busy = app.busy;
+    let cancel_err = if was_busy {
         app.busy = false;
+        shared.cancel(key, true).err().map(|e| format!("{e:#}"))
+    } else {
+        None
+    };
+    let dropped_pending = app.pending.len();
+    let _ = app.pending.drain_joined();
+    let had_draft = !app.input.trim().is_empty();
+    let note = exit_note(
+        reason,
+        key,
+        was_busy,
+        cancel_err.as_deref(),
+        dropped_pending,
+        had_draft,
+    );
+    LoopEnd::Quit {
+        code: ExitCode::SUCCESS,
+        note,
     }
-    Ok(Some(LoopEnd::Quit(ExitCode::SUCCESS)))
+}
+
+fn exit_note(
+    reason: ExitReason,
+    key: &str,
+    was_busy: bool,
+    cancel_err: Option<&str>,
+    dropped_pending: usize,
+    had_draft: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if was_busy {
+        match cancel_err {
+            Some(err) => parts.push(format!("cancel of live turn ({key}) failed: {err}")),
+            None => parts.push(format!("cancelled live turn ({key})")),
+        }
+    }
+    if dropped_pending > 0 {
+        parts.push(format!(
+            "dropped {dropped_pending} queued message{}",
+            if dropped_pending == 1 { "" } else { "s" }
+        ));
+    }
+    if reason == ExitReason::CtrlC && had_draft {
+        parts.push("discarded unsent draft".to_string());
+    }
+    match reason {
+        ExitReason::CtrlC => {
+            if parts.is_empty() {
+                Some("atr tui: exited (Ctrl+C)".into())
+            } else {
+                Some(format!("atr tui: {}; exited (Ctrl+C)", parts.join(", ")))
+            }
+        }
+        ExitReason::CtrlD | ExitReason::QuitCmd => {
+            if parts.is_empty() {
+                None
+            } else {
+                Some(format!("atr tui: {}; exited", parts.join(", ")))
+            }
+        }
+    }
 }
 
 fn flush_parked(
@@ -581,6 +836,47 @@ fn submit_or_queue(
 fn set_input(app: &mut App, s: &str) {
     app.input = s.to_string();
     app.cursor = app.input.len();
+    app.composer_scroll = 0;
+}
+
+fn sanitize_paste(raw: &str, single_line: bool) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        match ch {
+            '\n' => {
+                if single_line {
+                    out.push(' ');
+                } else {
+                    out.push('\n');
+                }
+            }
+            '\t' => out.push_str(if single_line { " " } else { "  " }),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    if single_line {
+        out.trim().to_string()
+    } else {
+        out
+    }
+}
+
+fn handle_paste(app: &mut App, raw: &str) {
+    if let Some(picker) = app.picker.as_mut() {
+        let clean = sanitize_paste(raw, true);
+        if !clean.is_empty() {
+            picker.filter.push_str(&clean);
+            apply_picker_filter(picker);
+        }
+        return;
+    }
+    let clean = sanitize_paste(raw, false);
+    if !clean.is_empty() {
+        insert_str(app, &clean);
+        refresh_slash_menu(app);
+    }
 }
 
 fn refresh_slash_menu(app: &mut App) {
@@ -775,13 +1071,12 @@ fn apply_step(
     step: Step,
 ) -> Result<Option<LoopEnd>> {
     match step {
-        Step::Quit => {
-            if app.busy {
-                let _ = shared.cancel(key, true);
-                app.busy = false;
-            }
-            Ok(Some(LoopEnd::Quit(ExitCode::SUCCESS)))
-        }
+        Step::Quit => Ok(Some(quit_with_cancel(
+            app,
+            shared,
+            key,
+            ExitReason::QuitCmd,
+        ))),
         Step::Note(msg) => {
             if !quiet {
                 app.push(Role::System, msg);
@@ -968,6 +1263,11 @@ fn insert_char(app: &mut App, c: char) {
     app.cursor += c.len_utf8();
 }
 
+fn insert_str(app: &mut App, s: &str) {
+    app.input.insert_str(app.cursor, s);
+    app.cursor += s.len();
+}
+
 fn delete_prev(app: &mut App) {
     if app.cursor == 0 {
         return;
@@ -1019,33 +1319,233 @@ fn move_right(app: &mut App) {
     app.cursor += next;
 }
 
-fn draw(f: &mut Frame, app: &App, shared: &Shared, key: &str, chrome: &ChromeSnapshot) {
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn move_line_start(app: &mut App) {
+    let cur = clamp_char_boundary(&app.input, app.cursor);
+    app.cursor = app.input[..cur].rfind('\n').map_or(0, |i| i + 1);
+}
+
+fn move_line_end(app: &mut App) {
+    let cur = clamp_char_boundary(&app.input, app.cursor);
+    app.cursor = app.input[cur..]
+        .find('\n')
+        .map_or(app.input.len(), |rel| cur + rel);
+}
+
+/// Move cursor up (`delta < 0`) or down (`delta > 0`) one logical line within
+/// multiline input. Returns `false` when already on the first/last line so
+/// callers can fall through to input history.
+fn move_cursor_line(app: &mut App, delta: i32) -> bool {
+    if !app.input.contains('\n') {
+        return false;
+    }
+    let cur = clamp_char_boundary(&app.input, app.cursor);
+    let line_start = app.input[..cur].rfind('\n').map_or(0, |i| i + 1);
+    let col_chars = app.input[line_start..cur].chars().count();
+    if delta < 0 {
+        if line_start == 0 {
+            return false;
+        }
+        let prev_end = line_start - 1;
+        let prev_start = app.input[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+        app.cursor = byte_offset_for_col(&app.input[prev_start..prev_end], prev_start, col_chars);
+        true
+    } else {
+        let Some(rel_nl) = app.input[cur..].find('\n') else {
+            return false;
+        };
+        let next_start = cur + rel_nl + 1;
+        let next_end = app.input[next_start..]
+            .find('\n')
+            .map_or(app.input.len(), |r| next_start + r);
+        app.cursor = byte_offset_for_col(&app.input[next_start..next_end], next_start, col_chars);
+        true
+    }
+}
+
+fn byte_offset_for_col(line: &str, line_start: usize, col_chars: usize) -> usize {
+    match line.char_indices().nth(col_chars) {
+        Some((rel, _)) => line_start + rel,
+        None => line_start + line.len(),
+    }
+}
+
+struct ComposerRow {
+    text: String,
+    first_visual: bool,
+}
+
+struct ComposerLayout {
+    rows: Vec<ComposerRow>,
+    cursor_row: usize,
+    cursor_col: u16,
+    view_top: usize,
+    visible_rows: u16,
+}
+
+/// Maximum composer text rows that fit while leaving title (1), transcript
+/// minimum (3), divider (1), composer hint (1), and status strip (2) intact.
+fn composer_max_text_rows(area_height: u16) -> u16 {
+    area_height
+        .saturating_sub(8)
+        .clamp(1, MAX_COMPOSER_TEXT_ROWS)
+}
+
+fn layout_composer(
+    input: &str,
+    cursor: usize,
+    total_width: u16,
+    max_text_rows: u16,
+    prev_scroll: usize,
+) -> ComposerLayout {
+    let cursor = clamp_char_boundary(input, cursor);
+    let text_width = total_width.saturating_sub(2).max(1) as usize;
+    let mut rows: Vec<ComposerRow> = Vec::new();
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0u16;
+    let mut cursor_found = false;
+
+    let mut line_start = 0usize;
+    for seg in input.split('\n') {
+        if seg.is_empty() {
+            let row_idx = rows.len();
+            rows.push(ComposerRow {
+                text: String::new(),
+                first_visual: row_idx == 0,
+            });
+            if cursor == line_start {
+                cursor_row = row_idx;
+                cursor_col = 0;
+                cursor_found = true;
+            }
+        } else {
+            let mut cur = String::new();
+            let mut col = 0usize;
+            for (rel_idx, ch) in seg.char_indices() {
+                let byte_pos = line_start + rel_idx;
+                if col == text_width {
+                    let first = rows.is_empty();
+                    rows.push(ComposerRow {
+                        text: std::mem::take(&mut cur),
+                        first_visual: first,
+                    });
+                    col = 0;
+                }
+                if byte_pos == cursor {
+                    cursor_row = rows.len();
+                    cursor_col = col.min(u16::MAX as usize) as u16;
+                    cursor_found = true;
+                }
+                cur.push(ch);
+                col += 1;
+            }
+            let line_end = line_start + seg.len();
+            if cursor == line_end {
+                if col == text_width {
+                    let first = rows.is_empty();
+                    rows.push(ComposerRow {
+                        text: cur,
+                        first_visual: first,
+                    });
+                    cursor_row = rows.len();
+                    cursor_col = 0;
+                    cursor_found = true;
+                    rows.push(ComposerRow {
+                        text: String::new(),
+                        first_visual: false,
+                    });
+                } else {
+                    cursor_row = rows.len();
+                    cursor_col = col.min(u16::MAX as usize) as u16;
+                    cursor_found = true;
+                    let first = rows.is_empty();
+                    rows.push(ComposerRow {
+                        text: cur,
+                        first_visual: first,
+                    });
+                }
+            } else {
+                let first = rows.is_empty();
+                rows.push(ComposerRow {
+                    text: cur,
+                    first_visual: first,
+                });
+            }
+        }
+        line_start = line_start.saturating_add(seg.len()).saturating_add(1);
+    }
+
+    if rows.is_empty() {
+        rows.push(ComposerRow {
+            text: String::new(),
+            first_visual: true,
+        });
+    }
+    if !cursor_found {
+        cursor_row = rows.len().saturating_sub(1);
+        cursor_col = rows[cursor_row].text.chars().count().min(u16::MAX as usize) as u16;
+    }
+
+    let cap = max_text_rows.max(1);
+    let visible_rows = (rows.len().min(u16::MAX as usize) as u16).clamp(1, cap);
+    let vis = visible_rows as usize;
+    let max_top = rows.len().saturating_sub(vis);
+    let mut view_top = prev_scroll.min(max_top);
+    if cursor_row < view_top {
+        view_top = cursor_row;
+    } else if cursor_row >= view_top + vis {
+        view_top = cursor_row + 1 - vis;
+    }
+    view_top = view_top.min(max_top);
+
+    ComposerLayout {
+        rows,
+        cursor_row,
+        cursor_col,
+        view_top,
+        visible_rows,
+    }
+}
+
+fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &ChromeSnapshot) {
     let area = f.area();
+    let pal = current_palette(shared);
+    let max_text_rows = composer_max_text_rows(area.height);
+    let composer = layout_composer(
+        &app.input,
+        app.cursor,
+        area.width,
+        max_text_rows,
+        app.composer_scroll,
+    );
+    app.composer_scroll = composer.view_top;
+    let composer_height = 1u16.saturating_add(composer.visible_rows);
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(3),
             Constraint::Length(1),
-            Constraint::Length(2),
+            Constraint::Length(composer_height),
             Constraint::Length(2),
         ])
         .split(area);
 
     let title = super::session_title(key);
-    f.render_widget(
-        Paragraph::new(title).style(
-            Style::default()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::BOLD),
-        ),
-        chunks[0],
-    );
+    f.render_widget(Paragraph::new(title).style(pal.title), chunks[0]);
 
     let width = chunks[1].width.max(1);
     let height = chunks[1].height.max(1);
     let tz = shared.config.read().unwrap().display_timezone.clone();
-    let body = transcript_lines(app, width, &tz);
+    let body = transcript_lines(app, width, &tz, &pal);
     let scroll = scroll_pair_for_len(app, height, body.len());
     // Lines are already wrapped to `width`; wrap stays on as a safety net.
     let para = Paragraph::new(body)
@@ -1053,35 +1553,31 @@ fn draw(f: &mut Frame, app: &App, shared: &Shared, key: &str, chrome: &ChromeSna
         .scroll(scroll);
     f.render_widget(para, chunks[1]);
 
-    f.render_widget(Paragraph::new(divider_line(app, width)), chunks[2]);
+    f.render_widget(Paragraph::new(divider_line(app, width, &pal)), chunks[2]);
 
-    let hint = composer_hint(app);
-    let well = Style::default().bg(Color::Rgb(18, 18, 22));
-    let input = Paragraph::new(vec![
-        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
-        Line::from(vec![
-            Span::styled("› ".to_string(), Style::default().fg(Color::Cyan)),
-            Span::raw(app.input.clone()),
-        ]),
-    ])
-    .style(well);
+    let hint = composer_hint(app, &composer);
+    let mut input_lines = Vec::with_capacity(1 + composer.visible_rows as usize);
+    input_lines.push(Line::from(Span::styled(hint, pal.composer_hint)));
+    let end_row = (composer.view_top + composer.visible_rows as usize).min(composer.rows.len());
+    for row in &composer.rows[composer.view_top..end_row] {
+        let prefix = if row.first_visual { "› " } else { "  " };
+        input_lines.push(Line::from(vec![
+            Span::styled(prefix.to_string(), pal.composer_prompt),
+            Span::raw(row.text.clone()),
+        ]));
+    }
+    let input = Paragraph::new(input_lines).style(pal.composer_well);
     f.render_widget(input, chunks[3]);
 
     let workspace = truncate_middle_end(&chrome.workspace, chunks[4].width.max(1) as usize);
     let strip = vec![
-        Line::from(Span::styled(
-            chrome.status.clone(),
-            Style::default().fg(Color::Gray),
-        )),
-        Line::from(Span::styled(
-            workspace,
-            Style::default().fg(Color::DarkGray),
-        )),
+        Line::from(Span::styled(chrome.status.clone(), pal.strip_primary)),
+        Line::from(Span::styled(workspace, pal.strip_secondary)),
     ];
     f.render_widget(Paragraph::new(strip), chunks[4]);
 
     if let Some(menu) = &app.slash_menu {
-        draw_slash_menu(f, chunks[1], chunks[3], menu);
+        draw_slash_menu(f, chunks[1], chunks[3], menu, &pal);
     }
 
     if let Some(picker) = &app.picker {
@@ -1095,47 +1591,52 @@ fn draw(f: &mut Frame, app: &App, shared: &Shared, key: &str, chrome: &ChromeSna
             .collect();
         let title = slash::picker_filter_title(&picker.title, &picker.filter);
         let list = List::new(items)
-            .block(Block::default().title(title).borders(Borders::ALL))
-            .highlight_style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            );
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(pal.overlay_border),
+            )
+            .highlight_style(pal.overlay_highlight);
         let mut state = picker.state.clone();
         f.render_stateful_widget(list, pop, &mut state);
     }
 
-    let cur_x = (chunks[3].x + 2 + visible_width(&app.input[..app.cursor.min(app.input.len())]))
-        .min(chunks[3].right().saturating_sub(1));
-    let cur_y = chunks[3].y + 1;
+    let cur_x = (chunks[3].x + 2 + composer.cursor_col).min(chunks[3].right().saturating_sub(1));
+    let cur_y = (chunks[3].y + 1 + (composer.cursor_row - composer.view_top) as u16)
+        .min(chunks[3].bottom().saturating_sub(1));
     f.set_cursor_position((cur_x, cur_y));
 }
 
-fn composer_hint(app: &App) -> String {
+fn composer_hint(app: &App, composer: &ComposerLayout) -> String {
     if app.picker.is_some() {
         return "↵ pick  type to find  Esc".into();
     }
     if app.slash_menu.is_some() {
         return "↵ apply  Tab complete  ↑↓  Esc".into();
     }
+    let pos = if composer.rows.len() > 1 {
+        format!("Ln {}/{}  ", composer.cursor_row + 1, composer.rows.len())
+    } else {
+        String::new()
+    };
     if app.busy {
         return if app.pending.is_empty() {
-            "↵ queue  Esc interrupt  ^C quit  PgUp scroll".into()
+            format!("{pos}↵ queue  Esc interrupt  ^C cancel & quit  PgUp scroll")
         } else {
             format!(
-                "↵ queue · {} waiting  Esc send now  ^C quit",
+                "{pos}↵ queue · {} waiting  Esc send now  ^C cancel & quit",
                 app.pending.len()
             )
         };
     }
     if !app.follow {
-        return "↑ scrolled  PgUp/PgDn  PgDn latest  / commands".into();
+        return format!("{pos}↑ scrolled  PgUp/PgDn  PgDn latest  / commands");
     }
-    "↵ send  ↑↓ history  / commands  PgUp scroll  ^C quit".into()
+    format!("{pos}↵ send  Shift+↵/^J newline  ↑↓ history  / commands  ^C quit")
 }
 
-fn draw_slash_menu(f: &mut Frame, body: Rect, input: Rect, menu: &SlashMenu) {
+fn draw_slash_menu(f: &mut Frame, body: Rect, input: Rect, menu: &SlashMenu, pal: &Palette) {
     if body.height == 0 || input.width == 0 {
         return;
     }
@@ -1160,19 +1661,14 @@ fn draw_slash_menu(f: &mut Frame, body: Rect, input: Rect, menu: &SlashMenu) {
             Block::default()
                 .title(" commands ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
+                .border_style(pal.overlay_border),
         )
-        .highlight_style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
+        .highlight_style(pal.overlay_highlight);
     let mut state = menu.state.clone();
     f.render_stateful_widget(list, pop, &mut state);
 }
 
-fn transcript_lines(app: &App, width: u16, tz: &DisplayTz) -> Vec<Line<'static>> {
+fn transcript_lines(app: &App, width: u16, tz: &DisplayTz, pal: &Palette) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut prev: Option<Role> = None;
     for m in &app.messages {
@@ -1184,26 +1680,22 @@ fn transcript_lines(app: &App, width: u16, tz: &DisplayTz) -> Vec<Line<'static>>
                 if prev.is_some() {
                     lines.push(Line::from(""));
                 }
-                lines.extend(user_turn_lines(&m.text, width, &tz.format_ampm(m.at)));
+                lines.extend(user_turn_lines(&m.text, width, &tz.format_ampm(m.at), pal));
             }
             Role::Assistant => {
-                lines.extend(assistant_lines(&m.text, width));
+                lines.extend(assistant_lines(&m.text, width, pal));
             }
             Role::System => {
                 if prev.is_some() {
                     lines.push(Line::from(""));
                 }
-                lines.extend(styled_wrap(
-                    &m.text,
-                    width,
-                    Style::default().fg(Color::DarkGray),
-                ));
+                lines.extend(styled_wrap(&m.text, width, pal.system));
             }
             Role::Error => {
                 if prev.is_some() {
                     lines.push(Line::from(""));
                 }
-                lines.extend(styled_wrap(&m.text, width, Style::default().fg(Color::Red)));
+                lines.extend(styled_wrap(&m.text, width, pal.error));
             }
         }
         prev = Some(m.role);
@@ -1211,12 +1703,12 @@ fn transcript_lines(app: &App, width: u16, tz: &DisplayTz) -> Vec<Line<'static>>
     lines
 }
 
-fn user_turn_lines(text: &str, width: u16, clock: &str) -> Vec<Line<'static>> {
+fn user_turn_lines(text: &str, width: u16, clock: &str, pal: &Palette) -> Vec<Line<'static>> {
     let width = width.max(1) as usize;
     let mut rows = text.split('\n');
     let first = rows.next().unwrap_or("");
     let (head, rest) = split_user_head(first, width, clock);
-    let mut out = vec![user_first_line(&head, width, clock)];
+    let mut out = vec![user_first_line(&head, width, clock, pal)];
     if !rest.is_empty() {
         out.extend(wrap_prefixed("  ", &rest, width));
     }
@@ -1248,9 +1740,9 @@ fn split_user_head(first: &str, width: usize, clock: &str) -> (String, String) {
     (head, rest)
 }
 
-fn user_first_line(text: &str, width: usize, clock: &str) -> Line<'static> {
-    let dim = Style::default().fg(Color::DarkGray);
-    let bar = Style::default().bg(Color::Rgb(28, 28, 32));
+fn user_first_line(text: &str, width: usize, clock: &str, pal: &Palette) -> Line<'static> {
+    let dim = pal.user_dim;
+    let bar = pal.user_bar;
     if width < 8 {
         return Line::from(vec![
             Span::styled("> ".to_string(), dim),
@@ -1286,11 +1778,11 @@ fn styled_wrap(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
     out
 }
 
-fn assistant_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+fn assistant_lines(text: &str, width: u16, pal: &Palette) -> Vec<Line<'static>> {
     let w = width.max(1) as usize;
     let mut out = Vec::new();
     for row in text.split('\n') {
-        let style = md_row_style(row);
+        let style = md_row_style(row, pal);
         for (i, piece) in wrap_cols(row, w).into_iter().enumerate() {
             let st = if i == 0 { style } else { Style::default() };
             out.push(Line::from(Span::styled(piece, st)));
@@ -1299,18 +1791,14 @@ fn assistant_lines(text: &str, width: u16) -> Vec<Line<'static>> {
     out
 }
 
-fn md_row_style(row: &str) -> Style {
+fn md_row_style(row: &str, pal: &Palette) -> Style {
     let t = row.trim_start();
     if t.starts_with("### ") {
-        Style::default()
-            .fg(Color::Gray)
-            .add_modifier(Modifier::BOLD)
+        pal.md_h3
     } else if t.starts_with("## ") || t.starts_with("# ") {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
+        pal.md_h1
     } else if t.starts_with("- ") || t.starts_with("* ") {
-        Style::default().fg(Color::Gray)
+        pal.md_bullet
     } else {
         Style::default()
     }
@@ -1338,8 +1826,8 @@ fn wrap_cols(s: &str, width: usize) -> Vec<String> {
     out
 }
 
-fn divider_line(app: &App, width: u16) -> Line<'static> {
-    let dim = Style::default().fg(Color::DarkGray);
+fn divider_line(app: &App, width: u16, pal: &Palette) -> Line<'static> {
+    let dim = pal.divider;
     let w = width.max(1) as usize;
     if app.follow {
         return Line::from(Span::styled("─".repeat(w), dim));
@@ -1353,7 +1841,7 @@ fn divider_line(app: &App, width: u16) -> Line<'static> {
     let right = w.saturating_sub(left + tag_w);
     Line::from(vec![
         Span::styled("─".repeat(left), dim),
-        Span::styled(tag.to_string(), Style::default().fg(Color::Gray)),
+        Span::styled(tag.to_string(), pal.divider_scrolled),
         Span::styled("─".repeat(right), dim),
     ])
 }
@@ -1397,11 +1885,7 @@ fn scroll_pair(app: &App, height: u16, width: u16, tz: &DisplayTz) -> (u16, u16)
 
 #[cfg(test)]
 fn wrapped_count(app: &App, width: u16, tz: &DisplayTz) -> usize {
-    transcript_lines(app, width, tz).len()
-}
-
-fn visible_width(s: &str) -> u16 {
-    s.chars().count().min(u16::MAX as usize) as u16
+    transcript_lines(app, width, tz, &Palette::for_theme(TuiTheme::Dark)).len()
 }
 
 fn centered(area: Rect, height: u16) -> Rect {
@@ -1427,6 +1911,7 @@ mod tests {
             messages: Vec::new(),
             input: String::new(),
             cursor: 0,
+            composer_scroll: 0,
             scroll: 0,
             follow: true,
             busy: false,
@@ -1449,7 +1934,8 @@ mod tests {
         });
         app.push(Role::Assistant, "Brave: no.");
         let tz = DisplayTz::parse("UTC").unwrap();
-        let lines = transcript_lines(&app, 48, &tz);
+        let pal = Palette::for_theme(TuiTheme::Dark);
+        let lines = transcript_lines(&app, 48, &tz, &pal);
         let texts: Vec<String> = lines.iter().map(line_plain).collect();
         let joined = texts.join("\n");
         assert!(
@@ -1488,7 +1974,10 @@ mod tests {
             n >= 50,
             "long assistant blob must wrap into many rows, got {n}"
         );
-        assert_eq!(n, transcript_lines(&app, width, &tz).len());
+        assert_eq!(
+            n,
+            transcript_lines(&app, width, &tz, &Palette::for_theme(TuiTheme::Dark)).len()
+        );
     }
 
     #[test]
@@ -1527,10 +2016,186 @@ mod tests {
     #[test]
     fn divider_marks_scrolled() {
         let mut app = test_app();
-        let follow = line_plain(&divider_line(&app, 40));
+        let pal = Palette::for_theme(TuiTheme::Dark);
+        let follow = line_plain(&divider_line(&app, 40, &pal));
         assert!(!follow.contains("scrolled"));
         app.follow = false;
-        let up = line_plain(&divider_line(&app, 40));
+        let up = line_plain(&divider_line(&app, 40, &pal));
         assert!(up.contains("scrolled"), "{up}");
+    }
+
+    #[test]
+    fn bracketed_paste_preserves_multiline_and_normalizes_line_endings() {
+        let mut app = test_app();
+        handle_paste(&mut app, "line 1\r\nline\t2\rline 3\u{0007}");
+        assert_eq!(app.input, "line 1\nline  2\nline 3");
+        assert_eq!(app.cursor, app.input.len());
+        // Paste into middle of buffer preserves surrounding text.
+        app.cursor = 6;
+        handle_paste(&mut app, " (a)\n(b)");
+        assert_eq!(app.input, "line 1 (a)\n(b)\nline  2\nline 3");
+    }
+
+    #[test]
+    fn bracketed_paste_flattens_into_picker_filter() {
+        let mut app = test_app();
+        let mut state = ListState::default();
+        state.select(Some(0));
+        app.picker = Some(Picker {
+            title: "Model".into(),
+            items: vec!["claude-sonnet".into(), "grok-4".into()],
+            all: vec!["claude-sonnet".into(), "grok-4".into()],
+            filter: String::new(),
+            state,
+            kind: PickerKind::Model,
+        });
+        handle_paste(&mut app, "grok\r\n");
+        let p = app.picker.as_ref().unwrap();
+        assert_eq!(p.filter, "grok");
+        assert_eq!(p.items, vec!["grok-4"]);
+    }
+
+    #[test]
+    fn multiline_cursor_navigation_stays_in_box_until_edge() {
+        let mut app = test_app();
+        set_input(&mut app, "first\nsecond line\nthird");
+        // Cursor starts at end of "third" (col 5).
+        move_line_start(&mut app);
+        assert_eq!(&app.input[app.cursor..], "third");
+        move_line_end(&mut app);
+        assert_eq!(app.cursor, app.input.len());
+        assert!(!move_cursor_line(&mut app, 1), "already on last line");
+        assert!(move_cursor_line(&mut app, -1));
+        assert_eq!(&app.input[app.cursor..app.cursor + 1], "d");
+        assert!(move_cursor_line(&mut app, -1));
+        assert_eq!(&app.input[..app.cursor], "first");
+        assert!(!move_cursor_line(&mut app, -1), "already on first line");
+        assert!(move_cursor_line(&mut app, 1));
+        assert_eq!(&app.input[app.cursor..app.cursor + 1], "d");
+    }
+
+    #[test]
+    fn composer_grows_with_content_and_caps_with_scroll() {
+        let empty = layout_composer("", 0, 40, MAX_COMPOSER_TEXT_ROWS, 0);
+        assert_eq!(empty.visible_rows, 1);
+        assert_eq!((empty.cursor_row, empty.cursor_col), (0, 0));
+
+        let three = layout_composer("a\nb\nc", 5, 40, MAX_COMPOSER_TEXT_ROWS, 0);
+        assert_eq!(three.visible_rows, 3);
+        assert_eq!((three.cursor_row, three.cursor_col), (2, 1));
+        assert!(three.rows[0].first_visual);
+        assert!(!three.rows[1].first_visual);
+
+        // Long wrapped single line grows too (width 12 -> text width 10).
+        let wrapped = layout_composer("abcdefghijk", 11, 12, MAX_COMPOSER_TEXT_ROWS, 0);
+        assert_eq!(wrapped.rows.len(), 2);
+        assert_eq!(wrapped.visible_rows, 2);
+        assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (1, 1));
+
+        // 12 lines cap at MAX_COMPOSER_TEXT_ROWS and scroll to keep cursor visible.
+        let tall_text = (1..=12)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tall = layout_composer(&tall_text, tall_text.len(), 40, MAX_COMPOSER_TEXT_ROWS, 0);
+        assert_eq!(tall.rows.len(), 12);
+        assert_eq!(tall.visible_rows, MAX_COMPOSER_TEXT_ROWS);
+        assert_eq!(tall.cursor_row, 11);
+        assert_eq!(tall.view_top, 12 - MAX_COMPOSER_TEXT_ROWS as usize);
+
+        // Tiny terminal caps text rows so transcript still has room.
+        assert_eq!(composer_max_text_rows(10), 2);
+        assert_eq!(composer_max_text_rows(8), 1);
+        assert_eq!(composer_max_text_rows(40), MAX_COMPOSER_TEXT_ROWS);
+    }
+
+    #[test]
+    fn ctrl_c_exit_note_reports_what_was_cancelled() {
+        let idle = exit_note(ExitReason::CtrlC, "cli-default", false, None, 0, false).unwrap();
+        assert!(idle.contains("Ctrl+C"), "{idle}");
+
+        let busy = exit_note(ExitReason::CtrlC, "cli-default", true, None, 2, true).unwrap();
+        assert!(busy.contains("cancelled live turn (cli-default)"), "{busy}");
+        assert!(busy.contains("dropped 2 queued messages"), "{busy}");
+        assert!(busy.contains("discarded unsent draft"), "{busy}");
+
+        let err = exit_note(
+            ExitReason::CtrlC,
+            "cli-work",
+            true,
+            Some("db locked"),
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(
+            err.contains("cancel of live turn (cli-work) failed: db locked"),
+            "{err}"
+        );
+
+        assert_eq!(
+            exit_note(ExitReason::QuitCmd, "cli-default", false, None, 0, false),
+            None
+        );
+        let quit_busy =
+            exit_note(ExitReason::QuitCmd, "cli-default", true, None, 0, false).unwrap();
+        assert!(
+            quit_busy.contains("cancelled live turn (cli-default)"),
+            "{quit_busy}"
+        );
+    }
+
+    #[test]
+    fn no_color_and_theme_resolution_work() {
+        // Non-empty NO_COLOR forces plain regardless of config or ATR_TUI_THEME.
+        assert_eq!(
+            resolve_theme(TuiTheme::Dark, Some("1"), Some("light")),
+            TuiTheme::Plain
+        );
+        assert_eq!(
+            resolve_theme(TuiTheme::Light, Some("true"), None),
+            TuiTheme::Plain
+        );
+        // Empty NO_COLOR does not disable color (per no-color.org).
+        assert_eq!(
+            resolve_theme(TuiTheme::Light, Some(""), None),
+            TuiTheme::Light
+        );
+        // ATR_TUI_THEME overrides config when NO_COLOR is unset.
+        assert_eq!(
+            resolve_theme(TuiTheme::Dark, None, Some("light")),
+            TuiTheme::Light
+        );
+        assert_eq!(
+            resolve_theme(TuiTheme::Light, None, Some("invalid")),
+            TuiTheme::Light
+        );
+
+        // Plain palette must emit zero fg/bg colors anywhere.
+        let p = Palette::for_theme(TuiTheme::Plain);
+        for st in [
+            p.title,
+            p.composer_well,
+            p.composer_hint,
+            p.composer_prompt,
+            p.strip_primary,
+            p.strip_secondary,
+            p.overlay_border,
+            p.overlay_highlight,
+            p.system,
+            p.error,
+            p.user_bar,
+            p.user_dim,
+            p.md_h1,
+            p.md_h3,
+            p.md_bullet,
+            p.divider,
+            p.divider_scrolled,
+        ] {
+            assert!(
+                st.fg.is_none() && st.bg.is_none(),
+                "Plain style leaked color: {st:?}"
+            );
+        }
     }
 }
