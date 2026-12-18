@@ -131,7 +131,7 @@ jobs:
           else
             shasum -a 256 "atr-${VER}-${ASSET}.tar.gz" > "atr-${VER}-${ASSET}.tar.gz.sha256"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: atr-${{ matrix.asset }}
           path: |
