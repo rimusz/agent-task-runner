@@ -220,7 +220,7 @@ pub(crate) fn collect_models(
     let Some((kind, cli, pname)) = current_kind_cli(shared, key) else {
         return Vec::new();
     };
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let current =
         session_model_for(&shared.db, key, &pname).filter(|n| accept_model_name(&kind, n));
     let mut out: Vec<ModelChoice> = Vec::new();
@@ -571,7 +571,7 @@ fn looks_like_cli_model_id(s: &str) -> bool {
 
 fn fresh_cached_ids(kind: &str, cli: &Path) -> Option<Vec<String>> {
     let key = cache_key(kind, cli);
-    let c = models_cache().lock().unwrap();
+    let c = crate::util::lock_or_recover(models_cache());
     c.entries
         .get(&key)
         .and_then(|e| (e.at.elapsed() < e.ttl).then(|| e.ids.clone()))
@@ -579,7 +579,7 @@ fn fresh_cached_ids(kind: &str, cli: &Path) -> Option<Vec<String>> {
 
 pub(crate) fn cached_cli_model_ids(kind: &str, cli: &Path) -> Vec<String> {
     let key = cache_key(kind, cli);
-    let c = models_cache().lock().unwrap();
+    let c = crate::util::lock_or_recover(models_cache());
     c.entries
         .get(&key)
         .map(|e| e.ids.clone())
@@ -588,7 +588,7 @@ pub(crate) fn cached_cli_model_ids(kind: &str, cli: &Path) -> Vec<String> {
 
 fn store_cli_model_ids(kind: &str, cli: &Path, ids: Vec<String>, ttl: Duration) {
     let key = cache_key(kind, cli);
-    let mut c = models_cache().lock().unwrap();
+    let mut c = crate::util::lock_or_recover(models_cache());
     c.entries.insert(
         key,
         CacheEntry {
@@ -601,7 +601,7 @@ fn store_cli_model_ids(kind: &str, cli: &Path, ids: Vec<String>, ttl: Duration) 
 
 pub(crate) fn invalidate_cli_models(kind: &str, cli: &Path) {
     let key = cache_key(kind, cli);
-    let mut c = models_cache().lock().unwrap();
+    let mut c = crate::util::lock_or_recover(models_cache());
     c.entries.remove(&key);
     c.inflight.remove(&key);
 }
@@ -640,7 +640,7 @@ pub(crate) fn begin_cli_models_refresh(kind: &str, cli: &Path, cwd: &Path) {
     }
     let key = cache_key(kind, cli);
     {
-        let mut c = models_cache().lock().unwrap();
+        let mut c = crate::util::lock_or_recover(models_cache());
         if let Some(e) = c.entries.get(&key) {
             if e.at.elapsed() < e.ttl {
                 return;
@@ -708,7 +708,7 @@ pub(crate) fn run_models_list(cli: &Path, kind: &str, cwd: &Path) -> Result<Stri
 }
 
 pub(crate) fn current_kind_cli(shared: &Shared, key: &str) -> Option<(String, PathBuf, String)> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let name = crate::tui::session_provider_now(shared, key)?;
     let p = cfg.provider(&name)?;
     Some((p.kind.clone(), p.cli.clone(), p.name.clone()))
@@ -791,7 +791,7 @@ pub(crate) fn native_argv(p: &Provider, session: Option<&str>, cwd: &Path) -> Ve
 }
 
 pub(crate) fn run_native_cli(shared: &Shared, key: &str, ws: &Workspace) -> Result<String> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let Some((kind, cli, pname)) = current_kind_cli(shared, key) else {
         bail!("no provider to open. /provider first");
     };
