@@ -45,17 +45,19 @@ fn server_config(cert: &rcgen::Certificate, key: &rcgen::KeyPair) -> Arc<rustls:
 fn pki() -> &'static Pki {
     static PKI: std::sync::OnceLock<Pki> = std::sync::OnceLock::new();
     PKI.get_or_init(|| {
-        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
         let root_key = KeyPair::generate().unwrap();
-        let mut root = CertificateParams::new(Vec::<String>::new()).unwrap();
-        root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        root.distinguished_name
+        let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_params
+            .distinguished_name
             .push(DnType::CommonName, "atr test root");
-        let root = root.self_signed(&root_key).unwrap();
+        let root = root_params.self_signed(&root_key).unwrap();
+        let issuer = Issuer::new(root_params, root_key);
         let leaf_key = KeyPair::generate().unwrap();
         let leaf = CertificateParams::new(vec!["worker-b.test".to_string()])
             .unwrap()
-            .signed_by(&leaf_key, &root, &root_key)
+            .signed_by(&leaf_key, &issuer)
             .unwrap();
         let other_key = KeyPair::generate().unwrap();
         let other = CertificateParams::new(vec!["worker-c.test".to_string()])
