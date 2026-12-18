@@ -3123,6 +3123,7 @@ provider = "grok"            # optional; empty (and no providers) = grok-kind fi
 # order after the session pin and --provider.
 # [tui]
 # providers = ["grok", "claude"]
+# theme = "dark"            # "dark" (default), "light", or "plain" (NO_COLOR forces "plain"; ATR_TUI_THEME overrides)
 
 # Class lists. The label on the task is the class; nothing else is inferred.
 # Testing is not strict (a fully unusable list falls through to the global order).

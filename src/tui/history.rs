@@ -16,10 +16,9 @@ pub struct InputHistory {
 
 impl InputHistory {
     pub fn push(&mut self, line: &str) {
-        let t = line.trim();
-        if t.is_empty() {
+        let Some(t) = super::normalize_draft(line) else {
             return;
-        }
+        };
         if self.entries.last().map(String::as_str) != Some(t) {
             self.entries.push(t.to_string());
             if self.entries.len() > MAX_ENTRIES {
@@ -95,5 +94,12 @@ mod tests {
         assert!(h.entries.is_empty());
         h.push("/help");
         assert_eq!(h.up("").as_deref(), Some("/help"));
+    }
+
+    #[test]
+    fn push_keeps_leading_indentation_and_strips_outer_newlines() {
+        let mut h = InputHistory::default();
+        h.push("\n  indented\n\tsecond line\n");
+        assert_eq!(h.up("").as_deref(), Some("  indented\n\tsecond line"));
     }
 }
