@@ -2083,3 +2083,70 @@ fn the_in_process_worker_report_is_keyed_but_a_forged_one_for_it_is_not() {
     assert!(outbox(&hub) > 0);
     assert!(paused(&hub));
 }
+
+/// A doorbell answer (the hub took only the heartbeat, no key) keeps the
+/// worker's events, so they go again once the key is accepted; the hub-side
+/// unkeyed fail event is not read, and the keyed resend is.
+#[test]
+fn a_doorbell_answer_keeps_the_workers_events_for_a_keyed_report() {
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    s.db.upsert_task("app-repo-7", "app-repo", Some(7)).unwrap();
+    rep.step(&s, &cfg, &tgt).expect("boot report");
+    rep.settle(&s, 0, &Ok(Value::Null));
+    s.db.set_status("app-repo-7", "running").unwrap();
+    let r = rep.step(&s, &cfg, &tgt).expect("start is due");
+    assert_eq!(kinds(&r.events), vec![pair("start", "app-repo-7")]);
+    rep.settle(
+        &s,
+        r.events.len(),
+        &Ok(json!({"ok": true, "doorbell": true, "hub_version": "0.1.99"})),
+    );
+    let link = delivery(&cfg, &s.db).unwrap();
+    assert_eq!((link.failures, link.pending_events), (0, 1));
+    // The next report carries the same event again.
+    rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
+    let r = rep.step(&s, &cfg, &tgt).expect("kept event goes again");
+    assert_eq!(kinds(&r.events), vec![pair("start", "app-repo-7")]);
+    rep.settle(&s, r.events.len(), &Ok(json!({"ok": true})));
+    assert_eq!(delivery(&cfg, &s.db).unwrap().pending_events, 0);
+}
+
+/// The hub's `intake_paused` is kept by an unkeyed report in the same write
+/// as the heartbeat (no read-then-write gap).
+#[test]
+fn the_db_keeps_the_stored_pause_for_an_unkeyed_heartbeat() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let row = |paused: bool| HubHeartbeat {
+        worker: "m1".into(),
+        at: crate::db::now_rfc3339(),
+        detail: serde_json::to_string(&Beat {
+            intake_paused: paused,
+            ..Beat::default()
+        })
+        .unwrap(),
+        ..HubHeartbeat::default()
+    };
+    let stored = || {
+        let rows = hub.db.hub_heartbeats().unwrap();
+        serde_json::from_str::<Beat>(&rows[0].detail)
+            .unwrap()
+            .intake_paused
+    };
+    hub.db
+        .hub_record_heartbeat_keeping_pause(&row(true))
+        .unwrap();
+    assert!(!stored(), "nothing stored yet: unkeyed cannot pause");
+    hub.db.hub_record_heartbeat(&row(true)).unwrap();
+    assert!(stored());
+    hub.db
+        .hub_record_heartbeat_keeping_pause(&row(false))
+        .unwrap();
+    assert!(stored(), "unkeyed cannot resume");
+    hub.db.hub_record_heartbeat(&row(false)).unwrap();
+    assert!(!stored());
+}

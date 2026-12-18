@@ -970,6 +970,8 @@ pub struct Reporter {
     held_in_flight: Vec<(String, String)>,
     /// Ids of the task alert cards the report in flight carries (#447).
     alerts_in_flight: Vec<String>,
+    /// The hub answered a report as a doorbell (no key) and this was logged.
+    keyless_warned: bool,
     /// Revision of `shared.prompt_alert` last sent (#510).
     prompt_alert_rev: u64,
 }
@@ -1125,7 +1127,23 @@ impl Reporter {
         let target = self.target.clone();
         let was_failing = self.failures > 0;
         match result {
+            Ok(reply) if reply.get("doorbell").and_then(Value::as_bool) == Some(true) => {
+                // No key: the hub stored the heartbeat and nothing else.
+                // Keep the events, cards and acks for a report with the key.
+                self.held_in_flight.clear();
+                self.alerts_in_flight.clear();
+                self.hub_version = hub_version_of(reply);
+                self.booted = true;
+                self.last_ok = Some(Instant::now());
+                self.last_ok_at = crate::db::now_rfc3339();
+                self.failures = 0;
+                if !self.keyless_warned {
+                    tracing::warn!("the hub took this worker's report without its key (it is a doorbell only); events and cards are kept until the key is accepted: check [hub_report] command_token_file");
+                    self.keyless_warned = true;
+                }
+            }
             Ok(reply) => {
+                self.keyless_warned = false;
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);
@@ -1740,19 +1758,7 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
     {
         beat.slots = None;
     }
-    // The hub's watch reads `intake_paused` from the stored heartbeat: an
-    // unkeyed report keeps the last stored value instead of setting it.
     let trusted = keyed || cfg.hub.command_token_file.is_none();
-    if !trusted {
-        beat.intake_paused = shared
-            .db
-            .hub_heartbeats()
-            .unwrap_or_default()
-            .iter()
-            .find(|h| h.worker == worker.name)
-            .and_then(|h| serde_json::from_str::<Beat>(&h.detail).ok())
-            .is_some_and(|b| b.intake_paused);
-    }
     let now = crate::db::now_rfc3339();
     let last = events.last();
     let row = HubHeartbeat {
@@ -1769,7 +1775,14 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
         last_event_at: if last.is_some() { now } else { String::new() },
         reports: 0,
     };
-    if let Err(e) = shared.db.hub_record_heartbeat(&row) {
+    // The hub's watch reads `intake_paused` from the stored heartbeat: an
+    // unkeyed report keeps the stored value.
+    let stored = if trusted {
+        shared.db.hub_record_heartbeat(&row)
+    } else {
+        shared.db.hub_record_heartbeat_keeping_pause(&row)
+    };
+    if let Err(e) = stored {
         tracing::warn!(worker = %worker.name, "hub: heartbeat not stored: {e:#}");
         return refuse(500, "the hub could not store the report");
     }
@@ -1913,6 +1926,9 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
         code: 200,
         body: json!({
             "ok": true,
+            // The hub took only the heartbeat: the worker keeps its events,
+            // cards and cancel acks and sends them again with the key.
+            "doorbell": !trusted,
             "worker": worker.name,
             "hub_version": crate::VERSION,
             "events": events.len(),
