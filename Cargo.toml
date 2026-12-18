@@ -11,7 +11,7 @@ default-run = "atr"
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.7", default-features = false, features = ["json", "tokio", "http1"] }
+axum = { version = "0.8", default-features = false, features = ["json", "tokio", "http1"] }
 clap = { version = "4", features = ["derive", "env"] }
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 crossterm = "0.28"
