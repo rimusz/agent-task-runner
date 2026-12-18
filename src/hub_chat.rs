@@ -1194,14 +1194,14 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
     let check = " Check /status before trying again.";
     match resp {
         Ok(r) => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             match body.get("outgoing").cloned().map(serde_json::from_value::<Vec<Out>>) {
                 Some(Ok(outs)) => Ok(outs),
                 _ => Err(format!("worker {name} answered without a result.{check}")),
             }
         }
         Err(ureq::Error::Status(code, r)) => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             let why = body.get("error").and_then(Value::as_str).unwrap_or("");
             Err(match code {
                 401 => format!("worker {name} refused the key: its [hub_report] command_token_file must hold the same key as [hub] command_token_file on the hub.{unchanged}"),
@@ -1351,7 +1351,7 @@ fn test_seam(b: ureq::AgentBuilder) -> ureq::AgentBuilder {
 // ------------------------------------------------------------- worker side
 
 /// Worker side reply: HTTP code and JSON body.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Reply {
     pub code: u16,
     pub body: Value,
@@ -1464,7 +1464,33 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     // when its answer was lost, and a repeat changes nothing.
     let once =
         (req.kind == Kind::Chat && !req.id.is_empty()).then(|| format!("{META_REQ}{}", req.id));
-    if let Some(meta) = &once {
+    // #555: one copy of a message id runs at a time. Two copies that arrive
+    // together (the hub's retry over a new connection while the first still
+    // runs) would both pass the read below and both queue it. A copy that
+    // finds the id running waits for the first one and answers with its
+    // reply (or its error): the hub keeps whatever the retry returns, so an
+    // empty answer here would lose a reply that only rode on the first.
+    let running = match once.as_deref().map(RunningId::claim) {
+        Some(Claim::Wait(slot)) => {
+            tracing::info!(id = %req.id, "worker chat: the hub sent a message again while the first copy still runs; waiting for its answer");
+            return slot.wait(TIMEOUT);
+        }
+        Some(Claim::Run(guard)) => Some(guard),
+        None => None,
+    };
+    #[cfg(test)]
+    after_claim(&req.id);
+    let reply = run_once(shared, &req, once.as_deref());
+    if let Some(guard) = running {
+        guard.finish(&reply);
+    }
+    reply
+}
+
+/// [`receive`] past the claim: take `req` once (`once` is its `meta` row),
+/// or answer a repeat with the stored reply.
+fn run_once(shared: &Shared, req: &Request, once: Option<&str>) -> Reply {
+    if let Some(meta) = once {
         let now = now().as_second();
         for (id, at) in shared.db.meta_with_prefix(META_REQ).unwrap_or_default() {
             if at
@@ -1495,10 +1521,10 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
             return Reply { code: 200, body };
         }
     }
-    let ran = crate::telegram::run_forwarded(shared, &req);
+    let ran = crate::telegram::run_forwarded(shared, req);
     // Recorded once it is taken: a stop in between can at worst take a
     // repeat again, never lose the message.
-    if let (Ok(_), Some(meta)) = (&ran, &once) {
+    if let (Ok(_), Some(meta)) = (&ran, once) {
         shared
             .db
             .meta_set(meta, &now().as_second().to_string())
@@ -1537,6 +1563,114 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
             Reply { code: 200, body }
         }
         Err((code, why)) => err(code, &why),
+    }
+}
+
+/// A chat message id that runs in this process now (#555): the claim is
+/// taken and checked in one step under a lock, and given back on drop. A
+/// later copy of the id waits on the [`Slot`] for the first copy's reply.
+struct RunningId {
+    id: String,
+    slot: std::sync::Arc<Slot>,
+}
+
+/// The reply of the copy that runs, for the copies that wait for it.
+#[derive(Default)]
+struct Slot {
+    done: std::sync::Mutex<Option<Reply>>,
+    ready: std::sync::Condvar,
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+enum Claim {
+    /// This copy runs the message.
+    Run(RunningId),
+    /// Another copy runs it now: wait for its reply.
+    Wait(std::sync::Arc<Slot>),
+}
+
+static RUNNING_IDS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Slot>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+impl RunningId {
+    fn claim(id: &str) -> Claim {
+        let mut ids = crate::util::lock_or_recover(&RUNNING_IDS);
+        if let Some(slot) = ids.get(id) {
+            return Claim::Wait(slot.clone());
+        }
+        let slot = std::sync::Arc::new(Slot::default());
+        ids.insert(id.to_string(), slot.clone());
+        Claim::Run(RunningId {
+            id: id.to_string(),
+            slot,
+        })
+    }
+
+    /// Hand `reply` to the copies that wait, and give the id back.
+    fn finish(self, reply: &Reply) {
+        *crate::util::lock_or_recover(&self.slot.done) = Some(reply.clone());
+    }
+}
+
+impl Slot {
+    /// The first copy's reply once it is done; an error (never an empty
+    /// success) when it stops without one or takes longer than `limit`.
+    fn wait(&self, limit: Duration) -> Reply {
+        #[cfg(test)]
+        self.waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let done = crate::util::lock_or_recover(&self.done);
+        let (done, _) = self
+            .ready
+            .wait_timeout_while(done, limit, |d| d.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match done.as_ref() {
+            Some(reply) => reply.clone(),
+            None => err(
+                503,
+                "the first copy of this message still runs; try again later",
+            ),
+        }
+    }
+}
+
+/// Tests: run once by the copy of chat id `.0` that took the claim, to hold
+/// it while a second copy comes.
+#[cfg(test)]
+type AfterClaim = (String, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+static AFTER_CLAIM: std::sync::Mutex<Option<AfterClaim>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn after_claim(id: &str) {
+    let hook = {
+        let mut h = crate::util::lock_or_recover(&AFTER_CLAIM);
+        match h.as_ref() {
+            Some((want, _)) if want == id => h.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, f)) = hook {
+        f();
+    }
+}
+
+impl Drop for RunningId {
+    fn drop(&mut self) {
+        // Out of the set first: a copy that comes after this sees the
+        // stored row, not a slot nobody fills.
+        crate::util::lock_or_recover(&RUNNING_IDS).remove(&self.id);
+        let mut done = crate::util::lock_or_recover(&self.slot.done);
+        if done.is_none() {
+            *done = Some(err(
+                500,
+                "the first copy of this message stopped without an answer",
+            ));
+        }
+        drop(done);
+        self.slot.ready.notify_all();
     }
 }
 

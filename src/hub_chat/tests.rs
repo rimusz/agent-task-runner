@@ -1033,3 +1033,41 @@ mod layouts;
 mod listings;
 mod local;
 mod placement;
+
+/// #555: one copy of a chat message id runs at a time; a second copy waits
+/// for the first one's reply, and the claim is given back when it is done.
+#[test]
+fn a_chat_message_id_runs_once_at_a_time() {
+    let super::Claim::Run(first) = super::RunningId::claim("chat-555-a") else {
+        panic!("first copy runs");
+    };
+    let super::Claim::Wait(slot) = super::RunningId::claim("chat-555-a") else {
+        panic!("second copy waits");
+    };
+    assert!(
+        matches!(super::RunningId::claim("chat-555-b"), super::Claim::Run(_)),
+        "another id runs"
+    );
+    first.finish(&super::Reply {
+        code: 200,
+        body: json!({"ok": true, "outgoing": [{"text": "hi"}]}),
+    });
+    assert_eq!(
+        slot.wait(Duration::from_secs(5)).body["outgoing"][0]["text"],
+        "hi"
+    );
+    assert!(
+        matches!(super::RunningId::claim("chat-555-a"), super::Claim::Run(_)),
+        "free again"
+    );
+    // A first copy that stops without an answer gives the waiter an error,
+    // never an empty success.
+    let super::Claim::Run(first) = super::RunningId::claim("chat-555-c") else {
+        panic!("runs");
+    };
+    let super::Claim::Wait(slot) = super::RunningId::claim("chat-555-c") else {
+        panic!("waits");
+    };
+    drop(first);
+    assert_eq!(slot.wait(Duration::from_secs(5)).code, 500);
+}

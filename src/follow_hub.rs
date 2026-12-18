@@ -935,7 +935,7 @@ fn release_notes(repo: &str, version: &str) -> Result<String> {
         .set("User-Agent", "atr")
         .call()
         .with_context(|| format!("GET {url}"))?;
-    let v: Value = resp.into_json().context("release JSON")?;
+    let v: Value = crate::util::read_json(resp).context("release JSON")?;
     Ok(v.get("body")
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -958,7 +958,7 @@ pub fn wait_health(listen: &str, version: &str, limit: Duration) -> Result<Strin
     let mut last = String::new();
     loop {
         if let Ok(r) = agent.get(&url).call() {
-            let v: Value = r.into_json().unwrap_or(Value::Null);
+            let v: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             last = v
                 .get("version")
                 .and_then(Value::as_str)

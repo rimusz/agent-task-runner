@@ -145,6 +145,35 @@ pub fn add(
         );
     }
 
+    crate::config_edit::locked(config_path, || {
+        add_entry(config_path, name, &label, url, &caps, &problems, &o)
+    })?;
+
+    let mut msg = format!("added worker {name} (label {label})\n");
+    if problems.is_empty() {
+        msg.push_str("check passed: /status reachable, github_auth ok, capabilities match\n");
+    } else {
+        msg.push_str("written with enabled = false; failed check:\n");
+        for p in &problems {
+            msg.push_str(&format!("  - {p}\n"));
+        }
+    }
+    msg.push_str(&format!(
+        "make sure the repo has the labels {label}, {label}:ios and {label}:android; and the worker's [[repo]] label lists them\n"
+    ));
+    Ok(msg)
+}
+
+/// The `[[worker]]` entry [`add`] writes, under the config lock (#555).
+fn add_entry(
+    config_path: &Path,
+    name: &str,
+    label: &str,
+    url: &str,
+    caps: &[String],
+    problems: &[String],
+    o: &AddOpts<'_>,
+) -> Result<()> {
     let mut doc = read_doc(config_path)?;
     if !doc.contains_key("worker") {
         doc["worker"] = Item::ArrayOfTables(ArrayOfTables::new());
@@ -154,7 +183,7 @@ pub fn add(
         .ok_or_else(|| anyhow::anyhow!("[[worker]] is not an array of tables"))?;
     let mut t = Table::new();
     t["name"] = Item::Value(TomlValue::from(name));
-    t["label"] = Item::Value(TomlValue::from(label.as_str()));
+    t["label"] = Item::Value(TomlValue::from(label));
     if o.local {
         t["local"] = Item::Value(TomlValue::from(true));
     } else {
@@ -162,7 +191,7 @@ pub fn add(
     }
     if !caps.is_empty() {
         let mut a = Array::new();
-        for c in &caps {
+        for c in caps {
             a.push(c.as_str());
         }
         t["capabilities"] = Item::Value(TomlValue::Array(a));
@@ -184,26 +213,16 @@ pub fn add(
     // Same validation the daemon applies (unique name/label, one local, ...).
     crate::config::parse_config_toml(&text).context("the new [[worker]] entry is not valid")?;
     crate::config_edit::backup_config(config_path)?;
-    std::fs::write(config_path, text)
-        .with_context(|| format!("write {}", config_path.display()))?;
+    crate::config_edit::write_atomic(config_path, &text)?;
     sighup(config_path);
-
-    let mut msg = format!("added worker {name} (label {label})\n");
-    if problems.is_empty() {
-        msg.push_str("check passed: /status reachable, github_auth ok, capabilities match\n");
-    } else {
-        msg.push_str("written with enabled = false; failed check:\n");
-        for p in &problems {
-            msg.push_str(&format!("  - {p}\n"));
-        }
-    }
-    msg.push_str(&format!(
-        "make sure the repo has the labels {label}, {label}:ios and {label}:android; and the worker's [[repo]] label lists them\n"
-    ));
-    Ok(msg)
+    Ok(())
 }
 
 pub fn remove(config_path: &Path, name: &str) -> Result<String> {
+    crate::config_edit::locked(config_path, || remove_unlocked(config_path, name))
+}
+
+fn remove_unlocked(config_path: &Path, name: &str) -> Result<String> {
     let mut doc = read_doc(config_path)?;
     let arr = doc
         .get_mut("worker")
@@ -222,8 +241,7 @@ pub fn remove(config_path: &Path, name: &str) -> Result<String> {
         "removing this worker would leave the config invalid (is it the hub's only local worker?)",
     )?;
     crate::config_edit::backup_config(config_path)?;
-    std::fs::write(config_path, text)
-        .with_context(|| format!("write {}", config_path.display()))?;
+    crate::config_edit::write_atomic(config_path, &text)?;
     sighup(config_path);
     Ok(format!(
         "removed worker {name}; its host's token and tasks are untouched, and issues already labelled for it keep that label\n"
@@ -236,6 +254,10 @@ pub fn remove(config_path: &Path, name: &str) -> Result<String> {
 /// does not clear it; only undrain does. `drain` stays in step so a config
 /// that only reads `drain` still sees the worker as drained.
 pub fn set_drain(config_path: &Path, name: &str, drain: bool) -> Result<String> {
+    crate::config_edit::locked(config_path, || set_drain_unlocked(config_path, name, drain))
+}
+
+fn set_drain_unlocked(config_path: &Path, name: &str, drain: bool) -> Result<String> {
     let cfg = crate::config::load_config(config_path)?;
     let worker = crate::hub_config::find_worker(&cfg.workers, name)?;
     let canonical = worker.name.clone();
@@ -258,8 +280,7 @@ pub fn set_drain(config_path: &Path, name: &str, drain: bool) -> Result<String> 
     let text = doc.to_string();
     crate::config::parse_config_toml(&text).context("config would be invalid after this edit")?;
     crate::config_edit::backup_config(config_path)?;
-    std::fs::write(config_path, text)
-        .with_context(|| format!("write {}", config_path.display()))?;
+    crate::config_edit::write_atomic(config_path, &text)?;
     sighup(config_path);
     let shown = if canonical == name.trim() {
         canonical.clone()

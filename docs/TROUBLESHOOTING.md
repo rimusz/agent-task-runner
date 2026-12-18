@@ -131,7 +131,7 @@ repo (`shadow`), with the token env var NAME used. The Telegram assistant is
 not a repo: it has its own line (`Telegram assistant: provider …, workspace …,
 N chats / M runs in the last 24 hours, last activity …`), also in `atr status` and
 `dashboard.json` / `status --json` under `telegram_assistant`; the top-level default repo is hidden while GitHub
-intake is off. Finished rows link to `tasks/<key>/result`, show the finish
+intake is off. Finished rows link to `tasks/<key>/result` (from another device that link answers 401: it needs the bearer token, #555), show the finish
 time as `HH:MM` (full date on hover) and `provider / model`. Telegram assistant
 tasks (`tg<chat id>`) are left out of Finished (they are summarized on the
 Telegram assistant line) but still count in Today and provider totals. Table headers, names, numbers
