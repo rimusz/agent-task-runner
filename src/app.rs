@@ -1910,6 +1910,7 @@ pub fn print_tasks(
     }
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
+    println!("key\trepo\tstatus\tprovider\tsession\tworktree\tshadow\tupdated");
     // Sampled once for the whole list, on the first queued task.
     let mut view: Option<QueuedWaitView> = None;
     for t in shared.db.list_tasks()? {
@@ -2614,7 +2615,12 @@ pub fn run_status(shared: &Shared, cli: &StatusCli) -> ExitCode {
             });
         }
         let interval = Duration::from_secs(secs);
+        let redraw = io::stdout().is_terminal();
         loop {
+            if redraw {
+                print!("\x1b[H\x1b[2J");
+                let _ = io::stdout().flush();
+            }
             let last = print_status_once(shared, cli);
             if sleep_or_stdin_eof(interval, &rx, tty) {
                 return check_exit(cli, &last);
