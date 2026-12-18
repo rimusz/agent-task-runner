@@ -10,14 +10,18 @@
 //! returns `status: unknown`. Antigravity (`agy`) is not an HTTP GET: the
 //! cache refresh runs `agy usage --json` (20s, read-only, no agent turn, no login).
 //! One provider's failure does not drop the others.
-//! Results are cached in memory for about five minutes.
+//! Results are cached in memory for about five minutes. The same meter rows
+//! (never session tokens) are also stored on the state db passed to
+//! [`refresh`], and the dashboard snapshot reads that copy so one state db
+//! cannot show another db's meters.
 
 use crate::config::Provider;
 use crate::db::Db;
 use crate::rfc3339;
+use crate::util::ResultLogExt;
 use anyhow::Result;
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -40,27 +44,55 @@ const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Shown as the Codex dashboard `plan_line` with no `unknown:` prefix.
 pub const CODEX_API_KEY_REASON: &str = "codex auth is an API key; usage not supported";
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PlanRow {
     pub provider: String,
     pub metric: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pct: Option<f64>,
     /// UTC RFC 3339.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
     pub source: String,
     pub read_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// `ok`, `unknown`, or `error`.
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// `meta` key for the meter rows of this state db. No session tokens.
+const STORED_ROWS_KEY: &str = "plan_usage_rows";
+
+/// Meter rows last written by [`refresh`] for `db`. Empty when this state db
+/// has not been refreshed. This is what the dashboard snapshot reads.
+pub fn stored_rows(db: &Db) -> Vec<PlanRow> {
+    let Ok(Some(raw)) = db.meta_get(STORED_ROWS_KEY) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Test helper: write `rows` as this state db's stored meters.
+#[cfg(test)]
+pub(crate) fn store_rows_for_test(db: &Db, rows: Vec<PlanRow>) {
+    let _ = remember(db, rows);
+}
+
+fn remember(db: &Db, rows: Vec<PlanRow>) -> Vec<PlanRow> {
+    cache_put(rows);
+    let rows = cache_get().unwrap_or_default();
+    if let Ok(raw) = serde_json::to_string(&rows) {
+        db.meta_set(STORED_ROWS_KEY, &raw)
+            .or_log("store plan meter rows on the state db");
+    }
+    rows
 }
 
 struct Cache {
@@ -263,8 +295,7 @@ pub async fn refresh(providers: &[Provider], db: &Db) -> Vec<PlanRow> {
             .into_iter()
             .map(|t| unknown(&t.name, "plan", "ATR_PLAN_USAGE=off", &read_at))
             .collect();
-        cache_put(rows);
-        return cache_get().unwrap_or_default();
+        return remember(db, rows);
     }
     let targets = targets_from(providers);
     let home = session_home();
@@ -347,8 +378,7 @@ pub async fn refresh(providers: &[Provider], db: &Db) -> Vec<PlanRow> {
     rows.extend(stored_if_missing(&rows, stored));
     let mut rows = hide_placeholder_when_stored_ok(rows);
     rows.sort_by(|a, b| (&a.provider, &a.metric).cmp(&(&b.provider, &b.metric)));
-    cache_put(rows);
-    cache_get().unwrap_or_default()
+    remember(db, rows)
 }
 
 impl Clone for Target {
