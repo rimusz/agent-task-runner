@@ -19,9 +19,10 @@ with SIGHUP (`atr providers` edits do that) or `atr service restart`.
 
 ### Key index
 
-Every key in [`config/example.toml`](../config/example.toml), one line.
-The link is the section that explains it. A table not in the example is at the end.
-`atr doctor` warns on a key this file does not know.
+Every key in [`config/example.toml`](../config/example.toml), one line. A key that
+the example only mentions in prose is under "Also documented here". The link is
+the section that explains it. `atr doctor` warns on a key the schema ignores
+(`config keys`, with the nearest valid name).
 
 **Top level** — [Top level](#useful-keys)
 
@@ -40,12 +41,11 @@ The link is the section that explains it. A table not in the example is at the e
 - `task_key_prefix` — [Top level](#useful-keys)
 - `max_prompt_bytes` — [Top level](#useful-keys)
 - `display_timezone` — [Top level](#useful-keys)
-- `driver` — [Top level](#useful-keys)
-- `overflow_on_cap` — [Top level](#useful-keys)
 
 **[ui]** — [[ui]](#display-timezone)
 
 - `[ui] timezone` — [[ui]](#display-timezone)
+- `[ui] driver` — [[ui]](#display-timezone)
 
 **[planner]** — [[planner]](#choosing-the-driver-provider-and-model)
 
@@ -84,7 +84,6 @@ The link is the section that explains it. A table not in the example is at the e
 **[update]** — [[update]](#useful-keys)
 
 - `[update] github_repo` — [[update]](#useful-keys)
-- `[update] Empty` — [[update]](#useful-keys)
 
 **[tui]** — [[tui]](#useful-keys)
 
@@ -112,6 +111,7 @@ The link is the section that explains it. A table not in the example is at the e
 - `[[repo]] enabled` — [[[repo]]](#repos)
 - `[[repo]] branch_prefix` — [[[repo]]](#repos)
 - `[[repo]] base` — [[[repo]]](#repos)
+- `[[repo]] system_prompt_file` — [[[repo]]](#repos)
 - `[[repo]] max_parallel` — [[[repo]]](#repos)
 
 **[[source]]** — [[[source]]](#inbox-folder)
@@ -129,6 +129,7 @@ The link is the section that explains it. A table not in the example is at the e
 - `[shadow] poll_interval` — [[shadow]](#sources)
 - `[shadow] max_parallel` — [[shadow]](#sources)
 - `[shadow] key_prefix` — [[shadow]](#sources)
+- `[shadow] repo_path` — [[shadow]](#sources)
 - `[shadow] gh_token_env` — [[shadow]](#sources)
 - `[shadow] record` — [[shadow]](#sources)
 - `[shadow] verify_mode` — [[shadow]](#sources)
@@ -168,7 +169,6 @@ The link is the section that explains it. A table not in the example is at the e
 - `[telegram] bot_token_env` — [[telegram]](#telegram)
 - `[telegram] allowed_chat_ids` — [[telegram]](#telegram)
 - `[telegram] allowed_user_ids` — [[telegram]](#telegram)
-- `[telegram] Empty` — [[telegram]](#telegram)
 - `[telegram] events` — [[telegram]](#telegram)
 - `[telegram] token_file` — [[telegram]](#telegram)
 - `[telegram] chat_id_file` — [[telegram]](#telegram)
@@ -271,7 +271,12 @@ The link is the section that explains it. A table not in the example is at the e
 
 **[hub.allowed_workers]** — [[hub.allowed_workers]](#hub-mode-hub-and-worker)
 
+- `[hub.allowed_workers] "owner/<repo>"` — [[hub.allowed_workers]](#hub-mode-hub-and-worker)
 - `[hub.allowed_workers] coding` — [[hub.allowed_workers]](#hub-mode-hub-and-worker)
+
+**[hub.author_agents]** — [[hub.author_agents]](#hub-mode-hub-and-worker)
+
+- `[hub.author_agents] "<login>"` — [[hub.author_agents]](#hub-mode-hub-and-worker)
 
 **[hub.cost.coding]** — [[hub.cost.coding]](#hub-mode-hub-and-worker)
 
@@ -362,6 +367,7 @@ The link is the section that explains it. A table not in the example is at the e
 - `[selfheal] lock_files` — [[selfheal]](#self-heal)
 - `[selfheal] prune_dirs` — [[selfheal]](#self-heal)
 - `[selfheal] summary_names` — [[selfheal]](#self-heal)
+- `[selfheal] overflow_on_cap` — [[selfheal]](#self-heal)
 
 **[labels.<name>]** — [[labels.<name>]](#useful-keys)
 
@@ -433,16 +439,18 @@ The link is the section that explains it. A table not in the example is at the e
 - `[proof] loop_count_fast` — [[proof]](#loop-count-by-cost-proof-loop_count_)
 - `[proof] loop_count_slow` — [[proof]](#loop-count-by-cost-proof-loop_count_)
 - `[proof] loop_minutes_threshold` — [[proof]](#loop-count-by-cost-proof-loop_count_)
-- `[proof] config_only_globs` — [[proof]](#loop-count-by-cost-proof-loop_count_)
-- `[proof] config_only_loop_flows` — [[proof]](#loop-count-by-cost-proof-loop_count_)
-- `[proof] carry_over` — [[proof]](#loop-count-by-cost-proof-loop_count_)
-- `[proof] preflight` — [[proof]](#loop-count-by-cost-proof-loop_count_)
-- `[proof] env_file` — [[proof]](#loop-count-by-cost-proof-loop_count_)
-- `[proof] ios_bundle_id` — [[proof]](#loop-count-by-cost-proof-loop_count_)
-- `[proof] android_package` — [[proof]](#loop-count-by-cost-proof-loop_count_)
 
-**Also documented here** (not all of them are in the example file)
+**[proof.repo.<name>]** — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 
+- `[proof.repo.<name>] config_only_globs` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] config_only_loop_flows` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] carry_over` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] preflight` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] env_file` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] ios_bundle_id` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] android_package` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+
+**Also documented here** (in the section, not as an assignment in the example file)
 - `[telegram.agent] enabled` — [[telegram.agent]](#telegram)
 - `[telegram.agent] providers` — [[telegram.agent]](#telegram)
 - `[telegram.agent] owner` — [[telegram.agent]](#telegram)
@@ -463,6 +471,8 @@ The link is the section that explains it. A table not in the example is at the e
 - `[selfcheck] enabled` — [[selfcheck]](#self-check-selfcheck)
 - `[swarm_awareness] enabled` — [[swarm_awareness]](#swarm-awareness)
 - `[verify] pass_env` — [Verify environment](#verify-environment)
+- `[[repo]] pr_watch` — [[[repo]]](#repos)
+- `[[provider]] keepwarm_min_tokens` — [[[provider]]](#provider-capabilities)
 
 
 ### Upgrading: app-specific values are config keys
@@ -1534,7 +1544,7 @@ its status, what is next (the open question and its options, or what done
 means), how many tasks, pull requests and issues it links, and when it last
 changed, then the items closed in the last 7 days. No task keys. The
 Items box has no action buttons. The rest of the page can still change
-the view (theme, pause refresh, tabs, filters, search, sort) and stays
+the view (theme, tabs, filters) and stays
 read-only. Where it shows: the hub dashboard (`/`
 of the hub service) when the bot runs in the hub service, and this machine's
 page (`/`, or `/machine` on a hub) when the bot runs in a single process.

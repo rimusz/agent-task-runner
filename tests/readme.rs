@@ -979,3 +979,70 @@ fn all_docs_and_skills_atr_commands_exist_in_help() {
         unknown.join("\n")
     );
 }
+
+/// The CONFIG.md key index lists every assignment in config/example.toml
+/// (read by `toml_keys`) once, and nothing else above "Also documented here".
+/// Placeholder tables (`labels.<name>`, `proof.repo.<name>`) and quoted
+/// example keys (`"owner/<repo>"`) are matched by their table or skipped.
+#[test]
+fn config_md_key_index_matches_the_example_config() {
+    let plain = |k: &str| {
+        !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let norm = |t: &str| {
+        if t.starts_with("labels.") {
+            "labels.<name>".to_string()
+        } else if t.starts_with("proof.repo.") {
+            "proof.repo.<name>".to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    let example: BTreeSet<(String, String)> = toml_keys(&repo_file("config/example.toml"))
+        .into_iter()
+        .filter(|(_, k)| plain(k))
+        .map(|(t, k)| (norm(&t), k))
+        .collect();
+
+    let md = repo_file("docs/CONFIG.md");
+    let section: Vec<&str> = md
+        .lines()
+        .skip_while(|l| *l != "### Key index")
+        .skip(1)
+        .take_while(|l| !l.starts_with("### "))
+        .take_while(|l| !l.starts_with("**Also documented here"))
+        .collect();
+    assert!(!section.is_empty(), "docs/CONFIG.md has no ### Key index");
+    let mut index = BTreeSet::new();
+    for line in section {
+        let Some(rest) = line.strip_prefix("- `") else {
+            continue;
+        };
+        let Some((entry, _)) = rest.split_once('`') else {
+            continue;
+        };
+        let (table, key) = match entry.strip_prefix('[') {
+            Some(_) => {
+                let (t, k) = entry.split_once("] ").expect("`[table] key` entry");
+                let t = t.trim_start_matches('[');
+                let t = t.strip_suffix(']').unwrap_or(t);
+                (t.to_string(), k.to_string())
+            }
+            None => (String::new(), entry.to_string()),
+        };
+        if plain(&key) {
+            assert!(
+                index.insert((table.clone(), key.clone())),
+                "key index lists [{table}] {key} twice"
+            );
+        }
+    }
+    let missing: Vec<_> = example.difference(&index).collect();
+    let extra: Vec<_> = index.difference(&example).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "CONFIG.md key index vs config/example.toml: missing {missing:?}, not in the example {extra:?}"
+    );
+}

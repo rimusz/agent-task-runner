@@ -155,7 +155,7 @@ changed with `atr config set <key> <value>`; the full list is in
 
 ## Stay informed
 
-- **Dashboard.** `atr ui` opens a read-only web page (view controls only: theme, pause refresh, tabs, filters, search, sort) with running, queued and
+- **Dashboard.** `atr ui` opens a read-only web page (view controls only) with running, queued and
   finished tasks, usage, cost and tokens saved; with a hub it shows every
   machine with a plain "All good / Needs attention / Down" line. On (local
   only; [REMOTE-ACCESS.md](REMOTE-ACCESS.md) to see it from other devices).
