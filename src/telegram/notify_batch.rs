@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 
 pub(super) const MAX_BATCH_LINES: usize = 500;
 pub(super) const DEDUPE_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -132,7 +133,9 @@ pub fn flush_due(shared: &Shared) {
     crate::automations::on_tick(shared);
     // #402 suggestions: a periodic read-only pass (off: returns at once).
     super::suggestions::on_tick(shared);
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     if !cfg.enabled && bot_token(&cfg).is_none() {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
         b.items.clear();
@@ -228,7 +231,9 @@ pub(super) fn format_batch_chunks(
 }
 
 pub(super) fn flush_now(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = crate::util::read_or_recover(&shared.config)
+        .telegram
+        .clone();
     let (items, dropped) = {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
         if b.items.is_empty() {
@@ -247,7 +252,7 @@ pub(super) fn flush_now(shared: &Shared) {
 }
 
 pub(super) fn maybe_daily(shared: &Shared) {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let spec = cfg.telegram.daily_summary.trim();
     if spec.is_empty() || !cfg.telegram.enabled {
         return;
@@ -270,7 +275,10 @@ pub(super) fn maybe_daily(shared: &Shared) {
     {
         return;
     }
-    let _ = shared.db.meta_set("telegram_daily", &today);
+    shared
+        .db
+        .meta_set("telegram_daily", &today)
+        .or_log("db.meta_set");
     let text = super::format::daily_summary_text_for(shared, &tz);
     let chunks = status::split_telegram_text(&text, status::TG_MSG_LIMIT);
     // One line per day, so the log shows the digest fired (the send result
@@ -314,7 +322,7 @@ pub(super) fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
 
 #[doc(hidden)]
 pub fn clear_notify_batch() {
-    let mut b = batch().lock().unwrap();
+    let mut b = crate::util::lock_or_recover(batch());
     b.items.clear();
     b.dropped = 0;
     b.last = Instant::now();

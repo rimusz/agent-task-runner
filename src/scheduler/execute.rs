@@ -1,5 +1,6 @@
 use super::*;
 use crate::util::GitRun;
+use crate::util::ResultLogExt;
 
 pub(super) async fn run_claimed(
     shared: Arc<Shared>,
@@ -304,7 +305,8 @@ pub(super) async fn run_claimed_with_proof_timings(
                         resolved = crate::target_branch::Target::for_pr(
                             pr_num, &branch, &pr_url, cross_repo,
                         );
-                        let _ = crate::target_branch::set(&shared.db, &key, &resolved);
+                        crate::target_branch::set(&shared.db, &key, &resolved)
+                            .or_log("target_branch.set");
                     }
                     Err(e) if resolved.branch.is_empty() && !resolved.cross_repo => {
                         let why = format!(
@@ -474,7 +476,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                                     reason: "worktree slots full".into(),
                                 },
                             );
-                            let _ = shared.db.set_status(&key, "queued");
+                            shared.db.set_status(&key, "queued").or_log("db.set_status");
                             return Ok(None);
                         };
                         // Same task/session (stall retry, resume, fork, follow-up):
@@ -699,9 +701,10 @@ pub(super) async fn run_claimed_with_proof_timings(
     })?;
     shared.db.set_worktree(&key, &wt.display().to_string())?;
     if spawn_workspace_changed(task.worktree.as_deref(), &wt) {
-        let _ = shared
+        shared
             .db
-            .set_provider_session(&key, Some(&provider.name), None);
+            .set_provider_session(&key, Some(&provider.name), None)
+            .or_log("db.set_provider_session");
     }
     crate::intake::materialize_attachments(&cfg.state_db, &key, &wt)?;
     stages.mark("setup");
@@ -800,8 +803,11 @@ pub(super) async fn run_claimed_with_proof_timings(
                 provider = %provider.name,
                 "provider at limit; waiting"
             );
-            let _ = shared.db.release_pool_slots(&key);
-            let _ = shared.db.set_status(&key, "queued");
+            shared
+                .db
+                .release_pool_slots(&key)
+                .or_log("db.release_pool_slots");
+            shared.db.set_status(&key, "queued").or_log("db.set_status");
             return Ok(());
         }
     };
@@ -850,11 +856,15 @@ pub(super) async fn run_claimed_with_proof_timings(
             }
         }
     }
-    let _ = shared.db.set_run_prefix_hash(run_id, &prefix_hash);
-    let cache_sig = crate::cache_miss::RequestSignature::from_run(&provider, &prefix_hash);
-    let _ = shared
+    shared
         .db
-        .set_run_cache_sig(run_id, &cache_sig.to_json_string());
+        .set_run_prefix_hash(run_id, &prefix_hash)
+        .or_log("db.set_run_prefix_hash");
+    let cache_sig = crate::cache_miss::RequestSignature::from_run(&provider, &prefix_hash);
+    shared
+        .db
+        .set_run_cache_sig(run_id, &cache_sig.to_json_string())
+        .or_log("db.set_run_cache_sig");
     let run_started_ts = shared
         .db
         .run_by_id(run_id)
@@ -949,7 +959,10 @@ pub(super) async fn run_claimed_with_proof_timings(
     };
     stages.mark("summary");
     if let Some(h) = &handoff_text {
-        let _ = shared.db.set_run_handoff(run_id, h);
+        shared
+            .db
+            .set_run_handoff(run_id, h)
+            .or_log("db.set_run_handoff");
     }
     let dir_workspace = ws_kind == crate::task::WorkspaceKind::Dir;
     let files_dir = runner::runtime_files_dir(&cfg.state_db, &key, &wt, dir_workspace);
@@ -1100,7 +1113,10 @@ pub(super) async fn run_claimed_with_proof_timings(
             ws_kind == crate::task::WorkspaceKind::Git,
         ) {
             rendered = crate::task::insert_before_messages(&rendered, &block);
-            let _ = shared.db.record_lessons_injected(run_id, &ids);
+            shared
+                .db
+                .record_lessons_injected(run_id, &ids)
+                .or_log("db.record_lessons_injected");
         }
     }
     if assistant && !resume_delta {
@@ -1154,7 +1170,7 @@ pub(super) async fn run_claimed_with_proof_timings(
     if task.role == "plan" {
         rendered = crate::plan::plan_prompt(&rendered);
     }
-    let _ = shared.db.set_handoff(&key, None);
+    shared.db.set_handoff(&key, None).or_log("db.set_handoff");
 
     // The entry the dispatcher made for this claim keeps its `kill` cell:
     // that cell is how this run removes its own entry and only its own
@@ -1209,7 +1225,8 @@ pub(super) async fn run_claimed_with_proof_timings(
                 crate::deny::wrapper_dir(&cfg.state_db)
             };
             if wrapper {
-                let _ = crate::deny::write_wrappers(&bin, &cfg.telegram.deny.protected_branches);
+                crate::deny::write_wrappers(&bin, &cfg.telegram.deny.protected_branches)
+                    .or_log("deny.write_wrappers");
             }
             Some(bin)
         } else {
@@ -1345,11 +1362,15 @@ pub(super) async fn run_claimed_with_proof_timings(
         // the dead CLI is not a failed run: no failover, no cooldown, no
         // notify, and the task keeps the status the stop gave it.
         if let Some(sid) = result.as_ref().ok().and_then(|r| r.session_id.clone()) {
-            let _ = shared
+            shared
                 .db
-                .set_provider_session(&key, Some(&provider.name), Some(&sid));
+                .set_provider_session(&key, Some(&provider.name), Some(&sid))
+                .or_log("db.set_provider_session");
         }
-        let _ = shared.db.finish_turn(turn_id, "interrupted");
+        shared
+            .db
+            .finish_turn(turn_id, "interrupted")
+            .or_log("db.finish_turn");
         tracing::info!(
             task = %key,
             run = run_id,
@@ -1361,21 +1382,26 @@ pub(super) async fn run_claimed_with_proof_timings(
     if shared.db.run_outcome(run_id)?.as_deref() == Some("interrupted") {
         let reported = result.as_ref().ok().and_then(|r| r.session_id.clone());
         if let Some(sid) = &reported {
-            let _ = shared
+            shared
                 .db
-                .set_provider_session(&key, Some(&provider.name), Some(sid));
+                .set_provider_session(&key, Some(&provider.name), Some(sid))
+                .or_log("db.set_provider_session");
         }
         let resumable =
             interrupted_session_resumable(reported.as_deref(), session.as_deref(), new_session);
         if !resumable {
             // Nothing to resume: forget the session and hand this run's
             // messages to the next (fresh) run together with the new ones.
-            let _ = shared
+            shared
                 .db
-                .set_provider_session(&key, Some(&provider.name), None);
+                .set_provider_session(&key, Some(&provider.name), None)
+                .or_log("db.set_provider_session");
             shared.db.unconsume_run(run_id)?;
         }
-        let _ = shared.db.finish_turn(turn_id, "interrupted");
+        shared
+            .db
+            .finish_turn(turn_id, "interrupted")
+            .or_log("db.finish_turn");
         let next = if shared.db.pending_messages(&key)?.is_empty() {
             "waiting"
         } else {
@@ -1388,12 +1414,16 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
 
     if shared.db.run_outcome(run_id)?.as_deref() == Some("cancelled") {
-        let _ = shared.db.finish_turn(turn_id, "cancelled");
+        shared
+            .db
+            .finish_turn(turn_id, "cancelled")
+            .or_log("db.finish_turn");
         if let Ok(r) = &result {
             if let Some(sid) = &r.session_id {
-                let _ = shared
+                shared
                     .db
-                    .set_provider_session(&key, Some(&provider.name), Some(sid));
+                    .set_provider_session(&key, Some(&provider.name), Some(sid))
+                    .or_log("db.set_provider_session");
             }
         }
         tracing::info!(task = %key, "run was force-cancelled; no provider cooldown");
@@ -1429,7 +1459,7 @@ pub(super) async fn run_claimed_with_proof_timings(
                 &task,
             );
             if records_shadow {
-                let _ = crate::shadow::record_after_run(
+                crate::shadow::record_after_run(
                     &cfg,
                     &shared.db,
                     &key,
@@ -1438,7 +1468,8 @@ pub(super) async fn run_claimed_with_proof_timings(
                     run_id,
                     "unavailable",
                     &crate::providers::UsageNumbers::default(),
-                );
+                )
+                .or_log("shadow.record_after_run");
             }
             let result = runner::RunResult {
                 outcome: "unavailable".into(),
@@ -1542,12 +1573,15 @@ pub(super) async fn run_claimed_with_proof_timings(
         cache_lifetime: crate::cache_miss::effective_cache_lifetime(&provider),
         hit_threshold: cfg.cache_hit_warn_threshold,
     });
-    let _ = shared.db.set_run_cache_classification(
-        run_id,
-        classification.class.as_str(),
-        &classification.reason,
-        classification.idle_secs,
-    );
+    shared
+        .db
+        .set_run_cache_classification(
+            run_id,
+            classification.class.as_str(),
+            &classification.reason,
+            classification.idle_secs,
+        )
+        .or_log("db.set_run_cache_classification");
     if classification.class == crate::cache_miss::CacheClass::Avoidable {
         tracing::warn!(
             provider = %provider.name,
@@ -1556,11 +1590,14 @@ pub(super) async fn run_claimed_with_proof_timings(
             reason = %classification.reason,
             "avoidable prompt-cache miss"
         );
-        let _ = shared.db.insert_event(
-            run_id,
-            "cache_miss",
-            &classification.event_json(&provider.name, &key, run_id),
-        );
+        shared
+            .db
+            .insert_event(
+                run_id,
+                "cache_miss",
+                &classification.event_json(&provider.name, &key, run_id),
+            )
+            .or_log("db.insert_event");
         notify_run(
             &shared,
             &cfg,
@@ -1779,21 +1816,20 @@ pub(super) async fn run_claimed_with_proof_timings(
     }
     if cfg.checklist.enabled {
         if let Some(text) = crate::checklist::load(&wt, cfg.checklist.max_bytes) {
-            let _ = shared.db.set_run_checklist(run_id, &text);
+            shared
+                .db
+                .set_run_checklist(run_id, &text)
+                .or_log("db.set_run_checklist");
         }
     }
 
     if result.outcome == "limit" {
-        let _ = crate::quota::record_limit_for_run(
-            &shared.db,
-            &provider.name,
-            &result,
-            &Clock::system(),
-        );
+        crate::quota::record_limit_for_run(&shared.db, &provider.name, &result, &Clock::system())
+            .or_log("quota.record_limit_for_run");
     }
 
     if records_shadow {
-        let _ = crate::shadow::record_after_run(
+        crate::shadow::record_after_run(
             &cfg,
             &shared.db,
             &key,
@@ -1802,7 +1838,8 @@ pub(super) async fn run_claimed_with_proof_timings(
             run_id,
             &final_outcome,
             &result.usage,
-        );
+        )
+        .or_log("shadow.record_after_run");
     }
 
     let match_on = if check_only_ok && git_changed {
@@ -1821,7 +1858,10 @@ pub(super) async fn run_claimed_with_proof_timings(
             shared.db.set_stall_retries(&key, 0)?;
             shared.db.clear_retry(&key)?;
             shared.db.set_tried(&key, None)?;
-            let _ = shared.db.set_degraded_until(&provider.name, None);
+            shared
+                .db
+                .set_degraded_until(&provider.name, None)
+                .or_log("db.set_degraded_until");
             let text = crate::output::last_text(&shared, &key);
             let diff = shared
                 .db
@@ -1888,7 +1928,10 @@ pub(super) async fn run_claimed_with_proof_timings(
             shared.db.set_stall_retries(&key, 0)?;
             shared.db.clear_retry(&key)?;
             shared.db.set_tried(&key, None)?;
-            let _ = shared.db.set_degraded_until(&provider.name, None);
+            shared
+                .db
+                .set_degraded_until(&provider.name, None)
+                .or_log("db.set_degraded_until");
             let v = verify.unwrap_or_default();
             if v.reason.as_deref() == Some("tests_modified") {
                 let model_text = crate::output::last_text(&shared, &key);
@@ -2310,10 +2353,12 @@ pub(super) async fn run_claimed_with_proof_timings(
             if deliver_report {
                 if let Err(e) = crate::output::finalize_with_text(&shared, &key, Some(&report)) {
                     tracing::warn!(task = %key, "proof hard fail output delivery: {e:#}");
-                    let _ = crate::output::capture_with(&shared, &key, Some(&report));
+                    crate::output::capture_with(&shared, &key, Some(&report))
+                        .or_log("output.capture_with");
                 }
             } else {
-                let _ = crate::output::capture_with(&shared, &key, Some(&report));
+                crate::output::capture_with(&shared, &key, Some(&report))
+                    .or_log("output.capture_with");
             }
             shared.db.set_status(&key, "failed")?;
             let summary = crate::status::first_line(&report, 180);
@@ -2381,7 +2426,7 @@ pub(super) async fn run_claimed_with_proof_timings(
         && noop.is_none()
         && !task.check_only
     {
-        let _ = crate::output::capture(&shared, &key);
+        crate::output::capture(&shared, &key).or_log("output.capture");
     }
     if assistant {
         // #400 review: a chat turn that ended for good starts the next
@@ -2526,7 +2571,10 @@ fn refuse_pr_code_target(
     let result = format!("VERDICT: NOT PROVEN — {why}");
     shared.db.set_task_result(key, &result, "", None)?;
     shared.db.set_status(key, "needs_attention")?;
-    let _ = shared.db.release_pool_slots(key);
+    shared
+        .db
+        .release_pool_slots(key)
+        .or_log("db.release_pool_slots");
     crate::runnerlock::release_for_task(cfg, key);
     notify_run(shared, cfg, notify::Event::NeedsAttention, &result, task);
     let ending = if push_refused {
@@ -2558,7 +2606,10 @@ fn preflight_failed(
     tracing::warn!(task = %key, "{why}");
     shared.db.set_task_result(key, why, "", None)?;
     shared.db.set_status(key, "needs_attention")?;
-    let _ = shared.db.release_pool_slots(key);
+    shared
+        .db
+        .release_pool_slots(key)
+        .or_log("db.release_pool_slots");
     crate::runnerlock::release_for_task(cfg, key);
     notify_run(shared, cfg, notify::Event::NeedsAttention, why, task);
     Ok(())
@@ -2574,7 +2625,10 @@ fn refuse_finished_proof(
     tracing::info!(task = %key, "proof lane refused: {why}");
     shared.db.set_task_result(key, why, "", None)?;
     shared.db.set_status(key, "cancelled")?;
-    let _ = shared.db.release_pool_slots(key);
+    shared
+        .db
+        .release_pool_slots(key)
+        .or_log("db.release_pool_slots");
     crate::runnerlock::release_for_task(cfg, key);
     notify_held_dependents(shared, cfg, key, task.shadow);
     Ok(())

@@ -241,7 +241,7 @@ pub struct Opts<'a> {
 }
 
 pub fn run_opts(shared: &Shared, opts: &Opts) -> Result<GcReport> {
-    let mut cfg = shared.config.read().unwrap().clone();
+    let mut cfg = crate::util::read_or_recover(&shared.config).clone();
     let worktree_how = retention_how(
         "--older-than",
         opts.older_than,

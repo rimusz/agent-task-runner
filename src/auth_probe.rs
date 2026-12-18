@@ -69,7 +69,7 @@ pub fn should_send_worker_alert(cfg: &crate::config::Config) -> bool {
 
 pub async fn daily_loop(shared: std::sync::Arc<crate::app::Shared>) {
     loop {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         if should_send_worker_alert(&cfg) {
             let providers = cfg.providers.clone();
             let notes = tokio::task::spawn_blocking(move || probe_providers(&providers))

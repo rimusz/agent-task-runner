@@ -104,9 +104,7 @@ pub(crate) fn cache_put(rows: Vec<PlanRow>) {
 /// Last successful (or attempted) rows, including a stale cache. Empty when
 /// nothing has been read in this process.
 pub fn cached_rows() -> Vec<PlanRow> {
-    CACHE
-        .lock()
-        .expect("plan cache")
+    crate::util::lock_or_recover(&CACHE)
         .as_ref()
         .map(|c| c.rows.clone())
         .unwrap_or_default()

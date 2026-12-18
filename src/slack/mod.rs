@@ -506,7 +506,7 @@ fn strip_mentions(text: &str) -> String {
 /// Process one Socket Mode envelope through the shared Telegram/tgagent core.
 /// Public for unit tests.
 pub fn handle_envelope(shared: &Shared, envelope: &Value) -> Vec<SlackOutgoing> {
-    let cfg = shared.config.read().unwrap().slack.clone();
+    let cfg = crate::util::read_or_recover(&shared.config).slack.clone();
     let Some(inbound) = parse_inbound(&cfg, envelope) else {
         return Vec::new();
     };
@@ -589,14 +589,14 @@ pub fn deliver_assistant_result(
     run_id: i64,
     outcome: &str,
 ) {
-    let cfg = shared.config.read().unwrap().slack.clone();
+    let cfg = crate::util::read_or_recover(&shared.config).slack.clone();
     let secrets = secrets_for(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let outs = crate::telegram::assistant_reply_for_slack(shared, channel, key, run_id, outcome);
     let thread = thread_from_assistant_key(key);
     // #447 part 3: the bot runs in the hub service: the answer (and its
     // Confirm buttons) rides on this worker's reports to the hub.
-    let full = shared.config.read().unwrap().clone();
+    let full = crate::util::read_or_recover(&shared.config).clone();
     let to = format!("sl:{}", output_spec(channel, thread.as_deref()));
     if crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
         let worker = full.hub_report.worker.trim().to_string();
@@ -675,7 +675,7 @@ pub(crate) fn run_socket_session(
     shared: &Arc<Shared>,
     ws_url: &str,
 ) -> std::result::Result<(), String> {
-    let cfg = shared.config.read().unwrap().slack.clone();
+    let cfg = crate::util::read_or_recover(&shared.config).slack.clone();
     let secrets = secrets_for(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
@@ -688,7 +688,7 @@ pub(crate) fn run_socket_session(
         })?;
 
     loop {
-        if !shared.config.read().unwrap().slack.enabled {
+        if !crate::util::read_or_recover(&shared.config).slack.enabled {
             let _ = client.send_close();
             return Ok(());
         }
@@ -731,7 +731,8 @@ pub(crate) fn run_socket_session(
                     Some("events_api" | "interactive" | "slash_commands") => {
                         let shared2 = Arc::clone(shared);
                         spawn_off_socket(move || {
-                            let slack_cfg = shared2.config.read().unwrap().slack.clone();
+                            let slack_cfg =
+                                crate::util::read_or_recover(&shared2.config).slack.clone();
                             let outs = handle_envelope(&shared2, &env);
                             if let Some(token) = bot_token(&slack_cfg) {
                                 for o in outs {
@@ -768,7 +769,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
     // would take events the first never sees. See `bot_lock`.
     let mut lock = crate::bot_lock::Holder::new(crate::bot_lock::Kind::Slack);
     loop {
-        let cfg = shared.config.read().unwrap().slack.clone();
+        let cfg = crate::util::read_or_recover(&shared.config).slack.clone();
         if !cfg.enabled {
             err_streak = 0;
             lock.release();

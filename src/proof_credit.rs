@@ -18,6 +18,7 @@
 //! (`tasks[].proof_credit`, also added to `verdict_line`).
 
 use crate::proof_scope::LoopRule;
+use crate::util::ResultLogExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -344,7 +345,7 @@ pub fn begin(db: &crate::db::Db, input: BeginIn<'_>) -> Option<RunCredit> {
     let file = input.files_dir.join(FILE_NAME);
     if !input.resume {
         let _ = std::fs::remove_file(&file);
-        let _ = db.meta_delete(&used_key(key));
+        db.meta_delete(&used_key(key)).or_log("db.meta_delete");
     }
     let (Some(head), Some(build)) = (
         input.head.filter(|h| !h.is_empty()),
@@ -372,9 +373,9 @@ pub fn begin(db: &crate::db::Db, input: BeginIn<'_>) -> Option<RunCredit> {
     };
     if !input.resume {
         if let Some(parent) = file.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).or_log("proof_credit.create_dir");
         }
-        let _ = std::fs::write(&file, "");
+        std::fs::write(&file, "").or_log("proof_credit.reset_file");
         if let Some(c) = carried
             .as_ref()
             .filter(|c| !c.passed.is_empty() || c.loops.is_some())
@@ -387,7 +388,7 @@ pub fn begin(db: &crate::db::Db, input: BeginIn<'_>) -> Option<RunCredit> {
             };
             tracing::info!(task = %key, "proof credit: {}", u.note());
             if let Ok(json) = serde_json::to_string(&u) {
-                let _ = db.meta_set(&used_key(key), &json);
+                db.meta_set(&used_key(key), &json).or_log("db.meta_set");
             }
         }
     }

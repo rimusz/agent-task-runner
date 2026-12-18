@@ -35,6 +35,7 @@ use crate::config::Config;
 use crate::hub_config::WorkerEntry;
 use crate::hub_report::{Beat, ChatAlert, TaskEvent};
 use crate::telegram::watch::{self, Cause, Kind, Outcome, Target};
+use crate::util::ResultLogExt;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -191,7 +192,7 @@ fn pend(shared: &Shared, mut p: Pending) {
                 old.card = p.card;
             }
             if let Ok(json) = serde_json::to_string(&old) {
-                let _ = shared.db.meta_set(&key, &json);
+                shared.db.meta_set(&key, &json).or_log("db.meta_set");
             }
             return;
         }
@@ -218,7 +219,7 @@ fn pend(shared: &Shared, mut p: Pending) {
         p.keyed = p.keyed || old.keyed;
     }
     if let Ok(json) = serde_json::to_string(&p) {
-        let _ = shared.db.meta_set(&key, &json);
+        shared.db.meta_set(&key, &json).or_log("db.meta_set");
     }
 }
 
@@ -240,10 +241,13 @@ pub fn note_report(
     // Only a report with the hub's key says whether the worker runs watch
     // itself: an unkeyed one could otherwise silence the hub's watch.
     if keyed {
-        let _ = shared.db.meta_set(
-            &format!("{WORKER_WATCH}{}", worker.name),
-            if beat.watch { "1" } else { "" },
-        );
+        shared
+            .db
+            .meta_set(
+                &format!("{WORKER_WATCH}{}", worker.name),
+                if beat.watch { "1" } else { "" },
+            )
+            .or_log("db.meta_set");
     }
     if worker_watches(shared, &worker.name) {
         return;
@@ -271,15 +275,15 @@ pub fn note_report(
                     at: worker_time(&e.at),
                 };
                 if let Ok(json) = serde_json::to_string(&s) {
-                    let _ = shared.db.meta_set(&since_key, &json);
+                    shared.db.meta_set(&since_key, &json).or_log("db.meta_set");
                 }
             }
             "finish" if keyed => {
-                let _ = shared.db.meta_delete(&since_key);
+                shared.db.meta_delete(&since_key).or_log("db.meta_delete");
             }
             "fail" => {
                 if keyed {
-                    let _ = shared.db.meta_delete(&since_key);
+                    shared.db.meta_delete(&since_key).or_log("db.meta_delete");
                 }
                 let kind = match e.status.as_str() {
                     "failed" => Kind::Failed,
@@ -373,7 +377,10 @@ pub fn take_cards(
                 taken.push(a.id.clone());
                 continue;
             }
-            let _ = shared.db.meta_set(&told, &format!("worker {}", now_s()));
+            shared
+                .db
+                .meta_set(&told, &format!("worker {}", now_s()))
+                .or_log("db.meta_set");
             rest.push(a.clone());
             continue;
         }
@@ -448,7 +455,7 @@ pub fn tick(shared: &Shared, cfg: &Config) {
             match serde_json::from_str::<Pending>(&v) {
                 Ok(p) => Some((key, p)),
                 Err(_) => {
-                    let _ = shared.db.meta_delete(&key);
+                    shared.db.meta_delete(&key).or_log("db.meta_delete");
                     None
                 }
             }
@@ -459,7 +466,7 @@ pub fn tick(shared: &Shared, cfg: &Config) {
         // Watch went off with incidents waiting: a worker card it took goes
         // out as it is, the rest is dropped (the hub never told those).
         for (key, p) in pending {
-            let _ = shared.db.meta_delete(&key);
+            shared.db.meta_delete(&key).or_log("db.meta_delete");
             if let Some(card) = p.card {
                 crate::hub_report::requeue_worker_card(shared, cfg, &p.worker, &card);
             }
@@ -474,7 +481,7 @@ pub fn tick(shared: &Shared, cfg: &Config) {
     }
     let snaps = shared.hub_view.snapshot();
     for (key, p) in pending {
-        let _ = shared.db.meta_delete(&key);
+        shared.db.meta_delete(&key).or_log("db.meta_delete");
         if age(&p.got).is_none_or(|a| a > PENDING_MAX_SECS) {
             continue;
         }
@@ -523,7 +530,10 @@ fn prune(shared: &Shared) {
         };
         for (k, v) in shared.db.meta_with_prefix(prefix).unwrap_or_default() {
             if age(&v).is_none_or(|a| a > keep) {
-                let _ = shared.db.meta_delete(&format!("{prefix}{k}"));
+                shared
+                    .db
+                    .meta_delete(&format!("{prefix}{k}"))
+                    .or_log("db.meta_delete");
             }
         }
     }
@@ -533,7 +543,10 @@ fn prune(shared: &Shared) {
             .and_then(|s| age(&s.at))
             .is_none_or(|a| a > KEEP_SECS);
         if old {
-            let _ = shared.db.meta_delete(&format!("{SINCE}{k}"));
+            shared
+                .db
+                .meta_delete(&format!("{SINCE}{k}"))
+                .or_log("db.meta_delete");
         }
     }
 }
@@ -564,7 +577,10 @@ fn raise(
             None,
             "",
         );
-        let _ = shared.db.meta_set(&format!("{READY}{url}"), sha);
+        shared
+            .db
+            .meta_set(&format!("{READY}{url}"), sha)
+            .or_log("db.meta_set");
         return Outcome::Posted;
     }
     if told_recently(shared, &format!("{LAST}{id}")) || told_recently(shared, &told) {
@@ -595,7 +611,10 @@ fn raise(
     {
         match retry_on_worker(shared, cfg, target, &p.worker, &p.task) {
             Ok(()) => {
-                let _ = shared.db.meta_set(&format!("{AUTORETRY}{id}"), &now_s());
+                shared
+                    .db
+                    .meta_set(&format!("{AUTORETRY}{id}"), &now_s())
+                    .or_log("db.meta_set");
                 // Not the hourly slot: how the retry ends is news.
                 watch::post(
                     shared,
@@ -630,9 +649,15 @@ fn raise(
     // A limit is told before failover settles: it does not use the hourly
     // slot, so a failure that follows is still its own incident.
     if p.kind != Kind::Limit {
-        let _ = shared.db.meta_set(&format!("{LAST}{id}"), &now_s());
+        shared
+            .db
+            .meta_set(&format!("{LAST}{id}"), &now_s())
+            .or_log("db.meta_set");
     }
-    let _ = shared.db.meta_set(&told, &format!("hub {}", now_s()));
+    shared
+        .db
+        .meta_set(&told, &format!("hub {}", now_s()))
+        .or_log("db.meta_set");
     let mut text = format!(
         "⚠️ {id} {} (worker {}{}).\nLikely: {}.",
         p.kind.words(),
@@ -846,7 +871,7 @@ fn stuck_check(
             };
             // Recorded once raised; one inside the hourly slot is checked again.
             if !matches!(raise(shared, cfg, target, &p, row), Outcome::Quiet(_)) {
-                let _ = shared.db.meta_set(&once, &now_s());
+                shared.db.meta_set(&once, &now_s()).or_log("db.meta_set");
             }
         };
     for w in watched_workers(shared, cfg) {
@@ -865,7 +890,10 @@ fn stuck_check(
             if !matches!(status, "running" | "queued") {
                 // The read says it moved on: its report time is done with.
                 if since_of.contains_key(&since_key) {
-                    let _ = shared.db.meta_delete(&format!("{SINCE}{since_key}"));
+                    shared
+                        .db
+                        .meta_delete(&format!("{SINCE}{since_key}"))
+                        .or_log("db.meta_delete");
                 }
                 continue;
             }
@@ -933,7 +961,10 @@ fn ready_check(
     {
         return;
     }
-    let _ = shared.db.meta_set(PR_CHECK_AT, &now_s());
+    shared
+        .db
+        .meta_set(PR_CHECK_AT, &now_s())
+        .or_log("db.meta_set");
     let mut asked: HashSet<String> = HashSet::new();
     for w in watched_workers(shared, cfg) {
         let rows = snaps

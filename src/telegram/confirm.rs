@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::ResultLogExt;
 
 pub(super) static PENDING: OnceLock<Mutex<HashMap<u64, Pending>>> = OnceLock::new();
 pub(super) static NEXT_ID: OnceLock<Mutex<u64>> = OnceLock::new();
@@ -48,7 +49,7 @@ pub(crate) fn expire_pending_for_test(id: u64) {
 
 pub(super) fn next_id() -> u64 {
     let cell = NEXT_ID.get_or_init(|| Mutex::new(1));
-    let mut n = cell.lock().unwrap();
+    let mut n = crate::util::lock_or_recover(cell);
     let id = *n;
     *n += 1;
     id
@@ -158,7 +159,7 @@ pub(super) fn handle_providers<'a>(
             let Ok(to_n) = to.parse::<usize>() else {
                 return usage(chat, "/providers move <name> <n>");
             };
-            let cfg = shared.config.read().unwrap();
+            let cfg = crate::util::read_or_recover(&shared.config);
             let old = cfg
                 .providers
                 .iter()
@@ -240,7 +241,7 @@ pub(super) fn handle_config<'a>(
         // Bare `/config` on a host that serves or follows the shared config
         // shows it; elsewhere it stays the usage line.
         "" if {
-            let sc = &shared.config.read().unwrap().shared_config;
+            let sc = &crate::util::read_or_recover(&shared.config).shared_config;
             sc.serve || sc.follows()
         } =>
         {
@@ -328,8 +329,14 @@ fn retry_on(shared: &Shared, key: &str, provider: &str) -> String {
     match retry_task(shared, key) {
         Ok(()) => format!("retried {key} on {provider}"),
         Err(e) => {
-            let _ = shared.db.set_provider_hint(key, &before.provider_hint);
-            let _ = shared.db.set_model_override(key, &before.model_override);
+            shared
+                .db
+                .set_provider_hint(key, &before.provider_hint)
+                .or_log("db.set_provider_hint");
+            shared
+                .db
+                .set_model_override(key, &before.model_override)
+                .or_log("db.set_model_override");
             format!("retry failed: {e:#}")
         }
     }
@@ -466,7 +473,7 @@ pub(super) fn handle_callback(
         .iter()
         .any(|p| data.starts_with(p))
     {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         if let Some(why) = super::commands::owner_refusal(&cfg, chat) {
             return Outgoing {
                 chat_id: chat,
@@ -584,11 +591,17 @@ pub(super) fn handle_callback(
             "intake resumed".into()
         }
         Action::Enable(name) => {
-            let _ = shared.db.set_enabled_override(&name, true);
+            shared
+                .db
+                .set_enabled_override(&name, true)
+                .or_log("db.set_enabled_override");
             format!("enabled {name}")
         }
         Action::Disable(name) => {
-            let _ = shared.db.set_enabled_override(&name, false);
+            shared
+                .db
+                .set_enabled_override(&name, false)
+                .or_log("db.set_enabled_override");
             format!("disabled {name}")
         }
         Action::ConfigSet { key, value } => apply_edit(shared, || {
@@ -794,7 +807,7 @@ pub(super) fn approve_task(shared: &Shared, key: &str) -> Result<()> {
         source,
     )?;
     shared.db.set_status(key, "queued")?;
-    let _ = crate::deps::release_dependents(&shared.db, key);
+    crate::deps::release_dependents(&shared.db, key).or_log("deps.release_dependents");
     shared.kick.notify_waiters();
     Ok(())
 }

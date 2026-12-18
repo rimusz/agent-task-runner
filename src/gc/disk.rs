@@ -5,6 +5,7 @@ use super::pool;
 use crate::config::Config;
 use crate::db::Db;
 use crate::util::GitRun;
+use crate::util::ResultLogExt;
 use crate::worktree;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -97,7 +98,8 @@ pub(super) fn pressure_due(cfg: &Config, db: &Db, free: Option<u64>, now: Timest
 }
 
 pub(super) fn note_pressure_run(db: &Db, now: Timestamp) {
-    let _ = db.meta_set(META_PRESSURE, &crate::rfc3339::millis(now));
+    db.meta_set(META_PRESSURE, &crate::rfc3339::millis(now))
+        .or_log("db.meta_set");
 }
 
 /// What `worktree_root` holds.
@@ -212,13 +214,13 @@ pub fn leftover_refs(common: &Path) -> u64 {
 
 pub fn store(db: &Db, usage: &Usage) {
     if let Ok(text) = serde_json::to_string(usage) {
-        let _ = db.meta_set(META_USAGE, &text);
+        db.meta_set(META_USAGE, &text).or_log("db.meta_set");
     }
 }
 
 /// Drop the stored measure (gc just changed what the disk holds).
 pub fn forget(db: &Db) {
-    let _ = db.meta_set(META_USAGE, "");
+    db.meta_set(META_USAGE, "").or_log("db.meta_set");
 }
 
 pub fn load(db: &Db) -> Option<Usage> {
