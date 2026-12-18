@@ -48,8 +48,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
                 crate::hub_task::MAX_BODY,
             )),
         )
-        .route("/tasks/:key", get(get_task))
-        .route("/tasks/:key/result", get(get_result))
+        .route("/tasks/{key}", get(get_task))
+        .route("/tasks/{key}/result", get(get_result))
         .route("/mcp", post(mcp_post).get(mcp_get))
         .merge(write_routes(shared.clone()))
         .method_not_allowed_fallback(drain_method_not_allowed)
@@ -195,9 +195,9 @@ fn magic_dns_from_status(json: &str) -> Option<String> {
 fn write_routes(shared: Arc<Shared>) -> Router<Arc<Shared>> {
     Router::new()
         .route("/tasks", post(create_task))
-        .route("/tasks/:key/messages", post(post_message))
-        .route("/tasks/:key/cancel", post(cancel))
-        .route("/tasks/:key/retry", post(retry))
+        .route("/tasks/{key}/messages", post(post_message))
+        .route("/tasks/{key}/cancel", post(cancel))
+        .route("/tasks/{key}/retry", post(retry))
         .route("/intake/pause", post(intake_pause))
         .route("/intake/resume", post(intake_resume))
         .route("/hooks", post(plugin_hook))
@@ -292,10 +292,12 @@ fn auth_failure(cfg: &crate::config::Config, headers: &HeaderMap) -> Option<Resp
 
 /// The TCP peer, when the listener records it (`serve_app`; a test that
 /// serves a bare `Router` has none).
-type Peer = Option<axum::extract::ConnectInfo<std::net::SocketAddr>>;
+/// axum 0.8 has no optional `ConnectInfo` extractor; the connect info is a
+/// request extension, so read it through `Option<Extension<_>>`.
+type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
 
 fn is_local(headers: &HeaderMap, peer: Peer) -> bool {
-    crate::dashboard::is_local(headers, peer.map(|p| p.0))
+    crate::dashboard::is_local(headers, peer.map(|p| p.0 .0))
 }
 
 /// Serve `app` so that its handlers see who connected: a local-only page
@@ -1160,7 +1162,7 @@ pub fn dashboard_only(shared: Arc<Shared>) -> Router {
         .route("/hub.json", get(hub_json))
         .route("/dashboard.json", get(dashboard_json))
         .route("/health", get(health))
-        .route("/tasks/:key/result", get(get_result))
+        .route("/tasks/{key}/result", get(get_result))
         .method_not_allowed_fallback(drain_method_not_allowed)
         .fallback(drain_not_found)
         .with_state(shared)
