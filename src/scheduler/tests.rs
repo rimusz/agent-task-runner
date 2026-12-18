@@ -1555,6 +1555,10 @@ impl UnrelatedGroup {
     fn is_alive(&mut self) -> bool {
         self.0.try_wait().unwrap().is_none()
     }
+    fn stop(&mut self) {
+        crate::runner::terminate_tree_now(self.0.id());
+        let _ = self.0.wait();
+    }
 }
 
 impl Drop for UnrelatedGroup {
@@ -1568,7 +1572,7 @@ fn spawn_unrelated_mentioning_claude() -> UnrelatedGroup {
     use std::os::unix::process::CommandExt;
     UnrelatedGroup(
         std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 60", "claude"])
+            .args(["-c", "sleep 60; true", "claude"])
             .process_group(0)
             .spawn()
             .unwrap(),
@@ -1712,30 +1716,33 @@ fn reused_pid_mentioning_claude_is_not_killed_and_task_is_not_wedged() {
         .is_none());
 }
 
-#[test]
-fn missing_pid_start_token_is_never_killed_and_fails_cleanly() {
-    // Migrated legacy row (`pid` set, `pid_started` NULL): identity is unknown,
-    // so atr must never tree-kill on a bare PID match, must not auto-resume
-    // into a potentially active worktree, and must still fail the run/task
-    // cleanly so it does not stay running forever (#556).
+#[tokio::test]
+async fn missing_pid_start_token_keeps_worktree_until_process_exits() {
+    // Migrated legacy row (`pid` set, `pid_started` NULL) whose PID is alive:
+    // identity is unknown, so atr must never tree-kill on a bare PID match,
+    // and must not let go of the worktree either. The run stays open, the
+    // task is parked in `needs_attention`, nothing is dispatched, and the
+    // tree stays blocked until the process exits (#556).
     let dir = tempfile::tempdir().unwrap();
     let shared = shared_with_cli(dir.path(), "/usr/local/bin/claude");
     let wt = dir.path().join("wt-legacy");
     std::fs::create_dir_all(&wt).unwrap();
     let mut unrelated = spawn_unrelated_mentioning_claude();
-    shared.db.upsert_task("task-legacy", "/etc", None).unwrap();
-    shared.db.set_status("task-legacy", "running").unwrap();
+    let key = "task-legacy";
+    shared.db.upsert_task(key, "/etc", None).unwrap();
+    shared.db.set_status(key, "running").unwrap();
     shared
         .db
-        .set_worktree("task-legacy", &wt.display().to_string())
+        .set_worktree(key, &wt.display().to_string())
         .unwrap();
-    let run = shared.db.start_run("task-legacy", "claude", "").unwrap();
+    let run = shared.db.start_run(key, "claude", "").unwrap();
     shared
         .db
         .set_run_pid_with_token(run, unrelated.id(), None)
         .unwrap();
     shared.db.set_run_owner(run, None).unwrap();
-    shared.db.set_task_owner("task-legacy", None).unwrap();
+    shared.db.set_task_owner(key, None).unwrap();
+    shared.db.enqueue_message(key, "follow-up", "test").unwrap();
 
     assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
     assert!(
@@ -1747,59 +1754,62 @@ fn missing_pid_start_token_is_never_killed_and_fails_cleanly() {
         0,
         "missing-token row with live PID must not auto-resume"
     );
-    assert_eq!(reconcile(&shared).unwrap(), 1);
-    let t = shared.db.get_task("task-legacy").unwrap().unwrap();
-    assert_eq!(
-        t.status, "failed",
-        "missing-token row must not wedge running"
-    );
-    assert!(
-        t.result_text.contains("missing pid start token"),
-        "{}",
-        t.result_text
-    );
-    assert!(shared.db.open_runs().unwrap().is_empty());
-    assert!(
-        unrelated.is_alive(),
-        "reconcile must not kill missing-token PID"
-    );
 
-    // Force-cancel on a missing-token row also refuses to kill the bare PID.
-    shared
-        .db
-        .upsert_task("task-legacy-cancel", "/etc", None)
-        .unwrap();
-    shared
-        .db
-        .set_status("task-legacy-cancel", "running")
-        .unwrap();
-    let run2 = shared
-        .db
-        .start_run("task-legacy-cancel", "claude", "")
-        .unwrap();
-    shared
-        .db
-        .set_run_pid_with_token(run2, unrelated.id(), None)
-        .unwrap();
-    shared.cancel("task-legacy-cancel", true).unwrap();
-    assert!(
-        unrelated.is_alive(),
-        "force-cancel must never kill bare PID without start token"
+    reconcile(&shared).unwrap();
+    let t = shared.db.get_task(key).unwrap().unwrap();
+    assert_eq!(t.status, "needs_attention");
+    assert_eq!(t.result_text, super::reconcile::UNVERIFIED_RUN_PARKED);
+    assert_eq!(shared.db.open_run_for_task(key).unwrap(), Some(run));
+    assert!(unrelated.is_alive(), "reconcile must not kill it");
+
+    // The pending message is not dispatched, and the tree stays taken.
+    assert!(!shared.db.runnable_keys().unwrap().iter().any(|k| k == key));
+    super::dispatch::dispatch_key(&shared, key).await.unwrap();
+    assert_eq!(shared.db.list_runs(Some(key)).unwrap().len(), 1);
+    assert_eq!(shared.db.pending_messages(key).unwrap().len(), 1);
+    assert_eq!(
+        shared.db.get_task(key).unwrap().unwrap().status,
+        "needs_attention"
     );
     assert_eq!(
         shared
             .db
-            .get_task("task-legacy-cancel")
+            .worktree_blocked_by(&wt, "task-other", &[])
             .unwrap()
-            .unwrap()
-            .status,
-        "failed"
+            .as_deref(),
+        Some(key)
     );
-    assert!(shared
-        .db
-        .open_run_for_task("task-legacy-cancel")
-        .unwrap()
-        .is_none());
+
+    // Force-cancel refuses: it can neither kill the bare PID nor free the tree.
+    assert!(shared.cancel(key, true).is_err());
+    assert!(
+        unrelated.is_alive(),
+        "force-cancel must never kill bare PID without start token"
+    );
+    assert_eq!(shared.db.open_run_for_task(key).unwrap(), Some(run));
+    assert_eq!(
+        shared
+            .db
+            .worktree_blocked_by(&wt, "task-other", &[])
+            .unwrap()
+            .as_deref(),
+        Some(key)
+    );
+
+    // Once the process exits, the run is reclaimed and the message re-queued.
+    unrelated.stop();
+    reconcile(&shared).unwrap();
+    let t = shared.db.get_task(key).unwrap().unwrap();
+    assert!(shared.db.open_run_for_task(key).unwrap().is_none());
+    assert_eq!(t.status, "queued", "{}", t.result_text);
+    assert_ne!(t.result_text, super::reconcile::UNVERIFIED_RUN_PARKED);
+    assert_eq!(
+        shared
+            .db
+            .worktree_blocked_by(&wt, "task-other", &[])
+            .unwrap(),
+        None
+    );
 }
 
 #[test]

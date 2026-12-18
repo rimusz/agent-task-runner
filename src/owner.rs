@@ -68,6 +68,39 @@ pub fn process_start_token(pid: i64) -> Option<String> {
     }
 }
 
+/// `Some(true)` when `pid` is gone or a zombie, `Some(false)` when it is
+/// running, `None` when that could not be read.
+pub fn process_exited(pid: i64) -> Option<bool> {
+    if !pid_alive(pid) {
+        return Some(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return (!pid_alive(pid)).then_some(true);
+        };
+        let state = text.rsplit_once(')')?.1.split_whitespace().next()?;
+        Some(state.starts_with('Z') || state.starts_with('X'))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return (!pid_alive(pid)).then_some(true);
+        }
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let stat = stat.trim();
+        if stat.is_empty() {
+            return None;
+        }
+        Some(stat.starts_with('Z'))
+    }
+}
+
 /// Field 22 of `/proc/<pid>/stat` (starttime). `comm` may contain spaces and
 /// parentheses, so we take the 20th whitespace field after the last `)`.
 /// Returns `None` for a zombie (`Z`) or dead (`X`) process: it has already

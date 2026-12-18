@@ -126,15 +126,8 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
         return Ok(false);
     }
     match run.pid_state() {
-        crate::db::RunPidState::Live => return Ok(false),
-        crate::db::RunPidState::Unknown => {
-            return exhaust(
-                shared,
-                key,
-                run,
-                "orphaned run (missing pid start token; process not killed)",
-            );
-        }
+        // `Unknown`: a process still sits at the PID; it keeps the worktree.
+        crate::db::RunPidState::Live | crate::db::RunPidState::Unknown => return Ok(false),
         crate::db::RunPidState::Gone | crate::db::RunPidState::None => {}
     }
     let cfg = shared.config.read().unwrap().clone();
@@ -578,7 +571,7 @@ fn live_run_pids(db: &Db) -> Result<Vec<i64>> {
     Ok(db
         .open_runs()?
         .into_iter()
-        .filter(|r| r.pid_live())
+        .filter(|r| r.pid_state().occupies())
         .filter_map(|r| r.pid.filter(|p| *p > 0))
         .collect())
 }
@@ -725,7 +718,7 @@ fn stuck_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
                     .ok()
                     .and_then(|rs| rs.into_iter().rev().find(|r| r.id == id))
                     .map(|r| {
-                        let pid_dead = !r.pid_live();
+                        let pid_dead = !r.pid_state().occupies();
                         let quiet = r
                             .last_event_at
                             .as_deref()

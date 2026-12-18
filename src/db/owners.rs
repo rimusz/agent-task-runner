@@ -129,7 +129,7 @@ pub(super) fn task_open_run_live(conn: &Connection, task_key: &str) -> Result<bo
         ) {
             return Ok(true);
         }
-        if crate::owner::owner_alive(pid.unwrap_or(0), pid_started.as_deref().unwrap_or("")) {
+        if super::run_pid_state(pid, pid_started.as_deref()).occupies() {
             return Ok(true);
         }
     }

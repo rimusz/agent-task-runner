@@ -276,8 +276,9 @@ pub enum RunPidState {
     /// start token no longer matches `pid_started` (PID was reused).
     Gone,
     /// A positive PID is recorded and currently exists (not a zombie) on the
-    /// OS, but `pid_started` is missing/empty (legacy migrated row). Identity
-    /// is unknown: never tree-kill on a bare PID match alone.
+    /// OS, but its identity cannot be checked: `pid_started` is missing
+    /// (legacy migrated row) or reading the current start token failed.
+    /// Never tree-kill on a bare PID match alone.
     Unknown,
 }
 
@@ -285,21 +286,33 @@ pub fn run_pid_state(pid: Option<i64>, pid_started: Option<&str>) -> RunPidState
     let Some(pid) = pid.filter(|p| *p > 0) else {
         return RunPidState::None;
     };
-    match pid_started.filter(|s| !s.is_empty()) {
-        Some(token) => {
-            if crate::owner::owner_alive(pid, token) {
-                RunPidState::Live
-            } else {
-                RunPidState::Gone
-            }
-        }
-        None => {
-            if pid_alive(pid) && crate::owner::process_start_token(pid).is_some() {
-                RunPidState::Unknown
-            } else {
-                RunPidState::Gone
-            }
-        }
+    if !pid_alive(pid) {
+        return RunPidState::Gone;
+    }
+    let token = pid_started.filter(|s| !s.is_empty());
+    match crate::owner::process_start_token(pid) {
+        Some(current) => match token {
+            Some(t) if t == current => RunPidState::Live,
+            // Same PID, different start time: the PID was reused.
+            Some(_) => RunPidState::Gone,
+            None => RunPidState::Unknown,
+        },
+        // No token: a zombie (it has exited), or the read itself failed. A
+        // failed read proves nothing, so the process may still be ours.
+        None => match crate::owner::process_exited(pid) {
+            Some(true) => RunPidState::Gone,
+            _ => RunPidState::Unknown,
+        },
+    }
+}
+
+impl RunPidState {
+    /// The run still holds its task and worktree: the recorded process is
+    /// verified live, or a process exists at that PID whose identity cannot
+    /// be checked (`Unknown`). Never kill on `Unknown`, but never hand its
+    /// worktree to anyone else either (#556).
+    pub fn occupies(self) -> bool {
+        matches!(self, RunPidState::Live | RunPidState::Unknown)
     }
 }
 

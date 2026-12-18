@@ -333,31 +333,17 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
     if pid_state == crate::db::RunPidState::Live {
         return Ok(false);
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if pid_state == crate::db::RunPidState::Unknown {
-        tracing::warn!(
-            run = r.id,
-            task = %key,
-            pid = ?r.pid,
-            "reclaiming orphaned run without pid start token; process not killed"
-        );
-        crate::runnerlock::release_for_task(&cfg, key);
-        shared.db.finish_run(run_id, "failed", Some(-1))?;
-        if let Ok(Some(t)) = shared.db.get_task(key) {
-            if t.status == "running" {
-                shared.db.set_status(key, "failed")?;
-            }
-            if t.result_text.is_empty() {
-                let _ = shared.db.set_task_result(
-                    key,
-                    "orphaned run (missing pid start token; process not killed)",
-                    "",
-                    None,
-                );
-            }
-        }
-        return Ok(true);
+        // A process still sits at the recorded PID but its identity cannot be
+        // checked (legacy row without a start token, or the token read
+        // failed). Never kill it, and never let go of the run: the open run
+        // is what keeps its worktree and slot from going to another task.
+        // Park the task until the PID is gone (#556).
+        park_unverified_run(shared, key, &r)?;
+        return Ok(false);
     }
+    unpark_unverified_run(shared, key)?;
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     if cfg.selfheal.enabled && cfg.selfheal.reap && serve_dispatches(key) {
         return crate::selfheal::reap_dead_run(shared, key, &r);
     }
@@ -380,6 +366,46 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// `result_text` of a task parked by [`park_unverified_run`].
+pub const UNVERIFIED_RUN_PARKED: &str =
+    "waiting for the run's process to exit (no verifiable pid start token; process not killed)";
+
+/// Park the task of an open run whose PID exists but cannot be verified in
+/// `needs_attention`. The run stays open, so the worktree, slot and runner
+/// lock stay held and no pending message is dispatched.
+fn park_unverified_run(shared: &Shared, key: &str, r: &crate::db::RunRow) -> Result<()> {
+    let Some(t) = shared.db.get_task(key)? else {
+        return Ok(());
+    };
+    if t.status == "needs_attention" || t.status == "held" {
+        return Ok(());
+    }
+    tracing::warn!(
+        run = r.id,
+        task = %key,
+        pid = ?r.pid,
+        "open run PID alive without a verifiable start token; parking task until it exits"
+    );
+    shared
+        .db
+        .set_task_result(key, UNVERIFIED_RUN_PARKED, "", None)?;
+    shared.db.set_status(key, "needs_attention")?;
+    Ok(())
+}
+
+/// The parked run's PID is gone: put the task back to `running` so the dead
+/// run is reclaimed (failed or self-heal re-queued) like any other.
+fn unpark_unverified_run(shared: &Shared, key: &str) -> Result<()> {
+    if let Some(t) = shared.db.get_task(key)? {
+        if t.status == "needs_attention" && t.result_text == UNVERIFIED_RUN_PARKED {
+            tracing::info!(task = %key, "unverified run process gone; reclaiming");
+            shared.db.set_task_result(key, "", "", None)?;
+            shared.db.set_status(key, "running")?;
+        }
+    }
+    Ok(())
 }
 
 /// After a zombie is closed, pending messages must become `queued` or
@@ -440,7 +466,7 @@ pub fn reconcile(shared: &Shared) -> Result<usize> {
                 .find(|r| r.ended.is_none())
                 .map(|r| {
                     let other_owner = r.owner_alive() && r.owner_pid != Some(me.pid);
-                    other_owner || r.pid_live()
+                    other_owner || r.pid_state().occupies()
                 })
                 .unwrap_or(false),
             None => false,

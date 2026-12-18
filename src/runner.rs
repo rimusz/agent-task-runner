@@ -1722,31 +1722,30 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
 }
 
 /// TERM then KILL leftover pids (and their groups) after the CLI has exited.
-pub fn reap_leftovers_now(pids: &[u32], grace: Duration) {
-    for &p in pids {
-        if p == 0 || !crate::db::pid_alive(i64::from(p)) {
-            continue;
-        }
+/// Each pid comes with the OS start token taken when it was found; a pid
+/// whose token no longer matches (reused) or is missing is never signalled
+/// (#556).
+pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) {
+    let same = |p: u32, tok: &str| p > 0 && crate::owner::owner_alive(i64::from(p), tok);
+    let alive: Vec<&(u32, String)> = pids.iter().filter(|(p, tok)| same(*p, tok)).collect();
+    for (p, _) in &alive {
         unsafe {
-            libc::kill(-(p as i32), libc::SIGTERM);
-            libc::kill(p as i32, libc::SIGTERM);
+            libc::kill(-(*p as i32), libc::SIGTERM);
+            libc::kill(*p as i32, libc::SIGTERM);
         }
     }
     let start = std::time::Instant::now();
     while start.elapsed() < grace {
-        if pids
-            .iter()
-            .all(|p| *p == 0 || !crate::db::pid_alive(i64::from(*p)))
-        {
+        if alive.iter().all(|(p, tok)| !same(*p, tok)) {
             return;
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    for &p in pids {
-        if p > 0 && crate::db::pid_alive(i64::from(p)) {
+    for (p, tok) in &alive {
+        if same(*p, tok) {
             unsafe {
-                libc::kill(-(p as i32), libc::SIGKILL);
-                libc::kill(p as i32, libc::SIGKILL);
+                libc::kill(-(*p as i32), libc::SIGKILL);
+                libc::kill(*p as i32, libc::SIGKILL);
             }
         }
     }
@@ -1894,12 +1893,53 @@ os._exit(0)
             crate::db::pid_alive(i64::from(orphan)),
             "setsid child must survive a normal parent exit"
         );
-        reap_leftovers_now(&[orphan], Duration::from_millis(200));
+        let token = crate::owner::process_start_token(i64::from(orphan)).expect("orphan token");
+        reap_leftovers_now(&[(orphan, token)], Duration::from_millis(200));
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             !crate::db::pid_alive(i64::from(orphan)),
             "leftover {orphan} must be reaped after a normal run exit"
         );
+    }
+
+    /// A leftover pid whose start token no longer matches (the PID was
+    /// reused) or was never captured is not signalled (#556).
+    #[test]
+    fn reap_leftovers_now_skips_mismatched_or_missing_token() {
+        use std::os::unix::process::CommandExt;
+        let mut child = StdCommand::new("sleep")
+            .arg("60")
+            .stdin(StdStdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        reap_leftovers_now(
+            &[(pid, "stale-start-token".into()), (pid, String::new())],
+            Duration::from_millis(100),
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let survived = child.try_wait().unwrap().is_none();
+        let token = crate::owner::process_start_token(i64::from(pid)).expect("live token");
+        reap_leftovers_now(&[(pid, token)], Duration::from_millis(500));
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let mut killed = false;
+        while std::time::Instant::now() < end {
+            if child.try_wait().unwrap().is_some() {
+                killed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !killed {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(
+            survived,
+            "mismatched or missing token must not be signalled"
+        );
+        assert!(killed, "matching token must be reaped");
     }
 
     #[test]

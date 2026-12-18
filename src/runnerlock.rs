@@ -798,6 +798,12 @@ fn stop_pids(key: &str, reason: &str, attr: &BTreeMap<u32, Option<String>>, grac
     }
     let list = join_pids(&kill);
     tracing::info!(task = %key, owner = %key, reason, pids = %list, "stopped task dev server");
+    // Pin each pid to its start token now, so a pid reused before the KILL
+    // is not signalled (#556).
+    let kill: Vec<(u32, String)> = kill
+        .into_iter()
+        .filter_map(|p| crate::owner::process_start_token(i64::from(p)).map(|t| (p, t)))
+        .collect();
     crate::runner::reap_leftovers_now(&kill, grace);
 }
 

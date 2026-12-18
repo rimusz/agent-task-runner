@@ -936,8 +936,9 @@ struct OpenRunOwner {
 }
 
 impl OpenRunOwner {
-    /// The run's owner process (or the run's own process, verified by start
-    /// token) is alive. On macOS this runs `ps`, so it is called with the db
+    /// The run's owner process is alive, or the run's own process still
+    /// occupies the tree (verified by start token, or alive with an identity
+    /// that cannot be checked: `RunPidState::occupies`). On macOS this runs `ps`, so it is called with the db
     /// lock released where the caller can (#479).
     fn live(&self) -> bool {
         self.owner_pid.is_some()
@@ -945,10 +946,7 @@ impl OpenRunOwner {
                 self.owner_pid.unwrap_or(0),
                 self.owner_started.as_deref().unwrap_or(""),
             )
-            || crate::owner::owner_alive(
-                self.pid.unwrap_or(0),
-                self.pid_started.as_deref().unwrap_or(""),
-            )
+            || super::run_pid_state(self.pid, self.pid_started.as_deref()).occupies()
     }
 }
 

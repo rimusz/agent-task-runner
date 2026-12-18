@@ -717,6 +717,22 @@ impl Shared {
         Ok(InterruptOutcome::Interrupted)
     }
 
+    /// PID of the task's open run when a process exists at that PID whose
+    /// identity cannot be verified (`RunPidState::Unknown`).
+    fn unverified_run_pid(&self, key: &str) -> Result<Option<i64>> {
+        let Some(run_id) = self.db.open_run_for_task(key)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .db
+            .list_runs(Some(key))?
+            .into_iter()
+            .rev()
+            .find(|r| r.id == run_id)
+            .filter(|r| r.pid_state() == crate::db::RunPidState::Unknown)
+            .and_then(|r| r.pid))
+    }
+
     /// The task's live run: this process's in-flight slot (`pid_started: None`
     /// — owned by this process), else an open run in the DB whose PID still
     /// matches its OS start token (#556).
@@ -808,6 +824,11 @@ impl Shared {
                 }
                 live.kill_tree();
                 let _ = self.db.finish_run(live.run_id, "cancelled", Some(-2));
+            } else if let Some(pid) = self.unverified_run_pid(key)? {
+                // Cannot kill it safely and must not free its worktree (#556).
+                bail!(
+                    "task {key}: its run process (pid {pid}) is still alive but has no verifiable start token; stop that process yourself, then cancel again"
+                );
             } else if task.status == "running" && !force {
                 bail!("task {key} is running; re-run with --force to cancel");
             } else if force {
