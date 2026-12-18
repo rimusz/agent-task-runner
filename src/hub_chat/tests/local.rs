@@ -192,11 +192,7 @@ fn the_hub_dispatches_its_assistant_turns_and_nothing_else() {
     let m = local_mesh();
     // A CLI that is there (the mesh's `/bin/true` is not on every host).
     let cli = m._dirs.0.path().join("claude.sh");
-    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_exec::write_exec(&cli, "#!/bin/sh\nexit 0\n");
     m.hub.config.write().unwrap().providers[0].cli = cli;
     say(&m.hub, &tg_msg("hello"));
     m.hub.db.upsert_task("app-1", "/repo", None).unwrap();

@@ -8,6 +8,8 @@
 //!   ran a side call (`grok usage <sid>`) from the test's cwd.
 //! - The runner fails a test binary that changed README.md.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -20,19 +22,12 @@ fn checkout() -> &'static Path {
 
 fn install(src: &Path, dest: &Path) {
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    fs::copy(src, dest).unwrap();
-    make_executable(dest);
+    test_exec::copy_exec(src, dest);
 }
 
 fn write_script(dest: &Path, body: &str) {
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    fs::write(dest, body).unwrap();
-    make_executable(dest);
-}
-
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_exec::write_exec(dest, body);
 }
 
 /// Run to the end, or kill and fail after 60s (a fake CLI that stalls must

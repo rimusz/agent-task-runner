@@ -451,12 +451,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"READY","
 
     fn fake_provider(dir: &Path, name: &str) -> Provider {
         let cli = dir.join(format!("fake-{name}"));
-        std::fs::write(&cli, FAKE).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_exec::write_exec(&cli, FAKE);
         let mut p = crate::providers::tests::stub("claude");
         p.name = name.into();
         p.cli = cli;

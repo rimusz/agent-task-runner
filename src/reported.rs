@@ -866,7 +866,7 @@ mod tests {
     async fn grok_billing_probe_reads_sample() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("grok");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &script,
             r#"#!/usr/bin/env python3
 import json, select, sys, time
@@ -895,13 +895,7 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","id":o.get("id"),"result":sample}), flush=True)
         break
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         let row = probe_grok_billing(&script, Duration::from_secs(5))
             .await
             .expect("probe");

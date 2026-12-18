@@ -3188,17 +3188,11 @@ fn pr_command_requires_confirm_and_refuses_answer_only_or_empty_diff() {
 
 #[test]
 fn open_pr_callback_edits_card_with_url_button() {
-    use std::os::unix::fs::PermissionsExt;
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
     let gh_dir = tempfile::tempdir().unwrap().keep();
     let gh = gh_dir.join("gh");
-    std::fs::write(
-        &gh,
-        "#!/bin/sh\ncat >/dev/null\nif [ \"$1\" = pr ]; then echo 'https://github.com/o/r/pull/77'; fi\nexit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_exec(&gh, "#!/bin/sh\ncat >/dev/null\nif [ \"$1\" = pr ]; then echo 'https://github.com/o/r/pull/77'; fi\nexit 0\n");
     shared.config.write().unwrap().github.cli = gh.display().to_string();
     let dir = seed_git_task(&shared, "pr-go");
     let o = handle_update(&shared, &priv_msg("/pr pr-go"))
@@ -3242,17 +3236,14 @@ fn open_pr_callback_edits_card_with_url_button() {
 
 #[test]
 fn open_pr_failure_is_reported_on_the_card() {
-    use std::os::unix::fs::PermissionsExt;
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
     let gh_dir = tempfile::tempdir().unwrap().keep();
     let gh = gh_dir.join("gh");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &gh,
         "#!/bin/sh\ncat >/dev/null\necho 'gh auth login required' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     shared.config.write().unwrap().github.cli = gh.display().to_string();
     seed_git_task(&shared, "pr-bad");
     let o = handle_update(&shared, &priv_msg("/pr pr-bad"))
@@ -4602,22 +4593,19 @@ fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
 #[cfg(unix)]
 #[test]
 fn typed_diag_runs_only_allowed_commands_and_redacts_and_escapes_the_output() {
-    use std::os::unix::fs::PermissionsExt;
     let shared = harness_shared();
     let dir = tempfile::tempdir().unwrap();
     let ran = dir.path().join("ran.txt");
     // Token-like value built at run time (no literal in the source).
     let token = format!("{}{}", "gh", "p_0123456789abcdefghijABCDEFGHIJ012345");
     let stub = dir.path().join("atr");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &stub,
         format!(
             "#!/bin/sh\necho \"$@\" >> \"{}\"\necho 'state <b>ok</b> & token {token}'\n",
             ran.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     crate::telegram::diag::set_thread_bin_for_test(Some(stub));
 
     let out = commands::handle_command(&shared, 42, "/diag@atrbot status");

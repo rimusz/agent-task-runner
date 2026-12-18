@@ -2130,7 +2130,6 @@ mod tests {
     use std::process::Command;
 
     use crate::config::load_config;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     struct Env {
@@ -2147,17 +2146,12 @@ mod tests {
         crate::worktree::init_sample_repo(&repo).unwrap();
         let gh_log = d.join("gh.log");
         let gh = d.join("gh");
-        std::fs::write(
-            &gh,
-            format!(
+        crate::test_exec::write_exec(&gh, format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \"$*\" in *--body-file*) cat >> '{}';; esac\necho '---' >> '{}'\nif [ \"$1\" = pr ]; then echo 'https://github.com/o/r/pull/77'; fi\nexit 0\n",
                 gh_log.display(),
                 gh_log.display(),
                 gh_log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         std::fs::write(d.join("p.md"), "p\n").unwrap();
         let cfg_path = d.join("config.toml");
         std::fs::write(

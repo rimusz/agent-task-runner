@@ -2317,15 +2317,13 @@ os._exit(0)
         i64,
         i64,
     ) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path().join("wt");
         std::fs::create_dir_all(&wt).unwrap();
         let files_dir = dir.path().join("files");
         std::fs::create_dir_all(&files_dir).unwrap();
         let cli = dir.path().join("fake-claude.sh");
-        std::fs::write(&cli, format!("#!/bin/sh\n{script_body}\n")).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&cli, format!("#!/bin/sh\n{script_body}\n"));
         let prompt_file = dir.path().join("system.md");
         std::fs::write(&prompt_file, "sys\n").unwrap();
         let cfg_path = dir.path().join("config.toml");

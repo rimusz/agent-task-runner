@@ -5482,14 +5482,7 @@ default_agent = "app-team"
             .join("tests/fixtures/fake-tincan.sh");
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("tincan");
-        std::fs::copy(&src, &bin).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&bin, perms).unwrap();
-        }
+        crate::test_exec::copy_exec(&src, &bin);
         let (_dir, cfg, path) = mini_cfg(&format!(
             r#"
 [notify.tincan]
@@ -5515,14 +5508,7 @@ default_agent = "app-team"
             .join("tests/fixtures/fake-tincan.sh");
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("tincan");
-        std::fs::copy(&src, &bin).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&bin, perms).unwrap();
-        }
+        crate::test_exec::copy_exec(&src, &bin);
         (tmp, bin)
     }
 
@@ -5597,14 +5583,7 @@ default_agent = "app-team"
 
     fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> String {
         let p = dir.join(name);
-        std::fs::write(&p, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&p).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&p, perms).unwrap();
-        }
+        crate::test_exec::write_exec(&p, body);
         p.display().to_string()
     }
 

@@ -10,6 +10,8 @@
 //! `launchctl` and `systemctl` are stand-ins that only note that they were
 //! run, and nothing is loaded (ATR_INIT_SKIP_LOAD).
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -53,13 +55,11 @@ impl Host {
     }
 
     fn script(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.bin.join(name);
         // Written beside and renamed, so the file that is run was never
         // open for writing in this process.
         let tmp = self.bin.join(format!("{name}.new"));
-        std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        test_exec::write_exec(&tmp, format!("#!/bin/sh\n{body}\n"));
         std::fs::rename(&tmp, &path).unwrap();
     }
 

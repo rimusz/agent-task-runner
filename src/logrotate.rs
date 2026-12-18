@@ -424,16 +424,7 @@ mod tests {
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let atr = bin.join("atr");
-        std::fs::write(
-            &atr,
-            "#!/bin/sh\nif [ \"$1\" = serve ]; then printf '%s\\n' \"${ATR_SHADOW_GH_TOKEN:-}\"; exit 0; fi\nexit 1\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&atr, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_exec::write_exec(&atr, "#!/bin/sh\nif [ \"$1\" = serve ]; then printf '%s\\n' \"${ATR_SHADOW_GH_TOKEN:-}\"; exit 0; fi\nexit 1\n");
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/atr-serve.sh");
         let out = std::process::Command::new("sh")
             .arg(&script)

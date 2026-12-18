@@ -2,6 +2,8 @@
 //! and `cost_usd` from `Db::run_totals(run_id)`, with missing totals as `null`,
 //! and the hub dashboard reads them onto `/hub.json`.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -35,12 +37,7 @@ fn install(fixture: &str, dest: &Path) {
         .join("tests/fixtures")
         .join(fixture);
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    std::fs::copy(src, dest).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(src, dest);
 }
 
 fn said(node: &Path) -> String {

@@ -1448,11 +1448,7 @@ except Exception:
         fs::write(&py, body).unwrap();
         let sh = root.join("agent.sh");
         let quoted = py.display().to_string().replace('\'', "'\\''");
-        fs::write(&sh, format!("#!/bin/sh\nexec python3 '{quoted}'\n")).unwrap();
-        let mut perms = fs::metadata(&sh).unwrap().permissions();
-        use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o755);
-        fs::set_permissions(&sh, perms).unwrap();
+        crate::test_exec::write_exec(&sh, format!("#!/bin/sh\nexec python3 '{quoted}'\n"));
         sh
     }
 

@@ -2318,10 +2318,8 @@ fn provider_hint_wins_over_config_order() {
 }
 
 fn fake_cli(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join(name);
-    std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_exec(&p, "#!/bin/sh\nexit 0\n");
     p
 }
 
@@ -2408,9 +2406,7 @@ fn desktop_tasks_wait_for_unlocked_session() {
     // Fake session probe: ready only while the flag file exists.
     let probe = dir.path().join("fake-session");
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&probe, format!("#!/bin/sh\ntest -e '{}'\n", flag.display())).unwrap();
-        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&probe, format!("#!/bin/sh\ntest -e '{}'\n", flag.display()));
     }
     let locked = needs_cfg(dir.path(), &probe.display().to_string());
     let db = Db::open(&dir.path().join("state.db")).unwrap();
@@ -2909,7 +2905,6 @@ fn is_cap_same_session_retry_requires_resumed_cap_run() {
 
 #[tokio::test]
 async fn run_claimed_stops_proof_lane_on_hard_flow_failure() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("app-repo");
     crate::worktree::init_sample_repo(&repo).unwrap();
@@ -2920,7 +2915,7 @@ async fn run_claimed_stops_proof_lane_on_hard_flow_failure() {
     let flow_log = run_dir.join("flow.log");
 
     let cli = dir.path().join("fake-claude");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &cli,
         format!(
             r#"#!/bin/sh
@@ -2943,9 +2938,7 @@ done
             flow_log.display(),
             lanes.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let prompt_file = dir.path().join("p.md");
     std::fs::write(&prompt_file, "sys\n").unwrap();
@@ -3033,7 +3026,6 @@ run_timeout = "60s"
 
 #[tokio::test]
 async fn run_claimed_cap_retry_does_not_fail_with_false_tests_modified() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("app-repo");
     crate::worktree::init_sample_repo(&repo).unwrap();
@@ -3055,16 +3047,14 @@ async fn run_claimed_cap_retry_does_not_fail_with_false_tests_modified() {
     git(&repo, &["commit", "-m", "tests on develop"]);
 
     let cli = dir.path().join("fake-claude");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &cli,
         r#"#!/bin/sh
 cat >/dev/null
 echo '{"type":"system","subtype":"init","session_id":"sess-cap-1"}'
 echo '{"type":"result","subtype":"success","result":"finished retry","usage":{"input_tokens":10,"output_tokens":5}}'
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let prompt_file = dir.path().join("p.md");
     std::fs::write(&prompt_file, "sys\n").unwrap();

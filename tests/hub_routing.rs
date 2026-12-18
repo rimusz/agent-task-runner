@@ -9,6 +9,8 @@
 //! the atr repo too but has GitHub intake off. The hub host's own
 //! `[[repo]] atr` still lists the intake label `atr:code`.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use atr::hub::{placement, router, Env, GhSeen, Hub, RealActions, RealGh, RealStatus};
 use atr::Shared;
 use std::path::{Path, PathBuf};
@@ -65,12 +67,7 @@ impl Gh {
 fn install_gh(root: &Path) -> Gh {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-gh-hub.sh");
     let dest = root.join("gh");
-    std::fs::copy(src, &dest).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(src, &dest);
     Gh(dest)
 }
 
@@ -412,16 +409,10 @@ async fn merged_and_closed_issues_get_no_claim_no_adoption_and_no_wake() {
     let root = tempfile::tempdir().unwrap();
     let gh = install_gh(root.path());
     let tincan = root.path().join("tincan");
-    std::fs::copy(
+    test_exec::copy_exec(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
         &tincan,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tincan, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     let m1 = node(
         root.path(),
