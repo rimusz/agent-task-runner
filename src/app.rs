@@ -593,7 +593,7 @@ impl Shared {
     /// POST /tasks/:key/retry). A running task is refused.
     pub fn retry(&self, key: &str) -> Result<()> {
         let Some(t) = self.db.get_task(key)? else {
-            bail!("unknown task {key}");
+            bail!("{}", unknown_task_line(&self.db, key)?);
         };
         if t.status == "running" || crate::util::lock_or_recover(&self.inflight).contains_key(key) {
             bail!("task {key} is running");
@@ -798,7 +798,7 @@ impl Shared {
             let _ = crate::gc::on_task_end(self, key);
             Ok(())
         } else {
-            bail!("unknown task {key}")
+            bail!("{}", unknown_task_line(&self.db, key)?)
         }
     }
 
@@ -2041,7 +2041,7 @@ fn task_slot_wait_in(
 pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
     let mut buf = String::new();
     let Some(t) = shared.db.get_task(key)? else {
-        bail!("unknown task {key}");
+        bail!("{}", unknown_task_line(&shared.db, key)?);
     };
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
@@ -2148,7 +2148,7 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
         return task_verbose_text(shared, key);
     }
     let Some(t) = shared.db.get_task(key)? else {
-        bail!("unknown task {key}");
+        bail!("{}", unknown_task_line(&shared.db, key)?);
     };
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
@@ -2175,6 +2175,48 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
         }
     }
     Ok(out)
+}
+
+fn unknown_task_line(db: &crate::db::Db, key: &str) -> Result<String> {
+    let known: Vec<String> = db.list_tasks()?.into_iter().map(|t| t.key).collect();
+    Ok(suggest_task_key(key, &known))
+}
+
+/// `unknown task <key>`, plus up to three close keys when any exist.
+pub fn suggest_task_key(key: &str, known: &[String]) -> String {
+    let mut best: Vec<(usize, &str)> = known
+        .iter()
+        .filter(|k| k.as_str() != key)
+        .filter_map(|k| {
+            let d = edit_distance(key, k);
+            (d <= 2 || k.contains(key) || key.contains(k)).then_some((d, k.as_str()))
+        })
+        .collect();
+    best.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+    best.dedup_by(|a, b| a.1 == b.1);
+    best.truncate(3);
+    if best.is_empty() {
+        format!("unknown task {key}")
+    } else {
+        let names: Vec<&str> = best.iter().map(|(_, n)| *n).collect();
+        format!("unknown task {key}; close matches: {}", names.join(", "))
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().take(64).collect();
+    let b: Vec<char> = b.chars().take(64).collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
 }
 
 fn print_task_detail(shared: &Shared, key: &str, verbose: bool) -> Result<()> {
@@ -2685,6 +2727,19 @@ pub const EX_TEMPFAIL: i32 = 75;
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn unknown_task_names_close_keys() {
+        let known = vec!["demo-12".into(), "demo-2".into(), "other".into()];
+        let msg = suggest_task_key("demo-1", &known);
+        assert!(msg.contains("unknown task demo-1"), "{msg}");
+        assert!(msg.contains("demo-12"), "{msg}");
+        assert!(!msg.contains("other"), "{msg}");
+        assert_eq!(
+            suggest_task_key("missing", &["zzzz".into()]),
+            "unknown task missing"
+        );
+    }
 
     /// #292: a stopping `atr serve` exits by itself when something holds it
     /// past the deadline. Here the "exit" is a flag.
