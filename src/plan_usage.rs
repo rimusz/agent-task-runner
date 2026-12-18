@@ -18,6 +18,7 @@
 use crate::config::Provider;
 use crate::db::Db;
 use crate::rfc3339;
+use crate::util::ResultLogExt;
 use anyhow::Result;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -88,7 +89,8 @@ fn remember(db: &Db, rows: Vec<PlanRow>) -> Vec<PlanRow> {
     cache_put(rows);
     let rows = cache_get().unwrap_or_default();
     if let Ok(raw) = serde_json::to_string(&rows) {
-        let _ = db.meta_set(STORED_ROWS_KEY, &raw);
+        db.meta_set(STORED_ROWS_KEY, &raw)
+            .or_log("store plan meter rows on the state db");
     }
     rows
 }
