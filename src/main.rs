@@ -14,7 +14,8 @@ use std::process::ExitCode;
 #[command(
     name = "atr",
     version = atr::VERSION,
-    about = "Agent task runner for official CLI subscriptions"
+    about = "Agent task runner for official CLI subscriptions",
+    after_help = COMMAND_AREAS
 )]
 struct Cli {
     #[arg(long, global = true, env = "ATR_CONFIG")]
@@ -37,6 +38,7 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Write config, prompt, launcher. TTY asks about the user service.
+    #[command(after_help = INIT_EXAMPLES)]
     Init {
         /// Accept defaults (non-interactive).
         #[arg(long)]
@@ -136,6 +138,7 @@ enum Cmd {
         body_file: Option<PathBuf>,
     },
     /// Enqueue a generic task (prompt + optional workspace). No issue number.
+    #[command(after_help = ADD_EXAMPLES)]
     Add {
         /// Prompt text (or use --body / --body-file / stdin).
         prompt: Option<String>,
@@ -240,6 +243,7 @@ enum Cmd {
         sess: CliSessionArgs,
     },
     /// Show providers, inflight tasks, and grouped task health.
+    #[command(after_help = STATUS_EXAMPLES)]
     Status {
         /// Print the machine-readable JSON snapshot.
         #[arg(long)]
@@ -312,7 +316,7 @@ enum Cmd {
         cmd: Option<DriverCmd>,
     },
     /// List tasks, show one, or remove finished ones.
-    #[command(subcommand_negates_reqs = true)]
+    #[command(subcommand_negates_reqs = true, after_help = TASKS_EXAMPLES)]
     Tasks {
         #[command(subcommand)]
         cmd: Option<TasksCmd>,
@@ -352,6 +356,7 @@ enum Cmd {
         json: bool,
     },
     /// One ok/warn/FAIL line per check. Missing config: offers `atr init` on a TTY.
+    #[command(after_help = DOCTOR_EXAMPLES)]
     Doctor {
         /// Render two prompts per provider and assert the cache prefix is stable.
         #[arg(long)]
@@ -2526,6 +2531,38 @@ fn read_stdin_body() -> Result<String> {
     Ok(s)
 }
 
+const COMMAND_AREAS: &str = "\
+Commands by area:
+  Setup: init, doctor, config, providers, driver, skills, service, logs, upgrade, rollback, reset, gc, selfheal
+  Run: add, submit, ask, tui, message, serve, mcp, status, tasks, usage, slots, cancel, retry, repair, pause, resume, ui
+  Machines: repos, worker, hub
+  GitHub and chat: github, telegram, slack, shadow, lessons, compare, triage";
+
+const INIT_EXAMPLES: &str = "\
+Examples:
+  atr init
+  atr init --yes";
+
+const ADD_EXAMPLES: &str = "\
+Examples:
+  atr add \"what is 2+2?\"
+  atr add --repo example/app-repo \"fix the footer\"";
+
+const STATUS_EXAMPLES: &str = "\
+Examples:
+  atr status
+  atr status --watch";
+
+const TASKS_EXAMPLES: &str = "\
+Examples:
+  atr tasks
+  atr tasks demo-1";
+
+const DOCTOR_EXAMPLES: &str = "\
+Examples:
+  atr doctor
+  atr doctor --json";
+
 const SUBMIT_EXAMPLES: &str = "\
 Examples:
   atr submit my-task \"also fix the footer\"
@@ -2780,6 +2817,47 @@ mod tests {
             msg.contains("atr tasks rm") && msg.contains("--yes"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn root_help_lists_commands_by_area() {
+        let help = Cli::try_parse_from(["atr", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("Commands by area:"), "{help}");
+        assert!(
+            help.contains("Setup:") && help.contains("selfheal"),
+            "{help}"
+        );
+        assert!(help.contains("Run:") && help.contains("submit"), "{help}");
+        assert!(
+            help.contains("Machines:") && help.contains("worker"),
+            "{help}"
+        );
+        assert!(
+            help.contains("GitHub and chat:") && help.contains("triage"),
+            "{help}"
+        );
+        // The normal command list stays, so existing names are still in --help.
+        assert!(help.contains("init"), "{help}");
+    }
+
+    #[test]
+    fn used_commands_include_examples() {
+        for (args, needle) in [
+            (["atr", "init", "--help"], "atr init --yes"),
+            (["atr", "add", "--help"], "atr add \"what is 2+2?\""),
+            (["atr", "status", "--help"], "atr status --watch"),
+            (["atr", "tasks", "--help"], "atr tasks demo-1"),
+            (["atr", "doctor", "--help"], "atr doctor --json"),
+        ] {
+            let help = Cli::try_parse_from(args).unwrap_err().to_string();
+            assert!(
+                help.contains(needle),
+                "{} missing {needle}\n{help}",
+                args.join(" ")
+            );
+        }
     }
 
     #[test]

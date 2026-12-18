@@ -383,10 +383,12 @@ pub(super) async fn run_claimed_with_proof_timings(
     // A task on a named branch holds the gate alone from its check of the
     // other trees on the branch until its own tree is on it: two tasks on
     // the same branch cannot both pass the check (#302).
+    // The gate also locks a file beside the state db, so a separate `atr gc`
+    // process waits here too (#554).
     let tree_gate = if target.is_some() {
-        (None, Some(worktree::tree_gate_exclusive()))
+        worktree::tree_gate_exclusive(&cfg.state_db)
     } else {
-        (Some(worktree::tree_gate_shared()), None)
+        worktree::tree_gate_shared(&cfg.state_db)
     };
     let wt = match ws_kind {
         crate::task::WorkspaceKind::None => {
