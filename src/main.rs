@@ -26,10 +26,15 @@ struct Cli {
     /// like every other command.
     #[arg(long, global = true)]
     allow_newer_db: bool,
-    /// Session flags for a bare `atr` (same as `atr tui`). Ignored when a
-    /// subcommand is present — `atr tui` / `atr ask` have their own copy.
+    /// Session flags for a bare `atr` (same as `atr tui`). `atr tui` and
+    /// `atr ask` have their own copy. Passing these with another command
+    /// is an error.
     #[command(flatten)]
     sess: CliSessionArgs,
+    /// Print the full error chain. Without this, a failure is one line.
+    /// Put it before the command: `atr --verbose <command>`.
+    #[arg(long)]
+    verbose: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -68,6 +73,7 @@ enum Cmd {
     Mcp,
     /// Enqueue a message for a task key (queued if the task is already running).
     /// The message is the second argument, `--body`, `--body-file`, or stdin.
+    /// Exit 75 when the message waits behind a live run.
     #[command(after_help = SUBMIT_EXAMPLES)]
     Submit {
         key: String,
@@ -138,6 +144,7 @@ enum Cmd {
         body_file: Option<PathBuf>,
     },
     /// Enqueue a generic task (prompt + optional workspace). No issue number.
+    /// Exit 75 when the task is queued behind a live run.
     #[command(after_help = ADD_EXAMPLES)]
     Add {
         /// Prompt text (or use --body / --body-file / stdin).
@@ -155,7 +162,7 @@ enum Cmd {
         /// reply (default), pr, issue-comment, branch, patch, text, webhook, triage.
         /// An existing --key keeps its own output unless this is given.
         #[arg(long)]
-        output: Option<String>,
+        output: Option<CliOutput>,
         #[arg(long)]
         webhook: Option<String>,
         #[arg(long)]
@@ -343,15 +350,15 @@ enum Cmd {
         #[arg(long)]
         to: Option<String>,
         /// Group rows by `provider` or `day`.
-        #[arg(long, default_value = "day")]
-        by: String,
+        #[arg(long, value_enum, default_value = "day")]
+        by: UsageBy,
         /// Limit usage to this watch repo (name, owner/name, or path).
         #[arg(long)]
         repo: Option<String>,
         /// Vendor plan meters (read-only). Ignores --by/--period.
         #[arg(long)]
         plan: bool,
-        /// With --plan, print JSON.
+        /// With --plan, print JSON. Without --plan this is an error.
         #[arg(long)]
         json: bool,
     },
@@ -606,6 +613,14 @@ struct CliSessionArgs {
 }
 
 impl CliSessionArgs {
+    fn is_set(&self) -> bool {
+        self.provider.is_some()
+            || self.session.is_some()
+            || self.dir.is_some()
+            || self.repo.is_some()
+            || self.new
+    }
+
     fn into_tui_opts(self, prompt: Option<String>, require_prompt: bool) -> atr::tui::TuiOpts {
         atr::tui::TuiOpts {
             prompt,
@@ -899,7 +914,7 @@ enum RepairCmd {
         key: String,
         /// pr, branch, reply, issue-comment, patch, text, webhook, triage
         #[arg(long)]
-        output: Option<String>,
+        output: Option<CliOutput>,
     },
 }
 
@@ -1111,11 +1126,87 @@ fn parse_cli_duration(s: &str) -> Result<std::time::Duration, String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let verbose = cli.verbose;
     match run(cli).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("{e:#}");
+            eprintln!("{}", format_cli_error(&e, verbose));
             ExitCode::from(1)
+        }
+    }
+}
+
+/// One line by default. `--verbose` keeps the anyhow chain (`{e:#}`).
+fn format_cli_error(err: &anyhow::Error, verbose: bool) -> String {
+    if verbose {
+        format!("{err:#}")
+    } else {
+        format!("{err}")
+    }
+}
+
+fn reject_session_flags(cmd: &Option<Cmd>, sess: &CliSessionArgs) -> Result<()> {
+    if cmd.is_some() && sess.is_set() {
+        bail!(
+            "--provider, --session, --dir, --repo and --new belong to a bare `atr`, `atr tui`, or `atr ask`"
+        );
+    }
+    Ok(())
+}
+
+fn usage_json_applies(plan: bool, json: bool) -> Result<()> {
+    if json && !plan {
+        bail!("--json is only for `atr usage --plan`");
+    }
+    Ok(())
+}
+
+fn slots_json_applies(json: bool, releasing: bool) -> Result<()> {
+    if json && releasing {
+        bail!("--json applies to `atr slots`, not to `atr slots release`");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum UsageBy {
+    Day,
+    Provider,
+}
+
+impl UsageBy {
+    fn group(self) -> atr::usage::GroupBy {
+        match self {
+            Self::Day => atr::usage::GroupBy::Day,
+            Self::Provider => atr::usage::GroupBy::Provider,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliOutput {
+    Reply,
+    Pr,
+    #[value(name = "issue-comment", alias = "issue_comment")]
+    IssueComment,
+    Branch,
+    Patch,
+    Text,
+    Webhook,
+    Triage,
+}
+
+impl CliOutput {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Reply => "reply",
+            Self::Pr => "pr",
+            Self::IssueComment => "issue-comment",
+            Self::Branch => "branch",
+            Self::Patch => "patch",
+            Self::Text => "text",
+            Self::Webhook => "webhook",
+            Self::Triage => "triage",
         }
     }
 }
@@ -1135,6 +1226,7 @@ async fn open_after_init(path: PathBuf, starting: &str) -> Result<std::sync::Arc
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     let path = cli.config.unwrap_or_else(default_config_path);
+    reject_session_flags(&cli.cmd, &cli.sess)?;
     let cmd = command_or_tui(cli.cmd, cli.sess);
     if !matches!(cmd, Cmd::Serve { .. } | Cmd::Tui { .. } | Cmd::Ask { .. }) {
         atr::logrotate::init_tracing(None);
@@ -1355,7 +1447,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Some(k) => shared.db.get_task(k)?,
                 None => None,
             };
-            let output = output.filter(|s| !s.trim().is_empty());
+            let output = output.map(|o| o.as_str().to_string());
             // --compare judges arms on a git diff: it still needs --repo.
             let keeps_workspace =
                 existing.is_some() && dir.is_none() && repo.is_none() && compare.is_none();
@@ -1911,6 +2003,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             json,
         } => {
             let shared = Shared::open(path)?;
+            usage_json_applies(plan, json)?;
             if plan {
                 let cfg = atr::util::read_or_recover(&shared.config).clone();
                 let rows = atr::plan_usage::refresh(&cfg.providers, &shared.db).await;
@@ -1925,8 +2018,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 let period =
                     atr::usage::resolve(period.as_deref(), days, from.as_deref(), to.as_deref())?;
-                let by = atr::usage::parse_group(&by)?;
-                app::print_usage(&shared, &period, by, repo.as_deref())?;
+                app::print_usage(&shared, &period, by.group(), repo.as_deref())?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -2166,6 +2258,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
         },
         Cmd::Slots { json, cmd } => {
+            slots_json_applies(json, cmd.is_some())?;
             let shared = Shared::open(path)?;
             match cmd {
                 None => {
@@ -2247,6 +2340,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             cmd: RepairCmd::Output { key, output },
         } => {
             let shared = Shared::open(path)?;
+            let output = output.map(|o| o.as_str().to_string());
             let done = atr::repair::output(&shared, &key, output.as_deref())?;
             println!("{}", done.note);
             Ok(ExitCode::SUCCESS)
@@ -2756,6 +2850,38 @@ mod tests {
             cli.sess.repo.is_none(),
             "subcommand --repo stays on tui, not the unused top-level flatten"
         );
+    }
+
+    #[test]
+    fn ignored_flags_fail_and_enums_are_closed() {
+        let err = usage_json_applies(false, true).unwrap_err().to_string();
+        assert!(err.contains("--plan"), "{err}");
+        assert!(usage_json_applies(true, true).is_ok());
+        let err = slots_json_applies(true, true).unwrap_err().to_string();
+        assert!(err.contains("release"), "{err}");
+        let cli = Cli::try_parse_from(["atr", "--session", "work", "status"]).unwrap();
+        let err = reject_session_flags(&cli.cmd, &cli.sess)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("atr tui"), "{err}");
+        assert!(Cli::try_parse_from(["atr", "usage", "--by", "week"]).is_err());
+        assert!(Cli::try_parse_from(["atr", "add", "--output", "nope", "hi"]).is_err());
+        let cli = Cli::try_parse_from(["atr", "add", "--output", "issue-comment", "hi"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Add { output, .. }) => assert_eq!(output, Some(CliOutput::IssueComment)),
+            other => panic!("expected Add, got {other:?}"),
+        }
+        let chain = anyhow::anyhow!("root").context("outer");
+        let short = format_cli_error(&chain, false);
+        assert_eq!(short, "outer");
+        assert!(format_cli_error(&chain, true).contains("root"));
+        let mut help = Cli::command();
+        let add = help
+            .find_subcommand_mut("add")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(add.contains("Exit 75"), "{add}");
     }
 
     #[test]

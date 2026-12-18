@@ -74,7 +74,7 @@ On a TTY, a bare `atr` with no config offers `atr init`, asks whether to install
 
 Every way in creates the same kind of task. Pick whichever suits the caller. Full field list: [CONFIG.md](CONFIG.md#sources).
 
-**CLI.** `atr add` queues a task on this machine.
+**CLI.** `atr add` queues a task on this machine. When that task waits behind a live run, the command exits 75.
 
 ```bash
 atr add "what is 2+2?"                                  # answer only, no workspace
