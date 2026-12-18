@@ -2192,6 +2192,9 @@ const hit = q => matches(sr, {{q}});
 for (const q of ["mhost", "key-1", "login", "opus", "app", "coding", "failed", "soon", "  CLAUDE  ", "claude app", "app claude", "fix  coding"]) assert.ok(hit(q), q);
 for (const q of ["nope", "claude site", "login zzz"]) assert.ok(!hit(q), q);
 assert.ok(hit("") && hit("   "));
+// Server rows carry the model only in the "Provider" detail.
+const srv = {{machine: "m1", provider: "claude", details: [["Provider", "claude / opus"], ["Tokens", "sonnet"]]}};
+assert.ok(matches(srv, {{q: "opus"}}) && !matches(srv, {{q: "sonnet"}}));
 // The time column sorts by seconds: "12 min" before "2 h", whatever the text.
 const t0 = (since, extra) => Object.assign({{since, title: since}}, extra);
 const run = [t0("2 h", {{since_s: 7200}}), t0("12 min", {{since_s: 720}}), t0("45 s", {{since_s: 45}}), t0("3 d 4 h", {{since_s: 273600}})];
@@ -3251,10 +3254,21 @@ setTimeout(() => {
   const barTop = Math.round(bar.getBoundingClientRect().top - box.getBoundingClientRect().top);
   paintWork();
   const kept = box.querySelector(".scroll").scrollTop;
+  // A search is a filter too: its matches (still more than the box holds)
+  // start at the top.
+  const q = document.getElementById("q");
+  q.value = "tests failed";
+  q.dispatchEvent(new Event("input", {bubbles: true}));
+  const searched = box.querySelector(".scroll");
+  const qrows = box.querySelectorAll("tbody tr").length;
+  const qover = searched.scrollHeight > searched.clientHeight + 50;
+  const qtop = searched.scrollTop;
+  q.value = "";
+  q.dispatchEvent(new Event("input", {bubbles: true}));
   document.querySelector('button[data-tab="done"]').click();
   const done = box.querySelector(".scroll, .empty");
   report({vw: measure().vw, bad: measure().bad, vh, height, rows, inside, stuck, barTop, kept,
-          top: done && done.scrollTop !== undefined ? done.scrollTop : 0});
+          qrows, qover, qtop, top: done && done.scrollTop !== undefined ? done.scrollTop : 0});
 }, 1500);
 "#;
     for (width, height) in [(360, 800), (1280, 900)] {
@@ -3283,6 +3297,12 @@ setTimeout(() => {
             "{width}: the tabs moved: {r}"
         );
         assert_eq!(r["kept"], 600, "{width}: a redraw lost the place: {r}");
+        assert!(r["qrows"].as_u64().unwrap() >= 30, "{width}: {r}");
+        assert_eq!(r["qover"], true, "{width}: the matches fit the box: {r}");
+        assert_eq!(
+            r["qtop"], 0,
+            "{width}: a search did not start at the top: {r}"
+        );
         assert_eq!(
             r["top"], 0,
             "{width}: another tab did not start at the top: {r}"

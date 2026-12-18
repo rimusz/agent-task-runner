@@ -171,7 +171,7 @@ pre {
 .empty { color: var(--muted); }
 .banner { padding: .65rem .9rem; border-radius: var(--radius); margin: 0 0 12px; font-weight: 600; }
 .banner.fail { background: #cf222e14; border: 1px solid var(--fail); color: var(--fail); }
-.banner.warn { background: #d2992222; border: 1px solid var(--warn); color: var(--orange); }
+.banner.warn { background: color-mix(in srgb, var(--warn) 14%, transparent); border: 1px solid var(--warn); color: var(--orange); }
 .badges { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 12px; }
 .badge { font-size: .75rem; padding: .15rem .55rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
 .badge.ok { border-color: var(--ok); color: var(--ok); }

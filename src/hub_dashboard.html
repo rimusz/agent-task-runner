@@ -798,7 +798,9 @@ function providerName(r) { return String(r.provider || "").split(" / ")[0]; }
 function matches(r, f) {
   if (f.q) {
     // Every word must appear somewhere in the row ("claude app" finds provider claude, repo app).
-    const blob = [r.machine, r.what, r.title, r.provider, r.repo, r.class, r.reason, r.note].join("\n").toLowerCase();
+    // The model is only in the "Provider" detail ("claude / opus").
+    const model = (r.details || []).filter(p => p[0] === "Provider").map(p => p[1]);
+    const blob = [r.machine, r.what, r.title, r.provider, r.repo, r.class, r.reason, r.note].concat(model).join("\n").toLowerCase();
     if (!String(f.q).toLowerCase().split(/\s+/).filter(Boolean).every(w => blob.includes(w))) return false;
   }
   return (!f.machine || r.machine === f.machine) &&
@@ -1339,6 +1341,7 @@ $("tasks").addEventListener("input", e => {
   work.q = e.target.value;
   const at = e.target.selectionStart;
   paintWork();
+  toTop();
   const q = $("q");
   if (!q) return;
   q.focus({preventScroll: true});
