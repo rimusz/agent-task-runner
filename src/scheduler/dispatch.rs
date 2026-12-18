@@ -52,18 +52,37 @@ pub(super) struct DispatchPauses {
 }
 
 struct KeyPause {
-    until: std::time::Instant,
+    /// Active skip window, if any. Cleared by `prune` once expired while
+    /// `delay` stays so the next failure doubles it.
+    until: Option<std::time::Instant>,
     /// Wait used for this pause. The next error on the key waits twice this.
     delay: Duration,
 }
 
 impl DispatchPauses {
     fn prune(&mut self, now: std::time::Instant) {
-        self.keys.retain(|_, p| p.until > now);
+        for p in self.keys.values_mut() {
+            if p.until.is_some_and(|u| u <= now) {
+                p.until = None;
+            }
+        }
+    }
+
+    fn retain_keys(&mut self, live: &[String]) {
+        if !self.keys.is_empty() {
+            self.keys.retain(|k, _| live.iter().any(|r| r == k));
+        }
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.keys.remove(key);
     }
 
     fn paused(&self, key: &str, now: std::time::Instant) -> bool {
-        self.keys.get(key).is_some_and(|p| p.until > now)
+        self.keys
+            .get(key)
+            .and_then(|p| p.until)
+            .is_some_and(|u| u > now)
     }
 
     fn note(&mut self, key: &str, now: std::time::Instant) {
@@ -75,7 +94,7 @@ impl DispatchPauses {
         self.keys.insert(
             key.to_string(),
             KeyPause {
-                until: now + delay,
+                until: Some(now + delay),
                 delay,
             },
         );
@@ -184,8 +203,9 @@ pub(super) async fn dispatch_matching(
     // returns the error to its caller.
     let isolate = only.is_none();
     pauses.prune(std::time::Instant::now());
-    let keys = order_runnable(shared, pauses)?;
+    let keys = order_runnable(shared, pauses, isolate)?;
     if only.is_none() {
+        pauses.retain_keys(&keys);
         // Forget slot waits of tasks that are no longer runnable.
         let mut waits = crate::util::lock_or_recover(&shared.slot_wait);
         if !waits.is_empty() {
@@ -452,6 +472,7 @@ pub(super) async fn dispatch_matching(
         }
         match shared.db.claim_task(&key) {
             Ok(true) => {
+                pauses.clear(&key);
                 if (cfg.host.enabled || crate::host::adaptive_on(&cfg.host)) && !chat_turn(&key) {
                     *crate::util::lock_or_recover(&shared.last_host_start) =
                         Some(std::time::Instant::now());
@@ -813,7 +834,11 @@ pub(super) fn task_over_cap(db: &Db, cfg: &Config, key: &str) -> Result<bool> {
     Ok(std::time::Duration::try_from(age).unwrap_or_default() > cfg.task_timeout)
 }
 
-pub(super) fn order_runnable(shared: &Shared, pauses: &mut DispatchPauses) -> Result<Vec<String>> {
+pub(super) fn order_runnable(
+    shared: &Shared,
+    pauses: &mut DispatchPauses,
+    isolate: bool,
+) -> Result<Vec<String>> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let keys = shared.db.runnable_keys()?;
     let last_provider = shared.db.latest_finished_provider().ok().flatten();
@@ -830,12 +855,13 @@ pub(super) fn order_runnable(shared: &Shared, pauses: &mut DispatchPauses) -> Re
         let task = match shared.db.get_task(&key) {
             Ok(Some(task)) => task,
             Ok(None) => continue,
-            Err(e) => {
+            Err(e) if isolate => {
                 tracing::warn!(task = %key, "dispatch: {e:#}");
                 pauses.note(&key, now);
                 scored.push((i32::MAX, u8::MAX, String::new(), key));
                 continue;
             }
+            Err(e) => return Err(e),
         };
         let pref = task.provider.clone().filter(|s| !s.is_empty());
         let in_window = pref.as_ref().is_some_and(|p| {
@@ -886,9 +912,9 @@ mod pause_tests {
     use super::*;
 
     #[test]
-    fn one_key_error_pauses_only_that_key_and_the_wait_grows() {
+    fn one_key_error_pauses_only_that_key_and_the_wait_grows_across_prune() {
         let mut pauses = DispatchPauses::default();
-        let now = std::time::Instant::now();
+        let mut now = std::time::Instant::now();
         let mut ran = Vec::new();
         for key in ["bad", "good", "bad"] {
             if pauses.paused(key, now) {
@@ -903,16 +929,25 @@ mod pause_tests {
         assert_eq!(ran, ["good"]);
         assert!(pauses.paused("bad", now));
         assert!(!pauses.paused("good", now));
-        let first = pauses.keys["bad"].delay;
-        assert_eq!(first, DISPATCH_BACKOFF_START);
-        // Still inside the first window: not tried, so the wait does not grow.
-        assert!(pauses.paused("bad", now + Duration::from_millis(100)));
-        let later = now + first + Duration::from_millis(1);
-        assert!(!pauses.paused("bad", later));
-        pauses.note("bad", later);
-        assert_eq!(pauses.keys["bad"].delay, first * 2);
-        assert!(pauses.paused("bad", later));
-        assert!(!pauses.paused("bad", later + first * 2 + Duration::from_millis(1)));
+        let mut expected = DISPATCH_BACKOFF_START;
+        assert_eq!(pauses.keys["bad"].delay, expected);
+        // Still inside the first window: prune keeps the active window and the key stays paused.
+        let mid = now + Duration::from_millis(100);
+        pauses.prune(mid);
+        assert!(pauses.paused("bad", mid));
+
+        // Simulate dispatch_matching passes: prune once the window expires,
+        // then note the next failure. The delay must double up to the cap.
+        for _ in 0..10 {
+            now += expected + Duration::from_millis(1);
+            pauses.prune(now);
+            assert!(!pauses.paused("bad", now));
+            pauses.note("bad", now);
+            expected = expected.saturating_mul(2).min(DISPATCH_BACKOFF_CAP);
+            assert_eq!(pauses.keys["bad"].delay, expected);
+            assert!(pauses.paused("bad", now));
+        }
+        assert_eq!(pauses.keys["bad"].delay, DISPATCH_BACKOFF_CAP);
     }
 
     #[test]
@@ -930,13 +965,22 @@ mod pause_tests {
     }
 
     #[test]
-    fn an_expired_pause_is_dropped_so_the_next_error_starts_again() {
+    fn an_expired_pause_keeps_delay_across_prune_and_resets_when_cleared() {
         let mut pauses = DispatchPauses::default();
         let now = std::time::Instant::now();
         pauses.note("bad", now);
-        pauses.prune(now + DISPATCH_BACKOFF_CAP);
-        assert!(!pauses.paused("bad", now + DISPATCH_BACKOFF_CAP));
-        pauses.note("bad", now + DISPATCH_BACKOFF_CAP);
+        let after = now + DISPATCH_BACKOFF_CAP;
+        pauses.prune(after);
+        assert!(!pauses.paused("bad", after));
+        pauses.note("bad", after);
+        assert_eq!(pauses.keys["bad"].delay, DISPATCH_BACKOFF_START * 2);
+
+        // Clearing (e.g. task claimed) or dropping via retain_keys resets the backoff.
+        pauses.clear("bad");
+        pauses.note("bad", after);
         assert_eq!(pauses.keys["bad"].delay, DISPATCH_BACKOFF_START);
+
+        pauses.retain_keys(&["other".to_string()]);
+        assert!(!pauses.keys.contains_key("bad"));
     }
 }

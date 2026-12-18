@@ -991,4 +991,59 @@ mod allocate_tests {
         let next = allocate_key(&db, "task", "Fix the thing").unwrap();
         assert_ne!(next, key);
     }
+
+    #[test]
+    fn a_removed_or_never_inserted_key_can_be_allocated_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+
+        // 1. Committed task row releases the claim; once the task is deleted,
+        // the same key is available again.
+        let key = allocate_key(&db, "task", "Reusable Title").unwrap();
+        assert_eq!(
+            db.meta_get(&format!("alloc:{key}")).unwrap().as_deref(),
+            Some("1")
+        );
+        db.upsert_task(&key, "/repo", None).unwrap();
+        assert_eq!(
+            db.meta_get(&format!("alloc:{key}")).unwrap(),
+            None,
+            "committing the task row must release its alloc claim"
+        );
+        db.set_status(&key, "done").unwrap();
+        db.delete_task(&key).unwrap();
+        let reused = allocate_key(&db, "task", "Reusable Title").unwrap();
+        assert_eq!(reused, key);
+
+        // 2. Even if a stale alloc claim is still present when a task is deleted,
+        // delete_task_rows_conn cleans it up so the key can be allocated again.
+        db.upsert_task(&reused, "/repo", None).unwrap();
+        db.meta_set(&format!("alloc:{reused}"), "1").unwrap();
+        db.set_status(&reused, "done").unwrap();
+        db.delete_task(&reused).unwrap();
+        assert_eq!(db.meta_get(&format!("alloc:{reused}")).unwrap(), None);
+        let reused_again = allocate_key(&db, "task", "Reusable Title").unwrap();
+        assert_eq!(reused_again, key);
+
+        // 3. A failed create (never inserted into tasks) releases the claim
+        // via KeyClaimGuard / release_allocated_key so the key can be allocated again.
+        {
+            let _guard = crate::db::KeyClaimGuard::new(&db, reused_again.clone());
+            // Scope exits without inserting the task row.
+        }
+        assert_eq!(db.meta_get(&format!("alloc:{key}")).unwrap(), None);
+        let after_abort = allocate_key(&db, "task", "Reusable Title").unwrap();
+        assert_eq!(after_abort, key);
+
+        // 4. release_allocated_key leaves a claim untouched if a task row exists.
+        db.upsert_task(&after_abort, "/repo", None).unwrap();
+        db.meta_set(&format!("alloc:{after_abort}"), "1").unwrap();
+        db.release_allocated_key(&after_abort).unwrap();
+        assert_eq!(
+            db.meta_get(&format!("alloc:{after_abort}"))
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+    }
 }

@@ -1882,6 +1882,28 @@ mod tests {
         assert!(lines.next_line().await.unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn a_child_line_ending_at_eof_without_newline_is_capped() {
+        let raw = vec![b'b'; MAX_CHILD_LINE + 4096];
+        let mut lines = BoundedLines::new(tokio::io::BufReader::with_capacity(
+            8192,
+            std::io::Cursor::new(raw),
+        ));
+        let line = lines.next_line().await.unwrap().unwrap();
+        assert!(line.ends_with(CHILD_LINE_MARK));
+        assert_eq!(line.len(), MAX_CHILD_LINE + CHILD_LINE_MARK.len());
+        assert!(lines.next_line().await.unwrap().is_none());
+
+        let mut short = BoundedLines::new(tokio::io::BufReader::new(std::io::Cursor::new(
+            b"tail-without-nl".to_vec(),
+        )));
+        assert_eq!(
+            short.next_line().await.unwrap().as_deref(),
+            Some("tail-without-nl")
+        );
+        assert!(short.next_line().await.unwrap().is_none());
+    }
+
     #[test]
     fn kill_process_tree_reaches_setsid_grandchild() {
         let dir = tempfile::tempdir().unwrap();

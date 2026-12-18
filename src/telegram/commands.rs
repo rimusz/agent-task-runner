@@ -1534,6 +1534,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             }
         }
     };
+    let mut claim_guard = crate::db::KeyClaimGuard::new(&shared.db, key.clone());
     let (workspace_kind, repo_path, allow_empty, kind_label) = match &spec.workspace {
         AddWorkspace::Repo(name) => {
             let entry = cfg.repo_by_name(name).expect("validated");
@@ -1608,7 +1609,9 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         },
         model.as_deref(),
     );
-    if submitted.is_err() {
+    if submitted.is_ok() {
+        claim_guard.keep();
+    } else {
         // Not queued: its item is cancelled, never left open.
         super::items_cmds::cancel_unqueued_item(shared, item_id, &key);
     }

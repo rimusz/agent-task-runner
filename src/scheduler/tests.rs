@@ -707,7 +707,7 @@ cli = "{cli}"
     shared.db.finish_run(warm_run, "success", Some(0)).unwrap();
     let grok_run = shared.db.start_run("done-grok", "grok", "m").unwrap();
     shared.db.finish_run(grok_run, "success", Some(0)).unwrap();
-    let keys = order_runnable(&shared, &mut DispatchPauses::default()).unwrap();
+    let keys = order_runnable(&shared, &mut DispatchPauses::default(), true).unwrap();
     assert_eq!(keys[0], "warm", "in-window follow-up first: {keys:?}");
     assert_eq!(
         keys[1], "batch",
@@ -1149,12 +1149,47 @@ priority = 10
         .db
         .enqueue_message("test-new", "test", "test")
         .unwrap();
-    let keys = order_runnable(&shared, &mut DispatchPauses::default()).unwrap();
+    let keys = order_runnable(&shared, &mut DispatchPauses::default(), true).unwrap();
     assert_eq!(
         keys[0], "test-new",
         "priority 0 before priority 10: {keys:?}"
     );
     assert_eq!(keys[1], "code-old", "{keys:?}");
+}
+
+#[tokio::test]
+async fn order_runnable_isolates_full_pass_but_single_key_dispatch_returns_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(dir.path(), "");
+    let shared = Arc::new(crate::app::Shared::from_config(dir.path().join("c.toml"), cfg).unwrap());
+    shared.db.upsert_task("cli-bad", "/repo", None).unwrap();
+    shared.db.upsert_task("good-1", "/repo", None).unwrap();
+    shared.db.enqueue_message("cli-bad", "m", "test").unwrap();
+    shared.db.enqueue_message("good-1", "m", "test").unwrap();
+    // Corrupt one integer column so get_task("cli-bad") fails with InvalidColumnType
+    // while runnable_keys() and get_task("good-1") keep succeeding.
+    let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+    conn.execute(
+        "UPDATE tasks SET stall_retries = 'not-an-int' WHERE key = 'cli-bad'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Full pass (isolate = true): logs, pauses cli-bad, and keeps good-1 first.
+    let mut pauses = DispatchPauses::default();
+    let keys = order_runnable(&shared, &mut pauses, true).unwrap();
+    assert_eq!(keys, vec!["good-1".to_string(), "cli-bad".to_string()]);
+
+    // Single-key path (isolate = false): order_runnable and dispatch_key return Err.
+    assert!(
+        order_runnable(&shared, &mut DispatchPauses::default(), false).is_err(),
+        "non-isolated order_runnable must return get_task error"
+    );
+    assert!(
+        dispatch_key(&shared, "cli-bad").await.is_err(),
+        "single-key dispatch_key must surface get_task error to TUI/ask"
+    );
 }
 
 fn ollama_cfg(dir: &std::path::Path) -> crate::config::Config {
