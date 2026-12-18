@@ -515,6 +515,7 @@ fn retry_flake_is_sent_to_the_worker_once() {
     assert!(got[0].1.contains("w1/app-14 failed"), "{}", got[0].1);
     assert!(got[0].1.contains("infrastructure flake"), "{}", got[0].1);
     // Never from a report without the hub's key: anyone can POST a report.
+    // It is not even taken: no retry and no message.
     h.report_keyed(report(vec![fail("app-25", flake)], vec![], false), false);
     h.tick();
     assert_eq!(
@@ -522,9 +523,7 @@ fn retry_flake_is_sent_to_the_worker_once() {
         "failed",
         "no key, no retry"
     );
-    let got = sent();
-    assert!(got[0].1.contains("w1/app-25 failed"), "{}", got[0].1);
-    assert!(got[0].1.contains("without the hub's key"), "{}", got[0].1);
+    assert!(sent().is_empty(), "an unkeyed fail event queues nothing");
     // Never for an issue-driven task (its lane retries it), a GitHub one, or
     // one the worker's `/status` does not list.
     for k in ["app-15", "app-26", "app-27"] {
@@ -717,8 +716,12 @@ fn a_report_without_the_key_never_sets_off_the_retry_of_a_keyed_failure() {
 fn a_report_without_the_key_cannot_silence_the_hubs_watch() {
     let _g = lock();
     let h = hub();
-    // An unkeyed heartbeat that says the worker runs watch is not believed.
+    // An unkeyed heartbeat that says the worker runs watch is not believed,
+    // and an unkeyed fail event raises nothing.
     h.report_keyed(report(vec![fail("app-32", "boom")], vec![], true), false);
+    h.tick();
+    assert!(sent().is_empty(), "{:?}", sent());
+    h.report(report(vec![fail("app-32", "boom")], vec![], false));
     h.tick();
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
@@ -930,4 +933,18 @@ fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
     assert!(meta(&h.shared, &key).is_none());
     assert_eq!(worker_status(&h.worker, "app-48"), "failed");
     h.worker.inflight.lock().unwrap().remove("app-48");
+}
+
+#[test]
+fn an_unkeyed_fail_event_queues_no_watch_message_but_a_keyed_one_does() {
+    let _g = lock();
+    let h = hub();
+    h.report_keyed(report(vec![fail("app-40", "boom")], vec![], false), false);
+    h.tick();
+    assert!(sent().is_empty(), "unkeyed: {:?}", sent());
+    h.report(report(vec![fail("app-40", "boom")], vec![], false));
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "keyed: {got:?}");
+    assert!(got[0].1.contains("w1/app-40 failed"));
 }

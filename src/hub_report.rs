@@ -1799,7 +1799,11 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
     };
     // #513: the hub's watch reads the report (cheap writes; it tells on the
     // hub loop's next pass) and takes the cards it speaks for.
-    crate::hub_watch::note_report(shared, &cfg, worker, &report.heartbeat, &events, keyed);
+    // Not for an unkeyed report when a key is set: a forged `fail` event
+    // would queue a watch message.
+    if trusted {
+        crate::hub_watch::note_report(shared, &cfg, worker, &report.heartbeat, &events, keyed);
+    }
     let (watch_took, cards) = if trusted {
         crate::hub_watch::take_cards(shared, &cfg, worker, &report.alerts, keyed)
     } else {
