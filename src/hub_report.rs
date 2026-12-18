@@ -53,12 +53,20 @@ const CANCEL_NOTE: &str = "worker_cancel";
 /// Remember task keys to cancel on `worker`. Every report reply to that
 /// worker lists them until the worker acks the cancel (`Report::cancelled`)
 /// or reports the task over (a `finish` or `fail` event).
-pub(crate) fn queue_worker_cancels(db: &crate::db::Db, worker: &str, keys: &[String]) {
+/// Returns any keys whose cancel could not be stored in the state db.
+pub(crate) fn queue_worker_cancels(
+    db: &crate::db::Db,
+    worker: &str,
+    keys: &[String],
+) -> Vec<String> {
+    let mut failed = Vec::new();
     for key in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
         if let Err(e) = db.hub_note(worker, 0, CANCEL_NOTE, key) {
             tracing::warn!(worker, task = key, "hub: cancel not queued: {e:#}");
+            failed.push(key.to_string());
         }
     }
+    failed
 }
 
 /// Drop every cancel still waiting for `worker` (an undrain). Returns how

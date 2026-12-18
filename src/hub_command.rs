@@ -612,7 +612,10 @@ pub fn apply_drain_result(
             }
         }
     } else if !keys.is_empty() {
-        crate::hub_report::queue_worker_cancels(&shared.db, &wname, &keys);
+        for k in crate::hub_report::queue_worker_cancels(&shared.db, &wname, &keys) {
+            failed = true;
+            out.push_str(&format!("cancel {k}: failed (see the log)\n"));
+        }
     }
     shared.hub_link.push();
     out.push_str(

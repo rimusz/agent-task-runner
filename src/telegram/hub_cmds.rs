@@ -344,11 +344,7 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> std::result::Result<S
             )
         }),
         HubAction::Drain(n) => apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, true)),
-        HubAction::Undrain(n) => {
-            let msg = apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, false))?;
-            let cfg = crate::util::read_or_recover(&shared.config).clone();
-            Ok(msg + &crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, &n))
-        }
+        HubAction::Undrain(n) => apply_undrain_with(shared, &n, Shared::reload),
         HubAction::Remove(n) => apply_edit(shared, || crate::worker_cmd::remove(path, &n)),
         HubAction::DrainNow {
             name,
@@ -364,6 +360,37 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> std::result::Result<S
                 || crate::hub_command::reset_result(shared, &repo, issue, "telegram /hub reset"),
             )
         }
+    }
+}
+
+/// Apply `/worker undrain <name>`: write the config edit, reload, and run
+/// `undrain_cleanup` whenever the write succeeded (even if the reload failed),
+/// matching `hub_command::apply_drain_result`.
+pub(super) fn apply_undrain_with(
+    shared: &Shared,
+    name: &str,
+    reload: impl FnOnce(&Shared) -> Result<Config>,
+) -> std::result::Result<String, String> {
+    let msg = match crate::worker_cmd::set_drain(&shared.config_path, name, false) {
+        Ok(m) => m,
+        Err(e) => return Err(format!("failed: {e:#}")),
+    };
+    let (failed, mut out) = match reload(shared) {
+        Ok(_) => (false, msg),
+        Err(e) => (true, format!("{msg}(reload: {e:#})")),
+    };
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cleanup = crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, name);
+    if !cleanup.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&cleanup);
+    }
+    if failed {
+        Err(out)
+    } else {
+        Ok(out)
     }
 }
 
