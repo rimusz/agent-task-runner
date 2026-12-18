@@ -982,6 +982,8 @@ fn all_docs_and_skills_atr_commands_exist_in_help() {
 
 /// The CONFIG.md key index lists every assignment in config/example.toml
 /// (read by `toml_keys`) once, and nothing else above "Also documented here".
+/// Every entry, including those under "Also documented here", must be a real
+/// field of its table (the same unknown-key check `atr doctor` runs).
 /// Placeholder tables (`labels.<name>`, `proof.repo.<name>`) and quoted
 /// example keys (`"owner/<repo>"`) are matched by their table or skipped.
 #[test]
@@ -1031,33 +1033,51 @@ fn config_md_key_index_matches_the_example_config() {
         .skip_while(|l| *l != "### Key index")
         .skip(1)
         .take_while(|l| !l.starts_with("### "))
-        .take_while(|l| !l.starts_with("**Also documented here"))
         .collect();
     assert!(!section.is_empty(), "docs/CONFIG.md has no ### Key index");
-    let mut index = BTreeSet::new();
-    for line in section {
-        let Some(rest) = line.strip_prefix("- `") else {
-            continue;
-        };
-        let Some((entry, _)) = rest.split_once('`') else {
-            continue;
-        };
-        let (table, key) = match entry.strip_prefix('[') {
-            Some(_) => {
-                let (t, k) = entry.split_once("] ").expect("`[table] key` entry");
-                let t = t.trim_start_matches('[');
-                let t = t.strip_suffix(']').unwrap_or(t);
-                (t.to_string(), k.to_string())
+    let also_at = section
+        .iter()
+        .position(|l| l.starts_with("**Also documented here"))
+        .unwrap_or(section.len());
+    // `- `[table] key` — ...` lines as (table, key); plain keys only.
+    let entries = |lines: &[&str]| {
+        let mut out = BTreeSet::new();
+        for line in lines {
+            let Some(rest) = line.strip_prefix("- `") else {
+                continue;
+            };
+            let Some((entry, _)) = rest.split_once('`') else {
+                continue;
+            };
+            let (table, key) = match entry.strip_prefix('[') {
+                Some(_) => {
+                    let (t, k) = entry.split_once("] ").expect("`[table] key` entry");
+                    let t = t.trim_start_matches('[');
+                    let t = t.strip_suffix(']').unwrap_or(t);
+                    (t.to_string(), k.to_string())
+                }
+                None => (String::new(), entry.to_string()),
+            };
+            if plain(&key) {
+                assert!(
+                    out.insert((table.clone(), key.clone())),
+                    "key index lists [{table}] {key} twice"
+                );
             }
-            None => (String::new(), entry.to_string()),
-        };
-        if plain(&key) {
-            assert!(
-                index.insert((table.clone(), key.clone())),
-                "key index lists [{table}] {key} twice"
-            );
         }
-    }
+        out
+    };
+    let index = entries(&section[..also_at]);
+    let also = entries(&section[also_at..]);
+    assert!(
+        !also.is_empty(),
+        "the key index has no \"Also documented here\" entries"
+    );
+    let both: Vec<_> = index.intersection(&also).collect();
+    assert!(
+        both.is_empty(),
+        "key index lists these both above and under \"Also documented here\": {both:?}"
+    );
     let missing: Vec<_> = example.difference(&index).collect();
     let extra: Vec<_> = index.difference(&example).collect();
     assert!(
@@ -1065,7 +1085,8 @@ fn config_md_key_index_matches_the_example_config() {
         "CONFIG.md key index vs config/example.toml: missing {missing:?}, not in the example {extra:?}"
     );
 
-    // Every indexed (table, key) is a real field: a one-line document for
+    // Every indexed (table, key), including the "Also documented here"
+    // entries, is a real field: a one-line document for
     // that table has no unknown key. A key that is not a field is reported
     // whatever its value; a real one is not (a wrong value type is a parse
     // error, which reports nothing). `[t]` and `[[t]]` are both tried
@@ -1085,19 +1106,20 @@ fn config_md_key_index_matches_the_example_config() {
     };
     // A table where a made-up key is not reported (a map of user-chosen
     // names, or a table the doctor check cannot see into) cannot be checked.
-    let tables: BTreeSet<&String> = index.iter().map(|(t, _)| t).collect();
+    let all: BTreeSet<&(String, String)> = index.iter().chain(also.iter()).collect();
+    let tables: BTreeSet<&String> = all.iter().map(|(t, _)| t).collect();
     let checked: BTreeSet<&String> = tables
         .iter()
         .copied()
         .filter(|t| unknown_in(t, "zz_not_a_key"))
         .collect();
-    for t in ["", "ui", "selfheal", "update"] {
+    for t in ["", "ui", "selfheal", "update", "telegram.agent", "lessons"] {
         assert!(
             checked.iter().any(|c| c.as_str() == t),
             "the schema check cannot tell a bad key in [{t}]; fix the check"
         );
     }
-    let wrong: Vec<_> = index
+    let wrong: Vec<_> = all
         .iter()
         .filter(|(t, k)| checked.contains(t) && unknown_in(t, k))
         .map(|(t, k)| format!("[{t}] {k}"))

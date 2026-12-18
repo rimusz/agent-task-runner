@@ -89,6 +89,7 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 **[tui]** — [[tui]](#useful-keys)
 
 - `[tui] providers` — [[tui]](#useful-keys)
+- `[tui] theme` — [[tui]](#useful-keys)
 
 **[handoff]** — [[handoff]](DESIGN.md)
 
@@ -450,8 +451,8 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[proof.repo.<name>] android_package` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 
 **Also documented here** (in the section, not as an assignment in the example file)
+- `[telegram.assistant] providers` — [[telegram.assistant]](#telegram)
 - `[telegram.agent] enabled` — [[telegram.agent]](#telegram)
-- `[telegram.agent] providers` — [[telegram.agent]](#telegram)
 - `[telegram.agent] owner` — [[telegram.agent]](#telegram)
 - `[telegram.items] enabled` — [[telegram.items]](#telegram)
 - `[telegram.automations] enabled` — [[telegram.automations]](#telegram)
