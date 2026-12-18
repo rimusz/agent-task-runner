@@ -601,9 +601,120 @@ fn strip_card_footer(raw: &str) -> String {
     }
 }
 
+/// Telegram's per-message length limit (4096 UTF-16 code units; capping raw
+/// UTF-8 bytes at 4096 guarantees both HTML and plain fallback fit).
+const MAX_HTML_TEXT: usize = 4096;
+
+/// Truncate plain text to at most `max_bytes` UTF-8 bytes, appending `…` when
+/// cut. Never splits a UTF-8 code point.
+fn truncate_plain(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let ellipsis = "…";
+    if max_bytes <= ellipsis.len() {
+        return String::new();
+    }
+    let mut end = max_bytes - ellipsis.len();
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ellipsis}", &s[..end])
+}
+
+/// Read the next atomic token from Telegram HTML: a full tag `<...>`, a full
+/// character entity `&...;`, or a single UTF-8 character.
+fn next_html_token(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    if bytes[0] == b'<' {
+        if let Some(end) = rest.find('>') {
+            return &rest[..=end];
+        }
+    } else if bytes[0] == b'&' {
+        if let Some(semi) = rest[1..].find(';') {
+            let inner = &rest[1..1 + semi];
+            if !inner.is_empty()
+                && inner.len() <= 16
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'#')
+            {
+                return &rest[..=1 + semi];
+            }
+        }
+    }
+    let ch = rest.chars().next().unwrap();
+    &rest[..ch.len_utf8()]
+}
+
+/// Update `open_tags` for one HTML tag token `<...>`.
+fn track_html_tag<'a>(token: &'a str, open_tags: &mut Vec<&'a str>) {
+    let Some(inner) = token.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return;
+    };
+    let inner = inner.trim();
+    if inner.is_empty() || inner.starts_with('!') || inner.ends_with('/') {
+        return;
+    }
+    if let Some(rest) = inner.strip_prefix('/') {
+        let name = rest
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        if let Some(pos) = open_tags.iter().rposition(|t| *t == name) {
+            open_tags.remove(pos);
+        }
+    } else {
+        let name = inner
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            open_tags.push(name);
+        }
+    }
+}
+
+/// Truncate Telegram HTML to at most `max_bytes` UTF-8 bytes without splitting
+/// tags, entities, or UTF-8 characters, closing any open tags after `…`.
+fn truncate_html(html: &str, max_bytes: usize) -> String {
+    if html.len() <= max_bytes {
+        return html.to_string();
+    }
+    let ellipsis = "…";
+    if max_bytes <= ellipsis.len() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut open_tags: Vec<&str> = Vec::new();
+    let mut rest = html;
+    while !rest.is_empty() {
+        let token = next_html_token(rest);
+        let mut next_tags = open_tags.clone();
+        if token.starts_with('<') && token.ends_with('>') {
+            track_html_tag(token, &mut next_tags);
+        }
+        let closing_len: usize = next_tags.iter().map(|t| t.len() + 3).sum();
+        if out.len() + token.len() + ellipsis.len() + closing_len > max_bytes {
+            break;
+        }
+        out.push_str(token);
+        open_tags = next_tags;
+        rest = &rest[token.len()..];
+    }
+    out.push_str(ellipsis);
+    for tag in open_tags.iter().rev() {
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
+    }
+    out
+}
+
 /// Format a settled card keeping the original prompt/context above the
-/// settlement status line.
-fn settled_with_context(
+/// settlement status line. Caps the context so the status line always fits in
+/// both plain (`MAX_TEXT`) and HTML (`4096`) paths.
+pub(super) fn settled_with_context(
     chat: i64,
     message_id: Option<i64>,
     context: Option<&str>,
@@ -611,12 +722,33 @@ fn settled_with_context(
     toast: &str,
 ) -> Outgoing {
     let ctx = context.map(strip_card_footer).unwrap_or_default();
-    let text = if ctx.is_empty() {
-        status_line.to_string()
-    } else if ctx.starts_with(HTML_MARK) {
-        format!("{ctx}\n\n{}", html_escape(status_line))
+    let sep = "\n\n";
+    let text = if let Some(html_ctx) = ctx.strip_prefix(HTML_MARK) {
+        let status_html = truncate_html(&html_escape(status_line), MAX_HTML_TEXT);
+        let budget = MAX_HTML_TEXT.saturating_sub(sep.len() + status_html.len());
+        if html_ctx.is_empty() || budget <= "…".len() {
+            format!("{HTML_MARK}{status_html}")
+        } else {
+            let clipped = truncate_html(html_ctx, budget);
+            if html_ctx.len() > budget && clipped == "…" {
+                format!("{HTML_MARK}{status_html}")
+            } else {
+                format!("{HTML_MARK}{clipped}{sep}{status_html}")
+            }
+        }
     } else {
-        format!("{ctx}\n\n{status_line}")
+        let status = truncate_plain(status_line, MAX_TEXT);
+        let budget = MAX_TEXT.saturating_sub(sep.len() + status.len());
+        if ctx.is_empty() || budget <= "…".len() {
+            status
+        } else {
+            let clipped = truncate_plain(&ctx, budget);
+            if ctx.len() > budget && clipped == "…" {
+                status
+            } else {
+                format!("{clipped}{sep}{status}")
+            }
+        }
     };
     settled(chat, message_id, text, toast)
 }

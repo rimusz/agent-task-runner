@@ -5643,3 +5643,236 @@ fn forwarded_callback_keeps_message_text_context_after_restart() {
         outs[0].text
     );
 }
+
+#[test]
+fn settled_confirm_card_caps_context_so_status_fits_plain_and_html() {
+    // Plain path: context + status would exceed MAX_TEXT (3500 bytes), which
+    // would otherwise be truncated from the front by `sanitize` in client.rs.
+    let long_plain = format!("Queue task?\n{}", "a".repeat(MAX_TEXT - 40));
+    let status = "✖️ Failed — could not queue task because intake is paused";
+    let plain_out = confirm::settled_with_context(42, Some(7), Some(&long_plain), status, "Failed");
+    assert!(
+        plain_out.text.len() <= MAX_TEXT,
+        "plain settled text len {} > MAX_TEXT",
+        plain_out.text.len()
+    );
+    assert_eq!(
+        sanitize(&plain_out.text, &[]),
+        plain_out.text,
+        "plain settled text must not be truncated by sanitize()"
+    );
+    assert!(
+        plain_out.text.ends_with(status),
+        "status line must survive intact: {}",
+        plain_out.text
+    );
+    assert!(
+        plain_out.text.contains("…\n\n"),
+        "long context should be clipped with ellipsis: {}",
+        plain_out.text
+    );
+
+    // HTML path: long HTML context with tags & entities + status containing
+    // characters that expand under html_escape (`<`, `>`, `&`).
+    let repeated = "<b>item</b> &amp; <code>x &lt; y</code> ".repeat(110);
+    let long_html = format!("{HTML_MARK}💻 <b>Queue coding task?</b>\n\n{repeated}");
+    let html_status = "✖️ Failed — bad <arg> & \"quote\" > limit";
+    let html_out =
+        confirm::settled_with_context(42, Some(8), Some(&long_html), html_status, "Failed");
+    assert!(html_out.text.starts_with(HTML_MARK));
+    let body = html_out.text.strip_prefix(HTML_MARK).unwrap();
+    assert!(
+        body.len() <= 4096,
+        "HTML settled body len {} > 4096",
+        body.len()
+    );
+    let escaped_status = html_escape(html_status);
+    assert!(
+        body.ends_with(&escaped_status),
+        "escaped status line must survive intact"
+    );
+    let (ctx_part, _) = body.rsplit_once("\n\n").unwrap();
+    assert!(
+        ctx_part.ends_with("…") || ctx_part.ends_with("…</b>") || ctx_part.ends_with("…</code>"),
+        "HTML context should end cleanly without broken tags/entities: {}",
+        &ctx_part[ctx_part.len().saturating_sub(32)..]
+    );
+    assert_eq!(
+        ctx_part.matches("<b>").count(),
+        ctx_part.matches("</b>").count(),
+        "<b> tags must stay balanced after truncation"
+    );
+    assert_eq!(
+        ctx_part.matches("<code>").count(),
+        ctx_part.matches("</code>").count(),
+        "<code> tags must stay balanced after truncation"
+    );
+    assert!(
+        !ctx_part.contains("&am…") && !ctx_part.contains("&l…"),
+        "HTML entities must not be split"
+    );
+
+    // Extreme HTML-escaping expansion in the status line itself still fits 4096
+    // and never splits an entity.
+    let huge_status = format!("✖️ Failed — {}", "<&>".repeat(600));
+    let huge_out =
+        confirm::settled_with_context(42, Some(9), Some(&long_html), &huge_status, "Failed");
+    let huge_body = huge_out.text.strip_prefix(HTML_MARK).unwrap();
+    assert!(
+        huge_body.len() <= 4096,
+        "huge escaped status len {} > 4096",
+        huge_body.len()
+    );
+    assert!(huge_body.starts_with("✖️ Failed — "));
+    assert!(huge_body.ends_with("…"));
+    let before_ellipsis = huge_body.strip_suffix("…").unwrap();
+    assert!(
+        before_ellipsis.ends_with(';'),
+        "escaped status must not split an entity: {}",
+        &before_ellipsis[before_ellipsis.len().saturating_sub(10)..]
+    );
+}
+
+#[test]
+fn remote_drain_cancel_reports_failed_when_queue_worker_cancels_fails() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let hub = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+[[worker]]
+name = "worker-a"
+label = "atr:worker-a"
+status_url = "http://127.0.0.1:9/status"
+"#,
+    );
+    hub.role.set(crate::app::Role::Hub).unwrap();
+    hub.db
+        .hub_replace_issue(
+            "example/app-repo",
+            12,
+            &[crate::db::HubLane {
+                repo: "example/app-repo".into(),
+                issue: 12,
+                intake: "atr:code".into(),
+                kind: "coding".into(),
+                worker: "worker-a".into(),
+                label: "atr:worker-a".into(),
+                state: "assigned".into(),
+                task_key: "app-12".into(),
+                ..crate::db::HubLane::default()
+            }],
+        )
+        .unwrap();
+
+    // Inject a failure specifically on `hub_notes` inserts so `queue_worker_cancels` fails.
+    let db_path = hub.config.read().unwrap().state_db.clone();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_hub_notes BEFORE INSERT ON hub_notes \
+         BEGIN SELECT RAISE(ABORT, 'injected hub_notes failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let card = hub_cmds::propose_drain(42, "/drain worker-a --cancel").unwrap();
+    let yes = callbacks_of(&card)
+        .into_iter()
+        .find(|c| c.starts_with("y:"))
+        .unwrap();
+    let settled = tap(&hub, &yes);
+
+    assert!(
+        settled.text.contains("✖️ Failed"),
+        "failed remote cancel must settle as Failed: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("✅ Confirmed"),
+        "failed remote cancel must not settle as Confirmed: {}",
+        settled.text
+    );
+    assert!(
+        settled.text.contains("cancel app-12: failed"),
+        "settled text must name the failed task cancel: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("cancel requested"),
+        "failed remote cancel must not also say cancel requested: {}",
+        settled.text
+    );
+    assert_eq!(settled.callback_toast.as_deref(), Some("Failed"));
+}
+
+#[test]
+fn worker_undrain_runs_cleanup_even_when_reload_fails() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let hub = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+[[worker]]
+name = "worker-a"
+label = "atr:worker-a"
+status_url = "http://127.0.0.1:9/status"
+drain = true
+"#,
+    );
+    hub.db
+        .hub_replace_issue(
+            "example/app-repo",
+            34,
+            &[crate::db::HubLane {
+                repo: "example/app-repo".into(),
+                issue: 34,
+                intake: "atr:code".into(),
+                kind: "coding".into(),
+                worker: "worker-a".into(),
+                label: "atr:worker-a".into(),
+                state: "assigned".into(),
+                task_key: "app-34".into(),
+                ..crate::db::HubLane::default()
+            }],
+        )
+        .unwrap();
+    assert_eq!(hub.db.hub_mark_reassign_worker("worker-a").unwrap(), 1);
+    assert!(
+        crate::hub_report::queue_worker_cancels(&hub.db, "worker-a", &["app-34".into()]).is_empty()
+    );
+
+    let res = hub_cmds::apply_undrain_with(&hub, "worker-a", |_| {
+        anyhow::bail!("simulated reload failure")
+    });
+    let err = res.expect_err("reload failure must still return Err");
+    assert!(
+        err.contains(" (reload: simulated reload failure)"),
+        "error should report reload failure with apply_edit spacing: {err}"
+    );
+    assert!(
+        err.contains("1 lane(s) no longer waiting to move"),
+        "undrain_cleanup lane message should be included: {err}"
+    );
+    assert!(
+        err.contains("1 queued cancel(s) dropped"),
+        "undrain_cleanup cancel message should be included: {err}"
+    );
+    assert!(
+        crate::hub_report::pending_worker_cancels(&hub.db, "worker-a").is_empty(),
+        "queued worker cancels must be cleared even when reload fails"
+    );
+    let lane = hub
+        .db
+        .hub_lanes_for("example/app-repo", 34)
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        lane.detail, "",
+        "reassign mark must be cleared even when reload fails"
+    );
+    let on_disk = std::fs::read_to_string(&hub.config_path).unwrap();
+    assert!(
+        !on_disk.contains("drain = true"),
+        "config edit should have been written to disk"
+    );
+}
