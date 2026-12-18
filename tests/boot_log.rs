@@ -279,7 +279,7 @@ fn run_launcher(dir: &Path, err: &Path, boot_log: Option<&Path>) {
     // `retry_exec_busy` covers spawning this script. The script then execs
     // the stand-in binary, which can still be Text file busy under llvm-cov.
     // That failure is printed into `err`, so a retry has to put the file back.
-    let before = std::fs::metadata(err).map(|m| m.len()).unwrap_or(0);
+    let before = std::fs::read(err).unwrap_or_default();
     let mut status = None;
     for attempt in 0..8 {
         let ran = atr::util::retry_exec_busy(|| c.status()).unwrap();
@@ -289,8 +289,7 @@ fn run_launcher(dir: &Path, err: &Path, boot_log: Option<&Path>) {
         }
         let said = std::fs::read_to_string(err).unwrap_or_default();
         if said.contains("Text file busy") && attempt + 1 < 8 {
-            let f = OpenOptions::new().write(true).open(err).unwrap();
-            f.set_len(before).unwrap();
+            std::fs::write(err, &before).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(25));
             continue;
         }

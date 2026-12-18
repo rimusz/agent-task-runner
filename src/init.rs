@@ -150,13 +150,16 @@ pub fn run(opts: InitOpts) -> Result<String> {
     };
     let driver = prompt_line(PROMPT_DRIVER, driver_default, opts.yes)?;
 
-    let detected_github = cwd_git.as_ref().and_then(|(_, g)| g.clone());
+    // The cwd slug belongs on [github].repo only when the workspace is that
+    // checkout. Otherwise migrate would store the cwd slug on the workspace
+    // path and `repos::add` would refuse to watch the cwd as well.
+    let github_repo = github_slug_for_workspace(&repo_path, &cwd_git);
     let toml = render_config(
         &picks,
         &repo_path,
         &gh_label,
         &tz,
-        detected_github.as_deref(),
+        github_repo.as_deref(),
         &driver,
     );
     // A non-default config dir keeps its own system prompt (init writes it
@@ -503,6 +506,12 @@ fn maybe_add_cwd_repo(
     )? {
         return Ok(None);
     }
+    add_cwd_as_repo(config_path, root, github)
+}
+
+/// Watch `root` as its own `[[repo]]`. A shorthand workspace (no `[[repo]]`
+/// yet) is migrated first, so yes keeps that workspace and adds the cwd.
+fn add_cwd_as_repo(config_path: &Path, root: &Path, github: &str) -> Result<Option<String>> {
     let msg = crate::repos::add(
         config_path,
         github,
@@ -514,6 +523,39 @@ fn maybe_add_cwd_repo(
         },
     )?;
     Ok(Some(msg))
+}
+
+/// Slug written into a new config. The cwd's origin only when the workspace
+/// is that git root. Otherwise the workspace's own origin, or nothing.
+fn github_slug_for_workspace(
+    repo_path: &str,
+    cwd_git: &Option<(PathBuf, Option<String>)>,
+) -> Option<String> {
+    let written = expand_path(repo_path);
+    if let Some((root, gh)) = cwd_git {
+        if crate::config::paths_eq(&written, root) {
+            return gh.clone();
+        }
+    }
+    git_origin_slug(&written)
+}
+
+fn git_origin_slug(path: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args([
+            "-C",
+            &path.display().to_string(),
+            "remote",
+            "get-url",
+            "origin",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&out.stdout).ok()?.trim();
+    crate::config::parse_github_slug(text).ok()
 }
 
 fn cwd_already_watched(existing: &crate::config::Config, root: &Path, github: &str) -> bool {
@@ -1077,6 +1119,72 @@ mod tests {
         assert_eq!(classify_yn("NO"), YnAnswer::No);
         assert_eq!(classify_yn("yse"), YnAnswer::Invalid);
         assert_eq!(classify_yn("yeah"), YnAnswer::Invalid);
+    }
+
+    #[test]
+    fn first_init_yes_keeps_the_workspace_and_watches_the_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let cwd = tmp.path().join("cwd");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", &cwd.display().to_string()]);
+        git(&[
+            "-C",
+            &cwd.display().to_string(),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/app-repo.git",
+        ]);
+        let cwd_git = Some((cwd.clone(), Some("example/app-repo".into())));
+        let ws = workspace.display().to_string();
+        assert!(github_slug_for_workspace(&ws, &cwd_git).is_none());
+        let picks = vec![ProviderPick {
+            name: "claude".into(),
+            kind: "claude".into(),
+            enabled: true,
+            cli: None,
+            version: None,
+            preset: None,
+            model: None,
+        }];
+        let toml = render_config(&picks, &ws, "for:atr", "", None, "claude");
+        assert!(
+            !toml.contains("example/app-repo"),
+            "cwd slug must not be the workspace repo\n{toml}"
+        );
+        let cfg_no = tmp.path().join("no.toml");
+        std::fs::write(&cfg_no, &toml).unwrap();
+        let loaded = crate::config::load_config(&cfg_no).unwrap();
+        assert!(!loaded.has_explicit_repos(), "no must not write [[repo]]");
+        assert!(loaded.github.repo.is_empty(), "{}", loaded.github.repo);
+
+        let cfg_yes = tmp.path().join("yes.toml");
+        std::fs::write(&cfg_yes, &toml).unwrap();
+        add_cwd_as_repo(&cfg_yes, &cwd, "example/app-repo")
+            .unwrap()
+            .expect("yes adds the cwd");
+        let loaded = crate::config::load_config(&cfg_yes).unwrap();
+        let repos = loaded.effective_repos();
+        assert!(
+            repos.iter().any(|r| r.path == workspace),
+            "workspace kept: {repos:?}"
+        );
+        assert!(
+            repos
+                .iter()
+                .any(|r| r.path == cwd && r.github == "example/app-repo"),
+            "cwd stored: {repos:?}"
+        );
     }
 
     #[test]
