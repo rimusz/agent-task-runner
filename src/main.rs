@@ -2056,87 +2056,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Lessons { cmd } => {
-            let shared = Shared::open(path.clone())?;
-            let cfg = atr::util::read_or_recover(&shared.config).clone();
-            let repo_name = |r: &str| -> String {
-                cfg.resolve_repo_filter(r)
-                    .map(|e| e.name)
-                    .unwrap_or_else(|| r.trim().to_string())
-            };
-            match cmd {
-                LessonsCmd::List { repo, json } => {
-                    let repo = repo.as_deref().map(repo_name);
-                    let rows = shared.db.list_lessons(repo.as_deref())?;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&rows)?);
-                    } else {
-                        print!("{}", atr::lessons::list_text(&rows));
-                    }
-                }
-                LessonsCmd::Add { repo, text } => {
-                    let Some(entry) = cfg.resolve_repo_filter(&repo) else {
-                        let names: Vec<String> =
-                            cfg.effective_repos().into_iter().map(|r| r.name).collect();
-                        bail!("unknown repo {repo:?}; configured: {}", names.join(", "));
-                    };
-                    let env = atr::lessons::shadow_env_values(&path);
-                    let id = atr::lessons::add(
-                        &shared.db,
-                        &cfg,
-                        &env,
-                        &atr::db::NewLesson {
-                            repo: &entry.name,
-                            text: &text,
-                            signal: "manual",
-                            ..Default::default()
-                        },
-                        atr::lessons::MAX_MANUAL_CHARS,
-                    )?;
-                    println!("added lesson #{id} for {}", entry.name);
-                    if !entry.lessons.unwrap_or(cfg.lessons.enabled) {
-                        println!(
-                            "note: lessons are off for {}; turn on with `atr config set lessons.enabled true` or `lessons = true` in its [[repo]]",
-                            entry.name
-                        );
-                    }
-                }
-                LessonsCmd::Clear {
-                    repo,
-                    id,
-                    yes,
-                    dry_run,
-                } => {
-                    let name = repo_name(&repo);
-                    let rows = shared.db.list_lessons(Some(&name))?;
-                    let n = match id {
-                        Some(id) => rows.iter().filter(|r| r.id == id).count(),
-                        None => rows.len(),
-                    };
-                    let preview = format!("would remove {n} lesson(s) from {name}");
-                    if let Some(code) =
-                        confirm_or_stop("atr lessons clear", &preview, yes, dry_run)?
-                    {
-                        return Ok(code);
-                    }
-                    let n = shared.db.clear_lessons(&name, id)?;
-                    println!("removed {n} lesson(s) from {name}");
-                }
-                LessonsCmd::Pin { id } | LessonsCmd::Unpin { id } => {
-                    let pin = matches!(cmd, LessonsCmd::Pin { .. });
-                    if !shared.db.set_lesson_pinned(id, pin)? {
-                        bail!("no lesson #{id}");
-                    }
-                    println!("{} lesson #{id}", if pin { "pinned" } else { "unpinned" });
-                }
-                LessonsCmd::Export { repo } => {
-                    let name = repo_name(&repo);
-                    let rows = shared.db.list_lessons(Some(&name))?;
-                    print!("{}", atr::lessons::export_markdown(&name, &rows));
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::Lessons { cmd } => run_lessons_cmd(path, cmd),
         Cmd::Shadow { cmd } => match cmd {
             ShadowCmd::Report {
                 since,
@@ -2349,69 +2269,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", atr::reset::execute(&plan, atr::service::uninstall)?);
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Service { cmd } => {
-            let cfg = load_config(&path).ok();
-            let pair = atr::service::Pair::for_config(&path);
-            let msg = match cmd {
-                ServiceCmd::Install {
-                    role,
-                    dry_run,
-                    force,
-                    legacy_label,
-                } => atr::service::install_cmd(
-                    cfg.as_ref(),
-                    &path,
-                    &atr::service::InstallOpts {
-                        role,
-                        legacy_label,
-                        force,
-                        dry_run,
-                    },
-                )?,
-                ServiceCmd::Upgrade { dry_run, force } => {
-                    atr::service::upgrade_cmd(&path, atr::service::UpgradeOpts { force, dry_run })?
-                }
-                ServiceCmd::Uninstall { only, yes, dry_run } => {
-                    let which = match only {
-                        Some(k) => format!("{k:?}").to_ascii_lowercase(),
-                        None => "worker and hub".to_string(),
-                    };
-                    let preview = format!("would stop and remove the {which} service");
-                    if let Some(code) =
-                        confirm_or_stop("atr service uninstall", &preview, yes, dry_run)?
-                    {
-                        return Ok(code);
-                    }
-                    atr::service::uninstall_with_ops(&pair, only, &atr::service::SystemOps)?
-                }
-                ServiceCmd::Restart { only, force } => {
-                    atr::service::restart_cmd(&path, atr::service::RestartOpts { only, force })?
-                }
-                ServiceCmd::Unsplit { force } => {
-                    atr::split::rollback(&pair, force, &atr::service::SystemOps)?
-                }
-                ServiceCmd::MoveBot { to, dry_run } => {
-                    // Lines are printed as they happen: the move waits for
-                    // the services in between.
-                    let done = atr::bot_move::move_bot(
-                        &pair,
-                        to,
-                        atr::bot_move::MoveOpts {
-                            dry_run,
-                            ..Default::default()
-                        },
-                        &mut |line| println!("{line}"),
-                    )?;
-                    return Ok(if done.warned {
-                        ExitCode::FAILURE
-                    } else {
-                        ExitCode::SUCCESS
-                    });
-                }
-            };
-            println!("{msg}");
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::Service { cmd } => run_service_cmd(path, cmd),
         Cmd::Logs { follow, task } => {
             let cfg = load_config(&path)?;
             atr::upgrade::follow_logs(&cfg, follow, task.as_deref())?;
@@ -2553,6 +2411,148 @@ Examples:
   atr submit my-task --body \"also fix the footer\"
   atr submit my-task --body-file note.md
   echo \"also fix the footer\" | atr submit my-task -";
+
+fn run_lessons_cmd(path: PathBuf, cmd: LessonsCmd) -> Result<ExitCode> {
+    let shared = Shared::open(path.clone())?;
+    let cfg = atr::util::read_or_recover(&shared.config).clone();
+    let repo_name = |r: &str| -> String {
+        cfg.resolve_repo_filter(r)
+            .map(|e| e.name)
+            .unwrap_or_else(|| r.trim().to_string())
+    };
+    match cmd {
+        LessonsCmd::List { repo, json } => {
+            let repo = repo.as_deref().map(repo_name);
+            let rows = shared.db.list_lessons(repo.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                print!("{}", atr::lessons::list_text(&rows));
+            }
+        }
+        LessonsCmd::Add { repo, text } => {
+            let Some(entry) = cfg.resolve_repo_filter(&repo) else {
+                let names: Vec<String> =
+                    cfg.effective_repos().into_iter().map(|r| r.name).collect();
+                bail!("unknown repo {repo:?}; configured: {}", names.join(", "));
+            };
+            let env = atr::lessons::shadow_env_values(&path);
+            let id = atr::lessons::add(
+                &shared.db,
+                &cfg,
+                &env,
+                &atr::db::NewLesson {
+                    repo: &entry.name,
+                    text: &text,
+                    signal: "manual",
+                    ..Default::default()
+                },
+                atr::lessons::MAX_MANUAL_CHARS,
+            )?;
+            println!("added lesson #{id} for {}", entry.name);
+            if !entry.lessons.unwrap_or(cfg.lessons.enabled) {
+                println!(
+                    "note: lessons are off for {}; turn on with `atr config set lessons.enabled true` or `lessons = true` in its [[repo]]",
+                    entry.name
+                );
+            }
+        }
+        LessonsCmd::Clear {
+            repo,
+            id,
+            yes,
+            dry_run,
+        } => {
+            let name = repo_name(&repo);
+            let rows = shared.db.list_lessons(Some(&name))?;
+            let n = match id {
+                Some(id) => rows.iter().filter(|r| r.id == id).count(),
+                None => rows.len(),
+            };
+            let preview = format!("would remove {n} lesson(s) from {name}");
+            if let Some(code) = confirm_or_stop("atr lessons clear", &preview, yes, dry_run)? {
+                return Ok(code);
+            }
+            let n = shared.db.clear_lessons(&name, id)?;
+            println!("removed {n} lesson(s) from {name}");
+        }
+        LessonsCmd::Pin { id } | LessonsCmd::Unpin { id } => {
+            let pin = matches!(cmd, LessonsCmd::Pin { .. });
+            if !shared.db.set_lesson_pinned(id, pin)? {
+                bail!("no lesson #{id}");
+            }
+            println!("{} lesson #{id}", if pin { "pinned" } else { "unpinned" });
+        }
+        LessonsCmd::Export { repo } => {
+            let name = repo_name(&repo);
+            let rows = shared.db.list_lessons(Some(&name))?;
+            print!("{}", atr::lessons::export_markdown(&name, &rows));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_service_cmd(path: PathBuf, cmd: ServiceCmd) -> Result<ExitCode> {
+    let cfg = load_config(&path).ok();
+    let pair = atr::service::Pair::for_config(&path);
+    let msg = match cmd {
+        ServiceCmd::Install {
+            role,
+            dry_run,
+            force,
+            legacy_label,
+        } => atr::service::install_cmd(
+            cfg.as_ref(),
+            &path,
+            &atr::service::InstallOpts {
+                role,
+                legacy_label,
+                force,
+                dry_run,
+            },
+        )?,
+        ServiceCmd::Upgrade { dry_run, force } => {
+            atr::service::upgrade_cmd(&path, atr::service::UpgradeOpts { force, dry_run })?
+        }
+        ServiceCmd::Uninstall { only, yes, dry_run } => {
+            let which = match only {
+                Some(k) => format!("{k:?}").to_ascii_lowercase(),
+                None => "worker and hub".to_string(),
+            };
+            let preview = format!("would stop and remove the {which} service");
+            if let Some(code) = confirm_or_stop("atr service uninstall", &preview, yes, dry_run)? {
+                return Ok(code);
+            }
+            atr::service::uninstall_with_ops(&pair, only, &atr::service::SystemOps)?
+        }
+        ServiceCmd::Restart { only, force } => {
+            atr::service::restart_cmd(&path, atr::service::RestartOpts { only, force })?
+        }
+        ServiceCmd::Unsplit { force } => {
+            atr::split::rollback(&pair, force, &atr::service::SystemOps)?
+        }
+        ServiceCmd::MoveBot { to, dry_run } => {
+            // Lines are printed as they happen: the move waits for
+            // the services in between.
+            let done = atr::bot_move::move_bot(
+                &pair,
+                to,
+                atr::bot_move::MoveOpts {
+                    dry_run,
+                    ..Default::default()
+                },
+                &mut |line| println!("{line}"),
+            )?;
+            return Ok(if done.warned {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            });
+        }
+    };
+    println!("{msg}");
+    Ok(ExitCode::SUCCESS)
+}
 
 async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCode> {
     use atr::triage;
