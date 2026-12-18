@@ -1404,6 +1404,39 @@ kind = "grok"
     }
 
     #[test]
+    fn tui_theme_parses_and_rejects_unknown() {
+        assert_eq!(
+            parse_config_toml(PROVIDERS).unwrap().tui.theme,
+            TuiTheme::Dark
+        );
+        assert_eq!(
+            parse_config_toml(&format!("[tui]\ntheme = \"light\"\n{PROVIDERS}"))
+                .unwrap()
+                .tui
+                .theme,
+            TuiTheme::Light
+        );
+        assert_eq!(
+            parse_config_toml(&format!("[tui]\ntheme = \"plain\"\n{PROVIDERS}"))
+                .unwrap()
+                .tui
+                .theme,
+            TuiTheme::Plain
+        );
+        assert_eq!(
+            parse_config_toml(&format!("[tui]\ntheme = \"no-color\"\n{PROVIDERS}"))
+                .unwrap()
+                .tui
+                .theme,
+            TuiTheme::Plain
+        );
+        let err = parse_config_toml(&format!("[tui]\ntheme = \"neon\"\n{PROVIDERS}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("dark, light, or plain"), "{err}");
+    }
+
+    #[test]
     fn parse_labels_trims_drops_empties_and_dedupes() {
         assert_eq!(
             parse_labels("for:atr, for:agnt"),

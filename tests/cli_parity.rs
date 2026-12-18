@@ -179,7 +179,7 @@ fn lessons_round_trip_without_service() {
     );
     let (ok, out) = atr(&dir, &cfg, &["lessons", "unpin", "1"]);
     assert!(ok && out.contains("unpinned"), "{out}");
-    let (ok, out) = atr(&dir, &cfg, &["lessons", "clear", "--repo", &root]);
+    let (ok, out) = atr(&dir, &cfg, &["lessons", "clear", "--repo", &root, "--yes"]);
     assert!(ok && out.contains("removed 1 lesson(s)"), "{out}");
     let (ok, out) = atr(&dir, &cfg, &["lessons", "list"]);
     assert!(ok && out.contains("no lessons"), "{out}");

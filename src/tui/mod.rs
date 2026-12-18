@@ -29,6 +29,7 @@
 //! `atr init`) when config is missing, then continues. Non-TTY / CI
 //! fails with a pointer to `atr init` / `atr init --yes`.
 
+use crate::util::ResultLogExt;
 mod chrome;
 mod history;
 mod knobs;
@@ -142,12 +143,15 @@ pub async fn run(shared: Arc<Shared>, opts: TuiOpts) -> Result<ExitCode> {
     let key = tui_task_key(session_name)?;
     let pin = launch_provider(opts.provider.as_deref());
     if let Some(p) = pin.as_deref() {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
         if cfg.provider(p).is_none() {
             bail!("provider {p:?} is not in config");
         }
     }
-    let _ = shared.db.register_owner(crate::owner::KIND_TUI);
+    shared
+        .db
+        .register_owner(crate::owner::KIND_TUI)
+        .or_log("db.register_owner");
     if opts.new {
         reset_session(&shared, &key)?;
         save_workspace(
@@ -307,6 +311,16 @@ pub(super) async fn line_interactive(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Normalize a composer draft for submission, parking, or history:
+/// return `None` when whitespace-only; otherwise strip leading and trailing
+/// newlines (`\r` / `\n`) while keeping spaces and tabs intact.
+pub(crate) fn normalize_draft(raw: &str) -> Option<&str> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(raw.trim_matches(|c| c == '\n' || c == '\r'))
+}
+
 pub(crate) fn step_line(
     shared: &Shared,
     key: &str,
@@ -314,15 +328,18 @@ pub(crate) fn step_line(
     pin: Option<&str>,
     line: &str,
 ) -> Result<Step> {
-    let line = line.trim();
-    if slash::is_bare_slash(line) {
+    let Some(body) = normalize_draft(line) else {
+        return Ok(Step::Note(String::new()));
+    };
+    if !body.contains('\n') && slash::is_bare_slash(body) {
         return Ok(Step::Note(String::new()));
     }
-    if slash::parse_slash(line).is_none() && !is_turn_text(line) {
+    let parsed = slash::parse_slash(body);
+    if parsed.is_none() && !is_turn_text(body) {
         return Ok(Step::Note(String::new()));
     }
-    match slash::parse_slash(line) {
-        None => Ok(Step::Turn(line.to_string())),
+    match parsed {
+        None => Ok(Step::Turn(body.to_string())),
         Some(slash::Slash::Quit) => Ok(Step::Quit),
         Some(slash::Slash::Help) => Ok(Step::Note(slash::slash_help().to_string())),
         Some(slash::Slash::Status) => Ok(Step::Note(status_text(shared, key, ws))),
@@ -480,7 +497,7 @@ pub(super) fn repo_picker_text(shared: &Shared, ws: &Workspace) -> String {
 }
 
 pub(crate) fn repo_choices(shared: &Shared, ws: &Workspace) -> Vec<slash::RepoChoice> {
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let current = ws
         .repo
         .as_deref()
@@ -543,10 +560,9 @@ pub struct PendingTurns {
 
 impl PendingTurns {
     pub fn park(&mut self, line: &str) -> bool {
-        let t = line.trim();
-        if t.is_empty() {
+        let Some(t) = normalize_draft(line) else {
             return false;
-        }
+        };
         self.lines.push_back(t.to_string());
         true
     }
@@ -583,11 +599,17 @@ pub enum BusyEnter {
 }
 
 pub fn busy_enter_action(line: &str) -> BusyEnter {
-    let line = line.trim();
-    if slash::is_bare_slash(line) || (!is_turn_text(line) && slash::parse_slash(line).is_none()) {
+    let Some(body) = normalize_draft(line) else {
+        return BusyEnter::Ignore;
+    };
+    if !body.contains('\n') && slash::is_bare_slash(body) {
         return BusyEnter::Ignore;
     }
-    match slash::parse_slash(line) {
+    let parsed = slash::parse_slash(body);
+    if !is_turn_text(body) && parsed.is_none() {
+        return BusyEnter::Ignore;
+    }
+    match parsed {
         Some(slash::Slash::Help)
         | Some(slash::Slash::Quit)
         | Some(slash::Slash::Status)
@@ -630,14 +652,17 @@ pub async fn submit_parked_turn(
 
 /// What a TUI line would do. Tests lock `/model` out of the turn path.
 pub fn classify_line(line: &str) -> &'static str {
-    let line = line.trim();
-    if slash::is_bare_slash(line) {
+    let Some(body) = normalize_draft(line) else {
+        return "ignore";
+    };
+    if !body.contains('\n') && slash::is_bare_slash(body) {
         return "slash-menu";
     }
-    if !is_turn_text(line) && slash::parse_slash(line).is_none() {
+    let parsed = slash::parse_slash(body);
+    if !is_turn_text(body) && parsed.is_none() {
         return "ignore";
     }
-    match slash::parse_slash(line) {
+    match parsed {
         None => "chat",
         Some(slash::Slash::Help) => "help",
         Some(slash::Slash::Quit) => "quit",
@@ -771,6 +796,19 @@ mod tests {
         assert_eq!(classify_line("/atr model opus"), "model");
         assert_eq!(classify_line("/compact"), "proxy");
         assert_eq!(classify_line("hello"), "chat");
+        assert_eq!(classify_line("hello\n  world"), "chat");
+        assert_eq!(classify_line("/new\nkeep me"), "chat");
+        assert_eq!(classify_line("/quit\nno"), "chat");
+        assert_eq!(classify_line("/model\nsonnet"), "chat");
+        assert_eq!(busy_enter_action("/quit\nno"), BusyEnter::Queue);
+        assert_eq!(busy_enter_action("/new\nkeep me"), BusyEnter::Queue);
+        assert_eq!(busy_enter_action("   \n\t\n  "), BusyEnter::Ignore);
+        assert_eq!(classify_line("   \n\t\n  "), "ignore");
+        assert_eq!(
+            normalize_draft("\n  indented\n\tsecond\n"),
+            Some("  indented\n\tsecond")
+        );
+        assert_eq!(normalize_draft("  \n\t "), None);
         assert_eq!(classify_line("what can you do for me?"), "chat");
         assert_eq!(classify_line("/provider"), "provider");
         assert_eq!(classify_line("/repo"), "repo");

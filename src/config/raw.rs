@@ -224,6 +224,10 @@ pub struct RawTui {
     /// `--provider`).
     #[serde(default)]
     pub providers: Vec<String>,
+    /// Colour theme for `atr tui`: `dark` (default), `light`, or `plain`.
+    /// Overridden by a non-empty `NO_COLOR` env var (`plain`).
+    #[serde(default)]
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

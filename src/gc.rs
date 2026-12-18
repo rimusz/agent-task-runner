@@ -240,7 +240,7 @@ pub struct Opts<'a> {
 }
 
 pub fn run_opts(shared: &Shared, opts: &Opts) -> Result<GcReport> {
-    let mut cfg = shared.config.read().unwrap().clone();
+    let mut cfg = crate::util::read_or_recover(&shared.config).clone();
     let worktree_how = retention_how(
         "--older-than",
         opts.older_than,
@@ -386,6 +386,108 @@ fn cutoff(d: Duration) -> String {
     crate::rfc3339::millis(ts)
 }
 
+/// What the retention pass does with one task's worktree.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Not a tree this pass handles, or not old enough yet.
+    Skip,
+    /// The row names a per-task tree that is gone from disk.
+    Missing(PathBuf),
+    /// A shadow task's tree younger than `shadow_min_age`.
+    Shadow(PathBuf),
+    /// Uncommitted files or undelivered work, and no `--force`.
+    Dirty(PathBuf),
+    Remove(PathBuf),
+}
+
+/// The two cutoffs of one retention pass.
+struct Retention {
+    keep_after: Timestamp,
+    shadow_min: Timestamp,
+}
+
+impl Retention {
+    fn new(cfg: &Config) -> Self {
+        let ago = |d: Duration, fallback_days: i64| {
+            Timestamp::now()
+                - SignedDuration::try_from(d)
+                    .unwrap_or(SignedDuration::from_hours(24 * fallback_days))
+        };
+        Self {
+            keep_after: ago(cfg.gc.worktree_retention, 14),
+            shadow_min: ago(cfg.gc.shadow_min_age, 7),
+        }
+    }
+}
+
+/// Judge one task row, without changing anything.
+fn judge(cfg: &Config, db: &Db, t: &crate::db::Task, force: bool, age: &Retention) -> Verdict {
+    if !is_done_or_cancelled(&t.status) {
+        return Verdict::Skip;
+    }
+    // Same keep reasons as `gc::task_end::plan` (#296): a held or
+    // `needs_attention` task keeps its tree whatever age and content.
+    if matches!(t.status.as_str(), "held" | "needs_attention") {
+        return Verdict::Skip;
+    }
+    let Some(wt) = t.worktree.as_deref().filter(|s| !s.is_empty()) else {
+        return Verdict::Skip;
+    };
+    let dest = PathBuf::from(wt);
+    // Pool slots are pruned by `gc::pool` without clearing `tasks.worktree`:
+    // the scheduler uses that stored path (`own_slot_gone`) to resume on
+    // the task's branch on the next follow-up. Never touch pool rows here.
+    if crate::worktree::is_pool_worktree(&dest) {
+        return Verdict::Skip;
+    }
+    match std::fs::symlink_metadata(&dest) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The tree is gone but the row still names it, e.g. an earlier
+            // pass removed it and its clear of `tasks.worktree` failed
+            // (#349). Only per-task paths under `worktree_root` are healed,
+            // never pool slots or outside paths.
+            if under_root(&dest, &cfg.worktree_root) {
+                return Verdict::Missing(dest);
+            }
+            return Verdict::Skip;
+        }
+        Err(e) => {
+            // Do not treat transient stat, permission, or mount errors as missing.
+            tracing::warn!(
+                key = %t.key,
+                path = %dest.display(),
+                "gc could not stat worktree (leaving tasks.worktree intact): {e:#}"
+            );
+            return Verdict::Skip;
+        }
+    }
+    if !under_root(&dest, &cfg.worktree_root) {
+        log_skip_outside(&dest);
+        return Verdict::Skip;
+    }
+    let updated = parse_ts(&t.updated).unwrap_or_else(Timestamp::now);
+    if updated > age.keep_after {
+        return Verdict::Skip;
+    }
+    // A run that is still open or a follow-up not yet picked up means the
+    // task is not over, whatever its status says. An unreadable state db
+    // means the same (as in `gc::task_end::plan`).
+    if db.has_open_run(&t.key).unwrap_or(true)
+        || !db.pending_messages(&t.key).is_ok_and(|m| m.is_empty())
+    {
+        return Verdict::Skip;
+    }
+    if t.shadow && updated > age.shadow_min {
+        return Verdict::Shadow(dest);
+    }
+    // An unreadable state db keeps the tree.
+    if !force && (is_dirty(&dest) || db.pool_slot_holds_work(&t.key, &dest).unwrap_or(true)) {
+        return Verdict::Dirty(dest);
+    }
+    Verdict::Remove(dest)
+}
+
 pub(crate) fn prune_worktrees(
     cfg: &Config,
     db: &Db,
@@ -393,100 +495,129 @@ pub(crate) fn prune_worktrees(
     force: bool,
     report: &mut GcReport,
 ) -> Result<()> {
-    let keep_after = Timestamp::now()
-        - SignedDuration::try_from(cfg.gc.worktree_retention)
-            .unwrap_or(SignedDuration::from_hours(24 * 14));
-    let shadow_min = Timestamp::now()
-        - SignedDuration::try_from(cfg.gc.shadow_min_age)
-            .unwrap_or(SignedDuration::from_hours(24 * 7));
+    let age = Retention::new(cfg);
     for t in db.list_tasks()? {
-        if !is_done_or_cancelled(&t.status) {
-            continue;
-        }
-        // Same keep reasons as `gc::task_end::plan` (#296): a held or
-        // `needs_attention` task keeps its tree whatever age and content.
-        if matches!(t.status.as_str(), "held" | "needs_attention") {
-            continue;
-        }
-        let Some(wt) = t.worktree.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let dest = PathBuf::from(wt);
-        // Pool slots are pruned by `gc::pool` without clearing `tasks.worktree`:
-        // the scheduler uses that stored path (`own_slot_gone`) to resume on
-        // the task's branch on the next follow-up. Never touch pool rows here.
-        if crate::worktree::is_pool_worktree(&dest) {
-            continue;
-        }
-        match std::fs::symlink_metadata(&dest) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // The tree is gone but the row still names it, e.g. an earlier
-                // pass removed it and its `clear_worktree` failed (#349). Forget
-                // the path so the row heals on this pass — only for per-task
-                // paths under `worktree_root`, never pool slots or outside paths.
-                if !dry_run && under_root(&dest, &cfg.worktree_root) {
-                    heal_missing_worktree(db, &t.key, wt, &dest);
-                }
-                continue;
-            }
-            Err(e) => {
-                // Do not treat transient stat, permission, or mount errors as missing.
-                tracing::warn!(
-                    key = %t.key,
-                    path = %dest.display(),
-                    "gc could not stat worktree (leaving tasks.worktree intact): {e:#}"
-                );
-                continue;
-            }
-        }
-        if !under_root(&dest, &cfg.worktree_root) {
-            log_skip_outside(&dest);
-            continue;
-        }
-        let updated = parse_ts(&t.updated).unwrap_or_else(Timestamp::now);
-        if updated > keep_after {
-            continue;
-        }
-        if t.shadow && updated > shadow_min {
-            report.skipped_shadow.push(dest.display().to_string());
-            continue;
-        }
-        if report.ended.iter().any(|p| Path::new(p) == dest) {
-            // A dry run already listed it as a finished task's clean tree.
-            continue;
-        }
-        if !force && (is_dirty(&dest) || db.pool_slot_holds_work(&t.key, &dest)?) {
-            report.skipped_dirty.push(dest.display().to_string());
-            continue;
-        }
-        report.worktrees.push(dest.display().to_string());
-        if dry_run {
-            continue;
-        }
-        let repo = t
-            .repo
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cfg.repo_path.clone());
-        if let Err(e) = crate::worktree::remove_worktree(&repo, &dest, force) {
-            tracing::warn!(path = %dest.display(), "gc worktree remove: {e:#}");
-        } else {
-            clear_worktree_logged(db, &t.key, &dest);
-        }
+        prune_worktree(cfg, db, &t, dry_run, force, &age, report);
     }
     Ok(())
 }
 
-/// Clear `tasks.worktree` after gc removes a tree, logging any DB error so it
-/// is visible and the next gc pass can heal the row (#349).
-pub(super) fn clear_worktree_logged(db: &Db, key: &str, dest: &Path) {
-    if let Err(e) = db.clear_worktree(key) {
-        tracing::warn!(
+/// Act on one row of the pass's `list_tasks` snapshot.
+///
+/// The snapshot can be old by the time its row comes up: a follow-up may
+/// have queued the task, or the scheduler may have claimed it and handed
+/// its tree to a new run (#554). So `seen` only says which trees are worth a
+/// closer look. Before a tree is removed, the task is read and judged again
+/// under the exclusive tree gate, as `gc::task_end::settle` does; the
+/// scheduler cannot prepare a tree while the gate is held, and a task it
+/// claimed before that is `running` in the row read here.
+fn prune_worktree(
+    cfg: &Config,
+    db: &Db,
+    seen: &crate::db::Task,
+    dry_run: bool,
+    force: bool,
+    age: &Retention,
+    report: &mut GcReport,
+) {
+    let key = seen.key.as_str();
+    let dest = match judge(cfg, db, seen, force, age) {
+        Verdict::Skip => return,
+        Verdict::Missing(dest) => {
+            if !dry_run {
+                let path = seen.worktree.as_deref().unwrap_or_default();
+                heal_missing_worktree(cfg, db, key, path, &dest);
+            }
+            return;
+        }
+        Verdict::Shadow(dest) => {
+            report.skipped_shadow.push(dest.display().to_string());
+            return;
+        }
+        Verdict::Dirty(dest) => {
+            report.skipped_dirty.push(dest.display().to_string());
+            return;
+        }
+        Verdict::Remove(dest) => dest,
+    };
+    if report.ended.iter().any(|p| Path::new(p) == dest) {
+        // A dry run already listed it as a finished task's clean tree.
+        return;
+    }
+    if dry_run {
+        report.worktrees.push(dest.display().to_string());
+        return;
+    }
+    let _gate = crate::worktree::tree_gate_exclusive(&cfg.state_db);
+    let now = match db.get_task(key) {
+        Ok(Some(t)) => t,
+        // Deleted while gc looked: nothing names the tree any more.
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(
+                key = %key,
+                path = %dest.display(),
+                "gc kept a worktree: could not read its task again: {e:#}"
+            );
+            return;
+        }
+    };
+    match judge(cfg, db, &now, force, age) {
+        Verdict::Remove(d) if d == dest => {}
+        Verdict::Dirty(d) => {
+            report.skipped_dirty.push(d.display().to_string());
+            return;
+        }
+        Verdict::Shadow(d) => {
+            report.skipped_shadow.push(d.display().to_string());
+            return;
+        }
+        // Queued, claimed, on another tree, or gone: not ours to remove.
+        _ => {
+            tracing::debug!(
+                key = %key,
+                path = %dest.display(),
+                "gc left a worktree alone: its task changed while gc looked"
+            );
+            return;
+        }
+    }
+    let repo = now
+        .repo
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cfg.repo_path.clone());
+    if let Err(e) = crate::worktree::remove_worktree(&repo, &dest, force) {
+        tracing::warn!(path = %dest.display(), "gc worktree remove: {e:#}");
+        return;
+    }
+    // Reported only now: a tree that could not be removed is not cleaned up.
+    report.worktrees.push(dest.display().to_string());
+    let path = now.worktree.as_deref().unwrap_or_default();
+    clear_removed_worktree(db, key, path, &dest);
+}
+
+/// Clear `tasks.worktree` after gc removed the tree at `dest`, which the row
+/// read under the tree gate named as `path`.
+///
+/// The path is cleared only while the row still names it and the task still
+/// rests. A task claimed by another process that could not take the gate's
+/// lock file keeps its path; the missing-tree heal clears it later if the
+/// task comes to rest without a tree. A DB error is logged so it is visible
+/// and the next gc pass can heal the row (#349).
+pub(super) fn clear_removed_worktree(db: &Db, key: &str, path: &str, dest: &Path) {
+    match db.clear_missing_worktree(key, path) {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            key = %key,
+            path = %dest.display(),
+            "gc removed the worktree, but its task changed in the meantime; tasks.worktree is left as it is"
+        ),
+        Err(e) => tracing::warn!(
             key = %key,
             path = %dest.display(),
             "gc removed the worktree but could not clear tasks.worktree (the next gc pass retries): {e:#}"
-        );
+        ),
     }
 }
 
@@ -494,8 +625,8 @@ pub(super) fn clear_worktree_logged(db: &Db, key: &str, dest: &Path) {
 /// missing (`ErrorKind::NotFound`). Re-checks under `tree_gate_exclusive` so
 /// a task claimed and recreated at `dest` in the meantime cannot have its path
 /// cleared (#349).
-fn heal_missing_worktree(db: &Db, key: &str, path: &str, dest: &Path) {
-    let _gate = crate::worktree::tree_gate_exclusive();
+fn heal_missing_worktree(cfg: &Config, db: &Db, key: &str, path: &str, dest: &Path) {
+    let _gate = crate::worktree::tree_gate_exclusive(&cfg.state_db);
     if !matches!(
         std::fs::symlink_metadata(dest),
         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
@@ -1622,6 +1753,311 @@ cli = "/bin/true"
         );
     }
 
+    /// An old, clean per-task tree at rest: one the retention pass removes.
+    fn prunable(dir: &Path, shared: &Shared, key: &str) -> PathBuf {
+        let repo = dir.join("repo");
+        if !repo.exists() {
+            worktree::init_sample_repo(&repo).unwrap();
+        }
+        let wt = worktree::ensure_worktree(&repo, &dir.join("work"), key, "atr", "main").unwrap();
+        let db = &shared.db;
+        db.upsert_task(key, &repo.display().to_string(), None)
+            .unwrap();
+        db.set_worktree(key, &wt.display().to_string()).unwrap();
+        db.set_status(key, "waiting").unwrap();
+        db.set_timestamps(key, &old(20), &old(20)).unwrap();
+        wt
+    }
+
+    /// The retention pass acting on `seen`, a row read earlier.
+    fn prune_seen(shared: &Shared, seen: &crate::db::Task, force: bool) -> GcReport {
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let mut report = GcReport::default();
+        prune_worktree(
+            &cfg,
+            &shared.db,
+            seen,
+            false,
+            force,
+            &Retention::new(&cfg),
+            &mut report,
+        );
+        report
+    }
+
+    fn snapshot_row(shared: &Shared, key: &str) -> crate::db::Task {
+        shared
+            .db
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.key == key)
+            .unwrap()
+    }
+
+    fn worktree_of(shared: &Shared, key: &str) -> Option<String> {
+        shared.db.get_task(key).unwrap().unwrap().worktree
+    }
+
+    // #554: the pass works from a `list_tasks` snapshot. A task that got a
+    // follow-up and was claimed after the snapshot keeps its tree and its
+    // `tasks.worktree`, with and without `--force`.
+    #[test]
+    fn task_claimed_after_the_snapshot_keeps_tree_and_worktree_column() {
+        let (dir, shared) = harness();
+        let wt = prunable(dir.path(), &shared, "demo-claimed");
+        let path = wt.display().to_string();
+        let seen = snapshot_row(&shared, "demo-claimed");
+        assert_eq!(seen.status, "waiting");
+
+        // A follow-up arrives and the scheduler claims the task.
+        assert!(shared.db.queue_unless_running("demo-claimed").unwrap());
+        assert!(shared.db.claim_task("demo-claimed").unwrap());
+        // Even a row that still looks old is kept: `running` is what counts.
+        shared
+            .db
+            .set_timestamps("demo-claimed", &old(20), &old(20))
+            .unwrap();
+
+        for force in [false, true] {
+            let report = prune_seen(&shared, &seen, force);
+            assert!(report.worktrees.is_empty(), "force={force}: {report:?}");
+            assert!(wt.join(".git").is_file(), "force={force}: tree removed");
+            assert_eq!(
+                worktree_of(&shared, "demo-claimed").as_deref(),
+                Some(path.as_str()),
+                "force={force}"
+            );
+        }
+        assert_eq!(
+            shared.db.get_task("demo-claimed").unwrap().unwrap().status,
+            "running"
+        );
+
+        // Back at rest and old again, the same tree is removed and forgotten.
+        shared.db.set_status("demo-claimed", "done").unwrap();
+        shared
+            .db
+            .set_timestamps("demo-claimed", &old(20), &old(20))
+            .unwrap();
+        let report = prune_seen(&shared, &seen, false);
+        assert_eq!(report.worktrees, vec![path]);
+        assert!(!wt.exists());
+        assert_eq!(worktree_of(&shared, "demo-claimed"), None);
+    }
+
+    // #554: a follow-up that is only queued (not claimed yet), a run that is
+    // still open, and a row that moved to another tree all keep the tree.
+    #[test]
+    fn task_changed_after_the_snapshot_keeps_its_tree() {
+        let (dir, shared) = harness();
+        let db = &shared.db;
+
+        let queued = prunable(dir.path(), &shared, "demo-queued");
+        let seen_queued = snapshot_row(&shared, "demo-queued");
+        db.enqueue_message("demo-queued", "one more thing", "test")
+            .unwrap();
+        assert!(db.queue_unless_running("demo-queued").unwrap());
+        db.set_timestamps("demo-queued", &old(20), &old(20))
+            .unwrap();
+
+        let open = prunable(dir.path(), &shared, "demo-open-run");
+        let seen_open = snapshot_row(&shared, "demo-open-run");
+        db.start_run("demo-open-run", "claude", "m").unwrap();
+
+        let pending = prunable(dir.path(), &shared, "demo-pending");
+        let seen_pending = snapshot_row(&shared, "demo-pending");
+        db.enqueue_message("demo-pending", "one more thing", "test")
+            .unwrap();
+
+        let moved = prunable(dir.path(), &shared, "demo-moved");
+        let seen_moved = snapshot_row(&shared, "demo-moved");
+        let other = prunable(dir.path(), &shared, "demo-other");
+        db.set_worktree("demo-moved", &other.display().to_string())
+            .unwrap();
+        db.set_timestamps("demo-moved", &old(20), &old(20)).unwrap();
+
+        for (seen, wt) in [
+            (&seen_queued, &queued),
+            (&seen_open, &open),
+            (&seen_pending, &pending),
+            (&seen_moved, &moved),
+        ] {
+            let before = worktree_of(&shared, &seen.key);
+            let report = prune_seen(&shared, seen, true);
+            assert!(report.worktrees.is_empty(), "{}: {report:?}", seen.key);
+            assert!(wt.join(".git").is_file(), "{}: tree removed", seen.key);
+            assert_eq!(worktree_of(&shared, &seen.key), before, "{}", seen.key);
+        }
+        assert!(other.join(".git").is_file());
+    }
+
+    // #554: the tree gate also locks a file beside the state db, so another
+    // atr process on the same state db waits for it.
+    #[test]
+    fn tree_gate_holds_a_lock_file_beside_the_state_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_db = dir.path().join("s.db");
+        let lock = worktree::tree_gate_lock_path(&state_db);
+        assert_eq!(
+            lock,
+            dir.path().canonicalize().unwrap().join("s.db.tree-lock")
+        );
+        // What another process sees: its own open file on the same path.
+        let other = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock)
+                .unwrap()
+        };
+
+        let gate = worktree::tree_gate_exclusive(&state_db);
+        assert!(other().try_lock_shared().is_err(), "exclusive gate held");
+        drop(gate);
+
+        let gate = worktree::tree_gate_shared(&state_db);
+        let f = other();
+        assert!(f.try_lock_shared().is_ok(), "shared gates do not exclude");
+        drop(f);
+        assert!(other().try_lock().is_err(), "shared gate held");
+        drop(gate);
+        let f = other();
+        assert!(soon(|| f.try_lock().is_ok()), "released with the gate");
+    }
+
+    /// True once `check` holds, tried for a few seconds. A child process that
+    /// another test forks holds a copy of an open lock file until it execs,
+    /// so a lock can outlive its gate by a moment.
+    fn soon(check: impl Fn() -> bool) -> bool {
+        for _ in 0..200 {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        check()
+    }
+
+    // The lock file is the owner's only, whatever the umask allows.
+    #[cfg(unix)]
+    #[test]
+    fn tree_gate_lock_file_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state_db = dir.path().join("s.db");
+        drop(worktree::tree_gate_exclusive(&state_db));
+        let lock = worktree::tree_gate_lock_path(&state_db);
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    // Two spellings of one state db (through `.` and `..`, through a
+    // symlinked folder, before and after the db file exists) name one lock
+    // file, so processes that were given different spellings still wait for
+    // each other.
+    #[test]
+    fn tree_gate_lock_path_is_the_same_for_every_spelling_of_the_state_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("state");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let state_db = real.join("s.db");
+        let want = real.canonicalize().unwrap().join("s.db.tree-lock");
+
+        let mut spellings = vec![
+            state_db.clone(),
+            real.join(".").join("s.db"),
+            real.join("sub").join("..").join("s.db"),
+        ];
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            spellings.push(link.join("s.db"));
+        }
+        for exists in [false, true] {
+            if exists {
+                std::fs::write(&state_db, b"").unwrap();
+            }
+            for s in &spellings {
+                assert_eq!(
+                    worktree::tree_gate_lock_path(s),
+                    want,
+                    "exists={exists}: {}",
+                    s.display()
+                );
+            }
+        }
+
+        // A gate taken through one spelling holds the file of the other.
+        let gate = worktree::tree_gate_exclusive(spellings.last().unwrap());
+        let other = std::fs::OpenOptions::new()
+            .write(true)
+            .open(worktree::tree_gate_lock_path(&state_db))
+            .unwrap();
+        assert!(other.try_lock_shared().is_err(), "exclusive gate held");
+        drop(gate);
+        assert!(
+            soon(|| other.try_lock_shared().is_ok()),
+            "released with the gate"
+        );
+    }
+
+    // A tree that could not be removed is not reported as removed, and its
+    // task keeps its path.
+    #[test]
+    fn failed_remove_is_not_reported_and_keeps_the_worktree_column() {
+        let (dir, shared) = harness();
+        let wt = prunable(dir.path(), &shared, "demo-stuck");
+        let path = wt.display().to_string();
+        let seen = snapshot_row(&shared, "demo-stuck");
+
+        // The row names a folder that is no repository, so git refuses.
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        let not_a_repo = dir.path().join("not-a-repo");
+        std::fs::create_dir_all(&not_a_repo).unwrap();
+        conn.execute(
+            "UPDATE tasks SET repo = ?1 WHERE key = 'demo-stuck'",
+            [not_a_repo.display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (report, logs) = crate::util::warn_logs_of(|| prune_seen(&shared, &seen, false));
+        assert!(logs.contains("gc worktree remove"), "{logs}");
+        assert!(report.worktrees.is_empty(), "{report:?}");
+        assert!(wt.join(".git").is_file(), "tree removed");
+        assert_eq!(
+            worktree_of(&shared, "demo-stuck").as_deref(),
+            Some(path.as_str())
+        );
+
+        // With the repository back, the same tree is removed and reported.
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        conn.execute(
+            "UPDATE tasks SET repo = ?1 WHERE key = 'demo-stuck'",
+            [dir.path().join("repo").display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let report = prune_seen(&shared, &seen, false);
+        assert_eq!(report.worktrees, vec![path]);
+        assert!(!wt.exists());
+        assert_eq!(worktree_of(&shared, "demo-stuck"), None);
+    }
+
+    // A state db folder that cannot hold the lock file leaves the gate
+    // working inside the process.
+    #[test]
+    fn tree_gate_works_without_a_usable_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_db = dir.path().join("no-such-folder").join("s.db");
+        drop(worktree::tree_gate_exclusive(&state_db));
+        drop(worktree::tree_gate_shared(&state_db));
+        assert!(!worktree::tree_gate_lock_path(&state_db).exists());
+    }
+
     #[test]
     fn heal_missing_worktree_skips_when_dir_exists_at_recheck() {
         let (dir, shared) = harness();
@@ -1634,7 +2070,8 @@ cli = "/bin/true"
         shared.db.set_worktree("reappeared", &wt).unwrap();
         shared.db.set_status("reappeared", "waiting").unwrap();
 
-        heal_missing_worktree(&shared.db, "reappeared", &wt, &existing);
+        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        heal_missing_worktree(&cfg, &shared.db, "reappeared", &wt, &existing);
         assert_eq!(
             shared
                 .db

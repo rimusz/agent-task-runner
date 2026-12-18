@@ -1,6 +1,7 @@
 use crate::clock::Clock;
 use crate::config::Provider;
 use crate::db::{Db, ProviderUsageRow};
+use crate::util::ResultLogExt;
 use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
@@ -621,14 +622,15 @@ async fn refresh_grok_billing_opts(
     match probe_grok_billing(&p.cli, p.reported_usage_timeout).await {
         Ok(row) => {
             store_windows(db, &p.name, &[row], clock)?;
-            let _ = db.meta_set(&format!("reported_fail:{}", p.name), "");
+            db.meta_set(&format!("reported_fail:{}", p.name), "")
+                .or_log("db.meta_set");
             Ok(())
         }
         Err(e) => {
             let key = format!("reported_fail:{}", p.name);
             if db.meta_get(&key).ok().flatten().as_deref() != Some("1") {
                 tracing::warn!(provider = %p.name, "grok billing: {e:#}");
-                let _ = db.meta_set(&key, "1");
+                db.meta_set(&key, "1").or_log("db.meta_set");
             }
             Ok(())
         }

@@ -8,6 +8,7 @@
 
 use super::statuses::{all_contexts, context_of};
 use super::*;
+use crate::util::ResultLogExt;
 
 /// `hub_notes` kind of the GitHub login that opened a reviewed pull request.
 pub(super) const NOTE_AUTHOR: &str = "pr_author";
@@ -78,7 +79,9 @@ impl Hub<'_> {
         self.status_pending(lanes);
         let login = issue.author.trim().to_ascii_lowercase();
         if is_review_cycle(lanes) && !login.is_empty() {
-            let _ = self.db.hub_note(repo, issue.number, NOTE_AUTHOR, &login);
+            self.db
+                .hub_note(repo, issue.number, NOTE_AUTHOR, &login)
+                .or_log("db.hub_note");
         }
     }
 

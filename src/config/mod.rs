@@ -79,9 +79,37 @@ pub use repo::{
 use validate::known_field_names;
 pub use validate::{hub_table_fields, load_config, parse_config_toml, unknown_keys};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TuiTheme {
+    #[default]
+    Dark,
+    Light,
+    Plain,
+}
+
+impl TuiTheme {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "dark" => Ok(Self::Dark),
+            "light" => Ok(Self::Light),
+            "plain" | "none" | "no-color" | "nocolor" => Ok(Self::Plain),
+            other => bail!("[tui] theme {other:?} must be dark, light, or plain"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Plain => "plain",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TuiConfig {
     pub providers: Vec<String>,
+    pub theme: TuiTheme,
 }
 
 impl TuiConfig {
@@ -2348,6 +2376,7 @@ impl Config {
                     }
                     v
                 },
+                theme: TuiTheme::parse(&raw.tui.theme)?,
             },
             sources: {
                 let mut out = Vec::new();
