@@ -425,18 +425,35 @@ pub fn cycles_text(shared: &Shared) -> String {
 }
 
 /// `/hub reassign`: mark the issue's assigned lanes to move on the next poll.
-pub fn reassign_text(shared: &Shared, repo: &str, issue: i64) -> String {
+pub fn reassign_result(
+    shared: &Shared,
+    repo: &str,
+    issue: i64,
+) -> std::result::Result<String, String> {
     match shared.db.hub_request_reassign(repo, issue) {
-        Ok(0) => format!("{repo}#{issue}: no assigned lane to move"),
-        Ok(n) => format!("{repo}#{issue}: {n} lane(s) will move on the next hub poll"),
-        Err(e) => format!("failed: {e:#}"),
+        Ok(0) => Ok(format!("{repo}#{issue}: no assigned lane to move")),
+        Ok(n) => Ok(format!(
+            "{repo}#{issue}: {n} lane(s) will move on the next hub poll"
+        )),
+        Err(e) => Err(format!("failed: {e:#}")),
+    }
+}
+
+pub fn reassign_text(shared: &Shared, repo: &str, issue: i64) -> String {
+    match reassign_result(shared, repo, issue) {
+        Ok(s) | Err(s) => s,
     }
 }
 
 /// `/hub reset`: drop the hub's rows for the issue (labels stay) and any
 /// stored per-PR watch record. A PR-watch fix task still in flight keeps
 /// its lock, so no second fix starts on the branch while it runs.
-pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> String {
+pub fn reset_result(
+    shared: &Shared,
+    repo: &str,
+    issue: i64,
+    source: &str,
+) -> std::result::Result<String, String> {
     use crate::hub::pr_watch::WatchReset;
     match shared.db.hub_reset_issue(repo, issue) {
         Ok(n) => {
@@ -448,9 +465,9 @@ pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> Stri
                             .db
                             .hub_record_event(repo, issue, "", "cycle_reset", source);
                     }
-                    return format!(
+                    return Err(format!(
                         "{repo}#{issue}: dropped {n} hub row(s); PR-watch record not cleared: {e:#}"
-                    );
+                    ));
                 }
             };
             let had_watch = watch != WatchReset::None;
@@ -465,29 +482,40 @@ pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> Stri
                 ),
                 _ => "cleared PR-watch record".to_string(),
             };
-            if n == 0 && had_watch {
+            Ok(if n == 0 && had_watch {
                 format!("{repo}#{issue}: {cleared}")
             } else if had_watch {
                 format!("{repo}#{issue}: dropped {n} hub row(s) and {cleared}")
             } else {
                 format!("{repo}#{issue}: dropped {n} hub row(s)")
-            }
+            })
         }
-        Err(e) => format!("failed: {e:#}"),
+        Err(e) => Err(format!("failed: {e:#}")),
+    }
+}
+
+pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> String {
+    match reset_result(shared, repo, issue, source) {
+        Ok(s) | Err(s) => s,
     }
 }
 
 /// Drain or undrain `name` on this hub, as `atr worker drain/undrain` does,
 /// reload the config, and name the in-flight lanes. `cancel` (drain only)
 /// marks those lanes to move and asks the worker to stop their runs.
-pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {
+pub fn apply_drain_result(
+    shared: &Shared,
+    name: &str,
+    drain: bool,
+    cancel: bool,
+) -> std::result::Result<String, String> {
     let msg = match crate::worker_cmd::set_drain(&shared.config_path, name, drain) {
         Ok(m) if cancel => m.replace(
             "in-flight lanes finish",
             "in-flight lanes are cancelled and moved",
         ),
         Ok(m) => m,
-        Err(e) => return format!("failed: {e:#}"),
+        Err(e) => return Err(format!("failed: {e:#}")),
     };
     let msg = match shared.reload() {
         Ok(_) => msg,
@@ -497,7 +525,7 @@ pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> St
         let cfg = shared.config.read().unwrap();
         match crate::hub_config::find_worker(&cfg.workers, name) {
             Ok(w) => w.name.clone(),
-            Err(_) => return msg,
+            Err(_) => return Ok(msg),
         }
     };
     let mine: Vec<crate::db::HubLane> = shared
@@ -533,11 +561,11 @@ pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> St
         out.push_str(&crate::worker_cmd::undrain_cleanup(
             &cfg, &shared.db, &wname,
         ));
-        return out;
+        return Ok(out);
     }
     if !cancel {
         out.push_str("those finish unless you pass --cancel\n");
-        return out;
+        return Ok(out);
     }
     let keys: Vec<String> = mine
         .iter()
@@ -570,5 +598,11 @@ pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> St
     out.push_str(
         "cancel requested. The hub moves a lane when another worker may take that repo.\n",
     );
-    out
+    Ok(out)
+}
+
+pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {
+    match apply_drain_result(shared, name, drain, cancel) {
+        Ok(s) | Err(s) => s,
+    }
 }

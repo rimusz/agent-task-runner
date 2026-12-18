@@ -248,10 +248,15 @@ pub(super) fn drain_word<'a>(
 }
 
 /// `/drain` or `/undrain` (`drain`) of worker `name`: on the hub, or sent to
-/// the hub this worker reports to. The reply text.
-pub(super) fn drain_now(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {
+/// the hub this worker reports to.
+pub(super) fn drain_now_result(
+    shared: &Shared,
+    name: &str,
+    drain: bool,
+    cancel: bool,
+) -> std::result::Result<String, String> {
     if crate::hub_command::hub_here(shared) {
-        return crate::hub_command::apply_drain(shared, name, drain, cancel);
+        return crate::hub_command::apply_drain_result(shared, name, drain, cancel);
     }
     let Some(url) = crate::hub_command::forward_target(shared) else {
         let msg = if shared.role().runs_hub() {
@@ -259,10 +264,10 @@ pub(super) fn drain_now(shared: &Shared, name: &str, drain: bool, cancel: bool) 
         } else {
             "drain and undrain run on the hub; this worker reports to none ([hub_report] hub_url)"
         };
-        return msg.into();
+        return Err(msg.into());
     };
     if !crate::config::valid_repo_name(name) {
-        return format!("bad worker name {name:?}");
+        return Err(format!("bad worker name {name:?}"));
     }
     let name = name.to_string();
     let cfg = shared.config.read().unwrap().clone();
@@ -276,7 +281,13 @@ pub(super) fn drain_now(shared: &Shared, name: &str, drain: bool, cancel: bool) 
         cancel,
         ..crate::hub_command::Request::bare(crate::hub_command::Command::Drain)
     };
-    crate::hub_command::forward(&cfg, &url, &req)
+    crate::hub_command::send(&cfg, &url, &req)
+}
+
+pub(super) fn drain_now(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {
+    match drain_now_result(shared, name, drain, cancel) {
+        Ok(s) | Err(s) => s,
+    }
 }
 
 /// #549: the Confirm card for a `/drain <worker> [--cancel]` or `/undrain
@@ -311,8 +322,8 @@ pub(super) fn propose_drain(chat: i64, cmd: &str) -> Option<Outgoing> {
     ))
 }
 
-/// Run a confirmed action. Returns the reply text.
-pub(super) fn apply(shared: &Shared, action: HubAction) -> String {
+/// Run a confirmed action. Returns `Ok(reply)` on success or `Err(reply)` on failure.
+pub(super) fn apply(shared: &Shared, action: HubAction) -> std::result::Result<String, String> {
     let path = &shared.config_path;
     match action {
         HubAction::Add { name, status_url } => apply_edit(shared, || {
@@ -334,23 +345,23 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> String {
         }),
         HubAction::Drain(n) => apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, true)),
         HubAction::Undrain(n) => {
-            let msg = apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, false));
+            let msg = apply_edit(shared, || crate::worker_cmd::set_drain(path, &n, false))?;
             let cfg = shared.config.read().unwrap().clone();
-            msg + &crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, &n)
+            Ok(msg + &crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, &n))
         }
         HubAction::Remove(n) => apply_edit(shared, || crate::worker_cmd::remove(path, &n)),
         HubAction::DrainNow {
             name,
             drain,
             cancel,
-        } => drain_now(shared, &name, drain, cancel),
+        } => drain_now_result(shared, &name, drain, cancel),
         HubAction::Reassign { repo, issue } => {
             hub_change(shared, crate::hub_command::Command::Reassign, &repo, issue)
-                .unwrap_or_else(|| crate::hub_command::reassign_text(shared, &repo, issue))
+                .unwrap_or_else(|| crate::hub_command::reassign_result(shared, &repo, issue))
         }
         HubAction::Reset { repo, issue } => {
             hub_change(shared, crate::hub_command::Command::Reset, &repo, issue).unwrap_or_else(
-                || crate::hub_command::reset_text(shared, &repo, issue, "telegram /hub reset"),
+                || crate::hub_command::reset_result(shared, &repo, issue, "telegram /hub reset"),
             )
         }
     }
@@ -363,7 +374,7 @@ fn hub_change(
     command: crate::hub_command::Command,
     repo: &str,
     issue: i64,
-) -> Option<String> {
+) -> Option<std::result::Result<String, String>> {
     let url = crate::hub_command::forward_target(shared)?;
     let cfg = shared.config.read().unwrap().clone();
     let req = crate::hub_command::Request {
@@ -371,5 +382,5 @@ fn hub_change(
         issue,
         ..crate::hub_command::Request::bare(command)
     };
-    Some(crate::hub_command::forward(&cfg, &url, &req))
+    Some(crate::hub_command::send(&cfg, &url, &req))
 }

@@ -59,6 +59,8 @@ pub enum Inbound {
         user: String,
         data: String,
         message_ts: Option<String>,
+        /// Original card text when Slack includes it, so settled cards keep context.
+        message_text: Option<String>,
         /// Thread the clicked card sits in; `None` in a DM.
         thread: Option<String>,
     },
@@ -317,11 +319,17 @@ pub fn parse_inbound(cfg: &SlackConfig, envelope: &Value) -> Option<Inbound> {
                 .or_else(|| payload.pointer("/container/message_ts"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let message_text = payload
+                .pointer("/message/text")
+                .and_then(|v| v.as_str())
+                .map(format::unescape_slack_text)
+                .filter(|s| !s.trim().is_empty());
             Some(Inbound::Action {
                 channel: channel.to_string(),
                 user: user.to_string(),
                 data: data.to_string(),
                 message_ts,
+                message_text,
                 thread,
             })
         }
@@ -503,12 +511,165 @@ fn strip_mentions(text: &str) -> String {
     rest.trim().to_string()
 }
 
+/// Short ephemeral hint for an allow-listed user who invoked atr on a surface
+/// that `parse_inbound` refuses (e.g. `/atr` in a channel, `@mention` in an
+/// unconfigured channel or group DM, top-level channel button, or `/command`
+/// typed directly in a non-DM). Strangers, bots, subtypes and ordinary channel
+/// chat always stay silent.
+pub fn wrong_surface_hint(cfg: &SlackConfig, envelope: &Value) -> Option<SlackOutgoing> {
+    let kind = envelope.get("type").and_then(|v| v.as_str())?;
+    let payload = envelope.get("payload")?;
+    let ephemeral = |channel: &str, user: &str, thread_ts: Option<String>, text: String| {
+        Some(SlackOutgoing {
+            channel: channel.to_string(),
+            text,
+            blocks: None,
+            update_ts: None,
+            thread_ts,
+            ephemeral_user: Some(user.to_string()),
+        })
+    };
+    match kind {
+        "slash_commands" => {
+            let user = payload
+                .get("user_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !user_allowed(cfg, user) {
+                return None;
+            }
+            let channel = payload
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if channel.is_empty() || channel.starts_with('D') {
+                return None;
+            }
+            let msg = if cfg.mention_channels.is_empty() {
+                "atr slash commands only work in a DM with the bot."
+            } else {
+                "atr slash commands only work in a DM with the bot (or @mention me in an allowed channel)."
+            };
+            ephemeral(channel, user, None, msg.into())
+        }
+        "interactive" => {
+            if payload.get("type").and_then(|v| v.as_str()) != Some("block_actions") {
+                return None;
+            }
+            let user = payload
+                .pointer("/user/id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !user_allowed(cfg, user) {
+                return None;
+            }
+            let channel = payload
+                .pointer("/channel/id")
+                .or_else(|| payload.pointer("/container/channel_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if channel.is_empty() {
+                return None;
+            }
+            let is_im = payload.pointer("/channel/is_im").and_then(|v| v.as_bool());
+            let dm_ok = match is_im {
+                Some(b) => b,
+                None => channel.starts_with('D'),
+            };
+            if dm_ok {
+                return None;
+            }
+            ephemeral(
+                channel,
+                user,
+                None,
+                "That button only works in a DM or an allowed channel mention thread.".into(),
+            )
+        }
+        "events_api" => {
+            let event = payload.get("event")?;
+            if event.get("bot_id").is_some()
+                || event
+                    .get("subtype")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return None;
+            }
+            let user = event.get("user").and_then(|v| v.as_str()).unwrap_or("");
+            if !user_allowed(cfg, user) {
+                return None;
+            }
+            let channel = event.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+            if channel.is_empty() {
+                return None;
+            }
+            let channel_type = event
+                .get("channel_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let ev_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let thread = event
+                .get("thread_ts")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.'))
+                .map(str::to_string);
+            match ev_type {
+                "app_mention" => {
+                    // DMs already receive the regular `message` event; do not double-reply.
+                    if channel.starts_with('D') || channel_type == "im" {
+                        return None;
+                    }
+                    if mention_channel_ok(cfg, channel, channel_type) {
+                        return None;
+                    }
+                    let msg = if channel_type == "mpim" {
+                        "atr does not answer in group DMs — message me in a direct message instead."
+                    } else if cfg.mention_channels.is_empty() {
+                        "atr only answers in a DM right now — message me in a direct message, or add this channel to [slack] mention_channels."
+                    } else {
+                        "atr is not enabled for @mentions in this channel — use a DM or add this channel to [slack] mention_channels."
+                    };
+                    ephemeral(channel, user, thread, msg.into())
+                }
+                "message" => {
+                    if channel_type == "im" || channel.starts_with('D') {
+                        return None;
+                    }
+                    // Never reply to ordinary channel chat; only hint when the user
+                    // explicitly typed an atr `/command` (or `/atr …`) in a non-DM.
+                    let raw_text = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let trimmed = format::unescape_slack_text(raw_text);
+                    let trimmed = trimmed.trim();
+                    let first = trimmed.split_whitespace().next().unwrap_or("");
+                    let is_atr_slash = first.starts_with('/')
+                        && (first.eq_ignore_ascii_case("/atr")
+                            || crate::telegram::command_table::lookup(first).is_some());
+                    if !is_atr_slash {
+                        return None;
+                    }
+                    let msg = if channel_type == "mpim" {
+                        "atr commands only work in a direct message (not group DMs)."
+                    } else if cfg.mention_channels.iter().any(|c| c == channel) {
+                        "In a channel, @mention me (for example `@atr /status`) or send that command in a DM."
+                    } else {
+                        "atr commands work in a DM with the bot (or @mention me in an allowed channel)."
+                    };
+                    ephemeral(channel, user, thread, msg.into())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Process one Socket Mode envelope through the shared Telegram/tgagent core.
 /// Public for unit tests.
 pub fn handle_envelope(shared: &Shared, envelope: &Value) -> Vec<SlackOutgoing> {
     let cfg = shared.config.read().unwrap().slack.clone();
     let Some(inbound) = parse_inbound(&cfg, envelope) else {
-        return Vec::new();
+        return wrong_surface_hint(&cfg, envelope).into_iter().collect();
     };
     let secrets = secrets_for(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -535,16 +696,18 @@ pub fn handle_envelope(shared: &Shared, envelope: &Value) -> Vec<SlackOutgoing> 
             channel,
             data,
             message_ts,
+            message_text,
             user,
             thread,
         } => {
-            let outs = crate::telegram::handle_slack_callback(
+            let outs = crate::telegram::handle_slack_callback_with_text(
                 shared,
                 &channel,
                 thread.as_deref(),
                 &user,
                 &data,
                 message_ts.is_some(),
+                message_text.as_deref(),
             )
             .unwrap_or_default();
             outs.iter()

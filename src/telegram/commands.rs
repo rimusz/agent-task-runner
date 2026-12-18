@@ -1,4 +1,4 @@
-use super::confirm::insert_pending;
+use super::confirm::insert_pending_with_prompt;
 use super::*;
 
 /// Handle one Telegram update. Public for tests.
@@ -163,6 +163,7 @@ pub(crate) fn handle_slack_message(
 }
 
 /// Handle one Slack Block Kit button click through the shared Confirm/callback core.
+#[cfg(test)]
 pub(crate) fn handle_slack_callback(
     shared: &Shared,
     channel: &str,
@@ -171,6 +172,18 @@ pub(crate) fn handle_slack_callback(
     data: &str,
     has_message: bool,
 ) -> Result<Vec<Outgoing>> {
+    handle_slack_callback_with_text(shared, channel, thread, user, data, has_message, None)
+}
+
+pub(crate) fn handle_slack_callback_with_text(
+    shared: &Shared,
+    channel: &str,
+    thread: Option<&str>,
+    user: &str,
+    data: &str,
+    has_message: bool,
+    original_text: Option<&str>,
+) -> Result<Vec<Outgoing>> {
     let chat = crate::slack::slack_chat_id(channel);
     Ok(with_transport(
         Transport::Slack {
@@ -178,7 +191,7 @@ pub(crate) fn handle_slack_callback(
             thread: thread.map(str::to_string),
             user: user.to_string(),
         },
-        || dispatch_callback(shared, chat, data, has_message.then_some(1)),
+        || dispatch_callback(shared, chat, data, has_message.then_some(1), original_text),
     ))
 }
 
@@ -187,6 +200,7 @@ fn dispatch_callback(
     chat: i64,
     data: &str,
     message_id: Option<i64>,
+    original_text: Option<&str>,
 ) -> Vec<Outgoing> {
     // #447: a button a worker made, sent by the hub's bot: back to that worker.
     if data.starts_with(crate::hub_chat::CB_PREFIX) && crate::hub_chat::routes_here(shared) {
@@ -212,7 +226,13 @@ fn dispatch_callback(
     {
         return nav_outgoing(shared, chat, data, message_id);
     }
-    vec![handle_callback(shared, chat, data, message_id)]
+    vec![handle_callback_with_text(
+        shared,
+        chat,
+        data,
+        message_id,
+        original_text,
+    )]
 }
 
 fn dispatch_message(
@@ -438,7 +458,9 @@ pub(crate) fn run_forwarded(
                     req.chat,
                     &strip_bot_mention(&req.text),
                 )],
-                Kind::Callback => dispatch_callback(shared, req.chat, &req.text, req.message_id),
+                Kind::Callback => {
+                    dispatch_callback(shared, req.chat, &req.text, req.message_id, None)
+                }
                 Kind::Reply => vec![queue_task_followup(shared, req.chat, &req.key, &req.text)],
                 // #525: `hub_chat::receive` answers a move itself.
                 Kind::Move => Vec::new(),
@@ -537,7 +559,14 @@ fn handle_update_inner(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>>
             .unwrap_or(0);
         let data = cb.get("data").and_then(|v| v.as_str()).unwrap_or("");
         let message_id = cb.pointer("/message/message_id").and_then(|v| v.as_i64());
-        return Ok(dispatch_callback(shared, chat, data, message_id));
+        let original_text = cb.pointer("/message/text").and_then(|v| v.as_str());
+        return Ok(dispatch_callback(
+            shared,
+            chat,
+            data,
+            message_id,
+            original_text,
+        ));
     }
     let msg = match update.get("message") {
         Some(m) => m,
@@ -726,7 +755,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "/help" | "/start" => help_outgoing(shared, chat),
-        "/model" | "/task_model"
+        "/model" | "/chat_model" | "/task_model"
             if !shared.config.read().unwrap().telegram.model_commands =>
         {
             Outgoing {
@@ -739,7 +768,9 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 thread_id: None,
             }
         }
-        "/model" => super::model_cmd::handle_model(shared, chat, &parts.collect::<Vec<_>>()),
+        "/model" | "/chat_model" => {
+            super::model_cmd::handle_model(shared, chat, &parts.collect::<Vec<_>>())
+        }
         "/watch" => super::watch::handle_watch(shared, chat, &parts.collect::<Vec<_>>()),
         "/task_model" => {
             super::model_cmd::handle_task_model(shared, chat, &parts.collect::<Vec<_>>())
@@ -1040,7 +1071,12 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         }
         other => {
             let name: String = other.chars().take(32).collect();
-            plain(chat, format!("Unknown command {name} — try /help"))
+            let shown = super::command_table::Shown::of(&shared.config.read().unwrap().telegram);
+            let msg = match super::command_table::suggest(other, shown) {
+                Some(best) => format!("Unknown command {name} — did you mean /{best}? (or /help)"),
+                None => format!("Unknown command {name} — try /help"),
+            };
+            plain(chat, msg)
         }
     }
 }
@@ -1665,7 +1701,7 @@ const HELP_CARD: &str = "\
 
 💬 <b>Chat</b>
 • Send any text to talk to Atr (or @claude &lt;msg&gt;)
-• /new — fresh chat · /assistant — switch provider
+• /new — fresh chat · /model (/chat_model) — this chat's provider &amp; model · /task_model — default for new tasks · /assistant — chat provider only
 
 💻 <b>Code &amp; Test</b>
 • /code [repo] &lt;prompt&gt; — code in a worktree (diff → PR)
@@ -1911,18 +1947,20 @@ pub(super) fn propose_code(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         "\nTask: {}",
         html_escape(&sanitize(&preview, &[]))
     ));
-    let id = insert_pending(
+    let id = insert_pending_with_prompt(
         chat,
         Action::Add {
             raw: add_raw.clone(),
         },
+        &text,
     );
-    let mut row = vec![json!({"text": "✅ Confirm", "callback_data": format!("y:{id}")})];
+    let mut row = vec![json!({"text": "✅ Queue task", "callback_data": format!("y:{id}")})];
     if !spec.pr && !spec.check_only {
         let pr_raw = add_raw.replacen("/add ", "/add --pr ", 1);
-        let pid = insert_pending(chat, Action::Add { raw: pr_raw });
-        row.push(json!({"text": "🚀 Confirm + Auto-PR", "callback_data": format!("y:{pid}")}));
+        let pid = insert_pending_with_prompt(chat, Action::Add { raw: pr_raw }, &text);
+        row.push(json!({"text": "🚀 Queue + Auto-PR", "callback_data": format!("y:{pid}")}));
     }
+    text.push_str(&format!("\n\n{}", pending_expiry_line(true)));
     let cancel = json!({"text": "✖️ Cancel", "callback_data": format!("n:{id}")});
     Outgoing {
         markup: Some(json!({"inline_keyboard": [row, [cancel]]})),
@@ -2291,7 +2329,8 @@ pub(super) fn propose_test(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         "\nTask: {}",
         html_escape(&sanitize(&preview, &[]))
     ));
-    let id = insert_pending(chat, Action::Add { raw: add_raw });
+    let id = insert_pending_with_prompt(chat, Action::Add { raw: add_raw }, &text);
+    text.push_str(&format!("\n\n{}", pending_expiry_line(true)));
     let row = vec![
         json!({"text": "✅ Start proof", "callback_data": format!("y:{id}")}),
         json!({"text": "✖️ Cancel", "callback_data": format!("n:{id}")}),

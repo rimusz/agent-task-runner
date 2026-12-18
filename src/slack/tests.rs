@@ -2499,3 +2499,95 @@ fn slack_quote_around_a_code_block_stays_a_code_block() {
     let out = format::telegram_html_to_slack_mrkdwn(&html);
     assert_eq!(out, "head\n```\n+a\n-b\n```");
 }
+
+#[test]
+fn slack_wrong_surface_replies_with_ephemeral_hint_for_allowed_users_only() {
+    let (shared, _dir) = shared_with(
+        r#"
+[slack]
+enabled = true
+allowed_user_ids = ["U_OWNER"]
+mention_channels = ["C_ALLOWED"]
+"#,
+    );
+
+    // 1. Slash command in a public channel -> ephemeral hint to the caller.
+    let slash_ch = json!({
+        "envelope_id": "e1",
+        "type": "slash_commands",
+        "payload": {"command": "/atr", "text": "status", "user_id": "U_OWNER", "channel_id": "C_OTHER"}
+    });
+    let outs = handle_envelope(&shared, &slash_ch);
+    assert_eq!(outs.len(), 1, "{outs:?}");
+    assert_eq!(outs[0].ephemeral_user.as_deref(), Some("U_OWNER"));
+    assert!(outs[0].text.contains("DM"), "{}", outs[0].text);
+
+    // 2. @mention in an unconfigured channel -> ephemeral hint.
+    let mention_other = mention_envelope("U_OWNER", "C_OTHER", "1700.1", None, "<@UBOT> status");
+    let outs = handle_envelope(&shared, &mention_other);
+    assert_eq!(outs.len(), 1, "{outs:?}");
+    assert_eq!(outs[0].ephemeral_user.as_deref(), Some("U_OWNER"));
+    assert!(
+        outs[0].text.contains("mention_channels"),
+        "{}",
+        outs[0].text
+    );
+
+    // 3. @mention in a group DM -> ephemeral hint.
+    let mut mention_mpim = mention_envelope("U_OWNER", "G_MPIM", "1700.2", None, "<@UBOT> hi");
+    mention_mpim["payload"]["event"]["channel_type"] = json!("mpim");
+    let outs = handle_envelope(&shared, &mention_mpim);
+    assert_eq!(outs.len(), 1, "{outs:?}");
+    assert_eq!(outs[0].ephemeral_user.as_deref(), Some("U_OWNER"));
+    assert!(outs[0].text.contains("group DMs"), "{}", outs[0].text);
+
+    // 4. Plain /status typed in a channel -> ephemeral hint; ordinary channel chat stays silent.
+    let slash_msg = json!({
+        "envelope_id": "e2",
+        "type": "events_api",
+        "payload": {"event": {
+            "type": "message",
+            "channel_type": "channel",
+            "channel": "C_ALLOWED",
+            "user": "U_OWNER",
+            "text": "/status"
+        }}
+    });
+    let outs = handle_envelope(&shared, &slash_msg);
+    assert_eq!(outs.len(), 1, "{outs:?}");
+    assert_eq!(outs[0].ephemeral_user.as_deref(), Some("U_OWNER"));
+    assert!(outs[0].text.contains("@mention"), "{}", outs[0].text);
+
+    let normal_chat = json!({
+        "envelope_id": "e3",
+        "type": "events_api",
+        "payload": {"event": {
+            "type": "message",
+            "channel_type": "channel",
+            "channel": "C_ALLOWED",
+            "user": "U_OWNER",
+            "text": "hey team, lunch?"
+        }}
+    });
+    assert!(
+        handle_envelope(&shared, &normal_chat).is_empty(),
+        "ordinary channel chat must stay silent"
+    );
+
+    // 5. Top-level channel button click -> ephemeral hint.
+    let bad_btn = slack_action_envelope("U_OWNER", "C_OTHER", Some(false), "y:1");
+    let outs = handle_envelope(&shared, &bad_btn);
+    assert_eq!(outs.len(), 1, "{outs:?}");
+    assert_eq!(outs[0].ephemeral_user.as_deref(), Some("U_OWNER"));
+    assert!(outs[0].text.contains("DM"), "{}", outs[0].text);
+
+    // 6. Strangers on wrong surfaces stay completely silent.
+    let stranger_slash = json!({
+        "envelope_id": "e4",
+        "type": "slash_commands",
+        "payload": {"command": "/atr", "text": "status", "user_id": "U_STRANGER", "channel_id": "C_OTHER"}
+    });
+    assert!(handle_envelope(&shared, &stranger_slash).is_empty());
+    let stranger_mention = mention_envelope("U_STRANGER", "C_OTHER", "1700.3", None, "<@UBOT> hi");
+    assert!(handle_envelope(&shared, &stranger_mention).is_empty());
+}

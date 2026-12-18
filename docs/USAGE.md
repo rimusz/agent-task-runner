@@ -677,19 +677,19 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/pr <id>` | Open a PR for a task (Confirm) | Work |
 | `/pause` | Pause intake (Confirm) | Control |
 | `/resume` | Resume intake (Confirm) | Control |
-| `/providers [enable\|disable\|move\|model …]` | Providers & their order | Control |
-| `/enable <provider>` | Turn a provider on (temporary) | Control |
-| `/disable <provider>` | Turn a provider off (temporary) | Control |
+| `/providers [enable\|disable\|move\|model …]` | Config providers, order & defaults | Control |
+| `/enable <provider>` | Enable a provider until restart | Control |
+| `/disable <provider>` | Disable a provider until restart | Control |
 | `/repos` | Watched repos | Control |
 | `/config get\|set <key> [value]` | Read or change config | Control |
-| `/drain <worker> [--cancel]` | Hold a hub worker (hub) | Control |
-| `/undrain <worker>` | Release a hub worker (hub) | Control |
-| `/worker add\|drain\|undrain\|remove …` | Change a hub worker | Control |
+| `/drain <worker> [--cancel]` | Hold a hub worker (instant) | Control |
+| `/undrain <worker>` | Release a hub worker (instant) | Control |
+| `/worker add\|drain\|undrain\|remove …` | Edit hub workers in config | Control |
 | `/shadow` | Shadow mode summary | Control |
 | `/new` | Start a fresh chat session | Chat |
-| `/model [provider [model]\|reset]` | Chat provider & model | Chat |
-| `/task_model [provider [model]\|reset]` | Provider & model for new tasks | Chat |
-| `/assistant [provider\|auto]` | Switch chat provider | Chat |
+| `/model [provider [model]\|reset]` (also `/chat_model`) | This chat's provider & model | Chat |
+| `/task_model [provider [model]\|reset]` | Default provider/model for new tasks | Chat |
+| `/assistant [provider\|auto]` | Chat provider only (see /model) | Chat |
 | `/help` (also `/start`) | Full command guide | Chat |
 | `/whoami` | Agent name, providers, memory | Agent (with [telegram.agent] on) |
 | `/memory` | Remembered facts | Agent (with [telegram.agent] on) |

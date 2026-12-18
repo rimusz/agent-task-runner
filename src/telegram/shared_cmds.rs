@@ -217,8 +217,8 @@ pub(super) fn handle<'a>(
     Some(out)
 }
 
-/// Run a confirmed edit. Returns the reply text.
-pub(super) fn apply(shared: &Shared, action: SharedAction) -> String {
+/// Run a confirmed edit. Returns `Ok(reply)` on success or `Err(reply)` on failure.
+pub(super) fn apply(shared: &Shared, action: SharedAction) -> std::result::Result<String, String> {
     let path = &shared.config_path;
     let published = |msg: String| -> String {
         let cfg = shared.config.read().unwrap();
@@ -234,14 +234,16 @@ pub(super) fn apply(shared: &Shared, action: SharedAction) -> String {
             name,
             providers,
             strict,
-        } => published(apply_edit(shared, || {
+        } => apply_edit(shared, || {
             crate::shared_config::set_class(path, &name, &providers, strict)
                 .map(|c| format!("set {} {} → {}", c.key, c.old, c.new))
-        })),
-        SharedAction::ClassRemove(name) => published(apply_edit(shared, || {
+        })
+        .map(published),
+        SharedAction::ClassRemove(name) => apply_edit(shared, || {
             crate::shared_config::set_class(path, &name, &[], None)
                 .map(|c| format!("removed {} ({})", c.key, c.old))
-        })),
+        })
+        .map(published),
         SharedAction::RepoAdd {
             github,
             path: dir,
@@ -268,7 +270,7 @@ pub(super) fn apply(shared: &Shared, action: SharedAction) -> String {
                     },
                 )
                 .map(|m| m.trim_end().to_string())
-            });
+            })?;
             let cfg = shared.config.read().unwrap();
             let listed = cfg
                 .repos
@@ -277,21 +279,25 @@ pub(super) fn apply(shared: &Shared, action: SharedAction) -> String {
                 .is_none_or(|r| cfg.hub.repos.is_empty() || cfg.hub.repos.contains(&r.name));
             drop(cfg);
             if listed {
-                published(msg)
+                Ok(published(msg))
             } else {
-                format!("{msg}\nnot shared yet: add its name to [hub] repos (`/config set hub.repos [...]`)")
+                Ok(format!(
+                    "{msg}\nnot shared yet: add its name to [hub] repos (`/config set hub.repos [...]`)"
+                ))
             }
         }
-        SharedAction::RepoRemove(name) => published(apply_edit(shared, || {
+        SharedAction::RepoRemove(name) => apply_edit(shared, || {
             crate::repos::remove(path, &name).map(|m| m.trim_end().to_string())
-        })),
-        SharedAction::RepoNotify { name, agent } => published(apply_edit(shared, || {
+        })
+        .map(published),
+        SharedAction::RepoNotify { name, agent } => apply_edit(shared, || {
             crate::config_edit::apply_set(
                 path,
                 &format!("repo.{name}.notify_agent"),
                 &format!("\"{agent}\""),
             )
             .map(|c| format!("set {} {} → {}", c.key, c.old, c.new))
-        })),
+        })
+        .map(published),
     }
 }
