@@ -50,7 +50,7 @@ impl Db {
     /// Run `f` in a `BEGIN IMMEDIATE` transaction whose tree checks never
     /// run `git` under the db lock (#556). `f` asks `undelivered`, which
     /// answers from a snapshot taken outside the lock; a tree not in it yet
-    /// (or whose task row changed since: the key is `(path, task)`) is
+    /// (the key is `(path, task)`) is
     /// answered "held" and noted. If anything was noted, the transaction is
     /// rolled back, the lock is released, `git` runs for the noted trees and
     /// `f` runs again against the fuller snapshot. After a few rounds the

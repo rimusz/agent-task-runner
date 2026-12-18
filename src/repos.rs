@@ -360,21 +360,29 @@ fn clone_repo(github: &str, dest: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    let https = format!("https://github.com/{github}.git");
-    let st = Command::new("git")
-        .args(["clone", &https, &dest_s])
-        .git_status()
-        .with_context(|| format!("git clone {https}"))?;
-    if st.success() {
-        return Ok(());
-    }
-    let ssh = format!("git@github.com:{github}.git");
-    let st = Command::new("git")
-        .args(["clone", &ssh, &dest_s])
-        .git_status()
-        .with_context(|| format!("git clone {ssh}"))?;
-    if st.success() {
-        return Ok(());
+    let existed = dest.exists();
+    for url in [
+        format!("https://github.com/{github}.git"),
+        format!("git@github.com:{github}.git"),
+    ] {
+        // A clone can legitimately take minutes, but not forever (#556). One
+        // that is stopped (or fails) leaves nothing it made behind, so the next
+        // address starts clean.
+        let out = Command::new("git")
+            .args(["clone", &url, &dest_s])
+            .git_output_within(std::time::Duration::from_secs(600));
+        match out {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => eprintln!(
+                "git clone {} failed: {}",
+                crate::util::strip_url_userinfo(&url),
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => eprintln!("git clone {url}: {e}"),
+        }
+        if !existed {
+            let _ = std::fs::remove_dir_all(dest);
+        }
     }
     bail!("could not clone {github} into {dest_s} (tried gh, https, ssh)");
 }
