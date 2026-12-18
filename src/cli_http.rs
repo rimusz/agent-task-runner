@@ -71,6 +71,7 @@ fn encode_path_seg(s: &str) -> String {
 fn post_json(
     url: &str,
     auth: Option<&str>,
+    idempotency_key: Option<&str>,
     payload: serde_json::Value,
 ) -> std::result::Result<ureq::Response, Box<ureq::Error>> {
     let agent = atr::util::ureq_agent(Duration::from_secs(15));
@@ -78,7 +79,29 @@ fn post_json(
     if let Some(a) = auth {
         req = req.set("Authorization", a);
     }
+    if let Some(k) = idempotency_key {
+        req = req.set("Idempotency-Key", k);
+    }
     req.send_json(payload).map_err(Box::new)
+}
+
+/// A new key for one `atr add` create. The server already takes
+/// `Idempotency-Key` on `POST /tasks`; sending one means a repeated create
+/// of this same request is one task.
+fn fresh_idempotency_key() -> String {
+    let mut bytes = [0u8; 16];
+    let rng = ring::rand::SystemRandom::new();
+    if ring::rand::SecureRandom::fill(&rng, &mut bytes).is_err() {
+        bytes = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos().to_le_bytes())
+            .unwrap_or([0u8; 16]);
+    }
+    let mut s = String::from("cli-");
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
 }
 
 fn extract_error_field(resp: ureq::Response) -> Option<String> {
@@ -97,6 +120,7 @@ pub(crate) fn http_submit(r: HttpSubmitReq<'_>) -> Result<u16> {
     let resp = post_json(
         &url,
         r.auth,
+        None,
         serde_json::json!({
             "body": r.body,
             "source": r.source,
@@ -188,7 +212,8 @@ pub(crate) fn http_create(r: HttpCreateReq<'_>) -> Result<u16> {
             payload["triage"] = serde_json::Value::String(spec.into());
         }
     }
-    let resp = post_json(&url, r.auth, payload)?;
+    let idem = fresh_idempotency_key();
+    let resp = post_json(&url, r.auth, Some(&idem), payload)?;
     Ok(resp.status())
 }
 
@@ -199,7 +224,7 @@ pub(crate) fn http_post_json(
 ) -> Result<serde_json::Value, PostErr> {
     let url = format!("http://{}/{route}", cfg.listen);
     let auth = atr::mcp::auth_header(&cfg.mcp);
-    match post_json(&url, auth.as_deref(), serde_json::json!({})) {
+    match post_json(&url, auth.as_deref(), None, serde_json::json!({})) {
         Ok(resp) => Ok(resp.into_json().unwrap_or(serde_json::Value::Null)),
         Err(err) => match *err {
             ureq::Error::Status(code, resp) => {
@@ -213,7 +238,7 @@ pub(crate) fn http_post_json(
 
 pub(crate) fn http_cancel(listen: &str, auth: Option<&str>, key: &str, force: bool) -> Result<()> {
     let url = format!("http://{listen}/tasks/{}/cancel", encode_path_seg(key));
-    match post_json(&url, auth, serde_json::json!({ "force": force })) {
+    match post_json(&url, auth, None, serde_json::json!({ "force": force })) {
         Ok(_) => Ok(()),
         Err(err) => match *err {
             ureq::Error::Status(_, resp) => {
@@ -222,5 +247,69 @@ pub(crate) fn http_cancel(listen: &str, auth: Option<&str>, key: &str, force: bo
             }
             other => Err(anyhow::anyhow!("{other}")),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_create_sends_an_idempotency_key() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                match std::io::Read::read(&mut sock, &mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = std::io::Write::write_all(
+                &mut sock,
+                b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        let status = http_create(HttpCreateReq {
+            listen: &addr.to_string(),
+            auth: None,
+            key: "task-one",
+            body: "do the thing",
+            repo: None,
+            workspace: Some("none"),
+            output: Some("reply"),
+            output_spec: None,
+            title: "One",
+            provider: None,
+            model: None,
+            as_dir: false,
+            needs: &[],
+            after: &[],
+            check_only: false,
+            labels: &[],
+            run_timeout: None,
+            stall_resumes: None,
+            overflow_on_cap: None,
+            loop_flows: None,
+            pr: None,
+            liveness_paths: None,
+            target_branch: None,
+        })
+        .unwrap();
+        assert_eq!(status, 202);
+        let raw = serve.join().unwrap();
+        let low = raw.to_ascii_lowercase();
+        assert!(low.contains("idempotency-key: cli-"), "{raw}");
     }
 }
