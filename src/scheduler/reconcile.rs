@@ -441,7 +441,33 @@ pub fn requeue_if_pending(shared: &Shared, key: &str) -> Result<bool> {
     shared.db.queue_unless_running(key)
 }
 
+/// Backfill the start token of this process's own in-flight runs whose read
+/// failed at record time, so they are not left `Unknown` (#556).
+pub(crate) fn backfill_inflight_pid_tokens(shared: &Shared) -> usize {
+    let own: Vec<(i64, u32)> = crate::util::lock_or_recover(&shared.inflight)
+        .values()
+        .filter(|i| i.run_id > 0)
+        .filter_map(|i| {
+            let pid = i.kill.lock().ok().and_then(|g| *g).filter(|p| *p > 0)?;
+            Some((i.run_id, pid))
+        })
+        .collect();
+    let mut n = 0;
+    for (run_id, pid) in own {
+        match shared.db.backfill_run_pid_token(run_id, pid) {
+            Ok(true) => {
+                tracing::info!(run = run_id, pid, "backfilled run pid start token");
+                n += 1;
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(run = run_id, "backfill run pid start token: {e:#}"),
+        }
+    }
+    n
+}
+
 pub fn reconcile(shared: &Shared) -> Result<usize> {
+    backfill_inflight_pid_tokens(shared);
     let runs = shared.db.open_runs()?;
     let mut n = 0;
     let mut touched: Vec<String> = Vec::new();

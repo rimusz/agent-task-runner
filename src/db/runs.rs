@@ -1,5 +1,34 @@
 use super::*;
 
+/// Attempts [`read_start_token_retrying`] makes, and the pause between them.
+const START_TOKEN_ATTEMPTS: u32 = 4;
+const START_TOKEN_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Read a just-spawned process's start token, retrying a few quick times so
+/// a transient `ps` or `/proc` failure does not store the run as tokenless
+/// (#556). Stops at once when the PID is gone.
+fn read_start_token_retrying(pid: i64) -> Option<String> {
+    read_start_token_with(pid, crate::owner::process_start_token)
+}
+
+pub(super) fn read_start_token_with(
+    pid: i64,
+    mut read: impl FnMut(i64) -> Option<String>,
+) -> Option<String> {
+    for attempt in 0..START_TOKEN_ATTEMPTS {
+        if attempt > 0 {
+            if !super::pid_alive(pid) {
+                return None;
+            }
+            std::thread::sleep(START_TOKEN_RETRY_PAUSE);
+        }
+        if let Some(tok) = read(pid).filter(|t| !t.is_empty()) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
 impl Db {
     /// Keep-warm: (provider, ended, input + cache_read + cache_write) of the
     /// task's last finished run.
@@ -185,8 +214,45 @@ impl Db {
     /// orphan cleanup and liveness checks survive PID reuse (#556).
     pub fn set_run_pid(&self, run_id: i64, pid: u32) -> Result<()> {
         // Capture outside the DB mutex (`ps` runs on macOS).
-        let started = crate::owner::process_start_token(i64::from(pid));
+        let started = read_start_token_retrying(i64::from(pid));
         self.set_run_pid_with_token(run_id, pid, started.as_deref())
+    }
+
+    /// Fill in `pid_started` for an open run whose token read failed at
+    /// record time (#556). Only for a PID this process spawned and still
+    /// holds unwaited (its in-flight child), so the PID cannot have been
+    /// reused. True when the row was filled.
+    pub fn backfill_run_pid_token(&self, run_id: i64, pid: u32) -> Result<bool> {
+        if pid == 0 {
+            return Ok(false);
+        }
+        let missing = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT 1 FROM runs
+                 WHERE id = ?1 AND pid = ?2 AND ended IS NULL
+                   AND (pid_started IS NULL OR pid_started = '')",
+                params![run_id, i64::from(pid)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        };
+        if !missing {
+            return Ok(false);
+        }
+        // Read outside the DB mutex (`ps` runs on macOS).
+        let Some(tok) = crate::owner::process_start_token(i64::from(pid)) else {
+            return Ok(false);
+        };
+        let conn = self.lock();
+        let n = conn.execute(
+            "UPDATE runs SET pid_started = ?1
+             WHERE id = ?2 AND pid = ?3 AND ended IS NULL
+               AND (pid_started IS NULL OR pid_started = '')",
+            params![tok, run_id, i64::from(pid)],
+        )?;
+        Ok(n > 0)
     }
 
     /// Record a run's child PID with an explicit start token (`None` leaves

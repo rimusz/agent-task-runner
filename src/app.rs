@@ -30,15 +30,48 @@ struct LiveRun {
     pid_started: Option<String>,
 }
 
+/// What [`LiveRun::kill_tree`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillResult {
+    /// The process tree was signalled.
+    Killed,
+    /// The recorded process is gone (exited, or the PID now belongs to
+    /// another process); nothing was signalled.
+    Gone,
+    /// A process exists at the PID but its start token could not be read,
+    /// so it was not signalled. A failed `ps` or `/proc` read is not proof
+    /// of PID reuse: the run must stay open (#556).
+    Unverified,
+}
+
 impl LiveRun {
-    fn kill_tree(&self) {
-        if self.pid > 0
-            && self
-                .pid_started
-                .as_deref()
-                .is_none_or(|tok| crate::owner::owner_alive(i64::from(self.pid), tok))
-        {
+    fn kill_tree(&self) -> KillResult {
+        self.kill_tree_with(crate::db::run_pid_state)
+    }
+
+    /// [`LiveRun::kill_tree`] with the last-moment identity check passed in
+    /// (tests stand in a failed read).
+    fn kill_tree_with(
+        &self,
+        check: impl FnOnce(Option<i64>, Option<&str>) -> crate::db::RunPidState,
+    ) -> KillResult {
+        if self.pid == 0 {
+            return KillResult::Gone;
+        }
+        let Some(tok) = self.pid_started.as_deref() else {
+            // This process's own unwaited child: its PID cannot be reused.
             terminate_tree_now(self.pid);
+            return KillResult::Killed;
+        };
+        match check(Some(i64::from(self.pid)), Some(tok)) {
+            crate::db::RunPidState::Live => {
+                terminate_tree_now(self.pid);
+                KillResult::Killed
+            }
+            crate::db::RunPidState::Gone => KillResult::Gone,
+            crate::db::RunPidState::None | crate::db::RunPidState::Unknown => {
+                KillResult::Unverified
+            }
         }
     }
 }
@@ -713,11 +746,64 @@ impl Shared {
             return Ok(InterruptOutcome::NotResumable);
         }
         tracing::info!(task = %key, run = live.run_id, "interrupt live run");
-        // Mark first so the scheduler reads `interrupted`, not a failure.
-        self.db.finish_run(live.run_id, "interrupted", Some(-2))?;
-        live.kill_tree();
-        self.kick.notify_waiters();
-        Ok(InterruptOutcome::Interrupted)
+        if live.pid_started.is_none() {
+            // This process's own child. Mark first so our scheduler reads
+            // `interrupted`, not a failure, when the child exits.
+            self.db.finish_run(live.run_id, "interrupted", Some(-2))?;
+            live.kill_tree();
+            self.kick.notify_waiters();
+            return Ok(InterruptOutcome::Interrupted);
+        }
+        let kill = live.kill_tree();
+        self.settle_db_interrupt(key, &live, kill)
+    }
+
+    /// Close a DB-sourced run only after its kill went through. When the
+    /// last-moment start-token check declines, the run stays open, as in
+    /// `reap_orphans_at_start` (#556).
+    fn settle_db_interrupt(
+        &self,
+        key: &str,
+        live: &LiveRun,
+        kill: KillResult,
+    ) -> Result<InterruptOutcome> {
+        match kill {
+            KillResult::Killed => {
+                self.db.finish_run(live.run_id, "interrupted", Some(-2))?;
+                self.kick.notify_waiters();
+                Ok(InterruptOutcome::Interrupted)
+            }
+            // Exited on its own; reconcile closes the run.
+            KillResult::Gone => Ok(InterruptOutcome::NotRunning),
+            KillResult::Unverified => bail!(
+                "task {key}: could not verify run pid {} (start token read failed); not interrupted, try again",
+                live.pid
+            ),
+        }
+    }
+
+    /// Force-cancel of a DB-sourced run: close it only when the kill went
+    /// through or the process is already gone. A declined check leaves it
+    /// open and holding its worktree (#556).
+    fn settle_db_force_cancel(&self, key: &str, live: &LiveRun, kill: KillResult) -> Result<()> {
+        match kill {
+            KillResult::Killed => {
+                self.db
+                    .finish_run(live.run_id, "cancelled", Some(-2))
+                    .or_log("db.finish_run");
+                Ok(())
+            }
+            KillResult::Gone => {
+                self.db
+                    .finish_run_if_open(live.run_id, "cancelled", Some(-2))
+                    .or_log("db.finish_run_if_open");
+                Ok(())
+            }
+            KillResult::Unverified => bail!(
+                "task {key}: could not verify run pid {} (start token read failed); not cancelled, try again",
+                live.pid
+            ),
+        }
     }
 
     /// PID of the task's open run when a process exists at that PID whose
@@ -827,10 +913,8 @@ impl Shared {
                         "task {key} is running; re-run with --force to kill the live process group"
                     );
                 }
-                live.kill_tree();
-                self.db
-                    .finish_run(live.run_id, "cancelled", Some(-2))
-                    .or_log("db.finish_run");
+                let kill = live.kill_tree();
+                self.settle_db_force_cancel(key, &live, kill)?;
             } else if let Some(pid) = self.unverified_run_pid(key)? {
                 // Cannot kill it safely and must not free its worktree (#556).
                 bail!(
@@ -4647,6 +4731,122 @@ owner = "app-bot"
         assert!(row("done-norun")["run_ended_at"].is_null());
         assert_eq!(row("done-full")["proof"], false);
         assert_eq!(row("label-proof")["proof"], true);
+        std::mem::forget(dir);
+    }
+
+    fn spawn_group_sleeper() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn exits_within(child: &mut std::process::Child, d: Duration) -> bool {
+        let end = std::time::Instant::now() + d;
+        while std::time::Instant::now() < end {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// #556 review: a DB-sourced kill whose last-moment start-token check
+    /// cannot read the token (a failed `ps` or `/proc` read) signals
+    /// nothing, and interrupt / force-cancel leave the run open.
+    #[test]
+    fn unverified_kill_leaves_the_run_open_and_the_process_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("uv-1", "/r", None).unwrap();
+        let mut child = spawn_group_sleeper();
+        let pid = child.id();
+        let run = shared.db.start_run("uv-1", "claude", "").unwrap();
+        shared.db.set_run_pid(run, pid).unwrap();
+        let live = LiveRun {
+            run_id: run,
+            provider: "claude".into(),
+            pid,
+            pid_started: shared.db.run_by_id(run).unwrap().unwrap().pid_started,
+        };
+        assert!(live.pid_started.is_some());
+        let kill = live.kill_tree_with(|_, _| crate::db::RunPidState::Unknown);
+        assert_eq!(kill, KillResult::Unverified);
+        assert!(!exits_within(&mut child, Duration::from_millis(200)));
+
+        assert!(shared.settle_db_interrupt("uv-1", &live, kill).is_err());
+        assert!(shared.settle_db_force_cancel("uv-1", &live, kill).is_err());
+        let row = shared.db.run_by_id(run).unwrap().unwrap();
+        assert!(row.ended.is_none(), "run must stay open: {:?}", row.outcome);
+
+        // A process already gone is not interrupted and its run is left for
+        // reconcile; force-cancel closes it.
+        let gone = live.kill_tree_with(|_, _| crate::db::RunPidState::Gone);
+        assert_eq!(gone, KillResult::Gone);
+        assert_eq!(
+            shared.settle_db_interrupt("uv-1", &live, gone).unwrap(),
+            InterruptOutcome::NotRunning
+        );
+        assert!(shared.db.run_by_id(run).unwrap().unwrap().ended.is_none());
+        assert!(!exits_within(&mut child, Duration::from_millis(100)));
+
+        let _ = child.kill();
+        let _ = child.wait();
+        std::mem::forget(dir);
+    }
+
+    /// #556 review: a cross-process interrupt kills the verified process
+    /// first and closes the run as `interrupted` only after that.
+    #[test]
+    fn verified_db_interrupt_kills_then_closes_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("iv-1", "/r", None).unwrap();
+        let mut child = spawn_group_sleeper();
+        let pid = child.id();
+        let run = shared.db.start_run("iv-1", "claude", "").unwrap();
+        shared.db.set_run_pid(run, pid).unwrap();
+        assert_eq!(
+            shared.interrupt_live("iv-1").unwrap(),
+            InterruptOutcome::Interrupted
+        );
+        assert!(exits_within(&mut child, Duration::from_secs(30)));
+        let row = shared.db.run_by_id(run).unwrap().unwrap();
+        assert!(row.ended.is_some());
+        assert_eq!(row.outcome.as_deref(), Some("interrupted"));
+        std::mem::forget(dir);
+    }
+
+    /// #556 review: reconcile backfills the start token of this process's
+    /// own in-flight run that was stored without one.
+    #[test]
+    fn reconcile_backfills_an_inflight_runs_missing_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("bk-1", "/r", None).unwrap();
+        let mut child = spawn_group_sleeper();
+        let pid = child.id();
+        let run = shared.db.start_run("bk-1", "claude", "").unwrap();
+        shared.db.set_run_pid_with_token(run, pid, None).unwrap();
+        crate::util::lock_or_recover(&shared.inflight).insert(
+            "bk-1".into(),
+            InFlight {
+                provider: "claude".into(),
+                pid,
+                run_id: run,
+                kill: Arc::new(Mutex::new(Some(pid))),
+                shadow: false,
+            },
+        );
+        assert_eq!(crate::scheduler::backfill_inflight_pid_tokens(&shared), 1);
+        let row = shared.db.run_by_id(run).unwrap().unwrap();
+        assert_eq!(row.pid_state(), crate::db::RunPidState::Live);
+        let _ = child.kill();
+        let _ = child.wait();
         std::mem::forget(dir);
     }
 }

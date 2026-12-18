@@ -786,7 +786,12 @@ fn clean_stale_locked(cfg: &Config, db: &Db) {
     }
 }
 
-fn stop_pids(key: &str, reason: &str, attr: &BTreeMap<u32, Option<String>>, grace: Duration) {
+fn stop_pids(
+    key: &str,
+    reason: &str,
+    attr: &BTreeMap<u32, Option<String>>,
+    grace: Duration,
+) -> Vec<u32> {
     let protected = protected_pids();
     let mut kill = Vec::new();
     for (pid, ident) in attr {
@@ -809,17 +814,21 @@ fn stop_pids(key: &str, reason: &str, attr: &BTreeMap<u32, Option<String>>, grac
     kill.sort_unstable();
     kill.dedup();
     if kill.is_empty() {
-        return;
+        return Vec::new();
     }
-    let list = join_pids(&kill);
-    tracing::info!(task = %key, owner = %key, reason, pids = %list, "stopped task dev server");
     // Pin each pid to its start token now, so a pid reused before the KILL
     // is not signalled (#556).
     let kill: Vec<(u32, String)> = kill
         .into_iter()
         .filter_map(|p| crate::owner::process_start_token(i64::from(p)).map(|t| (p, t)))
         .collect();
-    crate::runner::reap_leftovers_now(&kill, grace);
+    let signalled = crate::runner::reap_leftovers_now(&kill, grace);
+    // Log only what was actually signalled.
+    if !signalled.is_empty() {
+        let list = join_pids(&signalled);
+        tracing::info!(task = %key, owner = %key, reason, pids = %list, "stopped task dev server");
+    }
+    signalled
 }
 
 fn still_same(pid: u32, stored: &Option<String>) -> bool {
@@ -1571,6 +1580,26 @@ except Exception:
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// #556 review: `stop_pids` reports (and logs) only the PIDs it really
+    /// signalled; a PID that is already gone is not claimed as stopped.
+    #[test]
+    fn stop_pids_reports_only_signalled_pids() {
+        let kills = KillOnDrop::new();
+        let mut attr = BTreeMap::new();
+        attr.insert(1_999_999_997u32, None);
+        assert!(stop_pids("sp-1", "test", &attr, Duration::from_millis(200)).is_empty());
+
+        let pid = spawn_sleeper(&kills);
+        let mut attr = BTreeMap::new();
+        attr.insert(pid, None);
+        attr.insert(1_999_999_997u32, None);
+        assert_eq!(
+            stop_pids("sp-1", "test", &attr, Duration::from_millis(500)),
+            vec![pid]
+        );
+        wait_dead(pid);
     }
 
     fn spawn_sleeper(kills: &KillOnDrop) -> u32 {

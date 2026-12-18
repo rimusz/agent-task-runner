@@ -3062,3 +3062,70 @@ fn held_pool_slots_unknown_branch_is_treated_like_a_detached_head() {
     assert_eq!(unknown.len(), 1);
     assert_eq!(unknown[0].task, "park-2");
 }
+
+/// #556 review: a transient start-token read failure at record time is
+/// retried a few quick times, and a gone PID stops the retries at once.
+#[test]
+fn set_run_pid_start_token_read_is_retried() {
+    let me = i64::from(std::process::id());
+    let mut calls = 0;
+    let tok = runs::read_start_token_with(me, |_| {
+        calls += 1;
+        (calls >= 3).then(|| "tok-1".to_string())
+    });
+    assert_eq!(tok.as_deref(), Some("tok-1"));
+    assert_eq!(calls, 3);
+
+    let mut calls = 0;
+    let tok = runs::read_start_token_with(me, |_| {
+        calls += 1;
+        None
+    });
+    assert_eq!(tok, None);
+    assert!(calls > 1, "a live pid gets more than one attempt");
+
+    let mut calls = 0;
+    let tok = runs::read_start_token_with(1_999_999_998, |_| {
+        calls += 1;
+        None
+    });
+    assert_eq!(tok, None);
+    assert_eq!(calls, 1, "a gone pid is not retried");
+}
+
+/// #556 review: a run of this process stored without a start token is
+/// backfilled once a later read succeeds, so it is not left `Unknown`.
+#[test]
+fn backfill_run_pid_token_fills_a_missing_token_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("bf-1", "/r", None).unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let run = db.start_run("bf-1", "claude", "").unwrap();
+    db.set_run_pid_with_token(run, pid, None).unwrap();
+    assert_eq!(
+        db.run_by_id(run).unwrap().unwrap().pid_state(),
+        RunPidState::Unknown
+    );
+    // A different pid than the one recorded is never written.
+    assert!(!db.backfill_run_pid_token(run, pid + 1).unwrap());
+    assert!(db.backfill_run_pid_token(run, pid).unwrap());
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid_state(), RunPidState::Live);
+    // An existing token is never overwritten.
+    assert!(!db.backfill_run_pid_token(run, pid).unwrap());
+
+    // A closed run is left alone.
+    let run2 = db.start_run("bf-1", "claude", "").unwrap();
+    db.set_run_pid_with_token(run2, pid, None).unwrap();
+    db.finish_run(run2, "failed", Some(1)).unwrap();
+    assert!(!db.backfill_run_pid_token(run2, pid).unwrap());
+    assert_eq!(db.run_by_id(run2).unwrap().unwrap().pid_started, None);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

@@ -1733,9 +1733,10 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
 /// Each pid comes with the OS start token taken when it was found; a pid
 /// whose token no longer matches (reused) or is missing is never signalled
 /// (#556).
-pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) {
+pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) -> Vec<u32> {
     let same = |p: u32, tok: &str| p > 0 && crate::owner::owner_alive(i64::from(p), tok);
     let alive: Vec<&(u32, String)> = pids.iter().filter(|(p, tok)| same(*p, tok)).collect();
+    let signalled: Vec<u32> = alive.iter().map(|(p, _)| *p).collect();
     for (p, _) in &alive {
         unsafe {
             libc::kill(-(*p as i32), libc::SIGTERM);
@@ -1745,7 +1746,7 @@ pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) {
     let start = std::time::Instant::now();
     while start.elapsed() < grace {
         if alive.iter().all(|(p, tok)| !same(*p, tok)) {
-            return;
+            return signalled;
         }
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -1757,6 +1758,7 @@ pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) {
             }
         }
     }
+    signalled
 }
 
 fn truncate(s: &str, n: usize) -> String {
