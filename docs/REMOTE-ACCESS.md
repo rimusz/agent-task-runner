@@ -23,7 +23,7 @@ Every state-changing route uses the same token as `/mcp` (see [MCP over HTTP](#m
 
 In hub mode `/` on the hub is one dashboard for every worker, and a worker (`atr serve --role worker`) serves no page on the tailnet: only its `/status` has to be reachable, which Tailscale Serve can do alone with `tailscale serve --bg --https=443 --set-path /status http://127.0.0.1:7420/status`. A worker's own small page (`/`), and this machine's full page on a hub or on a worker with `[dashboard] worker_page = true` (`/machine`), answer only requests made on the machine itself, never one that came through Serve or from another machine. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
 
-The dashboard is read-only (no forms; the hub page's one button switches light and dark on your device) and has no login: anyone who can reach the listener can view task titles, status and usage. Keep the tailnet to your own devices, or restrict the host with [Tailscale ACLs](https://tailscale.com/kb/1018/acls). Secrets (Telegram and GitHub tokens) are redacted from the dashboard data.
+The dashboard is read-only (no forms that change atr; the hub page's buttons only change the view: theme, pause refresh, work tab, open a card, chart or table) and has no login: anyone who can reach the listener can view task titles, status and usage. Keep the tailnet to your own devices, or restrict the host with [Tailscale ACLs](https://tailscale.com/kb/1018/acls). Secrets (Telegram and GitHub tokens) are redacted from the dashboard data.
 
 ## Recommended: Tailscale Serve
 
