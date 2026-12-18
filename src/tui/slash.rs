@@ -198,6 +198,9 @@ pub(crate) enum Slash {
 }
 
 pub(crate) fn parse_slash(line: &str) -> Option<Slash> {
+    if line.contains('\n') || line.contains('\r') {
+        return None;
+    }
     let raw = line.trim();
     if !raw.starts_with('/') {
         return None;
@@ -269,8 +272,9 @@ pub(crate) fn slash_help() -> &'static str {
 atr tui — interactive session host
 
 Chat
-  Type a message and press Enter. Use Shift+Enter, Alt+Enter, or Ctrl+J
-  to insert a newline; bracketed paste keeps multi-line text in the box.
+  Type a message and press Enter. Use Ctrl+J to insert a newline in any
+  terminal (Shift+Enter / Alt+Enter also work where the terminal reports
+  modifiers); bracketed paste keeps multi-line text in the box.
   Each turn runs the selected provider CLI headless (same engine as
   `atr ask`): stream-json / -p / exec, not that CLI's own full-screen TUI.
 
@@ -756,6 +760,11 @@ mod tests {
             parse_slash("/atr provider grok"),
             Some(Slash::Provider(Some("grok".into())))
         );
+        // Multiline drafts are always chat turns, never host or proxy slashes.
+        assert_eq!(parse_slash("/quit\nno"), None);
+        assert_eq!(parse_slash("/new\nkeep me"), None);
+        assert_eq!(parse_slash("/model\nsonnet"), None);
+        assert!(!quiet_transcript("/model\nsonnet"));
     }
 
     #[test]

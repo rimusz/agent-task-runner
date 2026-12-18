@@ -10,8 +10,8 @@ use super::proxy;
 use super::slash;
 use super::{
     busy_enter_action, collect_result, composer_status_line, enqueue_turn, esc_action,
-    park_busy_line, step_line, truncate_middle_end, turn_is_idle, workspace_chrome_line, BusyEnter,
-    EscAction, PendingTurns, Step, Workspace,
+    normalize_draft, park_busy_line, step_line, truncate_middle_end, turn_is_idle,
+    workspace_chrome_line, BusyEnter, EscAction, PendingTurns, Step, Workspace,
 };
 use crate::app::Shared;
 use crate::config::TuiTheme;
@@ -20,7 +20,8 @@ use crate::tz::DisplayTz;
 use anyhow::{Context, Result};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -35,8 +36,11 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::{Frame, Terminal};
 use std::io::{self, Stdout};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 
 enum LoopEnd {
     Quit {
@@ -57,6 +61,7 @@ const MAX_COMPOSER_TEXT_ROWS: u16 = 8;
 
 #[derive(Debug, Clone, Copy)]
 struct Palette {
+    canvas: Style,
     title: Style,
     composer_well: Style,
     composer_hint: Style,
@@ -80,6 +85,7 @@ impl Palette {
     fn for_theme(theme: TuiTheme) -> Self {
         match theme {
             TuiTheme::Dark => Self {
+                canvas: Style::default(),
                 title: Style::default()
                     .fg(Color::Gray)
                     .add_modifier(Modifier::BOLD),
@@ -107,43 +113,58 @@ impl Palette {
                 divider: Style::default().fg(Color::DarkGray),
                 divider_scrolled: Style::default().fg(Color::Gray),
             },
-            TuiTheme::Light => Self {
-                title: Style::default()
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
-                composer_well: Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Rgb(238, 238, 242)),
-                composer_hint: Style::default().fg(Color::DarkGray),
-                composer_prompt: Style::default()
-                    .fg(Color::Blue)
-                    .add_modifier(Modifier::BOLD),
-                strip_primary: Style::default().fg(Color::Black),
-                strip_secondary: Style::default().fg(Color::DarkGray),
-                overlay_border: Style::default().fg(Color::DarkGray),
-                overlay_highlight: Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Blue)
-                    .add_modifier(Modifier::BOLD),
-                system: Style::default().fg(Color::DarkGray),
-                error: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                user_bar: Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Rgb(232, 234, 240)),
-                user_dim: Style::default().fg(Color::DarkGray),
-                md_h1: Style::default()
-                    .fg(Color::Blue)
-                    .add_modifier(Modifier::BOLD),
-                md_h3: Style::default()
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
-                md_bullet: Style::default().fg(Color::DarkGray),
-                divider: Style::default().fg(Color::DarkGray),
-                divider_scrolled: Style::default()
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
-            },
+            TuiTheme::Light => {
+                // Fill the full canvas with a soft light background so light
+                // theme stays legible even when launched on a dark terminal.
+                let paper = Color::Rgb(248, 248, 250);
+                let muted = Color::Rgb(95, 99, 108);
+                let well_bg = Color::Rgb(235, 237, 242);
+                Self {
+                    canvas: Style::default().fg(Color::Black).bg(paper),
+                    title: Style::default()
+                        .fg(Color::Black)
+                        .bg(paper)
+                        .add_modifier(Modifier::BOLD),
+                    composer_well: Style::default().fg(Color::Black).bg(well_bg),
+                    composer_hint: Style::default().fg(muted).bg(well_bg),
+                    composer_prompt: Style::default()
+                        .fg(Color::Blue)
+                        .bg(well_bg)
+                        .add_modifier(Modifier::BOLD),
+                    strip_primary: Style::default().fg(Color::Black).bg(paper),
+                    strip_secondary: Style::default().fg(muted).bg(paper),
+                    overlay_border: Style::default().fg(muted).bg(paper),
+                    overlay_highlight: Style::default()
+                        .fg(Color::White)
+                        .bg(Color::Blue)
+                        .add_modifier(Modifier::BOLD),
+                    system: Style::default().fg(muted).bg(paper),
+                    error: Style::default()
+                        .fg(Color::Red)
+                        .bg(paper)
+                        .add_modifier(Modifier::BOLD),
+                    user_bar: Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Rgb(228, 232, 240)),
+                    user_dim: Style::default().fg(muted),
+                    md_h1: Style::default()
+                        .fg(Color::Blue)
+                        .bg(paper)
+                        .add_modifier(Modifier::BOLD),
+                    md_h3: Style::default()
+                        .fg(Color::Black)
+                        .bg(paper)
+                        .add_modifier(Modifier::BOLD),
+                    md_bullet: Style::default().fg(muted).bg(paper),
+                    divider: Style::default().fg(muted).bg(paper),
+                    divider_scrolled: Style::default()
+                        .fg(Color::Black)
+                        .bg(paper)
+                        .add_modifier(Modifier::BOLD),
+                }
+            }
             TuiTheme::Plain => Self {
+                canvas: Style::default(),
                 title: Style::default().add_modifier(Modifier::BOLD),
                 composer_well: Style::default(),
                 composer_hint: Style::default().add_modifier(Modifier::DIM),
@@ -168,32 +189,42 @@ impl Palette {
 }
 
 /// Honour `NO_COLOR` (https://no-color.org/: any non-empty value disables
-/// colour), then `ATR_TUI_THEME`, then `[tui] theme` from config.
+/// colour), then `ATR_TUI_THEME`, then `[tui] theme` from config. Returns an
+/// optional warning when `ATR_TUI_THEME` holds an unrecognized value.
 fn resolve_theme(
     configured: TuiTheme,
     no_color: Option<&str>,
     env_theme: Option<&str>,
-) -> TuiTheme {
+) -> (TuiTheme, Option<String>) {
     if no_color.is_some_and(|v| !v.is_empty()) {
-        return TuiTheme::Plain;
+        return (TuiTheme::Plain, None);
     }
     if let Some(raw) = env_theme.filter(|s| !s.trim().is_empty()) {
-        if let Ok(t) = TuiTheme::parse(raw) {
-            return t;
+        match TuiTheme::parse(raw) {
+            Ok(t) => return (t, None),
+            Err(_) => {
+                return (
+                    configured,
+                    Some(format!(
+                        "ignoring invalid ATR_TUI_THEME={raw:?} (expected dark, light, or plain); using {}",
+                        configured.as_str()
+                    )),
+                );
+            }
         }
     }
-    configured
+    (configured, None)
 }
 
-fn current_palette(shared: &Shared) -> Palette {
+fn current_theme_resolution(shared: &Shared) -> (TuiTheme, Option<String>) {
     let configured = shared.config.read().unwrap().tui.theme;
     let no_color = std::env::var("NO_COLOR").ok();
     let env_theme = std::env::var("ATR_TUI_THEME").ok();
-    Palette::for_theme(resolve_theme(
-        configured,
-        no_color.as_deref(),
-        env_theme.as_deref(),
-    ))
+    resolve_theme(configured, no_color.as_deref(), env_theme.as_deref())
+}
+
+fn current_palette(shared: &Shared) -> Palette {
+    Palette::for_theme(current_theme_resolution(shared).0)
 }
 
 struct TerminalGuard;
@@ -262,13 +293,27 @@ fn setup() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     // No mouse capture: the terminal keeps native selection for copy/paste.
     // Scroll is keyboard-only (PgUp/PgDn). Do not EnableMouseCapture.
     execute!(out, EnterAlternateScreen, EnableBracketedPaste).context("enter alt screen")?;
+    // Best-effort Kitty keyboard disambiguation so Shift+Enter / Alt+Enter are
+    // distinguishable where supported; Ctrl+J works in every terminal.
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+        && execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KEYBOARD_ENHANCED.store(true, Ordering::Relaxed);
+    }
     let backend = CrosstermBackend::new(out);
     Terminal::new(backend).context("ratatui terminal")
 }
 
 fn restore() -> Result<()> {
-    let _ = disable_raw_mode();
     let mut out = io::stdout();
+    if KEYBOARD_ENHANCED.swap(false, Ordering::Relaxed) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = disable_raw_mode();
     let _ = execute!(
         out,
         DisableBracketedPaste,
@@ -344,12 +389,21 @@ const MAX_APP_MESSAGES: usize = 2000;
 impl App {
     fn new(shared: &Shared, key: &str) -> Self {
         let welcome = super::banner_text(shared, key).trim_end().to_string();
-        Self {
-            messages: vec![Msg {
+        let mut messages = vec![Msg {
+            role: Role::System,
+            text: welcome,
+            at: Timestamp::now(),
+        }];
+        if let (_, Some(warn)) = current_theme_resolution(shared) {
+            tracing::warn!("{warn}");
+            messages.push(Msg {
                 role: Role::System,
-                text: welcome,
+                text: warn,
                 at: Timestamp::now(),
-            }],
+            });
+        }
+        Self {
+            messages,
             input: String::new(),
             cursor: 0,
             composer_scroll: 0,
@@ -766,7 +820,7 @@ fn exit_note(
             if dropped_pending == 1 { "" } else { "s" }
         ));
     }
-    if reason == ExitReason::CtrlC && had_draft {
+    if had_draft {
         parts.push("discarded unsent draft".to_string());
     }
     match reason {
@@ -815,22 +869,27 @@ fn submit_or_queue(
     let line = app.input.clone();
     set_input(app, "");
     app.slash_menu = None;
-    let trimmed = line.trim();
-    if slash::is_bare_slash(trimmed) || !super::is_turn_text(trimmed) {
+    let Some(body) = normalize_draft(&line) else {
+        return Ok(None);
+    };
+    if !body.contains('\n') && slash::is_bare_slash(body) {
         return Ok(None);
     }
-    app.history.push(trimmed);
+    if !super::is_turn_text(body) && slash::parse_slash(body).is_none() {
+        return Ok(None);
+    }
+    app.history.push(body);
     if app.busy {
-        match busy_enter_action(trimmed) {
-            BusyEnter::Host => return submit_line(app, shared, key, ws, pin, trimmed),
+        match busy_enter_action(body) {
+            BusyEnter::Host => return submit_line(app, shared, key, ws, pin, body),
             BusyEnter::Queue => {
-                park_busy_line(&mut app.pending, trimmed);
+                park_busy_line(&mut app.pending, body);
                 return Ok(None);
             }
             BusyEnter::Ignore => return Ok(None),
         }
     }
-    submit_line(app, shared, key, ws, pin, trimmed)
+    submit_line(app, shared, key, ws, pin, body)
 }
 
 fn set_input(app: &mut App, s: &str) {
@@ -1448,36 +1507,15 @@ fn layout_composer(
             }
             let line_end = line_start + seg.len();
             if cursor == line_end {
-                if col == text_width {
-                    let first = rows.is_empty();
-                    rows.push(ComposerRow {
-                        text: cur,
-                        first_visual: first,
-                    });
-                    cursor_row = rows.len();
-                    cursor_col = 0;
-                    cursor_found = true;
-                    rows.push(ComposerRow {
-                        text: String::new(),
-                        first_visual: false,
-                    });
-                } else {
-                    cursor_row = rows.len();
-                    cursor_col = col.min(u16::MAX as usize) as u16;
-                    cursor_found = true;
-                    let first = rows.is_empty();
-                    rows.push(ComposerRow {
-                        text: cur,
-                        first_visual: first,
-                    });
-                }
-            } else {
-                let first = rows.is_empty();
-                rows.push(ComposerRow {
-                    text: cur,
-                    first_visual: first,
-                });
+                cursor_row = rows.len();
+                cursor_col = col.min(text_width.saturating_sub(1)).min(u16::MAX as usize) as u16;
+                cursor_found = true;
             }
+            let first = rows.is_empty();
+            rows.push(ComposerRow {
+                text: cur,
+                first_visual: first,
+            });
         }
         line_start = line_start.saturating_add(seg.len()).saturating_add(1);
     }
@@ -1517,6 +1555,9 @@ fn layout_composer(
 fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &ChromeSnapshot) {
     let area = f.area();
     let pal = current_palette(shared);
+    if pal.canvas != Style::default() {
+        f.render_widget(Block::default().style(pal.canvas), area);
+    }
     let max_text_rows = composer_max_text_rows(area.height);
     let composer = layout_composer(
         &app.input,
@@ -1549,13 +1590,17 @@ fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &Chrom
     let scroll = scroll_pair_for_len(app, height, body.len());
     // Lines are already wrapped to `width`; wrap stays on as a safety net.
     let para = Paragraph::new(body)
+        .style(pal.canvas)
         .wrap(Wrap { trim: false })
         .scroll(scroll);
     f.render_widget(para, chunks[1]);
 
-    f.render_widget(Paragraph::new(divider_line(app, width, &pal)), chunks[2]);
+    f.render_widget(
+        Paragraph::new(divider_line(app, width, &pal)).style(pal.canvas),
+        chunks[2],
+    );
 
-    let hint = composer_hint(app, &composer);
+    let hint = composer_hint_line(app, &composer, chunks[3].width);
     let mut input_lines = Vec::with_capacity(1 + composer.visible_rows as usize);
     input_lines.push(Line::from(Span::styled(hint, pal.composer_hint)));
     let end_row = (composer.view_top + composer.visible_rows as usize).min(composer.rows.len());
@@ -1574,7 +1619,7 @@ fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &Chrom
         Line::from(Span::styled(chrome.status.clone(), pal.strip_primary)),
         Line::from(Span::styled(workspace, pal.strip_secondary)),
     ];
-    f.render_widget(Paragraph::new(strip), chunks[4]);
+    f.render_widget(Paragraph::new(strip).style(pal.canvas), chunks[4]);
 
     if let Some(menu) = &app.slash_menu {
         draw_slash_menu(f, chunks[1], chunks[3], menu, &pal);
@@ -1591,10 +1636,12 @@ fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &Chrom
             .collect();
         let title = slash::picker_filter_title(&picker.title, &picker.filter);
         let list = List::new(items)
+            .style(pal.canvas)
             .block(
                 Block::default()
                     .title(title)
                     .borders(Borders::ALL)
+                    .style(pal.canvas)
                     .border_style(pal.overlay_border),
             )
             .highlight_style(pal.overlay_highlight);
@@ -1606,6 +1653,24 @@ fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &Chrom
     let cur_y = (chunks[3].y + 1 + (composer.cursor_row - composer.view_top) as u16)
         .min(chunks[3].bottom().saturating_sub(1));
     f.set_cursor_position((cur_x, cur_y));
+}
+
+fn truncate_end(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    if max == 1 {
+        return "…".into();
+    }
+    format!("{}…", s.chars().take(max - 1).collect::<String>())
+}
+
+fn composer_hint_line(app: &App, composer: &ComposerLayout, width: u16) -> String {
+    truncate_end(&composer_hint(app, composer), width as usize)
 }
 
 fn composer_hint(app: &App, composer: &ComposerLayout) -> String {
@@ -1633,7 +1698,7 @@ fn composer_hint(app: &App, composer: &ComposerLayout) -> String {
     if !app.follow {
         return format!("{pos}↑ scrolled  PgUp/PgDn  PgDn latest  / commands");
     }
-    format!("{pos}↵ send  Shift+↵/^J newline  ↑↓ history  / commands  ^C quit")
+    format!("{pos}↵ send  ^J/Shift+↵ newline  ↑↓ history  / commands  ^C quit")
 }
 
 fn draw_slash_menu(f: &mut Frame, body: Rect, input: Rect, menu: &SlashMenu, pal: &Palette) {
@@ -1657,10 +1722,12 @@ fn draw_slash_menu(f: &mut Frame, body: Rect, input: Rect, menu: &SlashMenu, pal
         .map(|r| ListItem::new(format!("  {:<10}  {}", r.name, r.hint)))
         .collect();
     let list = List::new(items)
+        .style(pal.canvas)
         .block(
             Block::default()
                 .title(" commands ")
                 .borders(Borders::ALL)
+                .style(pal.canvas)
                 .border_style(pal.overlay_border),
         )
         .highlight_style(pal.overlay_highlight);
@@ -2086,11 +2153,27 @@ mod tests {
         assert!(three.rows[0].first_visual);
         assert!(!three.rows[1].first_visual);
 
+        // Exact-width line followed by another line must not insert an extra empty row.
+        let exact = layout_composer("abcdefghij\nnext", 10, 12, MAX_COMPOSER_TEXT_ROWS, 0);
+        assert_eq!(exact.rows.len(), 2);
+        assert_eq!(exact.rows[0].text, "abcdefghij");
+        assert_eq!(exact.rows[1].text, "next");
+        assert_eq!(exact.cursor_row, 0);
+        assert_eq!(exact.cursor_col, 9);
+
         // Long wrapped single line grows too (width 12 -> text width 10).
         let wrapped = layout_composer("abcdefghijk", 11, 12, MAX_COMPOSER_TEXT_ROWS, 0);
         assert_eq!(wrapped.rows.len(), 2);
         assert_eq!(wrapped.visible_rows, 2);
         assert_eq!((wrapped.cursor_row, wrapped.cursor_col), (1, 1));
+
+        // Hint leads with ^J and truncates cleanly to narrow terminal widths.
+        let app = test_app();
+        let full_hint = composer_hint(&app, &empty);
+        assert!(full_hint.contains("^J/Shift+↵ newline"), "{full_hint}");
+        let narrow = composer_hint_line(&app, &empty, 20);
+        assert!(narrow.chars().count() <= 20, "{narrow:?}");
+        assert!(narrow.ends_with('…'), "{narrow:?}");
 
         // 12 lines cap at MAX_COMPOSER_TEXT_ROWS and scroll to keep cursor visible.
         let tall_text = (1..=12)
@@ -2137,6 +2220,18 @@ mod tests {
             exit_note(ExitReason::QuitCmd, "cli-default", false, None, 0, false),
             None
         );
+        let quit_draft =
+            exit_note(ExitReason::QuitCmd, "cli-default", false, None, 0, true).unwrap();
+        assert!(
+            quit_draft.contains("discarded unsent draft"),
+            "{quit_draft}"
+        );
+        let ctrld_draft =
+            exit_note(ExitReason::CtrlD, "cli-default", false, None, 0, true).unwrap();
+        assert!(
+            ctrld_draft.contains("discarded unsent draft"),
+            "{ctrld_draft}"
+        );
         let quit_busy =
             exit_note(ExitReason::QuitCmd, "cli-default", true, None, 0, false).unwrap();
         assert!(
@@ -2150,30 +2245,41 @@ mod tests {
         // Non-empty NO_COLOR forces plain regardless of config or ATR_TUI_THEME.
         assert_eq!(
             resolve_theme(TuiTheme::Dark, Some("1"), Some("light")),
-            TuiTheme::Plain
+            (TuiTheme::Plain, None)
         );
         assert_eq!(
             resolve_theme(TuiTheme::Light, Some("true"), None),
-            TuiTheme::Plain
+            (TuiTheme::Plain, None)
         );
         // Empty NO_COLOR does not disable color (per no-color.org).
         assert_eq!(
             resolve_theme(TuiTheme::Light, Some(""), None),
-            TuiTheme::Light
+            (TuiTheme::Light, None)
         );
         // ATR_TUI_THEME overrides config when NO_COLOR is unset.
         assert_eq!(
             resolve_theme(TuiTheme::Dark, None, Some("light")),
-            TuiTheme::Light
+            (TuiTheme::Light, None)
         );
-        assert_eq!(
-            resolve_theme(TuiTheme::Light, None, Some("invalid")),
-            TuiTheme::Light
+        let (fallback, warn) = resolve_theme(TuiTheme::Light, None, Some("invalid"));
+        assert_eq!(fallback, TuiTheme::Light);
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("ATR_TUI_THEME") && w.contains("invalid")),
+            "{warn:?}"
         );
+
+        // Light theme fills a light canvas background so black text stays legible
+        // even on a dark terminal.
+        let light = Palette::for_theme(TuiTheme::Light);
+        assert!(light.canvas.bg.is_some(), "light canvas must set bg");
+        assert!(light.title.bg.is_some(), "light title must set bg");
+        assert!(light.strip_primary.bg.is_some(), "light strip must set bg");
 
         // Plain palette must emit zero fg/bg colors anywhere.
         let p = Palette::for_theme(TuiTheme::Plain);
         for st in [
+            p.canvas,
             p.title,
             p.composer_well,
             p.composer_hint,
@@ -2197,5 +2303,93 @@ mod tests {
                 "Plain style leaked color: {st:?}"
             );
         }
+    }
+
+    #[test]
+    fn multiline_submit_skips_slash_parser_and_preserves_indentation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = crate::config::parse_config_toml(&format!(
+            r#"
+state_db = "{db}"
+worktree_root = "{wt}"
+[github]
+enabled = false
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+"#,
+            db = dir.path().join("state.db").display(),
+            wt = dir.path().join("work").display(),
+        ))
+        .unwrap();
+        let shared = Shared::from_config(dir.path().join("config.toml"), cfg).unwrap();
+        let mut ws = Workspace {
+            kind: crate::task::WorkspaceKind::None,
+            repo: None,
+        };
+
+        // 1. "hello\n  world" -> one Turn preserving both lines and indentation.
+        assert_eq!(
+            step_line(&shared, "cli-default", &mut ws, None, "hello\n  world").unwrap(),
+            Step::Turn("hello\n  world".into())
+        );
+
+        // 2. Leading/trailing newlines stripped, leading spaces and tabs kept.
+        let pasted = "\n  indented first\n\tsecond line\n";
+        assert_eq!(
+            step_line(&shared, "cli-default", &mut ws, None, pasted).unwrap(),
+            Step::Turn("  indented first\n\tsecond line".into())
+        );
+
+        // 3. Multiline drafts starting with host slashes are chat turns, not host commands.
+        assert_eq!(
+            step_line(&shared, "cli-default", &mut ws, None, "/new\nkeep me").unwrap(),
+            Step::Turn("/new\nkeep me".into())
+        );
+        assert_eq!(
+            step_line(&shared, "cli-default", &mut ws, None, "/quit\nno").unwrap(),
+            Step::Turn("/quit\nno".into())
+        );
+        assert_eq!(
+            step_line(&shared, "cli-default", &mut ws, None, "/model\nsonnet").unwrap(),
+            Step::Turn("/model\nsonnet".into())
+        );
+
+        // 4. Whitespace-only multiline buffer is ignored.
+        assert_eq!(
+            step_line(&shared, "cli-default", &mut ws, None, "  \n\t\n  ").unwrap(),
+            Step::Note(String::new())
+        );
+
+        // 5. submit_or_queue stores and queues exact indentation without slash dispatch.
+        let mut app = test_app();
+        app.busy = true;
+        set_input(&mut app, "\n  indented\n\tkeep tabs\n");
+        let end = submit_or_queue(&mut app, &shared, "cli-default", &mut ws, None).unwrap();
+        assert!(end.is_none());
+        assert_eq!(
+            app.history.up("").as_deref(),
+            Some("  indented\n\tkeep tabs")
+        );
+        assert_eq!(
+            app.pending.pop().as_deref(),
+            Some("  indented\n\tkeep tabs")
+        );
+
+        // Busy submit_or_queue with "/quit\nno" parks it as chat instead of quitting.
+        set_input(&mut app, "/quit\nno");
+        let end = submit_or_queue(&mut app, &shared, "cli-default", &mut ws, None).unwrap();
+        assert!(end.is_none(), "/quit\\nno must not quit");
+        assert_eq!(app.pending.pop().as_deref(), Some("/quit\nno"));
+
+        // Idle submit_or_queue with "/quit\nno" enqueues a chat turn rather than quitting.
+        app.busy = false;
+        set_input(&mut app, "/quit\nno");
+        let end = submit_or_queue(&mut app, &shared, "cli-default", &mut ws, None).unwrap();
+        assert!(end.is_none(), "idle /quit\\nno must not quit");
+        assert!(app.busy, "idle /quit\\nno must enqueue a turn");
+        let msgs = shared.db.pending_messages("cli-default").unwrap();
+        assert_eq!(msgs.last().map(|m| m.body.as_str()), Some("/quit\nno"));
     }
 }
