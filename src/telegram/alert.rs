@@ -29,6 +29,7 @@ pub struct AlertContext {
     pub hold_reason: String,
     pub is_git_repo: bool,
     pub has_git_diff: bool,
+    pub has_worktree: bool,
     pub host: String,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -240,6 +241,10 @@ pub fn build_task_alert(
         hold_reason: task.hold_reason.clone(),
         is_git_repo: task.workspace_kind == "git",
         has_git_diff: crate::output::has_stored_diff(&task.result_diff),
+        has_worktree: task
+            .worktree
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty()),
         host: short_hostname(),
         provider,
         model,
@@ -600,7 +605,7 @@ fn render_next(ctx: &AlertContext, tests_mod: bool, cap_exhausted: bool) -> Stri
     }
     match ctx.event {
         Event::NeedsAttention => {
-            if ctx.is_git_repo && ctx.has_git_diff {
+            if ctx.is_git_repo && (ctx.has_git_diff || ctx.has_worktree) {
                 format!("/task {key} · /diff {key} · /retry {key} · /cancel {key}")
             } else {
                 format!("/task {key} · /retry {key} · /cancel {key}")
@@ -656,6 +661,7 @@ mod tests {
             hold_reason: String::new(),
             is_git_repo: true,
             has_git_diff: true,
+            has_worktree: true,
             host: "m1".into(),
             provider: Some("claude".into()),
             model: Some("opus".into()),

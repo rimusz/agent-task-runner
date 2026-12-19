@@ -3255,6 +3255,20 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
         "must not offer /pr when result_diff is the unavailable sentinel: {}",
         card2.text
     );
+    // A NeedsAttention card still offers `/diff` for a git task with a worktree,
+    // even when capture stored no diff, because `/diff` reads the worktree live.
+    let attn_card = alert::build_task_alert(
+        &shared,
+        &cfg,
+        crate::notify::Event::NeedsAttention,
+        "needs_attention df-retry (delivery failed: git diff unavailable)",
+        &task,
+    );
+    assert!(
+        attn_card.text.contains("/diff df-retry"),
+        "NeedsAttention card must offer /diff when worktree exists: {}",
+        attn_card.text
+    );
 
     // While still unreadable, `/diff` reports unavailable cleanly.
     match task_card::diff_reply(&shared, 42, "df-retry") {

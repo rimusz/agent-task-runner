@@ -4947,14 +4947,23 @@ cli = "{cli}"
     assert!(!statuses.iter().any(|s| s == "waiting"), "{statuses:?}");
     assert_eq!(statuses.last().map(String::as_str), Some("needs_attention"));
 
-    // Only NeedsAttention alert was recorded; no Finished notify fired.
+    // Only NeedsAttention alert was recorded; no Finished notify fired, and
+    // the card still offers `/diff` because `/diff` reads the worktree live.
     let held = shared.db.meta_with_prefix("hub_alert:").unwrap();
-    let events: Vec<String> = held
+    let alerts: Vec<serde_json::Value> = held
         .iter()
         .filter_map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).ok())
-        .filter_map(|v| v["alert"]["event"].as_str().map(str::to_string))
         .collect();
-    assert_eq!(events, vec!["needs_attention".to_string()]);
+    let events: Vec<&str> = alerts
+        .iter()
+        .filter_map(|v| v["alert"]["event"].as_str())
+        .collect();
+    assert_eq!(events, vec!["needs_attention"]);
+    let card_text = alerts[0]["alert"]["text"].as_str().unwrap_or("");
+    assert!(
+        card_text.contains("/diff patch-timeout"),
+        "NeedsAttention card should still offer /diff after failed patch capture: {card_text}"
+    );
 }
 
 #[test]

@@ -858,11 +858,15 @@ pub struct Undelivered {
     /// A git call did not answer within [`INSPECT_GIT_TIMEOUT`], so the
     /// counts are a floor and the tree is kept as if it held work (#479).
     pub timed_out: bool,
+    /// A git inspection command failed (non-zero exit or unparseable output),
+    /// so the unpushed count is unknown and the tree is kept (#609).
+    pub inspect_failed: bool,
 }
 
 impl Undelivered {
     /// `27 uncommitted files`, `1 unpushed commit`, or both; `git did not
-    /// answer` is added when an inspection timed out.
+    /// answer in time` is added on timeout and `git inspection failed` when a
+    /// git inspection command failed or printed unparseable output.
     pub fn describe(&self) -> String {
         let plural =
             |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -879,6 +883,9 @@ impl Undelivered {
         }
         if self.timed_out {
             parts.push("git did not answer in time".to_string());
+        }
+        if self.inspect_failed {
+            parts.push("git inspection failed".to_string());
         }
         parts.join(", ")
     }
@@ -930,8 +937,9 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
 }
 
 /// [`undelivered_ignoring`] with each git call bounded by `timeout`. A
-/// status or unpushed count that fails or does not answer in time keeps the
-/// tree (`timed_out`), since the tree is unknown.
+/// status or unpushed count that does not answer in time keeps the tree
+/// (`timed_out`); a failed or unparseable `rev-list` keeps it too
+/// (`inspect_failed`), since the unpushed count is unknown.
 fn undelivered_within(
     wt: &Path,
     key: &str,
@@ -967,20 +975,22 @@ fn undelivered_within(
     let changed = changed_paths(&status, ignore).len();
     let args = unpushed_args(key, own.as_deref());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (unpushed, timed_out) = match inspect_git(wt, &args, timeout) {
+    let (unpushed, timed_out, inspect_failed) = match inspect_git(wt, &args, timeout) {
         Ok(Some(o)) => match o.trim().parse::<u64>() {
-            Ok(n) => (n, false),
-            Err(_) => (0, true),
+            Ok(n) => (n, false, false),
+            Err(_) => (0, false, true),
         },
-        // A rev-list that fails (corrupt refs, unreadable objects, non-numeric
-        // output) says nothing about unpushed commits: keep the tree as unknown,
-        // like a timeout or a failed status (#609).
-        Ok(None) | Err(InspectTimedOut) => (0, true),
+        // A rev-list that fails (corrupt refs, unborn HEAD, unreadable objects)
+        // says nothing about unpushed commits: keep the tree as unknown without
+        // mis-labelling it as a timeout (#609).
+        Ok(None) => (0, false, true),
+        Err(InspectTimedOut) => (0, true, false),
     };
-    (changed > 0 || unpushed > 0 || timed_out).then_some(Undelivered {
+    (changed > 0 || unpushed > 0 || timed_out || inspect_failed).then_some(Undelivered {
         changed,
         unpushed,
         timed_out,
+        inspect_failed,
     })
 }
 
@@ -1080,7 +1090,7 @@ impl TreeFacts {
         let mut text = Undelivered {
             changed: self.changed,
             unpushed: self.unpushed,
-            timed_out: false,
+            ..Undelivered::default()
         }
         .describe();
         if self.unpushed == 0 && self.unreachable > 0 {
@@ -2197,7 +2207,7 @@ mod tests {
             Some(Undelivered {
                 changed: 0,
                 unpushed: 1,
-                timed_out: false
+                ..Undelivered::default()
             })
         );
         assert_eq!(tree_facts(&wt, "k").unwrap().unpushed, 1);
@@ -2298,7 +2308,8 @@ mod tests {
             Some(Undelivered {
                 changed: 0,
                 unpushed: 0,
-                timed_out: true
+                timed_out: true,
+                inspect_failed: false,
             }),
             "a status that did not answer keeps the tree"
         );
@@ -2314,7 +2325,7 @@ mod tests {
             Some(Undelivered {
                 changed: 1,
                 unpushed: 0,
-                timed_out: false
+                ..Undelivered::default()
             })
         );
     }
@@ -2349,13 +2360,26 @@ mod tests {
             ),
             Ok(Some(String::new()))
         );
+        let got = undelivered_within(&wt, "k", &[], INSPECT_GIT_TIMEOUT).unwrap();
         assert_eq!(
-            undelivered_within(&wt, "k", &[], INSPECT_GIT_TIMEOUT),
-            Some(Undelivered {
+            got,
+            Undelivered {
                 changed: 0,
                 unpushed: 0,
-                timed_out: true,
-            })
+                timed_out: false,
+                inspect_failed: true,
+            }
+        );
+        assert_eq!(got.describe(), "git inspection failed");
+        assert!(!got.describe().contains("in time"));
+        let with_edits = Undelivered {
+            changed: 2,
+            inspect_failed: true,
+            ..Undelivered::default()
+        };
+        assert_eq!(
+            with_edits.describe(),
+            "2 uncommitted files, git inspection failed"
         );
     }
 
@@ -2380,6 +2404,7 @@ mod tests {
             changed: 2,
             unpushed: 0,
             timed_out: true,
+            inspect_failed: false,
         };
         assert_eq!(
             some.describe(),
@@ -2401,7 +2426,7 @@ mod tests {
             Some(Undelivered {
                 changed: 1,
                 unpushed: 0,
-                timed_out: false
+                ..Undelivered::default()
             }),
             "with the rule off the same file holds the slot"
         );
@@ -2559,7 +2584,7 @@ mod tests {
             Undelivered {
                 changed,
                 unpushed,
-                timed_out: false,
+                ..Undelivered::default()
             }
             .describe()
         };

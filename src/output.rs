@@ -973,7 +973,7 @@ pub fn delivery_gap(cfg: &crate::config::Config, task: &Task) -> Option<String> 
         crate::worktree::Undelivered {
             changed,
             unpushed,
-            timed_out: false,
+            ..crate::worktree::Undelivered::default()
         }
         .describe()
     };
