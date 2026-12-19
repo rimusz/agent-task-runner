@@ -1031,10 +1031,8 @@ pub(crate) async fn run_cli_with_options(
                     desc_scan = Some(tokio::task::spawn_blocking(move || {
                         descendant_pids(pid)
                             .into_iter()
-                            .map(|p| {
-                                let tok = crate::owner::process_start_token(i64::from(p))
-                                    .unwrap_or_default();
-                                (p, tok)
+                            .filter_map(|p| {
+                                crate::owner::process_start_token(i64::from(p)).map(|tok| (p, tok))
                             })
                             .collect()
                     }));
@@ -1703,8 +1701,12 @@ fn note_descendants(root: u32, into: &mut HashMap<u32, String>) {
         return;
     }
     for p in descendant_pids(root) {
-        into.entry(p)
-            .or_insert_with(|| crate::owner::process_start_token(i64::from(p)).unwrap_or_default());
+        if into.contains_key(&p) {
+            continue;
+        }
+        if let Some(tok) = crate::owner::process_start_token(i64::from(p)) {
+            into.insert(p, tok);
+        }
     }
 }
 
@@ -1730,18 +1732,10 @@ fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
 
 async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace: Duration) {
     let snapshot: Vec<(u32, String)> = pids.iter().map(|(&p, t)| (p, t.clone())).collect();
-    let alive: Vec<u32> = tokio::task::spawn_blocking(move || {
+    let alive: Vec<(u32, String)> = tokio::task::spawn_blocking(move || {
         snapshot
             .into_iter()
-            .filter_map(|(p, token)| {
-                if p == 0 || !crate::db::pid_alive(i64::from(p)) {
-                    return None;
-                }
-                if !token.is_empty() && !crate::owner::owner_alive(i64::from(p), &token) {
-                    return None;
-                }
-                Some(p)
-            })
+            .filter(|(p, token)| *p > 0 && crate::owner::owner_alive(i64::from(*p), token))
             .collect()
     })
     .await
@@ -1754,13 +1748,13 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         n = alive.len(),
         "reaping leftover descendant processes"
     );
-    for &p in &alive {
-        if p == 0 || !crate::db::pid_alive(i64::from(p)) {
+    for (p, token) in &alive {
+        if *p == 0 || !crate::owner::owner_alive(i64::from(*p), token) {
             continue;
         }
         unsafe {
-            libc::kill(-(p as i32), libc::SIGTERM);
-            libc::kill(p as i32, libc::SIGTERM);
+            libc::kill(-(*p as i32), libc::SIGTERM);
+            libc::kill(*p as i32, libc::SIGTERM);
         }
     }
     let start = Instant::now();
@@ -1769,7 +1763,7 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         let all_dead = tokio::task::spawn_blocking(move || {
             check
                 .iter()
-                .all(|p| *p == 0 || !crate::db::pid_alive(i64::from(*p)))
+                .all(|(p, tok)| *p == 0 || !crate::owner::owner_alive(i64::from(*p), tok))
         })
         .await
         .unwrap_or(true);
@@ -1778,45 +1772,46 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         }
         sleep(Duration::from_millis(40)).await;
     }
-    for &p in &alive {
-        if p > 0 && crate::db::pid_alive(i64::from(p)) {
+    for (p, token) in &alive {
+        if *p > 0 && crate::owner::owner_alive(i64::from(*p), token) {
             unsafe {
-                libc::kill(-(p as i32), libc::SIGKILL);
-                libc::kill(p as i32, libc::SIGKILL);
+                libc::kill(-(*p as i32), libc::SIGKILL);
+                libc::kill(*p as i32, libc::SIGKILL);
             }
         }
     }
 }
 
 /// TERM then KILL leftover pids (and their groups) after the CLI has exited.
-pub fn reap_leftovers_now(pids: &[u32], grace: Duration) {
-    for &p in pids {
-        if p == 0 || !crate::db::pid_alive(i64::from(p)) {
-            continue;
-        }
+/// Each pid comes with the OS start token taken when it was found; a pid
+/// whose token no longer matches (reused) or is missing is never signalled
+/// (#556).
+pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) -> Vec<u32> {
+    let same = |p: u32, tok: &str| p > 0 && crate::owner::owner_alive(i64::from(p), tok);
+    let alive: Vec<&(u32, String)> = pids.iter().filter(|(p, tok)| same(*p, tok)).collect();
+    let signalled: Vec<u32> = alive.iter().map(|(p, _)| *p).collect();
+    for (p, _) in &alive {
         unsafe {
-            libc::kill(-(p as i32), libc::SIGTERM);
-            libc::kill(p as i32, libc::SIGTERM);
+            libc::kill(-(*p as i32), libc::SIGTERM);
+            libc::kill(*p as i32, libc::SIGTERM);
         }
     }
     let start = std::time::Instant::now();
     while start.elapsed() < grace {
-        if pids
-            .iter()
-            .all(|p| *p == 0 || !crate::db::pid_alive(i64::from(*p)))
-        {
-            return;
+        if alive.iter().all(|(p, tok)| !same(*p, tok)) {
+            return signalled;
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    for &p in pids {
-        if p > 0 && crate::db::pid_alive(i64::from(p)) {
+    for (p, tok) in &alive {
+        if same(*p, tok) {
             unsafe {
-                libc::kill(-(p as i32), libc::SIGKILL);
-                libc::kill(p as i32, libc::SIGKILL);
+                libc::kill(-(*p as i32), libc::SIGKILL);
+                libc::kill(*p as i32, libc::SIGKILL);
             }
         }
     }
+    signalled
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -1961,12 +1956,53 @@ os._exit(0)
             crate::db::pid_alive(i64::from(orphan)),
             "setsid child must survive a normal parent exit"
         );
-        reap_leftovers_now(&[orphan], Duration::from_millis(200));
+        let token = crate::owner::process_start_token(i64::from(orphan)).expect("orphan token");
+        reap_leftovers_now(&[(orphan, token)], Duration::from_millis(200));
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             !crate::db::pid_alive(i64::from(orphan)),
             "leftover {orphan} must be reaped after a normal run exit"
         );
+    }
+
+    /// A leftover pid whose start token no longer matches (the PID was
+    /// reused) or was never captured is not signalled (#556).
+    #[test]
+    fn reap_leftovers_now_skips_mismatched_or_missing_token() {
+        use std::os::unix::process::CommandExt;
+        let mut child = StdCommand::new("sleep")
+            .arg("60")
+            .stdin(StdStdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        reap_leftovers_now(
+            &[(pid, "stale-start-token".into()), (pid, String::new())],
+            Duration::from_millis(100),
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let survived = child.try_wait().unwrap().is_none();
+        let token = crate::owner::process_start_token(i64::from(pid)).expect("live token");
+        reap_leftovers_now(&[(pid, token)], Duration::from_millis(500));
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let mut killed = false;
+        while std::time::Instant::now() < end {
+            if child.try_wait().unwrap().is_some() {
+                killed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !killed {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(
+            survived,
+            "mismatched or missing token must not be signalled"
+        );
+        assert!(killed, "matching token must be reaped");
     }
 
     #[test]

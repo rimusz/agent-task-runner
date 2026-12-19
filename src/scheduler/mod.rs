@@ -48,6 +48,8 @@ pub use pick::{
     listed_provider_now, pick_provider, provider_has, provider_skip_reason, slot_wait_reason,
     strict_wait_reason,
 };
+#[cfg(test)]
+pub(crate) use reconcile::backfill_inflight_pid_tokens;
 pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{
     reap_orphans_at_start, reclaim_dead_open_run, reconcile, reconcile_loop,

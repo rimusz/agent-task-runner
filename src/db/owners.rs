@@ -109,7 +109,7 @@ impl Db {
 
 pub(super) fn task_open_run_live(conn: &Connection, task_key: &str) -> Result<bool> {
     let mut stmt = conn.prepare(
-        "SELECT owner_pid, owner_started, pid FROM runs WHERE task_key = ?1 AND ended IS NULL",
+        "SELECT owner_pid, owner_started, pid, pid_started FROM runs WHERE task_key = ?1 AND ended IS NULL",
     )?;
     let rows = stmt
         .query_map(params![task_key], |r| {
@@ -117,18 +117,19 @@ pub(super) fn task_open_run_live(conn: &Connection, task_key: &str) -> Result<bo
                 r.get::<_, Option<i64>>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
-    for (owner_pid, owner_started, pid) in rows {
+    for (owner_pid, owner_started, pid, pid_started) in rows {
         if crate::owner::owner_alive(
             owner_pid.unwrap_or(0),
             owner_started.as_deref().unwrap_or(""),
         ) {
             return Ok(true);
         }
-        if pid_alive(pid.unwrap_or(0)) {
+        if super::run_pid_state(pid, pid_started.as_deref()).occupies() {
             return Ok(true);
         }
     }
