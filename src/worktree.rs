@@ -1546,13 +1546,10 @@ pub fn acquire_pool_worktree_on(
     Ok(dest)
 }
 
-/// Every worktree of `repo` that has the local branch `branch` checked out.
-pub fn trees_on_branch(repo: &Path, branch: &str) -> Vec<PathBuf> {
-    trees_on_branch_checked(repo, branch).unwrap_or_default()
-}
-
-/// [`trees_on_branch`], with an error when git did not answer (a timeout):
-/// "no tree is on the branch" must not be a guess (#556).
+/// Every worktree of `repo` that has the local branch `branch` checked out,
+/// with an error when git did not answer (a timeout, a
+/// spawn failure or a non-zero exit): "no tree is on the branch" must not be
+/// a guess (#556).
 pub fn trees_on_branch_checked(repo: &Path, branch: &str) -> Result<Vec<PathBuf>> {
     let out = capture_git()
         .args([
@@ -1564,6 +1561,12 @@ pub fn trees_on_branch_checked(repo: &Path, branch: &str) -> Result<Vec<PathBuf>
         ])
         .git_output()
         .context("git worktree list")?;
+    if !out.status.success() {
+        bail!(
+            "git worktree list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
     Ok(trees_on_branch_in(
         &String::from_utf8_lossy(&out.stdout),
         branch,
@@ -1588,7 +1591,11 @@ fn trees_on_branch_in(porcelain: &str, branch: &str) -> Vec<PathBuf> {
 
 /// `git checkout -B <branch>` fails if another worktree already has it.
 fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
-    for path in trees_on_branch(repo, branch) {
+    // Unknown holders: skip the detach rather than take it for "none".
+    let Ok(holders) = trees_on_branch_checked(repo, branch) else {
+        return;
+    };
+    for path in holders {
         if crate::config::paths_eq(&path, keep) {
             continue;
         }
@@ -2602,6 +2609,14 @@ mod tests {
         assert!(refs.stdout.is_empty(), "nothing was saved");
         // A count that did come back saves the commit.
         assert!(save_slot_work_with(&wt, &|| Ok(1)).unwrap().is_some());
+    }
+
+    #[test]
+    fn trees_on_branch_checked_errors_when_git_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not a repository: `git worktree list` exits non-zero.
+        let err = trees_on_branch_checked(dir.path(), "main").unwrap_err();
+        assert!(format!("{err:#}").contains("worktree list"), "{err:#}");
     }
 
     #[test]

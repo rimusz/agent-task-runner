@@ -849,50 +849,52 @@ async fn create_task(
     let idempotency_key =
         crate::intake::pick_idempotency_key(header_key, payload.idempotency_key.as_deref());
     let source = payload.source.clone();
-    match crate::intake::create(
-        &shared,
-        crate::intake::CreateIn {
-            body,
-            title: payload.title,
-            key: payload.key,
-            repo: payload.repo,
-            dir: payload.dir,
-            workspace: payload.workspace,
-            output: payload.output,
-            webhook: payload.webhook,
-            patch: payload.patch,
-            triage: payload.triage,
-            provider: payload.provider,
-            model: payload.model,
-            needs: payload.needs,
-            after: payload.after,
-            source: source.clone().unwrap_or_else(|| "http".into()),
-            source_kind: source
-                .as_deref()
-                .and_then(|s| crate::task::SourceKind::parse(s).ok())
-                .unwrap_or(crate::task::SourceKind::Http)
-                .as_str()
-                .into(),
-            issue: payload.issue,
-            shadow: payload.shadow,
-            tests_ok: payload.tests_ok,
-            check_only: payload.check_only,
-            labels: payload.labels,
-            run_timeout: payload.run_timeout.unwrap_or_default(),
-            stall_resumes: payload.stall_resumes,
-            overflow_on_cap: payload.overflow_on_cap,
-            loop_flows: payload.loop_flows,
-            pr: payload.pr,
-            liveness_paths: payload.liveness_paths,
-            branch: payload.branch,
-            branch_verbatim: false,
-            base: payload.base,
-            expected_head: None,
-            files,
-            idempotency_key,
-            repo_named_prefix: false,
-        },
-    ) {
+    match crate::util::blocking_here(|| {
+        crate::intake::create(
+            &shared,
+            crate::intake::CreateIn {
+                body,
+                title: payload.title,
+                key: payload.key,
+                repo: payload.repo,
+                dir: payload.dir,
+                workspace: payload.workspace,
+                output: payload.output,
+                webhook: payload.webhook,
+                patch: payload.patch,
+                triage: payload.triage,
+                provider: payload.provider,
+                model: payload.model,
+                needs: payload.needs,
+                after: payload.after,
+                source: source.clone().unwrap_or_else(|| "http".into()),
+                source_kind: source
+                    .as_deref()
+                    .and_then(|s| crate::task::SourceKind::parse(s).ok())
+                    .unwrap_or(crate::task::SourceKind::Http)
+                    .as_str()
+                    .into(),
+                issue: payload.issue,
+                shadow: payload.shadow,
+                tests_ok: payload.tests_ok,
+                check_only: payload.check_only,
+                labels: payload.labels,
+                run_timeout: payload.run_timeout.unwrap_or_default(),
+                stall_resumes: payload.stall_resumes,
+                overflow_on_cap: payload.overflow_on_cap,
+                loop_flows: payload.loop_flows,
+                pr: payload.pr,
+                liveness_paths: payload.liveness_paths,
+                branch: payload.branch,
+                branch_verbatim: false,
+                base: payload.base,
+                expected_head: None,
+                files,
+                idempotency_key,
+                repo_named_prefix: false,
+            },
+        )
+    }) {
         Ok(out) => {
             let code = if out.status == "queued" {
                 StatusCode::ACCEPTED

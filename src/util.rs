@@ -51,10 +51,15 @@ thread_local! {
 /// test can time git out without waiting for [`GIT_TIMEOUT`].
 #[cfg(test)]
 pub(crate) fn with_git_timeout<T>(timeout: Duration, f: impl FnOnce() -> T) -> T {
-    let before = TEST_GIT_TIMEOUT.with(|c| c.replace(Some(timeout)));
-    let out = f();
-    TEST_GIT_TIMEOUT.with(|c| c.set(before));
-    out
+    // Restores the limit on every exit, a panic included.
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GIT_TIMEOUT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_GIT_TIMEOUT.with(|c| c.replace(Some(timeout))));
+    f()
 }
 
 /// `output` and `status` for git commands with a time limit: past it the
@@ -1931,6 +1936,19 @@ printf hello
         let out = quick.git_output().expect("git --version");
         assert!(out.status.success());
         assert!(quick.git_status().unwrap().success());
+    }
+
+    #[test]
+    fn with_git_timeout_restores_the_limit_after_a_panic() {
+        let before = git_timeout();
+        let caught = std::panic::catch_unwind(|| {
+            with_git_timeout(Duration::from_millis(7), || {
+                assert_eq!(git_timeout(), Duration::from_millis(7));
+                panic!("boom");
+            })
+        });
+        assert!(caught.is_err());
+        assert_eq!(git_timeout(), before);
     }
 
     #[test]

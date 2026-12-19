@@ -291,7 +291,7 @@ pub async fn probe_provider(p: &Provider, timeout: Duration) -> Check {
         detail,
         hint: Some(hint.to_string()),
     };
-    let dir = match probe_dir() {
+    let dir = match crate::util::blocking_here(probe_dir) {
         Ok(d) => d,
         Err(e) => return fail(format!("temp dir: {e}"), "check TMPDIR is writable"),
     };

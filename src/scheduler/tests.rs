@@ -5297,3 +5297,36 @@ fn code_ending_for_delivery_gap_distinguishes_uncommitted_and_noop_from_push_ref
         "{body}"
     );
 }
+
+#[test]
+fn git_diff_says_unavailable_when_git_times_out_or_fails() {
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q"]);
+    git(repo, &["config", "user.email", "t@example.com"]);
+    git(repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-qm", "init"]);
+    assert_eq!(
+        git_diff(repo),
+        "(no unstaged diff; review the branch)",
+        "a clean tree is the empty-diff sentence"
+    );
+    // A hanging fsmonitor hook makes `git diff` run past the limit.
+    git(repo, &["config", "core.fsmonitor", "sleep 20 #"]);
+    let out =
+        crate::util::with_git_timeout(std::time::Duration::from_millis(400), || git_diff(repo));
+    assert_eq!(out, "(git diff unavailable)");
+    // Not a repository: git exits non-zero, which is not an empty diff.
+    let plain = tempfile::tempdir().unwrap();
+    assert_eq!(git_diff(plain.path()), "(git diff unavailable)");
+}

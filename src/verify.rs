@@ -288,21 +288,27 @@ pub async fn run_with_pre_run(
     // A lane on a pull request with no sha in its key uses the head recorded
     // when its tree was reset.
     let base_branch = crate::output::base_branch(cfg, task);
-    let base = crate::worktree::baseline_rev(worktree, &task.key, &base_branch);
+    let base = crate::util::blocking_here(|| {
+        crate::worktree::baseline_rev(worktree, &task.key, &base_branch)
+    });
     let raw_changed = if skip {
         Vec::new()
     } else {
         // Test files the base branch itself changed (a fast-forward or merge
         // of the base during the run) are not the agent's edits (#235).
-        let changed = changed_protected_tests(worktree, &base, globs)?;
-        let upstream = base_branch_moves(worktree, &base, &base_branch, &changed);
-        changed
-            .into_iter()
-            .filter(|f| !upstream.contains(f))
-            .collect()
+        crate::util::blocking_here(|| -> Result<Vec<String>> {
+            let changed = changed_protected_tests(worktree, &base, globs)?;
+            let upstream = base_branch_moves(worktree, &base, &base_branch, &changed);
+            Ok(changed
+                .into_iter()
+                .filter(|f| !upstream.contains(f))
+                .collect())
+        })?
     };
     let (changed, restore_overrides) = match pre_run {
-        Some(snap) if !raw_changed.is_empty() => snap.filter_edited_in_run(worktree, raw_changed),
+        Some(snap) if !raw_changed.is_empty() => {
+            crate::util::blocking_here(|| snap.filter_edited_in_run(worktree, raw_changed))
+        }
         _ => (raw_changed, HashMap::new()),
     };
     let scrub = scrubbed_env(
@@ -322,7 +328,9 @@ pub async fn run_with_pre_run(
         .await;
         (p, c, Vec::new(), None)
     } else {
-        let guard = TestRestore::apply_with(worktree, &base, &changed, &restore_overrides);
+        let guard = crate::util::blocking_here(|| {
+            TestRestore::apply_with(worktree, &base, &changed, &restore_overrides)
+        });
         let (base_ok, base_checks) = run_cmds(
             &cmds,
             worktree,
@@ -332,7 +340,7 @@ pub async fn run_with_pre_run(
             &child,
         )
         .await;
-        drop(guard);
+        crate::util::blocking_here(|| drop(guard));
         if base_ok {
             (true, base_checks, Vec::new(), None)
         } else {
@@ -346,7 +354,8 @@ pub async fn run_with_pre_run(
             )
             .await;
             if agent_ok {
-                let stats = diff_numstat_for(worktree, &base, &changed);
+                let stats =
+                    crate::util::blocking_here(|| diff_numstat_for(worktree, &base, &changed));
                 c.insert(
                     0,
                     VerifyCheck {
@@ -535,7 +544,7 @@ fn wildcard(pat: &[u8], text: &[u8]) -> bool {
 }
 
 /// Protected test files changed against `base`. An error when git did not
-/// answer in time: that is never read as "no test was touched" (#556).
+/// answer (timeout, spawn failure or a non-zero exit): that is never read as "no test was touched" (#556).
 pub fn changed_protected_tests(
     worktree: &Path,
     base: &str,
@@ -547,10 +556,15 @@ pub fn changed_protected_tests(
         .git_output()
     {
         Ok(o) if o.status.success() => o,
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+        Ok(o) => {
+            anyhow::bail!(
+                "git diff (changed test files) failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Err(e) => {
             return Err(anyhow::Error::new(e).context("git diff (changed test files)"));
         }
-        _ => return Ok(Vec::new()),
     };
     let mut files = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -1607,6 +1621,15 @@ cli = "/bin/true"
         })
         .unwrap_err();
         assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    }
+
+    #[test]
+    fn a_failing_diff_is_an_error_not_no_test_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        let globs = crate::config::default_test_globs();
+        let err = changed_protected_tests(&repo, "no-such-base-ref", &globs).unwrap_err();
+        assert!(format!("{err:#}").contains("git diff"), "{err:#}");
     }
 
     #[test]
