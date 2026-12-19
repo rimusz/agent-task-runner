@@ -90,7 +90,7 @@ pub async fn selfheal_loop(shared: Arc<Shared>) {
         if !cfg.selfheal.enabled {
             continue;
         }
-        if let Err(e) = tick(&shared) {
+        if let Err(e) = crate::util::blocking_here(|| tick(&shared)) {
             tracing::warn!("selfheal tick: {e:#}");
         }
         shared

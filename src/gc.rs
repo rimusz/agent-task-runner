@@ -1,6 +1,7 @@
 use crate::app::Shared;
 use crate::config::Config;
 use crate::db::Db;
+use crate::util::GitRun;
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
 use std::collections::HashSet;
@@ -13,7 +14,7 @@ mod pool;
 mod task_end;
 
 pub use disk::{below_min, free_mb, human, usage, Usage};
-pub use task_end::{on_task_end, Outcome};
+pub use task_end::{on_task_end, settle_ended, Outcome};
 
 #[derive(Debug, Default, Clone)]
 pub struct GcReport {
@@ -708,7 +709,7 @@ fn is_dirty(worktree: &Path) -> bool {
     let out = std::process::Command::new("git")
         .current_dir(worktree)
         .args(["status", "--porcelain"])
-        .output();
+        .git_output();
     match out {
         Ok(o) if o.status.success() => !String::from_utf8_lossy(&o.stdout).trim().is_empty(),
         _ => true,

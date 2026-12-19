@@ -294,7 +294,7 @@ pub(super) async fn dispatch_matching(
         let cfg = crate::util::read_or_recover(&shared.config).clone();
         let classes = cfg.class_labels_of(&task.labels);
         if classes.len() > 1 {
-            park_multi_class(shared, &cfg, &task, &classes);
+            crate::util::blocking_here(|| park_multi_class(shared, &cfg, &task, &classes));
             continue;
         }
         // Dependencies (`after:`). Separate from reaping / max_parallel.
@@ -353,7 +353,7 @@ pub(super) async fn dispatch_matching(
         }
         if strictly_pinned(&task) {
             if let Some(reason) = strict_pin_unusable(&cfg, &shared.db, &task) {
-                fail_strict(shared, &cfg, &task, None, &reason);
+                crate::util::blocking_here(|| fail_strict(shared, &cfg, &task, None, &reason));
                 continue;
             }
         }
@@ -362,7 +362,7 @@ pub(super) async fn dispatch_matching(
                 isolate,
                 pauses,
                 &key,
-                fail_task_timeout(shared, &cfg, &task)
+                crate::util::blocking_here(|| fail_task_timeout(shared, &cfg, &task))
             );
             continue;
         }

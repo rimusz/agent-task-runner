@@ -27,6 +27,105 @@ pub fn git_capture() -> Command {
     c
 }
 
+/// Longest a git subprocess may run before it is killed (process group).
+/// Local operations finish in well under a second; this leaves room for a
+/// fetch or push over a slow link and still bounds a hung one (#556).
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// [`GIT_TIMEOUT`], or in a test the limit set by [`with_git_timeout`] on
+/// this thread.
+pub fn git_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_GIT_TIMEOUT.with(|c| c.get()) {
+        return d;
+    }
+    GIT_TIMEOUT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with every `git_output` on this thread limited to `timeout`, so a
+/// test can time git out without waiting for [`GIT_TIMEOUT`].
+#[cfg(test)]
+pub(crate) fn with_git_timeout<T>(timeout: Duration, f: impl FnOnce() -> T) -> T {
+    // Restores the limit on every exit, a panic included.
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GIT_TIMEOUT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_GIT_TIMEOUT.with(|c| c.replace(Some(timeout))));
+    f()
+}
+
+/// `output` and `status` for git commands with a time limit: past it the
+/// command's process group is killed (by its own pid) and the call fails with
+/// an `io::ErrorKind::TimedOut` error, so existing `io::Result` handling at
+/// the call sites keeps working.
+pub trait GitRun {
+    fn git_output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output>;
+
+    fn git_output(&mut self) -> std::io::Result<std::process::Output> {
+        self.git_output_within(git_timeout())
+    }
+
+    fn git_status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.git_output().map(|o| o.status)
+    }
+
+    /// Like [`GitRun::git_output`], feeding `input` to the command's stdin
+    /// from a thread, so a large input cannot block this one.
+    fn git_output_stdin(&mut self, input: Vec<u8>) -> std::io::Result<std::process::Output>;
+}
+
+impl GitRun for Command {
+    fn git_output_stdin(&mut self, input: Vec<u8>) -> std::io::Result<std::process::Output> {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe()?;
+        self.stdin(reader);
+        let feeder = std::thread::spawn(move || {
+            let _ = writer.write_all(&input);
+        });
+        let out = self.git_output();
+        // The reader closes when `self` is dropped or the child exits; a
+        // feeder stuck on a killed child ends with EPIPE.
+        self.stdin(Stdio::null());
+        let _ = feeder.join();
+        out
+    }
+
+    fn git_output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output> {
+        // A read-only git (status, diff, rev-list) must not take the index
+        // lock to refresh it: when the time is up the command is killed, and
+        // a killed holder leaves `index.lock` behind. Writers (reset,
+        // checkout, commit) take their locks whatever this says.
+        self.env("GIT_OPTIONAL_LOCKS", "0");
+        output_with_timeout(self, timeout).map_err(|e| match e.downcast::<std::io::Error>() {
+            Ok(io) => io,
+            Err(e) => match e.downcast_ref::<TimedOut>() {
+                Some(t) => std::io::Error::new(std::io::ErrorKind::TimedOut, t.to_string()),
+                None => std::io::Error::other(format!("{e:#}")),
+            },
+        })
+    }
+}
+
+/// Run blocking work (git, disk) from async code without stalling the
+/// runtime's other tasks: `block_in_place` on a multi-thread runtime, inline
+/// anywhere else (a current-thread test runtime cannot hand its worker off).
+pub fn blocking_here<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Bounded HTTP client for outbound calls (Telegram, webhooks, notify).
 /// ureq has no default timeout; without one a hung peer blocks the thread forever.
 /// One client per timeout for the whole process, so calls to the same host
@@ -1818,6 +1917,59 @@ printf hello
                 "sh never finished inside the timeout"
             );
         }
+    }
+
+    #[test]
+    fn git_run_kills_a_command_that_outlives_its_timeout() {
+        // `sleep` stands in for a hung git: same path, no network needed.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let started = std::time::Instant::now();
+        let err = cmd
+            .git_output_within(Duration::from_millis(200))
+            .expect_err("a 30s command must not finish in 200ms");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let mut quick = git_capture();
+        quick.arg("--version");
+        let out = quick.git_output().expect("git --version");
+        assert!(out.status.success());
+        assert!(quick.git_status().unwrap().success());
+    }
+
+    #[test]
+    fn with_git_timeout_restores_the_limit_after_a_panic() {
+        let before = git_timeout();
+        let caught = std::panic::catch_unwind(|| {
+            with_git_timeout(Duration::from_millis(7), || {
+                assert_eq!(git_timeout(), Duration::from_millis(7));
+                panic!("boom");
+            })
+        });
+        assert!(caught.is_err());
+        assert_eq!(git_timeout(), before);
+    }
+
+    #[test]
+    fn git_output_stdin_feeds_the_command_and_is_bounded() {
+        let mut cat = Command::new("cat");
+        let out = cat.git_output_stdin(b"hello\n".to_vec()).unwrap();
+        assert_eq!(out.stdout, b"hello\n");
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("30");
+        let err = sleeper
+            .git_output_within(Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn git_run_keeps_a_read_only_git_from_taking_the_index_lock() {
+        let mut env = Command::new("sh");
+        env.args(["-c", "printf %s \"$GIT_OPTIONAL_LOCKS\""]);
+        let out = env.git_output().unwrap();
+        assert_eq!(out.stdout, b"0");
     }
 
     #[test]

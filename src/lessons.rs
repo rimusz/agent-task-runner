@@ -685,17 +685,19 @@ pub async fn reflect(
         .as_deref()
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
-    let record = crate::handoff::build_for_switch(
-        &cfg,
-        &shared.db,
-        key,
-        &task,
-        &wt,
-        last.map(|r| r.provider.as_str()).unwrap_or("unknown"),
-        last.and_then(|r| r.outcome.as_deref()).unwrap_or(signal),
-        None,
-        last.map(|r| r.id),
-    )
+    let record = crate::util::blocking_here(|| {
+        crate::handoff::build_for_switch(
+            &cfg,
+            &shared.db,
+            key,
+            &task,
+            &wt,
+            last.map(|r| r.provider.as_str()).unwrap_or("unknown"),
+            last.and_then(|r| r.outcome.as_deref()).unwrap_or(signal),
+            None,
+            last.map(|r| r.id),
+        )
+    })
     .unwrap_or_default();
     let existing = shared.db.list_lessons(Some(&repo))?;
     let prompt = reflect_prompt(signal, key, runs.len(), &existing, &record);

@@ -29,10 +29,16 @@ pub(super) async fn run_claimed_with_proof_timings(
     let Some(resolved) = resolve_target_and_preflight(&shared, &key, &prep).await? else {
         return Ok(());
     };
-    let Some(acquired) = acquire_task_worktree(&shared, &key, &prep, &resolved)? else {
+    // The tree work is git and disk, which can take a while: it must not
+    // stall the runtime's other tasks (#556).
+    let Some(acquired) =
+        crate::util::blocking_here(|| acquire_task_worktree(&shared, &key, &prep, &resolved))?
+    else {
         return Ok(());
     };
-    let ws = finalize_workspace_setup(&shared, &key, &mut prep, &resolved, acquired)?;
+    let ws = crate::util::blocking_here(|| {
+        finalize_workspace_setup(&shared, &key, &mut prep, &resolved, acquired)
+    })?;
     let Some(sess) = start_run_session(&shared, &key, &mut prep, &resolved)? else {
         return Ok(());
     };
@@ -339,7 +345,8 @@ async fn resolve_target_and_preflight(
     let base_branch = crate::output::base_branch(cfg, task);
     // Proof lanes name the PR head in the task key. Reset to that commit so
     // the index and worktree are the tree under test, not a newer base branch.
-    let mut start_rev = worktree::start_rev(&repo, &task.key, &base_branch);
+    let mut start_rev =
+        crate::util::blocking_here(|| worktree::start_rev(&repo, &task.key, &base_branch));
     // A proof lane on a pull request whose key names no sha: ask GitHub. A
     // merged or closed item is refused before any worktree is touched, and an
     // open pull request gives the head the tree is reset to (#235).
@@ -347,7 +354,7 @@ async fn resolve_target_and_preflight(
     if ws_kind == crate::task::WorkspaceKind::Git && !assistant && !cfg.dry_run {
         // A sha in the key that is in the repo is the baseline already.
         let key_sha = crate::hub::proof_lane_sha_token(&task.key)
-            .and_then(|t| worktree::resolve_commit(&repo, t));
+            .and_then(|t| crate::util::blocking_here(|| worktree::resolve_commit(&repo, t)));
         match crate::proof_target::item_for(cfg, task) {
             None => {}
             Some(Err(why)) => {
@@ -615,6 +622,14 @@ fn acquire_task_worktree(
     // the same branch cannot both pass the check (#302).
     // The gate also locks a file beside the state db, so a separate `atr gc`
     // process waits here too (#554).
+    // A finished task's own tree may still be on the branch: gc removes it
+    // after the task's slot is released, a moment after this task could be
+    // claimed. Let gc finish that first, so the check below sees the branch
+    // as it will be (a tree that still holds undelivered work stays and
+    // refuses the task, as before).
+    if target.is_some() && ws_kind == crate::task::WorkspaceKind::Git {
+        settle_branch_holders(&shared.db, cfg, repo, &key, &branch);
+    }
     let tree_gate = if target.is_some() {
         worktree::tree_gate_exclusive(&cfg.state_db)
     } else {
@@ -1232,18 +1247,20 @@ async fn build_run_prompt(
             Some(existing.to_string())
         } else {
             let last = prior.last();
-            crate::handoff::build_for_switch(
-                cfg,
-                &shared.db,
-                &key,
-                task,
-                wt,
-                last.map(|r| r.provider.as_str()).unwrap_or("unknown"),
-                last.and_then(|r| r.outcome.as_deref()).unwrap_or("unknown"),
-                None,
-                last.map(|r| r.id),
-            )
-            .ok()
+            crate::util::blocking_here(|| {
+                crate::handoff::build_for_switch(
+                    cfg,
+                    &shared.db,
+                    &key,
+                    task,
+                    wt,
+                    last.map(|r| r.provider.as_str()).unwrap_or("unknown"),
+                    last.and_then(|r| r.outcome.as_deref()).unwrap_or("unknown"),
+                    None,
+                    last.map(|r| r.id),
+                )
+                .ok()
+            })
         }
     } else {
         None
@@ -1475,11 +1492,13 @@ async fn begin_run_proof_credit(
         }
         (None, None) => None,
     };
-    let head = crate::hub::proof_lane_sha_token(key)
-        .and_then(|t| worktree::resolve_commit(wt, t))
-        .or_else(|| worktree::proof_start(wt, key))
-        .or_else(|| pr_head.map(str::to_string))
-        .or_else(|| worktree::resolve_commit(wt, "HEAD"));
+    let head = crate::util::blocking_here(|| {
+        crate::hub::proof_lane_sha_token(key)
+            .and_then(|t| worktree::resolve_commit(wt, t))
+            .or_else(|| worktree::proof_start(wt, key))
+            .or_else(|| pr_head.map(str::to_string))
+            .or_else(|| worktree::resolve_commit(wt, "HEAD"))
+    });
     let repo_str = repo.display().to_string();
     let repo_id = crate::proof_scope::github_slug(cfg, &repo_str)
         .unwrap_or_else(|| crate::proof_scope::repo_basename(&repo_str));
@@ -1611,7 +1630,7 @@ async fn launch_and_run_cli(
     // result is then withheld; a provider with a shell only gets a warning.
     let main_guard =
         if ws_kind == crate::task::WorkspaceKind::Git && !assistant && !task.shadow && repo != wt {
-            crate::output::main_checkout_snapshot(repo)
+            crate::util::blocking_here(|| crate::output::main_checkout_snapshot(repo))
         } else {
             None
         };
@@ -1632,7 +1651,9 @@ async fn launch_and_run_cli(
             && !crate::verify::skip_protect(&cfg.verify, task)
         {
             let globs = crate::verify::test_globs_for(cfg, vrepo, wt);
-            Some(crate::verify::PreRunTestSnapshot::capture(wt, globs))
+            Some(crate::util::blocking_here(|| {
+                crate::verify::PreRunTestSnapshot::capture(wt, globs)
+            }))
         } else {
             None
         }
@@ -1857,16 +1878,18 @@ async fn handle_early_run_end(
                 task,
             );
             if records_shadow {
-                crate::shadow::record_after_run(
-                    cfg,
-                    &shared.db,
-                    &key,
-                    wt,
-                    &provider.name,
-                    run_id,
-                    "unavailable",
-                    &crate::providers::UsageNumbers::default(),
-                )
+                crate::util::blocking_here(|| {
+                    crate::shadow::record_after_run(
+                        cfg,
+                        &shared.db,
+                        &key,
+                        wt,
+                        &provider.name,
+                        run_id,
+                        "unavailable",
+                        &crate::providers::UsageNumbers::default(),
+                    )
+                })
                 .or_log("shadow.record_after_run");
             }
             let result = runner::RunResult {
@@ -2101,7 +2124,7 @@ async fn evaluate_post_run_checks(
         && !task.shadow
         && !task.check_only
         && repo != wt
-        && crate::worktree::is_git_repo(wt)
+        && crate::util::blocking_here(|| crate::worktree::is_git_repo(wt))
     {
         let title = shared
             .db
@@ -2110,7 +2133,9 @@ async fn evaluate_post_run_checks(
             .flatten()
             .map(|t| t.title)
             .unwrap_or_else(|| task.title.clone());
-        let c = crate::scratch::clean_for_task(cfg, &shared.db, &key, &title, wt);
+        let c = crate::util::blocking_here(|| {
+            crate::scratch::clean_for_task(cfg, &shared.db, &key, &title, wt)
+        });
         if !c.dropped.is_empty() {
             tracing::info!(
                 task = %key,
@@ -2150,7 +2175,7 @@ async fn evaluate_post_run_checks(
         None
     };
     let escaped: Option<String> = main_guard.as_deref().and_then(|before| {
-        let after = crate::output::main_checkout_snapshot(repo)?;
+        let after = crate::util::blocking_here(|| crate::output::main_checkout_snapshot(repo))?;
         let changed = crate::output::main_checkout_changes(before, &after);
         if changed.is_empty() {
             None
@@ -2193,17 +2218,20 @@ async fn evaluate_post_run_checks(
         && result.outcome == "success"
         && escaped.is_none()
         && !assistant;
-    let check_only_changes = if check_only_ok && crate::worktree::is_git_repo(wt) {
-        let attachments = crate::intake::list_attachment_names(&cfg.state_db, &key);
-        match &check_only_baseline {
-            Some(baseline) => {
-                crate::output::check_only_changes_with_baseline(wt, baseline, &attachments)
+    let check_only_changes =
+        if check_only_ok && crate::util::blocking_here(|| crate::worktree::is_git_repo(wt)) {
+            let attachments = crate::intake::list_attachment_names(&cfg.state_db, &key);
+            match &check_only_baseline {
+                Some(baseline) => crate::util::blocking_here(|| {
+                    crate::output::check_only_changes_with_baseline(wt, baseline, &attachments)
+                }),
+                None => crate::util::blocking_here(|| {
+                    crate::output::check_only_changes_ignoring(wt, start_rev, &attachments)
+                }),
             }
-            None => crate::output::check_only_changes_ignoring(wt, start_rev, &attachments),
-        }
-    } else {
-        crate::output::CheckOnlyChanges::default()
-    };
+        } else {
+            crate::output::CheckOnlyChanges::default()
+        };
     let git_changed = !check_only_changes.is_empty();
     let noop = escaped.or(no_deliver);
     if noop.is_some() && !check_only_ok {
@@ -2282,16 +2310,18 @@ async fn evaluate_post_run_checks(
     }
 
     if records_shadow {
-        crate::shadow::record_after_run(
-            cfg,
-            &shared.db,
-            &key,
-            wt,
-            &provider.name,
-            run_id,
-            &final_outcome,
-            &result.usage,
-        )
+        crate::util::blocking_here(|| {
+            crate::shadow::record_after_run(
+                cfg,
+                &shared.db,
+                &key,
+                wt,
+                &provider.name,
+                run_id,
+                &final_outcome,
+                &result.usage,
+            )
+        })
         .or_log("shadow.record_after_run");
     }
 
@@ -2631,14 +2661,18 @@ fn settle_proof_hard_fail_outcome(
             | crate::task::OutputKind::Webhook
             | crate::task::OutputKind::IssueComment
     );
-    if deliver_report {
-        if let Err(e) = crate::output::finalize_with_text(shared, key, Some(&report)) {
-            tracing::warn!(task = %key, "proof hard fail output delivery: {e:#}");
+    // Both paths read the worktree diff through git: off the async thread.
+    crate::util::blocking_here(|| {
+        if deliver_report {
+            if let Err(e) = crate::output::finalize_with_text(shared, key, Some(&report)) {
+                tracing::warn!(task = %key, "proof hard fail output delivery: {e:#}");
+                crate::output::capture_with(shared, key, Some(&report))
+                    .or_log("output.capture_with");
+            }
+        } else {
             crate::output::capture_with(shared, key, Some(&report)).or_log("output.capture_with");
         }
-    } else {
-        crate::output::capture_with(shared, key, Some(&report)).or_log("output.capture_with");
-    }
+    });
     shared.db.set_status(key, "failed")?;
     let summary = crate::status::first_line(&report, 180);
     notify_run(
@@ -3006,7 +3040,8 @@ async fn finalize_after_outcome(
         && noop.is_none()
         && !task.check_only
     {
-        crate::output::capture(shared, &key).or_log("output.capture");
+        crate::util::blocking_here(|| crate::output::capture(shared, &key))
+            .or_log("output.capture");
     }
     if assistant {
         // #400 review: a chat turn that ended for good starts the next
@@ -3065,10 +3100,31 @@ async fn finalize_after_outcome(
         }
     }
     if task.role == crate::compare::ARM_ROLE {
-        crate::compare::after_arm(shared, &key);
+        crate::util::blocking_here(|| crate::compare::after_arm(shared, &key));
     }
     shared.kick.notify_waiters();
     Ok(())
+}
+
+/// Settle (gc) every other task whose tree is on `branch`: a task that ended
+/// and whose tree gc has not removed yet must not count as another tree.
+fn settle_branch_holders(
+    db: &crate::db::Db,
+    cfg: &Config,
+    repo: &std::path::Path,
+    key: &str,
+    branch: &str,
+) {
+    // Holders unknown (git failed or timed out): settle nothing; the caller's
+    // checked claim then reports the failure.
+    let Ok(holders) = worktree::trees_on_branch_checked(repo, branch) else {
+        return;
+    };
+    for other in holders {
+        if let Ok(Some(task)) = db.task_on_worktree(&other, key) {
+            let _ = crate::gc::settle_ended(cfg, db, &task);
+        }
+    }
 }
 
 /// Close a proof lane whose GitHub issue or pull request is already merged or
@@ -3094,7 +3150,7 @@ fn claim_named_branch(
             .canonicalize()
             .unwrap_or_else(|_| cfg.worktree_root.clone()),
     ];
-    for other in worktree::trees_on_branch(repo, branch) {
+    for other in worktree::trees_on_branch_checked(repo, branch)? {
         if crate::config::paths_eq(&other, own) {
             continue;
         }
@@ -3214,13 +3270,19 @@ pub(super) async fn shadow_source_repo(
         .map_err(|e| anyhow::anyhow!("ensure shadow repo task: {e}"))?
 }
 
+/// The working-tree diff for the review prompt. Bounded by the git timeout
+/// and run on a blocking thread; a timeout, a spawn failure or a failing git
+/// is "unavailable", never the empty-diff sentence.
 pub(super) fn git_diff(wt: &std::path::Path) -> String {
-    let out = crate::util::git_capture()
-        .args(["diff", "HEAD"])
-        .current_dir(wt)
-        .output();
+    use crate::util::GitRun;
+    let out = crate::util::blocking_here(|| {
+        crate::util::git_capture()
+            .args(["diff", "HEAD"])
+            .current_dir(wt)
+            .git_output()
+    });
     match out {
-        Ok(o) => {
+        Ok(o) if o.status.success() => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
             if s.len() > 80_000 {
                 crate::util::truncate_utf8_in_place(&mut s, 80_000);
@@ -3232,7 +3294,7 @@ pub(super) fn git_diff(wt: &std::path::Path) -> String {
                 s
             }
         }
-        Err(_) => "(git diff unavailable)".into(),
+        _ => "(git diff unavailable)".into(),
     }
 }
 

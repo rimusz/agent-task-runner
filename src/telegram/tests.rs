@@ -3157,7 +3157,7 @@ fn pr_command_requires_confirm_and_refuses_answer_only_or_empty_diff() {
         "{cbs:?}"
     );
     assert!(
-        crate::output::has_uncommitted(&dir),
+        crate::output::has_uncommitted(&dir).unwrap(),
         "no commit before Confirm"
     );
     // The done card offers the one-tap button (and the button is Confirm-gated too).
@@ -3173,7 +3173,7 @@ fn pr_command_requires_confirm_and_refuses_answer_only_or_empty_diff() {
     // Cancel runs nothing.
     let cancel = tap(&shared, &callbacks_of(&o)[1]);
     assert!(cancel.text.contains("Cancelled"));
-    assert!(crate::output::has_uncommitted(&dir));
+    assert!(crate::output::has_uncommitted(&dir).unwrap());
     // A task that already has a PR is not reopened.
     shared
         .db
@@ -3219,7 +3219,7 @@ fn open_pr_callback_edits_card_with_url_button() {
         "{m}"
     );
     assert!(
-        !crate::output::has_uncommitted(&dir),
+        !crate::output::has_uncommitted(&dir).unwrap(),
         "atr committed the edit"
     );
     let t = shared.db.get_task("pr-go").unwrap().unwrap();

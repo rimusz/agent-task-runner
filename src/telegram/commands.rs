@@ -2098,7 +2098,7 @@ pub(super) fn propose_pr(shared: &Shared, chat: i64, key: &str) -> Outgoing {
         );
     };
     let base = crate::output::base_branch(&cfg, &t);
-    if crate::output::worktree_unchanged(wt, &base) {
+    if crate::output::worktree_unchanged(wt, &base).unwrap_or(false) {
         return plain(
             chat,
             format!("{key} has no changes past {base}; no PR to open"),

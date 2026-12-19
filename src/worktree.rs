@@ -1,3 +1,4 @@
+use crate::util::GitRun;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -166,7 +167,7 @@ fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
     let out = capture_git()
         .args(["merge-base", a, b])
         .current_dir(repo)
-        .output()
+        .git_output()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -219,7 +220,7 @@ pub fn clear_proof_start(repo: &Path, key: &str) {
         let _ = quiet_git()
             .args(["update-ref", "-d", &name])
             .current_dir(repo)
-            .status();
+            .git_status();
     }
 }
 
@@ -239,7 +240,7 @@ pub fn refresh_stale_index(dest: &Path) -> bool {
     let same_as_head = quiet_git()
         .args(["diff", "--quiet", "HEAD", "--"])
         .current_dir(dest)
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success());
     if !same_as_head {
         return false;
@@ -247,7 +248,7 @@ pub fn refresh_stale_index(dest: &Path) -> bool {
     let Ok(staged) = capture_git()
         .args(["diff", "--cached", "--name-status", "--no-renames"])
         .current_dir(dest)
-        .output()
+        .git_output()
     else {
         return false;
     };
@@ -262,7 +263,7 @@ pub fn refresh_stale_index(dest: &Path) -> bool {
     let _ = quiet_git()
         .args(["update-index", "-q", "--refresh"])
         .current_dir(dest)
-        .status();
+        .git_status();
     true
 }
 
@@ -271,7 +272,7 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Option<String> {
     let out = capture_git()
         .args(["rev-parse", "--verify", "--quiet", &spec])
         .current_dir(repo)
-        .output()
+        .git_output()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -315,7 +316,7 @@ fn worktree_registered(repo: &Path, dest: &Path) -> bool {
             "list",
             "--porcelain",
         ])
-        .output()
+        .git_output()
     else {
         return false;
     };
@@ -333,7 +334,7 @@ fn worktree_registered(repo: &Path, dest: &Path) -> bool {
 fn git_worktree_prune(repo: &Path) -> bool {
     quiet_git()
         .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success())
 }
 
@@ -516,7 +517,7 @@ fn git_worktree_add(
             cmd.arg("-f");
         }
         cmd.args(flags_before_dest).arg(dest).arg(rev);
-        cmd.output().context("git worktree add")
+        cmd.git_output().context("git worktree add")
     };
     let _ = prune_if_registered_missing(repo, dest);
     let out = once(false)?;
@@ -684,7 +685,7 @@ pub fn current_branch(dest: &Path) -> Option<String> {
     let out = capture_git()
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -1012,20 +1013,33 @@ fn unpushed_args(key: &str, own: Option<&str>) -> Vec<String> {
 }
 
 /// Commits on HEAD that no remote-tracking ref and no other local branch has.
-fn unpushed_commits(wt: &Path, key: &str, own: Option<&str>) -> u64 {
-    capture_git()
-        .args(unpushed_args(key, own))
-        .current_dir(wt)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u64>()
-                .ok()
-        })
-        .unwrap_or(0)
+///
+/// A count git did not answer in time is an error, never `0`: "unknown" must
+/// keep the work, not release it (#556).
+fn unpushed_commits(wt: &Path, key: &str, own: Option<&str>) -> Result<u64> {
+    unpushed_count(
+        capture_git()
+            .args(unpushed_args(key, own))
+            .current_dir(wt)
+            .git_output(),
+    )
+}
+
+/// The count `git rev-list --count` printed. Anything else (a timeout, a
+/// failed command, text that is not a number) is an error, never `0`: an
+/// unknown count must keep the work, not release it (#556).
+fn unpushed_count(out: std::io::Result<std::process::Output>) -> Result<u64> {
+    let out = out.context("git rev-list (unpushed commits)")?;
+    if !out.status.success() {
+        bail!(
+            "git rev-list (unpushed commits) failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .parse::<u64>()
+        .with_context(|| format!("git rev-list (unpushed commits) printed {:?}", text.trim()))
 }
 
 /// What gc must know before it removes a tree, read strictly (#282): every
@@ -1096,7 +1110,7 @@ pub fn tree_facts_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Result<Tr
             .args(args)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .current_dir(wt)
-            .output()
+            .git_output()
             .with_context(|| format!("git {}", args.join(" ")))?;
         if !o.status.success() {
             bail!(
@@ -1161,7 +1175,7 @@ pub fn is_merged_into(repo: &Path, rev: &str, base: &str) -> bool {
     quiet_git()
         .args(["merge-base", "--is-ancestor", rev, base])
         .current_dir(repo)
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success())
 }
 
@@ -1175,7 +1189,7 @@ pub fn linked_common_dir(dest: &Path) -> Option<PathBuf> {
     let out = capture_git()
         .args(["rev-parse", "--git-common-dir"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .ok()
         .filter(|o| o.status.success())?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1312,7 +1326,7 @@ fn dest_is_valid_git(dest: &Path) -> bool {
         .env_remove("GIT_INDEX_FILE")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dest)
-        .output()
+        .git_output()
     else {
         return false;
     };
@@ -1530,8 +1544,11 @@ pub fn acquire_pool_worktree_on(
     Ok(dest)
 }
 
-/// Every worktree of `repo` that has the local branch `branch` checked out.
-pub fn trees_on_branch(repo: &Path, branch: &str) -> Vec<PathBuf> {
+/// Every worktree of `repo` that has the local branch `branch` checked out,
+/// with an error when git did not answer (a timeout, a
+/// spawn failure or a non-zero exit): "no tree is on the branch" must not be
+/// a guess (#556).
+pub fn trees_on_branch_checked(repo: &Path, branch: &str) -> Result<Vec<PathBuf>> {
     let out = capture_git()
         .args([
             "-C",
@@ -1540,11 +1557,18 @@ pub fn trees_on_branch(repo: &Path, branch: &str) -> Vec<PathBuf> {
             "list",
             "--porcelain",
         ])
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    trees_on_branch_in(&String::from_utf8_lossy(&out.stdout), branch)
+        .git_output()
+        .context("git worktree list")?;
+    if !out.status.success() {
+        bail!(
+            "git worktree list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(trees_on_branch_in(
+        &String::from_utf8_lossy(&out.stdout),
+        branch,
+    ))
 }
 
 fn trees_on_branch_in(porcelain: &str, branch: &str) -> Vec<PathBuf> {
@@ -1565,26 +1589,49 @@ fn trees_on_branch_in(porcelain: &str, branch: &str) -> Vec<PathBuf> {
 
 /// `git checkout -B <branch>` fails if another worktree already has it.
 fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
-    for path in trees_on_branch(repo, branch) {
+    // Unknown holders: skip the detach rather than take it for "none".
+    let Ok(holders) = trees_on_branch_checked(repo, branch) else {
+        return;
+    };
+    for path in holders {
         if crate::config::paths_eq(&path, keep) {
             continue;
         }
         let _ = quiet_git()
             .args(["checkout", "--detach"])
             .current_dir(&path)
-            .status();
+            .git_status();
     }
 }
 
 /// `key` is the task the slot is being prepared for; it only names the task
 /// in the log lines.
 fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<()> {
+    reset_pool_slot_with(
+        dest,
+        key,
+        branch,
+        main,
+        &|| save_leftovers(dest, branch),
+        &|args| quiet_git().args(args).current_dir(dest).git_status(),
+    )
+}
+
+/// [`reset_pool_slot`] with the save of the tree's leftovers given.
+fn reset_pool_slot_with(
+    dest: &Path,
+    key: &str,
+    branch: &str,
+    main: &str,
+    save: &dyn Fn() -> Result<Option<String>>,
+    step: &dyn Fn(&[&str]) -> std::io::Result<std::process::ExitStatus>,
+) -> Result<()> {
     let dest_s = dest.to_string_lossy();
     let run = |args: &[&str]| -> Result<()> {
         let st = quiet_git()
             .args(args)
             .current_dir(dest)
-            .status()
+            .git_status()
             .with_context(|| format!("git {} in {}", args.join(" "), dest_s))?;
         if !st.success() {
             bail!("git {} failed in {} ({st})", args.join(" "), dest_s);
@@ -1596,7 +1643,8 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
     // then clean, before switching.
     // If the tree cannot be read or saved its state is unknown, and
     // resetting it could destroy the only copy of the work: fail instead.
-    match save_leftovers(dest, branch) {
+    // That includes git not answering in time (#556).
+    match save() {
         Ok(Some(r)) => tracing::warn!(
             task = %key,
             worktree = %dest.display(),
@@ -1616,19 +1664,25 @@ fn reset_pool_slot(dest: &Path, key: &str, branch: &str, main: &str) -> Result<(
             )));
         }
     }
-    let _ = quiet_git()
-        .args(["reset", "--hard"])
-        .current_dir(dest)
-        .status();
-    let _ = quiet_git()
-        .args(["clean", "-fd"])
-        .current_dir(dest)
-        .status();
+    // These three clear the tree for `checkout -B`; their failure is not
+    // fatal (the steps below say so if it matters). A command that was
+    // killed for taking too long may have left the tree half-updated, so
+    // that stops the reset (#556).
     // Detach first so -B can recreate the task branch on this slot.
-    let _ = quiet_git()
-        .args(["checkout", "--detach"])
-        .current_dir(dest)
-        .status();
+    for args in [
+        &["reset", "--hard"][..],
+        &["clean", "-fd"][..],
+        &["checkout", "--detach"][..],
+    ] {
+        if let Err(e) = step(args) {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "git {} timed out in {dest_s}; not switching the slot's branch",
+                    args.join(" ")
+                )));
+            }
+        }
+    }
     run(&["checkout", "-B", branch, main])?;
     run(&["reset", "--hard", main])?;
     run(&["clean", "-fd"])?;
@@ -1651,7 +1705,7 @@ pub fn is_dirty(dest: &Path) -> bool {
     capture_git()
         .args(["status", "--porcelain"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .is_ok_and(|o| o.status.success() && !o.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
@@ -1685,7 +1739,7 @@ pub fn save_leftovers_ignoring(
     let st = capture_git()
         .args(["status", "--porcelain", "-z", "--untracked-files=all"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .context("git status")?;
     // Unknown is not clean: a status that fails (corrupt index, stale lock,
     // permissions, full disk) is an error so no caller resets the tree.
@@ -1702,7 +1756,7 @@ pub fn save_leftovers_ignoring(
     let idx_path = capture_git()
         .args(["rev-parse", "--git-path", "atr-leftover-index"])
         .current_dir(dest)
-        .output()
+        .git_output()
         .context("git rev-parse")?;
     let idx = String::from_utf8_lossy(&idx_path.stdout).trim().to_string();
     let idx = if Path::new(&idx).is_absolute() {
@@ -1720,7 +1774,7 @@ pub fn save_leftovers_ignoring(
             .env("GIT_COMMITTER_NAME", "atr")
             .env("GIT_COMMITTER_EMAIL", "atr@localhost")
             .current_dir(dest)
-            .output()
+            .git_output()
             .with_context(|| format!("git {}", args.join(" ")))?;
         if !out.status.success() {
             bail!(
@@ -1756,6 +1810,13 @@ pub fn save_leftovers_ignoring(
 /// not delivered gets the same kind of ref pointing at HEAD. Returns the
 /// ref, or `None` when there was nothing to save.
 pub fn save_slot_work(dest: &Path, key: &str) -> Result<Option<String>> {
+    save_slot_work_with(dest, &|| {
+        unpushed_commits(dest, key, noted_task_branch(dest, key).as_deref())
+    })
+}
+
+/// [`save_slot_work`] with the count of unpushed commits given.
+fn save_slot_work_with(dest: &Path, unpushed: &dyn Fn() -> Result<u64>) -> Result<Option<String>> {
     if !dest_is_git(dest) {
         return Ok(None);
     }
@@ -1763,7 +1824,7 @@ pub fn save_slot_work(dest: &Path, key: &str) -> Result<Option<String>> {
     if let Some(saved) = save_leftovers(dest, &branch)? {
         return Ok(Some(saved));
     }
-    if unpushed_commits(dest, key, noted_task_branch(dest, key).as_deref()) == 0 {
+    if unpushed()? == 0 {
         return Ok(None);
     }
     create_unique_ref(dest, &leftover_ref_name(dest), "HEAD").map(Some)
@@ -1779,7 +1840,7 @@ pub fn clean_slot_tree(dest: &Path) -> Result<()> {
         let st = quiet_git()
             .args(args)
             .current_dir(dest)
-            .status()
+            .git_status()
             .with_context(|| format!("git {}", args.join(" ")))?;
         if !st.success() {
             bail!("git {} failed in {}", args.join(" "), dest.display());
@@ -1825,7 +1886,7 @@ fn create_unique_ref(dest: &Path, base: &str, target: &str) -> Result<String> {
         let out = capture_git()
             .args(["update-ref", &name, target, ""])
             .current_dir(dest)
-            .output()
+            .git_output()
             .context("git update-ref")?;
         if out.status.success() {
             return Ok(name);
@@ -1846,7 +1907,7 @@ pub fn ensure_atr_exclude(worktree: &Path) -> Result<()> {
     let out = capture_git()
         .current_dir(worktree)
         .args(["rev-parse", "--git-path", "info/exclude"])
-        .output()
+        .git_output()
         .context("git rev-parse info/exclude")?;
     if !out.status.success() {
         bail!(
@@ -1920,13 +1981,13 @@ pub fn clear_worktree_no_push(worktree: &Path) -> Result<()> {
     let _ = quiet_git()
         .current_dir(worktree)
         .args(["config", "--worktree", "--unset", "core.hooksPath"])
-        .status();
+        .git_status();
     for remote in remote_names(worktree)? {
         let key = format!("remote.{remote}.pushurl");
         let _ = quiet_git()
             .current_dir(worktree)
             .args(["config", "--worktree", "--unset-all", &key])
-            .status();
+            .git_status();
     }
     let _ = std::fs::remove_file(worktree.join(".atr").join("hooks").join("pre-push"));
     let _ = std::fs::remove_file(worktree.join(".atr").join("bin").join("gh"));
@@ -1951,7 +2012,7 @@ fn remote_names(worktree: &Path) -> Result<Vec<String>> {
     let remotes = capture_git()
         .current_dir(worktree)
         .args(["remote"])
-        .output()
+        .git_output()
         .context("git remote")?;
     let mut names: Vec<String> = String::from_utf8_lossy(&remotes.stdout)
         .lines()
@@ -1968,7 +2029,7 @@ fn git_ok(worktree: &Path, args: &[&str]) -> Result<()> {
     let st = quiet_git()
         .current_dir(worktree)
         .args(args)
-        .status()
+        .git_status()
         .with_context(|| format!("git {}", args.join(" ")))?;
     if !st.success() {
         bail!("git {} failed in {}", args.join(" "), worktree.display());
@@ -1992,7 +2053,7 @@ pub fn remove_worktree(repo: &Path, dest: &Path, force: bool) -> Result<()> {
         let strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         let st = quiet_git()
             .args(&strs)
-            .status()
+            .git_status()
             .context("git worktree remove")?;
         if st.success() {
             return Ok(());
@@ -2002,7 +2063,7 @@ pub fn remove_worktree(repo: &Path, dest: &Path, force: bool) -> Result<()> {
                 .with_context(|| format!("remove worktree {}", dest.display()))?;
             let _ = quiet_git()
                 .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
-                .status();
+                .git_status();
             return Ok(());
         }
         bail!("git worktree remove failed for {} ({st})", dest.display());
@@ -2026,7 +2087,7 @@ pub fn init_sample_repo(path: &Path) -> Result<()> {
         let st = quiet_git()
             .current_dir(path)
             .args(args)
-            .status()
+            .git_status()
             .with_context(|| format!("git {}", args.join(" ")))?;
         if !st.success() {
             bail!("git {} failed: {st}", args.join(" "));
@@ -2468,6 +2529,111 @@ mod tests {
         assert_eq!(u(27, 0), "27 uncommitted files");
         assert_eq!(u(0, 1), "1 unpushed commit");
         assert_eq!(u(1, 3), "1 uncommitted file, 3 unpushed commits");
+    }
+
+    #[test]
+    fn a_save_that_timed_out_stops_the_slot_reset_and_keeps_the_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        std::fs::write(wt.join("unsaved.txt"), "work\n").unwrap();
+        let head = resolve_commit(&wt, "HEAD").unwrap();
+        let timed_out = || -> Result<Option<String>> {
+            Err(anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timed out",
+            ))
+            .context("git status"))
+        };
+        let err = reset_pool_slot_with(&wt, "k", "atr/k", "main", &timed_out, &|_| {
+            unreachable!("no git runs")
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not resetting the slot"),
+            "{err:#}"
+        );
+        assert!(wt.join("unsaved.txt").exists(), "the work is still there");
+        assert_eq!(resolve_commit(&wt, "HEAD").unwrap(), head);
+        assert_ne!(
+            current_branch(&wt).as_deref(),
+            Some("atr/k"),
+            "no checkout -B"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_reset_step_stops_before_checkout_b() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        let head = resolve_commit(&wt, "HEAD").unwrap();
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let step = |args: &[&str]| -> std::io::Result<std::process::ExitStatus> {
+            seen.borrow_mut().push(args.join(" "));
+            if args == ["clean", "-fd"] {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "command timed out",
+                ));
+            }
+            quiet_git().args(args).current_dir(&wt).git_status()
+        };
+        let err = reset_pool_slot_with(&wt, "k", "atr/k", "main", &|| Ok(None), &step).unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        assert_eq!(*seen.borrow(), ["reset --hard", "clean -fd"]);
+        assert_eq!(resolve_commit(&wt, "HEAD").unwrap(), head);
+        assert_ne!(
+            current_branch(&wt).as_deref(),
+            Some("atr/k"),
+            "no checkout -B"
+        );
+    }
+
+    #[test]
+    fn an_unknown_unpushed_count_keeps_the_work_and_the_slot() {
+        let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+        assert!(unpushed_count(Err(timed_out())).is_err());
+        let out = |code: i32, stdout: &str| std::process::Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: b"fatal".to_vec(),
+        };
+        assert_eq!(unpushed_count(Ok(out(0, "3\n"))).unwrap(), 3);
+        assert_eq!(unpushed_count(Ok(out(0, "0\n"))).unwrap(), 0);
+        assert!(unpushed_count(Ok(out(128, ""))).is_err(), "failed command");
+        assert!(unpushed_count(Ok(out(0, "oops"))).is_err(), "not a number");
+
+        // A tree with a commit nothing else has, and a count that timed out:
+        // nothing is saved or released, and the tree is as it was.
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        git_ok(&wt, &["checkout", "-q", "-b", "atr/k"]).unwrap();
+        std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+        git_ok(&wt, &["add", "new.txt"]).unwrap();
+        git_ok(&wt, &["commit", "-qm", "work"]).unwrap();
+        let head = resolve_commit(&wt, "HEAD").unwrap();
+        let err = save_slot_work_with(&wt, &|| unpushed_count(Err(timed_out()))).unwrap_err();
+        assert!(format!("{err:#}").contains("unpushed commits"), "{err:#}");
+        assert_eq!(resolve_commit(&wt, "HEAD").unwrap(), head);
+        assert_eq!(current_branch(&wt).as_deref(), Some("atr/k"));
+        let refs = quiet_git()
+            .args(["for-each-ref", "refs/atr/leftover"])
+            .current_dir(&wt)
+            .git_output()
+            .unwrap();
+        assert!(refs.stdout.is_empty(), "nothing was saved");
+        // A count that did come back saves the commit.
+        assert!(save_slot_work_with(&wt, &|| Ok(1)).unwrap().is_some());
+    }
+
+    #[test]
+    fn trees_on_branch_checked_errors_when_git_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not a repository: `git worktree list` exits non-zero.
+        let err = trees_on_branch_checked(dir.path(), "main").unwrap_err();
+        assert!(format!("{err:#}").contains("worktree list"), "{err:#}");
     }
 
     #[test]

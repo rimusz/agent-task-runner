@@ -17,6 +17,7 @@ use crate::providers::{
     build_command_opts, classify_error_value, new_session_uuid, parse_line, session_id,
     supports_resume, ErrorClass, ParsedEvent,
 };
+use crate::util::GitRun;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -270,7 +271,7 @@ fn probe_dir() -> std::io::Result<PathBuf> {
     let _ = crate::util::git_capture()
         .args(["init", "-q"])
         .current_dir(&dir)
-        .output();
+        .git_output();
     Ok(dir)
 }
 
@@ -290,7 +291,7 @@ pub async fn probe_provider(p: &Provider, timeout: Duration) -> Check {
         detail,
         hint: Some(hint.to_string()),
     };
-    let dir = match probe_dir() {
+    let dir = match crate::util::blocking_here(probe_dir) {
         Ok(d) => d,
         Err(e) => return fail(format!("temp dir: {e}"), "check TMPDIR is writable"),
     };
