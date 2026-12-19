@@ -400,7 +400,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
 .meter .trend { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 0 8px; color: var(--ink-2); font-size: inherit; vertical-align: middle; }
 /* Touch screens and narrow windows: every control is at least 44 px tall. */
 @media (pointer: coarse), (max-width: 768px) {
-  button, select, input, summary, button.theme, .seg button, .work button, .work select, .rangepick select, .rangepick input { min-height: 44px; }
+  button, select, input, summary, button.theme, .seg button, .work button, .work select, .work input[type="search"], .rangepick select, .rangepick input { min-height: 44px; }
   summary { padding: 0 4px; }
 }
 </style>
@@ -486,7 +486,7 @@ function hero(o, lost, vers) {
   return mark(lv) + "<div>" +
     '<p class="headline">' + esc(lost ? "Down" : o.headline) + "</p>" +
     '<p class="summary">' + esc(lost || o.summary) + "</p>" +
-    (probs.length ? "<ul>" + probs.map(p => "<li>" + mark(p.level) + problemText(p) + "</li>").join("") + "</ul>" : "") +
+    (probs.length ? "<ul>" + probs.map((p, i) => "<li>" + mark(p.level) + problemText(p, i) + "</li>").join("") + "</ul>" : "") +
     (lost ? "" : versionsLine(vers)) +
     "</div>";
 }
@@ -757,9 +757,11 @@ function machine(w, i) {
 
 // A problem line that has rows behind it (#365) is a button that opens the
 // Work tab holding them (`tab`); the rows there carry a "stuck" badge.
-function problemText(p) {
+function problemText(p, i) {
   if (!p.tab || !TABS.some(x => x[0] === p.tab)) return "<span>" + esc(p.text) + "</span>";
-  return '<button type="button" class="goto" data-goto="' + esc(p.tab) + '" title="Show these tasks">' + esc(p.text) + "</button>";
+  // Several lines can share a tab (every stuck line is "failed"). The index
+  // is stable for a given headline, so a refresh puts focus back on this button.
+  return '<button type="button" class="goto" id="goto-' + i + '" data-goto="' + esc(p.tab) + '" title="Show these tasks">' + esc(p.text) + "</button>";
 }
 
 // Work tabs. The tab and the filters are kept between refreshes; Done and
@@ -821,7 +823,14 @@ function startTab(t, problems, days) {
 }
 // A headline problem opens its tab with no filter, so none of its rows is hidden.
 function goTo(st, tab) {
-  return Object.assign({}, st, {tab, picked: true, machine: "", provider: "", repo: "", q: ""});
+  return Object.assign({}, st, {tab, picked: true, machine: "", provider: "", repo: "", q: "", sortCol: "", sortDir: 1});
+}
+// On Finished, a smaller age is a newer row, so seconds ascending is newest
+// first. The announced direction follows the times on screen.
+function shownDir(tab, col, sortDir) {
+  const d = sortDir < 0 ? -1 : 1;
+  if (tab === "done" && col === "since") return -d;
+  return d;
 }
 // Sorting: the time column compares seconds (since_s: age_s, or elapsed for a
 // running row; the hub sends it as since_s), never the "12 min" / "2 h" label. Rows without one go last.
@@ -880,8 +889,9 @@ function workRow(r, when) {
 }
 function sortTh(label, key) {
   const on = work.sortCol === key;
-  const aria = on ? (work.sortDir < 0 ? "descending" : "ascending") : "none";
-  const mark = on ? (work.sortDir < 0 ? " ▾" : " ▴") : "";
+  const dir = shownDir(work.tab, key, work.sortDir);
+  const aria = on ? (dir < 0 ? "descending" : "ascending") : "none";
+  const mark = on ? (dir < 0 ? " ▾" : " ▴") : "";
   return '<th class="sortable" tabindex="0" role="columnheader" data-sort="' + key + '" aria-sort="' + aria + '">' + esc(label) + mark + "</th>";
 }
 function toggleSort(col) {
@@ -1261,6 +1271,10 @@ function paintWork() {
     work.tab = startTab(lastTasks, lastData.overall && lastData.overall.problems, work.days);
     work.picked = true;
   }
+  // While an IME composition is active in #q, leave #tasks untouched so the
+  // browser keeps the live input and composition session until compositionend
+  // runs applySearch once.
+  if (composing && $("q")) return;
   setHtml($("tasks"), tasks(lastTasks));
 }
 // The range picker (#338) drives the KPIs, the usage section and the Done
@@ -1323,12 +1337,16 @@ $("usage").addEventListener("click", e => {
 });
 $("tasks").addEventListener("click", e => {
   const th = e.target.closest("th.sortable");
-  if (th) { toggleSort(th.dataset.sort); return; }
+  if (th) { clearTimeout(composeTimer); composeTimer = null; toggleSort(th.dataset.sort); return; }
   const b = e.target.closest("button");
   if (!b) return;
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  const view = captureView();
   if (b.dataset.tab) Object.assign(work, {tab: b.dataset.tab, picked: true});
   paintWork();
   if (b.dataset.tab) toTop();
+  restoreView(view);
 });
 $("tasks").addEventListener("keydown", e => {
   const th = e.target.closest && e.target.closest("th.sortable");
@@ -1336,16 +1354,56 @@ $("tasks").addEventListener("keydown", e => {
   e.preventDefault();
   toggleSort(th.dataset.sort);
 });
-$("tasks").addEventListener("input", e => {
-  if (!e.target || e.target.id !== "q") return;
-  work.q = e.target.value;
-  const at = e.target.selectionStart;
+let composing = false;
+let composeTimer = null;
+function flushSearch(at) {
+  composeTimer = null;
+  if (composing) return;
+  const view = captureView();
+  const onQ = !view.spec || view.spec.id === "q";
   paintWork();
   toTop();
-  const q = $("q");
-  if (!q) return;
-  q.focus({preventScroll: true});
-  if (at != null && q.setSelectionRange) q.setSelectionRange(at, at);
+  if (onQ) {
+    const q = $("q");
+    if (!q) return;
+    q.focus({preventScroll: true});
+    if (at != null && q.setSelectionRange) q.setSelectionRange(at, at);
+  } else {
+    restoreView(view);
+  }
+}
+function applySearch(input) {
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  work.q = input.value;
+  flushSearch(input.selectionStart);
+}
+$("tasks").addEventListener("compositionstart", e => {
+  if (!e.target || e.target.id !== "q") return;
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  composing = true;
+});
+$("tasks").addEventListener("input", e => {
+  if (!e.target || e.target.id !== "q" || e.isComposing || composing) return;
+  applySearch(e.target);
+});
+function endComposition(input) {
+  composing = false;
+  work.q = input.value;
+  const at = input.selectionStart;
+  clearTimeout(composeTimer);
+  // Defer the redraw so an activating click or Tab that ended the IME session
+  // runs on the live DOM first and keeps focus on the activated control.
+  composeTimer = setTimeout(() => flushSearch(at), 0);
+}
+$("tasks").addEventListener("compositionend", e => {
+  if (!e.target || e.target.id !== "q") return;
+  endComposition(e.target);
+});
+$("tasks").addEventListener("focusout", e => {
+  if (!e.target || e.target.id !== "q" || !composing) return;
+  endComposition(e.target);
 });
 // Another tab or filter starts at the top of its list; a refresh keeps the
 // place (setHtml restores the box's scroll).
@@ -1356,9 +1414,13 @@ function toTop() {
 $("tasks").addEventListener("change", e => {
   const f = e.target.dataset && e.target.dataset.filter;
   if (!f) return;
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  const view = captureView();
   work[f] = e.target.value;
   paintWork();
   toTop();
+  restoreView(view);
 });
 // The open cards that still exist; the saved list drops the others.
 function keepKnown(open, names, key) {
@@ -1390,6 +1452,8 @@ $("usage").addEventListener("click", e => {
 $("hero").addEventListener("click", e => {
   const b = e.target.closest("button[data-goto]");
   if (!b) return;
+  clearTimeout(composeTimer);
+  composeTimer = null;
   Object.assign(work, goTo(work, b.dataset.goto));
   paintWork();
   toTop();
@@ -1405,16 +1469,35 @@ $("hero").addEventListener("click", e => {
 // keeps its scroll position, and an open details block stays open (the
 // Chart/Table switch lives inside one and redraws its section).
 function setHtml(el, html) {
-  if (el._html === html) return;
-  const boxes = el.querySelectorAll(".scroll, pre");
-  const kept = [...boxes].map(x => [x.scrollLeft, x.scrollTop]);
-  const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
-  el._html = html;
-  el.innerHTML = html;
-  el.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
-  el.querySelectorAll(".scroll, pre").forEach((x, i) => {
-    if (kept[i]) { x.scrollLeft = kept[i][0]; x.scrollTop = kept[i][1]; }
-  });
+  if (composing && el.querySelector("#q")) return;
+  if (el._setting) {
+    el._pending = html;
+    return;
+  }
+  el._setting = true;
+  try {
+    let next = html;
+    for (let pass = 0; pass < 8; pass++) {
+      el._pending = undefined;
+      if (el._html !== next) {
+        const boxes = el.querySelectorAll(".scroll, pre");
+        const kept = [...boxes].map(x => [x.scrollLeft, x.scrollTop]);
+        const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
+        el._html = next;
+        el.innerHTML = next;
+        el.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
+        el.querySelectorAll(".scroll, pre").forEach((x, i) => {
+          if (kept[i]) { x.scrollLeft = kept[i][0]; x.scrollTop = kept[i][1]; }
+        });
+      }
+      if (el._pending === undefined || el._pending === el._html) break;
+      if (composing && el.querySelector("#q")) break;
+      next = el._pending;
+    }
+  } finally {
+    el._setting = false;
+    el._pending = undefined;
+  }
 }
 // A refresh redraws sections. Remember the focused control (by id, or by
 // data-machine / data-provider / data-view / data-tab / data-sort / data-filter / data-goto) and the
@@ -1447,6 +1530,9 @@ function restoreView(v) {
     const all = document.querySelectorAll("[data-" + spec.k + "]");
     el = [...all].find(x => x.dataset[spec.k] === spec.v);
   }
+  // Calling setSelectionRange on #q during an active IME composition commits
+  // or cancels it in Chromium; #tasks was skipped so #q is still focused.
+  if (el && composing && el.id === "q" && document.activeElement === el) return;
   if (el && document.activeElement !== el && el.focus) el.focus({preventScroll: true});
   if (el && spec.s != null && el.setSelectionRange) {
     try { el.setSelectionRange(spec.s, spec.e); } catch (err) {}
