@@ -4,6 +4,8 @@
 //! an app repo issue ended "still NOT PROVEN" and the hub woke `passed`.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use atr::hub::LaneOutcome;
 use common::Harness;

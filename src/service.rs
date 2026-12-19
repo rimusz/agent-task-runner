@@ -2084,7 +2084,6 @@ mod tests {
     #[test]
     fn launcher_exports_plain_serve_env_lines_to_atr() {
         // `JAVA_HOME=...` without `export` in serve-env.sh must reach atr serve.
-        use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let cfg_dir = home.path().join(".config/atr");
         fs::create_dir_all(&cfg_dir).unwrap();
@@ -2095,8 +2094,7 @@ mod tests {
         .unwrap();
         let out = home.path().join("env.txt");
         let fake = home.path().join("fake-atr");
-        fs::write(&fake, format!("#!/bin/sh\nenv > \"{}\"\n", out.display())).unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&fake, format!("#!/bin/sh\nenv > \"{}\"\n", out.display()));
         let launcher = home.path().join("atr-serve.sh");
         fs::write(&launcher, render_serve_sh(&fake)).unwrap();
         let st = std::process::Command::new("/bin/sh")
@@ -3387,17 +3385,11 @@ mod tests {
     /// PATH is a file that only notes that it was reached, and the callers
     /// use a uid no user of the host has.
     fn run_restore_block(shell: &str, block: &str, late: u32, rc5: u32) -> BlockRun {
-        use std::os::unix::fs::PermissionsExt;
         let w = tempfile::tempdir().unwrap();
         let bin = w.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let guard = bin.join("launchctl");
-        fs::write(
-            &guard,
-            "#!/bin/sh\necho \"the real launchctl was reached: $*\" >> \"$W/violations\"\nexit 99\n",
-        )
-        .unwrap();
-        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&guard, "#!/bin/sh\necho \"the real launchctl was reached: $*\" >> \"$W/violations\"\nexit 99\n");
         let script = format!(
             "{}\n{block}\n",
             include_str!("../tests/fixtures/restore-block-harness.sh")

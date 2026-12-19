@@ -2200,9 +2200,7 @@ mod tests {
         let wt = task_tree(dir.path());
         std::fs::write(wt.join("README.md"), "changed\n").unwrap();
         let hook = dir.path().join("stall.sh");
-        std::fs::write(&hook, "#!/bin/sh\nsleep 30\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&hook, "#!/bin/sh\nsleep 30\n");
         git_in(&wt, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
 
         let started = std::time::Instant::now();

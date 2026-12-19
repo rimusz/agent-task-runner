@@ -1584,7 +1584,7 @@ fn real_gh_list_reads_prs_when_issue_list_is_empty() {
     let log = dir.path().join("log");
     let gh = dir.path().join("gh");
     let log_s = log.display().to_string().replace('\'', "");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &gh,
         format!(
             r#"#!/bin/sh
@@ -1597,15 +1597,7 @@ esac
 "#,
             log = log_s,
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut p = std::fs::metadata(&gh).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&gh, p).unwrap();
-    }
+    );
     let cfg = crate::config::parse_config_toml(
         r#"
 [[provider]]
@@ -2968,7 +2960,7 @@ fn new_head_sha_does_not_supersede_open_coding_cycle() {
 fn real_gh_parses_head_sha_and_inspects_pr_or_issue_and_closed_state() {
     let dir = tempfile::tempdir().unwrap();
     let gh = dir.path().join("gh");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &gh,
         r#"#!/bin/sh
 case "$1 $2 $3" in
@@ -2981,15 +2973,7 @@ case "$1 $2 $3" in
   *) exit 1 ;;
 esac
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut p = std::fs::metadata(&gh).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&gh, p).unwrap();
-    }
+    );
     let cfg = crate::config::parse_config_toml(
         "[[provider]]\nname=\"claude\"\nkind=\"claude\"\ncli=\"/bin/true\"\n",
     )
@@ -4495,14 +4479,7 @@ fn real_gh_lists_repo_labels_and_the_fake_refuses_a_missing_one() {
     let dir = tempfile::tempdir().unwrap();
     // A copy keeps the fixture's state (gh-state/ beside it) in the temp dir.
     let gh = dir.path().join("fake-gh-hub.sh");
-    std::fs::write(&gh, include_str!("../../tests/fixtures/fake-gh-hub.sh")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut p = std::fs::metadata(&gh).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&gh, p).unwrap();
-    }
+    crate::test_exec::write_exec(&gh, include_str!("../../tests/fixtures/fake-gh-hub.sh"));
     let run = |args: &[&str]| {
         crate::util::retry_exec_busy(|| std::process::Command::new(&gh).args(args).output())
             .unwrap()

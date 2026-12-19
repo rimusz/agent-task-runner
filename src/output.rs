@@ -2130,7 +2130,6 @@ mod tests {
     use std::process::Command;
 
     use crate::config::load_config;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     struct Env {
@@ -2147,17 +2146,12 @@ mod tests {
         crate::worktree::init_sample_repo(&repo).unwrap();
         let gh_log = d.join("gh.log");
         let gh = d.join("gh");
-        std::fs::write(
-            &gh,
-            format!(
+        crate::test_exec::write_exec(&gh, format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \"$*\" in *--body-file*) cat >> '{}';; esac\necho '---' >> '{}'\nif [ \"$1\" = pr ]; then echo 'https://github.com/o/r/pull/77'; fi\nexit 0\n",
                 gh_log.display(),
                 gh_log.display(),
                 gh_log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         std::fs::write(d.join("p.md"), "p\n").unwrap();
         let cfg_path = d.join("config.toml");
         std::fs::write(
@@ -2717,7 +2711,7 @@ cli = "/bin/true"
         let d = e.dir.path();
         let sha = crate::worktree::resolve_commit(&e.repo, "HEAD").unwrap();
         std::fs::write(d.join("comments.json"), comments(&sha)).unwrap();
-        std::fs::write(
+        crate::test_exec::write_exec(
             d.join("gh"),
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\ncase \"$*\" in *--body-file*|*--input*) cat >> '{log}';; esac\necho '---' >> '{log}'\ncase \"$*\" in *comments\\ --paginate*) cat '{c}';; 'api user --jq .login') echo atr-bot;; *PATCH*) [ -e '{pf}' ] && {{ echo 'HTTP 403' >&2; exit 1; }};; esac\nexit 0\n",
@@ -2725,8 +2719,7 @@ cli = "/bin/true"
                 c = d.join("comments.json").display(),
                 pf = d.join("patch-fails").display()
             ),
-        )
-        .unwrap();
+        );
         {
             let mut cfg = e.shared.config.write().unwrap();
             let mut repo = cfg.shorthand_repo();

@@ -107,6 +107,10 @@ pub mod task;
 pub mod telegram;
 pub mod telegram_health;
 pub mod telegram_setup;
+#[cfg(test)]
+pub(crate) mod test_exec;
+#[cfg(test)]
+mod test_exec_tests;
 pub mod tgagent;
 pub mod tincan;
 pub mod triage;

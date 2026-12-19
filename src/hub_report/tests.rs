@@ -1325,15 +1325,10 @@ github = "example/other-repo"
     let hd = d.path().join("hub");
     std::fs::create_dir_all(&hd).unwrap();
     let bin = hd.join("tincan");
-    std::fs::copy(
+    crate::test_exec::copy_exec(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
         &bin,
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     // The hub decides: its own owner of `app` (found by the key, as the
     // checkout paths differ), not the worker's. An agent the hub's config
     // does not name is never sent to.
@@ -1876,15 +1871,10 @@ fn a_hub_that_cannot_send_refuses_and_the_worker_sends_it() {
     let wd = d.path().join("worker");
     std::fs::create_dir_all(&wd).unwrap();
     let bin = wd.join("tincan");
-    std::fs::copy(
+    crate::test_exec::copy_exec(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
         &bin,
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let worker = shared_with(
         &wd,
         &format!(

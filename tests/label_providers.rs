@@ -4,6 +4,8 @@
 //! stays queued (with a status reason) when the list is strict.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use atr::config::LabelPolicy;
 use atr::SubmitOpts;

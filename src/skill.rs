@@ -321,7 +321,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_detects_fake_clis() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let bin = tmp.path().join("bin");
@@ -329,8 +328,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         for name in ["codex", "cursor-agent"] {
             let p = bin.join(name);
-            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_exec(&p, "#!/bin/sh\nexit 0\n");
         }
         let env = crate::detect::DetectEnv {
             path: bin.as_os_str().to_owned(),
