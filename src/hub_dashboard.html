@@ -1337,12 +1337,16 @@ $("usage").addEventListener("click", e => {
 });
 $("tasks").addEventListener("click", e => {
   const th = e.target.closest("th.sortable");
-  if (th) { toggleSort(th.dataset.sort); return; }
+  if (th) { clearTimeout(composeTimer); composeTimer = null; toggleSort(th.dataset.sort); return; }
   const b = e.target.closest("button");
   if (!b) return;
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  const view = captureView();
   if (b.dataset.tab) Object.assign(work, {tab: b.dataset.tab, picked: true});
   paintWork();
   if (b.dataset.tab) toTop();
+  restoreView(view);
 });
 $("tasks").addEventListener("keydown", e => {
   const th = e.target.closest && e.target.closest("th.sortable");
@@ -1350,28 +1354,56 @@ $("tasks").addEventListener("keydown", e => {
   e.preventDefault();
   toggleSort(th.dataset.sort);
 });
-function applySearch(input) {
-  work.q = input.value;
-  const at = input.selectionStart;
+let composing = false;
+let composeTimer = null;
+function flushSearch(at) {
+  composeTimer = null;
+  if (composing) return;
+  const view = captureView();
+  const onQ = !view.spec || view.spec.id === "q";
   paintWork();
   toTop();
-  const q = $("q");
-  if (!q) return;
-  q.focus({preventScroll: true});
-  if (at != null && q.setSelectionRange) q.setSelectionRange(at, at);
+  if (onQ) {
+    const q = $("q");
+    if (!q) return;
+    q.focus({preventScroll: true});
+    if (at != null && q.setSelectionRange) q.setSelectionRange(at, at);
+  } else {
+    restoreView(view);
+  }
 }
-let composing = false;
+function applySearch(input) {
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  work.q = input.value;
+  flushSearch(input.selectionStart);
+}
 $("tasks").addEventListener("compositionstart", e => {
-  if (e.target && e.target.id === "q") composing = true;
+  if (!e.target || e.target.id !== "q") return;
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  composing = true;
 });
 $("tasks").addEventListener("input", e => {
   if (!e.target || e.target.id !== "q" || e.isComposing || composing) return;
   applySearch(e.target);
 });
+function endComposition(input) {
+  composing = false;
+  work.q = input.value;
+  const at = input.selectionStart;
+  clearTimeout(composeTimer);
+  // Defer the redraw so an activating click or Tab that ended the IME session
+  // runs on the live DOM first and keeps focus on the activated control.
+  composeTimer = setTimeout(() => flushSearch(at), 0);
+}
 $("tasks").addEventListener("compositionend", e => {
   if (!e.target || e.target.id !== "q") return;
-  composing = false;
-  applySearch(e.target);
+  endComposition(e.target);
+});
+$("tasks").addEventListener("focusout", e => {
+  if (!e.target || e.target.id !== "q" || !composing) return;
+  endComposition(e.target);
 });
 // Another tab or filter starts at the top of its list; a refresh keeps the
 // place (setHtml restores the box's scroll).
@@ -1382,9 +1414,13 @@ function toTop() {
 $("tasks").addEventListener("change", e => {
   const f = e.target.dataset && e.target.dataset.filter;
   if (!f) return;
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  const view = captureView();
   work[f] = e.target.value;
   paintWork();
   toTop();
+  restoreView(view);
 });
 // The open cards that still exist; the saved list drops the others.
 function keepKnown(open, names, key) {
@@ -1416,6 +1452,8 @@ $("usage").addEventListener("click", e => {
 $("hero").addEventListener("click", e => {
   const b = e.target.closest("button[data-goto]");
   if (!b) return;
+  clearTimeout(composeTimer);
+  composeTimer = null;
   Object.assign(work, goTo(work, b.dataset.goto));
   paintWork();
   toTop();

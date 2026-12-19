@@ -3694,11 +3694,12 @@ fn assert_real_ime_composition_and_reentry(v: &Value) {
     assert_eq!(updated["value"], "zzzz\u{4e2d}", "{updated}");
     assert_eq!(updated["rows"], before_rows, "{updated}");
 
-    // Commit the composition via CDP Input.insertText: compositionend runs
-    // applySearch once and filters the rows.
+    // Commit the composition via CDP Input.insertText: compositionend clears
+    // composing and defers the redraw to the next tick, keeping focus on #q.
     cdp.call("Input.insertText", json!({"text": "zzzz\u{4e2d}"}));
     let committed = cdp.eval(
-        r##"(() => {
+        r##"(async () => {
+  await new Promise(r => setTimeout(r, 20));
   const q = document.getElementById("q");
   return {
     composing,
@@ -3718,6 +3719,112 @@ fn assert_real_ime_composition_and_reentry(v: &Value) {
     assert_eq!(
         committed["rows"], 0,
         "rows were not filtered after composition ended: {committed}"
+    );
+
+    // Ending a composition by Tabbing to the next filter control commits the
+    // query and leaves focus on that filter rather than forcing it back to #q.
+    cdp.eval(
+        r##"(() => {
+  work.q = "";
+  paintWork();
+  document.getElementById("q").focus();
+})()"##,
+    );
+    cdp.call(
+        "Input.imeSetComposition",
+        json!({"text": "two", "selectionStart": 3, "selectionEnd": 3}),
+    );
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        json!({"type": "rawKeyDown", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}),
+    );
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        json!({"type": "keyUp", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}),
+    );
+    let after_tab = cdp.eval(
+        r##"(async () => {
+  await new Promise(r => setTimeout(r, 30));
+  const q = document.getElementById("q");
+  const a = document.activeElement;
+  return {
+    composing,
+    workQ: work.q,
+    qValue: q ? q.value : null,
+    activeFilter: a && a.dataset ? a.dataset.filter : null,
+    rows: document.querySelectorAll("#tasks tbody tr").length,
+  };
+})()"##,
+    );
+    assert_eq!(after_tab["composing"], false, "{after_tab}");
+    assert_eq!(after_tab["workQ"], "two", "{after_tab}");
+    assert_eq!(after_tab["qValue"], "two", "{after_tab}");
+    assert_eq!(
+        after_tab["activeFilter"], "machine",
+        "Tabbing out of composition did not keep focus on the machine filter: {after_tab}"
+    );
+    assert_eq!(
+        after_tab["rows"], 1,
+        "committed query did not filter after Tab: {after_tab}"
+    );
+
+    // Ending a composition by clicking another Work tab activates that tab,
+    // commits the query, and keeps focus on the tab button.
+    let btn_pos = cdp.eval(
+        r##"(() => {
+  work.q = "";
+  paintWork();
+  const q = document.getElementById("q");
+  q.focus();
+  const b = document.getElementById("tab-failed");
+  b.scrollIntoView({block: "center"});
+  const r = b.getBoundingClientRect();
+  return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+})()"##,
+    );
+    cdp.call(
+        "Input.imeSetComposition",
+        json!({"text": "app", "selectionStart": 3, "selectionEnd": 3}),
+    );
+    let bx = btn_pos["x"].as_i64().unwrap();
+    let by = btn_pos["y"].as_i64().unwrap();
+    cdp.call(
+        "Input.dispatchMouseEvent",
+        json!({"type": "mousePressed", "x": bx, "y": by, "button": "left", "clickCount": 1}),
+    );
+    cdp.call(
+        "Input.dispatchMouseEvent",
+        json!({"type": "mouseReleased", "x": bx, "y": by, "button": "left", "clickCount": 1}),
+    );
+    let after_click = cdp.eval(
+        r##"(async () => {
+  await new Promise(r => setTimeout(r, 30));
+  const q = document.getElementById("q");
+  const a = document.activeElement;
+  return {
+    composing,
+    tab: work.tab,
+    workQ: work.q,
+    qValue: q ? q.value : null,
+    activeId: a ? a.id : null,
+    rows: document.querySelectorAll("#tasks tbody tr").length,
+  };
+})()"##,
+    );
+    assert_eq!(after_click["composing"], false, "{after_click}");
+    assert_eq!(
+        after_click["tab"], "failed",
+        "clicking a tab during composition was dropped: {after_click}"
+    );
+    assert_eq!(after_click["workQ"], "app", "{after_click}");
+    assert_eq!(after_click["qValue"], "app", "{after_click}");
+    assert_eq!(
+        after_click["activeId"], "tab-failed",
+        "clicked tab lost focus after composition ended: {after_click}"
+    );
+    assert!(
+        after_click["rows"].as_u64().unwrap_or(0) >= 1,
+        "expected failed rows matching committed query: {after_click}"
     );
 
     // Re-entry guard: a synchronous DOM event during setHtml calling setHtml
