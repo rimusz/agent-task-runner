@@ -73,6 +73,10 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
     if task.status == "held" || !task.hold_reason.is_empty() {
         return Ok(false);
     }
+    // The dispatcher never runs a reflect task (#605): reconcile fails it.
+    if task.role == crate::lessons::REFLECT_ROLE {
+        return Ok(false);
+    }
     if last_finished_was_restarted(&shared.db, &run.task_key, run.id)? {
         tracing::warn!(
             task = %run.task_key,
@@ -337,6 +341,18 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
     if r.owner_alive() && r.owner_pid != Some(me.pid) {
         return Ok(false);
     }
+    // A reflect run belongs to the `lessons::reflect` call that started it,
+    // not to the dispatcher: it has no in-flight entry, and its CLI exits
+    // before that call records the outcome. Reaping it in that gap re-queued
+    // the hidden task and the dispatcher ran it a second time as a normal
+    // task (#605). While this process owns the run, leave it to its owner.
+    let reflect = shared
+        .db
+        .get_task(key)?
+        .is_some_and(|t| t.role == crate::lessons::REFLECT_ROLE);
+    if reflect && owned_by(&r, &me) {
+        return Ok(false);
+    }
     let pid_state = r.pid_state();
     if pid_state == crate::db::RunPidState::Live {
         return Ok(false);
@@ -352,7 +368,8 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
     }
     unpark_unverified_run(shared, key)?;
     let cfg = crate::util::read_or_recover(&shared.config).clone();
-    if cfg.selfheal.enabled && cfg.selfheal.reap && serve_dispatches(key) {
+    // A reflect run left by a dead process is failed below, never re-queued.
+    if cfg.selfheal.enabled && cfg.selfheal.reap && serve_dispatches(key) && !reflect {
         return crate::selfheal::reap_dead_run(shared, key, &r);
     }
     tracing::warn!(
@@ -375,6 +392,11 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// True when `run` was started by this very process (pid and start token).
+fn owned_by(run: &crate::db::RunRow, me: &crate::owner::OwnerId) -> bool {
+    run.owner_pid == Some(me.pid) && run.owner_started.as_deref() == Some(me.started.as_str())
 }
 
 /// `result_text` of a task parked by [`park_unverified_run`].

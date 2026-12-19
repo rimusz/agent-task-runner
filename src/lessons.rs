@@ -389,6 +389,11 @@ pub fn reflect_key(key: &str) -> String {
     format!("{key}-reflect")
 }
 
+/// Role of the hidden task a reflection runs under. [`reflect`] runs that
+/// task in-process and records its run itself; the dispatcher never runs
+/// it, so selfheal and restart recovery must never re-queue it (#605).
+pub const REFLECT_ROLE: &str = "reflect";
+
 fn tokens(text: &str) -> std::collections::HashSet<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -706,7 +711,7 @@ pub async fn reflect(
         None,
         Some("cli"),
     )?;
-    shared.db.set_task_role(&rkey, "reflect")?;
+    shared.db.set_task_role(&rkey, REFLECT_ROLE)?;
     shared.db.set_status(&rkey, "running")?;
     let root = cfg
         .state_db
