@@ -3209,6 +3209,72 @@ fn open_pr_command_fails_closed_when_worktree_cannot_be_read() {
 }
 
 #[test]
+fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let wt = seed_git_task(&shared, "df-retry");
+    // Corrupt the git index so `git diff HEAD` fails non-zero during capture.
+    let index_path = wt.join(".git/index");
+    let saved_index = std::fs::read(&index_path).unwrap();
+    std::fs::write(&index_path, "not an index").unwrap();
+
+    let payload = crate::output::capture(&shared, "df-retry").unwrap();
+    assert_eq!(payload["diff"], crate::output::GIT_DIFF_UNAVAILABLE);
+    let task = shared.db.get_task("df-retry").unwrap().unwrap();
+    assert!(
+        task.result_diff.is_empty(),
+        "unavailable placeholder must not be persisted"
+    );
+
+    // Alert card must not offer `/pr` when diff was unavailable
+    // (neither when empty nor if a caller stored the sentinel directly).
+    let cfg = shared.config.read().unwrap().clone();
+    let card = alert::build_task_alert(
+        &shared,
+        &cfg,
+        crate::notify::Event::Finished,
+        "finished df-retry",
+        &task,
+    );
+    assert!(
+        !card.text.contains("/pr df-retry"),
+        "must not offer /pr when diff was unavailable: {}",
+        card.text
+    );
+    let mut with_sentinel = task.clone();
+    with_sentinel.result_diff = crate::output::GIT_DIFF_UNAVAILABLE.into();
+    let card2 = alert::build_task_alert(
+        &shared,
+        &cfg,
+        crate::notify::Event::Finished,
+        "finished df-retry",
+        &with_sentinel,
+    );
+    assert!(
+        !card2.text.contains("/pr df-retry"),
+        "must not offer /pr when result_diff is the unavailable sentinel: {}",
+        card2.text
+    );
+
+    // While still unreadable, `/diff` reports unavailable cleanly.
+    match task_card::diff_reply(&shared, 42, "df-retry") {
+        task_card::DiffReply::Message(m) => {
+            assert!(m.contains(crate::output::GIT_DIFF_UNAVAILABLE), "{m}");
+        }
+        _ => panic!("expected unavailable message from diff_reply"),
+    }
+
+    // Restore the index: `/diff` retries live and renders the real diff.
+    std::fs::write(&index_path, saved_index).unwrap();
+    match task_card::diff_reply(&shared, 42, "df-retry") {
+        task_card::DiffReply::Inline(s) => {
+            assert!(s.contains("README.md") || s.contains("changed"), "{s}");
+        }
+        _ => panic!("expected live inline diff after recovery"),
+    }
+}
+
+#[test]
 fn open_pr_callback_edits_card_with_url_button() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();

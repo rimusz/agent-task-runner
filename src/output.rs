@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub fn result_payload(shared: &Shared, task: &Task) -> Value {
-    let raw_diff = if task.result_diff.trim().is_empty() {
+    let raw_diff = if !has_stored_diff(&task.result_diff) {
         task.worktree
             .as_deref()
             .map(|p| git_diff(Path::new(p)))
@@ -22,7 +22,7 @@ pub fn result_payload(shared: &Shared, task: &Task) -> Value {
 }
 
 pub async fn result_payload_async(shared: &Shared, task: &Task) -> Value {
-    let raw_diff = if task.result_diff.trim().is_empty() {
+    let raw_diff = if !has_stored_diff(&task.result_diff) {
         if let Some(wt) = task.worktree.clone() {
             tokio::task::spawn_blocking(move || git_diff(Path::new(&wt)))
                 .await
@@ -87,6 +87,17 @@ pub fn last_text(shared: &Shared, key: &str) -> String {
     crate::handoff::last_assistant_text(&events).unwrap_or_default()
 }
 
+/// Sentinel returned by [`git_diff`] when git times out, fails to spawn, or
+/// exits non-zero inside a git workspace. Never persisted to `tasks.result_diff`
+/// so later reads retry live and callers never mistake it for a real diff.
+pub const GIT_DIFF_UNAVAILABLE: &str = "(git diff unavailable)";
+
+/// True when `diff` holds a real diff (neither empty nor [`GIT_DIFF_UNAVAILABLE`]).
+pub fn has_stored_diff(diff: &str) -> bool {
+    let t = diff.trim();
+    !t.is_empty() && t != GIT_DIFF_UNAVAILABLE
+}
+
 pub fn git_diff(wt: &Path) -> String {
     if !crate::worktree::is_git_repo(wt) {
         return String::new();
@@ -103,7 +114,7 @@ pub fn git_diff(wt: &Path) -> String {
             }
             s
         }
-        _ => "(git diff unavailable)".into(),
+        _ => GIT_DIFF_UNAVAILABLE.into(),
     }
 }
 
@@ -126,11 +137,16 @@ pub(crate) fn capture_with(shared: &Shared, key: &str, text: Option<&str>) -> Re
         .as_deref()
         .map(|p| git_diff(Path::new(p)))
         .unwrap_or_default();
-    shared.db.set_task_result(key, &text, &diff, None)?;
+    let stored_diff = if has_stored_diff(&diff) {
+        diff.as_str()
+    } else {
+        ""
+    };
+    shared.db.set_task_result(key, &text, stored_diff, None)?;
     let mut task = task;
     task.result_text = text;
-    task.result_diff = diff;
-    Ok(result_payload(shared, &task))
+    task.result_diff = stored_diff.to_string();
+    Ok(build_result_payload(shared, &task, diff))
 }
 
 pub fn finalize(shared: &Shared, key: &str) -> Result<()> {
@@ -1383,6 +1399,9 @@ fn write_patch(task: &Task, workspace: WorkspaceKind, payload: &Value) -> Result
         anyhow::bail!("patch output needs a git workspace");
     }
     let diff = payload.get("diff").and_then(|v| v.as_str()).unwrap_or("");
+    if diff.trim() == GIT_DIFF_UNAVAILABLE {
+        anyhow::bail!("cannot write patch for {}: git diff unavailable", task.key);
+    }
     let path = patch_path(task);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -3432,7 +3451,7 @@ cli = "/bin/true"
     fn git_diff_says_unavailable_on_timeout_or_git_failure() {
         let (_dir, repo) = hung_status_repo();
         let d = crate::util::with_git_timeout(SHORT, || git_diff(&repo));
-        assert_eq!(d, "(git diff unavailable)");
+        assert_eq!(d, GIT_DIFF_UNAVAILABLE);
 
         // A git directory whose HEAD cannot be resolved exits non-zero.
         let broken = tempfile::tempdir().unwrap();
@@ -3442,7 +3461,68 @@ cli = "/bin/true"
             .status()
             .unwrap()
             .success());
-        assert_eq!(git_diff(broken.path()), "(git diff unavailable)");
+        assert_eq!(git_diff(broken.path()), GIT_DIFF_UNAVAILABLE);
+    }
+
+    #[test]
+    fn failed_diff_is_not_persisted_retries_live_and_fails_patch_delivery() {
+        let e = env();
+        let patch_out = e.dir.path().join("out.patch");
+        task(
+            &e,
+            "o-patch",
+            "patch",
+            &patch_out.to_string_lossy(),
+            "cli",
+            "done",
+        );
+        std::fs::write(e.repo.join("README.md"), "live edit\n").unwrap();
+        assert!(Command::new("git")
+            .args(["config", "core.fsmonitor", "sleep 20 #"])
+            .current_dir(&e.repo)
+            .status()
+            .unwrap()
+            .success());
+
+        crate::util::with_git_timeout(SHORT, || {
+            let payload = capture(&e.shared, "o-patch").unwrap();
+            assert_eq!(payload["diff"], GIT_DIFF_UNAVAILABLE);
+            // The placeholder is never persisted in `tasks.result_diff`.
+            let stored = e.shared.db.get_task("o-patch").unwrap().unwrap();
+            assert!(
+                stored.result_diff.is_empty(),
+                "must not store sentinel: {:?}",
+                stored.result_diff
+            );
+            // Patch output fails instead of writing the placeholder as a patch.
+            let err = finalize(&e.shared, "o-patch").unwrap_err();
+            assert!(
+                format!("{err:#}").contains("git diff unavailable"),
+                "{err:#}"
+            );
+            assert!(
+                !patch_out.exists(),
+                "patch file must not be written when diff is unavailable"
+            );
+        });
+
+        // Once git recovers, `result_payload` reads live and returns the real diff.
+        assert!(Command::new("git")
+            .args(["config", "--unset", "core.fsmonitor"])
+            .current_dir(&e.repo)
+            .status()
+            .unwrap()
+            .success());
+        let stored = e.shared.db.get_task("o-patch").unwrap().unwrap();
+        let recovered = result_payload(&e.shared, &stored);
+        assert!(
+            recovered["diff"]
+                .as_str()
+                .unwrap_or("")
+                .contains("+live edit"),
+            "expected live diff after recovery, got: {:?}",
+            recovered["diff"]
+        );
     }
 
     #[test]

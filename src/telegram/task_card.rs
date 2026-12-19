@@ -430,7 +430,7 @@ pub(super) fn diff_reply(shared: &Shared, chat: i64, key: &str) -> DiffReply {
     if !chat_may_see(chat, key) {
         return DiffReply::Message("that task is not for this chat".into());
     }
-    let diff = if t.result_diff.trim().is_empty() {
+    let diff = if !crate::output::has_stored_diff(&t.result_diff) {
         t.worktree
             .as_deref()
             .map(|p| crate::util::blocking_here(|| crate::output::git_diff(Path::new(p))))
@@ -438,6 +438,9 @@ pub(super) fn diff_reply(shared: &Shared, chat: i64, key: &str) -> DiffReply {
     } else {
         t.result_diff.clone()
     };
+    if diff.trim() == crate::output::GIT_DIFF_UNAVAILABLE {
+        return DiffReply::Message(format!("{key}: {}", crate::output::GIT_DIFF_UNAVAILABLE));
+    }
     let diff = redact_all(shared, &diff);
     if diff.trim().is_empty() {
         return DiffReply::Message(format!("no diff for {key}"));

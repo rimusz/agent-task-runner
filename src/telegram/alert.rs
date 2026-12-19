@@ -239,7 +239,7 @@ pub fn build_task_alert(
         result_text: task.result_text.clone(),
         hold_reason: task.hold_reason.clone(),
         is_git_repo: task.workspace_kind == "git",
-        has_git_diff: !task.result_diff.trim().is_empty(),
+        has_git_diff: crate::output::has_stored_diff(&task.result_diff),
         host: short_hostname(),
         provider,
         model,
