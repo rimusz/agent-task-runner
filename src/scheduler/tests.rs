@@ -4826,6 +4826,138 @@ fn finish_waiting_stores_the_final_message_before_the_task_shows_waiting() {
 }
 
 #[test]
+fn finish_waiting_patch_diff_timeout_parks_needs_attention_without_finished_notify() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "t"],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+        &["config", "core.fsmonitor", "sleep 20 #"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("edit.txt"), "hello\n").unwrap();
+
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let cli = existing_true_cli();
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{repo}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[hub_report]
+enabled = true
+hub_url = "http://127.0.0.1:1"
+worker = "w1"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+        repo = repo.display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    // Direct alert cards into `meta` (`hub_alert:*`) synchronously so we can
+    // inspect exactly which notify events fired.
+    shared.db.meta_set("hub_chat_alerts", "1").unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE seen_statuses (status TEXT);
+             CREATE TRIGGER record_status AFTER UPDATE OF status ON tasks
+             BEGIN INSERT INTO seen_statuses VALUES (NEW.status); END;",
+        )
+        .unwrap();
+    }
+
+    let key = "patch-timeout";
+    let patch_out = dir.path().join("out.patch");
+    shared
+        .db
+        .upsert_task_spec(
+            key,
+            &repo.to_string_lossy(),
+            None,
+            Some("git"),
+            Some("patch"),
+            Some(&patch_out.to_string_lossy()),
+            Some("cli"),
+        )
+        .unwrap();
+    shared
+        .db
+        .set_worktree(key, &repo.to_string_lossy())
+        .unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    let run = shared.db.start_run(key, "claude", "m").unwrap();
+    shared
+        .db
+        .insert_event(
+            run,
+            "result",
+            &serde_json::json!({"type": "result", "subtype": "success", "result": "made edit"})
+                .to_string(),
+        )
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+
+    crate::util::with_git_timeout(std::time::Duration::from_millis(400), || {
+        finish_waiting(&shared, &cfg, key, "claude", false).unwrap();
+    });
+
+    assert!(!patch_out.exists(), "patch file must not be written");
+    let task = shared.db.get_task(key).unwrap().unwrap();
+    assert_eq!(task.status, "needs_attention");
+    assert!(
+        task.result_text.contains("Delivery failed:")
+            && task.result_text.contains("git diff unavailable"),
+        "expected delivery error in result_text, got: {}",
+        task.result_text
+    );
+    assert!(
+        task.result_diff.is_empty(),
+        "placeholder must not be persisted"
+    );
+
+    // Status transitioned to `needs_attention` without ever flashing `waiting`.
+    let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+    let statuses: Vec<String> = conn
+        .prepare("SELECT status FROM seen_statuses")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(!statuses.iter().any(|s| s == "waiting"), "{statuses:?}");
+    assert_eq!(statuses.last().map(String::as_str), Some("needs_attention"));
+
+    // Only NeedsAttention alert was recorded; no Finished notify fired.
+    let held = shared.db.meta_with_prefix("hub_alert:").unwrap();
+    let events: Vec<String> = held
+        .iter()
+        .filter_map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).ok())
+        .filter_map(|v| v["alert"]["event"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(events, vec!["needs_attention".to_string()]);
+}
+
+#[test]
 fn a_stated_quota_reset_holds_even_the_task_whose_session_is_on_that_provider() {
     // #361: a task resumed with `--conversation` on agy went straight back to
     // agy after its quota error. A plain cooldown still lets the session's

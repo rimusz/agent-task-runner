@@ -2674,6 +2674,36 @@ mod tests {
         // detach_branch_elsewhere fails closed when git worktree list fails.
         let plain = tempfile::tempdir().unwrap();
         assert!(detach_branch_elsewhere(plain.path(), &wt, "atr/k").is_err());
+
+        // detach_branch_elsewhere also fails closed when `git checkout --detach`
+        // exits non-zero in a worktree holding the target branch.
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let holder = repo_dir.path().join("holder");
+        let keep = repo_dir.path().join("keep");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "atr/k",
+                holder.to_str().unwrap(),
+            ],
+        );
+        git_in(
+            &repo,
+            &["worktree", "add", "-q", "--detach", keep.to_str().unwrap()],
+        );
+        let holder_git_dir = git_out(&holder, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::write(Path::new(&holder_git_dir).join("index.lock"), "").unwrap();
+        let err = detach_branch_elsewhere(&repo, &keep, "atr/k").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("checkout --detach failed"),
+            "{err:#}"
+        );
     }
 
     #[test]

@@ -561,13 +561,51 @@ pub(super) fn finish_waiting(
             // stays the previous one until `finalize` replaces it.
             store_final_text(shared, key)?;
         }
-        shared
-            .db
-            .set_status(key, if more { "queued" } else { "waiting" })?;
         if more {
+            shared.db.set_status(key, "queued")?;
             shared.kick.notify_waiters();
-        } else if let Err(e) = crate::output::finalize(shared, key) {
-            tracing::warn!(task = %key, "output delivery: {e:#}");
+        } else {
+            let is_patch = shared.db.get_task(key)?.is_some_and(|t| {
+                crate::task::OutputKind::parse(&t.output_kind).ok()
+                    == Some(crate::task::OutputKind::Patch)
+            });
+            if is_patch {
+                if let Err(e) = crate::output::finalize(shared, key) {
+                    tracing::warn!(task = %key, "output delivery: {e:#}");
+                    let task = shared.db.get_task(key)?.unwrap_or_default();
+                    let text = crate::output::last_text(shared, key);
+                    let report = if text.trim().is_empty() {
+                        format!("Delivery failed: {e:#}")
+                    } else {
+                        format!("Delivery failed: {e:#}\n\n{text}")
+                    };
+                    shared
+                        .db
+                        .set_task_result(key, &report, &task.result_diff, None)?;
+                    shared.db.set_status(key, "needs_attention")?;
+                    notify_run_key(
+                        shared,
+                        cfg,
+                        notify::Event::NeedsAttention,
+                        &format!("needs_attention {key} (delivery failed: {e:#})"),
+                        key,
+                        shadow,
+                    );
+                    return Ok(());
+                }
+                let more = !shared.db.pending_messages(key)?.is_empty();
+                shared
+                    .db
+                    .set_status(key, if more { "queued" } else { "waiting" })?;
+                if more {
+                    shared.kick.notify_waiters();
+                }
+            } else {
+                shared.db.set_status(key, "waiting")?;
+                if let Err(e) = crate::output::finalize(shared, key) {
+                    tracing::warn!(task = %key, "output delivery: {e:#}");
+                }
+            }
         }
     }
     // After finalize so `pr=` is set when atr opened a pull request.
