@@ -283,7 +283,12 @@ pub(super) async fn dispatch_matching(
         let Some(task) = key_try!(isolate, pauses, &key, shared.db.get_task(&key)) else {
             continue;
         };
-        if task.role == "parent" || task.role == "compare" {
+        // A reflect task runs only inside `lessons::reflect`: a queued
+        // reflect row, from any path, is never dispatched as a task (#605).
+        if task.role == "parent"
+            || task.role == "compare"
+            || task.role == crate::lessons::REFLECT_ROLE
+        {
             continue;
         }
         let cfg = crate::util::read_or_recover(&shared.config).clone();

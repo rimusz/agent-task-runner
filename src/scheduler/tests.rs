@@ -1514,6 +1514,123 @@ fn wait_exit(child: &mut std::process::Child, ms: u64) -> bool {
     false
 }
 
+/// The state `lessons::reflect` is in after its CLI exited and before it
+/// records the outcome: the hidden reflect task `running`, its run open with
+/// a gone PID, and no in-flight entry (reflect runs never have one).
+fn open_reflect_run_with_exited_cli(shared: &Shared, key: &str) -> i64 {
+    let rkey = crate::lessons::reflect_key(key);
+    shared
+        .db
+        .upsert_task_spec(
+            &rkey,
+            "",
+            None,
+            Some("none"),
+            Some("text"),
+            None,
+            Some("cli"),
+        )
+        .unwrap();
+    shared
+        .db
+        .set_task_role(&rkey, crate::lessons::REFLECT_ROLE)
+        .unwrap();
+    shared.db.set_status(&rkey, "running").unwrap();
+    let run = shared.db.start_run(&rkey, "claude", "m").unwrap();
+    let mut child = spawn_sleeper();
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    run
+}
+
+/// #605: reconcile ran between the reflect CLI's exit and `reflect`
+/// recording its outcome. Selfheal reaped the run and re-queued the hidden
+/// task with a continue message, so the dispatcher ran it a second time as
+/// a normal task (two reflect runs).
+#[test]
+fn reconcile_leaves_a_live_reflect_run_to_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let run = open_reflect_run_with_exited_cli(&shared, "work-605");
+    let rkey = crate::lessons::reflect_key("work-605");
+
+    reconcile(&shared).unwrap();
+
+    let t = shared.db.get_task(&rkey).unwrap().unwrap();
+    assert_eq!(t.status, "running", "{}", t.result_text);
+    assert!(t.result_text.is_empty(), "{}", t.result_text);
+    assert!(shared.db.pending_messages(&rkey).unwrap().is_empty());
+    assert!(!shared.db.runnable_keys().unwrap().contains(&rkey));
+    assert_eq!(shared.db.open_run_for_task(&rkey).unwrap(), Some(run));
+    // `reflect` then records its own outcome: one run, nothing to dispatch.
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    shared.db.set_status(&rkey, "done").unwrap();
+    reconcile(&shared).unwrap();
+    let runs = shared.db.list_runs(Some(&rkey)).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome.as_deref(), Some("success"));
+    assert_eq!(shared.db.get_task(&rkey).unwrap().unwrap().status, "done");
+}
+
+/// #605: a reflect row queued with a pending message (selfheal did this
+/// before the fix) is never claimed and run by the dispatcher as a task.
+#[tokio::test]
+async fn dispatch_never_runs_a_queued_reflect_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let rkey = crate::lessons::reflect_key("work-607");
+    shared.db.upsert_task(&rkey, "/etc", None).unwrap();
+    shared
+        .db
+        .set_task_role(&rkey, crate::lessons::REFLECT_ROLE)
+        .unwrap();
+    shared.db.set_status(&rkey, "queued").unwrap();
+    shared
+        .db
+        .enqueue_message(&rkey, crate::prompt::REAP_CONTINUE, "selfheal")
+        .unwrap();
+    assert!(shared.db.runnable_keys().unwrap().contains(&rkey));
+
+    dispatch_available(&shared).await.unwrap();
+
+    assert_eq!(shared.db.get_task(&rkey).unwrap().unwrap().status, "queued");
+    assert!(!crate::util::lock_or_recover(&shared.inflight).contains_key(&rkey));
+    assert!(shared.db.list_runs(Some(&rkey)).unwrap().is_empty());
+    assert_eq!(shared.db.pending_messages(&rkey).unwrap().len(), 1);
+}
+
+/// A reflect run left open by a dead `atr serve` is failed, never re-queued
+/// by selfheal or restart recovery: the dispatcher must not run it (#605).
+#[test]
+fn a_dead_owners_reflect_run_is_failed_not_requeued() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let run = open_reflect_run_with_exited_cli(&shared, "work-606");
+    let rkey = crate::lessons::reflect_key("work-606");
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner(&rkey, None).unwrap();
+    // A reflect row the dispatcher wrongly ran before this fix has a
+    // worktree, which is what restart recovery needs to resume a task.
+    let wt = dir.path().join("reflect-wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    shared
+        .db
+        .set_worktree(&rkey, &wt.display().to_string())
+        .unwrap();
+
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 0);
+    assert!(reconcile(&shared).unwrap() >= 1);
+
+    let t = shared.db.get_task(&rkey).unwrap().unwrap();
+    assert_eq!(t.status, "failed", "{}", t.result_text);
+    assert!(shared.db.pending_messages(&rkey).unwrap().is_empty());
+    assert!(!shared.db.runnable_keys().unwrap().contains(&rkey));
+    let runs = shared.db.list_runs(Some(&rkey)).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome.as_deref(), Some("failed"));
+}
+
 #[test]
 fn reap_orphans_at_start_kills_left_over_cli_and_selfheal_requeues() {
     // Regression (#5 item 5): serve was SIGKILLed while a CLI ran in its

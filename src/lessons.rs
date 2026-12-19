@@ -389,6 +389,11 @@ pub fn reflect_key(key: &str) -> String {
     format!("{key}-reflect")
 }
 
+/// Role of the hidden task a reflection runs under. [`reflect`] runs that
+/// task in-process and records its run itself; the dispatcher never runs
+/// it, so selfheal and restart recovery must never re-queue it (#605).
+pub const REFLECT_ROLE: &str = "reflect";
+
 fn tokens(text: &str) -> std::collections::HashSet<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -706,7 +711,7 @@ pub async fn reflect(
         None,
         Some("cli"),
     )?;
-    shared.db.set_task_role(&rkey, "reflect")?;
+    shared.db.set_task_role(&rkey, REFLECT_ROLE)?;
     shared.db.set_status(&rkey, "running")?;
     let root = cfg
         .state_db
@@ -957,7 +962,7 @@ mod tests {
     fn roles() {
         assert!(role_gets_lessons("worker"));
         assert!(role_gets_lessons(""));
-        for r in ["plan", "review", "reflect", "parent"] {
+        for r in ["plan", "review", REFLECT_ROLE, "parent"] {
             assert!(!role_gets_lessons(r), "{r}");
         }
     }
@@ -1002,7 +1007,7 @@ mod tests {
             block_for_task(&cfg, &db, &task, false, false).is_none(),
             "non-git"
         );
-        for role in ["plan", "review", "reflect", "parent"] {
+        for role in ["plan", "review", REFLECT_ROLE, "parent"] {
             task.role = role.into();
             assert!(
                 block_for_task(&cfg, &db, &task, false, true).is_none(),
@@ -1263,7 +1268,7 @@ mod tests {
             Some("cli"),
         )
         .unwrap();
-        db.set_task_role(&rkey, "reflect").unwrap();
+        db.set_task_role(&rkey, REFLECT_ROLE).unwrap();
         db.set_status(&rkey, "running").unwrap();
         let run_id = db.start_run(&rkey, "claude", "sonnet").unwrap();
         let turn_id = db.start_turn(run_id, &rkey).unwrap();

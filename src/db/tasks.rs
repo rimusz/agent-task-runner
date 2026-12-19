@@ -1,4 +1,5 @@
 use super::*;
+use crate::lessons::REFLECT_ROLE;
 
 fn alloc_claim_key(key: &str) -> String {
     format!("alloc:{key}")
@@ -265,7 +266,7 @@ impl Db {
     pub fn list_tasks(&self) -> Result<Vec<Task>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_SELECT} FROM tasks WHERE role != 'reflect' ORDER BY updated DESC"
+            "SELECT {TASK_SELECT} FROM tasks WHERE role != '{REFLECT_ROLE}' ORDER BY updated DESC"
         ))?;
         let rows = stmt.query_map([], row_to_task)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -279,7 +280,7 @@ impl Db {
         let conn = self.lock();
         let marks = vec!["?"; statuses.len()].join(", ");
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_SELECT} FROM tasks WHERE role != 'reflect' AND status IN ({marks}) ORDER BY updated DESC"
+            "SELECT {TASK_SELECT} FROM tasks WHERE role != '{REFLECT_ROLE}' AND status IN ({marks}) ORDER BY updated DESC"
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(statuses.iter()), row_to_task)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -658,7 +659,7 @@ impl Db {
     pub fn children_of(&self, parent: &str) -> Result<Vec<Task>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_SELECT} FROM tasks WHERE parent_key = ?1 AND role != 'reflect' ORDER BY updated DESC"
+            "SELECT {TASK_SELECT} FROM tasks WHERE parent_key = ?1 AND role != '{REFLECT_ROLE}' ORDER BY updated DESC"
         ))?;
         let rows = stmt.query_map(params![parent], row_to_task)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
