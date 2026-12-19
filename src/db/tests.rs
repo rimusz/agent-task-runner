@@ -3117,7 +3117,7 @@ fn pool_allocation_revalidates_a_row_that_changed_during_git() {
         .allocate_pool_slot_with("new-1", &candidates, Some(&s0), &[], &tree_check)
         .unwrap();
     assert_eq!(slot, Some(0), "the slot is free once its holder is done");
-
+}
 /// #556 review: a transient start-token read failure at record time is
 /// retried a few quick times, and a gone PID stops the retries at once.
 #[test]
