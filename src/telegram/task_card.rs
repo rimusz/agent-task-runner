@@ -433,7 +433,7 @@ pub(super) fn diff_reply(shared: &Shared, chat: i64, key: &str) -> DiffReply {
     let diff = if t.result_diff.trim().is_empty() {
         t.worktree
             .as_deref()
-            .map(|p| crate::output::git_diff(Path::new(p)))
+            .map(|p| crate::util::blocking_here(|| crate::output::git_diff(Path::new(p))))
             .unwrap_or_default()
     } else {
         t.result_diff.clone()

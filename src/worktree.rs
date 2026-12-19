@@ -208,7 +208,7 @@ pub fn reset_kept_tree(
             create_unique_ref(wt, &format!("{}-head", leftover_ref_name(wt)), &h)
         })
         .transpose()?;
-    detach_branch_elsewhere(repo, wt, branch);
+    detach_branch_elsewhere(repo, wt, branch)?;
     reset_pool_slot(wt, key, branch, head)?;
     Ok(saved_head)
 }
@@ -930,8 +930,8 @@ pub fn undelivered_ignoring(wt: &Path, key: &str, ignore: &[String]) -> Option<U
 }
 
 /// [`undelivered_ignoring`] with each git call bounded by `timeout`. A
-/// status or unpushed count that does not answer in time keeps the tree
-/// (`timed_out`); so does a status that fails, since the tree is unknown.
+/// status or unpushed count that fails or does not answer in time keeps the
+/// tree (`timed_out`), since the tree is unknown.
 fn undelivered_within(
     wt: &Path,
     key: &str,
@@ -968,11 +968,14 @@ fn undelivered_within(
     let args = unpushed_args(key, own.as_deref());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (unpushed, timed_out) = match inspect_git(wt, &args, timeout) {
-        Ok(out) => (
-            out.and_then(|o| o.trim().parse::<u64>().ok()).unwrap_or(0),
-            false,
-        ),
-        Err(InspectTimedOut) => (0, true),
+        Ok(Some(o)) => match o.trim().parse::<u64>() {
+            Ok(n) => (n, false),
+            Err(_) => (0, true),
+        },
+        // A rev-list that fails (corrupt refs, unreadable objects, non-numeric
+        // output) says nothing about unpushed commits: keep the tree as unknown,
+        // like a timeout or a failed status (#609).
+        Ok(None) | Err(InspectTimedOut) => (0, true),
     };
     (changed > 0 || unpushed > 0 || timed_out).then_some(Undelivered {
         changed,
@@ -1501,7 +1504,7 @@ pub fn acquire_pool_worktree_on(
             return Ok(dest);
         }
         warn_if_worktree_busy(&dest, key);
-        detach_branch_elsewhere(repo, &dest, branch);
+        detach_branch_elsewhere(repo, &dest, branch)?;
         reset_pool_slot(&dest, key, branch, main)?;
         ensure_atr_exclude(&dest)?;
         return Ok(dest);
@@ -1517,7 +1520,7 @@ pub fn acquire_pool_worktree_on(
     {
         let _ = std::fs::remove_dir(&dest);
     }
-    detach_branch_elsewhere(repo, &dest, branch);
+    detach_branch_elsewhere(repo, &dest, branch)?;
     // On a resume/follow-up (`reset=false`) whose slot was broken, preserve
     // existing commits on `branch` rather than force-moving `branch` to `main`.
     let start_ref = if !reset && resolve_commit(repo, &format!("refs/heads/{branch}")).is_some() {
@@ -1588,20 +1591,24 @@ fn trees_on_branch_in(porcelain: &str, branch: &str) -> Vec<PathBuf> {
 }
 
 /// `git checkout -B <branch>` fails if another worktree already has it.
-fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) {
-    // Unknown holders: skip the detach rather than take it for "none".
-    let Ok(holders) = trees_on_branch_checked(repo, branch) else {
-        return;
-    };
+fn detach_branch_elsewhere(repo: &Path, keep: &Path, branch: &str) -> Result<()> {
+    // Unknown holders or a failed detach stop the caller rather than running
+    // `reset_pool_slot` / `checkout -B` blind (#609).
+    let holders = trees_on_branch_checked(repo, branch)?;
     for path in holders {
         if crate::config::paths_eq(&path, keep) {
             continue;
         }
-        let _ = quiet_git()
+        let st = quiet_git()
             .args(["checkout", "--detach"])
             .current_dir(&path)
-            .git_status();
+            .git_status()
+            .with_context(|| format!("git checkout --detach in {}", path.display()))?;
+        if !st.success() {
+            bail!("git checkout --detach failed in {} ({st})", path.display());
+        }
     }
+    Ok(())
 }
 
 /// `key` is the task the slot is being prepared for; it only names the task
@@ -1664,23 +1671,25 @@ fn reset_pool_slot_with(
             )));
         }
     }
-    // These three clear the tree for `checkout -B`; their failure is not
-    // fatal (the steps below say so if it matters). A command that was
-    // killed for taking too long may have left the tree half-updated, so
-    // that stops the reset (#556).
-    // Detach first so -B can recreate the task branch on this slot.
+    // Clear the tree and detach HEAD before `checkout -B` recreates the task
+    // branch on this slot. Any failure (timeout, spawn error or non-zero exit)
+    // may have left the tree half-updated, so stop before switching (#556, #609).
     for args in [
         &["reset", "--hard"][..],
         &["clean", "-fd"][..],
         &["checkout", "--detach"][..],
     ] {
-        if let Err(e) = step(args) {
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                return Err(anyhow::Error::new(e).context(format!(
-                    "git {} timed out in {dest_s}; not switching the slot's branch",
-                    args.join(" ")
-                )));
-            }
+        let st = step(args).with_context(|| {
+            format!(
+                "git {} failed in {dest_s}; not switching the slot's branch",
+                args.join(" ")
+            )
+        })?;
+        if !st.success() {
+            bail!(
+                "git {} failed in {dest_s} ({st}); not switching the slot's branch",
+                args.join(" ")
+            );
         }
     }
     run(&["checkout", "-B", branch, main])?;
@@ -2322,6 +2331,34 @@ mod tests {
         assert!(undelivered_within(&wt, "k", &[], INSPECT_GIT_TIMEOUT).is_some_and(|u| u.timed_out));
     }
 
+    /// A non-timeout `git rev-list` failure leaves the unpushed count unknown,
+    /// so the tree is kept rather than treated as 0 unpushed commits (#609).
+    #[test]
+    fn failing_rev_list_keeps_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("orphan-wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        git_in(&wt, &["init", "-q", "-b", "atr/k"]);
+        // Clean tree with an unborn HEAD: `git status --porcelain -z` succeeds
+        // with empty stdout, while `git rev-list --count HEAD ...` exits 128.
+        assert_eq!(
+            inspect_git(
+                &wt,
+                &["status", "--porcelain", "-z", "--untracked-files=all"],
+                INSPECT_GIT_TIMEOUT,
+            ),
+            Ok(Some(String::new()))
+        );
+        assert_eq!(
+            undelivered_within(&wt, "k", &[], INSPECT_GIT_TIMEOUT),
+            Some(Undelivered {
+                changed: 0,
+                unpushed: 0,
+                timed_out: true,
+            })
+        );
+    }
+
     /// #479: the bounded lookup names the same branch as the plain one,
     /// and a tree git cannot read in time is described as such.
     #[test]
@@ -2588,6 +2625,55 @@ mod tests {
             Some("atr/k"),
             "no checkout -B"
         );
+    }
+
+    #[test]
+    fn a_non_timeout_reset_clean_or_detach_error_stops_before_checkout_b() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        init_sample_repo(&wt).unwrap();
+        let head = resolve_commit(&wt, "HEAD").unwrap();
+
+        // Non-timeout I/O error on reset stops immediately before clean/detach/checkout -B.
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let io_err_step = |args: &[&str]| -> std::io::Result<std::process::ExitStatus> {
+            seen.borrow_mut().push(args.join(" "));
+            if args == ["reset", "--hard"] {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "permission denied",
+                ));
+            }
+            quiet_git().args(args).current_dir(&wt).git_status()
+        };
+        let err = reset_pool_slot_with(&wt, "k", "atr/k", "main", &|| Ok(None), &io_err_step)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("permission denied"), "{err:#}");
+        assert_eq!(*seen.borrow(), ["reset --hard"]);
+        assert_ne!(current_branch(&wt).as_deref(), Some("atr/k"));
+
+        // Non-zero exit on detach stops before checkout -B.
+        let seen2 = std::cell::RefCell::new(Vec::<String>::new());
+        let exit_err_step = |args: &[&str]| -> std::io::Result<std::process::ExitStatus> {
+            seen2.borrow_mut().push(args.join(" "));
+            if args == ["checkout", "--detach"] {
+                return Ok(std::os::unix::process::ExitStatusExt::from_raw(128 << 8));
+            }
+            quiet_git().args(args).current_dir(&wt).git_status()
+        };
+        let err = reset_pool_slot_with(&wt, "k", "atr/k", "main", &|| Ok(None), &exit_err_step)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not switching"), "{err:#}");
+        assert_eq!(
+            *seen2.borrow(),
+            ["reset --hard", "clean -fd", "checkout --detach"]
+        );
+        assert_eq!(resolve_commit(&wt, "HEAD").unwrap(), head);
+        assert_ne!(current_branch(&wt).as_deref(), Some("atr/k"));
+
+        // detach_branch_elsewhere fails closed when git worktree list fails.
+        let plain = tempfile::tempdir().unwrap();
+        assert!(detach_branch_elsewhere(plain.path(), &wt, "atr/k").is_err());
     }
 
     #[test]

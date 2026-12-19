@@ -91,10 +91,11 @@ pub fn git_diff(wt: &Path) -> String {
     if !crate::worktree::is_git_repo(wt) {
         return String::new();
     }
+    let timeout = crate::util::git_timeout().min(std::time::Duration::from_secs(15));
     let mut cmd = crate::util::git_capture();
     cmd.args(["diff", "HEAD"]).current_dir(wt);
-    match crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(15)) {
-        Ok(o) => {
+    match cmd.git_output_within(timeout) {
+        Ok(o) if o.status.success() => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
             if s.len() > 80_000 {
                 crate::util::truncate_utf8_in_place(&mut s, 80_000);
@@ -102,7 +103,7 @@ pub fn git_diff(wt: &Path) -> String {
             }
             s
         }
-        Err(_) => String::new(),
+        _ => "(git diff unavailable)".into(),
     }
 }
 
@@ -3425,6 +3426,23 @@ cli = "/bin/true"
         assert!(d.ends_with("…truncated…\n"));
         assert!(d.len() < 80_100);
         assert_eq!(git_diff(e.dir.path()), "");
+    }
+
+    #[test]
+    fn git_diff_says_unavailable_on_timeout_or_git_failure() {
+        let (_dir, repo) = hung_status_repo();
+        let d = crate::util::with_git_timeout(SHORT, || git_diff(&repo));
+        assert_eq!(d, "(git diff unavailable)");
+
+        // A git directory whose HEAD cannot be resolved exits non-zero.
+        let broken = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(broken.path())
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(git_diff(broken.path()), "(git diff unavailable)");
     }
 
     #[test]

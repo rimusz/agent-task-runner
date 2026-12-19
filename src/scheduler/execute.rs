@@ -2169,7 +2169,7 @@ async fn evaluate_post_run_checks(
     {
         let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
         let text = crate::output::last_text(shared, &key);
-        crate::output::noop_reason(cfg, &task_now, &text)
+        crate::util::blocking_here(|| crate::output::noop_reason(cfg, &task_now, &text))
             .map(|why| crate::output::noop_report(&task_now, &why, &text))
     } else {
         None
@@ -2388,7 +2388,9 @@ async fn dispatch_outcome(
                 .map(|t| t.result_diff)
                 .unwrap_or_default();
             shared.db.set_task_result(&key, &text, &diff, None)?;
-            finish_waiting(shared, cfg, &key, &provider.name, task.shadow)?;
+            crate::util::blocking_here(|| {
+                finish_waiting(shared, cfg, &key, &provider.name, task.shadow)
+            })?;
         }
         "check_only_modified" => {
             shared.db.set_run_outcome(run_id, "check_only_modified")?;
@@ -2892,7 +2894,9 @@ async fn settle_success_outcome(
                 );
             }
             ReviewAfter::Skip | ReviewAfter::Done => {
-                finish_waiting(shared, cfg, &key, &provider.name, task.shadow)?;
+                crate::util::blocking_here(|| {
+                    finish_waiting(shared, cfg, &key, &provider.name, task.shadow)
+                })?;
             }
         }
     }
@@ -3606,5 +3610,264 @@ impl BillingProbe {
 impl Drop for BillingProbe {
     fn drop(&mut self) {
         crate::util::lock_or_recover(Self::running()).remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("spawn git");
+        assert!(st.success(), "git {args:?} failed in {}", dir.display());
+    }
+
+    fn install_blocking_fsmonitor(dir: &Path, repo: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let entered = dir.join("fsmonitor-entered");
+        let release = dir.join("fsmonitor-release");
+        let exited = dir.join("fsmonitor-exited");
+        let hook = dir.join("fsmonitor.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             : > '{}'\n\
+             i=0\n\
+             while [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do\n\
+                 sleep 0.05\n\
+                 i=$((i + 1))\n\
+             done\n\
+             : > '{}'\n\
+             exit 0\n",
+            entered.display(),
+            release.display(),
+            exited.display()
+        );
+        crate::test_exec::write_exec(&hook, &script);
+        git_ok(repo, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        (entered, release, exited)
+    }
+
+    fn make_task_env(
+        dir: &Path,
+        key: &str,
+        output: &str,
+    ) -> (Arc<Shared>, Config, Provider, PathBuf) {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        git_ok(&repo, &["config", "user.email", "t@example.com"]);
+        git_ok(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-qm", "init"]);
+
+        std::fs::write(dir.join("p.md"), "p\n").unwrap();
+        let cli = if Path::new("/usr/bin/true").exists() {
+            "/usr/bin/true"
+        } else {
+            "/bin/true"
+        };
+        let toml_text = format!(
+            "listen = \"127.0.0.1:0\"\n\
+             state_db = \"{db}\"\n\
+             worktree_root = \"{wt}\"\n\
+             repo_path = \"{repo}\"\n\
+             system_prompt_file = \"{prompt}\"\n\
+             display_timezone = \"UTC\"\n\
+             [verify]\n\
+             enabled = false\n\
+             [review]\n\
+             enabled = false\n\
+             [scratch]\n\
+             enabled = false\n\
+             [[provider]]\n\
+             name = \"claude\"\n\
+             kind = \"claude\"\n\
+             cli = \"{cli}\"\n",
+            db = dir.join("state.db").display(),
+            wt = dir.join("wt").display(),
+            repo = repo.display(),
+            prompt = dir.join("p.md").display(),
+        );
+        let raw: crate::config::RawConfig = toml::from_str(&toml_text).unwrap();
+        let cfg = Config::from_raw(raw).unwrap();
+        let provider = cfg.providers[0].clone();
+        let shared = Shared::from_config(dir.join("atr.toml"), cfg.clone()).unwrap();
+
+        shared
+            .db
+            .upsert_task_spec(
+                key,
+                &repo.to_string_lossy(),
+                None,
+                Some("git"),
+                Some(output),
+                Some(""),
+                Some("cli"),
+            )
+            .unwrap();
+        shared
+            .db
+            .set_worktree(key, &repo.to_string_lossy())
+            .unwrap();
+        shared.db.set_status(key, "running").unwrap();
+        (shared, cfg, provider, repo)
+    }
+
+    fn run_result_ok() -> runner::RunResult {
+        runner::RunResult {
+            outcome: "success".into(),
+            exit_code: Some(0),
+            session_id: None,
+            usage: crate::providers::UsageNumbers::default(),
+            usage_raw: Vec::new(),
+            snippet: "done".into(),
+            classified: None,
+            stderr: String::new(),
+        }
+    }
+
+    /// Spawn a sibling task on the same single-worker multi-thread runtime
+    /// that must make async progress while git is actively hung inside the
+    /// fsmonitor hook, then release the hook.
+    fn spawn_progress_sibling(
+        entered: PathBuf,
+        release: PathBuf,
+        exited: PathBuf,
+    ) -> (Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        let progressed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&progressed);
+        let handle = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !entered.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if entered.exists() && !exited.exists() {
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                if !exited.exists() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            let _ = std::fs::write(&release, "go\n");
+        });
+        (progressed, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn sibling_task_progresses_while_git_is_hung_in_noop_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "mt-noop";
+        let (shared, cfg, provider, repo) = make_task_env(dir.path(), key, "pr");
+        let run_id = shared.db.start_run(key, &provider.name, "").unwrap();
+        shared
+            .db
+            .insert_event(
+                run_id,
+                "result",
+                &serde_json::json!({"type": "result", "subtype": "success", "result": "done"})
+                    .to_string(),
+            )
+            .unwrap();
+        let turn_id = shared.db.start_turn(run_id, key).unwrap();
+        let task = shared.db.get_task(key).unwrap().unwrap();
+        let (entered, release, exited) = install_blocking_fsmonitor(dir.path(), &repo);
+
+        let (progressed, sibling) = spawn_progress_sibling(entered, release.clone(), exited);
+        let prep = PreparedTask {
+            cfg: cfg.clone(),
+            assistant: false,
+            stages: crate::telegram::turn::Stages::start(),
+            provider: provider.clone(),
+            task: task.clone(),
+            pending: Vec::new(),
+            soft_model: None,
+        };
+        let resolved = ResolvedTarget {
+            entry: None,
+            ws_kind: crate::task::WorkspaceKind::Git,
+            output_kind: crate::task::OutputKind::PullRequest,
+            repo: repo.clone(),
+            branch_prefix: "atr".into(),
+            base_branch: "main".into(),
+            start_rev: "main".into(),
+            pr_head: None,
+            proof_settings: None,
+            preflight_build: None,
+            target: None,
+            branch_tip: None,
+        };
+        let ws = PreparedWorkspace {
+            wt: repo.clone(),
+            check_only_baseline: None,
+            hardened: false,
+            records_shadow: false,
+        };
+        let sess = StartedSession {
+            prefix: String::new(),
+            assistant_fresh: false,
+            run_id,
+            turn_id,
+            session: None,
+            new_session: true,
+            fork_from: None,
+            cache_sig: crate::cache_miss::RequestSignature::from_run(&provider, ""),
+            session_idle: None,
+            previous_sig: None,
+        };
+        let res = run_result_ok();
+        let eval = evaluate_post_run_checks(
+            &shared, key, &prep, &resolved, &ws, &sess, &None, &None, &res,
+        )
+        .await;
+        let _ = std::fs::write(&release, "go\n");
+        sibling.await.unwrap();
+        if let Err(e) = eval {
+            panic!("evaluate_post_run_checks failed: {e:#}");
+        }
+        assert!(
+            progressed.load(Ordering::SeqCst),
+            "sibling task must run while noop_reason is blocked in git"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn sibling_task_progresses_while_git_is_hung_in_finalize() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "mt-finalize";
+        let (shared, cfg, provider, repo) = make_task_env(dir.path(), key, "reply");
+        let run_id = shared.db.start_run(key, &provider.name, "").unwrap();
+        shared
+            .db
+            .insert_event(
+                run_id,
+                "result",
+                &serde_json::json!({"type": "result", "subtype": "success", "result": "done"})
+                    .to_string(),
+            )
+            .unwrap();
+        shared.db.finish_run(run_id, "success", Some(0)).unwrap();
+        let task = shared.db.get_task(key).unwrap().unwrap();
+        let (entered, release, exited) = install_blocking_fsmonitor(dir.path(), &repo);
+
+        let (progressed, sibling) = spawn_progress_sibling(entered, release.clone(), exited);
+        let res = run_result_ok();
+        let settled = settle_success_outcome(
+            &shared, key, &cfg, false, &provider, &task, None, &repo, run_id, &res, None,
+        )
+        .await;
+        let _ = std::fs::write(&release, "go\n");
+        sibling.await.unwrap();
+        assert!(settled.is_ok(), "{settled:?}");
+        assert!(
+            progressed.load(Ordering::SeqCst),
+            "sibling task must run while finish_waiting/finalize is blocked in git"
+        );
     }
 }

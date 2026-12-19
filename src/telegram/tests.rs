@@ -3191,6 +3191,24 @@ fn pr_command_requires_confirm_and_refuses_answer_only_or_empty_diff() {
 }
 
 #[test]
+fn open_pr_command_fails_closed_when_worktree_cannot_be_read() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let wt = seed_git_task(&shared, "pr-broken");
+    // Corrupt the git index so `worktree_unchanged` fails with a non-timeout error.
+    std::fs::write(wt.join(".git/index"), "not an index").unwrap();
+    let o = handle_update(&shared, &priv_msg("/pr pr-broken"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text.contains("could not read the worktree"),
+        "expected fail-closed message, got: {}",
+        o.text
+    );
+    assert!(o.markup.is_none(), "must not offer a PR confirm card");
+}
+
+#[test]
 fn open_pr_callback_edits_card_with_url_button() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
