@@ -4,14 +4,12 @@
 //! records its prompt and writes the credit file.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::proof_preflight::test_host;
 
 fn script(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_exec(path, body);
 }
 
 struct Fixture {

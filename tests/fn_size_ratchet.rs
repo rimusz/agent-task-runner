@@ -12,7 +12,6 @@ const MAX_FN_LINES: usize = 300;
 const ALLOWLIST: &[(&str, &str, usize)] = &[
     ("src/main.rs", "run", 1264),
     ("src/config/mod.rs", "from_raw", 885),
-    // #561 writes the prompt on the child's stdin inside this function.
     ("src/runner.rs", "run_cli_with_options", 832),
     ("src/app.rs", "status_json_opts", 524),
     ("src/db/migrate.rs", "migrate_v1", 469),

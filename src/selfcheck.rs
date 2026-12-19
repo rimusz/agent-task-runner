@@ -18,7 +18,7 @@
 
 use crate::app::{InterruptOutcome, Shared};
 use crate::config::Config;
-use crate::db::{pid_alive, Db, Task, HUB_REASSIGN_MARK};
+use crate::db::{Db, Task, HUB_REASSIGN_MARK};
 use crate::doctor::{Check, Report, Status};
 use crate::hub_config::WorkerEntry;
 use crate::util::ResultLogExt;
@@ -301,8 +301,8 @@ fn check_stall(cx: &mut Ctx) -> Result<()> {
         else {
             continue;
         };
-        // A dead pid is the selfheal reaper's job.
-        if !run.pid.filter(|p| *p > 0).is_some_and(pid_alive) {
+        // A dead or reused pid is the selfheal reaper's job.
+        if !run.pid_live() {
             continue;
         }
         let hb = cx

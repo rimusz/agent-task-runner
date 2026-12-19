@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::Instant;
 
@@ -123,7 +123,7 @@ pub async fn run(
         }))
     };
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = crate::bounded_lines::BoundedLines::new(BufReader::new(stdout));
     let mut session_id = session.map(|s| s.to_string());
     let mut usage = UsageNumbers::default();
     let mut snippet = String::new();
@@ -255,19 +255,16 @@ fn finish(
 mod tests {
     use super::run;
     use crate::db::Db;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     fn setup(body: &str) -> (tempfile::TempDir, crate::config::Provider, Db, i64) {
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("grok");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &cli,
             body.replace("@LOG@", &dir.path().join("argv").display().to_string()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
         let text = format!(
             r#"

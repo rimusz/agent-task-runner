@@ -94,6 +94,10 @@ pub struct Request {
     /// The message a button sits on (edited in place).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<i64>,
+    /// Original text of the card a button sits on, so a restarted worker keeps
+    /// card context when settling an expired confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<SlackFrom>,
     /// #447 part 3: the Telegram private-chat topic (`message_thread_id`)
@@ -909,6 +913,7 @@ fn request(kind: Kind, chat: i64, text: &str) -> Request {
         text: text.to_string(),
         key: String::new(),
         message_id: None,
+        message_text: None,
         thread: slack
             .is_none()
             .then(crate::telegram::current_topic)
@@ -949,6 +954,7 @@ pub fn forward_callback(
     chat: i64,
     data: &str,
     message_id: Option<i64>,
+    original_text: Option<&str>,
 ) -> Vec<Outgoing> {
     let toast = |text: &str, t: &str| {
         vec![Outgoing {
@@ -976,6 +982,7 @@ pub fn forward_callback(
     let label = kept_labelled(&shared.db, data);
     let mut req = request(Kind::Callback, chat, &d);
     req.message_id = message_id;
+    req.message_text = original_text.map(str::to_string);
     let mut outs = forward(shared, &w, req);
     if label {
         fanout::label_tap(shared, &mut outs, &w.name);
@@ -1038,6 +1045,7 @@ pub fn command(
         text: text.to_string(),
         key: String::new(),
         message_id: None,
+        message_text: None,
         slack,
         thread: None,
         id: String::new(),
@@ -1176,7 +1184,7 @@ fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<
     // it twice.
     let mut tried = false;
     let resp = loop {
-        let resp = worker_agent(false)
+        let resp = worker_agent()
             .post(&url)
             .timeout(TIMEOUT)
             .set("Authorization", &format!("Bearer {key}"))
@@ -1294,28 +1302,29 @@ fn bad_certificate(t: &ureq::Transport) -> bool {
 }
 
 /// The HTTP client of the hub's calls to a worker (`/status` reads and
-/// [`ROUTE`]): one per process and kind, so its connections to a worker are
-/// reused (#541). `redirects`: follow redirects (a `/status` read); a keyed
-/// POST never does. Give each request its own `.timeout(..)`. Unit tests add
+/// [`ROUTE`]): one per process, so its connections to a worker are reused
+/// (#541). It never follows a redirect (#555): a worker answers at its own
+/// `status_url`, not somewhere a redirect points. Give each request its own
+/// `.timeout(..)`. Unit tests add
 /// the root of a local test TLS and resolve `*.test` names to loopback, so a
 /// worker behind real `https://` is reached as a remote one would be
 /// ([`TEST_TLS`]).
-pub(crate) fn worker_agent(redirects: bool) -> ureq::Agent {
+pub(crate) fn worker_agent() -> ureq::Agent {
     #[cfg(test)]
     let tls = TEST_TLS.get().is_some();
     #[cfg(not(test))]
     let tls = false;
     static AGENTS: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<(bool, bool), ureq::Agent>>,
+        std::sync::Mutex<std::collections::HashMap<bool, ureq::Agent>>,
     > = std::sync::LazyLock::new(Default::default);
     crate::util::lock_or_recover(&AGENTS)
-        .entry((redirects, tls))
+        .entry(tls)
         .or_insert_with(|| {
             let b = ureq::AgentBuilder::new()
                 // A per-request `.timeout` bounds the whole call; this only
                 // bounds one that forgot it.
-                .timeout(TIMEOUT);
-            let b = if redirects { b } else { b.redirects(0) };
+                .timeout(TIMEOUT)
+                .redirects(0);
             #[cfg(test)]
             let b = test_seam(b);
             b.build()

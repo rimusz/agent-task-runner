@@ -332,9 +332,7 @@ fn a_pull_request_wait_checks_until_green_and_then_tells_once() {
     let dir = tempfile::tempdir().unwrap();
     let answer = dir.path().join("answer.json");
     let gh = dir.path().join("gh");
-    std::fs::write(&gh, format!("#!/bin/sh\ncat '{}'\n", answer.display())).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_exec(&gh, format!("#!/bin/sh\ncat '{}'\n", answer.display()));
     let shared = harness_shared_with(ON);
     {
         let mut cfg = shared.config.write().unwrap();

@@ -805,7 +805,7 @@ fn assistant_routing_pieces() {
 }
 
 #[test]
-fn a_report_without_the_key_drops_the_assistants_confirm() {
+fn a_report_without_the_key_posts_none_of_the_assistants_messages() {
     let m = assistant_mesh();
     report_once(&m);
     let wcfg = m.worker.config.read().unwrap().clone();
@@ -828,11 +828,11 @@ fn a_report_without_the_key_drops_the_assistants_confirm() {
     report_once(&m);
     let hcfg = m.hub.config.read().unwrap().clone();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
-    let msg = sent_by_hub(&m, "MARK-NOKEY").expect("the text still goes out");
-    assert!(msg.contains("example.com/docs"), "{msg}");
+    // A report without the hub's key is a doorbell: the hub sends nothing
+    // of it (the worker sends the message itself).
     assert!(
-        !msg.contains(CB_PREFIX),
-        "no Confirm without the key: {msg}"
+        sent_by_hub(&m, "MARK-NOKEY").is_none(),
+        "an unkeyed report posts no message"
     );
 }
 

@@ -72,11 +72,15 @@ pub fn read_text(resp: ureq::Response) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// [`read_json`] over any reader with its own cap.
-pub fn read_json_capped<T: serde::de::DeserializeOwned>(
-    reader: impl std::io::Read,
-    max: u64,
-) -> std::io::Result<T> {
+/// The body of `resp` as UTF-8 text, up to [`MAX_JSON_RESPONSE`] bytes; a
+/// longer body is an error. Use instead of `ureq::Response::into_string` when
+/// reading a structured response body (#594).
+pub fn read_string(resp: ureq::Response) -> std::io::Result<String> {
+    let body = read_bytes_capped(resp.into_reader(), MAX_JSON_RESPONSE)?;
+    String::from_utf8(body).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn read_bytes_capped(reader: impl std::io::Read, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut body = Vec::new();
     reader.take(max.saturating_add(1)).read_to_end(&mut body)?;
@@ -86,6 +90,15 @@ pub fn read_json_capped<T: serde::de::DeserializeOwned>(
             format!("response body over {max} bytes"),
         ));
     }
+    Ok(body)
+}
+
+/// [`read_json`] over any reader with its own cap.
+pub fn read_json_capped<T: serde::de::DeserializeOwned>(
+    reader: impl std::io::Read,
+    max: u64,
+) -> std::io::Result<T> {
+    let body = read_bytes_capped(reader, max)?;
     serde_json::from_slice(&body).map_err(std::io::Error::from)
 }
 
@@ -756,7 +769,7 @@ pub(crate) fn logs_of<T>(level: tracing::Level, f: impl FnOnce() -> T) -> (T, St
         .with_ansi(false)
         .without_time()
         .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
+    let out = crate::test_trace::with_default(subscriber, f);
     let bytes = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     (out, String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -1013,6 +1026,10 @@ mod tests {
         assert_eq!(super::read_text(resp).len() as u64, super::MAX_ERROR_BODY);
         let resp: ureq::Response = "HTTP/1.1 400 X\r\n\r\n{\"error\":\"no\"}".parse().unwrap();
         assert_eq!(super::read_text(resp), r#"{"error":"no"}"#);
+        let resp: ureq::Response = "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}".parse().unwrap();
+        assert_eq!(super::read_string(resp).unwrap(), r#"{"ok":true}"#);
+        let err = super::read_bytes_capped(b"12345".as_slice(), 4).unwrap_err();
+        assert!(err.to_string().contains("over 4 bytes"), "{err}");
     }
 
     /// #541: calls with the same timeout share one client, so a second call
@@ -1277,7 +1294,7 @@ cli = "{cli}"
             .with_ansi(false)
             .without_time()
             .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
+        let out = crate::test_trace::with_default(subscriber, f);
         let bytes = buf.lock().unwrap().clone();
         (out, String::from_utf8(bytes).unwrap())
     }

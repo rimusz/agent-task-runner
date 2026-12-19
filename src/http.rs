@@ -480,6 +480,7 @@ async fn hub_report(
     let listen = crate::util::read_or_recover(&shared.config).listen.clone();
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
     if !crate::mcp::origin_allowed(origin, &listen) {
+        log_refused(crate::hub_report::ROUTE, "origin denied");
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"ok": false, "error": "origin denied"})),
@@ -487,6 +488,7 @@ async fn hub_report(
             .into_response();
     }
     if body.len() > crate::hub_report::MAX_BODY {
+        log_refused(crate::hub_report::ROUTE, "report too large");
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(json!({"ok": false, "error": "report too large"})),
@@ -609,7 +611,7 @@ async fn hub_command(State(shared): State<Arc<Shared>>, req: axum::extract::Requ
         req,
         crate::hub_command::MAX_BODY,
         hub_key,
-        "hub command",
+        crate::hub_command::ROUTE,
     )
     .await
     {
@@ -643,7 +645,7 @@ async fn worker_chat(State(shared): State<Arc<Shared>>, req: axum::extract::Requ
         req,
         crate::hub_chat::MAX_BODY,
         worker_key,
-        "worker chat",
+        crate::hub_chat::ROUTE,
     )
     .await
     {
@@ -677,7 +679,7 @@ async fn worker_task(State(shared): State<Arc<Shared>>, req: axum::extract::Requ
         req,
         crate::hub_task::MAX_BODY,
         worker_key,
-        "worker task",
+        crate::hub_task::ROUTE,
     )
     .await
     {
@@ -3453,5 +3455,177 @@ token_file = "{token}"
             .call()
             .unwrap_err();
         assert_eq!(status_body(denied).0, 403);
+    }
+
+    /// #594: a `POST /hub/report` refused for a foreign `Origin` returns 403
+    /// and logs a `log_refused` warning with the route and reason.
+    #[tokio::test]
+    async fn hub_report_origin_denial_is_logged() {
+        use tracing_subscriber::fmt::MakeWriter;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        struct W(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for W {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Buf {
+            type Writer = W;
+            fn make_writer(&'a self) -> W {
+                W(self.0.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buf.clone())
+            .finish();
+        let _guard = crate::test_trace::set_default(subscriber);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_static("https://evil.example"),
+        );
+        let resp = hub_report(State(s), headers, Bytes::from_static(b"{}")).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("http: refused a request")
+                && logged.contains(crate::hub_report::ROUTE)
+                && logged.contains("origin denied"),
+            "expected log_refused line for /hub/report origin denial, got: {logged}"
+        );
+    }
+
+    /// #594: an oversized `POST /hub/report` returns 413 and logs `log_refused`
+    /// with `/hub/report` and `"report too large"`.
+    #[tokio::test]
+    async fn hub_report_too_large_is_logged() {
+        use tracing_subscriber::fmt::MakeWriter;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        struct W(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for W {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Buf {
+            type Writer = W;
+            fn make_writer(&'a self) -> W {
+                W(self.0.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buf.clone())
+            .finish();
+        let _guard = crate::test_trace::set_default(subscriber);
+
+        let oversized = Bytes::from(vec![b'x'; crate::hub_report::MAX_BODY + 1]);
+        let resp = hub_report(State(s), HeaderMap::new(), oversized).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("http: refused a request")
+                && logged.contains(crate::hub_report::ROUTE)
+                && logged.contains("report too large"),
+            "expected log_refused line for /hub/report report too large, got: {logged}"
+        );
+    }
+
+    /// #594: keyed route refusals log the request path (`/hub/command`,
+    /// `/worker/chat`, `/worker/task`) rather than a generic label.
+    #[tokio::test]
+    async fn keyed_refusals_log_route_path() {
+        use tracing_subscriber::fmt::MakeWriter;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        struct W(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for W {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Buf {
+            type Writer = W;
+            fn make_writer(&'a self) -> W {
+                W(self.0.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), "");
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buf.clone())
+            .finish();
+        let _guard = crate::test_trace::set_default(subscriber);
+
+        let make_req = |route: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(route)
+                .header(axum::http::header::ORIGIN, "https://evil.example")
+                .body(axum::body::Body::from("{}"))
+                .unwrap()
+        };
+        assert_eq!(
+            hub_command(State(s.clone()), make_req(crate::hub_command::ROUTE))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            worker_chat(State(s.clone()), make_req(crate::hub_chat::ROUTE))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            worker_task(State(s), make_req(crate::hub_task::ROUTE))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        for route in [
+            crate::hub_command::ROUTE,
+            crate::hub_chat::ROUTE,
+            crate::hub_task::ROUTE,
+        ] {
+            assert!(
+                logged.lines().any(|l| l.contains("http: refused a request")
+                    && l.contains(route)
+                    && l.contains("origin denied")),
+                "expected refusal log for {route}, got:\n{logged}"
+            );
+        }
     }
 }

@@ -471,9 +471,15 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         .map_err(|e| CreateError::BadRequest(format!("{e:#}")))?;
     }
 
+    let mut claim_guard = None;
     let proposed_key = match spec.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(k) => validate_task_key(k).map_err(CreateError::BadRequest)?,
-        None => allocate_create_key(shared, &cfg, &spec, &title).map_err(CreateError::Internal)?,
+        None => {
+            let k =
+                allocate_create_key(shared, &cfg, &spec, &title).map_err(CreateError::Internal)?;
+            claim_guard = Some(crate::db::KeyClaimGuard::new(&shared.db, k.clone()));
+            k
+        }
     };
 
     let key = if let Some(id_key) = spec.idempotency_key.as_deref() {
@@ -484,6 +490,9 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         {
             None => proposed_key,
             Some(row) => {
+                if let Some(g) = claim_guard.as_mut() {
+                    g.release();
+                }
                 if row.request_hash != hash {
                     return Err(conflict_err());
                 }
@@ -561,6 +570,9 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
         SubmitOutcome::Accepted => "accepted",
         SubmitOutcome::Queued => "queued",
     };
+    if let Some(g) = claim_guard.as_mut() {
+        g.keep();
+    }
     if let Some(id_key) = spec.idempotency_key.as_deref() {
         record_idempotency(&shared.db, id_key, &key, status);
     }
@@ -1577,5 +1589,38 @@ cli = "/bin/true"
             logs2.contains("injected delete_idempotency failure"),
             "{logs2}"
         );
+    }
+
+    #[test]
+    fn failed_create_releases_allocated_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = override_shared(dir.path());
+
+        // Submit fails after allocate_create_key succeeds (unknown loop-flows).
+        let err = create(
+            &s,
+            CreateIn {
+                title: Some("Reusable create title".into()),
+                loop_flows: Some("nope".into()),
+                ..spec("do the thing")
+            },
+        );
+        assert!(err.is_err());
+
+        // The next create with the same title gets the exact first key (no -2).
+        let out = create(
+            &s,
+            CreateIn {
+                title: Some("Reusable create title".into()),
+                ..spec("do the thing")
+            },
+        )
+        .unwrap();
+        assert!(
+            out.key.ends_with("-reusable-create-title"),
+            "expected base key after failed create, got {}",
+            out.key
+        );
+        assert_eq!(s.db.meta_get(&format!("alloc:{}", out.key)).unwrap(), None);
     }
 }

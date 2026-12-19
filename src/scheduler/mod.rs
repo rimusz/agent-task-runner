@@ -48,6 +48,8 @@ pub use pick::{
     listed_provider_now, pick_provider, provider_has, provider_skip_reason, slot_wait_reason,
     strict_wait_reason,
 };
+#[cfg(test)]
+pub(crate) use reconcile::backfill_inflight_pid_tokens;
 pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{
     reap_orphans_at_start, reclaim_dead_open_run, reconcile, reconcile_loop,
@@ -63,7 +65,7 @@ use pick::{apply_task_agent, log_skips, pick_detail, pick_with_slots, waiting_fo
 use review::{maybe_review, ReviewAfter};
 
 #[cfg(test)]
-use dispatch::{order_runnable, repo_inflight_count};
+use dispatch::{order_runnable, repo_inflight_count, DispatchPauses};
 #[cfg(test)]
 use execute::{
     ensure_session, interrupted_session_resumable, is_cap_same_session_retry, low_cache_hit,

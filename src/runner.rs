@@ -1,3 +1,4 @@
+use crate::bounded_lines::BoundedLines;
 use crate::config::{Config, Provider};
 use crate::db::Db;
 use crate::providers::{
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{sleep, Instant};
 
@@ -796,33 +797,7 @@ pub(crate) async fn run_cli_with_options(
         cmd.env(name, value);
     }
     if let Some(extra) = path_prepend {
-        let mut path = extra.display().to_string();
-        if let Ok(old) = std::env::var("PATH") {
-            path.push(':');
-            path.push_str(&old);
-        }
-        cmd.env("PATH", path);
-        cmd.env("ATR_SHADOW", "1");
-        cmd.env(
-            "ATR_SHADOW_GH_LOG",
-            worktree.join(".atr").join("gh.log").display().to_string(),
-        );
-        cmd.env_remove("GH_TOKEN");
-        cmd.env_remove("GITHUB_TOKEN");
-        if !cfg.shadow.gh_token_env.is_empty() {
-            cmd.env_remove(&cfg.shadow.gh_token_env);
-        }
-        if !cfg.github.cli.is_empty() {
-            match crate::shadow::resolve_github_cli(&cfg.github.cli) {
-                Ok(real) => {
-                    cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
-                }
-                Err(e) => {
-                    tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
-                    anyhow::bail!("{e:#}");
-                }
-            }
-        }
+        apply_shadow_env(&mut cmd, cfg, worktree, task_key, extra)?;
     }
     // Busy host: cap cargo build/test parallelism for this agent's builds.
     {
@@ -896,7 +871,7 @@ pub(crate) async fn run_cli_with_options(
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_clone = err_buf.clone();
     let stderr_handle = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
+        let mut lines = BoundedLines::new(BufReader::new(stderr));
         while let Ok(Some(line)) = lines.next_line().await {
             if let Ok(mut buf) = err_clone.lock() {
                 push_capped_tail(&mut buf, &line, MAX_STDERR_BYTES);
@@ -904,38 +879,9 @@ pub(crate) async fn run_cli_with_options(
         }
     });
 
-    // The prompt goes in from its own task, so the loop below keeps draining
-    // output and keeps its timeouts while the CLI is slow to read. Dropping
-    // the handle closes stdin (EOF for the CLI). A write error is a CLI that
-    // exited or closed stdin early (broken pipe): its exit status and stderr
-    // say why, so the error is only logged. The guard aborts a writer still
-    // blocked when this function returns, e.g. after a timeout kill where a
-    // leftover process keeps the pipe open.
-    struct AbortOnDrop(tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let stdin = child.stdin.take();
-    let _stdin_writer = match (spec.stdin_text, stdin) {
-        (Some(text), Some(mut stdin)) => {
-            let task = task_key.to_string();
-            Some(AbortOnDrop(tokio::spawn(async move {
-                let res = async {
-                    stdin.write_all(text.as_bytes()).await?;
-                    stdin.shutdown().await
-                }
-                .await;
-                if let Err(e) = res {
-                    tracing::debug!(task = %task, run_id, "stdin write: {e}");
-                }
-            })))
-        }
-        _ => None,
-    };
+    let _stdin_writer = spawn_stdin_writer(spec.stdin_text, child.stdin.take(), task_key, run_id);
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BoundedLines::new(BufReader::new(stdout));
     let mut usage = UsageNumbers::default();
     let mut usage_raw = Vec::new();
     let mut session_id_found = session.map(|s| s.to_string());
@@ -1085,10 +1031,8 @@ pub(crate) async fn run_cli_with_options(
                     desc_scan = Some(tokio::task::spawn_blocking(move || {
                         descendant_pids(pid)
                             .into_iter()
-                            .map(|p| {
-                                let tok = crate::owner::process_start_token(i64::from(p))
-                                    .unwrap_or_default();
-                                (p, tok)
+                            .filter_map(|p| {
+                                crate::owner::process_start_token(i64::from(p)).map(|tok| (p, tok))
                             })
                             .collect()
                     }));
@@ -1485,6 +1429,84 @@ pub(crate) async fn run_cli_with_options(
     ))
 }
 
+/// Shadow mode: put the `gh` shim first on PATH, drop GitHub tokens from the
+/// agent's env and point the shim at the real `gh`.
+fn apply_shadow_env(
+    cmd: &mut Command,
+    cfg: &Config,
+    worktree: &Path,
+    task_key: &str,
+    extra: &Path,
+) -> Result<()> {
+    let mut path = extra.display().to_string();
+    if let Ok(old) = std::env::var("PATH") {
+        path.push(':');
+        path.push_str(&old);
+    }
+    cmd.env("PATH", path);
+    cmd.env("ATR_SHADOW", "1");
+    cmd.env(
+        "ATR_SHADOW_GH_LOG",
+        worktree.join(".atr").join("gh.log").display().to_string(),
+    );
+    cmd.env_remove("GH_TOKEN");
+    cmd.env_remove("GITHUB_TOKEN");
+    if !cfg.shadow.gh_token_env.is_empty() {
+        cmd.env_remove(&cfg.shadow.gh_token_env);
+    }
+    if !cfg.github.cli.is_empty() {
+        match crate::shadow::resolve_github_cli(&cfg.github.cli) {
+            Ok(real) => {
+                cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
+            }
+            Err(e) => {
+                tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
+                anyhow::bail!("{e:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Aborts the task it holds when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The prompt goes in from its own task, so the read loop in
+/// `run_cli_with_options` keeps draining output and keeps its timeouts while the CLI is slow to read. Dropping
+/// the handle closes stdin (EOF for the CLI). A write error is a CLI that
+/// exited or closed stdin early (broken pipe): its exit status and stderr
+/// say why, so the error is only logged. The guard aborts a writer still
+/// blocked when this function returns, e.g. after a timeout kill where a
+/// leftover process keeps the pipe open.
+fn spawn_stdin_writer(
+    text: Option<String>,
+    stdin: Option<tokio::process::ChildStdin>,
+    task_key: &str,
+    run_id: i64,
+) -> Option<AbortOnDrop> {
+    match (text, stdin) {
+        (Some(text), Some(mut stdin)) => {
+            let task = task_key.to_string();
+            Some(AbortOnDrop(tokio::spawn(async move {
+                let res = async {
+                    stdin.write_all(text.as_bytes()).await?;
+                    stdin.shutdown().await
+                }
+                .await;
+                if let Err(e) = res {
+                    tracing::debug!(task = %task, run_id, "stdin write: {e}");
+                }
+            })))
+        }
+        _ => None,
+    }
+}
+
 fn codex_home() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
         return Some(PathBuf::from(h));
@@ -1679,8 +1701,12 @@ fn note_descendants(root: u32, into: &mut HashMap<u32, String>) {
         return;
     }
     for p in descendant_pids(root) {
-        into.entry(p)
-            .or_insert_with(|| crate::owner::process_start_token(i64::from(p)).unwrap_or_default());
+        if into.contains_key(&p) {
+            continue;
+        }
+        if let Some(tok) = crate::owner::process_start_token(i64::from(p)) {
+            into.insert(p, tok);
+        }
     }
 }
 
@@ -1706,18 +1732,10 @@ fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
 
 async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace: Duration) {
     let snapshot: Vec<(u32, String)> = pids.iter().map(|(&p, t)| (p, t.clone())).collect();
-    let alive: Vec<u32> = tokio::task::spawn_blocking(move || {
+    let alive: Vec<(u32, String)> = tokio::task::spawn_blocking(move || {
         snapshot
             .into_iter()
-            .filter_map(|(p, token)| {
-                if p == 0 || !crate::db::pid_alive(i64::from(p)) {
-                    return None;
-                }
-                if !token.is_empty() && !crate::owner::owner_alive(i64::from(p), &token) {
-                    return None;
-                }
-                Some(p)
-            })
+            .filter(|(p, token)| *p > 0 && crate::owner::owner_alive(i64::from(*p), token))
             .collect()
     })
     .await
@@ -1730,13 +1748,13 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         n = alive.len(),
         "reaping leftover descendant processes"
     );
-    for &p in &alive {
-        if p == 0 || !crate::db::pid_alive(i64::from(p)) {
+    for (p, token) in &alive {
+        if *p == 0 || !crate::owner::owner_alive(i64::from(*p), token) {
             continue;
         }
         unsafe {
-            libc::kill(-(p as i32), libc::SIGTERM);
-            libc::kill(p as i32, libc::SIGTERM);
+            libc::kill(-(*p as i32), libc::SIGTERM);
+            libc::kill(*p as i32, libc::SIGTERM);
         }
     }
     let start = Instant::now();
@@ -1745,7 +1763,7 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         let all_dead = tokio::task::spawn_blocking(move || {
             check
                 .iter()
-                .all(|p| *p == 0 || !crate::db::pid_alive(i64::from(*p)))
+                .all(|(p, tok)| *p == 0 || !crate::owner::owner_alive(i64::from(*p), tok))
         })
         .await
         .unwrap_or(true);
@@ -1754,45 +1772,46 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
         }
         sleep(Duration::from_millis(40)).await;
     }
-    for &p in &alive {
-        if p > 0 && crate::db::pid_alive(i64::from(p)) {
+    for (p, token) in &alive {
+        if *p > 0 && crate::owner::owner_alive(i64::from(*p), token) {
             unsafe {
-                libc::kill(-(p as i32), libc::SIGKILL);
-                libc::kill(p as i32, libc::SIGKILL);
+                libc::kill(-(*p as i32), libc::SIGKILL);
+                libc::kill(*p as i32, libc::SIGKILL);
             }
         }
     }
 }
 
 /// TERM then KILL leftover pids (and their groups) after the CLI has exited.
-pub fn reap_leftovers_now(pids: &[u32], grace: Duration) {
-    for &p in pids {
-        if p == 0 || !crate::db::pid_alive(i64::from(p)) {
-            continue;
-        }
+/// Each pid comes with the OS start token taken when it was found; a pid
+/// whose token no longer matches (reused) or is missing is never signalled
+/// (#556).
+pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) -> Vec<u32> {
+    let same = |p: u32, tok: &str| p > 0 && crate::owner::owner_alive(i64::from(p), tok);
+    let alive: Vec<&(u32, String)> = pids.iter().filter(|(p, tok)| same(*p, tok)).collect();
+    let signalled: Vec<u32> = alive.iter().map(|(p, _)| *p).collect();
+    for (p, _) in &alive {
         unsafe {
-            libc::kill(-(p as i32), libc::SIGTERM);
-            libc::kill(p as i32, libc::SIGTERM);
+            libc::kill(-(*p as i32), libc::SIGTERM);
+            libc::kill(*p as i32, libc::SIGTERM);
         }
     }
     let start = std::time::Instant::now();
     while start.elapsed() < grace {
-        if pids
-            .iter()
-            .all(|p| *p == 0 || !crate::db::pid_alive(i64::from(*p)))
-        {
-            return;
+        if alive.iter().all(|(p, tok)| !same(*p, tok)) {
+            return signalled;
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    for &p in pids {
-        if p > 0 && crate::db::pid_alive(i64::from(p)) {
+    for (p, tok) in &alive {
+        if same(*p, tok) {
             unsafe {
-                libc::kill(-(p as i32), libc::SIGKILL);
-                libc::kill(p as i32, libc::SIGKILL);
+                libc::kill(-(*p as i32), libc::SIGKILL);
+                libc::kill(*p as i32, libc::SIGKILL);
             }
         }
     }
+    signalled
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -1937,12 +1956,53 @@ os._exit(0)
             crate::db::pid_alive(i64::from(orphan)),
             "setsid child must survive a normal parent exit"
         );
-        reap_leftovers_now(&[orphan], Duration::from_millis(200));
+        let token = crate::owner::process_start_token(i64::from(orphan)).expect("orphan token");
+        reap_leftovers_now(&[(orphan, token)], Duration::from_millis(200));
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             !crate::db::pid_alive(i64::from(orphan)),
             "leftover {orphan} must be reaped after a normal run exit"
         );
+    }
+
+    /// A leftover pid whose start token no longer matches (the PID was
+    /// reused) or was never captured is not signalled (#556).
+    #[test]
+    fn reap_leftovers_now_skips_mismatched_or_missing_token() {
+        use std::os::unix::process::CommandExt;
+        let mut child = StdCommand::new("sleep")
+            .arg("60")
+            .stdin(StdStdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        reap_leftovers_now(
+            &[(pid, "stale-start-token".into()), (pid, String::new())],
+            Duration::from_millis(100),
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let survived = child.try_wait().unwrap().is_none();
+        let token = crate::owner::process_start_token(i64::from(pid)).expect("live token");
+        reap_leftovers_now(&[(pid, token)], Duration::from_millis(500));
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let mut killed = false;
+        while std::time::Instant::now() < end {
+            if child.try_wait().unwrap().is_some() {
+                killed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !killed {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(
+            survived,
+            "mismatched or missing token must not be signalled"
+        );
+        assert!(killed, "matching token must be reaped");
     }
 
     #[test]
@@ -2346,15 +2406,13 @@ os._exit(0)
         i64,
         i64,
     ) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path().join("wt");
         std::fs::create_dir_all(&wt).unwrap();
         let files_dir = dir.path().join("files");
         std::fs::create_dir_all(&files_dir).unwrap();
         let cli = dir.path().join("fake-claude.sh");
-        std::fs::write(&cli, format!("#!/bin/sh\n{script_body}\n")).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&cli, format!("#!/bin/sh\n{script_body}\n"));
         let prompt_file = dir.path().join("system.md");
         std::fs::write(&prompt_file, "sys\n").unwrap();
         let cfg_path = dir.path().join("config.toml");
@@ -3015,12 +3073,9 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
                 .with_ansi(false)
                 .compact()
                 .finish();
-            let guard = tracing::subscriber::set_default(subscriber);
-            // Another test thread with no subscriber may have cached a
-            // callsite's interest as "never" (the cache-hit line, seen
-            // missing on loaded macOS CI); re-ask every callsite now that
-            // this thread has one.
-            tracing::callsite::rebuild_interest_cache();
+            // Not the bare tracing call: another test thread could cache a
+            // line as "never" for this capture (see `crate::test_trace`).
+            let guard = crate::test_trace::set_default(subscriber);
             LogCapture { buf, _guard: guard }
         }
 

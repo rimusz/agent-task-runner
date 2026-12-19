@@ -1244,11 +1244,7 @@ cli = "/bin/true"
         let repo = dir.path().join("atr-scratch");
         std::fs::create_dir_all(&repo).unwrap();
         let script = repo.join("verify.sh");
-        std::fs::write(&script, "#!/bin/sh\necho checks-ran\nexit 1\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_exec::write_exec(&script, "#!/bin/sh\necho checks-ran\nexit 1\n");
         let cfg = scratch_cfg(dir.path(), &repo);
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let mut task = ws_task("git");

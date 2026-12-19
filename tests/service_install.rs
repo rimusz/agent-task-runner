@@ -1,6 +1,8 @@
 //! `atr service install` writes its files under $HOME without loading the
 //! job (ATR_INIT_SKIP_LOAD=1). Own test binary: it changes HOME.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use atr::service::{InstallOpts, InstallRole, Kind, Pair};
 
 fn write_cfg(home: &std::path::Path) -> std::path::PathBuf {
@@ -290,7 +292,6 @@ fn service_upgrade_command_exists_and_does_nothing_without_a_service() {
 /// files that only note that they were reached.
 #[test]
 fn the_restore_block_of_the_real_service_upgrade_waits_for_the_job_and_tries_the_bootstrap_twice() {
-    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("cfg");
     std::fs::create_dir_all(&dir).unwrap();
@@ -376,14 +377,9 @@ fn the_restore_block_of_the_real_service_upgrade_waits_for_the_job_and_tries_the
     std::fs::create_dir_all(&bin).unwrap();
     for name in ["launchctl", "systemctl"] {
         let guard = bin.join(name);
-        std::fs::write(
-            &guard,
-            format!(
+        test_exec::write_exec(&guard, format!(
                 "#!/bin/sh\necho \"the real {name} was reached: $*\" >> \"$W/violations\"\nexit 99\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
     }
     let script = format!(
         "{}\n{block}\n",

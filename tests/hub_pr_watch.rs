@@ -9,6 +9,8 @@
 //!    and exposes state in `atr hub cycles` and the hub dashboard.
 //! 3. Feature off (default) makes zero GitHub calls.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use atr::hub::{placement, pr_watch, router, Env, GhSeen, Hub, RealActions, RealGh, RealStatus};
 use atr::Shared;
 use std::path::{Path, PathBuf};
@@ -49,12 +51,7 @@ impl FakeGh {
         let bin = root.join("gh");
         let state = root.join("gh-state");
         std::fs::create_dir_all(&state).unwrap();
-        std::fs::copy(src, &bin).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        test_exec::copy_exec(src, &bin);
         Self { bin, state }
     }
 
@@ -85,12 +82,7 @@ fn install_fake_tincan(root: &Path) -> (PathBuf, PathBuf) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
     let bin = root.join("tincan");
     let log = root.join("tincan.log");
-    std::fs::copy(src, &bin).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(src, &bin);
     (bin, log)
 }
 
@@ -120,12 +112,7 @@ fi
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"merged main and resolved conflict"}]}}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"merged origin/main and resolved conflict","session_id":"sess-1","total_cost_usd":0.001,"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10}}'
 "#;
-    std::fs::write(&bin, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::write_exec(&bin, script);
     bin
 }
 

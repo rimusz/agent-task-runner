@@ -232,6 +232,10 @@ pub struct Plan {
     pub already_on: Vec<Bot>,
     pub from_text: String,
     pub to_text: String,
+    /// Both files as the plan read them: a write refuses a file that
+    /// changed since (#594).
+    pub from_raw: String,
+    pub to_raw: String,
     /// Plain-word list of every edit, for the operator.
     pub notes: Vec<String>,
     /// The backup folder of an earlier move that stopped before it wrote
@@ -490,6 +494,8 @@ pub fn plan(pair: &Pair, to: Kind) -> Result<Plan> {
         already_on,
         from_text,
         to_text,
+        from_raw,
+        to_raw,
         notes,
         resumes,
     })
@@ -643,21 +649,43 @@ pub fn move_bot(
         .filter(|b| !locks.iter().any(|(l, _)| l == b))
         .collect();
 
-    let dir = backup(pair)?;
-    say(&format!("{head}:"));
-    for n in &plan.notes {
-        say(&format!("  {n}"));
-    }
-    say(&format!("saved both files in {}", dir.display()));
-    // Before the first write: a run stopped from here on is finished by
-    // the next one.
-    mark_pending(&dir, to, &what, None)
-        .with_context(|| format!("write {}", dir.join(PENDING).display()))?;
-    if let Err(e) = crate::config_edit::write_atomic(from_path, &plan.from_text) {
-        let _ = fs::remove_file(dir.join(PENDING));
-        return Err(e)
-            .with_context(|| format!("write {}; nothing was changed", from_path.display()));
-    }
+    // Compare both configs under their locks (in path order to avoid deadlock)
+    // and keep the locks held through the backup and the first write so a
+    // locked concurrent edit cannot slip in between and leave a stray backup
+    // behind (#594). Released before waiting on the bot lock.
+    let (first_lock, second_lock) = if from_path <= to_path {
+        (from_path, to_path)
+    } else {
+        (to_path, from_path)
+    };
+    let dir = crate::config_edit::locked(first_lock, || {
+        crate::config_edit::locked(second_lock, || {
+            crate::config_edit::check_unchanged(from_path, &plan.from_raw)?;
+            crate::config_edit::check_unchanged(to_path, &plan.to_raw)?;
+
+            let dir = backup(pair)?;
+            say(&format!("{head}:"));
+            for n in &plan.notes {
+                say(&format!("  {n}"));
+            }
+            say(&format!("saved both files in {}", dir.display()));
+            // Before the first write: a run stopped from here on is finished by
+            // the next one.
+            if let Err(e) = mark_pending(&dir, to, &what, None) {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(e).with_context(|| format!("write {}", dir.join(PENDING).display()));
+            }
+            if let Err(e) =
+                crate::config_edit::replace_if_unchanged(from_path, &plan.from_raw, &plan.from_text)
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(e).with_context(|| {
+                    format!("write {}; nothing was changed", from_path.display())
+                });
+            }
+            Ok(dir)
+        })
+    })?;
     // With the time of that write, so a hand edit later makes it stale.
     if let Err(e) = mark_pending(&dir, to, &what, Some(from_path)) {
         say(&format!(
@@ -687,26 +715,58 @@ pub fn move_bot(
             to.as_str()
         ));
     }
-    if let Err(e) = crate::config_edit::write_atomic(to_path, &plan.to_text) {
-        // Put the bot back where it was: never leave it off in both files.
+    if let Err(e) = crate::config_edit::replace_if_unchanged(to_path, &plan.to_raw, &plan.to_text) {
+        // Put the bot back where it was only while the source file is still
+        // exactly what this move wrote (#594): never overwrite an edit made
+        // during the wait.
         let saved = dir.join(&fname);
-        let undo = crate::util::copy_file(&saved, from_path);
-        if undo.is_ok() {
-            let _ = fs::remove_file(dir.join(PENDING));
-        }
-        bail!(
-            "writing {} failed: {e:#}. {}",
-            to_path.display(),
-            match undo {
-                Ok(_) => format!("{} was put back from {}.", from_path.display(), saved.display()),
-                Err(e2) => format!(
-                    "Putting {} back also failed ({e2:#}); run `atr service move-bot {}` again to finish, or copy {} back",
-                    from_path.display(),
-                    to.as_str(),
-                    saved.display()
-                ),
-            }
+        let undo = crate::config_edit::locked(
+            from_path,
+            || -> Result<crate::config_edit::ReplaceOutcome> {
+                let saved_text = fs::read_to_string(&saved)
+                    .with_context(|| format!("read {}", saved.display()))?;
+                let outcome = crate::config_edit::replace_if_one_of(
+                    from_path,
+                    &[plan.from_text.as_str()],
+                    &saved_text,
+                )?;
+                if outcome == crate::config_edit::ReplaceOutcome::Written {
+                    if let Ok(meta) = fs::metadata(&saved) {
+                        let _ = fs::set_permissions(from_path, meta.permissions());
+                    }
+                }
+                Ok(outcome)
+            },
         );
+        match undo {
+            Ok(crate::config_edit::ReplaceOutcome::Written) => {
+                let _ = fs::remove_file(dir.join(PENDING));
+                bail!(
+                    "writing {} failed: {e:#}. {} was put back from {}.",
+                    to_path.display(),
+                    from_path.display(),
+                    saved.display()
+                );
+            }
+            Ok(crate::config_edit::ReplaceOutcome::Changed) => {
+                let _ = fs::remove_file(dir.join(PENDING));
+                bail!(
+                    "writing {} failed: {e:#}. {} also changed during the wait and was left alone so that edit is not lost; check both {} and {} (saved copies are in {}).",
+                    to_path.display(),
+                    from_path.display(),
+                    from_path.display(),
+                    to_path.display(),
+                    dir.display()
+                );
+            }
+            Err(e2) => bail!(
+                "writing {} failed: {e:#}. Putting {} back also failed ({e2:#}); run `atr service move-bot {}` again to finish, or copy {} back",
+                to_path.display(),
+                from_path.display(),
+                to.as_str(),
+                saved.display()
+            ),
+        }
     }
     clear_pending(pair);
     say(&format!("wrote {tname}"));
