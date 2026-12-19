@@ -6,6 +6,8 @@
 //! new files and docs edits as in v0.1.34.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use common::Harness;
 

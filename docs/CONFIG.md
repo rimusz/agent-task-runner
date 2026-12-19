@@ -520,6 +520,13 @@ enabled = true
 bind = "<tailscale-ip>"
 ```
 
+The extra listener a `bind` other than `listen` opens is read-only and checks
+`Host` (#555): the bind address or name, loopback, an exact `allowed_hosts`
+entry and the machine's MagicDNS name are taken; any other name gets 403. Its
+`tasks/<key>/result` links need the bearer token (the `/mcp` token): a task's
+result and diff answer without it only to a request made on the machine
+itself.
+
 `public_url` (optional) is the link Telegram `/ui` sends. Unset: atr tries
 `tailscale serve status --json`, then falls back to the local URL. Which
 file the key is read from depends on the host: see the table below.
@@ -2453,6 +2460,7 @@ hub_url = ""                  # base URL of the hub's listener, e.g. "https://mh
 worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
 heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
 command_token_file = ""       # file with the hub's key: this bot sends it to POST /hub/command, the worker checks it on POST /worker/chat, and reports carry it; empty = all three off
+trust_plain_http = false      # true = act on a plain-http hub_url to another host (only on a network that already encrypts between hosts)
 ```
 
 `hub_url` must start with `http://` or `https://` and hold no user, query or
@@ -2460,6 +2468,22 @@ fragment. A trailing `/hub/report` is accepted. A process that is both the hub
 and its `local = true` worker reports in process and needs none of this. The
 hub needs no key for reports: it accepts them from any `[[worker]]` it lists.
 Chat commands sent to the hub need one (`command_token_file`, below).
+
+Use `https://` for a hub on another host (for example Tailscale Serve), or
+`http://` to loopback for a hub on this host. With a plain `http://` hub_url
+to another host (#555) the worker still reports, but it does not act on what
+the hub answers, since anyone on the path could change it: it ignores the
+hub's `cancel` list (a chat `/drain <worker> --cancel` cancels nothing there),
+its `drain` word (the worker's page does not say draining) and the upgrade
+slot and hold, so `[upgrade] follow_hub` stays off. The key is never sent over
+it either. Delivery is not protected: the worker still takes the hub's
+"stored" answer for its held cards and chat replies, so someone on the path
+can drop or fake those; only `https://` protects them. It logs one warning, and `atr doctor` warns with `hub report
+transport`. `trust_plain_http = true` acts on the answers again; set it only
+on a network that already encrypts and authenticates traffic between hosts
+(a VPN or tailnet). The hub reads a worker's `/status` without following
+redirects, and warns (in its log at start and in `atr doctor`, `hub worker
+<name> transport`) about a `status_url` that is plain http to another host.
 
 `command_token_file` is one key shared by the hub and every worker: any host
 that holds it can drain workers on the hub, send reports under any worker's
@@ -3029,7 +3053,7 @@ with the reason in `<name>.error.txt` if it could not be parsed or queued
 
 `atr add "…"` (optional `--dir` / `--repo` / `--output`) and `POST /tasks`
 enqueue a generic task. `GET /tasks/{key}` and `GET /tasks/{key}/result` read
-it back. Output kinds: `reply` (default, answer the source), `pr`,
+it back (`/result` needs the bearer token unless asked on the machine itself, #555). Output kinds: `reply` (default, answer the source), `pr`,
 `issue_comment`, `branch`, `patch`, `text`, `webhook`.
 `POST /tasks` accepts optional header `Idempotency-Key` (JSON `idempotency_key`
 is a fallback) and optional `files` / `attachments` (`name` plus `text` or
@@ -3042,7 +3066,9 @@ same `idempotency_key` and `files` arguments.
 
 `atr submit` talks to the local HTTP API (`127.0.0.1:7420`). If serve is down
 it writes SQLite directly. Exit `0` = accepted, `75` = the task was busy so
-the message was queued, `1` = error. `atr add` uses `POST /tasks` the same way.
+the message was queued, `1` = error. `atr add` uses `POST /tasks` the same way
+and sends a fresh `Idempotency-Key` on that create, so one add is one task if
+the request is delivered twice.
 
 ## Service and edits
 

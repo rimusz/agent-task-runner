@@ -90,7 +90,7 @@ atr add --repo ~/src/app-repo --branch annie/app-repo-381 --output pr "address t
 
 **MCP.** Run `atr mcp` as an MCP server in your agent. `add_task` needs `body` (`title` is optional and defaults to the first prompt line). With neither `dir` nor `repo`, workspace is `none`, matching CLI and HTTP. Optional `dir`, `repo`, `workspace`, `output`, `issue` (GitHub issue number, needed for `output: issue_comment`), `provider`, `after` (task keys that must succeed first), `check_only` (proof run: no file changes is `checked`, not no-op), `loop_flows` (alias of `--loop-flows`, for example `customer.smoke,provider.smoke`), `pr` (pull request number used when `loop_flows` is omitted). Optional `idempotency_key`: a retry with the same key and the same request returns the existing task (`replayed: true`); the same key with a different body, workspace, output, or files is a conflict. Optional `files`: `[{name, content_base64}]` or `[{name, text}]` — each file is written into the task worktree under that filename when the worktree is ready. Returns a task key. `wait_task` waits for that key to finish (`timeout_seconds`, default 120, max 3600). `get_result` returns the answer text, diff, and PR URL.
 
-**HTTP.** While atr is running, POST JSON to the local API (default `127.0.0.1:7420`). It returns the new task `key`; read the result from `GET /tasks/{key}/result`. Writes need `Authorization: Bearer` (same token as `/mcp`). Optional header `Idempotency-Key` (JSON field `idempotency_key` is a fallback): a retry with the same key and the same request returns the existing task (`replayed: true`); the same key with a different body, workspace, output, or files is HTTP 409. Optional `files` (alias `attachments`): `[{name, content_base64}]` or `[{name, text}]` — each file lands in the worktree under that filename when the worktree is ready.
+**HTTP.** While atr is running, POST JSON to the local API (default `127.0.0.1:7420`). It returns the new task `key`; read the result from `GET /tasks/{key}/result` (with the bearer token when you ask from another machine). Writes need `Authorization: Bearer` (same token as `/mcp`). Optional header `Idempotency-Key` (JSON field `idempotency_key` is a fallback): a retry with the same key and the same request returns the existing task (`replayed: true`); the same key with a different body, workspace, output, or files is HTTP 409. Optional `files` (alias `attachments`): `[{name, content_base64}]` or `[{name, text}]` — each file lands in the worktree under that filename when the worktree is ready.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7420/tasks \
@@ -246,7 +246,7 @@ atr config get telegram.assistant.providers
 
 `providers` wins over `provider` (doctor warns when both are set); names must be `[[provider]]` names. See [CONFIG.md](CONFIG.md).
 
-**Dashboard.** While atr is running, open the dashboard with `atr ui`: `http://127.0.0.1:7421/` (the hub service) after `atr service install`, or `http://127.0.0.1:7420/` when atr runs as one process ([Dashboard](#dashboard) below). It is read-only: what is running, what is queued, recent results, and usage. No buttons. Times are in `[ui] timezone` when set, else `display_timezone` (empty = host local), shown once in the header and not repeated after each time. Each provider has one usage line, for example `5h 1% · 7d 4% · resets Nov 28`, `weekly 12% · resets Nov 27`, `gemini 5h 27% · 7d 10% · resets Dec 21 · claude/gpt 5h 3% · 7d 2% · resets Dec 18`, or `models 67.3% · other 100% · on-demand 101.1% · resets Dec 16`. Stored windows and the vendor plan meter (including `agy usage --json` for Antigravity, cached for five minutes per worker host) are merged, with one reset date (the later one when they differ), and appear in the dashboard Usage box, `atr usage --plan`, MCP `plan_usage`, and Telegram/Slack `/usage` summaries. Spark shows `-`. A Codex API-key login shows `API key; usage not supported`. The providers table has no extra-credits column and does not show billing-probe errors. `atr serve` runs a daily auth probe in its own session and sends a Telegram warning when an enabled CLI is logged out or within a day of expiry. Cursor is checked from that session's login keychain, not over SSH.
+**Dashboard.** While atr is running, open the dashboard with `atr ui`: `http://127.0.0.1:7421/` (the hub service) after `atr service install`, or `http://127.0.0.1:7420/` when atr runs as one process ([Dashboard](#dashboard) below). It is read-only: what is running, what is queued, recent results, and usage. The hub page has view controls only: theme (auto, light or dark), Pause refresh, range, work tabs with machine, provider and repo filters, search and sortable columns, and a chart or table switch. The machine page follows the device light or dark setting, shows Loading until the first read, and sorts columns from a click or from the keyboard (Enter or Space on a focused header). Times are in `[ui] timezone` when set, else `display_timezone` (empty = host local), shown once in the header and not repeated after each time. Each provider has one usage line, for example `5h 1% · 7d 4% · resets Nov 28`, `weekly 12% · resets Nov 27`, `gemini 5h 27% · 7d 10% · resets Dec 21 · claude/gpt 5h 3% · 7d 2% · resets Dec 18`, or `models 67.3% · other 100% · on-demand 101.1% · resets Dec 16`. Stored windows and the vendor plan meter (including `agy usage --json` for Antigravity, cached for five minutes per worker host) are merged, with one reset date (the later one when they differ), and appear in the dashboard Usage box, `atr usage --plan`, MCP `plan_usage`, and Telegram/Slack `/usage` summaries. Spark shows `-`. A Codex API-key login shows `API key; usage not supported`. The providers table has no extra-credits column and does not show billing-probe errors. `atr serve` runs a daily auth probe in its own session and sends a Telegram warning when an enabled CLI is logged out or within a day of expiry. Cursor is checked from that session's login keychain, not over SSH.
 
 **Time windows.** Every place that shows a window offers the same ones, in the same order and words (#403): **24 hours** (the default), **7 days**, **30 days**, and **Custom** (a from and a to date). That is the hub dashboard picker (`/hub.json?period=24h|7d|30d|custom`), the machine page, `atr usage --period 24h|7d|30d` (or `--from`/`--to`), the MCP `usage_summary` tool, and Telegram and Slack `/usage`, `/status` and `/tasks`. 24 hours is rolling (the last 24 hours, not the calendar day). For usage the longer windows are whole days ending today (usage is kept per day); task lists (`/tasks`, the machine page's task filter) count 7 × 24 and 30 × 24 hours back from now. "Today" and "This month" are gone; the old words still work and mean 24 hours and 30 days.
 
@@ -677,19 +677,19 @@ Every chat command, from the one command table (`src/telegram/command_table.rs`)
 | `/pr <id>` | Open a PR for a task (Confirm) | Work |
 | `/pause` | Pause intake (Confirm) | Control |
 | `/resume` | Resume intake (Confirm) | Control |
-| `/providers [enable\|disable\|move\|model …]` | Providers & their order | Control |
-| `/enable <provider>` | Turn a provider on (temporary) | Control |
-| `/disable <provider>` | Turn a provider off (temporary) | Control |
+| `/providers [enable\|disable\|move\|model …]` | Config providers, order & defaults | Control |
+| `/enable <provider>` | Enable a provider until restart | Control |
+| `/disable <provider>` | Disable a provider until restart | Control |
 | `/repos` | Watched repos | Control |
 | `/config get\|set <key> [value]` | Read or change config | Control |
-| `/drain <worker> [--cancel]` | Hold a hub worker (hub) | Control |
-| `/undrain <worker>` | Release a hub worker (hub) | Control |
-| `/worker add\|drain\|undrain\|remove …` | Change a hub worker | Control |
+| `/drain <worker> [--cancel]` | Hold a hub worker (instant) | Control |
+| `/undrain <worker>` | Release a hub worker (instant) | Control |
+| `/worker add\|drain\|undrain\|remove …` | Edit hub workers in config | Control |
 | `/shadow` | Shadow mode summary | Control |
 | `/new` | Start a fresh chat session | Chat |
-| `/model [provider [model]\|reset]` | Chat provider & model | Chat |
-| `/task_model [provider [model]\|reset]` | Provider & model for new tasks | Chat |
-| `/assistant [provider\|auto]` | Switch chat provider | Chat |
+| `/model [provider [model]\|reset]` (also `/chat_model`) | This chat's provider & model | Chat |
+| `/task_model [provider [model]\|reset]` | Default provider/model for new tasks | Chat |
+| `/assistant [provider\|auto]` | Chat provider only (see /model) | Chat |
 | `/help` (also `/start`) | Full command guide | Chat |
 | `/whoami` | Agent name, providers, memory | Agent (with [telegram.agent] on) |
 | `/memory` | Remembered facts | Agent (with [telegram.agent] on) |
@@ -764,7 +764,7 @@ a dashboard banner.
 
 ## Dashboard
 
-While atr is running, run `atr ui`, or open `http://127.0.0.1:7420/`. It is read-only and refreshes on its own. On a host with a hub service (`atr service install`) the dashboard is on the hub's port (`7421` by default): `atr ui` opens that one and prints which page it opened; on a worker-only host it opens the worker's own small page ([CONFIG.md](CONFIG.md#dashboard) has the table). Reaching it from another machine: [CONFIG.md](CONFIG.md#dashboard). On a hub, `/` is one dashboard for every worker and this machine's own page is `http://127.0.0.1:7420/machine` (on that machine only); a `--role worker` machine serves only its own small page there (name, up or draining, load, slots, what runs now, last heartbeat to the hub), on that machine only. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
+While atr is running, run `atr ui`, or open `http://127.0.0.1:7420/`. It is read-only and refreshes on its own. On the hub page, Pause refresh cancels that timer and any queued refresh until you resume; theme, tabs, filters, search (every word must match) and column sort (click again to reverse, a third time for the default order) only change what you see. The machine page follows the device theme and says Loading, not Online, until the first read. On a host with a hub service (`atr service install`) the dashboard is on the hub's port (`7421` by default): `atr ui` opens that one and prints which page it opened; on a worker-only host it opens the worker's own small page ([CONFIG.md](CONFIG.md#dashboard) has the table). Reaching it from another machine: [CONFIG.md](CONFIG.md#dashboard). On a hub, `/` is one dashboard for every worker and this machine's own page is `http://127.0.0.1:7420/machine` (on that machine only); a `--role worker` machine serves only its own small page there (name, up or draining, load, slots, what runs now, last heartbeat to the hub), on that machine only. See [hub-and-workers.md](hub-and-workers.md#hub-dashboard).
 
 ## Troubleshooting
 

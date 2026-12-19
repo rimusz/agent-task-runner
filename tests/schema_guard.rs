@@ -121,7 +121,7 @@ fn atr_refuses_a_state_db_from_a_newer_atr() {
     let said = text(&out);
     let line = said
         .lines()
-        .find(|l| l.contains("state db"))
+        .find(|l| l.starts_with("FAIL") && l.contains("state db"))
         .unwrap_or_else(|| panic!("no state db line: {said}"));
     assert!(
         line.starts_with("FAIL")

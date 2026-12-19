@@ -8,13 +8,15 @@
 //! waiting for `[hub] status_poll_interval`.
 //!
 //! A report is a doorbell, not a verdict: lane outcomes still come only from
-//! the worker's `/status`. So a forged report can make the hub poll early,
-//! show a wrong heartbeat age and, for a needs_attention left to the hub
-//! (#424), send one line of its text to an agent the hub's own config already
-//! names as a `[[repo]] owner`, and, on a hub whose chat bot is on, post a
-//! task alert card's text to the hub's own chats (#447, [`alerts`]), and
-//! nothing else; no token crosses hosts and the hub gains no write path to a
-//! worker.
+//! the worker's `/status`. So a forged report can make the hub poll early and
+//! show a wrong heartbeat age, and nothing else, when `[hub]
+//! command_token_file` is set (#553): the hub takes only the heartbeat from a
+//! report without that key and answers `doorbell: true`. Without a key a
+//! report is also taken as before: for a needs_attention left to the hub
+//! (#424) one line of its text goes to an agent the hub's own config already
+//! names as a `[[repo]] owner`, and, on a hub whose chat bot is on, a task
+//! alert card's text is posted to the hub's own chats (#447, [`alerts`]); no
+//! token crosses hosts and the hub gains no write path to a worker.
 //!
 //! A single process that is both hub and worker (`local = true`) delivers the
 //! same report in process, with no HTTP.
@@ -51,12 +53,20 @@ const CANCEL_NOTE: &str = "worker_cancel";
 /// Remember task keys to cancel on `worker`. Every report reply to that
 /// worker lists them until the worker acks the cancel (`Report::cancelled`)
 /// or reports the task over (a `finish` or `fail` event).
-pub(crate) fn queue_worker_cancels(db: &crate::db::Db, worker: &str, keys: &[String]) {
+/// Returns any keys whose cancel could not be stored in the state db.
+pub(crate) fn queue_worker_cancels(
+    db: &crate::db::Db,
+    worker: &str,
+    keys: &[String],
+) -> Vec<String> {
+    let mut failed = Vec::new();
     for key in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
         if let Err(e) = db.hub_note(worker, 0, CANCEL_NOTE, key) {
             tracing::warn!(worker, task = key, "hub: cancel not queued: {e:#}");
+            failed.push(key.to_string());
         }
     }
+    failed
 }
 
 /// Drop every cancel still waiting for `worker` (an undrain). Returns how
@@ -119,16 +129,51 @@ pub(crate) fn cancel_for_hub(shared: &Shared, key: &str) -> bool {
     }
 }
 
+/// Hub cancels that failed here, so the next reply tries the others first
+/// (#555): one that always fails does not hold back the keys behind it.
+#[derive(Debug, Default)]
+pub(crate) struct CancelBacklog {
+    /// Key -> the reply round its cancel last failed in.
+    failed: HashMap<String, u64>,
+    round: u64,
+}
+
 /// Apply the `cancel` list of a hub reply. Returns the keys to ack.
-fn apply_hub_cancel(shared: &Shared, reply: &Value) -> Vec<String> {
+fn apply_hub_cancel(shared: &Shared, reply: &Value, backlog: &mut CancelBacklog) -> Vec<String> {
+    apply_cancels(reply, backlog, |k| cancel_for_hub(shared, k))
+}
+
+/// [`apply_hub_cancel`] with the cancel itself passed in. At most
+/// [`MAX_CANCELS`] per reply (#555); the hub asks again for the rest. Keys
+/// that never failed go first, in the hub's order, then failed ones, the
+/// longest untried first.
+fn apply_cancels(
+    reply: &Value,
+    backlog: &mut CancelBacklog,
+    mut cancel: impl FnMut(&str) -> bool,
+) -> Vec<String> {
     let Some(keys) = reply.get("cancel").and_then(Value::as_array) else {
         return Vec::new();
     };
-    keys.iter()
+    backlog.round += 1;
+    let mut keys: Vec<&str> = keys
+        .iter()
         .filter_map(|k| k.as_str().map(str::trim).filter(|k| !k.is_empty()))
-        .filter(|k| cancel_for_hub(shared, k))
-        .map(str::to_string)
-        .collect()
+        .collect();
+    let asked: std::collections::HashSet<&str> = keys.iter().copied().collect();
+    // A key the hub no longer asks for is forgotten.
+    backlog.failed.retain(|k, _| asked.contains(k.as_str()));
+    keys.sort_by_key(|k| backlog.failed.get(*k).map_or((0, 0), |r| (1, *r)));
+    let mut acks = Vec::new();
+    for k in keys.into_iter().take(MAX_CANCELS) {
+        if cancel(k) {
+            backlog.failed.remove(k);
+            acks.push(k.to_string());
+        } else {
+            backlog.failed.insert(k.to_string(), backlog.round);
+        }
+    }
+    acks
 }
 
 /// The hub route workers POST to.
@@ -186,6 +231,12 @@ pub struct RawHubReport {
     /// Empty = all three are off.
     #[serde(default)]
     pub command_token_file: String,
+    /// Act on the hub's answers (cancels, drain, the upgrade slot) although
+    /// `hub_url` is plain `http://` to another host (#555). Only for a
+    /// network that already encrypts and authenticates hosts (a VPN or
+    /// tailnet). Default false.
+    #[serde(default)]
+    pub trust_plain_http: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +247,8 @@ pub struct Settings {
     pub heartbeat_interval: Duration,
     /// `[hub_report] command_token_file`. `None` = not set.
     pub command_token_file: Option<std::path::PathBuf>,
+    /// `[hub_report] trust_plain_http` (#555).
+    pub trust_plain_http: bool,
 }
 
 impl Default for Settings {
@@ -205,6 +258,7 @@ impl Default for Settings {
             worker: String::new(),
             heartbeat_interval: DEFAULT_INTERVAL,
             command_token_file: None,
+            trust_plain_http: false,
         }
     }
 }
@@ -229,12 +283,14 @@ pub fn parse_settings(raw: RawHubReport) -> Result<Settings> {
     let written = raw.hub_url.trim();
     let worker = raw.worker.trim().to_string();
     let command_token_file = token_path(&raw.command_token_file);
+    let trust_plain_http = raw.trust_plain_http;
     if written.is_empty() {
         return Ok(Settings {
             hub_url: String::new(),
             worker,
             heartbeat_interval,
             command_token_file,
+            trust_plain_http,
         });
     }
     let (scheme, rest) = if let Some(r) = written.strip_prefix("https://") {
@@ -268,6 +324,49 @@ pub fn parse_settings(raw: RawHubReport) -> Result<Settings> {
         worker,
         heartbeat_interval,
         command_token_file,
+        trust_plain_http,
+    })
+}
+
+/// `hub_url` is plain `http://` to another host (#555): anyone on the path
+/// can read and change the hub's answers. Loopback and `https://` are not.
+pub fn plain_http_remote(hub_url: &str) -> bool {
+    !hub_url.is_empty() && !crate::hub_command::safe_url(hub_url)
+}
+
+/// Whether this worker acts on what its hub answers (#555): the `cancel`
+/// list, `drain`, the upgrade slot and hold (and so `[upgrade] follow_hub`).
+/// False only for a plain-HTTP `hub_url` to another host without
+/// `[hub_report] trust_plain_http = true`; such a worker still reports, and
+/// the hub still places work on it.
+pub fn hub_trusted(cfg: &Config) -> bool {
+    !plain_http_remote(&cfg.hub_report.hub_url) || cfg.hub_report.trust_plain_http
+}
+
+/// The warning for a worker that does not act on its hub's answers.
+pub fn untrusted_line(hub_url: &str) -> String {
+    format!(
+        "[hub_report] hub_url {hub_url} is plain http to another host: this worker ignores the hub's cancels, drain and upgrade slot (and [upgrade] follow_hub) from it. Use https (for example Tailscale Serve), or set [hub_report] trust_plain_http = true on a network that already encrypts traffic between hosts"
+    )
+}
+
+/// `atr doctor` warning (detail, hint) for the transport to the hub (#555):
+/// `None` when there is nothing to say (no hub, loopback or https).
+pub fn transport_finding(cfg: &Config) -> Option<(String, String)> {
+    let url = &cfg.hub_report.hub_url;
+    if !plain_http_remote(url) {
+        return None;
+    }
+    Some(if cfg.hub_report.trust_plain_http {
+        (
+            format!("{url} is plain http to another host; trusted by [hub_report] trust_plain_http = true"),
+            "only on a network that already encrypts traffic between hosts; https is safer".into(),
+        )
+    } else {
+        (
+            untrusted_line(url),
+            "set hub_url to an https:// address".into(),
+        )
     })
 }
 
@@ -957,6 +1056,8 @@ pub struct Reporter {
     /// Hub cancels dealt with and not yet acked (`Report::cancelled`). They
     /// stay until a report carrying them is delivered.
     cancel_acks: Vec<String>,
+    /// Hub cancels that failed here, tried after the others (#555).
+    cancel_backlog: CancelBacklog,
     /// `upgrade_to` of the report in flight (#418).
     asked: String,
     /// The version the hub's last answer gave this worker the upgrade slot
@@ -970,8 +1071,17 @@ pub struct Reporter {
     held_in_flight: Vec<(String, String)>,
     /// Ids of the task alert cards the report in flight carries (#447).
     alerts_in_flight: Vec<String>,
+    /// The hub answered a report as a doorbell (no key) and this was logged.
+    keyless_warned: bool,
+    /// The last answer was a doorbell: wait `retry` before the next report
+    /// instead of resending the kept events every tick.
+    doorbell: bool,
     /// Revision of `shared.prompt_alert` last sent (#510).
     prompt_alert_rev: u64,
+    /// The hub's answers are not acted on (#555, [`hub_trusted`]).
+    untrusted: bool,
+    /// Hub cancels ignored for [`Self::untrusted`] since the last warning.
+    ignored_cancels: usize,
 }
 
 /// The one warning of an outage, written at the first failed report. It
@@ -1007,6 +1117,11 @@ impl Reporter {
                 ..Reporter::default()
             };
         }
+        let untrusted = matches!(target, Target::Http { .. }) && !hub_trusted(cfg);
+        if untrusted && !self.untrusted {
+            tracing::warn!("{}", untrusted_line(&cfg.hub_report.hub_url));
+        }
+        self.untrusted = untrusted;
         let rows = match shared.db.task_report_rows() {
             Ok(r) => r,
             Err(e) => {
@@ -1078,7 +1193,8 @@ impl Reporter {
             }
             (Some(at), None) => at.elapsed() >= retry,
         };
-        if !due {
+        let backing_off = self.doorbell && self.last_attempt.is_some_and(|a| a.elapsed() < retry);
+        if !due || backing_off {
             return None;
         }
         self.last_attempt = Some(Instant::now());
@@ -1119,13 +1235,62 @@ impl Reporter {
         })
     }
 
+    /// #555: drop what an untrusted hub answered: no drain, no cancels, no
+    /// upgrade slot or hold. Ignored cancels are logged once per 100.
+    fn ignore_untrusted(&mut self, reply: &Value) {
+        self.drain = None;
+        self.cancel_acks.clear();
+        self.upgrade_hold = None;
+        self.upgrade_slot.clear();
+        let n = reply
+            .get("cancel")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if n > 0 {
+            if self.ignored_cancels == 0 {
+                tracing::warn!(
+                    count = n,
+                    "hub report: the hub asked to cancel task(s); ignored, hub_url is plain http to another host ([hub_report] trust_plain_http)"
+                );
+            }
+            self.ignored_cancels = (self.ignored_cancels + 1) % 100;
+        }
+    }
+
     /// Record how the report from [`Self::step`] went. `sent` is how many
     /// task events it carried; they leave the queue only on success.
     pub fn settle(&mut self, shared: &Shared, sent: usize, result: &Result<Value>) {
         let target = self.target.clone();
         let was_failing = self.failures > 0;
         match result {
+            Ok(reply) if reply.get("doorbell").and_then(Value::as_bool) == Some(true) => {
+                // No key: the hub stored the heartbeat and nothing else.
+                // Keep the events, cards and acks for a report with the key.
+                self.held_in_flight.clear();
+                self.alerts_in_flight.clear();
+                self.hub_version = hub_version_of(reply);
+                // The hub gave no slot to a report it did not trust: a grant
+                // from an earlier keyed answer is not kept.
+                self.upgrade_slot = String::new();
+                // #555: an untrusted (plain-HTTP) answer sets no hold either.
+                self.upgrade_hold = if self.untrusted {
+                    None
+                } else {
+                    reply.get("upgrade_hold").and_then(Value::as_bool)
+                };
+                self.doorbell = true;
+                self.booted = true;
+                self.last_ok = Some(Instant::now());
+                self.last_ok_at = crate::db::now_rfc3339();
+                self.failures = 0;
+                if !self.keyless_warned {
+                    tracing::warn!("the hub took this worker's report without its key (it is a doorbell only); events and cards are kept until the key is accepted: check [hub_report] command_token_file");
+                    self.keyless_warned = true;
+                }
+            }
             Ok(reply) => {
+                self.keyless_warned = false;
+                self.doorbell = false;
                 let sent = sent.min(self.queue.len());
                 self.queue.drain(..sent);
                 settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);
@@ -1134,18 +1299,35 @@ impl Reporter {
                     shared.hub_link.reply_held();
                 }
                 alerts::settle_alerts(shared, &std::mem::take(&mut self.alerts_in_flight), reply);
-                self.drain = reply.get("drain").and_then(Value::as_bool);
-                // The acks went out with this report; the hub forgot them
-                // before it answered, so new ones only come from this reply.
-                self.cancel_acks = apply_hub_cancel(shared, reply);
                 self.hub_version = hub_version_of(reply);
-                self.upgrade_hold = reply.get("upgrade_hold").and_then(Value::as_bool);
-                self.upgrade_slot =
-                    if reply.get("upgrade_slot").and_then(Value::as_bool) == Some(true) {
-                        self.asked.clone()
-                    } else {
-                        String::new()
-                    };
+                if self.untrusted {
+                    // #555: a plain-HTTP answer from another host may have
+                    // been changed on the way. Nothing in it that commands
+                    // this worker (cancel, drain, upgrade) is acted on. Its
+                    // delivery state above still is (`sent_back_*`,
+                    // `alerts_*`, `chat_alerts`, `chat_replies`): ignored,
+                    // a held card would ride every report until the
+                    // fallback sent it a second time, a full report of them
+                    // would hold back every newer card, and a worker with no bot of
+                    // its own (its chat goes through the hub) could send
+                    // none at all. A `refused` ack only makes this worker
+                    // send the card itself. Someone on the path can fake a
+                    // `stored` ack or the chat flags, as they can drop the
+                    // reports; only https protects delivery.
+                    self.ignore_untrusted(reply);
+                } else {
+                    self.drain = reply.get("drain").and_then(Value::as_bool);
+                    // The acks went out with this report; the hub forgot them
+                    // before it answered, so new ones only come from this reply.
+                    self.cancel_acks = apply_hub_cancel(shared, reply, &mut self.cancel_backlog);
+                    self.upgrade_hold = reply.get("upgrade_hold").and_then(Value::as_bool);
+                    self.upgrade_slot =
+                        if reply.get("upgrade_slot").and_then(Value::as_bool) == Some(true) {
+                            self.asked.clone()
+                        } else {
+                            String::new()
+                        };
+                }
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
@@ -1286,10 +1468,10 @@ pub fn post_keyed(url: &str, report: &Report, key: Option<&str>) -> Result<Value
     }
     let resp = req.send_json(report);
     match resp {
-        Ok(r) if r.status() == 200 => Ok(r.into_json().unwrap_or(Value::Null)),
+        Ok(r) if r.status() == 200 => Ok(crate::util::read_json(r).unwrap_or(Value::Null)),
         Ok(r) => bail!("POST {url}: HTTP {}", r.status()),
         Err(ureq::Error::Status(code, r)) => {
-            let body: Value = r.into_json().unwrap_or(Value::Null);
+            let body: Value = crate::util::read_json(r).unwrap_or(Value::Null);
             let why = body.get("error").and_then(|e| e.as_str()).unwrap_or("");
             bail!("POST {url}: HTTP {code} {why}")
         }
@@ -1335,7 +1517,8 @@ fn deliver(shared: &Shared, target: &Target, report: Report) -> Result<Value> {
             post_keyed(url, &report, key.as_deref())
         }
         Target::Local { .. } => {
-            let reply = receive(shared, report);
+            // In process: there is no HTTP route to forge, so it counts as keyed.
+            let reply = receive_keyed(shared, report, true);
             if reply.code == 200 {
                 Ok(reply.body)
             } else {
@@ -1703,9 +1886,34 @@ pub fn receive(shared: &Shared, report: Report) -> Reply {
     receive_keyed(shared, report, false)
 }
 
+/// Most entries of a list in a report or a reply that are looked at (#555):
+/// the body limit alone lets a report carry thousands of tiny entries, each
+/// a log line or a write. A worker never sends more than these.
+const MAX_REPORT_EVENTS: usize = MAX_QUEUED_EVENTS + MAX_HELD_PER_REPORT;
+/// Cancels a worker acks, or applies from one reply.
+pub(crate) const MAX_CANCELS: usize = 100;
+/// Prompt and login entries (one per provider and kind).
+const MAX_PROMPT_ENTRIES: usize = 64;
+
+/// Cut every list of a received report to what a worker sends (#555).
+fn bound(report: &mut Report) {
+    report.events.truncate(MAX_REPORT_EVENTS);
+    report.cancelled.truncate(MAX_CANCELS);
+    report.alerts.truncate(alerts::MAX_PER_REPORT * 4);
+    report.heartbeat.running.truncate(MAX_RUNNING_KEYS);
+    report.heartbeat.live.truncate(MAX_RUNNING_KEYS);
+    if let Some(p) = report.prompt_state.as_mut() {
+        p.truncate(MAX_PROMPT_ENTRIES);
+    }
+    if let Some(l) = report.login_health.as_mut() {
+        l.truncate(MAX_PROMPT_ENTRIES);
+    }
+}
+
 /// [`receive`]; `keyed`: the report came with the hub's key
 /// ([`report_keyed`]), so the buttons of its chat messages are kept.
-pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
+pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply {
+    bound(&mut report);
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     if !cfg.hub.enabled {
         return refuse(404, "this atr is not a hub ([hub] enabled is off)");
@@ -1739,6 +1947,7 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
     {
         beat.slots = None;
     }
+    let trusted = keyed || cfg.hub.command_token_file.is_none();
     let now = crate::db::now_rfc3339();
     let last = events.last();
     let row = HubHeartbeat {
@@ -1755,7 +1964,14 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
         last_event_at: if last.is_some() { now } else { String::new() },
         reports: 0,
     };
-    if let Err(e) = shared.db.hub_record_heartbeat(&row) {
+    // The hub's watch reads `intake_paused` from the stored heartbeat: an
+    // unkeyed report keeps the stored value.
+    let stored = if trusted {
+        shared.db.hub_record_heartbeat(&row)
+    } else {
+        shared.db.hub_record_heartbeat_keeping_pause(&row)
+    };
+    if let Err(e) = stored {
         tracing::warn!(worker = %worker.name, "hub: heartbeat not stored: {e:#}");
         return refuse(500, "the hub could not store the report");
     }
@@ -1779,46 +1995,77 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
         }
     }
     // #424: stored before the answer, or the report fails and is sent again.
-    let (sent_back_stored, sent_back_refused) = match send_back(&cfg, &shared.db, worker, &events) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(worker = %worker.name, "hub: needs_attention outbox not stored: {e:#}");
-            return refuse(500, "the hub could not store the report");
+    // With `[hub] command_token_file` set, a report without the key is a
+    // doorbell: heartbeat and an early poll, nothing that changes hub
+    // state. What it carries the worker keeps and sends itself.
+    let (sent_back_stored, sent_back_refused) = if trusted {
+        match send_back(&cfg, &shared.db, worker, &events) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(worker = %worker.name, "hub: needs_attention outbox not stored: {e:#}");
+                return refuse(500, "the hub could not store the report");
+            }
         }
+    } else {
+        (
+            Vec::new(),
+            events
+                .iter()
+                .filter(|e| e.status == "needs_attention" && !e.owner.trim().is_empty())
+                .map(|e| format!("{}|{}", e.task, e.at))
+                .collect(),
+        )
     };
     // #513: the hub's watch reads the report (cheap writes; it tells on the
     // hub loop's next pass) and takes the cards it speaks for.
-    crate::hub_watch::note_report(shared, &cfg, worker, &report.heartbeat, &events, keyed);
-    let (watch_took, cards) =
-        crate::hub_watch::take_cards(shared, &cfg, worker, &report.alerts, keyed);
+    // Not for an unkeyed report when a key is set: a forged `fail` event
+    // would queue a watch message.
+    if trusted {
+        crate::hub_watch::note_report(shared, &cfg, worker, &report.heartbeat, &events, keyed);
+    }
+    let (watch_took, cards) = if trusted {
+        crate::hub_watch::take_cards(shared, &cfg, worker, &report.alerts, keyed)
+    } else {
+        (Vec::new(), report.alerts.clone())
+    };
     // #447: task alert cards for this hub's chat bot, stored before the
     // answer like the needs_attention above, then handed to the bot.
     let takes_alerts = alerts::hub_takes_alerts(shared, &cfg);
-    let (alerts_stored, alerts_refused) =
-        match alerts::take_alerts(takes_alerts, &cfg, &shared.db, worker, &cards, keyed) {
-            Ok((mut stored, refused)) => {
-                stored.extend(watch_took);
-                (stored, refused)
-            }
-            Err(e) => {
-                tracing::warn!(worker = %worker.name, "hub: task alert outbox not stored: {e:#}");
-                return refuse(500, "the hub could not store the report");
-            }
-        };
-    // #510: worker-reported macOS human prompts and daily CLI login health.
-    // Stored in the hub's state db before answering; flushed by hub::run_loop.
-    let pa_alerts = match crate::prompt_alert::take_report(
+    let (alerts_stored, alerts_refused) = match alerts::take_alerts(
+        takes_alerts && trusted,
+        &cfg,
         &shared.db,
-        &worker.name,
-        report.prompt_state.as_deref(),
-        report.login_health.as_deref(),
-        Timestamp::now(),
+        worker,
+        &cards,
+        keyed,
     ) {
-        Ok(n) => n,
+        Ok((mut stored, refused)) => {
+            stored.extend(watch_took);
+            (stored, refused)
+        }
         Err(e) => {
-            tracing::warn!(worker = %worker.name, "hub: prompt/login alert state not stored: {e:#}");
+            tracing::warn!(worker = %worker.name, "hub: task alert outbox not stored: {e:#}");
             return refuse(500, "the hub could not store the report");
         }
+    };
+    // #510: worker-reported macOS human prompts and daily CLI login health.
+    // Stored in the hub's state db before answering; flushed by hub::run_loop.
+    let pa_alerts = if trusted {
+        match crate::prompt_alert::take_report(
+            &shared.db,
+            &worker.name,
+            report.prompt_state.as_deref(),
+            report.login_health.as_deref(),
+            Timestamp::now(),
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(worker = %worker.name, "hub: prompt/login alert state not stored: {e:#}");
+                return refuse(500, "the hub could not store the report");
+            }
+        }
+    } else {
+        0
     };
     // The hub loop hands stored cards to the bot on its next pass; the push
     // makes that pass now. Not here: a send must not hold up the answer.
@@ -1845,16 +2092,18 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
     let hold = cfg.hub.upgrade_hold;
     let now_t = Timestamp::now();
     let had = upgrade_holder(&shared.db, now_t).map(|(w, _)| w);
-    let slot = upgrade_slot(
-        &shared.db,
-        &worker.name,
-        if hold { "" } else { &want },
-        &report.version,
-        now_t,
-    );
+    // An unkeyed report neither takes nor releases the lease.
+    let slot = trusted
+        && upgrade_slot(
+            &shared.db,
+            &worker.name,
+            if hold { "" } else { &want },
+            &report.version,
+            now_t,
+        );
     if slot && had.as_deref() != Some(worker.name.as_str()) {
         tracing::info!(worker = %worker.name, version = %want, "hub: upgrade slot given");
-    } else if !want.is_empty() && !slot {
+    } else if trusted && !want.is_empty() && !slot {
         tracing::debug!(worker = %worker.name, version = %want, hold, "hub: upgrade slot not free");
     }
     let open_lanes = shared
@@ -1866,6 +2115,9 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
         code: 200,
         body: json!({
             "ok": true,
+            // The hub took only the heartbeat: the worker keeps its events,
+            // cards and cancel acks and sends them again with the key.
+            "doorbell": !trusted,
             "worker": worker.name,
             "hub_version": crate::VERSION,
             "events": events.len(),
@@ -1874,7 +2126,11 @@ pub fn receive_keyed(shared: &Shared, report: Report, keyed: bool) -> Reply {
             // So the worker's own page can say it is draining (#242).
             // `hold` is the operator hold; a window does not clear it.
             "drain": worker.held(),
-            "cancel": cancels_for_reply(&shared.db, &worker.name, &report),
+            "cancel": if trusted {
+                cancels_for_reply(&shared.db, &worker.name, &report)
+            } else {
+                Vec::new()
+            },
             // #424: the needs_attention events the hub took (`task|at`), and
             // the ones it will not send (no owner here): the worker sends
             // those itself.

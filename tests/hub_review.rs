@@ -5,6 +5,8 @@
 //! task at rest and its verdict) and the hub's commit statuses are read back
 //! with `gh api repos/<repo>/commits/<sha>/statuses`.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use atr::hub::{placement, router, Env, GhSeen, Hub, RealActions, RealGh, RealStatus};
 use atr::Shared;
 use std::path::{Path, PathBuf};
@@ -72,12 +74,7 @@ impl Gh {
 fn install_gh(root: &Path) -> Gh {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-gh-hub.sh");
     let dest = root.join("gh");
-    std::fs::copy(src, &dest).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(src, &dest);
     Gh(dest)
 }
 

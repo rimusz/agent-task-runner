@@ -2,6 +2,8 @@
 //! worker `/status`, the hub dashboard Usage box, and pre-limit provider skip.
 //! Uses a fake `agy` binary only; never calls a real CLI.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use atr::clock::Clock;
 use atr::config::parse_config_toml;
 use atr::hub::dash::{self, Input, Snap};
@@ -22,12 +24,7 @@ fn install_fake_agy(dir: &Path) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(&fake_dir).unwrap();
     let dst = bin_dir.join("agy");
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-agent.sh");
-    std::fs::copy(&src, &dst).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(&src, &dst);
     (dst, fake_dir)
 }
 
@@ -289,12 +286,7 @@ async fn agy_near_limit_skips_to_next_provider_before_quota_error() {
     let (agy_bin, fake_dir) = install_fake_agy(dir.path());
     // Install a fake grok binary so `grok.cli.exists()` is true (never invoked).
     let grok_bin = dir.path().join("bin/grok");
-    std::fs::write(&grok_bin, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&grok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::write_exec(&grok_bin, "#!/bin/sh\nexit 0\n");
     // Fake `agy usage --json` reporting 5% left (95% used) on both model groups.
     std::fs::write(
         fake_dir.join("agy.usage.json"),

@@ -46,6 +46,7 @@ fn input<'a>(own: &'a str, l: &'a Link, busy: Option<&str>) -> Input<'a> {
     Input {
         follow: true,
         remote_hub: true,
+        trusted_hub: true,
         own,
         link: Some(l),
         busy: busy.map(str::to_string),
@@ -1029,4 +1030,18 @@ fn a_swap_refused_for_new_work_defers() {
     assert_eq!(st.last.unwrap().kind, "deferred");
     assert!(st.backoff_until.is_empty());
     assert_eq!(st.next_try, "2026-12-10T12:30:00Z");
+}
+
+#[test]
+fn a_plain_http_hub_on_another_host_is_not_followed() {
+    // #555: the hub's version and slot could be changed on the way.
+    let l = link("0.9.0", Some(false), "0.9.0");
+    let mut i = input("0.8.0", &l, None);
+    i.trusted_hub = false;
+    let (step, st) = decide(&i, &State::default());
+    match step {
+        Step::Off(why) => assert!(why.contains("trust_plain_http"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(st.ask.is_empty());
 }

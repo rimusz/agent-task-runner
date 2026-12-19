@@ -20,6 +20,62 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
+struct LiveRun {
+    run_id: i64,
+    provider: String,
+    pid: u32,
+    /// `Some(token)` for DB-sourced runs so we re-verify the OS start token
+    /// before killing; `None` for in-process `inflight` children owned by this
+    /// process.
+    pid_started: Option<String>,
+}
+
+/// What [`LiveRun::kill_tree`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillResult {
+    /// The process tree was signalled.
+    Killed,
+    /// The recorded process is gone (exited, or the PID now belongs to
+    /// another process); nothing was signalled.
+    Gone,
+    /// A process exists at the PID but its start token could not be read,
+    /// so it was not signalled. A failed `ps` or `/proc` read is not proof
+    /// of PID reuse: the run must stay open (#556).
+    Unverified,
+}
+
+impl LiveRun {
+    fn kill_tree(&self) -> KillResult {
+        self.kill_tree_with(crate::db::run_pid_state)
+    }
+
+    /// [`LiveRun::kill_tree`] with the last-moment identity check passed in
+    /// (tests stand in a failed read).
+    fn kill_tree_with(
+        &self,
+        check: impl FnOnce(Option<i64>, Option<&str>) -> crate::db::RunPidState,
+    ) -> KillResult {
+        if self.pid == 0 {
+            return KillResult::Gone;
+        }
+        let Some(tok) = self.pid_started.as_deref() else {
+            // This process's own unwaited child: its PID cannot be reused.
+            terminate_tree_now(self.pid);
+            return KillResult::Killed;
+        };
+        match check(Some(i64::from(self.pid)), Some(tok)) {
+            crate::db::RunPidState::Live => {
+                terminate_tree_now(self.pid);
+                KillResult::Killed
+            }
+            crate::db::RunPidState::Gone => KillResult::Gone,
+            crate::db::RunPidState::None | crate::db::RunPidState::Unknown => {
+                KillResult::Unverified
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InFlight {
     pub provider: String,
@@ -674,35 +730,102 @@ impl Shared {
     /// unfinished task" preamble. If the run never reported a resumable
     /// session, its messages are unconsumed so a fresh run sees them again.
     pub fn interrupt_live(&self, key: &str) -> Result<InterruptOutcome> {
-        let Some((run_id, provider, pid)) = self.live_run(key)? else {
+        let Some(live) = self.live_run(key)? else {
             return Ok(InterruptOutcome::NotRunning);
         };
         let resumable = {
             let cfg = crate::util::read_or_recover(&self.config);
             cfg.providers
                 .iter()
-                .find(|p| p.name == provider)
+                .find(|p| p.name == live.provider)
                 .map(crate::providers::supports_resume)
                 .unwrap_or(false)
         };
         if !resumable {
-            tracing::info!(task = %key, %provider, "interrupt skipped; provider cannot resume");
+            tracing::info!(task = %key, provider = %live.provider, "interrupt skipped; provider cannot resume");
             return Ok(InterruptOutcome::NotResumable);
         }
-        tracing::info!(task = %key, run = run_id, "interrupt live run");
-        // Mark first so the scheduler reads `interrupted`, not a failure.
-        self.db.finish_run(run_id, "interrupted", Some(-2))?;
-        if pid > 0 {
-            terminate_tree_now(pid);
+        tracing::info!(task = %key, run = live.run_id, "interrupt live run");
+        if live.pid_started.is_none() {
+            // This process's own child. Mark first so our scheduler reads
+            // `interrupted`, not a failure, when the child exits.
+            self.db.finish_run(live.run_id, "interrupted", Some(-2))?;
+            live.kill_tree();
+            self.kick.notify_waiters();
+            return Ok(InterruptOutcome::Interrupted);
         }
-        self.kick.notify_waiters();
-        Ok(InterruptOutcome::Interrupted)
+        let kill = live.kill_tree();
+        self.settle_db_interrupt(key, &live, kill)
     }
 
-    /// (run id, provider, pid) of the task's live run: this process's
-    /// in-flight slot, else an open run with a live pid in the DB (the run
-    /// belongs to `atr serve` while the caller is e.g. stdio `atr mcp`).
-    fn live_run(&self, key: &str) -> Result<Option<(i64, String, u32)>> {
+    /// Close a DB-sourced run only after its kill went through. When the
+    /// last-moment start-token check declines, the run stays open, as in
+    /// `reap_orphans_at_start` (#556).
+    fn settle_db_interrupt(
+        &self,
+        key: &str,
+        live: &LiveRun,
+        kill: KillResult,
+    ) -> Result<InterruptOutcome> {
+        match kill {
+            KillResult::Killed => {
+                self.db.finish_run(live.run_id, "interrupted", Some(-2))?;
+                self.kick.notify_waiters();
+                Ok(InterruptOutcome::Interrupted)
+            }
+            // Exited on its own; reconcile closes the run.
+            KillResult::Gone => Ok(InterruptOutcome::NotRunning),
+            KillResult::Unverified => bail!(
+                "task {key}: could not verify run pid {} (start token read failed); not interrupted, try again",
+                live.pid
+            ),
+        }
+    }
+
+    /// Force-cancel of a DB-sourced run: close it only when the kill went
+    /// through or the process is already gone. A declined check leaves it
+    /// open and holding its worktree (#556).
+    fn settle_db_force_cancel(&self, key: &str, live: &LiveRun, kill: KillResult) -> Result<()> {
+        match kill {
+            KillResult::Killed => {
+                self.db
+                    .finish_run(live.run_id, "cancelled", Some(-2))
+                    .or_log("db.finish_run");
+                Ok(())
+            }
+            KillResult::Gone => {
+                self.db
+                    .finish_run_if_open(live.run_id, "cancelled", Some(-2))
+                    .or_log("db.finish_run_if_open");
+                Ok(())
+            }
+            KillResult::Unverified => bail!(
+                "task {key}: could not verify run pid {} (start token read failed); not cancelled, try again",
+                live.pid
+            ),
+        }
+    }
+
+    /// PID of the task's open run when a process exists at that PID whose
+    /// identity cannot be verified (`RunPidState::Unknown`).
+    fn unverified_run_pid(&self, key: &str) -> Result<Option<i64>> {
+        let Some(run_id) = self.db.open_run_for_task(key)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .db
+            .list_runs(Some(key))?
+            .into_iter()
+            .rev()
+            .find(|r| r.id == run_id)
+            .filter(|r| r.pid_state() == crate::db::RunPidState::Unknown)
+            .and_then(|r| r.pid))
+    }
+
+    /// The task's live run: this process's in-flight slot (`pid_started: None`
+    /// — owned by this process), else an open run in the DB whose PID still
+    /// matches its OS start token (#556).
+    fn live_run(&self, key: &str) -> Result<Option<LiveRun>> {
         if let Some(info) = crate::util::lock_or_recover(&self.inflight)
             .get(key)
             .cloned()
@@ -717,7 +840,12 @@ impl Shared {
                 .and_then(|g| *g)
                 .filter(|p| *p > 0)
                 .unwrap_or(info.pid);
-            return Ok(Some((info.run_id, info.provider, pid)));
+            return Ok(Some(LiveRun {
+                run_id: info.run_id,
+                provider: info.provider,
+                pid,
+                pid_started: None,
+            }));
         }
         let Some(run_id) = self.db.open_run_for_task(key)? else {
             return Ok(None);
@@ -729,8 +857,19 @@ impl Shared {
             .rev()
             .find(|r| r.id == run_id);
         Ok(row.and_then(|r| {
-            let pid = r.pid.filter(|p| *p > 0 && crate::db::pid_alive(*p))?;
-            Some((r.id, r.provider, pid as u32))
+            if !r.pid_live() {
+                return None;
+            }
+            let pid = r
+                .pid
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|p| *p > 0)?;
+            Some(LiveRun {
+                run_id: r.id,
+                provider: r.provider,
+                pid,
+                pid_started: r.pid_started,
+            })
         }))
     }
 
@@ -768,20 +907,27 @@ impl Shared {
             return Ok(());
         }
         if let Some(task) = self.db.get_task(key)? {
-            if let Some((run_id, _prov, pid)) = self.live_run(key)? {
+            if let Some(live) = self.live_run(key)? {
                 if !force {
                     bail!(
                         "task {key} is running; re-run with --force to kill the live process group"
                     );
                 }
-                if pid > 0 {
-                    terminate_tree_now(pid);
-                }
-                self.db
-                    .finish_run(run_id, "cancelled", Some(-2))
-                    .or_log("db.finish_run");
+                let kill = live.kill_tree();
+                self.settle_db_force_cancel(key, &live, kill)?;
+            } else if let Some(pid) = self.unverified_run_pid(key)? {
+                // Cannot kill it safely and must not free its worktree (#556).
+                bail!(
+                    "task {key}: a process still runs at its run pid {pid}, which atr cannot verify (no start token; the pid may have been reused). Check that it is the agent before stopping it, then cancel again"
+                );
             } else if task.status == "running" && !force {
                 bail!("task {key} is running; re-run with --force to cancel");
+            } else if force {
+                if let Ok(Some(run_id)) = self.db.open_run_for_task(key) {
+                    self.db
+                        .finish_run_if_open(run_id, "cancelled", Some(-2))
+                        .or_log("db.finish_run_if_open");
+                }
             }
             self.db.set_status(key, "failed")?;
             self.db
@@ -1910,6 +2056,7 @@ pub fn print_tasks(
     }
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
+    println!("key\trepo\tstatus\tprovider\tsession\tworktree\tshadow\tupdated");
     // Sampled once for the whole list, on the first queued task.
     let mut view: Option<QueuedWaitView> = None;
     for t in shared.db.list_tasks()? {
@@ -2552,6 +2699,12 @@ fn snapshot_for_command(shared: &Shared, cli: &StatusCli) -> Value {
     v
 }
 
+/// Clear the screen and print `body` as one write, so a slow snapshot
+/// never leaves a blank terminal between the two.
+fn watch_redraw(body: &str) -> String {
+    format!("\x1b[H\x1b[2J{body}")
+}
+
 fn print_status_once(shared: &Shared, cli: &StatusCli) -> Value {
     let v = snapshot_for_command(shared, cli);
     if cli.json {
@@ -2614,8 +2767,19 @@ pub fn run_status(shared: &Shared, cli: &StatusCli) -> ExitCode {
             });
         }
         let interval = Duration::from_secs(secs);
+        let redraw = io::stdout().is_terminal();
         loop {
-            let last = print_status_once(shared, cli);
+            // Build the frame before clearing. A hub fetch can take seconds,
+            // and wiping first would leave the terminal blank until it returns.
+            let last = if redraw {
+                let v = snapshot_for_command(shared, cli);
+                let body = format_status_table_from(shared, cli, &v);
+                print!("{}", watch_redraw(&body));
+                let _ = io::stdout().flush();
+                v
+            } else {
+                print_status_once(shared, cli)
+            };
             if sleep_or_stdin_eof(interval, &rx, tty) {
                 return check_exit(cli, &last);
             }
@@ -2961,6 +3125,12 @@ cli = "/bin/true"
             task_slot_wait_in(&shared, &cfg, &t, &view).as_deref(),
             Some("waiting: CPU load high")
         );
+    }
+
+    #[test]
+    fn watch_redraw_clears_and_prints_in_one_string() {
+        let frame = watch_redraw("Needs you: 1 failing, 0 waiting\n");
+        assert!(frame.starts_with("\x1b[H\x1b[2JNeeds you:"), "{frame}");
     }
 
     #[test]
@@ -4585,6 +4755,122 @@ owner = "app-bot"
         assert!(row("done-norun")["run_ended_at"].is_null());
         assert_eq!(row("done-full")["proof"], false);
         assert_eq!(row("label-proof")["proof"], true);
+        std::mem::forget(dir);
+    }
+
+    fn spawn_group_sleeper() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn exits_within(child: &mut std::process::Child, d: Duration) -> bool {
+        let end = std::time::Instant::now() + d;
+        while std::time::Instant::now() < end {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// #556 review: a DB-sourced kill whose last-moment start-token check
+    /// cannot read the token (a failed `ps` or `/proc` read) signals
+    /// nothing, and interrupt / force-cancel leave the run open.
+    #[test]
+    fn unverified_kill_leaves_the_run_open_and_the_process_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("uv-1", "/r", None).unwrap();
+        let mut child = spawn_group_sleeper();
+        let pid = child.id();
+        let run = shared.db.start_run("uv-1", "claude", "").unwrap();
+        shared.db.set_run_pid(run, pid).unwrap();
+        let live = LiveRun {
+            run_id: run,
+            provider: "claude".into(),
+            pid,
+            pid_started: shared.db.run_by_id(run).unwrap().unwrap().pid_started,
+        };
+        assert!(live.pid_started.is_some());
+        let kill = live.kill_tree_with(|_, _| crate::db::RunPidState::Unknown);
+        assert_eq!(kill, KillResult::Unverified);
+        assert!(!exits_within(&mut child, Duration::from_millis(200)));
+
+        assert!(shared.settle_db_interrupt("uv-1", &live, kill).is_err());
+        assert!(shared.settle_db_force_cancel("uv-1", &live, kill).is_err());
+        let row = shared.db.run_by_id(run).unwrap().unwrap();
+        assert!(row.ended.is_none(), "run must stay open: {:?}", row.outcome);
+
+        // A process already gone is not interrupted and its run is left for
+        // reconcile; force-cancel closes it.
+        let gone = live.kill_tree_with(|_, _| crate::db::RunPidState::Gone);
+        assert_eq!(gone, KillResult::Gone);
+        assert_eq!(
+            shared.settle_db_interrupt("uv-1", &live, gone).unwrap(),
+            InterruptOutcome::NotRunning
+        );
+        assert!(shared.db.run_by_id(run).unwrap().unwrap().ended.is_none());
+        assert!(!exits_within(&mut child, Duration::from_millis(100)));
+
+        let _ = child.kill();
+        let _ = child.wait();
+        std::mem::forget(dir);
+    }
+
+    /// #556 review: a cross-process interrupt kills the verified process
+    /// first and closes the run as `interrupted` only after that.
+    #[test]
+    fn verified_db_interrupt_kills_then_closes_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("iv-1", "/r", None).unwrap();
+        let mut child = spawn_group_sleeper();
+        let pid = child.id();
+        let run = shared.db.start_run("iv-1", "claude", "").unwrap();
+        shared.db.set_run_pid(run, pid).unwrap();
+        assert_eq!(
+            shared.interrupt_live("iv-1").unwrap(),
+            InterruptOutcome::Interrupted
+        );
+        assert!(exits_within(&mut child, Duration::from_secs(30)));
+        let row = shared.db.run_by_id(run).unwrap().unwrap();
+        assert!(row.ended.is_some());
+        assert_eq!(row.outcome.as_deref(), Some("interrupted"));
+        std::mem::forget(dir);
+    }
+
+    /// #556 review: reconcile backfills the start token of this process's
+    /// own in-flight run that was stored without one.
+    #[test]
+    fn reconcile_backfills_an_inflight_runs_missing_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.db.upsert_task("bk-1", "/r", None).unwrap();
+        let mut child = spawn_group_sleeper();
+        let pid = child.id();
+        let run = shared.db.start_run("bk-1", "claude", "").unwrap();
+        shared.db.set_run_pid_with_token(run, pid, None).unwrap();
+        crate::util::lock_or_recover(&shared.inflight).insert(
+            "bk-1".into(),
+            InFlight {
+                provider: "claude".into(),
+                pid,
+                run_id: run,
+                kill: Arc::new(Mutex::new(Some(pid))),
+                shadow: false,
+            },
+        );
+        assert_eq!(crate::scheduler::backfill_inflight_pid_tokens(&shared), 1);
+        let row = shared.db.run_by_id(run).unwrap().unwrap();
+        assert_eq!(row.pid_state(), crate::db::RunPidState::Live);
+        let _ = child.kill();
+        let _ = child.wait();
         std::mem::forget(dir);
     }
 }

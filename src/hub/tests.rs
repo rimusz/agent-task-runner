@@ -1584,7 +1584,7 @@ fn real_gh_list_reads_prs_when_issue_list_is_empty() {
     let log = dir.path().join("log");
     let gh = dir.path().join("gh");
     let log_s = log.display().to_string().replace('\'', "");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &gh,
         format!(
             r#"#!/bin/sh
@@ -1597,15 +1597,7 @@ esac
 "#,
             log = log_s,
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut p = std::fs::metadata(&gh).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&gh, p).unwrap();
-    }
+    );
     let cfg = crate::config::parse_config_toml(
         r#"
 [[provider]]
@@ -2968,7 +2960,7 @@ fn new_head_sha_does_not_supersede_open_coding_cycle() {
 fn real_gh_parses_head_sha_and_inspects_pr_or_issue_and_closed_state() {
     let dir = tempfile::tempdir().unwrap();
     let gh = dir.path().join("gh");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &gh,
         r#"#!/bin/sh
 case "$1 $2 $3" in
@@ -2981,15 +2973,7 @@ case "$1 $2 $3" in
   *) exit 1 ;;
 esac
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut p = std::fs::metadata(&gh).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&gh, p).unwrap();
-    }
+    );
     let cfg = crate::config::parse_config_toml(
         "[[provider]]\nname=\"claude\"\nkind=\"claude\"\ncli=\"/bin/true\"\n",
     )
@@ -4495,14 +4479,7 @@ fn real_gh_lists_repo_labels_and_the_fake_refuses_a_missing_one() {
     let dir = tempfile::tempdir().unwrap();
     // A copy keeps the fixture's state (gh-state/ beside it) in the temp dir.
     let gh = dir.path().join("fake-gh-hub.sh");
-    std::fs::write(&gh, include_str!("../../tests/fixtures/fake-gh-hub.sh")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut p = std::fs::metadata(&gh).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&gh, p).unwrap();
-    }
+    crate::test_exec::write_exec(&gh, include_str!("../../tests/fixtures/fake-gh-hub.sh"));
     let run = |args: &[&str]| {
         crate::util::retry_exec_busy(|| std::process::Command::new(&gh).args(args).output())
             .unwrap()
@@ -5263,4 +5240,29 @@ fn a_move_whose_write_is_skipped_puts_the_labels_back() {
         .find(|l| l.lane == "android")
         .unwrap();
     assert_eq!((a.worker.as_str(), a.detail.as_str()), ("m1", ""));
+}
+
+/// #555: a worker `/status` GET that answers with a redirect is a refusal,
+/// even when the redirect carries a JSON body, and the redirect is not
+/// followed.
+#[test]
+fn a_status_read_refuses_a_redirect() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/status", listener.local_addr().unwrap());
+    let srv = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = conn.read(&mut buf);
+        let body = r#"{"worker":"forged"}"#;
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        conn.write_all(resp.as_bytes()).unwrap();
+    });
+    let err = http_status(&url, std::time::Duration::from_secs(5)).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("redirect (302) not followed"), "{msg}");
+    srv.join().unwrap();
 }

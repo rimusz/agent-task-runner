@@ -2758,6 +2758,79 @@ fn migrate_v13_adds_hub_worker_samples_and_keeps_quota_samples() {
 }
 
 #[test]
+fn migrate_v14_adds_runs_pid_started_and_keeps_legacy_rows_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 13);
+    assert!(!sqlite_columns(&path, "runs")
+        .iter()
+        .any(|c| c == "pid_started"));
+    // Insert a legacy open run row that has only a bare PID.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (task_key, provider, pid, started) VALUES ('old-1', 'claude', 12345, '2026-12-01T10:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), CURRENT_SCHEMA_VERSION);
+    assert!(sqlite_columns(&path, "runs")
+        .iter()
+        .any(|c| c == "pid_started"));
+    let legacy = db.list_runs(Some("old-1")).unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].pid, Some(12345));
+    assert_eq!(legacy[0].pid_started, None);
+
+    // Recording a live child PID stores its OS start token and classifies
+    // match, mismatch, missing-token, dead, and none states accurately.
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let run = db.start_run("old-1", "claude", "").unwrap();
+    db.set_run_pid(run, pid).unwrap();
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid, Some(i64::from(pid)));
+    assert!(
+        row.pid_started.as_deref().is_some_and(|s| !s.is_empty()),
+        "expected recorded start token: {:?}",
+        row.pid_started
+    );
+    assert_eq!(row.pid_state(), RunPidState::Live);
+    assert!(row.pid_live());
+
+    // Mismatched start token -> Gone (PID reused).
+    db.set_run_pid_with_token(run, pid, Some("stale-start-token"))
+        .unwrap();
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid_state(), RunPidState::Gone);
+    assert!(!row.pid_live());
+
+    // Missing start token on a live PID -> Unknown (never treated as live).
+    db.set_run_pid_with_token(run, pid, None).unwrap();
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid_state(), RunPidState::Unknown);
+    assert!(!row.pid_live());
+
+    // Missing start token on a dead PID -> Gone.
+    db.set_run_pid_with_token(run, 1_999_999_999, None).unwrap();
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid_state(), RunPidState::Gone);
+    assert!(!row.pid_live());
+
+    // No PID -> None.
+    assert_eq!(run_pid_state(None, None), RunPidState::None);
+    assert_eq!(run_pid_state(Some(0), Some("1")), RunPidState::None);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
 fn assistant_usage_counts_only_chat_runs_since() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("s.db")).unwrap();
@@ -3044,4 +3117,70 @@ fn pool_allocation_revalidates_a_row_that_changed_during_git() {
         .allocate_pool_slot_with("new-1", &candidates, Some(&s0), &[], &tree_check)
         .unwrap();
     assert_eq!(slot, Some(0), "the slot is free once its holder is done");
+
+/// #556 review: a transient start-token read failure at record time is
+/// retried a few quick times, and a gone PID stops the retries at once.
+#[test]
+fn set_run_pid_start_token_read_is_retried() {
+    let me = i64::from(std::process::id());
+    let mut calls = 0;
+    let tok = runs::read_start_token_with(me, |_| {
+        calls += 1;
+        (calls >= 3).then(|| "tok-1".to_string())
+    });
+    assert_eq!(tok.as_deref(), Some("tok-1"));
+    assert_eq!(calls, 3);
+
+    let mut calls = 0;
+    let tok = runs::read_start_token_with(me, |_| {
+        calls += 1;
+        None
+    });
+    assert_eq!(tok, None);
+    assert!(calls > 1, "a live pid gets more than one attempt");
+
+    let mut calls = 0;
+    let tok = runs::read_start_token_with(1_999_999_998, |_| {
+        calls += 1;
+        None
+    });
+    assert_eq!(tok, None);
+    assert_eq!(calls, 1, "a gone pid is not retried");
+}
+
+/// #556 review: a run of this process stored without a start token is
+/// backfilled once a later read succeeds, so it is not left `Unknown`.
+#[test]
+fn backfill_run_pid_token_fills_a_missing_token_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("bf-1", "/r", None).unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let run = db.start_run("bf-1", "claude", "").unwrap();
+    db.set_run_pid_with_token(run, pid, None).unwrap();
+    assert_eq!(
+        db.run_by_id(run).unwrap().unwrap().pid_state(),
+        RunPidState::Unknown
+    );
+    // A different pid than the one recorded is never written.
+    assert!(!db.backfill_run_pid_token(run, pid + 1).unwrap());
+    assert!(db.backfill_run_pid_token(run, pid).unwrap());
+    let row = db.run_by_id(run).unwrap().unwrap();
+    assert_eq!(row.pid_state(), RunPidState::Live);
+    // An existing token is never overwritten.
+    assert!(!db.backfill_run_pid_token(run, pid).unwrap());
+
+    // A closed run is left alone.
+    let run2 = db.start_run("bf-1", "claude", "").unwrap();
+    db.set_run_pid_with_token(run2, pid, None).unwrap();
+    db.finish_run(run2, "failed", Some(1)).unwrap();
+    assert!(!db.backfill_run_pid_token(run2, pid).unwrap());
+    assert_eq!(db.run_by_id(run2).unwrap().unwrap().pid_started, None);
+
+    let _ = child.kill();
+    let _ = child.wait();
 }

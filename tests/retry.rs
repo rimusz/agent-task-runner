@@ -7,6 +7,8 @@
 //!   dispatchable (`runnable_keys` / a new run) without a new submit.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use common::Harness;
 use std::time::Duration;

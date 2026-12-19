@@ -1345,7 +1345,7 @@ cli = "/bin/true"
             .with_target(false)
             .compact()
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
+        crate::test_trace::with_default(subscriber, f);
         let bytes = buf.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
     }

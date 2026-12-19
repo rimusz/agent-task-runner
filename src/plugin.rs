@@ -160,21 +160,15 @@ mod tests {
 
     #[test]
     fn hook_script_sends_token_from_file_without_argv() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let out = dir.path().join("out");
         let curl = bin.join("curl");
-        std::fs::write(
-            &curl,
-            format!(
+        crate::test_exec::write_exec(&curl, format!(
                 "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in @/dev/fd/*) cat \"${{a#@}}\" >> {o};; *) echo \"arg:$a\" >> {o};; esac; done\n",
                 o = out.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         let tok = dir.path().join("t.token");
         std::fs::write(&tok, "hook-secret\n").unwrap();
         let script = dir.path().join("post.sh");
