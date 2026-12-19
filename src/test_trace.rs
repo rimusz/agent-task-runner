@@ -11,7 +11,8 @@
 //!
 //! [`with_default`] keeps one extra, silent dispatcher registered for the
 //! whole test run, so tracing-core always asks every live subscriber, and
-//! the capturing one says yes. Use it instead of the tracing function.
+//! the capturing one says yes. Use it (or [`set_default`]) instead of the
+//! tracing functions.
 
 use std::sync::OnceLock;
 use tracing::Dispatch;
@@ -23,6 +24,15 @@ where
 {
     keep_two_dispatchers();
     tracing::subscriber::with_default(subscriber, f)
+}
+
+/// [`tracing::subscriber::set_default`] without the call site race.
+pub fn set_default<S>(subscriber: S) -> tracing::subscriber::DefaultGuard
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    keep_two_dispatchers();
+    tracing::subscriber::set_default(subscriber)
 }
 
 /// Register the silent dispatcher once; it lives for the process.

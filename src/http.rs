@@ -3489,7 +3489,7 @@ token_file = "{token}"
             .with_max_level(tracing::Level::WARN)
             .with_writer(buf.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_trace::set_default(subscriber);
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -3539,7 +3539,7 @@ token_file = "{token}"
             .with_max_level(tracing::Level::WARN)
             .with_writer(buf.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_trace::set_default(subscriber);
 
         let oversized = Bytes::from(vec![b'x'; crate::hub_report::MAX_BODY + 1]);
         let resp = hub_report(State(s), HeaderMap::new(), oversized).await;
@@ -3585,7 +3585,7 @@ token_file = "{token}"
             .with_max_level(tracing::Level::WARN)
             .with_writer(buf.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_trace::set_default(subscriber);
 
         let make_req = |route: &str| {
             axum::http::Request::builder()
