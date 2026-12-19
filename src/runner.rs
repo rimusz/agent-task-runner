@@ -3073,12 +3073,9 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
                 .with_ansi(false)
                 .compact()
                 .finish();
-            let guard = tracing::subscriber::set_default(subscriber);
-            // Another test thread with no subscriber may have cached a
-            // callsite's interest as "never" (the cache-hit line, seen
-            // missing on loaded macOS CI); re-ask every callsite now that
-            // this thread has one.
-            tracing::callsite::rebuild_interest_cache();
+            // Not the bare tracing call: another test thread could cache a
+            // line as "never" for this capture (see `crate::test_trace`).
+            let guard = crate::test_trace::set_default(subscriber);
             LogCapture { buf, _guard: guard }
         }
 
