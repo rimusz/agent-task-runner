@@ -1573,6 +1573,33 @@ fn reconcile_leaves_a_live_reflect_run_to_its_owner() {
     assert_eq!(shared.db.get_task(&rkey).unwrap().unwrap().status, "done");
 }
 
+/// #605: a reflect row queued with a pending message (selfheal did this
+/// before the fix) is never claimed and run by the dispatcher as a task.
+#[tokio::test]
+async fn dispatch_never_runs_a_queued_reflect_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let rkey = crate::lessons::reflect_key("work-607");
+    shared.db.upsert_task(&rkey, "/etc", None).unwrap();
+    shared
+        .db
+        .set_task_role(&rkey, crate::lessons::REFLECT_ROLE)
+        .unwrap();
+    shared.db.set_status(&rkey, "queued").unwrap();
+    shared
+        .db
+        .enqueue_message(&rkey, crate::prompt::REAP_CONTINUE, "selfheal")
+        .unwrap();
+    assert!(shared.db.runnable_keys().unwrap().contains(&rkey));
+
+    dispatch_available(&shared).await.unwrap();
+
+    assert_eq!(shared.db.get_task(&rkey).unwrap().unwrap().status, "queued");
+    assert!(!crate::util::lock_or_recover(&shared.inflight).contains_key(&rkey));
+    assert!(shared.db.list_runs(Some(&rkey)).unwrap().is_empty());
+    assert_eq!(shared.db.pending_messages(&rkey).unwrap().len(), 1);
+}
+
 /// A reflect run left open by a dead `atr serve` is failed, never re-queued
 /// by selfheal or restart recovery: the dispatcher must not run it (#605).
 #[test]
