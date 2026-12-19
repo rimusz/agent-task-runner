@@ -111,6 +111,10 @@ pub mod telegram_setup;
 pub(crate) mod test_exec;
 #[cfg(test)]
 mod test_exec_tests;
+#[cfg(test)]
+pub(crate) mod test_trace;
+#[cfg(test)]
+mod test_trace_tests;
 pub mod tgagent;
 pub mod tincan;
 pub mod triage;
