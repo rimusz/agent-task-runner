@@ -3416,7 +3416,7 @@ impl CdpSession {
              Host: 127.0.0.1:{port}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\
              Sec-WebSocket-Version: 13\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).unwrap();

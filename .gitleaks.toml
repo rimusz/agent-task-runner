@@ -11,3 +11,7 @@ paths = [
     '''src/github_auth.rs''',
     '''tests/e2e.rs''',
 ]
+regexes = [
+    # RFC 6455 section 1.3 example WebSocket handshake nonce ("the sample nonce").
+    '''^dGhlIHNhbXBsZSBub25jZQ==$''',
+]
