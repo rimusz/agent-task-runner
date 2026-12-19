@@ -4,6 +4,8 @@
 //! not_proven, push refused, fork PR, moved head branch).
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use common::Harness;
 use std::path::{Path, PathBuf};
@@ -293,16 +295,10 @@ async fn atr_code_on_pr_push_refused_protected_branch_comments_verdict_and_no_du
     let (h, remote, tip) = pr_harness("edit_assistant").await;
     // Install a pre-receive hook simulating a protected head branch.
     let hook = remote.join("hooks").join("pre-receive");
-    std::fs::write(
+    test_exec::write_exec(
         &hook,
         "#!/bin/sh\necho 'remote: error: GH006: Protected branch hook declined' >&2\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     std::fs::write(h.fake_dir.join("assistant.txt"), "Fixed it.\nVERDICT: PASS").unwrap();
     seed_pr(&h, 201, BRANCH, &tip, false);
 
@@ -385,7 +381,7 @@ async fn atr_code_on_pr_when_head_moves_rebases_cleanly_or_reports_conflict_with
             ],
         );
         let during = h.fake_dir.join("during-run.sh");
-        std::fs::write(
+        test_exec::write_exec(
             &during,
             format!(
                 r#"#!/bin/sh
@@ -399,13 +395,7 @@ git push -q origin {}
                 peer.display(),
                 BRANCH
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&during, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         std::fs::write(
             h.fake_dir.join("assistant.txt"),
             "Updated README.\nVERDICT: PASS",
@@ -460,7 +450,7 @@ git push -q origin {}
             ],
         );
         let during = h.fake_dir.join("during-run.sh");
-        std::fs::write(
+        test_exec::write_exec(
             &during,
             format!(
                 r#"#!/bin/sh
@@ -474,13 +464,7 @@ git push -q origin {}
                 peer.display(),
                 BRANCH
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&during, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         std::fs::write(
             h.fake_dir.join("assistant.txt"),
             "Updated README.\nVERDICT: PASS",

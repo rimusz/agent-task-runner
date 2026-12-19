@@ -845,7 +845,7 @@ struct LiveRows {
 
 fn live_worktree_rows(conn: &Connection, inflight: &[String]) -> Result<LiveRows> {
     let mut stmt = conn.prepare(
-        r#"SELECT t.key, t.status, t.worktree, r.owner_pid, r.owner_started, r.pid
+        r#"SELECT t.key, t.status, t.worktree, r.owner_pid, r.owner_started, r.pid, r.pid_started
            FROM tasks t
            LEFT JOIN runs r ON r.task_key = t.key AND r.ended IS NULL
            WHERE t.worktree IS NOT NULL AND t.worktree != ''
@@ -861,6 +861,7 @@ fn live_worktree_rows(conn: &Connection, inflight: &[String]) -> Result<LiveRows
                     owner_pid: r.get(3)?,
                     owner_started: r.get(4)?,
                     pid: r.get(5)?,
+                    pid_started: r.get(6)?,
                 },
             ))
         })?
@@ -931,26 +932,28 @@ struct OpenRunOwner {
     owner_pid: Option<i64>,
     owner_started: Option<String>,
     pid: Option<i64>,
+    pid_started: Option<String>,
 }
 
 impl OpenRunOwner {
-    /// The run's owner process (or the run's own process) is alive. On
-    /// macOS this runs `ps`, so it is called with the db lock released
-    /// where the caller can (#479).
+    /// The run's owner process is alive, or the run's own process still
+    /// occupies the tree (verified by start token, or alive with an identity
+    /// that cannot be checked: `RunPidState::occupies`). On macOS this runs `ps`, so it is called with the db
+    /// lock released where the caller can (#479).
     fn live(&self) -> bool {
         self.owner_pid.is_some()
             && crate::owner::owner_alive(
                 self.owner_pid.unwrap_or(0),
                 self.owner_started.as_deref().unwrap_or(""),
             )
-            || self.pid.is_some_and(pid_alive)
+            || super::run_pid_state(self.pid, self.pid_started.as_deref()).occupies()
     }
 }
 
 /// The owners of `task_key`'s open runs. No process check.
 fn open_run_owners(conn: &Connection, task_key: &str) -> Result<Vec<OpenRunOwner>> {
     let mut stmt = conn.prepare(
-        "SELECT owner_pid, owner_started, pid FROM runs WHERE task_key = ?1 AND ended IS NULL",
+        "SELECT owner_pid, owner_started, pid, pid_started FROM runs WHERE task_key = ?1 AND ended IS NULL",
     )?;
     let rows = stmt
         .query_map(params![task_key], |r| {
@@ -958,6 +961,7 @@ fn open_run_owners(conn: &Connection, task_key: &str) -> Result<Vec<OpenRunOwner
                 owner_pid: r.get(0)?,
                 owner_started: r.get(1)?,
                 pid: r.get(2)?,
+                pid_started: r.get(3)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;

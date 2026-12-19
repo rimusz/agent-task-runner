@@ -1,7 +1,6 @@
 //! End-to-end swarm awareness (#199): two fake CLI runs on one repo.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 fn git(cwd: &std::path::Path, args: &[&str]) {
     let st = crate::util::git_command()
@@ -20,7 +19,7 @@ fn git(cwd: &std::path::Path, args: &[&str]) {
 /// Every turn's prompt (stdin + args) lands in `$OUT/prompt-<key>-<n>.txt`.
 fn write_fake_cli(dir: &std::path::Path, out: &std::path::Path) -> std::path::PathBuf {
     let cli = dir.join("fake-claude");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &cli,
         format!(
             r#"#!/bin/sh
@@ -60,9 +59,7 @@ echo '{{"type":"result","subtype":"success","result":"done","usage":{{"input_tok
 "#,
             out = out.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     cli
 }
 

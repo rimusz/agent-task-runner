@@ -1,6 +1,152 @@
 use super::*;
+use crate::lessons::REFLECT_ROLE;
+
+fn alloc_claim_key(key: &str) -> String {
+    format!("alloc:{key}")
+}
+
+/// An `alloc:<key>` claim with no task row that is older than this is taken
+/// as left over from a crash between the claim and the task insert, and the
+/// key is handed out again. A create finishes well inside this window.
+pub const ALLOC_CLAIM_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(10);
+
+/// True when a claim value (the time it was taken) is older than the grace
+/// period. A value that is not a time (`1`, written by older builds) counts as
+/// stale too.
+fn alloc_claim_is_stale(value: &str, now: Timestamp) -> bool {
+    match value.parse::<Timestamp>() {
+        Ok(at) => now.duration_since(at) > ALLOC_CLAIM_GRACE,
+        Err(_) => true,
+    }
+}
+
+fn is_key_conflict(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(code, msg) => {
+            matches!(
+                code.extended_code,
+                rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                    | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            ) && msg.as_deref().is_none_or(|m| m.contains("meta.key"))
+        }
+        _ => false,
+    }
+}
+
+/// Drops an `alloc:<key>` claim if this scope exits before the task row is
+/// committed. Uses [`Db::release_allocated_key`], so a committed task row is
+/// never disturbed.
+pub struct KeyClaimGuard<'a> {
+    db: &'a Db,
+    key: Option<String>,
+}
+
+impl<'a> KeyClaimGuard<'a> {
+    pub fn new(db: &'a Db, key: impl Into<String>) -> Self {
+        Self {
+            db,
+            key: Some(key.into()),
+        }
+    }
+
+    /// Release now (for example, when an idempotency replay picks another key).
+    pub fn release(&mut self) {
+        if let Some(key) = self.key.take() {
+            use crate::util::ResultLogExt;
+            self.db
+                .release_allocated_key(&key)
+                .or_log("db.release_allocated_key");
+        }
+    }
+
+    /// Disarm the guard once the task row has been committed.
+    pub fn keep(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for KeyClaimGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 impl Db {
+    /// Reserve a task key that no task and no other claim has, in one
+    /// immediate transaction. The claim is a `meta` row (`alloc:<key>`), so
+    /// the task itself is still written by the create that follows. Two
+    /// creators that pick the same slug cannot both take it: the unique meta
+    /// key is inserted here, and a constraint conflict tries the next
+    /// candidate, unless that claim is older than [`ALLOC_CLAIM_GRACE`]: a
+    /// claim with no task row that old is left over from a crash, and it is
+    /// taken over.
+    pub fn claim_allocated_key(&self, candidates: &[String]) -> Result<Option<String>> {
+        self.claim_allocated_key_at(candidates, Timestamp::now())
+    }
+
+    fn claim_allocated_key_at(
+        &self,
+        candidates: &[String],
+        now: Timestamp,
+    ) -> Result<Option<String>> {
+        let stamp = crate::rfc3339::millis(now);
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut chosen = None;
+        for k in candidates {
+            let taken: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE key = ?1",
+                [k.as_str()],
+                |r| r.get(0),
+            )?;
+            if taken != 0 {
+                continue;
+            }
+            let claim = alloc_claim_key(k);
+            match tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                params![claim, stamp],
+            ) {
+                Ok(_) => {
+                    chosen = Some(k.clone());
+                    break;
+                }
+                Err(e) if is_key_conflict(&e) => {
+                    let held: Option<String> = tx
+                        .query_row("SELECT value FROM meta WHERE key = ?1", [&claim], |r| {
+                            r.get(0)
+                        })
+                        .optional()?;
+                    if held.is_some_and(|v| alloc_claim_is_stale(&v, now)) {
+                        tx.execute(
+                            "UPDATE meta SET value = ?2 WHERE key = ?1",
+                            params![claim, stamp],
+                        )?;
+                        chosen = Some(k.clone());
+                        break;
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        tx.commit()?;
+        Ok(chosen)
+    }
+
+    /// Release an `alloc:<key>` claim when no task row exists for `key`.
+    /// Safe to call on a failed create: if the task row is already present,
+    /// the claim is left alone (or was already removed on commit).
+    pub fn release_allocated_key(&self, key: &str) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1 AND NOT EXISTS (SELECT 1 FROM tasks WHERE key = ?2)",
+            params![alloc_claim_key(key), key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_task(&self, key: &str, repo: &str, issue: Option<i64>) -> Result<Task> {
         self.upsert_task_spec(key, repo, issue, None, None, None, None)
     }
@@ -58,8 +204,9 @@ impl Db {
         } else {
             ""
         };
-        let conn = self.lock();
-        conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             r#"
             INSERT INTO tasks (
                 key, repo, issue, status, created, updated,
@@ -92,6 +239,11 @@ impl Db {
             "#,
             params![key, repo, issue, now, ws, out, spec, src, out_given, src_given],
         )?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![alloc_claim_key(key)],
+        )?;
+        tx.commit()?;
         drop(conn);
         self.get_task(key)?
             .ok_or_else(|| anyhow::anyhow!("task {key} missing after upsert"))
@@ -114,7 +266,7 @@ impl Db {
     pub fn list_tasks(&self) -> Result<Vec<Task>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_SELECT} FROM tasks WHERE role != 'reflect' ORDER BY updated DESC"
+            "SELECT {TASK_SELECT} FROM tasks WHERE role != '{REFLECT_ROLE}' ORDER BY updated DESC"
         ))?;
         let rows = stmt.query_map([], row_to_task)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -128,7 +280,7 @@ impl Db {
         let conn = self.lock();
         let marks = vec!["?"; statuses.len()].join(", ");
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_SELECT} FROM tasks WHERE role != 'reflect' AND status IN ({marks}) ORDER BY updated DESC"
+            "SELECT {TASK_SELECT} FROM tasks WHERE role != '{REFLECT_ROLE}' AND status IN ({marks}) ORDER BY updated DESC"
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(statuses.iter()), row_to_task)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -507,7 +659,7 @@ impl Db {
     pub fn children_of(&self, parent: &str) -> Result<Vec<Task>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_SELECT} FROM tasks WHERE parent_key = ?1 AND role != 'reflect' ORDER BY updated DESC"
+            "SELECT {TASK_SELECT} FROM tasks WHERE parent_key = ?1 AND role != '{REFLECT_ROLE}' ORDER BY updated DESC"
         ))?;
         let rows = stmt.query_map(params![parent], row_to_task)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -1199,6 +1351,122 @@ pub(super) fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> 
         "DELETE FROM meta WHERE key = ?1",
         params![format!("hub_held:{key}")],
     )?;
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![alloc_claim_key(key)],
+    )?;
     conn.execute("DELETE FROM tasks WHERE key = ?1", params![key])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_with_no_task_row_past_the_grace_period_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let keys = vec!["task-a".to_string(), "task-b".to_string()];
+        let t0 = crate::clock::utc(2026, 10, 13, 12, 0, 0);
+
+        // A live claim is skipped: the next candidate is handed out.
+        assert_eq!(
+            db.claim_allocated_key_at(&keys, t0).unwrap().as_deref(),
+            Some("task-a")
+        );
+        let soon = t0 + SignedDuration::from_mins(5);
+        assert_eq!(
+            db.claim_allocated_key_at(&keys, soon).unwrap().as_deref(),
+            Some("task-b")
+        );
+
+        // Past the grace period, a claim with no task row (a crash between
+        // the claim and the insert) is reused and its time is renewed.
+        let late = t0 + ALLOC_CLAIM_GRACE + SignedDuration::from_secs(1);
+        assert_eq!(
+            db.claim_allocated_key_at(&keys, late).unwrap().as_deref(),
+            Some("task-a")
+        );
+        assert_eq!(
+            db.meta_get("alloc:task-a").unwrap().as_deref(),
+            Some(crate::rfc3339::millis(late).as_str())
+        );
+
+        // A legacy `1` claim counts as stale; a key with a task row never is.
+        db.meta_set("alloc:task-c", "1").unwrap();
+        db.upsert_task("task-d", "/repo", None).unwrap();
+        db.meta_set("alloc:task-d", "1").unwrap();
+        let more = vec!["task-d".to_string(), "task-c".to_string()];
+        assert_eq!(
+            db.claim_allocated_key_at(&more, late).unwrap().as_deref(),
+            Some("task-c")
+        );
+    }
+
+    #[test]
+    fn is_key_conflict_matches_only_meta_key_uniqueness() {
+        let pk = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
+            },
+            Some("UNIQUE constraint failed: meta.key".into()),
+        );
+        assert!(is_key_conflict(&pk));
+
+        let uniq = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
+            },
+            Some("UNIQUE constraint failed: meta.key".into()),
+        );
+        assert!(is_key_conflict(&uniq));
+
+        let other_table = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
+            },
+            Some("UNIQUE constraint failed: tasks.key".into()),
+        );
+        assert!(!is_key_conflict(&other_table));
+
+        let not_null = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL,
+            },
+            Some("NOT NULL constraint failed: meta.value".into()),
+        );
+        assert!(!is_key_conflict(&not_null));
+
+        let check = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
+            },
+            Some("CHECK constraint failed".into()),
+        );
+        assert!(!is_key_conflict(&check));
+
+        // Real SQLite errors against the actual meta table.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let conn = db.lock();
+        conn.execute("INSERT INTO meta (key, value) VALUES ('alloc:k', '1')", [])
+            .unwrap();
+        let dup_err = conn
+            .execute("INSERT INTO meta (key, value) VALUES ('alloc:k', '1')", [])
+            .unwrap_err();
+        assert!(is_key_conflict(&dup_err), "{dup_err:?}");
+        let null_err = conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('alloc:k2', NULL)",
+                [],
+            )
+            .unwrap_err();
+        assert!(!is_key_conflict(&null_err), "{null_err:?}");
+    }
 }

@@ -35,14 +35,13 @@ fn call_slack_json(
     let resp = match resp {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
-            let txt = r.into_string().unwrap_or_default();
+            let txt = crate::util::read_text(r);
             let clean = redact(&format!("HTTP {code}: {txt}"), &[token]);
             return Err(clean);
         }
         Err(e) => return Err(redact(&e.to_string(), &[token])),
     };
-    let val: Value = resp
-        .into_json()
+    let val: Value = crate::util::read_json(resp)
         .map_err(|e| redact(&format!("invalid json: {e}"), &[token]))?;
     if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let err = val

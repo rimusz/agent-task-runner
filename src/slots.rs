@@ -153,7 +153,7 @@ pub fn classify(cfg: &Config, task: &Task) -> TaskSlot {
 fn exempt(cfg: &Config, task: &Task) -> bool {
     crate::tui::is_tui_key(&task.key)
         || crate::telegram::is_assistant_key(&task.key)
-        || task.role == "reflect"
+        || task.role == crate::lessons::REFLECT_ROLE
         // A proof or review lane left in the planning role by an older atr
         // runs as one task (#480), inside its slot cap.
         || (task.role == "plan" && !never_plans(cfg, task))
@@ -795,7 +795,7 @@ kind = "claude"
             TaskSlot::Exempt
         );
         let mut reflect = task("x-reflect", "", "reply", "git", false);
-        reflect.role = "reflect".into();
+        reflect.role = crate::lessons::REFLECT_ROLE.into();
         assert_eq!(classify(&cfg, &reflect), TaskSlot::Exempt);
     }
 

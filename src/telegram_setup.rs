@@ -133,21 +133,21 @@ fn redact(s: &str, token: &str) -> String {
 }
 
 pub fn write_telegram_table(config_path: &Path, enabled: bool, chat_ids: &[i64]) -> Result<()> {
-    let text = fs::read_to_string(config_path)
-        .with_context(|| format!("read {}", config_path.display()))?;
-    let mut doc = text.parse::<DocumentMut>().context("parse config.toml")?;
-    if !doc.contains_key("telegram") {
-        doc["telegram"] = toml_edit::table();
-    }
-    doc["telegram"]["enabled"] = toml_edit::value(enabled);
-    let mut arr = Array::new();
-    for id in chat_ids {
-        arr.push(*id);
-    }
-    doc["telegram"]["allowed_chat_ids"] = toml_edit::value(arr);
-    fs::write(config_path, doc.to_string())
-        .with_context(|| format!("write {}", config_path.display()))?;
-    Ok(())
+    crate::config_edit::locked(config_path, || {
+        let text = fs::read_to_string(config_path)
+            .with_context(|| format!("read {}", config_path.display()))?;
+        let mut doc = text.parse::<DocumentMut>().context("parse config.toml")?;
+        if !doc.contains_key("telegram") {
+            doc["telegram"] = toml_edit::table();
+        }
+        doc["telegram"]["enabled"] = toml_edit::value(enabled);
+        let mut arr = Array::new();
+        for id in chat_ids {
+            arr.push(*id);
+        }
+        doc["telegram"]["allowed_chat_ids"] = toml_edit::value(arr);
+        crate::config_edit::write_atomic(config_path, &doc.to_string())
+    })
 }
 
 pub fn send_test_message(token: &str, chat_id: i64, api_base: &str) -> Result<()> {
@@ -176,7 +176,7 @@ pub fn discover_chat_id(token: &str, api_base: &str, wait: Duration) -> Result<i
         let url = format!("{host}/bot{token}/getUpdates?timeout={long_poll}&offset={offset}");
         match agent.get(&url).call() {
             Ok(r) => {
-                let v: Value = r.into_json().unwrap_or_else(|_| serde_json::json!({}));
+                let v: Value = crate::util::read_json(r).unwrap_or_else(|_| serde_json::json!({}));
                 if v.get("ok") == Some(&Value::Bool(false)) {
                     let desc = v
                         .get("description")
@@ -429,6 +429,39 @@ cli = "/bin/true"
         assert!(text.contains("allowed_chat_ids = [42, 99]"), "{text}");
         assert!(!text.contains("123:ABC"), "{text}");
         assert!(!text.to_ascii_lowercase().contains("bot_token ="));
+    }
+
+    /// #594: `write_telegram_table` waits for the config lock so a concurrent
+    /// locked edit finishes first and is not lost.
+    #[test]
+    fn write_telegram_table_takes_config_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_config(dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path_clone = path.clone();
+
+        crate::config_edit::locked(&path, || {
+            let handle = std::thread::spawn(move || {
+                write_telegram_table(&path_clone, true, &[77]).unwrap();
+                tx.send(()).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "write_telegram_table must wait while the config lock is held"
+            );
+            let mut text = fs::read_to_string(&path).unwrap();
+            text.push_str("\n# concurrent locked edit\n");
+            fs::write(&path, text).unwrap();
+            // Return handle to join after releasing the lock.
+            Ok(handle)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# concurrent locked edit"), "{text}");
+        assert!(text.contains("allowed_chat_ids = [77]"), "{text}");
     }
 
     #[test]

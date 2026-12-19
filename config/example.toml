@@ -23,9 +23,6 @@ dry_run = false
 task_key_prefix = "task"
 # Cap for CLI/HTTP/MCP prompts and the default inbox file size (256 KiB).
 max_prompt_bytes = "256k"
-# A pinned provider that hits its wall-clock cap (see `[labels.<name>]`
-# below) fails instead of overflowing to another provider. Top level.
-# overflow_on_cap = false
 # IANA zone for status, usage, tasks, Telegram clocks, and the shadow report.
 # Empty or "local" uses the system local zone. `[ui] timezone` overrides this.
 display_timezone = ""
@@ -134,8 +131,7 @@ key_prefix = ""
 # Local clone for shadow worktrees. Empty = `{worktree_root}/_src/<repo-name>`.
 repo_path = ""
 gh_token_env = "ATR_SHADOW_GH_TOKEN"
-# verify_mode: "record" stores check results without a follow-up; "retry"
-# runs a same-session fix turn.
+# record = store check results without a follow-up. retry = same-session fix turn.
 verify_mode = "record"
 
 # After a successful CLI run, execute these in the task worktree.
@@ -242,9 +238,7 @@ timeout = "10m"
 # max_turns_per_day = 20
 
 # Read-only web UI on the existing HTTP server (port from `listen`, default 7420).
-# Open http://<bind>:7420/. Read-only: no button changes anything. This
-# machine's page refreshes every 5s; the hub page has view controls (theme,
-# tabs, filters, chart/table) and refreshes every 10s. Secrets are redacted.
+# Open http://<bind>:7420/ — no buttons, auto-refresh ~5s. Secrets are redacted.
 # Default bind is loopback. To view from a phone on Tailscale, set bind to that
 # IP (`tailscale ip -4`) and set listen = "<that-ip>:7420".
 # On a hub ([hub] enabled) this page is one dashboard for every worker, and
@@ -392,6 +386,7 @@ bind = "127.0.0.1"
 # worker = "mhost"                     # this machine's [[worker]] name in hub.toml
 # heartbeat_interval = "30s"          # 5s to 10m
 # command_token_file = ""             # same key as the hub's [hub] command_token_file: chat /drain, /undrain, /hosts, /hub cycles|reassign|reset go to the hub, a bot in the hub service hands task commands and assistant chat here, and reports carry it
+# trust_plain_http = false            # true = act on the hub's cancels, drain and upgrade slot over a plain-http hub_url to another host; only on a network that already encrypts between hosts
 #
 # Opt-in per-worker checks for macOS prompts waiting on a human (text only;
 # no screen capture) and daily CLI login health. Both default to off and
@@ -463,7 +458,8 @@ summary_names = ["summary.md"]
 # it is `cap reached …`, not a stall / CLI hang, and not a usage limit.
 # Task flags and `[labels.<name>]` override the provider default
 # (task > label > provider). A pinned provider does not overflow on cap
-# exhaustion unless the top-level overflow_on_cap is true.
+# exhaustion unless overflow_on_cap is true.
+# overflow_on_cap = false
 # [labels.proof]
 # run_timeout = "3h"
 # stall_resumes = 4

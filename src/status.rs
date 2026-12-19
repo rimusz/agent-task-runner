@@ -706,6 +706,13 @@ fn more_line(indent: &str, extra: usize) -> String {
 
 pub fn format_cli_task_sections(groups: &Value, filter: GroupFilter, caps: Caps) -> String {
     let mut out = String::new();
+    let failing = group_items(groups, Bucket::Failing).len();
+    let waiting = group_items(groups, Bucket::Waiting).len();
+    if failing > 0 || waiting > 0 {
+        out.push_str(&format!(
+            "Needs you: {failing} failing, {waiting} waiting\n"
+        ));
+    }
     for bucket in Bucket::display_order() {
         if !filter.shows(bucket) {
             continue;
@@ -948,6 +955,22 @@ pub fn failing_count(groups: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn needs_you_counts_failing_and_waiting() {
+        let groups = json!({
+            "failing": [{"key": "bad", "repo": "r", "status": "failed", "provider": "claude", "updated": "t"}],
+            "running": [],
+            "waiting": [{"key": "wait", "repo": "r", "status": "needs_attention", "provider": "claude", "updated": "t"}],
+            "done": [],
+            "other": []
+        });
+        let text = format_cli_task_sections(&groups, GroupFilter::all(), cli_caps(true, None));
+        assert!(
+            text.starts_with("Needs you: 1 failing, 1 waiting\n"),
+            "{text}"
+        );
+    }
 
     // #246: the done list shows when a task finished, not its last write.
     #[test]
@@ -1339,6 +1362,10 @@ mod tests {
         // No owner anywhere: the header is as before.
         let plain = json!({"failing": [groups["failing"][2].clone()]});
         let cli = format_cli_task_sections(&plain, GroupFilter::all(), cli_caps(true, None));
-        assert!(cli.starts_with("failing (1)\n"), "{cli}");
+        assert!(cli.contains("failing (1)\n"), "{cli}");
+        assert!(
+            cli.starts_with("Needs you: 1 failing, 0 waiting\n"),
+            "{cli}"
+        );
     }
 }

@@ -985,7 +985,35 @@ fn all_docs_and_skills_atr_commands_exist_in_help() {
 /// Every entry, including those under "Also documented here", must be a real
 /// field of its table (the same unknown-key check `atr doctor` runs).
 /// Placeholder tables (`labels.<name>`, `proof.repo.<name>`) and quoted
+/// `true` when the unknown-key check `atr doctor` runs reports `key` in
+/// `table` (`""` = top level). `[t]` and `[[t]]` are both tried because the
+/// caller does not say which a table is; `<name>` stands for any name.
+fn unknown_in(table: &str, key: &str) -> bool {
+    let table = table.replace("<name>", "x");
+    let docs = if table.is_empty() {
+        vec![format!("{key} = 1\n")]
+    } else {
+        vec![
+            format!("[{table}]\n{key} = 1\n"),
+            format!("[[{table}]]\n{key} = 1\n"),
+        ]
+    };
+    docs.iter()
+        .any(|d| !atr::config::unknown_keys(d).is_empty())
+}
+
+/// `true` when a (possibly commented) line is a TOML `key = value`, not prose
+/// that happens to hold an `=`.
+fn is_toml_assignment(line: &str) -> bool {
+    let l = line.trim_start();
+    let l = l.strip_prefix('#').unwrap_or(l);
+    toml::from_str::<toml::Table>(l).is_ok()
+}
+
 /// example keys (`"owner/<repo>"`) are matched by their table or skipped.
+/// A commented line whose value is not TOML (`# record = store results ...`)
+/// is prose, not an example key. A commented example key that its table does
+/// not accept but the top level does is a top-level example.
 #[test]
 fn config_md_key_index_matches_the_example_config() {
     let plain = |k: &str| {
@@ -1018,8 +1046,14 @@ fn config_md_key_index_matches_the_example_config() {
                     any = t;
                 }
                 Some(TomlItem::Key(k)) if plain(&k) => {
-                    let t = if commented { &any } else { &live };
-                    out.insert((norm(t), k));
+                    if commented && !is_toml_assignment(line) {
+                        continue;
+                    }
+                    let mut t = norm(if commented { &any } else { &live });
+                    if commented && unknown_in(&t, &k) && !unknown_in("", &k) {
+                        t = String::new();
+                    }
+                    out.insert((t, k));
                 }
                 _ => {}
             }
@@ -1091,19 +1125,6 @@ fn config_md_key_index_matches_the_example_config() {
     // whatever its value; a real one is not (a wrong value type is a parse
     // error, which reports nothing). `[t]` and `[[t]]` are both tried
     // because the index does not say which a table is.
-    let unknown_in = |table: &str, key: &str| {
-        let table = table.replace("<name>", "x");
-        let docs = if table.is_empty() {
-            vec![format!("{key} = 1\n")]
-        } else {
-            vec![
-                format!("[{table}]\n{key} = 1\n"),
-                format!("[[{table}]]\n{key} = 1\n"),
-            ]
-        };
-        docs.iter()
-            .any(|d| !atr::config::unknown_keys(d).is_empty())
-    };
     // A table where a made-up key is not reported (a map of user-chosen
     // names, or a table the doctor check cannot see into) cannot be checked.
     let all: BTreeSet<&(String, String)> = index.iter().chain(also.iter()).collect();

@@ -112,7 +112,7 @@ pub(crate) fn post_alert_once_timeout(
             let retry_after = r
                 .header("retry-after")
                 .and_then(|h| h.trim().parse::<u64>().ok());
-            match r.into_json::<serde_json::Value>() {
+            match crate::util::read_json::<serde_json::Value>(r) {
                 Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
                     crate::notify::DeliveryOutcome::Delivered
                 }
@@ -144,7 +144,7 @@ pub(crate) fn post_alert_once_timeout(
             let retry_after = r
                 .header("retry-after")
                 .and_then(|h| h.trim().parse::<u64>().ok());
-            let txt = r.into_string().unwrap_or_default();
+            let txt = crate::util::read_text(r);
             let msg = super::redact(
                 &format!("HTTP {code}: {}", txt.chars().take(300).collect::<String>()),
                 &[&token],

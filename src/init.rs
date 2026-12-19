@@ -1034,7 +1034,6 @@ mod tests {
 
     #[test]
     fn init_yes_enables_signed_in_then_opencode() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let bin = dir.path().join("bin");
@@ -1055,8 +1054,7 @@ exit 0
 "#;
         for name in ["claude", "grok", "opencode"] {
             let p = bin.join(name);
-            std::fs::write(&p, script).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_exec(&p, script);
         }
         struct Clear;
         impl Drop for Clear {

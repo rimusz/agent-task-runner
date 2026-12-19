@@ -82,21 +82,11 @@ impl Harness {
             "agy",
         ] {
             let dest = bin.join(name);
-            fs::copy(&script, &dest).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            crate::test_exec::copy_exec(&script, &dest);
         }
         let gh_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-gh.sh");
         let gh_dest = bin.join("gh");
-        fs::copy(&gh_script, &gh_dest).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&gh_dest, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_exec::copy_exec(&gh_script, &gh_dest);
         for (name, _, beh) in providers {
             let cli = match *name {
                 "cursor" => "cursor-agent",
@@ -253,12 +243,7 @@ impl Harness {
     pub fn install_gh_stub(&self) -> PathBuf {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-gh.sh");
         let dest = self.dir.path().join("bin").join("gh");
-        fs::copy(&script, &dest).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_exec::copy_exec(&script, &dest);
         dest
     }
 

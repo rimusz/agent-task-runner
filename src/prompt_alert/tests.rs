@@ -867,20 +867,17 @@ fn cursor_keychain_mapping_and_status_fallback() {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let script = home.path().join("fake-cursor-agent");
-        std::fs::write(&script, "#!/bin/sh\necho 'Not logged in'\nexit 1\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&script, "#!/bin/sh\necho 'Not logged in'\nexit 1\n");
         assert_eq!(check_cursor_cli_status(&script), LoginState::LoggedOut);
 
-        std::fs::write(
+        crate::test_exec::write_exec(
             &script,
             "#!/bin/sh\necho 'Error: timeout talking to api' >&2\nexit 1\n",
-        )
-        .unwrap();
+        );
         assert_eq!(check_cursor_cli_status(&script), LoginState::Unknown);
 
-        std::fs::write(&script, "#!/bin/sh\necho 'Logged in'\nexit 0\n").unwrap();
+        crate::test_exec::write_exec(&script, "#!/bin/sh\necho 'Logged in'\nexit 0\n");
         assert_eq!(check_cursor_cli_status(&script), LoginState::Ok);
     }
 }
@@ -972,15 +969,12 @@ fn opencode_missing_preset_is_not_masked_and_auth_list_fallback_works() {
     // 3. Real fake `opencode auth list` fallback when auth.json is absent.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::remove_file(home.path().join(".local/share/opencode/auth.json")).unwrap();
         let fake_oc = home.path().join("fake-opencode");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &fake_oc,
             "#!/bin/sh\necho '✓ moonshotai'\necho 'Hint: other providers not logged in'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_oc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut oc = stub_provider("kimi", "opencode", true);
         oc.preset = "kimi".into();
@@ -1000,7 +994,7 @@ fn opencode_missing_preset_is_not_masked_and_auth_list_fallback_works() {
         );
 
         // Non-zero exit from `opencode auth list` -> Unknown (never false logout).
-        std::fs::write(&fake_oc, "#!/bin/sh\necho 'crash' >&2\nexit 1\n").unwrap();
+        crate::test_exec::write_exec(&fake_oc, "#!/bin/sh\necho 'crash' >&2\nexit 1\n");
         assert_eq!(
             src_cli
                 .check("opencode", &[oc], now, Duration::from_secs(72 * 3600))

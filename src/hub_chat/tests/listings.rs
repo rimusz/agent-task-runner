@@ -246,10 +246,13 @@ fn a_down_or_older_worker_leaves_only_its_part_out() {
     );
     assert!(!last.contains("worker m2: worker m2"), "{last}");
 
-    // m2 runs an atr from before #494: it takes task commands only.
+    // m2 runs an atr from before #494: it takes task commands only. Read
+    // the POST body before replying: an answer with the body still unread
+    // makes the server close with bytes pending, and macOS then resets the
+    // connection under ureq (os error 22) on a busy machine.
     let older = axum::Router::new().route(
         ROUTE,
-        axum::routing::post(|| async {
+        axum::routing::post(|_body: axum::body::Bytes| async {
             (
                 axum::http::StatusCode::BAD_REQUEST,
                 axum::Json(json!({"ok": false, "error": "not a task command"})),

@@ -1,6 +1,7 @@
 //! `atr providers detect` against fake CLIs on PATH.
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 fn atr() -> Command {
@@ -20,8 +21,7 @@ fn install_fakes(bin: &std::path::Path) {
         "kimi",
     ] {
         let dest = bin.join(name);
-        fs::copy(&src, &dest).unwrap();
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+        test_exec::copy_exec(&src, &dest);
     }
 }
 
@@ -75,8 +75,7 @@ fn providers_detect_keychain_and_path_mismatch() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&local).unwrap();
     install_fakes(&bin);
-    fs::copy(bin.join("grok"), local.join("grok")).unwrap();
-    fs::set_permissions(local.join("grok"), fs::Permissions::from_mode(0o755)).unwrap();
+    test_exec::copy_exec(bin.join("grok"), local.join("grok"));
     let cfg_path = dir.path().join("config.toml");
     fs::write(
         &cfg_path,
