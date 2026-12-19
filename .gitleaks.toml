@@ -6,12 +6,16 @@ useDefault = true
 
 # gitleaks 8.24 (CI pin) uses a single [allowlist] table.
 [allowlist]
-description = "Fake test secrets used to assert redaction"
+description = "Fake test secrets used to assert redaction, and sample WebSocket handshake keys"
 paths = [
     '''src/github_auth.rs''',
     '''tests/e2e.rs''',
 ]
+# Regexes below are checked against the full rule match, not only the captured
+# secret, so they can anchor on the header name.
+regexTarget = "match"
 regexes = [
-    # RFC 6455 section 1.3 example WebSocket handshake nonce ("the sample nonce").
-    '''^dGhlIHNhbXBsZSBub25jZQ==$''',
+    # A Sec-WebSocket-Key header is a random 16-byte nonce (RFC 6455), not a
+    # credential; tests send a fixed sample one in handshake requests.
+    '''Sec-WebSocket-Key:\s*[A-Za-z0-9+/]{22}==''',
 ]
