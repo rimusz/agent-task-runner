@@ -618,7 +618,7 @@ owner's env var, ok/warn/fail and days left without printing values.
   accept `--agent`).
 - Typed `/add` or an assistant-proposed `/add` but nothing queued: every
   queue path waits for **Confirm** from an allowed private chat and user.
-  Cancel or a stale button (2 minutes or after a restart) is a no-op.
+  Cancel or a stale button (10 minutes or after a restart) is a no-op.
   Plain Q&A and `@provider` questions do not need Confirm.
 - `/add host` folder missing: atr creates `telegram.host_dir` (default
   `~/atr-ops`; `mini_dir` still works as an alias). It is a plain

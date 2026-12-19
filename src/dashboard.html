@@ -33,7 +33,6 @@
     --warn: #d29922;
     --fail: #f85149;
   }
-  .banner.fail { background: #f8514922; color: #ffa198; }
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body { overflow-x: hidden; }
@@ -171,6 +170,10 @@ pre {
 .empty { color: var(--muted); }
 .banner { padding: .65rem .9rem; border-radius: var(--radius); margin: 0 0 12px; font-weight: 600; }
 .banner.fail { background: #cf222e14; border: 1px solid var(--fail); color: var(--fail); }
+/* After the base rule: same specificity, so dark mode only wins when this comes second. */
+@media (prefers-color-scheme: dark) {
+  .banner.fail { background: #f8514922; color: #ffa198; }
+}
 .banner.warn { background: color-mix(in srgb, var(--warn) 14%, transparent); border: 1px solid var(--warn); color: var(--orange); }
 .badges { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 12px; }
 .badge { font-size: .75rem; padding: .15rem .55rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
@@ -501,6 +504,9 @@ function healthProblem(level) {
   return level === "fail" || level === "warn";
 }
 function paint(d) {
+  const focused = document.activeElement;
+  const sorted = focused && focused.closest && focused.closest("th.sortable");
+  const back = sorted ? {id: sorted.closest("table").dataset.id, col: sorted.dataset.col} : null;
   last = d;
   const ga = d.github_auth || {};
   const gb = $("ghauth");
@@ -707,6 +713,10 @@ function paint(d) {
   const logs = (d.logs || []).join("\n");
   $("logs").textContent = logs || "(none)";
   $("logs").className = logs ? "" : "empty";
+  if (back) {
+    const again = document.querySelector('table[data-id="' + back.id + '"] th[data-col="' + back.col + '"]');
+    if (again) again.focus({preventScroll: true});
+  }
 }
 function savingsRuns(list) {
   const items = list.filter(r => Number(r.tokens_saved) > 0 || Number(r.cached) > 0);

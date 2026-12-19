@@ -205,9 +205,7 @@ pub fn reset_kept_tree(
                     .any(|b| resolve_commit(wt, b).is_some() && is_merged_into(wt, h, b))
         })
         .map(|h| -> Result<String> {
-            let name = format!("{}-head", leftover_ref_name(wt));
-            git_ok(wt, &["update-ref", &name, &h])?;
-            Ok(name)
+            create_unique_ref(wt, &format!("{}-head", leftover_ref_name(wt)), &h)
         })
         .transpose()?;
     detach_branch_elsewhere(repo, wt, branch);
@@ -1800,9 +1798,7 @@ pub fn save_leftovers_ignoring(
         let tree = run(&["write-tree"])?;
         let msg = format!("atr leftovers from {branch}");
         let commit = run(&["commit-tree", &tree, "-p", "HEAD", "-m", &msg])?;
-        let name = leftover_ref_name(dest);
-        run(&["update-ref", &name, &commit])?;
-        Ok(name)
+        create_unique_ref(dest, &leftover_ref_name(dest), &commit)
     })();
     let _ = std::fs::remove_file(&idx);
     res.map(Some)
@@ -1831,19 +1827,7 @@ fn save_slot_work_with(dest: &Path, unpushed: &dyn Fn() -> Result<u64>) -> Resul
     if unpushed()? == 0 {
         return Ok(None);
     }
-    let name = leftover_ref_name(dest);
-    let out = capture_git()
-        .args(["update-ref", &name, "HEAD"])
-        .current_dir(dest)
-        .git_output()
-        .context("git update-ref")?;
-    if !out.status.success() {
-        bail!(
-            "git update-ref {name} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(Some(name))
+    create_unique_ref(dest, &leftover_ref_name(dest), "HEAD").map(Some)
 }
 
 /// `reset --hard` and `clean -fd`. The branch is not switched. Call only
@@ -1883,6 +1867,39 @@ fn leftover_ref_name(dest: &Path) -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("refs/atr/leftover/{slot}-{ts}")
+}
+
+/// Create `base` pointing at `target`, or `base-1`, `base-2`, ... when that
+/// name is taken. Leftover names carry a one-second timestamp, so two saves
+/// for the same slot within one second share a base (#556). The empty old
+/// value makes `update-ref` refuse an existing ref, so a save never
+/// overwrites an earlier one, even when two processes race for a name.
+/// Returns the ref that was created.
+fn create_unique_ref(dest: &Path, base: &str, target: &str) -> Result<String> {
+    const MAX_TRIES: usize = 100;
+    for n in 0..MAX_TRIES {
+        let name = if n == 0 {
+            base.to_string()
+        } else {
+            format!("{base}-{n}")
+        };
+        let out = capture_git()
+            .args(["update-ref", &name, target, ""])
+            .current_dir(dest)
+            .git_output()
+            .context("git update-ref")?;
+        if out.status.success() {
+            return Ok(name);
+        }
+        // Taken: try the next suffix. Any other failure is real.
+        if resolve_commit(dest, &name).is_none() {
+            bail!(
+                "git update-ref {name} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    bail!("no free ref name under {base} after {MAX_TRIES} tries")
 }
 
 /// Ignore runner files in this worktree only (`.git/info/exclude`).
@@ -2688,6 +2705,44 @@ mod tests {
         // The snapshot never touches the worktree or its real index.
         assert!(wt.join(".boost/big.bin").exists());
         assert_eq!(git_out(&wt, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    /// Two leftovers saved within the same second keep both refs (#556):
+    /// the second gets a suffix and the first is never overwritten.
+    #[test]
+    fn leftover_refs_in_the_same_second_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = task_tree(dir.path());
+        let head = git_out(&wt, &["rev-parse", "HEAD"]);
+        let base = "refs/atr/leftover/claude-0-1700000000";
+        assert_eq!(create_unique_ref(&wt, base, "HEAD").unwrap(), base);
+        std::fs::write(wt.join("README.md"), "edited\n").unwrap();
+        let first = save_leftovers(&wt, "atr/k").unwrap().expect("saved");
+        let second = create_unique_ref(&wt, base, &first).unwrap();
+        assert_eq!(second, format!("{base}-1"));
+        assert_eq!(git_out(&wt, &["rev-parse", base]), head);
+        assert_eq!(
+            git_out(&wt, &["rev-parse", &second]),
+            git_out(&wt, &["rev-parse", &first])
+        );
+        assert_eq!(
+            create_unique_ref(&wt, base, "HEAD").unwrap(),
+            format!("{base}-2")
+        );
+
+        // Back-to-back saves of the same slot: two distinct refs, each
+        // holding its own snapshot.
+        std::fs::write(wt.join("README.md"), "again\n").unwrap();
+        let again = save_leftovers(&wt, "atr/k").unwrap().expect("saved");
+        assert_ne!(again, first);
+        assert_eq!(
+            git_out(&wt, &["show", &format!("{first}:README.md")]),
+            "edited"
+        );
+        assert_eq!(
+            git_out(&wt, &["show", &format!("{again}:README.md")]),
+            "again"
+        );
     }
 
     /// `atr slots release`: uncommitted work and unpushed commits both end
