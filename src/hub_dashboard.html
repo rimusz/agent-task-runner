@@ -1271,6 +1271,10 @@ function paintWork() {
     work.tab = startTab(lastTasks, lastData.overall && lastData.overall.problems, work.days);
     work.picked = true;
   }
+  // While an IME composition is active in #q, leave #tasks untouched so the
+  // browser keeps the live input and composition session until compositionend
+  // runs applySearch once.
+  if (composing && $("q")) return;
   setHtml($("tasks"), tasks(lastTasks));
 }
 // The range picker (#338) drives the KPIs, the usage section and the Done
@@ -1427,25 +1431,35 @@ $("hero").addEventListener("click", e => {
 // keeps its scroll position, and an open details block stays open (the
 // Chart/Table switch lives inside one and redraws its section).
 function setHtml(el, html) {
-  if (el._html === html) return;
-  const boxes = el.querySelectorAll(".scroll, pre");
-  const kept = [...boxes].map(x => [x.scrollLeft, x.scrollTop]);
-  const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
-  // A 10 s refresh must not replace the search box mid-composition: the new
-  // node would be built from the last committed query and drop the unfinished
-  // text and caret. Keep the live input and put it back after the redraw.
-  const liveQ = composing ? el.querySelector("#q") : null;
-  if (liveQ) liveQ.remove();
-  el._html = html;
-  el.innerHTML = html;
-  if (liveQ) {
-    const fresh = el.querySelector("#q");
-    if (fresh) fresh.replaceWith(liveQ);
+  if (composing && el.querySelector("#q")) return;
+  if (el._setting) {
+    el._pending = html;
+    return;
   }
-  el.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
-  el.querySelectorAll(".scroll, pre").forEach((x, i) => {
-    if (kept[i]) { x.scrollLeft = kept[i][0]; x.scrollTop = kept[i][1]; }
-  });
+  el._setting = true;
+  try {
+    let next = html;
+    for (let pass = 0; pass < 8; pass++) {
+      el._pending = undefined;
+      if (el._html !== next) {
+        const boxes = el.querySelectorAll(".scroll, pre");
+        const kept = [...boxes].map(x => [x.scrollLeft, x.scrollTop]);
+        const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
+        el._html = next;
+        el.innerHTML = next;
+        el.querySelectorAll("details").forEach(x => { if (open.has(x.dataset.id)) x.open = true; });
+        el.querySelectorAll(".scroll, pre").forEach((x, i) => {
+          if (kept[i]) { x.scrollLeft = kept[i][0]; x.scrollTop = kept[i][1]; }
+        });
+      }
+      if (el._pending === undefined || el._pending === el._html) break;
+      if (composing && el.querySelector("#q")) break;
+      next = el._pending;
+    }
+  } finally {
+    el._setting = false;
+    el._pending = undefined;
+  }
 }
 // A refresh redraws sections. Remember the focused control (by id, or by
 // data-machine / data-provider / data-view / data-tab / data-sort / data-filter / data-goto) and the
@@ -1478,6 +1492,9 @@ function restoreView(v) {
     const all = document.querySelectorAll("[data-" + spec.k + "]");
     el = [...all].find(x => x.dataset[spec.k] === spec.v);
   }
+  // Calling setSelectionRange on #q during an active IME composition commits
+  // or cancels it in Chromium; #tasks was skipped so #q is still focused.
+  if (el && composing && el.id === "q" && document.activeElement === el) return;
   if (el && document.activeElement !== el && el.focus) el.focus({preventScroll: true});
   if (el && spec.s != null && el.setSelectionRange) {
     try { el.setSelectionRange(spec.s, spec.e); } catch (err) {}

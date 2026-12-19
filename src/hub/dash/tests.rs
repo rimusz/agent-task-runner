@@ -3222,27 +3222,6 @@ setTimeout(async () => {
   second.focus();
   paint(last);
   out.headlineFocus = document.activeElement === document.getElementById(second.id) && second.id !== gotos()[0].id;
-  // An IME composition does not rebuild the list until it ends.
-  const q = document.getElementById("q");
-  const beforeRows = document.querySelectorAll("#tasks tbody tr").length;
-  q.value = "zzzz-no-such-task";
-  q.dispatchEvent(new InputEvent("input", {bubbles: true, isComposing: true}));
-  out.composingKept = document.querySelectorAll("#tasks tbody tr").length === beforeRows;
-  q.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true}));
-  out.composedFiltered = document.querySelectorAll("#tasks tbody tr").length === 0;
-  // A refresh while composing keeps the unfinished text and caret. Clearing
-  // the cached markup forces the redraw that would otherwise rebuild #q.
-  const q2 = document.getElementById("q");
-  q2.focus();
-  q2.value = "comp";
-  q2.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true}));
-  q2.value = "comp\u4e2d";
-  q2.setSelectionRange(5, 5);
-  document.getElementById("tasks")._html = "";
-  paint(last);
-  const q3 = document.getElementById("q");
-  out.composeSurvived = q3.value === "comp\u4e2d" && q3.selectionStart === 5 && document.activeElement === q3;
-  q3.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true}));
   report(out);
 }, 1500);
 "##;
@@ -3285,9 +3264,495 @@ setTimeout(async () => {
         "{r}"
     );
     assert_eq!(r["headlineFocus"], true, "{r}");
-    assert_eq!(r["composingKept"], true, "{r}");
-    assert_eq!(r["composedFiltered"], true, "{r}");
-    assert_eq!(r["composeSurvived"], true, "{r}");
+    assert_real_ime_composition_and_reentry(&v);
+}
+
+struct ChromeChildGuard(std::process::Child);
+
+impl Drop for ChromeChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct CdpSession {
+    stream: std::net::TcpStream,
+    next_id: u64,
+    child: ChromeChildGuard,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for CdpSession {
+    fn drop(&mut self) {
+        // Ask Chrome to exit cleanly so its helper processes shut down before
+        // ChromeChildGuard falls back to kill + wait.
+        self.next_id += 1;
+        let req = json!({"id": self.next_id, "method": "Browser.close", "params": {}});
+        let _ = self.try_send_frame(0x1, req.to_string().as_bytes());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if matches!(self.child.0.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+impl CdpSession {
+    fn open(v: &Value) -> Option<Self> {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let Some(chrome) = chrome() else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI has no Chrome or Chromium (set CHROME to its path)"
+            );
+            eprintln!("no Chrome or Chromium: skipping");
+            return None;
+        };
+        let page = PAGE.replacen(
+            "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
+            &format!("const r = {{ok: true, json: async () => ({v})}};"),
+            1,
+        );
+        assert_ne!(page, PAGE, "the fetch line moved; update this test");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("page.html");
+        let profile = dir.path().join("profile");
+        let err_path = dir.path().join("chrome.err");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(&file, page).unwrap();
+        let err_file = std::fs::File::create(&err_path).unwrap();
+
+        let mut cmd = std::process::Command::new(chrome);
+        cmd.arg("--headless=new")
+            .arg("--no-sandbox")
+            .arg("--disable-gpu")
+            .arg("--hide-scrollbars")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--window-size=1280,800")
+            .arg(format!("file://{}", file.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(err_file));
+        let mut child = ChromeChildGuard(
+            cmd.spawn()
+                .unwrap_or_else(|e| panic!("Chrome is installed but did not start: {e:#}")),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let port = loop {
+            if let Ok(raw) = std::fs::read_to_string(profile.join("DevToolsActivePort")) {
+                if let Some(port) = raw
+                    .lines()
+                    .next()
+                    .and_then(|l| l.trim().parse::<u16>().ok())
+                {
+                    break port;
+                }
+            }
+            if let Ok(err) = std::fs::read_to_string(&err_path) {
+                if let Some(after) = err.split("DevTools listening on ws://127.0.0.1:").nth(1) {
+                    if let Some(port) = after.split('/').next().and_then(|p| p.parse::<u16>().ok())
+                    {
+                        break port;
+                    }
+                }
+            }
+            if let Ok(Some(status)) = child.0.try_wait() {
+                let err = std::fs::read_to_string(&err_path).unwrap_or_default();
+                panic!("Chrome exited early ({status}) before opening DevTools:\n{err}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Chrome did not open a DevTools port in time:\n{}",
+                std::fs::read_to_string(&err_path).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .build();
+        let list_url = format!("http://127.0.0.1:{port}/json/list");
+        let ws_path = loop {
+            if let Ok(resp) = agent.get(&list_url).call() {
+                if let Ok(targets) = resp.into_json::<Vec<Value>>() {
+                    let found = targets.iter().find(|t| {
+                        t["type"] == "page"
+                            && t["url"].as_str().is_some_and(|u| u.starts_with("file://"))
+                            && t["webSocketDebuggerUrl"].as_str().is_some()
+                    });
+                    if let Some(ws) = found.and_then(|t| t["webSocketDebuggerUrl"].as_str()) {
+                        if let Some(idx) = ws.find("/devtools/") {
+                            break ws[idx..].to_string();
+                        }
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Chrome DevTools target did not appear at {list_url}:\n{}",
+                std::fs::read_to_string(&err_path).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let req = format!(
+            "GET {ws_path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+            assert!(head.len() < 16_384, "CDP WebSocket upgrade header too long");
+        }
+        let head_text = String::from_utf8_lossy(&head);
+        assert!(
+            head_text.starts_with("HTTP/1.1 101"),
+            "CDP WebSocket upgrade failed: {head_text}"
+        );
+
+        Some(Self {
+            stream,
+            next_id: 0,
+            child,
+            _dir: dir,
+        })
+    }
+
+    fn try_send_frame(&mut self, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let mask = [0x13u8, 0x37, 0x42, 0x99];
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | (opcode & 0x0f));
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | len as u8);
+        } else if len <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.stream.write_all(&frame)?;
+        self.stream.flush()
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) {
+        self.try_send_frame(opcode, payload).unwrap();
+    }
+
+    fn recv_text(&mut self) -> String {
+        use std::io::Read;
+        let mut msg = Vec::new();
+        loop {
+            let mut hdr = [0u8; 2];
+            self.stream.read_exact(&mut hdr).unwrap();
+            let fin = (hdr[0] & 0x80) != 0;
+            let opcode = hdr[0] & 0x0f;
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7f) as u64;
+            if len == 126 {
+                let mut b = [0u8; 2];
+                self.stream.read_exact(&mut b).unwrap();
+                len = u16::from_be_bytes(b) as u64;
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                self.stream.read_exact(&mut b).unwrap();
+                len = u64::from_be_bytes(b);
+            }
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                self.stream.read_exact(&mut m).unwrap();
+                Some(m)
+            } else {
+                None
+            };
+            let mut buf = vec![0u8; usize::try_from(len).unwrap()];
+            self.stream.read_exact(&mut buf).unwrap();
+            if let Some(m) = mask {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            match opcode {
+                0x9 => self.send_frame(0xA, &buf), // ping -> pong
+                0xA => {}                          // pong
+                0x8 => panic!("CDP WebSocket closed unexpectedly"),
+                0x1 | 0x0 => {
+                    msg.extend_from_slice(&buf);
+                    if fin {
+                        return String::from_utf8(msg).unwrap();
+                    }
+                }
+                other => panic!("unexpected CDP WebSocket opcode {other}"),
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let req = json!({"id": id, "method": method, "params": params});
+        self.send_frame(0x1, req.to_string().as_bytes());
+        loop {
+            let raw = self.recv_text();
+            let val: Value = serde_json::from_str(&raw).unwrap();
+            if val.get("id").and_then(Value::as_u64) == Some(id) {
+                assert!(
+                    val.get("error").is_none(),
+                    "CDP {method} failed: {}",
+                    val["error"]
+                );
+                return val["result"].clone();
+            }
+        }
+    }
+
+    fn eval(&mut self, expr: &str) -> Value {
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "returnByValue": true,
+                "awaitPromise": true,
+            }),
+        );
+        assert!(
+            res.get("exceptionDetails").is_none(),
+            "JS exception in CDP eval:\n{expr}\n{res}"
+        );
+        res["result"]["value"].clone()
+    }
+}
+
+/// Real browser IME composition via CDP (`Input.imeSetComposition` then
+/// `Input.insertText`): a redraw while composing must leave `composing` true,
+/// leave the row count unchanged, keep the live `#q` node and unfinished text,
+/// and filter only once composition ends. Also checks the `setHtml` re-entry
+/// guard when a synchronous DOM event triggers a nested `setHtml`.
+fn assert_real_ime_composition_and_reentry(v: &Value) {
+    use std::time::{Duration, Instant};
+
+    let Some(mut cdp) = CdpSession::open(v) else {
+        return;
+    };
+    cdp.call("Page.bringToFront", json!({}));
+
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if cdp
+            .eval("Boolean(document.getElementById('q') && document.querySelectorAll('#tasks tbody tr').length > 0)")
+            .as_bool()
+            == Some(true)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "hub page did not finish initial paint in CDP session"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let init = cdp.eval(
+        r##"(() => {
+  window.__ime = { starts: 0, ends: 0 };
+  const t = document.getElementById("tasks");
+  t.addEventListener("compositionstart", () => window.__ime.starts++);
+  t.addEventListener("compositionend", () => window.__ime.ends++);
+  window.__q0 = document.getElementById("q");
+  window.__q0.focus();
+  return {
+    rows: document.querySelectorAll("#tasks tbody tr").length,
+    focused: document.activeElement === window.__q0,
+    composing,
+  };
+})()"##,
+    );
+    let before_rows = init["rows"].as_u64().unwrap();
+    assert!(before_rows >= 2, "expected rows before composition: {init}");
+    assert_eq!(init["focused"], true, "{init}");
+    assert_eq!(init["composing"], false, "{init}");
+
+    // Start a real browser IME composition via CDP.
+    cdp.call(
+        "Input.imeSetComposition",
+        json!({"text": "comp\u{4e2d}", "selectionStart": 5, "selectionEnd": 5}),
+    );
+    let mid = cdp.eval(
+        r##"(() => {
+  const q = document.getElementById("q");
+  return {
+    composing,
+    starts: window.__ime.starts,
+    ends: window.__ime.ends,
+    sameNode: q === window.__q0,
+    focused: document.activeElement === q,
+    value: q ? q.value : null,
+    rows: document.querySelectorAll("#tasks tbody tr").length,
+  };
+})()"##,
+    );
+    assert_eq!(mid["composing"], true, "IME did not start: {mid}");
+    assert_eq!(mid["starts"], 1, "{mid}");
+    assert_eq!(mid["ends"], 0, "{mid}");
+    assert_eq!(mid["sameNode"], true, "{mid}");
+    assert_eq!(mid["focused"], true, "{mid}");
+    assert_eq!(mid["value"], "comp\u{4e2d}", "{mid}");
+    assert_eq!(
+        mid["rows"], before_rows,
+        "list filtered mid-composition: {mid}"
+    );
+
+    // Force a refresh redraw while the real IME composition is active.
+    let after_paint = cdp.eval(
+        r##"(() => {
+  const next = Object.assign({}, lastData, {now: "2026-12-03 10:55 UTC"});
+  document.getElementById("tasks")._html = "";
+  paint(next);
+  const q = document.getElementById("q");
+  return {
+    composing,
+    starts: window.__ime.starts,
+    ends: window.__ime.ends,
+    sameNode: q === window.__q0,
+    focused: document.activeElement === q,
+    value: q ? q.value : null,
+    rows: document.querySelectorAll("#tasks tbody tr").length,
+    when: document.getElementById("when").textContent,
+  };
+})()"##,
+    );
+    assert_eq!(
+        after_paint["composing"], true,
+        "refresh ended IME composition: {after_paint}"
+    );
+    assert_eq!(after_paint["starts"], 1, "{after_paint}");
+    assert_eq!(after_paint["ends"], 0, "{after_paint}");
+    assert_eq!(
+        after_paint["sameNode"], true,
+        "#q was replaced during composition: {after_paint}"
+    );
+    assert_eq!(after_paint["focused"], true, "{after_paint}");
+    assert_eq!(after_paint["value"], "comp\u{4e2d}", "{after_paint}");
+    assert_eq!(
+        after_paint["rows"], before_rows,
+        "row count changed during composition: {after_paint}"
+    );
+    assert_eq!(
+        after_paint["when"], "Updated 2026-12-03 10:55 UTC",
+        "other sections did not refresh: {after_paint}"
+    );
+
+    // Update the still-live composition preedit; if the browser had ended the
+    // session during paint, starts would increment to 2.
+    cdp.call(
+        "Input.imeSetComposition",
+        json!({"text": "zzzz\u{4e2d}", "selectionStart": 5, "selectionEnd": 5}),
+    );
+    let updated = cdp.eval(
+        r##"(() => ({
+  composing,
+  starts: window.__ime.starts,
+  ends: window.__ime.ends,
+  value: document.getElementById("q").value,
+  rows: document.querySelectorAll("#tasks tbody tr").length,
+}))()"##,
+    );
+    assert_eq!(updated["composing"], true, "{updated}");
+    assert_eq!(updated["starts"], 1, "{updated}");
+    assert_eq!(updated["ends"], 0, "{updated}");
+    assert_eq!(updated["value"], "zzzz\u{4e2d}", "{updated}");
+    assert_eq!(updated["rows"], before_rows, "{updated}");
+
+    // Commit the composition via CDP Input.insertText: compositionend runs
+    // applySearch once and filters the rows.
+    cdp.call("Input.insertText", json!({"text": "zzzz\u{4e2d}"}));
+    let committed = cdp.eval(
+        r##"(() => {
+  const q = document.getElementById("q");
+  return {
+    composing,
+    starts: window.__ime.starts,
+    ends: window.__ime.ends,
+    value: q ? q.value : null,
+    focused: document.activeElement === q,
+    rows: document.querySelectorAll("#tasks tbody tr").length,
+  };
+})()"##,
+    );
+    assert_eq!(committed["composing"], false, "{committed}");
+    assert_eq!(committed["starts"], 1, "{committed}");
+    assert_eq!(committed["ends"], 1, "{committed}");
+    assert_eq!(committed["value"], "zzzz\u{4e2d}", "{committed}");
+    assert_eq!(committed["focused"], true, "{committed}");
+    assert_eq!(
+        committed["rows"], 0,
+        "rows were not filtered after composition ended: {committed}"
+    );
+
+    // Re-entry guard: a synchronous DOM event during setHtml calling setHtml
+    // again must leave the latest markup, never the outer stale markup.
+    let reentry = cdp.eval(
+        r##"(() => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  setHtml(host, '<input id="reentry-probe">');
+  const inp = host.querySelector("#reentry-probe");
+  inp.focus();
+  let reentered = false;
+  inp.addEventListener("blur", () => {
+    reentered = true;
+    setHtml(host, '<p id="reentry-final">latest</p>');
+  });
+  setHtml(host, '<p id="reentry-stale">stale</p>');
+  const html = host.innerHTML;
+  const cached = host._html;
+  host.remove();
+  return {reentered, html, cached};
+})()"##,
+    );
+    assert_eq!(
+        reentry["reentered"], true,
+        "expected synchronous blur re-entry: {reentry}"
+    );
+    assert_eq!(
+        reentry["html"], "<p id=\"reentry-final\">latest</p>",
+        "outer setHtml overwrote re-entrant markup: {reentry}"
+    );
+    assert_eq!(
+        reentry["cached"], "<p id=\"reentry-final\">latest</p>",
+        "cached _html is stale after re-entry: {reentry}"
+    );
 }
 
 /// #403: the Work box keeps one height whatever the tab holds: 200 failed
