@@ -128,7 +128,9 @@ pub(super) fn pick_with_slots(
     let mut blocked = None;
     let mut passed: Vec<String> = Vec::new();
     while let Some(p) = pick.provider.as_ref() {
-        let Some(block) = crate::poolslots::pool_block(cfg, db, task, p, &keys)? else {
+        let Some(block) =
+            crate::util::blocking_here(|| crate::poolslots::pool_block(cfg, db, task, p, &keys))?
+        else {
             break;
         };
         let name = p.name.clone();

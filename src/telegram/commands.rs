@@ -2098,11 +2098,21 @@ pub(super) fn propose_pr(shared: &Shared, chat: i64, key: &str) -> Outgoing {
         );
     };
     let base = crate::output::base_branch(&cfg, &t);
-    if crate::output::worktree_unchanged(wt, &base).unwrap_or(false) {
-        return plain(
-            chat,
-            format!("{key} has no changes past {base}; no PR to open"),
-        );
+    match crate::util::blocking_here(|| crate::output::worktree_unchanged(wt, &base)) {
+        Ok(true) => {
+            return plain(
+                chat,
+                format!("{key} has no changes past {base}; no PR to open"),
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(task = %key, "open_pr check failed: {e:#}");
+            return plain(
+                chat,
+                format!("{key}: could not read the worktree to check changes past {base}"),
+            );
+        }
     }
     let (files, add, del, _) = super::task_card::diffstat(&t.result_diff);
     let changes = if files > 0 {

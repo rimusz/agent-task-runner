@@ -941,7 +941,7 @@ impl Shared {
             // The task is over: its own worktree goes when nothing in it is
             // undelivered (#282). A cancel of a live in-process run gets
             // the same from the scheduler when that run returns.
-            let _ = crate::gc::on_task_end(self, key);
+            let _ = crate::util::blocking_here(|| crate::gc::on_task_end(self, key));
             Ok(())
         } else {
             bail!("unknown task {key}")
@@ -1489,7 +1489,7 @@ async fn prepare_serve(
     shared: &Arc<Shared>,
     foreground: bool,
 ) -> Result<(Config, TcpListener, SocketAddr)> {
-    let n = reconcile(shared)?;
+    let n = crate::util::blocking_here(|| reconcile(shared))?;
     if n > 0 {
         tracing::warn!(n, "reconciled orphan runs");
     }

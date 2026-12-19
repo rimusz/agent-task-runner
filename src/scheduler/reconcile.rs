@@ -304,7 +304,7 @@ pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         shared.db.touch_owner().or_log("db.touch_owner");
-        match reconcile(&shared) {
+        match crate::util::blocking_here(|| reconcile(&shared)) {
             Ok(n) if n > 0 => tracing::warn!(n, "reconciled orphan runs"),
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile: {e:#}"),
