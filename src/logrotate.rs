@@ -300,7 +300,7 @@ mod tests {
             .with_target(false)
             .compact()
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_trace::with_default(subscriber, || {
             let _quiet = TuiConsoleQuiet::enter();
             assert!(tui_console_is_quiet());
             tracing::info!(
@@ -343,7 +343,7 @@ mod tests {
             .with_target(false)
             .compact()
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_trace::with_default(subscriber, || {
             tracing::info!("plain line");
             tracing::warn!("a warning");
         });

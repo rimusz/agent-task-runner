@@ -769,7 +769,7 @@ pub(crate) fn logs_of<T>(level: tracing::Level, f: impl FnOnce() -> T) -> (T, St
         .with_ansi(false)
         .without_time()
         .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
+    let out = crate::test_trace::with_default(subscriber, f);
     let bytes = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     (out, String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -1294,7 +1294,7 @@ cli = "{cli}"
             .with_ansi(false)
             .without_time()
             .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
+        let out = crate::test_trace::with_default(subscriber, f);
         let bytes = buf.lock().unwrap().clone();
         (out, String::from_utf8(bytes).unwrap())
     }
