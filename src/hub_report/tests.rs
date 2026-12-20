@@ -3622,3 +3622,151 @@ fn deferred_finished_with_same_tick_interrupt_or_queue_keeps_diff_unlabeled_and_
     assert!(h_got.contains("atr finished app-91"), "{h_got}");
     assert!(!h_got.contains("atr failed app-90"), "{h_got}");
 }
+
+#[test]
+fn hub_tincan_routes_by_task_label_and_leaves_no_marker_when_no_agent() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd1 = d.path().join("hub-with-default");
+    let hd2 = d.path().join("hub-empty-default");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd1).unwrap();
+    std::fs::create_dir_all(&hd2).unwrap();
+    let w_bin = wd.join("tincan");
+    let h1_bin = hd1.join("tincan");
+    let h2_bin = hd2.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h1_bin);
+    crate::test_exec::copy_exec(&fixture, &h2_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+
+    // Hub 1: default_agent = "ops-bot", label "team-a" overrides to "label-bot".
+    let hub1 = shared_with(
+        &hd1,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [labels.team-a]\nnotify_agent = \"label-bot\"\n",
+            h1_bin.display()
+        ),
+    );
+    // Hub 2: default_agent is empty, only label "team-a" has notify_agent = "label-bot".
+    let hub2 = shared_with(
+        &hd2,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"\"\n\
+             [labels.team-a]\nnotify_agent = \"label-bot\"\n",
+            h2_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-lbl", "example/app-repo", Some(100))
+        .unwrap();
+    worker.db.set_task_labels("app-lbl", "team-a").unwrap();
+    worker.db.set_status("app-lbl", "running").unwrap();
+    worker
+        .db
+        .upsert_task("app-unlbl", "example/app-repo", Some(101))
+        .unwrap();
+    worker.db.set_status("app-unlbl", "running").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    let boot_reply = receive(&hub1, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // Finish both tasks via worker notify -> deferred to hub with labels carried.
+    worker.db.set_status("app-lbl", "waiting").unwrap();
+    let t_lbl = worker.db.get_task("app-lbl").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-lbl",
+        false,
+        Some(&t_lbl),
+    );
+    worker.db.set_status("app-unlbl", "waiting").unwrap();
+    let t_unlbl = worker.db.get_task("app-unlbl").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-unlbl",
+        false,
+        Some(&t_unlbl),
+    );
+
+    let report = rep.step(&worker, &w_cfg, &tgt).expect("finish report");
+    assert_eq!(report.events.len(), 2);
+    let ev_lbl = report.events.iter().find(|e| e.task == "app-lbl").unwrap();
+    assert_eq!(ev_lbl.labels, "team-a");
+
+    // Hub 1: labeled task goes to "label-bot" (not "ops-bot"), unlabeled goes to "ops-bot".
+    assert_eq!(receive(&hub1, report.clone()).code, 200);
+    let h1_log = std::path::PathBuf::from(format!("{}.log", h1_bin.display()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let h1_got = loop {
+        let got = std::fs::read_to_string(&h1_log).unwrap_or_default();
+        if count_lines(&got, "ask") >= 2 && count_lines(&got, "---") >= 2 {
+            break got;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for hub1 asks:\n{got}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(count_lines(&h1_got, "ask"), 2, "{h1_got}");
+    assert_eq!(count_lines(&h1_got, "label-bot"), 1, "{h1_got}");
+    assert_eq!(count_lines(&h1_got, "ops-bot"), 1, "{h1_got}");
+    assert!(h1_got.contains("atr finished app-lbl"), "{h1_got}");
+    assert!(h1_got.contains("atr finished app-unlbl"), "{h1_got}");
+
+    // Hub 2: default_agent is empty -> only labeled task asks "label-bot",
+    // unlabeled task is skipped with NO dedupe marker left behind.
+    assert_eq!(receive(&hub2, report).code, 200);
+    let h2_log = std::path::PathBuf::from(format!("{}.log", h2_bin.display()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let h2_got = loop {
+        let got = std::fs::read_to_string(&h2_log).unwrap_or_default();
+        if count_lines(&got, "ask") >= 1 && count_lines(&got, "---") >= 1 {
+            break got;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for hub2 ask:\n{got}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(count_lines(&h2_got, "ask"), 1, "{h2_got}");
+    assert_eq!(count_lines(&h2_got, "label-bot"), 1, "{h2_got}");
+    assert!(h2_got.contains("atr finished app-lbl"), "{h2_got}");
+    assert!(!h2_got.contains("app-unlbl"), "{h2_got}");
+
+    let markers = hub2.db.meta_with_prefix(TINCAN_PING_SENT).unwrap();
+    assert_eq!(
+        markers.len(),
+        1,
+        "only the sent ping gets a marker: {markers:?}"
+    );
+    assert!(
+        markers[0].0.contains("|app-lbl|"),
+        "expected marker for app-lbl only: {markers:?}"
+    );
+}

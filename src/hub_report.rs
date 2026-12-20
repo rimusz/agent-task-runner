@@ -536,6 +536,10 @@ pub struct TaskEvent {
     /// duplicate incident.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tincan_only: bool,
+    /// Task labels (comma-separated, carried for `[labels.*] notify_agent`
+    /// routing on hub `[notify.tincan]` pings).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub labels: String,
 }
 
 /// Longest failure text a `fail` report carries (#513). An event carries a
@@ -1123,6 +1127,7 @@ struct PendingTincan {
     status: String,
     repo: String,
     issue: Option<i64>,
+    labels: String,
     shadow: bool,
     tincan_event: String,
     at: String,
@@ -1159,6 +1164,7 @@ pub fn defer_tincan_to_hub(
             status: clip(&t.status),
             repo: clip(t.repo.as_deref().unwrap_or("")),
             issue: t.issue,
+            labels: clip(&t.labels),
             shadow: t.shadow,
             tincan_event: event.as_str().to_string(),
             at: crate::db::now_rfc3339(),
@@ -1189,6 +1195,7 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEv
                 && e.tincan_event.is_empty()
         }) {
             e.tincan_event = p.tincan_event;
+            e.labels = p.labels;
         } else {
             extras.push(p);
         }
@@ -1204,6 +1211,7 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEv
             shadow: p.shadow,
             tincan_event: p.tincan_event,
             tincan_only: true,
+            labels: p.labels,
             ..TaskEvent::default()
         });
     }
@@ -2204,6 +2212,23 @@ fn notify_report_tincan(
         }
         let task_key = clean(&e.task);
         let status = clean(&e.status);
+        let repo = clean(&e.repo);
+        let labels = clean(&e.labels);
+        let task = crate::tincan::TincanTask {
+            key: task_key.clone(),
+            worker: worker.name.clone(),
+            status: status.clone(),
+            labels,
+            repo: (!repo.is_empty()).then_some(repo),
+            issue: e.issue,
+            ..crate::tincan::TincanTask::default()
+        };
+        // Skip before persisting a dedupe marker when no recipient agent is
+        // configured for this task (neither a matching label agent nor
+        // `default_agent`).
+        if crate::tincan::route_agent(cfg, Some(&task)).is_none() {
+            continue;
+        }
         let dedupe_key = format!(
             "{TINCAN_PING_SENT}{}|{}|{}|{}|{}",
             worker.name,
@@ -2227,15 +2252,6 @@ fn notify_report_tincan(
         if !is_new {
             continue;
         }
-        let repo = clean(&e.repo);
-        let task = crate::tincan::TincanTask {
-            key: task_key,
-            worker: worker.name.clone(),
-            status,
-            repo: (!repo.is_empty()).then_some(repo),
-            issue: e.issue,
-            ..crate::tincan::TincanTask::default()
-        };
         crate::tincan::notify_ctx(cfg, event, "", e.shadow, Some(&task));
     }
 }
