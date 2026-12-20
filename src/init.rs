@@ -26,6 +26,12 @@ pub fn detect_clis() -> Discovery {
     detect::discover(&detect::current_env())
 }
 
+/// Plain question names. Config keys stay in the file, not in the prompt.
+pub(crate) const PROMPT_WORKSPACE: &str = "Workspace directory";
+pub(crate) const PROMPT_GITHUB_LABEL: &str = "GitHub issue label (empty disables the poller)";
+pub(crate) const PROMPT_TIMEZONE: &str = "Timezone for times you see (empty = this machine)";
+pub(crate) const PROMPT_DRIVER: &str = "Provider for planning and review";
+
 pub(crate) fn prompt_line(label: &str, default: &str, yes: bool) -> Result<String> {
     if yes {
         return Ok(default.to_string());
@@ -50,13 +56,37 @@ pub(crate) fn prompt_line(label: &str, default: &str, yes: bool) -> Result<Strin
     }
 }
 
+/// Empty keeps `default`. `y`/`yes`/`n`/`no` are the only other answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YnAnswer {
+    Yes,
+    No,
+    Default,
+    Invalid,
+}
+
+pub(crate) fn classify_yn(ans: &str) -> YnAnswer {
+    match ans.trim().to_ascii_lowercase().as_str() {
+        "" => YnAnswer::Default,
+        "y" | "yes" => YnAnswer::Yes,
+        "n" | "no" => YnAnswer::No,
+        _ => YnAnswer::Invalid,
+    }
+}
+
 pub(crate) fn yn(label: &str, default: bool, yes: bool) -> Result<bool> {
     let def = if default { "Y/n" } else { "y/N" };
-    let ans = prompt_line(&format!("{label} ({def})"), "", yes)?;
-    if ans.is_empty() {
-        return Ok(default);
+    loop {
+        let ans = prompt_line(&format!("{label} ({def})"), "", yes)?;
+        match classify_yn(&ans) {
+            YnAnswer::Default => return Ok(default),
+            YnAnswer::Yes => return Ok(true),
+            YnAnswer::No => return Ok(false),
+            YnAnswer::Invalid => {
+                eprintln!("please answer yes or no");
+            }
+        }
     }
-    Ok(matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 pub fn run(opts: InitOpts) -> Result<String> {
@@ -70,10 +100,13 @@ pub fn run(opts: InitOpts) -> Result<String> {
     let discovered = detect_clis();
     let existing = crate::config::load_config(&opts.config_path).ok();
     let report = detect::format_report(&discovered, existing.as_ref());
-    print!("{report}");
-
     let gh_guide = github_auth_guide(&opts.config_path);
-    print!("{gh_guide}");
+    // Shown once, before the questions, so the summary does not print it again.
+    if !opts.yes {
+        print!("{report}");
+        print!("{gh_guide}");
+        let _ = io::stdout().flush();
+    }
 
     let picks = if opts.yes {
         detect::yes_picks(&discovered)
@@ -99,13 +132,13 @@ pub fn run(opts: InitOpts) -> Result<String> {
     } else {
         "~/src/my-repo".to_string()
     };
-    let repo_path = prompt_line("repo_path", &repo_default, opts.yes)?;
+    let repo_path = prompt_line(PROMPT_WORKSPACE, &repo_default, opts.yes)?;
     let gh_label = prompt_line(
-        "GitHub issue label (empty disables poller)",
+        PROMPT_GITHUB_LABEL,
         crate::config::DEFAULT_GITHUB_LABEL,
         opts.yes,
     )?;
-    let tz = prompt_line("display_timezone (empty = local)", "", opts.yes)?;
+    let tz = prompt_line(PROMPT_TIMEZONE, "", opts.yes)?;
     let driver_default = if picks.iter().any(|p| p.name == "grok") {
         "grok"
     } else {
@@ -115,15 +148,18 @@ pub fn run(opts: InitOpts) -> Result<String> {
             .map(|p| p.name.as_str())
             .unwrap_or("grok")
     };
-    let driver = prompt_line("driver (planning/review)", driver_default, opts.yes)?;
+    let driver = prompt_line(PROMPT_DRIVER, driver_default, opts.yes)?;
 
-    let detected_github = cwd_git.as_ref().and_then(|(_, g)| g.clone());
+    // The cwd slug belongs on [github].repo only when the workspace is that
+    // checkout. Otherwise migrate would store the cwd slug on the workspace
+    // path and `repos::add` would refuse to watch the cwd as well.
+    let github_repo = github_slug_for_workspace(&repo_path, &cwd_git);
     let toml = render_config(
         &picks,
         &repo_path,
         &gh_label,
         &tz,
-        detected_github.as_deref(),
+        github_repo.as_deref(),
         &driver,
     );
     // A non-default config dir keeps its own system prompt (init writes it
@@ -161,13 +197,15 @@ pub fn run(opts: InitOpts) -> Result<String> {
     }
 
     let mut out = format!("wrote {}\n", opts.config_path.display());
+    if opts.yes {
+        out.push_str(&report);
+        out.push_str(&gh_guide);
+    }
     match ensure_mcp_token(&opts.config_path, opts.yes) {
         Ok(Some(msg)) => out.push_str(&msg),
         Ok(None) => {}
         Err(e) => out.push_str(&format!("mcp token: {e:#}\n")),
     }
-    out.push_str(&report);
-    out.push_str(&gh_guide);
     // Skills go into the user's real CLI dirs (~/.claude, ~/.codex, ...).
     // A test/side config must not touch those.
     if !crate::skill::should_install_skills(&opts.config_path) {
@@ -197,7 +235,13 @@ pub fn run(opts: InitOpts) -> Result<String> {
             Ok(None) => {}
             Err(e) => out.push_str(&format!("issue template: {e:#}\n")),
         }
-        match maybe_add_cwd_repo(&opts.config_path, existing.as_ref(), &cwd_git, &repo_path) {
+        match maybe_add_cwd_repo(
+            &opts.config_path,
+            existing.as_ref(),
+            &cwd_git,
+            &repo_path,
+            &gh_label,
+        ) {
             Ok(Some(msg)) => out.push_str(&msg),
             Ok(None) => {}
             Err(e) => out.push_str(&format!("add current repo: {e:#}\n")),
@@ -217,7 +261,16 @@ pub fn run(opts: InitOpts) -> Result<String> {
         out.push_str(SERVICE_SKIPPED_HINT);
         out.push('\n');
     }
+    out.push_str(&success_receipt(&opts.config_path));
     Ok(out)
+}
+
+/// Last lines of `atr init`: where the config is, and how to run one task.
+pub fn success_receipt(config_path: &Path) -> String {
+    format!(
+        "Ready. Config written to {}.\nRun a first task with: atr add \"what is 2+2?\"\n",
+        config_path.display()
+    )
 }
 
 /// Printed when init skips the user service so “no” is not a dead end.
@@ -436,6 +489,7 @@ fn maybe_add_cwd_repo(
     existing: Option<&crate::config::Config>,
     cwd_git: &Option<(PathBuf, Option<String>)>,
     written_repo_path: &str,
+    gh_label: &str,
 ) -> Result<Option<String>> {
     let Some((root, Some(github))) = cwd_git else {
         return Ok(None);
@@ -444,43 +498,105 @@ fn maybe_add_cwd_repo(
     if crate::config::paths_eq(&written, root) {
         return Ok(None);
     }
-    let Some(existing) = existing else {
-        return Ok(None);
-    };
-    if existing.has_explicit_repos() {
-        if existing.repo_for_path(root).is_some()
-            || existing
-                .effective_repos()
-                .iter()
-                .any(|r| r.github == *github)
-        {
+    if let Some(existing) = existing {
+        if cwd_already_watched(existing, root, github) {
             return Ok(None);
         }
-    } else if crate::config::paths_eq(&existing.repo_path, root) || existing.github.repo == *github
-    {
-        return Ok(None);
     }
     if !yn(
         &format!(
-            "Add current git repo {github} at {} as another watch target?",
+            "Also watch the git repo you are in ({github} at {})?",
             root.display()
         ),
-        true,
+        false,
         false,
     )? {
         return Ok(None);
     }
+    add_cwd_as_repo(config_path, root, github, gh_label)
+}
+
+/// Watch `root` as its own `[[repo]]`. A shorthand workspace (no `[[repo]]`
+/// yet) is migrated first, so yes keeps that workspace and adds the cwd.
+fn add_cwd_as_repo(
+    config_path: &Path,
+    root: &Path,
+    github: &str,
+    gh_label: &str,
+) -> Result<Option<String>> {
     let msg = crate::repos::add(
         config_path,
         github,
         crate::repos::AddOpts {
             path: root,
-            label: None,
+            label: Some(gh_label).filter(|l| !l.is_empty()),
             name: None,
             clone_if_missing: false,
         },
     )?;
     Ok(Some(msg))
+}
+
+/// Slug written into a new config. The cwd's origin only when the workspace
+/// is that git root. Otherwise the workspace's own origin, or nothing.
+fn github_slug_for_workspace(
+    repo_path: &str,
+    cwd_git: &Option<(PathBuf, Option<String>)>,
+) -> Option<String> {
+    let written = expand_path(repo_path);
+    if let Some((root, gh)) = cwd_git {
+        if crate::config::paths_eq(&written, root) {
+            return gh.clone();
+        }
+    }
+    git_origin_slug(&written)
+}
+
+fn git_origin_slug(path: &Path) -> Option<String> {
+    // git walks up to a parent checkout; only the workspace's own root counts.
+    let top = std::process::Command::new("git")
+        .args([
+            "-C",
+            &path.display().to_string(),
+            "rev-parse",
+            "--show-toplevel",
+        ])
+        .output()
+        .ok()?;
+    if !top.status.success() {
+        return None;
+    }
+    let top = PathBuf::from(std::str::from_utf8(&top.stdout).ok()?.trim());
+    if !crate::config::paths_eq(&top, path) {
+        return None;
+    }
+    let out = std::process::Command::new("git")
+        .args([
+            "-C",
+            &path.display().to_string(),
+            "remote",
+            "get-url",
+            "origin",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&out.stdout).ok()?.trim();
+    crate::config::parse_github_slug(text).ok()
+}
+
+fn cwd_already_watched(existing: &crate::config::Config, root: &Path, github: &str) -> bool {
+    if existing.has_explicit_repos() {
+        existing.repo_for_path(root).is_some()
+            || existing
+                .effective_repos()
+                .iter()
+                .any(|r| r.github == github)
+    } else {
+        crate::config::paths_eq(&existing.repo_path, root) || existing.github.repo == github
+    }
 }
 
 fn render_config(
@@ -601,15 +717,53 @@ fn choose_picks(d: &Discovery) -> Result<Vec<ProviderPick>> {
     }
     let enabled = picks.iter().filter(|p| p.enabled).count();
     let order = if enabled > 1 {
-        prompt_line(
-            "order to try enabled providers (comma-separated, first = preferred)",
-            &detect::default_order_csv(&picks),
-            false,
-        )?
+        loop {
+            let ans = prompt_line(
+                "Order to try enabled providers (comma-separated, first = preferred)",
+                &detect::default_order_csv(&picks),
+                false,
+            )?;
+            match unknown_order_names(&ans, &picks) {
+                None => break ans,
+                Some(bad) => {
+                    eprintln!(
+                        "cannot use: {}; choose each enabled provider once from {}",
+                        bad.join(", "),
+                        detect::default_order_csv(&picks)
+                    );
+                }
+            }
+        }
     } else {
         String::new()
     };
     Ok(detect::reorder_picks(picks, &order))
+}
+
+/// Names in `order` that are not an enabled provider we just asked about.
+/// A disabled pick is not accepted: the prompt says to choose from the
+/// enabled list. Empty means the default order. An empty `Some` is not used.
+pub(crate) fn unknown_order_names(order: &str, picks: &[ProviderPick]) -> Option<Vec<String>> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
+    for n in order.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let enabled = picks.iter().any(|p| p.enabled && p.name == n);
+        if !enabled {
+            bad.push(match picks.iter().any(|p| p.name == n) {
+                true => format!("{n} (disabled)"),
+                false => format!("{n} (unknown)"),
+            });
+        } else if seen.contains(&n) {
+            bad.push(format!("{n} (listed twice)"));
+        } else {
+            seen.push(n);
+        }
+    }
+    if bad.is_empty() {
+        None
+    } else {
+        Some(bad)
+    }
 }
 
 /// Map "1,3" (or model ids) against the listed OpenCode models.
@@ -794,6 +948,7 @@ pub async fn run_and_doctor(opts: InitOpts) -> Result<String> {
 async fn run_and_doctor_report(opts: InitOpts) -> Result<(String, Option<crate::doctor::Report>)> {
     let path = opts.config_path.clone();
     let mut text = run(opts)?;
+    let receipt = peel_receipt(&mut text);
     match crate::config::load_config(&path) {
         Ok(cfg) => {
             let report = crate::doctor::run(&cfg, &path, false).await;
@@ -805,12 +960,26 @@ async fn run_and_doctor_report(opts: InitOpts) -> Result<(String, Option<crate::
                     report.problems()
                 ));
             }
+            text.push_str(&receipt);
             Ok((text, Some(report)))
         }
         Err(e) => {
             text.push_str(&format!("\ndoctor skipped: {e:#}\n"));
+            text.push_str(&receipt);
             Ok((text, None))
         }
+    }
+}
+
+/// `run` ends with [`success_receipt`]. Doctor output should sit above that.
+fn peel_receipt(text: &mut String) -> String {
+    let mark = "Ready. Config written";
+    if let Some(i) = text.rfind(mark) {
+        let receipt = text[i..].to_string();
+        text.truncate(i);
+        receipt
+    } else {
+        String::new()
     }
 }
 
@@ -979,6 +1148,175 @@ mod tests {
     }
 
     #[test]
+    fn yn_rejects_anything_but_yes_or_no() {
+        assert_eq!(classify_yn(""), YnAnswer::Default);
+        assert_eq!(classify_yn(" Y "), YnAnswer::Yes);
+        assert_eq!(classify_yn("yes"), YnAnswer::Yes);
+        assert_eq!(classify_yn("n"), YnAnswer::No);
+        assert_eq!(classify_yn("NO"), YnAnswer::No);
+        assert_eq!(classify_yn("yse"), YnAnswer::Invalid);
+        assert_eq!(classify_yn("yeah"), YnAnswer::Invalid);
+    }
+
+    #[test]
+    fn first_init_yes_keeps_the_workspace_and_watches_the_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let cwd = tmp.path().join("cwd");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", &cwd.display().to_string()]);
+        git(&[
+            "-C",
+            &cwd.display().to_string(),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/app-repo.git",
+        ]);
+        let cwd_git = Some((cwd.clone(), Some("example/app-repo".into())));
+        let ws = workspace.display().to_string();
+        assert!(github_slug_for_workspace(&ws, &cwd_git).is_none());
+        let picks = vec![ProviderPick {
+            name: "claude".into(),
+            kind: "claude".into(),
+            enabled: true,
+            cli: None,
+            version: None,
+            preset: None,
+            model: None,
+        }];
+        let toml = render_config(&picks, &ws, "for:atr", "", None, "claude");
+        assert!(
+            !toml.contains("example/app-repo"),
+            "cwd slug must not be the workspace repo\n{toml}"
+        );
+        let cfg_no = tmp.path().join("no.toml");
+        std::fs::write(&cfg_no, &toml).unwrap();
+        let loaded = crate::config::load_config(&cfg_no).unwrap();
+        assert!(!loaded.has_explicit_repos(), "no must not write [[repo]]");
+        assert!(loaded.github.repo.is_empty(), "{}", loaded.github.repo);
+
+        let cfg_yes = tmp.path().join("yes.toml");
+        std::fs::write(&cfg_yes, &toml).unwrap();
+        add_cwd_as_repo(&cfg_yes, &cwd, "example/app-repo", "for:atr")
+            .unwrap()
+            .expect("yes adds the cwd");
+        let loaded = crate::config::load_config(&cfg_yes).unwrap();
+        let repos = loaded.effective_repos();
+        assert!(
+            repos.iter().any(|r| r.path == workspace),
+            "workspace kept: {repos:?}"
+        );
+        assert!(
+            repos
+                .iter()
+                .any(|r| r.path == cwd && r.github == "example/app-repo"),
+            "cwd stored: {repos:?}"
+        );
+    }
+
+    #[test]
+    fn origin_slug_needs_the_workspace_to_be_its_own_git_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("sub");
+        std::fs::create_dir_all(&inner).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&outer, &["init"]);
+        git(
+            &outer,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/app-repo.git",
+            ],
+        );
+        // A directory inside the checkout is not that repo's root.
+        assert!(git_origin_slug(&inner).is_none());
+        assert_eq!(git_origin_slug(&outer).as_deref(), Some("example/app-repo"));
+        // Its own root keeps its own origin, not the cwd slug.
+        git(&inner, &["init"]);
+        git(
+            &inner,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/other-repo.git",
+            ],
+        );
+        assert_eq!(
+            git_origin_slug(&inner).as_deref(),
+            Some("example/other-repo")
+        );
+        let cwd_git = Some((outer.clone(), Some("example/app-repo".into())));
+        assert_eq!(
+            github_slug_for_workspace(&inner.display().to_string(), &cwd_git).as_deref(),
+            Some("example/other-repo")
+        );
+    }
+
+    #[test]
+    fn unknown_provider_order_is_not_dropped() {
+        let picks = vec![ProviderPick {
+            name: "claude".into(),
+            kind: "claude".into(),
+            enabled: true,
+            cli: None,
+            version: None,
+            preset: None,
+            model: None,
+        }];
+        assert!(unknown_order_names("claude", &picks).is_none());
+        assert!(unknown_order_names("", &picks).is_none());
+        assert_eq!(
+            unknown_order_names("claude, nope", &picks).as_deref(),
+            Some(&["nope (unknown)".to_string()][..])
+        );
+        let on = picks.clone();
+        let mut off = picks;
+        off[0].enabled = false;
+        assert_eq!(
+            unknown_order_names("claude", &off).as_deref(),
+            Some(&["claude (disabled)".to_string()][..])
+        );
+        assert_eq!(
+            unknown_order_names("claude, claude", &on).as_deref(),
+            Some(&["claude (listed twice)".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn prompts_use_plain_names_and_receipt_names_the_first_task() {
+        assert!(!PROMPT_WORKSPACE.contains('_'));
+        assert!(!PROMPT_DRIVER.contains("driver"));
+        assert!(PROMPT_TIMEZONE.to_ascii_lowercase().contains("timezone"));
+        let receipt = success_receipt(Path::new("/home/user/.config/atr/config.toml"));
+        assert!(receipt.contains("Ready. Config written"), "{receipt}");
+        assert!(receipt.contains("atr add \"what is 2+2?\""), "{receipt}");
+        assert_eq!(receipt.matches("Ready. Config written").count(), 1);
+    }
+
+    #[test]
     fn init_yes_skips_telegram() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1015,7 +1353,13 @@ mod tests {
             !crate::github_auth::looks_like_secret(&msg),
             "init must never print tokens: {msg}"
         );
-        assert!(msg.contains("detected CLIs"), "{msg}");
+        assert_eq!(
+            msg.matches("detected CLIs").count(),
+            1,
+            "the report is part of the summary once:\n{msg}"
+        );
+        assert!(msg.contains("Ready. Config written"), "{msg}");
+        assert!(msg.contains("atr add \"what is 2+2?\""), "{msg}");
     }
 
     #[test]

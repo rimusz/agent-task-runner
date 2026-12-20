@@ -68,7 +68,7 @@ atr is a session host. `/provider` and `/model` are atr-local pickers (never sen
 
 ### First run
 
-On a TTY, a bare `atr` with no config offers `atr init`, asks whether to install the user service, then starts the TUI (`Starting atr tui…`). `atr ask` is the one-shot / CI command after init — scripts should run `atr init --yes` first (no TTY never hangs or auto-inits). If init left no enabled provider, atr prints what it saw and how to sign in / `atr providers detect` instead of dying on the first turn.
+On a TTY, a bare `atr` with no config offers `atr init`, asks whether to install the user service, then starts the TUI (`Starting atr tui…`). `atr ask` is the one-shot / CI command after init — scripts should run `atr init --yes` first (no TTY never hangs or auto-inits). `--yes` enables every signed-in CLI, writes an MCP token, installs the user service on the default config, and skips Telegram, the issue template, and extra repo questions. A terminal run asks in plain words, asks again when a yes/no answer is not yes or no, prints the detected-CLI report once, and ends with the config path and `atr add "what is 2+2?"`. If init left no enabled provider, atr prints what it saw and how to sign in / `atr providers detect` instead of dying on the first turn.
 
 ### Hand work to atr
 
