@@ -275,14 +275,19 @@ pub fn notify_event(cfg: &TelegramConfig, event: Event, body: &str, shadow: bool
 }
 
 /// Telegram plus Slack plus `[notify.tincan]`. One call site so a task event
-/// cannot reach Telegram and skip Slack or Tincan.
+/// cannot reach Telegram and skip Slack or Tincan. Workers reporting to a hub
+/// (`[hub_report] hub_url`) leave `[notify.tincan]` pings to the hub.
 pub fn emit(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&Task>) {
     notify_event(&cfg.telegram, event, body, shadow);
     crate::slack::notify_event(cfg, event, body, shadow);
-    crate::tincan::notify(cfg, event, body, shadow, task);
+    if cfg.hub_report.hub_url.trim().is_empty() {
+        crate::tincan::notify(cfg, event, body, shadow, task);
+    }
 }
 
 /// Telegram plain-words card plus Slack alert plus `[notify.tincan]` short one-line ping.
+/// Workers reporting to a hub (`[hub_report] hub_url`) leave `[notify.tincan]`
+/// pings to the hub.
 pub fn emit_alert(
     cfg: &Config,
     event: Event,
@@ -292,7 +297,9 @@ pub fn emit_alert(
     task: Option<&Task>,
 ) {
     emit_chat_alert(cfg, event, card, shadow);
-    crate::tincan::notify(cfg, event, body, shadow, task);
+    if cfg.hub_report.hub_url.trim().is_empty() {
+        crate::tincan::notify(cfg, event, body, shadow, task);
+    }
 }
 
 /// The chat half of [`emit_alert`]: the Telegram card and the Slack alert,

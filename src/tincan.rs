@@ -58,6 +58,8 @@ pub struct TincanTask {
     pub notify_agent: String,
     /// Tincan request id for `--about`. Empty omits the flag.
     pub about: String,
+    /// Worker name when the hub sends a ping for a worker report. Empty for local tasks.
+    pub worker: String,
 }
 
 impl TincanTask {
@@ -75,6 +77,7 @@ impl TincanTask {
             result_pr_url: t.result_pr_url.clone(),
             notify_agent: String::new(),
             about: String::new(),
+            worker: String::new(),
         }
     }
 }
@@ -97,10 +100,17 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
         return;
     }
     // #424: a needs_attention task goes back to its repo's owner, once, on
-    // the same path; human-only classes keep the usual route.
-    let owner = task.and_then(|t| {
-        crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref(), &t.key)
-    });
+    // the same path; human-only classes keep the usual route. Hub-side pings
+    // for worker reports skip this because `#424` sent-back routing already
+    // runs on the hub via `send_back`.
+    let is_hub_report = task.is_some_and(|t| !t.worker.trim().is_empty());
+    let owner = if is_hub_report {
+        None
+    } else {
+        task.and_then(|t| {
+            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref(), &t.key)
+        })
+    };
     let Some(agent) = owner.or_else(|| route_agent(cfg, task)) else {
         tracing::debug!("tincan: no agent; skip");
         return;
@@ -240,6 +250,9 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
     let mut lines = vec![format!("atr {} {key}", event.as_str())];
     let mut fields: Vec<String> = vec![format!("task={key}"), format!("event={}", event.as_str())];
     if let Some(t) = task {
+        if !t.worker.trim().is_empty() {
+            fields.push(format!("worker={}", t.worker.trim()));
+        }
         if !t.status.trim().is_empty() {
             fields.push(format!("status={}", t.status.trim()));
         }
@@ -263,14 +276,16 @@ pub fn format_message(cfg: &Config, event: Event, body: &str, task: Option<&Tinc
         if !pr.is_empty() {
             fields.push(format!("pr={pr}"));
         }
-        if let Some(owner) =
-            crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref(), &t.key)
-        {
-            fields.push(format!("owner={owner}"));
-            fields.push(format!(
-                "class={}",
-                crate::notify::needs_attention_class(body)
-            ));
+        if t.worker.trim().is_empty() {
+            if let Some(owner) =
+                crate::notify::needs_attention_owner(cfg, event, body, t.repo.as_deref(), &t.key)
+            {
+                fields.push(format!("owner={owner}"));
+                fields.push(format!(
+                    "class={}",
+                    crate::notify::needs_attention_class(body)
+                ));
+            }
         }
         if let Some(wt) = t
             .worktree

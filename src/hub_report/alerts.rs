@@ -336,7 +336,8 @@ fn reply_suffix(to: &str, text: &str) -> String {
 
 /// A task's alert card the usual way, or left to the hub's chat bot when it
 /// sends this worker's cards (#447): the Telegram card and the Slack alert
-/// here or through the hub, the `[notify.tincan]` ping here either way.
+/// here or through the hub. Workers with `[hub_report] hub_url` leave
+/// `[notify.tincan]` pings to the hub.
 pub fn emit_task_alert(
     shared: &Shared,
     cfg: &Config,
@@ -346,7 +347,9 @@ pub fn emit_task_alert(
     task: &crate::db::Task,
 ) {
     if leave_alert_to_hub(shared, cfg, event, card, task) {
-        crate::tincan::notify(cfg, event, body, task.shadow, Some(task));
+        if cfg.hub_report.hub_url.trim().is_empty() {
+            crate::tincan::notify(cfg, event, body, task.shadow, Some(task));
+        }
     } else {
         crate::notify::emit_alert(cfg, event, body, card, task.shadow, Some(task));
     }

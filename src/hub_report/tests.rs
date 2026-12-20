@@ -41,6 +41,7 @@ fn row(key: &str, status: &str, last_run: i64) -> TaskReportRow {
         role: "worker".into(),
         parent: String::new(),
         last_run,
+        shadow: false,
     }
 }
 
@@ -2333,5 +2334,331 @@ fn a_doorbell_answer_drops_a_stale_upgrade_grant() {
     assert!(
         rep.step(&s, &cfg, &tgt).is_none(),
         "backs off after a doorbell"
+    );
+}
+
+fn count_lines(text: &str, needle: &str) -> usize {
+    text.lines().filter(|l| *l == needle).count()
+}
+
+fn wait_tincan_asks(log: &std::path::Path, want: usize) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let got = std::fs::read_to_string(log).unwrap_or_default();
+        if count_lines(&got, "ask") >= want
+            && count_lines(&got, "ops-bot") >= want
+            && count_lines(&got, "---") >= want
+        {
+            return got;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {want} tincan asks; got:\n{got}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn worker_with_hub_url_skips_tincan_on_finish_and_standalone_still_sends() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let w_bin = wd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    worker
+        .db
+        .upsert_task("app-1", "example/app-repo", Some(7))
+        .unwrap();
+    worker.db.set_status("app-1", "waiting").unwrap();
+    let w_task = worker.db.get_task("app-1").unwrap().unwrap();
+    let w_card =
+        crate::telegram::alert::build_task_alert(&worker, &w_cfg, Event::Finished, "done", &w_task);
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-1",
+        false,
+        Some(&w_task),
+    );
+    crate::notify::emit_alert(
+        &w_cfg,
+        Event::Finished,
+        "finished app-1",
+        &w_card,
+        false,
+        Some(&w_task),
+    );
+
+    let sd = d.path().join("standalone");
+    std::fs::create_dir_all(&sd).unwrap();
+    let s_bin = sd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &s_bin);
+    let standalone = shared_with(
+        &sd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            s_bin.display()
+        ),
+    );
+    let s_cfg = standalone.config.read().unwrap().clone();
+    standalone
+        .db
+        .upsert_task("app-2", "example/app-repo", Some(8))
+        .unwrap();
+    standalone.db.set_status("app-2", "waiting").unwrap();
+    let s_task = standalone.db.get_task("app-2").unwrap().unwrap();
+    crate::notify::emit(
+        &s_cfg,
+        Event::Finished,
+        "finished app-2",
+        false,
+        Some(&s_task),
+    );
+
+    let s_log = std::path::PathBuf::from(format!("{}.log", s_bin.display()));
+    let got = wait_tincan_asks(&s_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert_eq!(count_lines(&got, "ops-bot"), 1, "{got}");
+    assert!(got.contains("atr finished app-2"), "{got}");
+
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    assert!(
+        !w_log.exists(),
+        "worker with hub_url must not call tincan: {}",
+        std::fs::read_to_string(&w_log).unwrap_or_default()
+    );
+}
+
+#[test]
+fn hub_receive_sends_tincan_for_finish_and_fail_only() {
+    let d = tempfile::tempdir().unwrap();
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&hd).unwrap();
+    let bin = hd.join("tincan");
+    crate::test_exec::copy_exec(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    );
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            bin.display()
+        ),
+    );
+
+    // Heartbeat with no events sends nothing.
+    let hb = receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            ..Report::default()
+        },
+    );
+    assert_eq!(hb.code, 200);
+
+    // Queue, start, and shadow events send nothing.
+    let ignored = receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            events: vec![
+                TaskEvent {
+                    kind: "queue".into(),
+                    task: "app-q".into(),
+                    status: "queued".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(1),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "start".into(),
+                    task: "app-s".into(),
+                    status: "running".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(2),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-shadow".into(),
+                    status: "waiting".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(3),
+                    shadow: true,
+                    ..TaskEvent::default()
+                },
+            ],
+            ..Report::default()
+        },
+    );
+    assert_eq!(ignored.code, 200);
+
+    // One finish and three fail statuses (failed, needs_attention, cancelled).
+    let accepted = receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            events: vec![
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-10".into(),
+                    status: "waiting".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(10),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-11".into(),
+                    status: "failed".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(11),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-12".into(),
+                    status: "needs_attention".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(12),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-13".into(),
+                    status: "cancelled".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(13),
+                    ..TaskEvent::default()
+                },
+            ],
+            ..Report::default()
+        },
+    );
+    assert_eq!(accepted.code, 200);
+
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    let got = wait_tincan_asks(&log, 4);
+    assert_eq!(count_lines(&got, "ask"), 4, "{got}");
+    assert_eq!(count_lines(&got, "ops-bot"), 4, "{got}");
+    assert!(got.contains("atr finished app-10"), "{got}");
+    assert!(
+        got.contains("task=app-10 event=finished worker=m1 status=waiting repo=example/app-repo issue=https://github.com/example/app-repo/issues/10"),
+        "{got}"
+    );
+    assert!(got.contains("atr failed app-11"), "{got}");
+    assert!(got.contains("atr needs_attention app-12"), "{got}");
+    assert!(got.contains("atr cancelled app-13"), "{got}");
+    assert!(!got.contains("app-q"), "{got}");
+    assert!(!got.contains("app-s"), "{got}");
+    assert!(!got.contains("app-shadow"), "{got}");
+    assert!(!got.contains("branch="), "{got}");
+    assert!(!got.contains("sha="), "{got}");
+    assert!(!got.contains("pr="), "{got}");
+}
+
+#[test]
+fn hub_receive_sends_nothing_when_tincan_disabled_and_respects_filter() {
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    // Disabled [notify.tincan] on the hub sends nothing.
+    let off_dir = d.path().join("hub-off");
+    std::fs::create_dir_all(&off_dir).unwrap();
+    let off_bin = off_dir.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &off_bin);
+    let hub_off = shared_with(
+        &off_dir,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = false\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            off_bin.display()
+        ),
+    );
+    let r = receive(
+        &hub_off,
+        Report {
+            worker: "m1".into(),
+            events: vec![
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-20".into(),
+                    status: "waiting".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-21".into(),
+                    status: "failed".into(),
+                    ..TaskEvent::default()
+                },
+            ],
+            ..Report::default()
+        },
+    );
+    assert_eq!(r.code, 200);
+
+    // Filtered [notify.tincan] on the hub sends only matching events.
+    let flt_dir = d.path().join("hub-filter");
+    std::fs::create_dir_all(&flt_dir).unwrap();
+    let flt_bin = flt_dir.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &flt_bin);
+    let hub_flt = shared_with(
+        &flt_dir,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\nevents = [\"failed\"]\n",
+            flt_bin.display()
+        ),
+    );
+    let r = receive(
+        &hub_flt,
+        Report {
+            worker: "m1".into(),
+            events: vec![
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-30".into(),
+                    status: "waiting".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-31".into(),
+                    status: "failed".into(),
+                    ..TaskEvent::default()
+                },
+            ],
+            ..Report::default()
+        },
+    );
+    assert_eq!(r.code, 200);
+    let flt_log = std::path::PathBuf::from(format!("{}.log", flt_bin.display()));
+    let got = wait_tincan_asks(&flt_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert_eq!(count_lines(&got, "ops-bot"), 1, "{got}");
+    assert!(got.contains("atr failed app-31"), "{got}");
+    assert!(!got.contains("app-30"), "{got}");
+
+    let off_log = std::path::PathBuf::from(format!("{}.log", off_bin.display()));
+    assert!(
+        !off_log.exists(),
+        "disabled tincan must send nothing: {}",
+        std::fs::read_to_string(&off_log).unwrap_or_default()
     );
 }

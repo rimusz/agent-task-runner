@@ -519,6 +519,9 @@ pub struct TaskEvent {
     /// CLI's error first), at most [`MAX_ERROR_BYTES`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// True when the worker task is a shadow task (hub skips `[notify.tincan]` pings).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadow: bool,
 }
 
 /// Longest failure text a `fail` report carries (#513). An event carries a
@@ -699,7 +702,8 @@ fn notify_here(shared: &Shared, cfg: &Config, task: &crate::db::Task, held: &Hel
     let event = crate::notify::Event::parse_in(&held.event, "held event")
         .unwrap_or(crate::notify::Event::NeedsAttention);
     let card = crate::telegram::alert::build_task_alert(shared, cfg, event, &held.body, task);
-    crate::notify::emit_alert(cfg, event, &held.body, &card, task.shadow, Some(task));
+    crate::notify::emit_chat_alert(cfg, event, &card, task.shadow);
+    crate::tincan::notify(cfg, event, &held.body, task.shadow, Some(task));
     crate::telegram::report_back(shared, cfg, event, &card, task);
 }
 
@@ -1021,6 +1025,7 @@ pub fn diff(
                     verdict: String::new(),
                     owner: String::new(),
                     note: String::new(),
+                    shadow: row.shadow,
                     ..TaskEvent::default()
                 });
             }
@@ -1910,6 +1915,61 @@ fn bound(report: &mut Report) {
     }
 }
 
+/// Map a worker report event to the `[notify.tincan]` lifecycle event the hub
+/// should send, or `None` for `queue`, `start`, or unknown kinds.
+fn report_tincan_event(kind: &str, status: &str) -> Option<crate::notify::Event> {
+    use crate::notify::Event;
+    match kind {
+        "finish" => Some(Event::Finished),
+        "fail" => Some(match status.trim() {
+            "needs_attention" => Event::NeedsAttention,
+            "cancelled" => Event::Cancelled,
+            _ => Event::Failed,
+        }),
+        _ => None,
+    }
+}
+
+/// Send one `[notify.tincan]` ping from the hub for each `finish` or `fail`
+/// event in an accepted worker report, using the hub's own `[notify.tincan]`
+/// config and only the fields the report already carries.
+fn notify_report_tincan(
+    cfg: &Config,
+    worker: &crate::hub_config::WorkerEntry,
+    events: &[&TaskEvent],
+) {
+    if worker.local || !cfg.notify.tincan.enabled {
+        return;
+    }
+    for e in events {
+        // `#424` held needs_attention events are delivered via `send_back`
+        // and the hub's durable outbox, not the immediate ping path.
+        if !e.owner.trim().is_empty() {
+            continue;
+        }
+        if e.status == "needs_attention"
+            && events
+                .iter()
+                .any(|h| !h.owner.trim().is_empty() && h.task == e.task)
+        {
+            continue;
+        }
+        let Some(event) = report_tincan_event(&e.kind, &e.status) else {
+            continue;
+        };
+        let repo = clean(&e.repo);
+        let task = crate::tincan::TincanTask {
+            key: clean(&e.task),
+            worker: worker.name.clone(),
+            status: clean(&e.status),
+            repo: (!repo.is_empty()).then_some(repo),
+            issue: e.issue,
+            ..crate::tincan::TincanTask::default()
+        };
+        crate::tincan::notify_ctx(cfg, event, "", e.shadow, Some(&task));
+    }
+}
+
 /// [`receive`]; `keyed`: the report came with the hub's key
 /// ([`report_keyed`]), so the buttons of its chat messages are kept.
 pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply {
@@ -2069,6 +2129,9 @@ pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply 
     };
     // The hub loop hands stored cards to the bot on its next pass; the push
     // makes that pass now. Not here: a send must not hold up the answer.
+    if trusted {
+        notify_report_tincan(&cfg, worker, &events);
+    }
     let poll = !events.is_empty() || report.boot || !alerts_stored.is_empty() || pa_alerts > 0;
     // A chat reply (an assistant answer) goes out at once, on its own
     // short pass, not behind the GitHub and worker reads of a full pass.

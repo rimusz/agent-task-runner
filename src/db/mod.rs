@@ -489,6 +489,7 @@ pub struct TaskReportRow {
     pub parent: String,
     /// Id of the task's newest run row (0 = never ran).
     pub last_run: i64,
+    pub shadow: bool,
 }
 
 /// One reading of a provider quota window on a worker (`hub_quota_samples`).
