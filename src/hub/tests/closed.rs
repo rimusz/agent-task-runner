@@ -474,7 +474,7 @@ fn real_gh_tells_open_closed_and_merged_apart_in_one_call() {
     // `issue view` too, and a failing gh is an error, never "closed".
     let dir = tempfile::tempdir().unwrap();
     let gh = dir.path().join("gh");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &gh,
         r#"#!/bin/sh
 case "$1 $2 $3" in
@@ -484,15 +484,7 @@ case "$1 $2 $3" in
   *) echo "HTTP 502" >&2; exit 1 ;;
 esac
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut p = std::fs::metadata(&gh).unwrap().permissions();
-        p.set_mode(0o755);
-        std::fs::set_permissions(&gh, p).unwrap();
-    }
+    );
     let cfg = crate::config::parse_config_toml(
         "[[provider]]\nname=\"claude\"\nkind=\"claude\"\ncli=\"/bin/true\"\n",
     )

@@ -16,6 +16,7 @@
 
 use crate::config::Config;
 use crate::db::Task;
+use crate::util::GitRun;
 use serde::Deserialize;
 use std::path::Path;
 use std::process::Stdio;
@@ -212,7 +213,7 @@ fn remote_for(repo: &Path, slug: &str) -> String {
     let out = crate::util::git_capture()
         .current_dir(repo)
         .args(["remote", "-v"])
-        .output();
+        .git_output();
     if let Ok(out) = out {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let mut parts = line.split_whitespace();

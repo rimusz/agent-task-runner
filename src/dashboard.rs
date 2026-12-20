@@ -1785,6 +1785,183 @@ kind = "claude"
         assert!(PAGE.contains("Token savings"));
         assert!(PAGE.contains("id=\"period\""));
         assert!(PAGE.contains("<svg"));
+        assert!(PAGE.contains("prefers-color-scheme: dark"));
+        assert!(PAGE.contains("color-scheme: light"));
+        assert!(!PAGE.contains("id=\"statusText\">Online"));
+        assert!(PAGE.contains("Loading…"));
+    }
+
+    /// Headless Chrome over the machine page. `scheme` is `dark` or `light`
+    /// (`--blink-settings=preferredColorScheme`). `None` when Chrome is not
+    /// installed outside CI.
+    fn machine_chrome(
+        v: &serde_json::Value,
+        script: &str,
+        scheme: &str,
+    ) -> Option<serde_json::Value> {
+        let mut names: Vec<std::path::PathBuf> = std::env::var_os("CHROME")
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .collect();
+        names.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+        for n in [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+        ] {
+            names.push(n.into());
+        }
+        let chrome = names.into_iter().find(|n| {
+            std::process::Command::new(n)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+        let Some(chrome) = chrome else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI has no Chrome or Chromium (set CHROME to its path)"
+            );
+            eprintln!("no Chrome or Chromium: skipping");
+            return None;
+        };
+        let page = PAGE.replacen(
+            "const r = await fetch(\"dashboard.json?\" + query(), {cache: \"no-store\"});",
+            &format!("const r = {{ok: true, json: async () => ({v})}};"),
+            1,
+        );
+        assert_ne!(page, PAGE, "the fetch line moved; update this test");
+        let probe = format!(
+            r#"<script>
+function report(o) {{ parent.document.title = "probe " + JSON.stringify(o); }}
+{script}
+</script>
+</body>"#
+        );
+        let page = page.replacen("</body>", &probe, 1);
+        let wrapper = format!(
+            "<!DOCTYPE html><html><head><title>wait</title></head><body style=\"margin:0\">\
+             <iframe style=\"width:1100px;height:800px;border:0\" srcdoc=\"{}\"></iframe></body></html>",
+            page.replace('&', "&amp;").replace('"', "&quot;")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.html");
+        std::fs::write(&file, wrapper).unwrap();
+        let prefer = if scheme == "dark" { "0" } else { "1" };
+        let mut cmd = std::process::Command::new(chrome);
+        cmd.arg("--headless=new")
+            .arg("--no-sandbox")
+            .arg("--disable-gpu")
+            .arg(format!("--blink-settings=preferredColorScheme={prefer}"))
+            .arg(format!(
+                "--user-data-dir={}",
+                dir.path().join("profile").display()
+            ))
+            .arg("--window-size=1200,900")
+            .arg("--virtual-time-budget=8000")
+            .arg("--dump-dom")
+            .arg(format!("file://{}", file.display()));
+        let out = crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(120))
+            .unwrap_or_else(|e| panic!("Chrome is installed but did not run the page: {e:#}"));
+        let dom = String::from_utf8_lossy(&out.stdout);
+        let at = dom.find("<title>probe ").unwrap_or_else(|| {
+            panic!(
+                "Chrome ran but the probe wrote no result\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        let text = &dom[at + "<title>probe ".len()..];
+        let text = &text[..text.find("</title>").unwrap()];
+        Some(serde_json::from_str(&text.replace("&quot;", "\"").replace("&amp;", "&")).unwrap())
+    }
+
+    /// Light is the default theme: the failure banner and the savings chart
+    /// take their colours from the theme variables. The dark failure wash is
+    /// checked as a computed style (the dark rule must win over the base
+    /// rule), not by where a hex sits in the file.
+    #[test]
+    fn banner_and_chart_follow_the_theme() {
+        let base = PAGE
+            .lines()
+            .find(|l| l.starts_with(".banner.fail"))
+            .expect("base banner rule");
+        assert!(base.contains("color: var(--fail)"), "{base}");
+        assert!(!base.contains("#ffa198"), "{base}");
+        let spark = &PAGE[PAGE.find("function sparkBars").unwrap()..];
+        let spark = &spark[..spark.find("\n}\n").unwrap()];
+        for hex in ["#30363d", "#8b949e", "#4c8bf5", "#e3b341"] {
+            assert!(!spark.contains(hex), "chart hard-codes {hex}");
+        }
+        assert!(spark.contains("var(--muted)") && spark.contains("var(--border)"));
+        let probe = r#"
+setTimeout(() => {
+  const b = document.getElementById("ghauth");
+  b.className = "banner fail";
+  b.hidden = false;
+  report({
+    dark: matchMedia("(prefers-color-scheme: dark)").matches,
+    color: getComputedStyle(b).color,
+  });
+}, 200);
+"#;
+        let snap = serde_json::json!({"github_auth": {"level": "off", "configured": false}});
+        let Some(dark) = machine_chrome(&snap, probe, "dark") else {
+            return;
+        };
+        assert_eq!(dark["dark"], true, "{dark}");
+        assert_eq!(dark["color"], "rgb(255, 161, 152)", "{dark}");
+        let Some(light) = machine_chrome(&snap, probe, "light") else {
+            return;
+        };
+        assert_eq!(light["dark"], false, "{light}");
+        assert_eq!(light["color"], "rgb(207, 34, 46)", "{light}");
+    }
+
+    /// Enter and Space sort a column, and the 5 s refresh puts focus back
+    /// on that header.
+    #[test]
+    fn header_sort_follows_enter_and_space_and_keeps_focus() {
+        let snap = serde_json::json!({
+            "now": "2026-12-03 10:00",
+            "running": [
+                {"key": "b-task", "repo": "app-repo", "provider": "claude", "model": "m",
+                 "started_utc": "2026-12-03T08:00:00Z", "progress": "one"},
+                {"key": "a-task", "repo": "app-repo", "provider": "claude", "model": "m",
+                 "started_utc": "2026-12-03T09:00:00Z", "progress": "two"}
+            ]
+        });
+        let probe = r#"
+setTimeout(async () => {
+  const th = () => document.querySelector('table[data-id="running"] th[data-col="0"]');
+  const keys = () => [...document.querySelectorAll('table[data-id="running"] tbody tr')].map(r => r.cells[0].textContent);
+  th().focus();
+  th().dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
+  const afterEnter = {sort: th().getAttribute("aria-sort"), keys: keys(), focused: document.activeElement === th()};
+  th().dispatchEvent(new KeyboardEvent("keydown", {key: " ", bubbles: true}));
+  const afterSpace = {sort: th().getAttribute("aria-sort"), keys: keys(), focused: document.activeElement === th()};
+  await tick(false);
+  report({afterEnter, afterSpace, afterTick: document.activeElement === th() && th().getAttribute("aria-sort") === "descending"});
+}, 300);
+"#;
+        let Some(r) = machine_chrome(&snap, probe, "light") else {
+            return;
+        };
+        assert_eq!(r["afterEnter"]["sort"], "ascending", "{r}");
+        assert_eq!(
+            r["afterEnter"]["keys"],
+            serde_json::json!(["a-task", "b-task"]),
+            "{r}"
+        );
+        assert_eq!(r["afterEnter"]["focused"], true, "{r}");
+        assert_eq!(r["afterSpace"]["sort"], "descending", "{r}");
+        assert_eq!(
+            r["afterSpace"]["keys"],
+            serde_json::json!(["b-task", "a-task"]),
+            "{r}"
+        );
+        assert_eq!(r["afterSpace"]["focused"], true, "{r}");
+        assert_eq!(r["afterTick"], true, "{r}");
     }
 
     #[tokio::test]

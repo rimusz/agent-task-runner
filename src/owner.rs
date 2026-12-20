@@ -68,11 +68,62 @@ pub fn process_start_token(pid: i64) -> Option<String> {
     }
 }
 
+/// `Some(true)` when `pid` is gone or a zombie, `Some(false)` when it is
+/// running, `None` when that could not be read.
+pub fn process_exited(pid: i64) -> Option<bool> {
+    if !pid_alive(pid) {
+        return Some(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return (!pid_alive(pid)).then_some(true);
+        };
+        let state = text.rsplit_once(')')?.1.split_whitespace().next()?;
+        Some(state.starts_with('Z') || state.starts_with('X'))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return (!pid_alive(pid)).then_some(true);
+        }
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let stat = stat.trim();
+        if stat.is_empty() {
+            return None;
+        }
+        Some(stat.starts_with('Z'))
+    }
+}
+
 /// Field 22 of `/proc/<pid>/stat` (starttime). `comm` may contain spaces and
 /// parentheses, so we take the 20th whitespace field after the last `)`.
+/// Returns `None` for a zombie (`Z`) or dead (`X`) process: it has already
+/// exited and is only waiting to be reaped by its parent.
 pub fn parse_linux_starttime(stat: &str) -> Option<i64> {
     let rest = stat.rsplit_once(')')?.1;
-    rest.split_whitespace().nth(19)?.parse().ok()
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    if state.starts_with('Z') || state.starts_with('X') {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+
+/// Parse `ps -o stat=,lstart=` (`S+   Thu Oct 29 10:17:41 2026`). Returns
+/// `None` for a zombie (`Z...`) process, which has already exited.
+pub fn parse_ps_stat_lstart(line: &str) -> Option<String> {
+    let line = line.trim();
+    let (stat, rest) = line.split_once(char::is_whitespace)?;
+    if stat.starts_with('Z') {
+        return None;
+    }
+    epoch_from_lstart(rest.trim())
 }
 
 /// Turn BSD/`macOS` `ps -o lstart=` (`Thu Oct 29 10:17:41 2026`, possibly
@@ -104,7 +155,8 @@ pub fn epoch_from_lstart(lstart: &str) -> Option<String> {
 #[cfg(not(target_os = "linux"))]
 fn ps_lstart_token(pid: i64) -> Option<String> {
     let out = std::process::Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
         .env("LC_ALL", "C")
         .env("LANG", "C")
         .output()
@@ -113,7 +165,7 @@ fn ps_lstart_token(pid: i64) -> Option<String> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout);
-    epoch_from_lstart(s.trim())
+    parse_ps_stat_lstart(&s)
 }
 
 #[cfg(test)]
@@ -144,6 +196,10 @@ mod tests {
         // pid (comm) + 20 fields after ')'; starttime is the 20th (index 19).
         let stat = "1 (some name) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 0";
         assert_eq!(parse_linux_starttime(stat), Some(12345));
+        let zombie = "1 (some name) Z 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 0";
+        assert_eq!(parse_linux_starttime(zombie), None);
+        let dead = "1 (some name) X 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 0";
+        assert_eq!(parse_linux_starttime(dead), None);
         assert_eq!(parse_linux_starttime("broken"), None);
     }
 
@@ -157,5 +213,38 @@ mod tests {
         assert!(!a.chars().any(char::is_whitespace), "{a}");
         assert!(a.chars().all(|c| c == '-' || c.is_ascii_digit()), "{a}");
         assert!(epoch_from_lstart("not a date").is_none());
+        assert_eq!(
+            parse_ps_stat_lstart("S+   Thu Oct 29 10:17:41 2026   ").as_deref(),
+            Some(a.as_str())
+        );
+        assert_eq!(
+            parse_ps_stat_lstart("Z+   Thu Oct 29 10:17:41 2026   "),
+            None
+        );
+        assert_eq!(parse_ps_stat_lstart("Z Thu Oct 29 10:17:41 2026"), None);
+    }
+
+    #[test]
+    fn zombie_process_has_no_start_token_and_is_not_alive() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = i64::from(child.id());
+        let token = process_start_token(pid).expect("live child has start token");
+        assert!(owner_alive(pid, &token));
+        child.kill().unwrap();
+        // Wait for the killed child to enter zombie state without reaping it.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while process_start_token(pid).is_some() {
+            assert!(
+                std::time::Instant::now() < end,
+                "killed child never became zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(pid_alive(pid), "expected uncollected zombie");
+        assert!(!owner_alive(pid, &token));
+        let _ = child.wait();
     }
 }

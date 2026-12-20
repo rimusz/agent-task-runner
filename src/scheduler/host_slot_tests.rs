@@ -118,7 +118,7 @@ impl Log {
             .with_ansi(false)
             .compact()
             .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+        let guard = crate::test_trace::set_default(subscriber);
         (log, guard)
     }
 

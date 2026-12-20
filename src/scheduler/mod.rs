@@ -48,6 +48,8 @@ pub use pick::{
     listed_provider_now, pick_provider, provider_has, provider_skip_reason, slot_wait_reason,
     strict_wait_reason,
 };
+#[cfg(test)]
+pub(crate) use reconcile::backfill_inflight_pid_tokens;
 pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{
     reap_orphans_at_start, reclaim_dead_open_run, reconcile, reconcile_loop,
@@ -63,7 +65,7 @@ use pick::{apply_task_agent, log_skips, pick_detail, pick_with_slots, waiting_fo
 use review::{maybe_review, ReviewAfter};
 
 #[cfg(test)]
-use dispatch::{order_runnable, repo_inflight_count};
+use dispatch::{order_runnable, repo_inflight_count, DispatchPauses};
 #[cfg(test)]
 use execute::{
     ensure_session, interrupted_session_resumable, is_cap_same_session_retry, low_cache_hit,
@@ -559,13 +561,51 @@ pub(super) fn finish_waiting(
             // stays the previous one until `finalize` replaces it.
             store_final_text(shared, key)?;
         }
-        shared
-            .db
-            .set_status(key, if more { "queued" } else { "waiting" })?;
         if more {
+            shared.db.set_status(key, "queued")?;
             shared.kick.notify_waiters();
-        } else if let Err(e) = crate::output::finalize(shared, key) {
-            tracing::warn!(task = %key, "output delivery: {e:#}");
+        } else {
+            let is_patch = shared.db.get_task(key)?.is_some_and(|t| {
+                crate::task::OutputKind::parse(&t.output_kind).ok()
+                    == Some(crate::task::OutputKind::Patch)
+            });
+            if is_patch {
+                if let Err(e) = crate::output::finalize(shared, key) {
+                    tracing::warn!(task = %key, "output delivery: {e:#}");
+                    let task = shared.db.get_task(key)?.unwrap_or_default();
+                    let text = crate::output::last_text(shared, key);
+                    let report = if text.trim().is_empty() {
+                        format!("Delivery failed: {e:#}")
+                    } else {
+                        format!("Delivery failed: {e:#}\n\n{text}")
+                    };
+                    shared
+                        .db
+                        .set_task_result(key, &report, &task.result_diff, None)?;
+                    shared.db.set_status(key, "needs_attention")?;
+                    notify_run_key(
+                        shared,
+                        cfg,
+                        notify::Event::NeedsAttention,
+                        &format!("needs_attention {key} (delivery failed: {e:#})"),
+                        key,
+                        shadow,
+                    );
+                    return Ok(());
+                }
+                let more = !shared.db.pending_messages(key)?.is_empty();
+                shared
+                    .db
+                    .set_status(key, if more { "queued" } else { "waiting" })?;
+                if more {
+                    shared.kick.notify_waiters();
+                }
+            } else {
+                shared.db.set_status(key, "waiting")?;
+                if let Err(e) = crate::output::finalize(shared, key) {
+                    tracing::warn!(task = %key, "output delivery: {e:#}");
+                }
+            }
         }
     }
     // After finalize so `pr=` is set when atr opened a pull request.

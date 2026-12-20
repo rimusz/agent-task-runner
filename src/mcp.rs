@@ -557,7 +557,7 @@ async fn call_tool(shared: &Shared, params: &Value) -> Result<Value, (i64, Strin
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     let out = match name {
-        "add_task" => add_task(shared, &args),
+        "add_task" => crate::util::blocking_here(|| add_task(shared, &args)),
         "wait_task" => wait_task(shared, &args).await,
         "get_result" => get_result(shared, &args).await,
         "list_tasks" => list_tasks(shared, &args),

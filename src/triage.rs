@@ -8,6 +8,7 @@
 //! sanitized comment through `gh` with argv/stdin (never a shell string).
 
 use crate::config::Config;
+use crate::util::GitRun;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -785,7 +786,7 @@ pub fn build_prompt(
     let log = crate::util::git_capture()
         .args(["log", "--oneline", "-n", "40", &base])
         .current_dir(&entry.path)
-        .output()
+        .git_output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -925,19 +926,13 @@ mod tests {
 
     #[test]
     fn post_comment_uses_stdin_not_argv() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let gh = dir.path().join("gh");
-        std::fs::write(
-            &gh,
-            format!(
+        crate::test_exec::write_exec(&gh, format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{l}.argv'\ncat > '{l}.stdin'\necho https://github.com/o/r/issues/1#c\n",
                 l = log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ));
         let url = post_comment(&gh, Some("o/r"), 1, "issue", "hi `limit` $(id)\u{1b}[0m").unwrap();
         assert_eq!(url, "https://github.com/o/r/issues/1#c");
         let argv = std::fs::read_to_string(format!("{}.argv", log.display())).unwrap();

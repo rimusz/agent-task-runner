@@ -8,6 +8,8 @@
 //! every path the hub touches is inside the test's temp dir.
 
 mod serve_child;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -92,11 +94,7 @@ fn fake_claude(dir: &Path) {
     std::fs::create_dir_all(&fake).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-agent.sh");
     let dest = bin.join("claude");
-    std::fs::copy(&script, &dest).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(&script, &dest);
     std::fs::write(fake.join("claude.behavior"), "assistant").unwrap();
     std::fs::write(fake.join("assistant.txt"), ANSWER).unwrap();
 }

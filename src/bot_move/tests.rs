@@ -614,3 +614,150 @@ fn doctor_warns_a_hub_bot_without_the_workers_key() {
     set_hub_key(&pair, &k);
     assert!(key_line(&pair).is_none());
 }
+
+/// #594: when the destination changes during the wait, `move_bot` refuses to
+/// overwrite it and puts an unchanged source back; when the source also
+/// changed during the wait, undo leaves the source alone and tells the
+/// operator both files need a look.
+#[test]
+fn move_bot_undo_leaves_source_alone_when_source_changed_during_the_wait() {
+    // Case 1: both source and destination change during the wait.
+    let (_h, pair) = host(TG_ON, TG_OFF);
+    let lock = tg_lock(&pair);
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_path = pair.worker_cfg.clone();
+    let hub_path = pair.hub_cfg.clone();
+    let worker = stand_in(
+        pair.worker_cfg.clone(),
+        lock.clone(),
+        stop.clone(),
+        move || {
+            let mut w = fs::read_to_string(&worker_path).unwrap();
+            w.push_str("\n# concurrent worker edit during wait\n");
+            fs::write(&worker_path, w).unwrap();
+            let mut h = fs::read_to_string(&hub_path).unwrap();
+            h.push_str("\n# concurrent hub edit during wait\n");
+            fs::write(&hub_path, h).unwrap();
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held(&lock) != Some(true) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let err = run(
+        &pair,
+        Kind::Hub,
+        MoveOpts {
+            dry_run: false,
+            wait: Duration::from_secs(10),
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    stop.store(true, Ordering::SeqCst);
+    assert!(worker.join().unwrap());
+
+    assert!(
+        err.contains("also changed during the wait") && err.contains("left alone"),
+        "{err}"
+    );
+    assert!(
+        err.contains("check both"),
+        "must tell operator both files need a look: {err}"
+    );
+    let w_after = fs::read_to_string(&pair.worker_cfg).unwrap();
+    let h_after = fs::read_to_string(&pair.hub_cfg).unwrap();
+    assert!(
+        w_after.contains("# concurrent worker edit during wait"),
+        "undo must not overwrite worker edit: {w_after}"
+    );
+    assert!(
+        h_after.contains("# concurrent hub edit during wait"),
+        "move must not overwrite hub edit: {h_after}"
+    );
+    assert!(
+        backups(&pair).iter().all(|d| !d.join(PENDING).exists()),
+        "stale pending marker must be removed"
+    );
+
+    // Case 2: only destination changes during the wait; source is unchanged
+    // since this move wrote it, so undo restores the source from backup.
+    let (_h, pair) = host(TG_ON, TG_OFF);
+    let lock = tg_lock(&pair);
+    let stop = Arc::new(AtomicBool::new(false));
+    let hub_path = pair.hub_cfg.clone();
+    let worker = stand_in(
+        pair.worker_cfg.clone(),
+        lock.clone(),
+        stop.clone(),
+        move || {
+            let mut h = fs::read_to_string(&hub_path).unwrap();
+            h.push_str("\n# concurrent hub edit only\n");
+            fs::write(&hub_path, h).unwrap();
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held(&lock) != Some(true) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let err = run(
+        &pair,
+        Kind::Hub,
+        MoveOpts {
+            dry_run: false,
+            wait: Duration::from_secs(10),
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    stop.store(true, Ordering::SeqCst);
+    assert!(worker.join().unwrap());
+
+    assert!(err.contains("was put back from"), "{err}");
+    assert!(
+        cfg(&pair.worker_cfg).telegram.enabled,
+        "unchanged source must be restored"
+    );
+    assert!(
+        fs::read_to_string(&pair.hub_cfg)
+            .unwrap()
+            .contains("# concurrent hub edit only"),
+        "destination edit must survive"
+    );
+    assert!(backups(&pair).iter().all(|d| !d.join(PENDING).exists()));
+}
+
+/// #594: `move_bot` holds both config locks across the initial compare, backup,
+/// and source write so a locked concurrent edit cannot slip in between and leave
+/// a stray backup behind.
+#[test]
+fn move_bot_holds_config_locks_across_compare_and_source_write() {
+    let (_h, pair) = host(TG_ON, TG_OFF);
+    let worker_lock = pair.worker_cfg.with_file_name(".config.toml.lock");
+    let hub_lock = pair.hub_cfg.with_file_name(".hub.toml.lock");
+    let mut saw_backup = false;
+    move_bot(&pair, Kind::Hub, fast(), &mut |line| {
+        if line.contains("saved both files") {
+            saw_backup = true;
+            for lock_path in [&worker_lock, &hub_lock] {
+                let f = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(lock_path)
+                    .unwrap();
+                assert!(
+                    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                    "expected {} to be held between compare and source write",
+                    lock_path.display()
+                );
+            }
+        }
+    })
+    .unwrap();
+    assert!(saw_backup, "expected backup progress line");
+}

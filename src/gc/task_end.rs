@@ -13,6 +13,7 @@ use super::{under_root, GcReport};
 use crate::app::Shared;
 use crate::config::{Config, TaskEndGc};
 use crate::db::{Db, Task};
+use crate::util::GitRun;
 use crate::worktree;
 use jiff::{SignedDuration, Timestamp};
 use std::path::{Path, PathBuf};
@@ -230,7 +231,7 @@ fn save_then_remove(dest: &Path, key: &str) -> anyhow::Result<String> {
     let contains = crate::util::git_command()
         .args(["merge-base", "--is-ancestor", &head, &tip])
         .current_dir(&common)
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success());
     if !contains {
         anyhow::bail!("{saved} does not contain HEAD of {}", dest.display());
@@ -275,6 +276,15 @@ pub fn on_task_end(shared: &Shared, key: &str) -> Outcome {
     }
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let outcome = settle(&cfg, &shared.db, key, false);
+    log_outcome(key, &outcome, false);
+    outcome
+}
+
+/// [`on_task_end`] for `key` with the config and db given, for a caller that
+/// has no `Shared` (a task about to take the branch another finished task's
+/// tree is still on). Does nothing unless every rule in [`plan`] holds.
+pub fn settle_ended(cfg: &Config, db: &Db, key: &str) -> Outcome {
+    let outcome = settle(cfg, db, key, false);
     log_outcome(key, &outcome, false);
     outcome
 }

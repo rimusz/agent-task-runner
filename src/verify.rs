@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::db::{now_rfc3339, Db, Task, VerifyCheck};
+use crate::util::GitRun;
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -164,7 +165,7 @@ impl PreRunTestSnapshot {
             if let Ok(out) = crate::util::git_capture()
                 .current_dir(worktree)
                 .args(["diff", "--name-status", "--no-renames", "HEAD", "--"])
-                .output()
+                .git_output()
             {
                 if out.status.success() {
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -183,7 +184,7 @@ impl PreRunTestSnapshot {
         if let Ok(out) = crate::util::git_capture()
             .current_dir(worktree)
             .args(["ls-files", "--others", "--exclude-standard"])
-            .output()
+            .git_output()
         {
             if out.status.success() {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -231,7 +232,7 @@ fn git_blob_at(worktree: &Path, rev: &str, rel: &str) -> Option<Vec<u8>> {
     let out = crate::util::git_capture()
         .current_dir(worktree)
         .args(["cat-file", "blob", &spec])
-        .output()
+        .git_output()
         .ok()?;
     out.status.success().then_some(out.stdout)
 }
@@ -287,21 +288,27 @@ pub async fn run_with_pre_run(
     // A lane on a pull request with no sha in its key uses the head recorded
     // when its tree was reset.
     let base_branch = crate::output::base_branch(cfg, task);
-    let base = crate::worktree::baseline_rev(worktree, &task.key, &base_branch);
+    let base = crate::util::blocking_here(|| {
+        crate::worktree::baseline_rev(worktree, &task.key, &base_branch)
+    });
     let raw_changed = if skip {
         Vec::new()
     } else {
         // Test files the base branch itself changed (a fast-forward or merge
         // of the base during the run) are not the agent's edits (#235).
-        let changed = changed_protected_tests(worktree, &base, globs);
-        let upstream = base_branch_moves(worktree, &base, &base_branch, &changed);
-        changed
-            .into_iter()
-            .filter(|f| !upstream.contains(f))
-            .collect()
+        crate::util::blocking_here(|| -> Result<Vec<String>> {
+            let changed = changed_protected_tests(worktree, &base, globs)?;
+            let upstream = base_branch_moves(worktree, &base, &base_branch, &changed);
+            Ok(changed
+                .into_iter()
+                .filter(|f| !upstream.contains(f))
+                .collect())
+        })?
     };
     let (changed, restore_overrides) = match pre_run {
-        Some(snap) if !raw_changed.is_empty() => snap.filter_edited_in_run(worktree, raw_changed),
+        Some(snap) if !raw_changed.is_empty() => {
+            crate::util::blocking_here(|| snap.filter_edited_in_run(worktree, raw_changed))
+        }
         _ => (raw_changed, HashMap::new()),
     };
     let scrub = scrubbed_env(
@@ -321,7 +328,9 @@ pub async fn run_with_pre_run(
         .await;
         (p, c, Vec::new(), None)
     } else {
-        let guard = TestRestore::apply_with(worktree, &base, &changed, &restore_overrides);
+        let guard = crate::util::blocking_here(|| {
+            TestRestore::apply_with(worktree, &base, &changed, &restore_overrides)
+        });
         let (base_ok, base_checks) = run_cmds(
             &cmds,
             worktree,
@@ -331,7 +340,7 @@ pub async fn run_with_pre_run(
             &child,
         )
         .await;
-        drop(guard);
+        crate::util::blocking_here(|| drop(guard));
         if base_ok {
             (true, base_checks, Vec::new(), None)
         } else {
@@ -345,7 +354,8 @@ pub async fn run_with_pre_run(
             )
             .await;
             if agent_ok {
-                let stats = diff_numstat_for(worktree, &base, &changed);
+                let stats =
+                    crate::util::blocking_here(|| diff_numstat_for(worktree, &base, &changed));
                 c.insert(
                     0,
                     VerifyCheck {
@@ -533,14 +543,28 @@ fn wildcard(pat: &[u8], text: &[u8]) -> bool {
     }
 }
 
-pub fn changed_protected_tests(worktree: &Path, base: &str, globs: &[String]) -> Vec<String> {
+/// Protected test files changed against `base`. An error when git did not
+/// answer (timeout, spawn failure or a non-zero exit): that is never read as "no test was touched" (#556).
+pub fn changed_protected_tests(
+    worktree: &Path,
+    base: &str,
+    globs: &[String],
+) -> Result<Vec<String>> {
     let out = match crate::util::git_capture()
         .current_dir(worktree)
         .args(["diff", "--name-status", "--no-renames", base, "--"])
-        .output()
+        .git_output()
     {
         Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
+        Ok(o) => {
+            anyhow::bail!(
+                "git diff (changed test files) failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context("git diff (changed test files)"));
+        }
     };
     let mut files = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -558,7 +582,7 @@ pub fn changed_protected_tests(worktree: &Path, base: &str, globs: &[String]) ->
     }
     files.sort();
     files.dedup();
-    files
+    Ok(files)
 }
 
 /// Tips of the base branch: the local branch and every remote's copy of it.
@@ -571,7 +595,7 @@ fn base_branch_tips(worktree: &Path, base_branch: &str) -> Vec<String> {
     if let Ok(out) = crate::util::git_capture()
         .current_dir(worktree)
         .args(["for-each-ref", "--format=%(objectname)", &pattern])
-        .output()
+        .git_output()
     {
         if out.status.success() {
             for sha in String::from_utf8_lossy(&out.stdout).lines() {
@@ -589,7 +613,7 @@ fn merge_base(worktree: &Path, a: &str, b: &str) -> Option<String> {
     let out = crate::util::git_capture()
         .current_dir(worktree)
         .args(["merge-base", a, b])
-        .output()
+        .git_output()
         .ok()?;
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !sha.is_empty()).then_some(sha)
@@ -605,7 +629,7 @@ fn diff_names(worktree: &Path, revs: &[&str], files: &[String]) -> Option<HashSe
     for f in files {
         cmd.arg(f);
     }
-    let out = cmd.output().ok()?;
+    let out = cmd.git_output().ok()?;
     out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -690,7 +714,7 @@ pub fn diff_numstat_for(worktree: &Path, base: &str, files: &[String]) -> Vec<(S
     for f in files {
         cmd.arg(f);
     }
-    if let Ok(o) = cmd.output() {
+    if let Ok(o) = cmd.git_output() {
         if o.status.success() {
             for line in String::from_utf8_lossy(&o.stdout).lines() {
                 let mut parts = line.splitn(3, '\t');
@@ -764,7 +788,7 @@ fn scratch_index_path(worktree: &Path) -> Option<std::path::PathBuf> {
     let out = crate::util::git_capture()
         .current_dir(worktree)
         .args(["rev-parse", "--git-path", "atr-protect-index"])
-        .output()
+        .git_output()
         .ok()?;
     let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || rel.is_empty() {
@@ -814,7 +838,7 @@ impl TestRestore {
                 if let Some(idx) = scratch_index.as_ref() {
                     cmd.env("GIT_INDEX_FILE", idx);
                 }
-                let _ = cmd.status();
+                let _ = cmd.git_status();
             }
         }
         if let Some(idx) = scratch_index.as_ref() {
@@ -1244,11 +1268,7 @@ cli = "/bin/true"
         let repo = dir.path().join("atr-scratch");
         std::fs::create_dir_all(&repo).unwrap();
         let script = repo.join("verify.sh");
-        std::fs::write(&script, "#!/bin/sh\necho checks-ran\nexit 1\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_exec::write_exec(&script, "#!/bin/sh\necho checks-ran\nexit 1\n");
         let cfg = scratch_cfg(dir.path(), &repo);
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let mut task = ws_task("git");
@@ -1487,7 +1507,7 @@ cli = "/bin/true"
         .unwrap();
         std::fs::write(dir.path().join("tests/new.spec.ts"), "new\n").unwrap();
         let globs = crate::config::default_test_globs();
-        let changed = changed_protected_tests(dir.path(), "main", &globs);
+        let changed = changed_protected_tests(dir.path(), "main", &globs).unwrap();
         assert_eq!(changed, vec!["tests/check.sh".to_string()], "{changed:?}");
         {
             let guard = TestRestore::apply(dir.path(), "main", &changed);
@@ -1585,6 +1605,34 @@ cli = "/bin/true"
     }
 
     #[test]
+    fn a_timed_out_diff_is_an_error_not_no_test_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        let globs = crate::config::default_test_globs();
+        // The index monitor hook hangs `git diff` (and `git status`).
+        assert!(std::process::Command::new("git")
+            .args(["config", "core.fsmonitor", "sleep 20 #"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let err = crate::util::with_git_timeout(std::time::Duration::from_millis(400), || {
+            changed_protected_tests(&repo, "main", &globs)
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    }
+
+    #[test]
+    fn a_failing_diff_is_an_error_not_no_test_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_with_diverging_tests(dir.path());
+        let globs = crate::config::default_test_globs();
+        let err = changed_protected_tests(&repo, "no-such-base-ref", &globs).unwrap_err();
+        assert!(format!("{err:#}").contains("git diff"), "{err:#}");
+    }
+
+    #[test]
     fn protect_tests_uses_per_repo_base_not_global_main() {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo_with_diverging_tests(dir.path());
@@ -1599,15 +1647,17 @@ cli = "/bin/true"
             std::fs::read_to_string(repo.join("tests/check.sh")).unwrap(),
             "DEVELOP\n"
         );
-        let vs_main = changed_protected_tests(&repo, "main", &globs);
+        let vs_main = changed_protected_tests(&repo, "main", &globs).unwrap();
         assert_eq!(vs_main, vec!["tests/check.sh".to_string()], "{vs_main:?}");
         assert!(
-            changed_protected_tests(&repo, &base, &globs).is_empty(),
+            changed_protected_tests(&repo, &base, &globs)
+                .unwrap()
+                .is_empty(),
             "worktree matches develop; per-repo base must not flag tests"
         );
 
         std::fs::write(repo.join("tests/check.sh"), "AGENT\n").unwrap();
-        let changed = changed_protected_tests(&repo, &base, &globs);
+        let changed = changed_protected_tests(&repo, &base, &globs).unwrap();
         assert_eq!(changed, vec!["tests/check.sh".to_string()], "{changed:?}");
         {
             let guard = TestRestore::apply(&repo, &base, &changed);
@@ -1778,7 +1828,7 @@ cli = "/bin/true"
         let cfg = protect_cfg(dir.path(), &repo, &[both]);
         let globs = crate::config::default_test_globs();
         assert_eq!(
-            changed_protected_tests(&repo, "develop", &globs),
+            changed_protected_tests(&repo, "develop", &globs).unwrap(),
             vec!["tests/check.sh".to_string(), "tests/gone.sh".to_string()],
             "both files differ from the stale local develop"
         );
