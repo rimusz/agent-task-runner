@@ -281,7 +281,7 @@ pub fn notify_event(cfg: &TelegramConfig, event: Event, body: &str, shadow: bool
 pub fn emit(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&Task>) {
     notify_event(&cfg.telegram, event, body, shadow);
     crate::slack::notify_event(cfg, event, body, shadow);
-    if !crate::hub_report::hub_handles_tincan(cfg, event, task) {
+    if !crate::hub_report::defer_tincan_to_hub(cfg, event, task) {
         crate::tincan::notify(cfg, event, body, shadow, task);
     }
 }
@@ -298,7 +298,7 @@ pub fn emit_alert(
     task: Option<&Task>,
 ) {
     emit_chat_alert(cfg, event, card, shadow);
-    if !crate::hub_report::hub_handles_tincan(cfg, event, task) {
+    if !crate::hub_report::defer_tincan_to_hub(cfg, event, task) {
         crate::tincan::notify(cfg, event, body, shadow, task);
     }
 }

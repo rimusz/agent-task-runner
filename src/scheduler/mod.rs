@@ -124,7 +124,7 @@ pub(crate) fn notify_run(
     // #402 watch: while the assistant supervises, it speaks for this event
     // (one message per incident) instead of atr's own chat alert.
     if crate::telegram::watch::on_event(shared, cfg, event, body, &snap).handled() {
-        if !crate::hub_report::hub_handles_tincan(cfg, event, Some(&snap)) {
+        if !crate::hub_report::defer_tincan_to_hub(cfg, event, Some(&snap)) {
             crate::tincan::notify(cfg, event, body, snap.shadow, Some(&snap));
         }
         // The chat or thread that started the task still gets its line.

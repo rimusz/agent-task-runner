@@ -350,7 +350,7 @@ pub fn emit_task_alert(
     task: &crate::db::Task,
 ) {
     if leave_alert_to_hub(shared, cfg, event, card, task) {
-        if !hub_handles_tincan(cfg, event, Some(task)) {
+        if !defer_tincan_to_hub(cfg, event, Some(task)) {
             crate::tincan::notify(cfg, event, body, task.shadow, Some(task));
         }
     } else {

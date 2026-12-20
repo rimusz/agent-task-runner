@@ -522,11 +522,14 @@ pub struct TaskEvent {
     /// True when the worker task is a shadow task (hub skips `[notify.tincan]` pings).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shadow: bool,
-    /// True when the worker already sent its own local `[notify.tincan]` ping
-    /// for this transition (e.g., wall-clock cap park sent `cap_reached`, or
-    /// compare win sent `compare`), so the hub skips a duplicate ping.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tincan_local: bool,
+    /// Lifecycle `[notify.tincan]` event name (`finished`, `failed`,
+    /// `needs_attention`, `cancelled`) that the worker suppressed at `emit` /
+    /// `notify_run` for this transition. Empty means the worker did not suppress
+    /// a ping (e.g. an older worker, an interrupt/empty-inbox return to
+    /// `waiting`, or a local ping such as `cap_reached`/`compare`), so the hub
+    /// sends nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tincan_event: String,
 }
 
 /// Longest failure text a `fail` report carries (#513). An event carries a
@@ -1055,17 +1058,53 @@ pub fn kind_for(status: &str, last_outcome: Option<&str>) -> Option<&'static str
     }
 }
 
+/// Pending worker-suppressed `[notify.tincan]` events keyed by
+/// `(state_db_path, task_key)` so [`annotate_report_events`] attaches the exact
+/// event name onto the matching `finish`/`fail` report event.
+static SUPPRESSED_TINCAN: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(std::path::PathBuf, String), String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// If the hub should send the `[notify.tincan]` ping for `(event, task)`,
+/// record `event` for the worker's next report and return `true` so the caller
+/// skips the local worker ping.
+pub fn defer_tincan_to_hub(
+    cfg: &Config,
+    event: crate::notify::Event,
+    task: Option<&crate::db::Task>,
+) -> bool {
+    if !hub_handles_tincan(cfg, event, task) {
+        return false;
+    }
+    if let Some(t) = task {
+        if let Ok(mut map) = SUPPRESSED_TINCAN.lock() {
+            map.insert(
+                (cfg.state_db.clone(), t.key.clone()),
+                event.as_str().to_string(),
+            );
+        }
+    }
+    true
+}
+
+fn take_suppressed_tincan(state_db: &std::path::Path, task_key: &str) -> Option<String> {
+    SUPPRESSED_TINCAN
+        .lock()
+        .ok()?
+        .remove(&(state_db.to_path_buf(), task_key.to_string()))
+}
+
 fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut [TaskEvent]) {
+    for e in events.iter_mut() {
+        if matches!(e.kind.as_str(), "finish" | "fail") {
+            if let Some(ev) = take_suppressed_tincan(&cfg.state_db, &e.task) {
+                e.tincan_event = ev;
+            }
+        }
+    }
     for e in events.iter_mut().filter(|e| e.kind == "finish") {
         if let Ok(Some(t)) = shared.db.get_task(&e.task) {
             e.verdict = finish_verdict(cfg, &t);
-            // A compare win promotes the parent to `worker` + `waiting` with
-            // no run of its own and already emitted a local `Event::Compare`.
-            if !t.compare_decision.is_empty()
-                && shared.db.last_run_outcome(&e.task).ok().flatten().is_none()
-            {
-                e.tincan_local = true;
-            }
         }
     }
     // #513: what a failed task said, so the hub's watch can tell a flake
@@ -1078,18 +1117,6 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut [TaskEvent
             let (text, outcome) = crate::telegram::watch::failure_text(shared, &t);
             e.error = error_tail(&text);
             e.outcome = clip(outcome.as_deref().unwrap_or(""));
-        }
-    }
-    // A wall-clock cap park sets `needs_attention` with `cap_exhausted`
-    // result text and already emitted a local `Event::CapReached` ping.
-    for e in events
-        .iter_mut()
-        .filter(|e| e.kind == "fail" && e.status == "needs_attention")
-    {
-        if let Ok(Some(t)) = shared.db.get_task(&e.task) {
-            if crate::notify::needs_attention_class(&t.result_text) == "cap_exhausted" {
-                e.tincan_local = true;
-            }
         }
     }
 }
@@ -2008,30 +2035,28 @@ fn bound(report: &mut Report) {
     }
 }
 
-/// Map a worker report event to the `[notify.tincan]` lifecycle event the hub
-/// should send, or `None` for `queue`, `start`, or unknown kinds.
-fn report_tincan_event(kind: &str, status: &str, outcome: &str) -> Option<crate::notify::Event> {
+/// Parse the worker-suppressed `[notify.tincan]` lifecycle event carried on a
+/// `finish` or `fail` report event, or `None` when the worker did not suppress
+/// a ping for that transition.
+fn report_tincan_event(kind: &str, tincan_event: &str) -> Option<crate::notify::Event> {
     use crate::notify::Event;
-    match kind {
-        "finish" => Some(Event::Finished),
-        "fail" => Some(
-            if status.trim() == "cancelled" || outcome.trim() == "cancelled" {
-                Event::Cancelled
-            } else if status.trim() == "needs_attention" {
-                Event::NeedsAttention
-            } else {
-                Event::Failed
-            },
-        ),
+    if !matches!(kind, "finish" | "fail") {
+        return None;
+    }
+    match tincan_event.trim() {
+        "finished" => Some(Event::Finished),
+        "failed" => Some(Event::Failed),
+        "needs_attention" => Some(Event::NeedsAttention),
+        "cancelled" => Some(Event::Cancelled),
         _ => None,
     }
 }
 
 /// Send one `[notify.tincan]` ping from the hub for each `finish` or `fail`
-/// event in an accepted worker report, using the hub's own `[notify.tincan]`
-/// config and only the fields the report already carries. Persists a dedupe
-/// marker in `meta` before calling `tincan::notify_ctx` so a retried report
-/// does not ask twice.
+/// event in an accepted worker report whose worker suppressed its local ping
+/// (`tincan_event` set), using the hub's own `[notify.tincan]` config and only
+/// the fields the report already carries. Persists a dedupe marker in `meta`
+/// before calling `tincan::notify_ctx` so a retried report does not ask twice.
 fn notify_report_tincan(
     cfg: &Config,
     db: &crate::db::Db,
@@ -2054,10 +2079,10 @@ fn notify_report_tincan(
         {
             continue;
         }
-        if e.shadow || e.tincan_local {
+        if e.shadow {
             continue;
         }
-        let Some(event) = report_tincan_event(&e.kind, &e.status, &e.outcome) else {
+        let Some(event) = report_tincan_event(&e.kind, &e.tincan_event) else {
             continue;
         };
         if !crate::notify::tincan_allows(&cfg.notify.tincan, event) {

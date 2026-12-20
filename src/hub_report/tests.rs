@@ -2501,6 +2501,15 @@ fn hub_receive_sends_tincan_for_finish_and_fail_only() {
                     repo: "example/app-repo".into(),
                     issue: Some(3),
                     shadow: true,
+                    tincan_event: "finished".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-unsuppressed".into(),
+                    status: "waiting".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(4),
                     ..TaskEvent::default()
                 },
             ],
@@ -2521,6 +2530,7 @@ fn hub_receive_sends_tincan_for_finish_and_fail_only() {
                     status: "waiting".into(),
                     repo: "example/app-repo".into(),
                     issue: Some(10),
+                    tincan_event: "finished".into(),
                     ..TaskEvent::default()
                 },
                 TaskEvent {
@@ -2529,6 +2539,7 @@ fn hub_receive_sends_tincan_for_finish_and_fail_only() {
                     status: "failed".into(),
                     repo: "example/app-repo".into(),
                     issue: Some(11),
+                    tincan_event: "failed".into(),
                     ..TaskEvent::default()
                 },
                 TaskEvent {
@@ -2537,6 +2548,7 @@ fn hub_receive_sends_tincan_for_finish_and_fail_only() {
                     status: "needs_attention".into(),
                     repo: "example/app-repo".into(),
                     issue: Some(12),
+                    tincan_event: "needs_attention".into(),
                     ..TaskEvent::default()
                 },
                 TaskEvent {
@@ -2545,6 +2557,7 @@ fn hub_receive_sends_tincan_for_finish_and_fail_only() {
                     status: "cancelled".into(),
                     repo: "example/app-repo".into(),
                     issue: Some(13),
+                    tincan_event: "cancelled".into(),
                     ..TaskEvent::default()
                 },
             ],
@@ -2568,6 +2581,7 @@ fn hub_receive_sends_tincan_for_finish_and_fail_only() {
     assert!(!got.contains("app-q"), "{got}");
     assert!(!got.contains("app-s"), "{got}");
     assert!(!got.contains("app-shadow"), "{got}");
+    assert!(!got.contains("app-unsuppressed"), "{got}");
     assert!(!got.contains("branch="), "{got}");
     assert!(!got.contains("sha="), "{got}");
     assert!(!got.contains("pr="), "{got}");
@@ -2600,12 +2614,14 @@ fn hub_receive_sends_nothing_when_tincan_disabled_and_respects_filter() {
                     kind: "finish".into(),
                     task: "app-20".into(),
                     status: "waiting".into(),
+                    tincan_event: "finished".into(),
                     ..TaskEvent::default()
                 },
                 TaskEvent {
                     kind: "fail".into(),
                     task: "app-21".into(),
                     status: "failed".into(),
+                    tincan_event: "failed".into(),
                     ..TaskEvent::default()
                 },
             ],
@@ -2635,12 +2651,14 @@ fn hub_receive_sends_nothing_when_tincan_disabled_and_respects_filter() {
                     kind: "finish".into(),
                     task: "app-30".into(),
                     status: "waiting".into(),
+                    tincan_event: "finished".into(),
                     ..TaskEvent::default()
                 },
                 TaskEvent {
                     kind: "fail".into(),
                     task: "app-31".into(),
                     status: "failed".into(),
+                    tincan_event: "failed".into(),
                     ..TaskEvent::default()
                 },
             ],
@@ -2809,6 +2827,7 @@ fn hub_receive_dedupes_retried_report_tincan_pings() {
                 repo: "example/app-repo".into(),
                 issue: Some(40),
                 at: "2026-12-20T12:00:00Z".into(),
+                tincan_event: "finished".into(),
                 ..TaskEvent::default()
             },
             TaskEvent {
@@ -2818,6 +2837,7 @@ fn hub_receive_dedupes_retried_report_tincan_pings() {
                 repo: "example/app-repo".into(),
                 issue: Some(41),
                 at: "2026-12-20T12:00:01Z".into(),
+                tincan_event: "failed".into(),
                 ..TaskEvent::default()
             },
         ],
@@ -2839,6 +2859,7 @@ fn hub_receive_dedupes_retried_report_tincan_pings() {
             repo: "example/app-repo".into(),
             issue: Some(40),
             at: "2026-12-20T12:05:00Z".into(),
+            tincan_event: "finished".into(),
             ..TaskEvent::default()
         }],
         ..Report::default()
@@ -2931,7 +2952,7 @@ fn cancelled_run_worker_skips_and_hub_pings_cancelled_from_outcome() {
     assert_eq!(report.events[0].kind, "fail");
     assert_eq!(report.events[0].status, "failed");
     assert_eq!(report.events[0].outcome, "cancelled");
-    assert!(!report.events[0].tincan_local);
+    assert_eq!(report.events[0].tincan_event, "cancelled");
 
     assert_eq!(receive(&hub, report).code, 200);
 
@@ -3037,8 +3058,8 @@ fn cap_park_and_compare_win_ping_locally_once_and_hub_skips_duplicate() {
         .expect("cap park + compare win report due");
     assert_eq!(report.events.len(), 2, "{:?}", report.events);
     assert!(
-        report.events.iter().all(|e| e.tincan_local),
-        "both transitions must set tincan_local: {:?}",
+        report.events.iter().all(|e| e.tincan_event.is_empty()),
+        "both local-pinged transitions must leave tincan_event empty: {:?}",
         report.events
     );
     assert_eq!(receive(&hub, report).code, 200);
@@ -3053,6 +3074,7 @@ fn cap_park_and_compare_win_ping_locally_once_and_hub_skips_duplicate() {
             repo: "example/app-repo".into(),
             issue: Some(62),
             at: "2026-12-20T12:10:00Z".into(),
+            tincan_event: "finished".into(),
             ..TaskEvent::default()
         }],
         ..Report::default()
@@ -3073,4 +3095,154 @@ fn cap_park_and_compare_win_ping_locally_once_and_hub_skips_duplicate() {
     assert!(h_got.contains("atr finished app-62"), "{h_got}");
     assert!(!h_got.contains("app-60"), "{h_got}");
     assert!(!h_got.contains("app-61"), "{h_got}");
+}
+
+#[test]
+fn interrupt_and_empty_inbox_to_waiting_send_no_tincan_while_real_events_do() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    // Baseline tasks:
+    // - app-70: interrupted with no pending messages -> parks `waiting` without notify_run
+    // - app-71: claimed with empty inbox -> returns to `waiting` without notify_run
+    // - app-72..75: real Finished, Failed, NeedsAttention, Cancelled via worker notify
+    for (key, status) in [
+        ("app-70", "running"),
+        ("app-71", "queued"),
+        ("app-72", "running"),
+        ("app-73", "running"),
+        ("app-74", "running"),
+        ("app-75", "running"),
+    ] {
+        worker
+            .db
+            .upsert_task(key, "example/app-repo", None)
+            .unwrap();
+        worker.db.set_status(key, status).unwrap();
+    }
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    rep.settle(&worker, 0, &Ok(Value::Null));
+
+    // 1. Interrupt with no pending messages: last_run = "interrupted", status = "waiting", NO notify_run.
+    let r70 = worker.db.start_run("app-70", "claude", "").unwrap();
+    worker.db.finish_run(r70, "interrupted", Some(130)).unwrap();
+    worker.db.set_status("app-70", "waiting").unwrap();
+
+    // 2. Empty-inbox claim: queued -> waiting with NO notify_run.
+    worker.db.set_status("app-71", "waiting").unwrap();
+
+    // 3..6. Real Finished, Failed, NeedsAttention, Cancelled on reportable tasks.
+    let r72 = worker.db.start_run("app-72", "claude", "").unwrap();
+    worker.db.finish_run(r72, "success", Some(0)).unwrap();
+    worker.db.set_status("app-72", "waiting").unwrap();
+    let t72 = worker.db.get_task("app-72").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-72",
+        false,
+        Some(&t72),
+    );
+
+    let r73 = worker.db.start_run("app-73", "claude", "").unwrap();
+    worker.db.finish_run(r73, "error", Some(1)).unwrap();
+    worker.db.set_status("app-73", "failed").unwrap();
+    let t73 = worker.db.get_task("app-73").unwrap().unwrap();
+    crate::notify::emit(&w_cfg, Event::Failed, "failed app-73", false, Some(&t73));
+
+    worker.db.set_status("app-74", "needs_attention").unwrap();
+    let t74 = worker.db.get_task("app-74").unwrap().unwrap();
+    let c74 = crate::telegram::alert::build_task_alert(
+        &worker,
+        &w_cfg,
+        Event::NeedsAttention,
+        "needs attention",
+        &t74,
+    );
+    emit_task_alert(
+        &worker,
+        &w_cfg,
+        Event::NeedsAttention,
+        "needs attention",
+        &c74,
+        &t74,
+    );
+
+    let r75 = worker.db.start_run("app-75", "claude", "").unwrap();
+    worker.db.finish_run(r75, "cancelled", Some(130)).unwrap();
+    worker.db.set_status("app-75", "failed").unwrap();
+    let t75 = worker.db.get_task("app-75").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Cancelled,
+        "cancelled app-75",
+        false,
+        Some(&t75),
+    );
+
+    let report = rep.step(&worker, &w_cfg, &tgt).expect("report due");
+    assert_eq!(report.events.len(), 6, "{:?}", report.events);
+    let by_task = |k: &str| report.events.iter().find(|e| e.task == k).unwrap();
+    assert_eq!(by_task("app-70").kind, "fail");
+    assert_eq!(by_task("app-70").status, "waiting");
+    assert!(by_task("app-70").tincan_event.is_empty());
+    assert_eq!(by_task("app-71").kind, "finish");
+    assert_eq!(by_task("app-71").status, "waiting");
+    assert!(by_task("app-71").tincan_event.is_empty());
+    assert_eq!(by_task("app-72").tincan_event, "finished");
+    assert_eq!(by_task("app-73").tincan_event, "failed");
+    assert_eq!(by_task("app-74").tincan_event, "needs_attention");
+    assert_eq!(by_task("app-75").tincan_event, "cancelled");
+
+    assert_eq!(receive(&hub, report).code, 200);
+
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let h_got = wait_tincan_asks(&h_log, 4);
+    assert_eq!(count_lines(&h_got, "ask"), 4, "{h_got}");
+    assert!(h_got.contains("atr finished app-72"), "{h_got}");
+    assert!(h_got.contains("atr failed app-73"), "{h_got}");
+    assert!(h_got.contains("atr needs_attention app-74"), "{h_got}");
+    assert!(h_got.contains("atr cancelled app-75"), "{h_got}");
+    assert!(!h_got.contains("app-70"), "{h_got}");
+    assert!(!h_got.contains("app-71"), "{h_got}");
+
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    assert!(
+        !w_log.exists(),
+        "worker must not send local tincan for suppressed events: {}",
+        std::fs::read_to_string(&w_log).unwrap_or_default()
+    );
 }
