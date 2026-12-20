@@ -2380,6 +2380,7 @@ fn worker_with_hub_url_skips_tincan_on_finish_and_standalone_still_sends() {
         ),
     );
     let w_cfg = worker.config.read().unwrap().clone();
+    set_hub_tincan_pings(&w_cfg.state_db, true);
     worker
         .db
         .upsert_task("app-1", "example/app-repo", Some(7))
@@ -2702,6 +2703,7 @@ fn worker_with_hub_url_still_sends_non_hub_events_and_child_tasks() {
         ),
     );
     let cfg = worker.config.read().unwrap().clone();
+    set_hub_tincan_pings(&cfg.state_db, true);
 
     // Reportable worker task.
     worker
@@ -2925,7 +2927,9 @@ fn cancelled_run_worker_skips_and_hub_pings_cancelled_from_outcome() {
     let mut rep = Reporter::default();
     let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
     assert!(boot.boot);
-    rep.settle(&worker, 0, &Ok(Value::Null));
+    let boot_reply = receive(&hub, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
 
     // Match scheduler/execute.rs: a cancelled run stores status `failed` with
     // run outcome `cancelled` and emits `Event::Cancelled`.
@@ -3021,7 +3025,9 @@ fn cap_park_and_compare_win_ping_locally_once_and_hub_skips_duplicate() {
     let mut rep = Reporter::default();
     let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
     assert!(boot.boot);
-    rep.settle(&worker, 0, &Ok(Value::Null));
+    let boot_reply = receive(&hub, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
 
     // 1. Cap park: status becomes `needs_attention` with cap_exhausted result text
     //    and worker emits `Event::CapReached`.
@@ -3154,7 +3160,9 @@ fn interrupt_and_empty_inbox_to_waiting_send_no_tincan_while_real_events_do() {
     let mut rep = Reporter::default();
     let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
     assert!(boot.boot);
-    rep.settle(&worker, 0, &Ok(Value::Null));
+    let boot_reply = receive(&hub, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
 
     // 1. Interrupt with no pending messages: last_run = "interrupted", status = "waiting", NO notify_run.
     let r70 = worker.db.start_run("app-70", "claude", "").unwrap();
@@ -3296,7 +3304,9 @@ fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabe
     let mut rep = Reporter::default();
     let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
     assert!(boot.boot);
-    rep.settle(&worker, 0, &Ok(Value::Null));
+    let boot_reply = receive(&hub, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
 
     // Case 1: `finish_waiting` sets `waiting`, then `Reporter::step` runs during
     // `output::finalize` before `notify_run_key(Finished)`.
@@ -3309,8 +3319,9 @@ fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabe
     assert_eq!(overlap.events[0].task, "app-80");
     assert_eq!(overlap.events[0].kind, "finish");
     assert!(overlap.events[0].tincan_event.is_empty());
-    assert_eq!(receive(&hub, overlap).code, 200);
-    rep.settle(&worker, 1, &Ok(Value::Null));
+    let overlap_reply = receive(&hub, overlap);
+    assert_eq!(overlap_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(overlap_reply.body));
 
     // Now `finalize` completes and `notify_run_key(Finished)` runs.
     let t80 = worker.db.get_task("app-80").unwrap().unwrap();
@@ -3328,8 +3339,10 @@ fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabe
     assert_eq!(after_finalize.events[0].task, "app-80");
     assert_eq!(after_finalize.events[0].kind, "finish");
     assert_eq!(after_finalize.events[0].tincan_event, "finished");
-    assert_eq!(receive(&hub, after_finalize).code, 200);
-    rep.settle(&worker, 1, &Ok(Value::Null));
+    assert!(after_finalize.events[0].tincan_only);
+    let after_reply = receive(&hub, after_finalize);
+    assert_eq!(after_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(after_reply.body));
 
     // A later silent interrupt to `waiting` on app-80 must NOT inherit a label.
     let r80b = worker.db.start_run("app-80", "claude", "").unwrap();
@@ -3341,8 +3354,9 @@ fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabe
     let silent = rep.step(&worker, &w_cfg, &tgt).expect("interrupt report");
     assert_eq!(silent.events[0].task, "app-80");
     assert!(silent.events[0].tincan_event.is_empty());
-    assert_eq!(receive(&hub, silent).code, 200);
-    rep.settle(&worker, 1, &Ok(Value::Null));
+    let silent_reply = receive(&hub, silent);
+    assert_eq!(silent_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(silent_reply.body));
 
     // Case 2: `finish_waiting` sees a pending follow-up and sets `queued`,
     // then calls `notify_run_key(Finished)`. Live status is non-terminal
@@ -3363,8 +3377,9 @@ fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabe
     assert_eq!(queued_rep.events[0].task, "app-81");
     assert_eq!(queued_rep.events[0].kind, "queue");
     assert!(queued_rep.events[0].tincan_event.is_empty());
-    assert_eq!(receive(&hub, queued_rep).code, 200);
-    rep.settle(&worker, 1, &Ok(Value::Null));
+    let queued_reply = receive(&hub, queued_rep);
+    assert_eq!(queued_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(queued_reply.body));
 
     // A later empty-inbox return to `waiting` on app-81 must NOT ping either.
     worker.db.set_status("app-81", "waiting").unwrap();
@@ -3374,8 +3389,9 @@ fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabe
     assert_eq!(empty_rep.events[0].task, "app-81");
     assert_eq!(empty_rep.events[0].kind, "finish");
     assert!(empty_rep.events[0].tincan_event.is_empty());
-    assert_eq!(receive(&hub, empty_rep).code, 200);
-    rep.settle(&worker, 1, &Ok(Value::Null));
+    let empty_reply = receive(&hub, empty_rep);
+    assert_eq!(empty_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(empty_reply.body));
 
     // Barrier event on the hub to ensure all hub tincan worker jobs flushed.
     let barrier = Report {
@@ -3408,4 +3424,201 @@ fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabe
     assert_eq!(count_lines(&w_got, "ask"), 1, "{w_got}");
     assert!(w_got.contains("atr finished app-81"), "{w_got}");
     assert!(!w_got.contains("app-80"), "{w_got}");
+}
+
+#[test]
+fn older_hub_without_tincan_pings_flag_keeps_local_worker_pings() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let w_bin = wd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+
+    worker
+        .db
+        .upsert_task("app-old", "example/app-repo", Some(1))
+        .unwrap();
+    worker.db.set_status("app-old", "waiting").unwrap();
+    let task = worker.db.get_task("app-old").unwrap().unwrap();
+
+    // Before any hub reply, or after an older hub reply without `tincan_pings`,
+    // the worker keeps sending `[notify.tincan]` locally.
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    rep.settle(&worker, 0, &Ok(serde_json::json!({"ok": true})));
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-old",
+        false,
+        Some(&task),
+    );
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let got = wait_tincan_asks(&w_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert!(got.contains("atr finished app-old"), "{got}");
+}
+
+#[test]
+fn deferred_finished_with_same_tick_interrupt_or_queue_keeps_diff_unlabeled_and_watch_clock() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    const TG_ENV: &str = "ATR_TEST_HUB_TINCAN_TG_TOKEN";
+    std::env::set_var(TG_ENV, "tok");
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [telegram]\nenabled = true\nbot_token_env = \"{TG_ENV}\"\nallowed_chat_ids = [42]\n\
+             [telegram.watch]\nenabled = true\n",
+            h_bin.display()
+        ),
+    );
+    let _ = hub.role.set(crate::app::Role::Hub);
+
+    worker
+        .db
+        .upsert_task("app-90", "example/app-repo", Some(90))
+        .unwrap();
+    worker.db.set_status("app-90", "running").unwrap();
+    worker
+        .db
+        .upsert_task("app-91", "example/app-repo", Some(91))
+        .unwrap();
+    worker.db.set_status("app-91", "running").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    let boot_reply = receive_keyed(&hub, boot, true);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // Both tasks set `waiting` during `output::finalize`, and tick 1 reports them unlabeled.
+    let r90 = worker.db.start_run("app-90", "claude", "").unwrap();
+    worker.db.finish_run(r90, "success", Some(0)).unwrap();
+    worker.db.set_status("app-90", "waiting").unwrap();
+    let r91 = worker.db.start_run("app-91", "claude", "").unwrap();
+    worker.db.finish_run(r91, "success", Some(0)).unwrap();
+    worker.db.set_status("app-91", "waiting").unwrap();
+    let overlap = rep.step(&worker, &w_cfg, &tgt).expect("overlap report");
+    let overlap_reply = receive_keyed(&hub, overlap, true);
+    assert_eq!(overlap_reply.code, 200);
+    rep.settle(&worker, 2, &Ok(overlap_reply.body));
+
+    // Both `finalize` calls end and defer `Event::Finished`.
+    let t90 = worker.db.get_task("app-90").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-90",
+        false,
+        Some(&t90),
+    );
+    let t91 = worker.db.get_task("app-91").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-91",
+        false,
+        Some(&t91),
+    );
+
+    // Before the next reporter tick:
+    // - app-90 gets a silent interrupt (`kind=fail`, `status=waiting`)
+    // - app-91 gets a follow-up `queue` (`kind=queue`, `status=queued`)
+    let r90b = worker.db.start_run("app-90", "claude", "").unwrap();
+    worker
+        .db
+        .finish_run(r90b, "interrupted", Some(130))
+        .unwrap();
+    worker.db.set_status("app-90", "waiting").unwrap();
+    worker.db.set_status("app-91", "queued").unwrap();
+
+    let next = rep.step(&worker, &w_cfg, &tgt).expect("next report");
+    // Expect 4 events: unlabeled interrupt diff + unlabeled queue diff + 2 `tincan_only` finished extras.
+    assert_eq!(next.events.len(), 4, "{:?}", next.events);
+    let diff_90 = next
+        .events
+        .iter()
+        .find(|e| e.task == "app-90" && !e.tincan_only)
+        .unwrap();
+    assert_eq!(diff_90.kind, "fail");
+    assert_eq!(diff_90.status, "waiting");
+    assert!(diff_90.tincan_event.is_empty());
+
+    let diff_91 = next
+        .events
+        .iter()
+        .find(|e| e.task == "app-91" && !e.tincan_only)
+        .unwrap();
+    assert_eq!(diff_91.kind, "queue");
+    assert!(diff_91.tincan_event.is_empty());
+
+    let extras: Vec<&TaskEvent> = next.events.iter().filter(|e| e.tincan_only).collect();
+    assert_eq!(extras.len(), 2, "{:?}", next.events);
+    assert!(extras.iter().all(|e| e.tincan_event == "finished"));
+
+    let next_reply = receive_keyed(&hub, next, true);
+    assert_eq!(next_reply.code, 200);
+    rep.settle(&worker, 4, &Ok(next_reply.body));
+
+    // Watch stuck clock for app-91 must still be set (not cleared by the `tincan_only` finished extra).
+    assert!(
+        hub.db
+            .meta_get("hub_watch.since.m1/app-91")
+            .unwrap()
+            .is_some(),
+        "tincan_only finished extra must not clear the watch stuck clock set by queue"
+    );
+
+    // Hub sent exactly two `finished` asks (app-90 and app-91) and no `failed` ask for the interrupt.
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let h_got = wait_tincan_asks(&h_log, 2);
+    assert_eq!(count_lines(&h_got, "ask"), 2, "{h_got}");
+    assert!(h_got.contains("atr finished app-90"), "{h_got}");
+    assert!(h_got.contains("atr finished app-91"), "{h_got}");
+    assert!(!h_got.contains("atr failed app-90"), "{h_got}");
 }
