@@ -10,13 +10,11 @@ const MAX_FN_LINES: usize = 300;
 /// Legacy functions currently over `MAX_FN_LINES` with their hard ceilings.
 /// Shrink or split these over time — never raise a ceiling without a reason.
 const ALLOWLIST: &[(&str, &str, usize)] = &[
-    ("src/main.rs", "run", 1264),
     ("src/config/mod.rs", "from_raw", 885),
     ("src/runner.rs", "run_cli_with_options", 832),
     ("src/app.rs", "status_json_opts", 524),
     ("src/db/migrate.rs", "migrate_v1", 469),
     ("src/dashboard.rs", "snapshot_period", 393),
-    ("src/doctor.rs", "run_with_listen", 372),
     ("src/hub/pr_watch.rs", "handle_watched_pr", 372),
     ("src/hub/dash.rs", "worker_card", 332),
     ("src/telegram/commands.rs", "handle_command", 324),
