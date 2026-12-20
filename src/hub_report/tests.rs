@@ -66,6 +66,7 @@ fn settings_are_off_by_default_and_validate_the_url_and_worker() {
         worker: worker.into(),
         heartbeat_interval: every.into(),
         command_token_file: String::new(),
+        trust_plain_http: false,
     };
     // A trailing slash or the full route is accepted and normalised.
     for url in [
@@ -948,7 +949,7 @@ fn capture_logs(f: impl FnOnce()) -> String {
         .with_ansi(false)
         .compact()
         .finish();
-    tracing::subscriber::with_default(subscriber, f);
+    crate::test_trace::with_default(subscriber, f);
     let bytes = buf.lock().unwrap().clone();
     String::from_utf8(bytes).unwrap()
 }
@@ -1324,15 +1325,10 @@ github = "example/other-repo"
     let hd = d.path().join("hub");
     std::fs::create_dir_all(&hd).unwrap();
     let bin = hd.join("tincan");
-    std::fs::copy(
+    crate::test_exec::copy_exec(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
         &bin,
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     // The hub decides: its own owner of `app` (found by the key, as the
     // checkout paths differ), not the worker's. An agent the hub's config
     // does not name is never sent to.
@@ -1547,7 +1543,12 @@ fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
     s.db.set_status("app-done", "done").unwrap();
     assert_eq!(s.db.get_task("app-q").unwrap().unwrap().status, "queued");
 
-    let acked = apply_hub_cancel(&s, &json!({"cancel": ["app-q", "app-done", "nope", ""]}));
+    let mut backlog = CancelBacklog::default();
+    let acked = apply_hub_cancel(
+        &s,
+        &json!({"cancel": ["app-q", "app-done", "nope", ""]}),
+        &mut backlog,
+    );
     assert_eq!(acked, vec!["app-q", "app-done", "nope"]);
     assert_eq!(s.db.get_task("app-q").unwrap().unwrap().status, "failed");
     assert_eq!(
@@ -1555,7 +1556,7 @@ fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
         "done",
         "a task that ended meanwhile keeps its result"
     );
-    assert!(apply_hub_cancel(&s, &json!({"ok": true})).is_empty());
+    assert!(apply_hub_cancel(&s, &json!({"ok": true}), &mut backlog).is_empty());
 
     let cfg = s.config.read().unwrap().clone();
     let tgt = target(&cfg).unwrap();
@@ -1579,6 +1580,79 @@ fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
         .unwrap()
         .get("cancelled")
         .is_none());
+}
+
+/// #555: a worker whose hub_url is plain http to another host reports as
+/// before but acts on nothing the hub answers (cancels, drain, the upgrade
+/// slot) unless `trust_plain_http = true`.
+#[test]
+fn a_plain_http_hub_on_another_host_is_not_obeyed_unless_trusted() {
+    let reply = json!({
+        "ok": true,
+        "cancel": ["app-q"],
+        "drain": true,
+        "upgrade_slot": true,
+        "upgrade_hold": false,
+        "hub_version": "9.9.9",
+        "chat_alerts": true,
+        "chat_replies": ["telegram"],
+        "alerts_stored": ["app-q|t0|failed"],
+    });
+    for (trust, obeyed) in [("false", false), ("true", true)] {
+        let d = tempfile::tempdir().unwrap();
+        let s = shared_with(
+            d.path(),
+            &format!("[hub_report]\nhub_url = \"http://hub-a.example:7421\"\nworker = \"m1\"\ntrust_plain_http = {trust}\n"),
+        );
+        s.db.upsert_task("app-q", "app-repo", Some(7)).unwrap();
+        let cfg = s.config.read().unwrap().clone();
+        assert_eq!(hub_trusted(&cfg), obeyed);
+        let finding = transport_finding(&cfg).expect("doctor names plain http");
+        assert_eq!(finding.0.contains("ignores"), !obeyed, "{}", finding.0);
+        let tgt = target(&cfg).unwrap();
+        let mut rep = Reporter::default();
+        rep.step(&s, &cfg, &tgt).unwrap();
+        rep.asked = "9.9.9".into();
+        rep.settle(&s, 0, &Ok(reply.clone()));
+        let status = s.db.get_task("app-q").unwrap().unwrap().status;
+        assert_eq!(status != "queued", obeyed, "trust {trust}: {status}");
+        assert_eq!(rep.drain, obeyed.then_some(true));
+        assert_eq!(rep.upgrade_slot.is_empty(), !obeyed);
+        assert_eq!(rep.upgrade_hold, obeyed.then_some(false));
+        assert_eq!(rep.cancel_acks.is_empty(), !obeyed);
+        // The version is still shown (it is only words on the worker's page).
+        assert_eq!(rep.hub_version, "9.9.9");
+        // Delivery state is kept either way: ignoring it would send every
+        // card twice, or never, for a worker whose chat goes through the hub
+        // (see `Reporter::settle`).
+        assert_eq!(
+            s.db.meta_get(alerts::META_CHAT).unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            s.db.meta_get(alerts::META_REPLIES).unwrap().as_deref(),
+            Some("telegram")
+        );
+        // A doorbell answer (the key is not sent over plain http) sets no
+        // upgrade hold on an untrusted link either.
+        rep.settle(
+            &s,
+            0,
+            &Ok(json!({"ok": true, "doorbell": true, "upgrade_hold": true})),
+        );
+        assert_eq!(rep.upgrade_hold, obeyed.then_some(true));
+    }
+    // https and loopback are trusted with nothing set, and doctor is quiet.
+    for url in ["https://hub-a.example", "http://127.0.0.1:7421"] {
+        let d = tempfile::tempdir().unwrap();
+        let s = shared_with(
+            d.path(),
+            &format!("[hub_report]\nhub_url = \"{url}\"\nworker = \"m1\"\n"),
+        );
+        let cfg = s.config.read().unwrap().clone();
+        assert!(hub_trusted(&cfg), "{url}");
+        assert!(transport_finding(&cfg).is_none(), "{url}");
+    }
 }
 
 /// A late heartbeat is no fault on a worker's weekend off or outside its
@@ -1797,15 +1871,10 @@ fn a_hub_that_cannot_send_refuses_and_the_worker_sends_it() {
     let wd = d.path().join("worker");
     std::fs::create_dir_all(&wd).unwrap();
     let bin = wd.join("tincan");
-    std::fs::copy(
+    crate::test_exec::copy_exec(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
         &bin,
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let worker = shared_with(
         &wd,
         &format!(
@@ -1904,4 +1973,365 @@ fn a_fail_report_carries_the_error_and_the_heartbeat_says_whether_watch_runs_her
     assert!(wire["heartbeat"].get("watch").is_none(), "{wire}");
     let start = serde_json::to_value(TaskEvent::default()).unwrap();
     assert!(start.get("error").is_none() && start.get("outcome").is_none());
+}
+
+/// #555: a received report is cut to what a worker sends: thousands of tiny
+/// entries in a 64 KiB body are not each logged or stored.
+#[test]
+fn a_report_with_long_lists_is_cut_to_what_a_worker_sends() {
+    let ev = |i: usize| TaskEvent {
+        kind: "queue".into(),
+        task: format!("t{i}"),
+        ..TaskEvent::default()
+    };
+    let mut r = Report {
+        worker: "m1".into(),
+        events: (0..1000).map(ev).collect(),
+        cancelled: (0..1000).map(|i| format!("c{i}")).collect(),
+        ..Report::default()
+    };
+    r.heartbeat.running = (0..1000).map(|i| format!("r{i}")).collect();
+    bound(&mut r);
+    assert_eq!(r.events.len(), MAX_REPORT_EVENTS);
+    assert_eq!(r.cancelled.len(), MAX_CANCELS);
+    assert_eq!(r.heartbeat.running.len(), MAX_RUNNING_KEYS);
+    assert_eq!(r.events[0].task, "t0", "the first ones are kept");
+}
+
+/// #555 review: at most MAX_CANCELS hub cancels per reply, and keys that
+/// keep failing at the front of the hub's list do not hold back the rest:
+/// the next reply tries the untried keys first, then the failed ones again.
+#[test]
+fn a_failing_hub_cancel_does_not_starve_the_keys_behind_it() {
+    let keys: Vec<String> = (0..250).map(|i| format!("k{i}")).collect();
+    let reply = json!({ "cancel": keys });
+    let bad = |k: &str| k.trim_start_matches('k').parse::<usize>().unwrap() < MAX_CANCELS;
+    let mut backlog = CancelBacklog::default();
+    let mut tried = Vec::new();
+    let acks = apply_cancels(&reply, &mut backlog, |k| {
+        tried.push(k.to_string());
+        !bad(k)
+    });
+    assert_eq!(tried.len(), MAX_CANCELS, "capped");
+    assert!(acks.is_empty(), "the first 100 all fail");
+    // The hub asks again for all 250: the 150 never tried come first.
+    let mut tried = Vec::new();
+    let acks = apply_cancels(&reply, &mut backlog, |k| {
+        tried.push(k.to_string());
+        !bad(k)
+    });
+    assert_eq!(acks.len(), MAX_CANCELS);
+    assert_eq!(acks[0], "k100");
+    // The acked ones leave the hub's list; the last 50 good ones go next,
+    // then the failed ones are tried again.
+    let left: Vec<&String> = keys.iter().filter(|k| !acks.contains(k)).collect();
+    let mut tried = Vec::new();
+    let acks = apply_cancels(&json!({ "cancel": left }), &mut backlog, |k| {
+        tried.push(k.to_string());
+        !bad(k)
+    });
+    assert_eq!(acks.len(), 50, "{acks:?}");
+    assert_eq!(tried.len(), MAX_CANCELS);
+    assert_eq!(
+        tried[50], "k0",
+        "a failed key is tried again after the rest"
+    );
+}
+
+/// With `[hub] command_token_file` set, a report without the key is a
+/// doorbell: it stores the heartbeat and nothing else. A keyed one (and any
+/// report when no key is set) still does the rest.
+#[test]
+fn an_unkeyed_report_changes_no_hub_state_when_a_command_key_is_set() {
+    use crate::prompt_alert::PromptState;
+    let d = tempfile::tempdir().unwrap();
+    let cfg = HUB.replace(
+        "[hub]\nenabled = true",
+        &format!(
+            "[hub]\nenabled = true\ncommand_token_file = \"{}/key\"",
+            d.path().display()
+        ),
+    );
+    let hub = shared_with(d.path(), &cfg);
+    assert!(hub.config.read().unwrap().hub.command_token_file.is_some());
+    let report = |ask: &str, cancelled: &[&str]| Report {
+        worker: "m1".into(),
+        version: "0.1.80".into(),
+        interval_secs: 30,
+        upgrade_to: ask.into(),
+        cancelled: cancelled.iter().map(|s| s.to_string()).collect(),
+        prompt_state: Some(vec![PromptState {
+            kind: "auth_prompt".into(),
+            first_seen: "2026-12-15T14:21:00Z".into(),
+        }]),
+        ..Report::default()
+    };
+    let outbox = |h: &Shared| h.db.meta_with_prefix("prompt_alert_outbox:").unwrap().len();
+
+    // Unkeyed: heartbeat stored, no lease, no cancel cleared, no card.
+    queue_worker_cancels(&hub.db, "m1", &["app-1".into()]);
+    let r = receive_keyed(&hub, report("0.1.90", &["app-1"]), false);
+    assert_eq!(r.code, 200);
+    assert_eq!(r.body["doorbell"], true);
+    assert_eq!(r.body["upgrade_slot"], false);
+    assert_eq!(r.body["cancel"], json!([]));
+    assert_eq!(pending_worker_cancels(&hub.db, "m1"), vec!["app-1"]);
+    assert!(upgrade_holder(&hub.db, Timestamp::now()).is_none());
+    assert_eq!(outbox(&hub), 0);
+    assert!(hub
+        .db
+        .hub_heartbeats()
+        .unwrap()
+        .iter()
+        .any(|h| h.worker == "m1"));
+
+    // A forged report cannot release a real lease either.
+    assert_eq!(
+        receive_keyed(&hub, report("0.1.90", &[]), true).body["upgrade_slot"],
+        true
+    );
+    receive_keyed(&hub, report("", &[]), false);
+    assert_eq!(
+        upgrade_holder(&hub.db, Timestamp::now()).map(|h| h.0),
+        Some("m1".to_string())
+    );
+    // ... nor squat a free one for another worker.
+    let other = Report {
+        worker: "mhost".into(),
+        upgrade_to: "0.1.90".into(),
+        ..Report::default()
+    };
+    assert_eq!(
+        receive_keyed(&hub, other, false).body["upgrade_slot"],
+        false
+    );
+
+    // Keyed: cancels cleared, card queued.
+    let r = receive_keyed(&hub, report("0.1.90", &["app-1"]), true);
+    assert_eq!(r.body["doorbell"], false);
+    assert_eq!(r.body["cancel"], json!([]));
+    assert!(pending_worker_cancels(&hub.db, "m1").is_empty());
+    assert_eq!(r.body["upgrade_slot"], true);
+    assert!(outbox(&hub) > 0);
+}
+
+/// Without a command key the hub cannot tell reports apart: they keep
+/// working as before.
+#[test]
+fn without_a_command_key_an_unkeyed_report_still_takes_the_slot() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let r = Report {
+        worker: "m1".into(),
+        version: "0.1.80".into(),
+        upgrade_to: "0.1.90".into(),
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, r).body["upgrade_slot"], true);
+}
+
+/// An unkeyed report cannot flip the stored `intake_paused` the hub's watch
+/// reads; a keyed one can.
+#[test]
+fn an_unkeyed_report_cannot_change_the_stored_intake_pause() {
+    let d = tempfile::tempdir().unwrap();
+    let cfg = HUB.replace(
+        "[hub]\nenabled = true",
+        &format!(
+            "[hub]\nenabled = true\ncommand_token_file = \"{}/key\"",
+            d.path().display()
+        ),
+    );
+    let hub = shared_with(d.path(), &cfg);
+    let report = |paused: bool| Report {
+        worker: "m1".into(),
+        heartbeat: Beat {
+            intake_paused: paused,
+            ..Beat::default()
+        },
+        ..Report::default()
+    };
+    let stored = |h: &Shared| {
+        let rows = h.db.hub_heartbeats().unwrap();
+        let row = rows.iter().find(|r| r.worker == "m1").unwrap();
+        serde_json::from_str::<Beat>(&row.detail)
+            .unwrap()
+            .intake_paused
+    };
+    receive_keyed(&hub, report(false), false);
+    assert!(!stored(&hub));
+    receive_keyed(&hub, report(true), false);
+    assert!(!stored(&hub), "unkeyed cannot pause");
+    receive_keyed(&hub, report(true), true);
+    assert!(stored(&hub));
+    receive_keyed(&hub, report(false), false);
+    assert!(stored(&hub), "unkeyed cannot resume");
+    receive_keyed(&hub, report(false), true);
+    assert!(!stored(&hub));
+}
+
+/// The hub's own in-process worker reports through `deliver`: it counts as
+/// keyed (no HTTP route to forge) even when a command key is set, while the
+/// same worker name over HTTP without the key stays a doorbell.
+#[test]
+fn the_in_process_worker_report_is_keyed_but_a_forged_one_for_it_is_not() {
+    use crate::prompt_alert::PromptState;
+    let d = tempfile::tempdir().unwrap();
+    let cfg = HUB.replace(
+        "[hub]\nenabled = true",
+        &format!(
+            "[hub]\nenabled = true\ncommand_token_file = \"{}/key\"",
+            d.path().display()
+        ),
+    );
+    let hub = shared_with(d.path(), &cfg);
+    let report = |paused: bool| Report {
+        worker: "mhost".into(),
+        prompt_state: Some(vec![PromptState {
+            kind: "auth_prompt".into(),
+            first_seen: "2026-12-15T14:21:00Z".into(),
+        }]),
+        heartbeat: Beat {
+            intake_paused: paused,
+            ..Beat::default()
+        },
+        ..Report::default()
+    };
+    let outbox = |h: &Shared| h.db.meta_with_prefix("prompt_alert_outbox:").unwrap().len();
+    let paused = |h: &Shared| {
+        let rows = h.db.hub_heartbeats().unwrap();
+        let row = rows.iter().find(|r| r.worker == "mhost").unwrap();
+        serde_json::from_str::<Beat>(&row.detail)
+            .unwrap()
+            .intake_paused
+    };
+    // Forged, over HTTP: nothing queued, nothing paused.
+    receive_keyed(&hub, report(true), false);
+    assert_eq!(outbox(&hub), 0);
+    assert!(!paused(&hub));
+    // In process: prompt state is queued and the pause is stored.
+    let tgt = Target::Local {
+        worker: "mhost".into(),
+    };
+    deliver(&hub, &tgt, report(true)).unwrap();
+    assert!(outbox(&hub) > 0);
+    assert!(paused(&hub));
+}
+
+/// A doorbell answer (the hub took only the heartbeat, no key) keeps the
+/// worker's events, so they go again once the key is accepted; the hub-side
+/// unkeyed fail event is not read, and the keyed resend is.
+#[test]
+fn a_doorbell_answer_keeps_the_workers_events_for_a_keyed_report() {
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    s.db.upsert_task("app-repo-7", "app-repo", Some(7)).unwrap();
+    rep.step(&s, &cfg, &tgt).expect("boot report");
+    rep.settle(&s, 0, &Ok(Value::Null));
+    s.db.set_status("app-repo-7", "running").unwrap();
+    let r = rep.step(&s, &cfg, &tgt).expect("start is due");
+    assert_eq!(kinds(&r.events), vec![pair("start", "app-repo-7")]);
+    rep.settle(
+        &s,
+        r.events.len(),
+        &Ok(json!({"ok": true, "doorbell": true, "hub_version": "0.1.99"})),
+    );
+    let link = delivery(&cfg, &s.db).unwrap();
+    assert_eq!((link.failures, link.pending_events), (0, 1));
+    // The next report carries the same event again.
+    rep.last_attempt = Some(Instant::now() - Duration::from_secs(60));
+    let r = rep.step(&s, &cfg, &tgt).expect("kept event goes again");
+    assert_eq!(kinds(&r.events), vec![pair("start", "app-repo-7")]);
+    rep.settle(&s, r.events.len(), &Ok(json!({"ok": true})));
+    assert_eq!(delivery(&cfg, &s.db).unwrap().pending_events, 0);
+}
+
+/// The hub's `intake_paused` is kept by an unkeyed report in the same write
+/// as the heartbeat (no read-then-write gap).
+#[test]
+fn the_db_keeps_the_stored_pause_for_an_unkeyed_heartbeat() {
+    let d = tempfile::tempdir().unwrap();
+    let hub = shared_with(d.path(), HUB);
+    let row = |paused: bool| HubHeartbeat {
+        worker: "m1".into(),
+        at: crate::db::now_rfc3339(),
+        detail: serde_json::to_string(&Beat {
+            intake_paused: paused,
+            ..Beat::default()
+        })
+        .unwrap(),
+        ..HubHeartbeat::default()
+    };
+    let stored = || {
+        let rows = hub.db.hub_heartbeats().unwrap();
+        serde_json::from_str::<Beat>(&rows[0].detail)
+            .unwrap()
+            .intake_paused
+    };
+    hub.db
+        .hub_record_heartbeat_keeping_pause(&row(true))
+        .unwrap();
+    assert!(!stored(), "nothing stored yet: unkeyed cannot pause");
+    hub.db.hub_record_heartbeat(&row(true)).unwrap();
+    assert!(stored());
+    hub.db
+        .hub_record_heartbeat_keeping_pause(&row(false))
+        .unwrap();
+    assert!(stored(), "unkeyed cannot resume");
+    hub.db.hub_record_heartbeat(&row(false)).unwrap();
+    assert!(!stored());
+}
+
+/// A keyed grant of the upgrade slot followed by a doorbell answer leaves no
+/// slot on the worker: it cannot go on the stale grant.
+#[test]
+fn a_doorbell_answer_drops_a_stale_upgrade_grant() {
+    use crate::follow_hub::{decide, Input, State, Step};
+    let d = tempfile::tempdir().unwrap();
+    let s = shared_with(d.path(), HUB);
+    let cfg = s.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let mut rep = Reporter::default();
+    rep.step(&s, &cfg, &tgt).expect("boot report");
+    rep.settle(&s, 0, &Ok(Value::Null));
+    rep.asked = "0.1.99".into();
+    rep.settle(
+        &s,
+        0,
+        &Ok(json!({"ok": true, "hub_version": "0.1.99", "upgrade_slot": true, "upgrade_hold": false})),
+    );
+    assert_eq!(delivery(&cfg, &s.db).unwrap().upgrade_slot, "0.1.99");
+    rep.asked = "0.1.99".into();
+    rep.settle(
+        &s,
+        0,
+        &Ok(json!({"ok": true, "doorbell": true, "hub_version": "0.1.99", "upgrade_slot": false, "upgrade_hold": false})),
+    );
+    let link = delivery(&cfg, &s.db).unwrap();
+    assert_eq!(link.upgrade_slot, "", "no stale grant");
+    assert_eq!(link.upgrade_hold, Some(false));
+    let now = Timestamp::now();
+    let (step, _) = decide(
+        &Input {
+            follow: true,
+            remote_hub: true,
+            trusted_hub: true,
+            own: "0.1.80",
+            link: Some(&link),
+            busy: None,
+            now,
+            on_disk: None,
+        },
+        &State::default(),
+    );
+    assert!(matches!(step, Step::Ask(_) | Step::Wait(_)), "{step:?}");
+    // The kept events are not resent every tick: it backs off.
+    assert!(rep.doorbell);
+    assert!(
+        rep.step(&s, &cfg, &tgt).is_none(),
+        "backs off after a doorbell"
+    );
 }

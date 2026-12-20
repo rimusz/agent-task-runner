@@ -474,9 +474,8 @@ fn probe_grok_billing_sync(cli: &Path) -> Auth {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        let mut lines = BufReader::new(stdout).lines();
-        while let Some(Ok(line)) = lines.next() {
+        let mut lines = crate::bounded_lines::BoundedLines::new(std::io::BufReader::new(stdout));
+        while let Ok(Some(line)) = lines.next_line_blocking() {
             if tx.send(line).is_err() {
                 break;
             }
@@ -1176,12 +1175,10 @@ pub fn yes_picks(d: &Discovery) -> Vec<ProviderPick> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn write_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&p, body);
         p
     }
 

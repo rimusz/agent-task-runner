@@ -25,7 +25,7 @@ on:
         default: patch
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   meta:
@@ -38,7 +38,7 @@ jobs:
       tag: ${{ steps.decide.outputs.tag }}
       bump: ${{ steps.decide.outputs.bump }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Fetch tags
@@ -92,7 +92,7 @@ jobs:
             linker: musl-gcc
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -131,7 +131,7 @@ jobs:
           else
             shasum -a 256 "atr-${VER}-${ASSET}.tar.gz" > "atr-${VER}-${ASSET}.tar.gz.sha256"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: atr-${{ matrix.asset }}
           path: |
@@ -142,9 +142,11 @@ jobs:
     needs: [meta, build]
     if: needs.meta.outputs.skip == 'no'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

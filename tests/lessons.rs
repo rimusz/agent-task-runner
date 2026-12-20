@@ -3,6 +3,8 @@
 //! leaving a durable `task_timeout` record.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use atr::db::NewLesson;
 use common::Harness;

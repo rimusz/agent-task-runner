@@ -17,6 +17,465 @@ config (`[hub_report]`, `[shared_config] hub_url`, `[dashboard] worker_page`).
 `atr init` writes this file (or merges missing keys). Reload a running daemon
 with SIGHUP (`atr providers` edits do that) or `atr service restart`.
 
+### Key index
+
+Every key in [`config/example.toml`](../config/example.toml), one line. A key that
+the example only mentions in prose is under "Also documented here". The link is
+the section that explains it. `atr doctor` warns on a key the schema ignores
+(`config keys`, with the nearest valid name).
+
+**Top level** — [Top level](#useful-keys)
+
+- `listen` — [Top level](#useful-keys)
+- `state_db` — [Top level](#useful-keys)
+- `worktree_root` — [Top level](#useful-keys)
+- `repo_path` — [Top level](#useful-keys)
+- `repo_default_branch` — [Top level](#useful-keys)
+- `worktree_branch_prefix` — [Top level](#useful-keys)
+- `system_prompt_file` — [Top level](#useful-keys)
+- `cache_hit_warn_threshold` — [Top level](#useful-keys)
+- `shell_command_timeout` — [Top level](#useful-keys)
+- `task_timeout` — [Top level](#useful-keys)
+- `kill_grace` — [Top level](#useful-keys)
+- `dry_run` — [Top level](#useful-keys)
+- `task_key_prefix` — [Top level](#useful-keys)
+- `max_prompt_bytes` — [Top level](#useful-keys)
+- `display_timezone` — [Top level](#useful-keys)
+- `driver` — [Top level](#choosing-the-driver-provider-and-model)
+- `overflow_on_cap` — [Top level](#run-wall-clock-cap)
+
+**[ui]** — [[ui]](#display-timezone)
+
+- `[ui] timezone` — [[ui]](#display-timezone)
+
+**[planner]** — [[planner]](#choosing-the-driver-provider-and-model)
+
+- `[planner] mode` — [[planner]](#choosing-the-driver-provider-and-model)
+- `[planner] auto_chars` — [[planner]](#choosing-the-driver-provider-and-model)
+- `[planner] max_turns` — [[planner]](#choosing-the-driver-provider-and-model)
+- `[planner] max_subtasks` — [[planner]](#choosing-the-driver-provider-and-model)
+
+**[review]** — [[review]](#choosing-the-driver-provider-and-model)
+
+- `[review] enabled` — [[review]](#choosing-the-driver-provider-and-model)
+- `[review] max_rounds` — [[review]](#choosing-the-driver-provider-and-model)
+- `[review] max_turns` — [[review]](#choosing-the-driver-provider-and-model)
+
+**[plugin]** — [[plugin]](HOW-IT-WORKS.md)
+
+- `[plugin] test_command` — [[plugin]](HOW-IT-WORKS.md)
+
+**[mcp]** — [[mcp]](#mcp)
+
+- `[mcp] enabled` — [[mcp]](#mcp)
+- `[mcp] token_env` — [[mcp]](#mcp)
+- `[mcp] token_file` — [[mcp]](#mcp)
+
+**[cache]** — [[cache]](#cache)
+
+- `[cache] worktree_pool` — [[cache]](#cache)
+- `[cache] headline_min_input` — [[cache]](#cache)
+- `[cache] slot_ignore_untracked` — [[cache]](#cache)
+
+**[worktree]** — [[worktree]](#held-worktree-slots-worktree)
+
+- `[worktree] held_slot_release_after` — [[worktree]](#held-worktree-slots-worktree)
+- `[worktree] held_slot_idle_release` — [[worktree]](#held-worktree-slots-worktree)
+
+**[update]** — [[update]](INSTALL.md)
+
+- `[update] github_repo` — [[update]](INSTALL.md)
+
+**[tui]** — [[tui]](#useful-keys)
+
+- `[tui] providers` — [[tui]](#useful-keys)
+- `[tui] theme` — [[tui]](#useful-keys)
+
+**[handoff]** — [[handoff]](DESIGN.md)
+
+- `[handoff] max_bytes` — [[handoff]](DESIGN.md)
+- `[handoff] include_diff` — [[handoff]](DESIGN.md)
+
+**[github]** — [[github]](#repos)
+
+- `[github] enabled` — [[github]](#repos)
+- `[github] cli` — [[github]](#repos)
+- `[github] repo` — [[github]](#repos)
+- `[github] label` — [[github]](#repos)
+- `[github] poll_interval` — [[github]](#repos)
+
+**[[repo]]** — [[[repo]]](#repos)
+
+- `[[repo]] name` — [[[repo]]](#repos)
+- `[[repo]] path` — [[[repo]]](#repos)
+- `[[repo]] github` — [[[repo]]](#repos)
+- `[[repo]] label` — [[[repo]]](#repos)
+- `[[repo]] enabled` — [[[repo]]](#repos)
+- `[[repo]] branch_prefix` — [[[repo]]](#repos)
+- `[[repo]] base` — [[[repo]]](#repos)
+- `[[repo]] system_prompt_file` — [[[repo]]](#repos)
+- `[[repo]] max_parallel` — [[[repo]]](#repos)
+
+**[[source]]** — [[[source]]](#inbox-folder)
+
+- `[[source]] kind` — [[[source]]](#inbox-folder)
+- `[[source]] enabled` — [[[source]]](#inbox-folder)
+- `[[source]] dir` — [[[source]]](#inbox-folder)
+- `[[source]] poll_interval` — [[[source]]](#inbox-folder)
+
+**[shadow]** — [[shadow]](#sources)
+
+- `[shadow] enabled` — [[shadow]](#sources)
+- `[shadow] repo` — [[shadow]](#sources)
+- `[shadow] labels` — [[shadow]](#sources)
+- `[shadow] poll_interval` — [[shadow]](#sources)
+- `[shadow] max_parallel` — [[shadow]](#sources)
+- `[shadow] key_prefix` — [[shadow]](#sources)
+- `[shadow] repo_path` — [[shadow]](#sources)
+- `[shadow] gh_token_env` — [[shadow]](#sources)
+- `[shadow] verify_mode` — [[shadow]](#sources)
+
+**[verify]** — [[verify]](#verify-retries)
+
+- `[verify] enabled` — [[verify]](#verify-retries)
+- `[verify] only_listed_repos` — [[verify]](#verify-retries)
+- `[verify] timeout` — [[verify]](#verify-retries)
+- `[verify] max_retries` — [[verify]](#verify-retries)
+- `[verify] no_shell_extra_retries` — [[verify]](#verify-retries)
+- `[verify] commands` — [[verify]](#verify-retries)
+- `[verify] protect_tests` — [[verify]](#verify-retries)
+- `[verify] protect_tests_skip_label` — [[verify]](#verify-retries)
+- `[verify] test_globs` — [[verify]](#verify-retries)
+
+**[[verify.repo]]** — [[[verify.repo]]](#verify-retries)
+
+- `[[verify.repo]] path` — [[[verify.repo]]](#verify-retries)
+- `[[verify.repo]] enabled` — [[[verify.repo]]](#verify-retries)
+- `[[verify.repo]] commands` — [[[verify.repo]]](#verify-retries)
+
+**[scratch]** — [[scratch]](#scratch-files)
+
+- `[scratch] drop` — [[scratch]](#scratch-files)
+- `[scratch] revert_docs` — [[scratch]](#scratch-files)
+- `[scratch] scope` — [[scratch]](#scratch-files)
+
+**[checklist]** — [[checklist]](DESIGN.md)
+
+- `[checklist] enabled` — [[checklist]](DESIGN.md)
+- `[checklist] max_bytes` — [[checklist]](DESIGN.md)
+
+**[telegram]** — [[telegram]](#telegram)
+
+- `[telegram] enabled` — [[telegram]](#telegram)
+- `[telegram] bot_token_env` — [[telegram]](#telegram)
+- `[telegram] allowed_chat_ids` — [[telegram]](#telegram)
+- `[telegram] allowed_user_ids` — [[telegram]](#telegram)
+- `[telegram] events` — [[telegram]](#telegram)
+- `[telegram] token_file` — [[telegram]](#telegram)
+- `[telegram] chat_id_file` — [[telegram]](#telegram)
+- `[telegram] prefix` — [[telegram]](#telegram)
+- `[telegram] notify_interval` — [[telegram]](#telegram)
+- `[telegram] alerts` — [[telegram]](#telegram)
+- `[telegram] daily_summary` — [[telegram]](#telegram)
+- `[telegram] host_dir` — [[telegram]](#telegram)
+- `[telegram] report_back` — [[telegram]](#telegram)
+- `[telegram] model_commands` — [[telegram]](#telegram)
+
+**[telegram.deny]** — [[telegram.deny]](#telegram)
+
+- `[telegram.deny] rules` — [[telegram.deny]](#telegram)
+- `[telegram.deny] wrapper` — [[telegram.deny]](#telegram)
+
+**[notify.tincan]** — [[notify.tincan]](#tincan-task-pings-notifytincan)
+
+- `[notify.tincan] enabled` — [[notify.tincan]](#tincan-task-pings-notifytincan)
+- `[notify.tincan] bin` — [[notify.tincan]](#tincan-task-pings-notifytincan)
+- `[notify.tincan] default_agent` — [[notify.tincan]](#tincan-task-pings-notifytincan)
+- `[notify.tincan] events` — [[notify.tincan]](#tincan-task-pings-notifytincan)
+- `[notify.tincan] timeout` — [[notify.tincan]](#tincan-task-pings-notifytincan)
+- `[notify.tincan] urgent` — [[notify.tincan]](#tincan-task-pings-notifytincan)
+
+**[telegram.assistant]** — [[telegram.assistant]](#telegram)
+
+- `[telegram.assistant] enabled` — [[telegram.assistant]](#telegram)
+- `[telegram.assistant] provider` — [[telegram.assistant]](#telegram)
+- `[telegram.assistant] timeout` — [[telegram.assistant]](#telegram)
+- `[telegram.assistant] session_max_idle` — [[telegram.assistant]](#telegram)
+
+**[telegram.watch]** — [[telegram.watch]](#telegram)
+
+- `[telegram.watch] enabled` — [[telegram.watch]](#telegram)
+- `[telegram.watch] stuck_after` — [[telegram.watch]](#telegram)
+- `[telegram.watch] quiet_hours` — [[telegram.watch]](#telegram)
+- `[telegram.watch] auto_actions` — [[telegram.watch]](#telegram)
+- `[telegram.watch] pr_check_interval` — [[telegram.watch]](#telegram)
+- `[telegram.watch] max_turns_per_day` — [[telegram.watch]](#telegram)
+
+**[dashboard]** — [[dashboard]](#dashboard)
+
+- `[dashboard] enabled` — [[dashboard]](#dashboard)
+- `[dashboard] bind` — [[dashboard]](#dashboard)
+- `[dashboard] public_url` — [[dashboard]](#dashboard)
+- `[dashboard] worker_page` — [[dashboard]](#dashboard)
+
+**[hub]** — [[hub]](#hub-mode-hub-and-worker)
+
+- `[hub] enabled` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] intake_labels` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] coding_labels` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] research_labels` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] review_labels` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] proof_labels` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] proof_class_label` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] coding_class_label` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] research_class_label` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] review_class_label` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] repos` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] poll_interval` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] status_poll_interval` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] retry_once` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] notify_agent` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] review_status_prefix` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] listen_agent` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] audit_comment` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] ack_timeout` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] cycle_max_age` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] placement` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] placement_max_load` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] upgrade_hold` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] command_token_file` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] assistant_worker` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] assistant_hosts` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] assistant_move_after` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] pr_watch` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] pr_watch_interval` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] pr_watch_quiet_after` — [[hub]](#hub-mode-hub-and-worker)
+- `[hub] pr_watch_max_tries` — [[hub]](#hub-mode-hub-and-worker)
+
+**[[worker]]** — [[[worker]]](#hub-mode-hub-and-worker)
+
+- `[[worker]] name` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] label` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] status_url` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] local` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] capabilities` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] proof` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] daytime_only` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] window` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] timezone` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] weekends` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] aliases` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] runner_lock` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] enabled` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] drain` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] hold` — [[[worker]]](#hub-mode-hub-and-worker)
+
+**[hub.allowed_workers]** — [[hub.allowed_workers]](#hub-mode-hub-and-worker)
+
+- `[hub.allowed_workers] "owner/<repo>"` — [[hub.allowed_workers]](#hub-mode-hub-and-worker)
+- `[hub.allowed_workers] coding` — [[hub.allowed_workers]](#hub-mode-hub-and-worker)
+
+**[hub.author_agents]** — [[hub.author_agents]](#hub-mode-hub-and-worker)
+
+- `[hub.author_agents] "<login>"` — [[hub.author_agents]](#hub-mode-hub-and-worker)
+
+**[hub.cost.coding]** — [[hub.cost.coding]](#hub-mode-hub-and-worker)
+
+- `[hub.cost.coding] cores` — [[hub.cost.coding]](#hub-mode-hub-and-worker)
+- `[hub.cost.coding] memory_mb` — [[hub.cost.coding]](#hub-mode-hub-and-worker)
+
+**[hub.cost.proof]** — [[hub.cost.proof]](#hub-mode-hub-and-worker)
+
+- `[hub.cost.proof] cores` — [[hub.cost.proof]](#hub-mode-hub-and-worker)
+- `[hub.cost.proof] memory_mb` — [[hub.cost.proof]](#hub-mode-hub-and-worker)
+
+**[hub.cost.research]** — [[hub.cost.research]](#hub-mode-hub-and-worker)
+
+- `[hub.cost.research] cores` — [[hub.cost.research]](#hub-mode-hub-and-worker)
+- `[hub.cost.research] memory_mb` — [[hub.cost.research]](#hub-mode-hub-and-worker)
+
+**[hub.router]** — [[hub.router]](#hub-mode-hub-and-worker)
+
+- `[hub.router] enabled` — [[hub.router]](#hub-mode-hub-and-worker)
+- `[hub.router] spark_provider` — [[hub.router]](#hub-mode-hub-and-worker)
+- `[hub.router] quota_threshold` — [[hub.router]](#hub-mode-hub-and-worker)
+- `[hub.router] easy_labels` — [[hub.router]](#hub-mode-hub-and-worker)
+- `[hub.router] normal_labels` — [[hub.router]](#hub-mode-hub-and-worker)
+- `[hub.router] hard_labels` — [[hub.router]](#hub-mode-hub-and-worker)
+
+**[hub.router.tiers]** — [[hub.router.tiers]](#hub-mode-hub-and-worker)
+
+- `[hub.router.tiers] easy` — [[hub.router.tiers]](#hub-mode-hub-and-worker)
+- `[hub.router.tiers] normal` — [[hub.router.tiers]](#hub-mode-hub-and-worker)
+- `[hub.router.tiers] hard` — [[hub.router.tiers]](#hub-mode-hub-and-worker)
+
+**[shared_config]** — [[shared_config]](#shared-config-shared_config)
+
+- `[shared_config] serve` — [[shared_config]](#shared-config-shared_config)
+- `[shared_config] hub_url` — [[shared_config]](#shared-config-shared_config)
+- `[shared_config] worker` — [[shared_config]](#shared-config-shared_config)
+- `[shared_config] poll_interval` — [[shared_config]](#shared-config-shared_config)
+
+**[hub_report]** — [[hub_report]](#hub-mode-hub-and-worker)
+
+- `[hub_report] hub_url` — [[hub_report]](#hub-mode-hub-and-worker)
+- `[hub_report] worker` — [[hub_report]](#hub-mode-hub-and-worker)
+- `[hub_report] heartbeat_interval` — [[hub_report]](#hub-mode-hub-and-worker)
+- `[hub_report] command_token_file` — [[hub_report]](#hub-mode-hub-and-worker)
+- `[hub_report] trust_plain_http` — [[hub_report]](#hub-mode-hub-and-worker)
+
+**[prompt_alert]** — [[prompt_alert]](#worker-human-prompt-and-cli-login-health-checks-prompt_alert)
+
+- `[prompt_alert] enabled` — [[prompt_alert]](#worker-human-prompt-and-cli-login-health-checks-prompt_alert)
+- `[prompt_alert] interval` — [[prompt_alert]](#worker-human-prompt-and-cli-login-health-checks-prompt_alert)
+- `[prompt_alert] login_check` — [[prompt_alert]](#worker-human-prompt-and-cli-login-health-checks-prompt_alert)
+- `[prompt_alert] login_interval` — [[prompt_alert]](#worker-human-prompt-and-cli-login-health-checks-prompt_alert)
+- `[prompt_alert] login_warn_before` — [[prompt_alert]](#worker-human-prompt-and-cli-login-health-checks-prompt_alert)
+
+**[upgrade]** — [[upgrade]](#follow-the-hubs-version-upgrade-follow_hub)
+
+- `[upgrade] follow_hub` — [[upgrade]](#follow-the-hubs-version-upgrade-follow_hub)
+
+**[log]** — [[log]](#service-stderr-file)
+
+- `[log] path` — [[log]](#service-stderr-file)
+- `[log] max_bytes` — [[log]](#service-stderr-file)
+- `[log] keep` — [[log]](#service-stderr-file)
+
+**[retry]** — [[retry]](#transient-retries)
+
+- `[retry] enabled` — [[retry]](#transient-retries)
+- `[retry] max_attempts` — [[retry]](#transient-retries)
+- `[retry] backoff` — [[retry]](#transient-retries)
+
+**[restart]** — [[restart]](#serve-restart-recovery)
+
+- `[restart] resume` — [[restart]](#serve-restart-recovery)
+
+**[selfheal]** — [[selfheal]](#self-heal)
+
+- `[selfheal] enabled` — [[selfheal]](#self-heal)
+- `[selfheal] reap` — [[selfheal]](#self-heal)
+- `[selfheal] settle` — [[selfheal]](#self-heal)
+- `[selfheal] cleanup` — [[selfheal]](#self-heal)
+- `[selfheal] check` — [[selfheal]](#self-heal)
+- `[selfheal] interval` — [[selfheal]](#self-heal)
+- `[selfheal] check_interval` — [[selfheal]](#self-heal)
+- `[selfheal] stuck_timeout` — [[selfheal]](#self-heal)
+- `[selfheal] artifact_age` — [[selfheal]](#self-heal)
+- `[selfheal] slot_grace` — [[selfheal]](#self-heal)
+- `[selfheal] disk_min_mb` — [[selfheal]](#self-heal)
+- `[selfheal] health_dir` — [[selfheal]](#self-heal)
+- `[selfheal] lock_files` — [[selfheal]](#self-heal)
+- `[selfheal] prune_dirs` — [[selfheal]](#self-heal)
+- `[selfheal] summary_names` — [[selfheal]](#self-heal)
+
+**[labels.<name>]** — [[labels.<name>]](#run-wall-clock-cap)
+
+- `[labels.<name>] run_timeout` — [[labels.<name>]](#run-wall-clock-cap)
+- `[labels.<name>] stall_resumes` — [[labels.<name>]](#run-wall-clock-cap)
+- `[labels.<name>] notify_agent` — [[labels.<name>]](#run-wall-clock-cap)
+
+**[host]** — [[host]](#host-resource-gate)
+
+- `[host] enabled` — [[host]](#host-resource-gate)
+- `[host] max_load` — [[host]](#host-resource-gate)
+- `[host] min_memory_mb` — [[host]](#host-resource-gate)
+- `[host] settle` — [[host]](#host-resource-gate)
+- `[host] max_total` — [[host]](#host-resource-gate)
+- `[host] max_testing` — [[host]](#host-resource-gate)
+- `[host] max_coding` — [[host]](#host-resource-gate)
+- `[host] max_research` — [[host]](#host-resource-gate)
+- `[host] max_heavy` — [[host]](#host-resource-gate)
+- `[host] adaptive` — [[host]](#host-resource-gate)
+- `[host] max_total_adaptive` — [[host]](#host-resource-gate)
+- `[host] adaptive_max_load` — [[host]](#host-resource-gate)
+- `[host] adaptive_min_available_pct` — [[host]](#host-resource-gate)
+
+**[gc]** — [[gc]](#cleanup-gc)
+
+- `[gc] daily` — [[gc]](#cleanup-gc)
+- `[gc] on_task_end` — [[gc]](#cleanup-gc)
+- `[gc] worktree_retention` — [[gc]](#cleanup-gc)
+- `[gc] shadow_min_age` — [[gc]](#cleanup-gc)
+- `[gc] pool_idle_days` — [[gc]](#cleanup-gc)
+- `[gc] pool_clean` — [[gc]](#cleanup-gc)
+- `[gc] pool_git_gc` — [[gc]](#cleanup-gc)
+- `[gc] min_free_gb` — [[gc]](#cleanup-gc)
+- `[gc] warn_size_gb` — [[gc]](#cleanup-gc)
+- `[gc] event_retention` — [[gc]](#cleanup-gc)
+- `[gc] run_retention` — [[gc]](#cleanup-gc)
+- `[gc] session_files` — [[gc]](#cleanup-gc)
+
+**[[provider]]** — [[[provider]]](#provider-capabilities)
+
+- `[[provider]] name` — [[[provider]]](#provider-capabilities)
+- `[[provider]] kind` — [[[provider]]](#provider-capabilities)
+- `[[provider]] enabled` — [[[provider]]](#provider-capabilities)
+- `[[provider]] cache_window` — [[[provider]]](#provider-capabilities)
+- `[[provider]] system_prompt_flag` — [[[provider]]](#provider-capabilities)
+- `[[provider]] keep_alive` — [[[provider]]](#provider-capabilities)
+- `[[provider]] keepwarm` — [[[provider]]](#provider-capabilities)
+- `[[provider]] keepwarm_max_pings` — [[[provider]]](#provider-capabilities)
+- `[[provider]] plugin` — [[[provider]]](#provider-capabilities)
+- `[[provider]] config_overrides` — [[[provider]]](#provider-capabilities)
+- `[[provider]] fallback_models` — [[[provider]]](#provider-capabilities)
+- `[[provider]] preset` — [[[provider]]](#provider-capabilities)
+- `[[provider]] model` — [[[provider]]](#provider-capabilities)
+
+**[[provider.quota]]** — [[[provider.quota]]](#plan-usage-read-only)
+
+- `[[provider.quota]] window` — [[[provider.quota]]](#plan-usage-read-only)
+- `[[provider.quota]] budget` — [[[provider.quota]]](#plan-usage-read-only)
+- `[[provider.quota]] unit` — [[[provider.quota]]](#plan-usage-read-only)
+- `[[provider.quota]] threshold` — [[[provider.quota]]](#plan-usage-read-only)
+
+**[proof]** — [[proof]](#loop-count-by-cost-proof-loop_count_)
+
+- `[proof] app_repos` — [[proof]](#loop-count-by-cost-proof-loop_count_)
+- `[proof] standing_approval` — [[proof]](#loop-count-by-cost-proof-loop_count_)
+- `[proof] scope_file` — [[proof]](#loop-count-by-cost-proof-loop_count_)
+- `[proof] simulator_idle_shutdown_minutes` — [[proof]](#loop-count-by-cost-proof-loop_count_)
+- `[proof] emulator_idle_shutdown_minutes` — [[proof]](#loop-count-by-cost-proof-loop_count_)
+- `[proof] loop_count_fast` — [[proof]](#loop-count-by-cost-proof-loop_count_)
+- `[proof] loop_count_slow` — [[proof]](#loop-count-by-cost-proof-loop_count_)
+- `[proof] loop_minutes_threshold` — [[proof]](#loop-count-by-cost-proof-loop_count_)
+
+**[proof.repo.<name>]** — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+
+- `[proof.repo.<name>] config_only_globs` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] config_only_loop_flows` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] carry_over` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] preflight` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] env_file` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] ios_bundle_id` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] android_package` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+
+**Also documented here** (in the section, not as an assignment in the example file)
+- `[telegram.assistant] providers` — [[telegram.assistant]](#telegram)
+- `[telegram.agent] enabled` — [[telegram.agent]](#telegram)
+- `[telegram.agent] owner` — [[telegram.agent]](#telegram)
+- `[telegram.items] enabled` — [[telegram.items]](#telegram)
+- `[telegram.automations] enabled` — [[telegram.automations]](#telegram)
+- `[telegram.automations] pr_check_interval` — [[telegram.automations]](#telegram)
+- `[telegram.suggestions] enabled` — [[telegram.suggestions]](#telegram)
+- `[telegram.suggestions] every` — [[telegram.suggestions]](#telegram)
+- `[telegram.suggestions] focus` — [[telegram.suggestions]](#telegram)
+- `[telegram.suggestions] max_turns_per_day` — [[telegram.suggestions]](#telegram)
+- `[telegram.skills] enabled` — [[telegram.skills]](#telegram)
+- `[slack] enabled` — [[slack]](#slack-slack)
+- `[slack] word_commands` — [[slack]](#slack-slack)
+- `[slack] mention_channels` — [[slack]](#slack-slack)
+- `[lessons] enabled` — [[lessons]](#lessons)
+- `[lessons] provider` — [[lessons]](#lessons)
+- `[lessons] ttl` — [[lessons]](#lessons)
+- `[selfcheck] enabled` — [[selfcheck]](#self-check-selfcheck)
+- `[swarm_awareness] enabled` — [[swarm_awareness]](#swarm-awareness)
+- `[verify] pass_env` — [Verify environment](#verify-environment)
+- `[[repo]] pr_watch` — [[[repo]]](#repos)
+- `[[provider]] keepwarm_min_tokens` — [[[provider]]](#provider-capabilities)
+
+
 ### Upgrading: app-specific values are config keys
 
 Values that older releases had built in are config keys now, with neutral
@@ -520,6 +979,13 @@ enabled = true
 bind = "<tailscale-ip>"
 ```
 
+The extra listener a `bind` other than `listen` opens is read-only and checks
+`Host` (#555): the bind address or name, loopback, an exact `allowed_hosts`
+entry and the machine's MagicDNS name are taken; any other name gets 403. Its
+`tasks/<key>/result` links need the bearer token (the `/mcp` token): a task's
+result and diff answer without it only to a request made on the machine
+itself.
+
 `public_url` (optional) is the link Telegram `/ui` sends. Unset: atr tries
 `tailscale serve status --json`, then falls back to the local URL. Which
 file the key is read from depends on the host: see the table below.
@@ -706,7 +1172,7 @@ Every Telegram path that queues a task (typed `/add`, an assistant-proposed
 `ATR: /add …`) posts a summary (workspace, provider, model, agent, prompt
 preview) with **Confirm** / **Cancel**. It queues only after Confirm from
 an allowed private chat and user. Cancel or a stale button (pending
-proposals are keyed by id, expire after 2 minutes, and are dropped on
+proposals are keyed by id, expire after 10 minutes, and are dropped on
 restart) is a no-op with a short reply. Plain assistant Q&A (including
 `@provider …`) does not need Confirm.
 
@@ -1084,8 +1550,10 @@ scrolling inside when long, one block per row on a phone). It lists the
 open items (those that need you first, then the newest change), each with
 its status, what is next (the open question and its options, or what done
 means), how many tasks, pull requests and issues it links, and when it last
-changed, then the items closed in the last 7 days. No task keys and no
-buttons: the page stays read-only. Where it shows: the hub dashboard (`/`
+changed, then the items closed in the last 7 days. No task keys. The
+Items box has no action buttons. The rest of the page can still change
+the view (theme, tabs, filters) and stays
+read-only. Where it shows: the hub dashboard (`/`
 of the hub service) when the bot runs in the hub service, and this machine's
 page (`/`, or `/machine` on a hub) when the bot runs in a single process.
 With the bot in the worker service of a split host the items are in the
@@ -1641,11 +2109,13 @@ Exhausting them does not cool the provider.
 A task that pinned a provider (`--provider`, `provider:` label, `--model`, or
 a compare-arm strict pin) does **not** overflow to another provider when the
 cap is exhausted; the task goes to `needs_attention` unless you allow
-overflow. Unpinned tasks still overflow. Real usage-limit overflow is
-unchanged.
+overflow. A strict pin (`--model` or a compare-arm strict pin) never
+overflows on cap, even with `overflow_on_cap = true`. Unpinned tasks still
+overflow. Real usage-limit overflow is unchanged.
 
 Precedence for the cap, resume budget, and overflow flag: **task > label >
-global / provider default**.
+global / provider default**, so a label's `overflow_on_cap` wins over the
+top-level flag.
 
 ```toml
 # omit = overflow on cap only when the task did not pin a provider
@@ -2453,6 +2923,7 @@ hub_url = ""                  # base URL of the hub's listener, e.g. "https://mh
 worker = ""                   # this host's [[worker]] name on the hub; required with hub_url
 heartbeat_interval = "30s"    # 5s to 10m; a task report goes out within about 2s regardless
 command_token_file = ""       # file with the hub's key: this bot sends it to POST /hub/command, the worker checks it on POST /worker/chat, and reports carry it; empty = all three off
+trust_plain_http = false      # true = act on a plain-http hub_url to another host (only on a network that already encrypts between hosts)
 ```
 
 `hub_url` must start with `http://` or `https://` and hold no user, query or
@@ -2460,6 +2931,28 @@ fragment. A trailing `/hub/report` is accepted. A process that is both the hub
 and its `local = true` worker reports in process and needs none of this. The
 hub needs no key for reports: it accepts them from any `[[worker]]` it lists.
 Chat commands sent to the hub need one (`command_token_file`, below).
+
+Use `https://` for a hub on another host (for example Tailscale Serve), or
+`http://` to loopback for a hub on this host. With a plain `http://` hub_url
+to another host (#555) the worker still reports, but it does not act on what
+the hub answers, since anyone on the path could change it: it ignores the
+hub's `cancel` list (a chat `/drain <worker> --cancel` cancels nothing there),
+its `drain` word (the worker's page does not say draining) and the upgrade
+slot and hold, so `[upgrade] follow_hub` stays off. The key is never sent over
+it either. Delivery is not protected: the worker still takes the hub's
+"stored" answer for its held cards and chat replies, so someone on the path
+can drop or fake those; only `https://` protects them. It logs one warning, and `atr doctor` warns with `hub report
+transport`. `trust_plain_http = true` acts on the answers again; set it only
+on a network that already encrypts and authenticates traffic between hosts
+(a VPN or tailnet). The hub reads a worker's `/status` without following
+redirects, and warns (in its log at start and in `atr doctor`, `hub worker
+<name> transport`) about a `status_url` that is plain http to another host.
+
+`command_token_file` is one key shared by the hub and every worker: any host
+that holds it can drain workers on the hub, send reports under any worker's
+name, and on every worker run task commands, listings and provider switches,
+and queue same-branch tasks. Treat every holder as fully trusted
+([hub-and-workers.md](hub-and-workers.md#trust-model-one-shared-key)).
 
 Compute-aware placement (all optional; see [HUB.md](HUB.md#compute-aware-placement)):
 
@@ -3023,7 +3516,7 @@ with the reason in `<name>.error.txt` if it could not be parsed or queued
 
 `atr add "…"` (optional `--dir` / `--repo` / `--output`) and `POST /tasks`
 enqueue a generic task. `GET /tasks/{key}` and `GET /tasks/{key}/result` read
-it back. Output kinds: `reply` (default, answer the source), `pr`,
+it back (`/result` needs the bearer token unless asked on the machine itself, #555). Output kinds: `reply` (default, answer the source), `pr`,
 `issue_comment`, `branch`, `patch`, `text`, `webhook`.
 `POST /tasks` accepts optional header `Idempotency-Key` (JSON `idempotency_key`
 is a fallback) and optional `files` / `attachments` (`name` plus `text` or
@@ -3036,7 +3529,9 @@ same `idempotency_key` and `files` arguments.
 
 `atr submit` talks to the local HTTP API (`127.0.0.1:7420`). If serve is down
 it writes SQLite directly. Exit `0` = accepted, `75` = the task was busy so
-the message was queued, `1` = error. `atr add` uses `POST /tasks` the same way.
+the message was queued, `1` = error. `atr add` uses `POST /tasks` the same way
+and sends a fresh `Idempotency-Key` on that create, so one add is one task if
+the request is delivered twice.
 
 ## Service and edits
 

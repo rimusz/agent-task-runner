@@ -1,6 +1,7 @@
 use crate::config::{Config, HandoffConfig};
 use crate::db::{Db, EventRow, Task};
 use crate::runner::RunResult;
+use crate::util::GitRun;
 use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
@@ -437,7 +438,7 @@ fn git(worktree: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(worktree)
         .args(args)
-        .output();
+        .git_output();
     match out {
         Ok(o) => {
             let mut s = String::from_utf8_lossy(&o.stdout).into_owned();

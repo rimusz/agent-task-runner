@@ -910,7 +910,6 @@ fn warn_fail(err: &impl std::fmt::Display) {
 mod tests {
     use super::*;
     use crate::notify::{self, Event};
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture_bin() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh")
@@ -1411,12 +1410,6 @@ notify_agent = "other"
         }
     }
 
-    fn chmod_x(p: &Path) {
-        let mut perms = std::fs::metadata(p).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(p, perms).unwrap();
-    }
-
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn wait_log(p: &Path, needle: &str, timeout: Duration) -> String {
@@ -1439,8 +1432,7 @@ notify_agent = "other"
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("tincan");
-        std::fs::copy(fixture_bin(), &bin).unwrap();
-        chmod_x(&bin);
+        crate::test_exec::copy_exec(fixture_bin(), &bin);
         std::env::set_var("ATR_TINCAN_SECRET", "nope");
         std::env::set_var("TINC_MARKER", "keep");
         let cfg = parse(&format!(
@@ -1487,8 +1479,7 @@ urgent = true
     fn timeout_and_failure_do_not_panic() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("tincan");
-        std::fs::copy(fixture_bin(), &bin).unwrap();
-        chmod_x(&bin);
+        crate::test_exec::copy_exec(fixture_bin(), &bin);
         std::fs::write(format!("{}.sleep", bin.display()), "5\n").unwrap();
         let t0 = Instant::now();
         let err = run_tincan(
@@ -1524,8 +1515,7 @@ urgent = true
     fn notify_ctx_returns_before_slow_child() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("tincan");
-        std::fs::copy(fixture_bin(), &bin).unwrap();
-        chmod_x(&bin);
+        crate::test_exec::copy_exec(fixture_bin(), &bin);
         std::fs::write(format!("{}.sleep", bin.display()), "3\n").unwrap();
         let mut cfg = parse(&format!(
             r#"
@@ -1569,8 +1559,7 @@ default_agent = "app-team"
     fn copy_bin() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("tincan");
-        std::fs::copy(fixture_bin(), &bin).unwrap();
-        chmod_x(&bin);
+        crate::test_exec::copy_exec(fixture_bin(), &bin);
         (dir, bin)
     }
 

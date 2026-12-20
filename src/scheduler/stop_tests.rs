@@ -13,13 +13,12 @@ use std::time::Instant;
 /// on a busy host (a CI runner in the middle of the test run) it keeps a
 /// queued task queued, and these tests are about the stop, not about it.
 fn world(dir: &Path, extra: &str) -> (PathBuf, Arc<Shared>) {
-    use std::os::unix::fs::PermissionsExt;
     let repo = dir.join("app");
     if !repo.exists() {
         crate::worktree::init_sample_repo(&repo).unwrap();
     }
     let cli = dir.join("claude");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &cli,
         format!(
             r#"#!/bin/sh
@@ -39,9 +38,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"done","se
 "#,
             d = dir.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     std::fs::write(dir.join("p.md"), "sys\n").unwrap();
     let cfg_path = dir.join("c.toml");
     std::fs::write(

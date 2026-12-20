@@ -707,7 +707,7 @@ cli = "{cli}"
     shared.db.finish_run(warm_run, "success", Some(0)).unwrap();
     let grok_run = shared.db.start_run("done-grok", "grok", "m").unwrap();
     shared.db.finish_run(grok_run, "success", Some(0)).unwrap();
-    let keys = order_runnable(&shared).unwrap();
+    let keys = order_runnable(&shared, &mut DispatchPauses::default(), None).unwrap();
     assert_eq!(keys[0], "warm", "in-window follow-up first: {keys:?}");
     assert_eq!(
         keys[1], "batch",
@@ -1149,12 +1149,53 @@ priority = 10
         .db
         .enqueue_message("test-new", "test", "test")
         .unwrap();
-    let keys = order_runnable(&shared).unwrap();
+    let keys = order_runnable(&shared, &mut DispatchPauses::default(), None).unwrap();
     assert_eq!(
         keys[0], "test-new",
         "priority 0 before priority 10: {keys:?}"
     );
     assert_eq!(keys[1], "code-old", "{keys:?}");
+}
+
+#[tokio::test]
+async fn order_runnable_isolates_full_pass_and_single_key_sees_only_its_own_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = class_cfg(dir.path(), "");
+    let shared = Arc::new(crate::app::Shared::from_config(dir.path().join("c.toml"), cfg).unwrap());
+    shared.db.upsert_task("cli-bad", "/repo", None).unwrap();
+    shared.db.upsert_task("good-1", "/repo", None).unwrap();
+    shared.db.enqueue_message("cli-bad", "m", "test").unwrap();
+    shared.db.enqueue_message("good-1", "m", "test").unwrap();
+    // Corrupt one integer column so get_task("cli-bad") fails with InvalidColumnType
+    // while runnable_keys() and get_task("good-1") keep succeeding.
+    let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+    conn.execute(
+        "UPDATE tasks SET stall_retries = 'not-an-int' WHERE key = 'cli-bad'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Full pass (isolate = true): logs, pauses cli-bad, and keeps good-1 first.
+    let mut pauses = DispatchPauses::default();
+    let keys = order_runnable(&shared, &mut pauses, None).unwrap();
+    assert_eq!(keys, vec!["good-1".to_string(), "cli-bad".to_string()]);
+
+    // Single-key path: the asked key's own error comes back, and dispatch_key
+    // surfaces it.
+    assert!(
+        order_runnable(&shared, &mut DispatchPauses::default(), Some("cli-bad")).is_err(),
+        "single-key order_runnable must return that key's get_task error"
+    );
+    // Another key's poisoned row does not fail a single-key pass.
+    let mut one = DispatchPauses::default();
+    let keys = order_runnable(&shared, &mut one, Some("good-1")).unwrap();
+    assert_eq!(keys, vec!["good-1".to_string()]);
+    assert!(!one.paused("cli-bad", std::time::Instant::now()));
+    assert!(
+        dispatch_key(&shared, "cli-bad").await.is_err(),
+        "single-key dispatch_key must surface get_task error to TUI/ask"
+    );
 }
 
 fn ollama_cfg(dir: &std::path::Path) -> crate::config::Config {
@@ -1473,6 +1514,123 @@ fn wait_exit(child: &mut std::process::Child, ms: u64) -> bool {
     false
 }
 
+/// The state `lessons::reflect` is in after its CLI exited and before it
+/// records the outcome: the hidden reflect task `running`, its run open with
+/// a gone PID, and no in-flight entry (reflect runs never have one).
+fn open_reflect_run_with_exited_cli(shared: &Shared, key: &str) -> i64 {
+    let rkey = crate::lessons::reflect_key(key);
+    shared
+        .db
+        .upsert_task_spec(
+            &rkey,
+            "",
+            None,
+            Some("none"),
+            Some("text"),
+            None,
+            Some("cli"),
+        )
+        .unwrap();
+    shared
+        .db
+        .set_task_role(&rkey, crate::lessons::REFLECT_ROLE)
+        .unwrap();
+    shared.db.set_status(&rkey, "running").unwrap();
+    let run = shared.db.start_run(&rkey, "claude", "m").unwrap();
+    let mut child = spawn_sleeper();
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    run
+}
+
+/// #605: reconcile ran between the reflect CLI's exit and `reflect`
+/// recording its outcome. Selfheal reaped the run and re-queued the hidden
+/// task with a continue message, so the dispatcher ran it a second time as
+/// a normal task (two reflect runs).
+#[test]
+fn reconcile_leaves_a_live_reflect_run_to_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let run = open_reflect_run_with_exited_cli(&shared, "work-605");
+    let rkey = crate::lessons::reflect_key("work-605");
+
+    reconcile(&shared).unwrap();
+
+    let t = shared.db.get_task(&rkey).unwrap().unwrap();
+    assert_eq!(t.status, "running", "{}", t.result_text);
+    assert!(t.result_text.is_empty(), "{}", t.result_text);
+    assert!(shared.db.pending_messages(&rkey).unwrap().is_empty());
+    assert!(!shared.db.runnable_keys().unwrap().contains(&rkey));
+    assert_eq!(shared.db.open_run_for_task(&rkey).unwrap(), Some(run));
+    // `reflect` then records its own outcome: one run, nothing to dispatch.
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    shared.db.set_status(&rkey, "done").unwrap();
+    reconcile(&shared).unwrap();
+    let runs = shared.db.list_runs(Some(&rkey)).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome.as_deref(), Some("success"));
+    assert_eq!(shared.db.get_task(&rkey).unwrap().unwrap().status, "done");
+}
+
+/// #605: a reflect row queued with a pending message (selfheal did this
+/// before the fix) is never claimed and run by the dispatcher as a task.
+#[tokio::test]
+async fn dispatch_never_runs_a_queued_reflect_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let rkey = crate::lessons::reflect_key("work-607");
+    shared.db.upsert_task(&rkey, "/etc", None).unwrap();
+    shared
+        .db
+        .set_task_role(&rkey, crate::lessons::REFLECT_ROLE)
+        .unwrap();
+    shared.db.set_status(&rkey, "queued").unwrap();
+    shared
+        .db
+        .enqueue_message(&rkey, crate::prompt::REAP_CONTINUE, "selfheal")
+        .unwrap();
+    assert!(shared.db.runnable_keys().unwrap().contains(&rkey));
+
+    dispatch_available(&shared).await.unwrap();
+
+    assert_eq!(shared.db.get_task(&rkey).unwrap().unwrap().status, "queued");
+    assert!(!crate::util::lock_or_recover(&shared.inflight).contains_key(&rkey));
+    assert!(shared.db.list_runs(Some(&rkey)).unwrap().is_empty());
+    assert_eq!(shared.db.pending_messages(&rkey).unwrap().len(), 1);
+}
+
+/// A reflect run left open by a dead `atr serve` is failed, never re-queued
+/// by selfheal or restart recovery: the dispatcher must not run it (#605).
+#[test]
+fn a_dead_owners_reflect_run_is_failed_not_requeued() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let run = open_reflect_run_with_exited_cli(&shared, "work-606");
+    let rkey = crate::lessons::reflect_key("work-606");
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner(&rkey, None).unwrap();
+    // A reflect row the dispatcher wrongly ran before this fix has a
+    // worktree, which is what restart recovery needs to resume a task.
+    let wt = dir.path().join("reflect-wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    shared
+        .db
+        .set_worktree(&rkey, &wt.display().to_string())
+        .unwrap();
+
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 0);
+    assert!(reconcile(&shared).unwrap() >= 1);
+
+    let t = shared.db.get_task(&rkey).unwrap().unwrap();
+    assert_eq!(t.status, "failed", "{}", t.result_text);
+    assert!(shared.db.pending_messages(&rkey).unwrap().is_empty());
+    assert!(!shared.db.runnable_keys().unwrap().contains(&rkey));
+    let runs = shared.db.list_runs(Some(&rkey)).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome.as_deref(), Some("failed"));
+}
+
 #[test]
 fn reap_orphans_at_start_kills_left_over_cli_and_selfheal_requeues() {
     // Regression (#5 item 5): serve was SIGKILLed while a CLI ran in its
@@ -1504,14 +1662,19 @@ fn reap_orphans_at_start_kills_left_over_cli_and_selfheal_requeues() {
 
 #[test]
 fn reap_orphans_at_start_leaves_unrelated_or_inflight_pids_alone() {
-    // A reused PID that is not the provider's CLI must never be killed,
-    // and neither may a run this serve is still tracking.
+    // A reused PID (start token mismatch) must never be killed, and neither
+    // may a run this serve is still tracking.
     let dir = tempfile::tempdir().unwrap();
-    let shared = shared_with_cli(dir.path(), "/bin/true");
+    let shared = shared_with_cli(dir.path(), "/bin/sleep");
     let mut child = spawn_sleeper();
     shared.db.upsert_task("task-reused", "/etc", None).unwrap();
     let run = shared.db.start_run("task-reused", "claude", "").unwrap();
-    shared.db.set_run_pid(run, child.id()).unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run, child.id(), Some("stale-start-token"))
+        .unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-reused", None).unwrap();
     assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
     assert!(child.try_wait().unwrap().is_none(), "unrelated PID killed");
 
@@ -1535,6 +1698,276 @@ fn reap_orphans_at_start_leaves_unrelated_or_inflight_pids_alone() {
     assert!(child.try_wait().unwrap().is_none(), "in-flight CLI killed");
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Spawn an unrelated process in its own process group whose command line
+/// mentions `claude` (the provider CLI name). Used to prove orphan cleanup
+/// trusts the OS start token rather than substring `ps` matching (#556).
+/// Cleans up its whole process group on drop.
+struct UnrelatedGroup(std::process::Child);
+
+impl UnrelatedGroup {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+    fn is_alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+    fn stop(&mut self) {
+        crate::runner::terminate_tree_now(self.0.id());
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for UnrelatedGroup {
+    fn drop(&mut self) {
+        crate::runner::terminate_tree_now(self.0.id());
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_unrelated_mentioning_claude() -> UnrelatedGroup {
+    use std::os::unix::process::CommandExt;
+    UnrelatedGroup(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 60; true", "claude"])
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn reap_orphans_at_start_matches_by_start_token_not_cli_name() {
+    // Provider CLI name in config does not match `sleep`, yet the recorded
+    // start token matches the live orphaned child: reap kills it by token.
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/usr/local/bin/claude");
+    let mut child = spawn_sleeper();
+    shared.db.upsert_task("task-match", "/etc", None).unwrap();
+    shared.db.set_status("task-match", "running").unwrap();
+    let run = shared.db.start_run("task-match", "claude", "").unwrap();
+    shared.db.set_run_pid(run, child.id()).unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-match", None).unwrap();
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 1);
+    assert!(
+        wait_exit(&mut child, 5000),
+        "matching-token CLI must be killed"
+    );
+}
+
+#[test]
+fn reused_pid_mentioning_claude_is_not_killed_and_task_is_not_wedged() {
+    // Regression (#556): PID reuse by an unrelated process whose command line
+    // contains `claude` must neither tree-kill that process nor wedge the
+    // task in `running` forever.
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/usr/local/bin/claude");
+    crate::util::write_or_recover(&shared.config)
+        .selfheal
+        .enabled = false;
+    let mut unrelated = spawn_unrelated_mentioning_claude();
+    shared.db.upsert_task("task-reused", "/etc", None).unwrap();
+    shared.db.set_status("task-reused", "running").unwrap();
+    let run = shared.db.start_run("task-reused", "claude", "").unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run, unrelated.id(), Some("old-process-start-token"))
+        .unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner("task-reused", None).unwrap();
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
+    assert!(
+        unrelated.is_alive(),
+        "unrelated process mentioning claude must not be killed"
+    );
+
+    // Reconcile treats the mismatched token as gone and fails the run/task.
+    assert!(reconcile(&shared).unwrap() >= 1);
+    let t = shared.db.get_task("task-reused").unwrap().unwrap();
+    assert_eq!(t.status, "failed", "reused PID must not wedge task running");
+    assert!(shared.db.open_runs().unwrap().is_empty());
+    assert!(
+        unrelated.is_alive(),
+        "reconcile must not kill unrelated process"
+    );
+
+    // With restart.resume enabled and a worktree present, recover_restart_orphans
+    // sees the reused PID as gone and resumes without killing the unrelated process.
+    let wt = dir.path().join("wt-reused");
+    std::fs::create_dir_all(&wt).unwrap();
+    shared
+        .db
+        .upsert_task("task-reused-resume", "/etc", None)
+        .unwrap();
+    shared
+        .db
+        .set_status("task-reused-resume", "running")
+        .unwrap();
+    shared
+        .db
+        .set_worktree("task-reused-resume", &wt.display().to_string())
+        .unwrap();
+    let run2 = shared
+        .db
+        .start_run("task-reused-resume", "claude", "")
+        .unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run2, unrelated.id(), Some("old-process-start-token"))
+        .unwrap();
+    shared.db.set_run_owner(run2, None).unwrap();
+    shared
+        .db
+        .set_task_owner("task-reused-resume", None)
+        .unwrap();
+    assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
+    assert_eq!(
+        shared
+            .db
+            .get_task("task-reused-resume")
+            .unwrap()
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert!(unrelated.is_alive());
+
+    // Force-cancel across processes must not tree-kill on a mismatched token either.
+    shared
+        .db
+        .upsert_task("task-reused-cancel", "/etc", None)
+        .unwrap();
+    shared
+        .db
+        .set_status("task-reused-cancel", "running")
+        .unwrap();
+    let run3 = shared
+        .db
+        .start_run("task-reused-cancel", "claude", "")
+        .unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run3, unrelated.id(), Some("old-process-start-token"))
+        .unwrap();
+    shared.cancel("task-reused-cancel", true).unwrap();
+    assert!(
+        unrelated.is_alive(),
+        "force-cancel must not kill reused PID"
+    );
+    assert_eq!(
+        shared
+            .db
+            .get_task("task-reused-cancel")
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert!(shared
+        .db
+        .open_run_for_task("task-reused-cancel")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn missing_pid_start_token_keeps_worktree_until_process_exits() {
+    // Migrated legacy row (`pid` set, `pid_started` NULL) whose PID is alive:
+    // identity is unknown, so atr must never tree-kill on a bare PID match,
+    // and must not let go of the worktree either. The run stays open, the
+    // task is parked in `needs_attention`, nothing is dispatched, and the
+    // tree stays blocked until the process exits (#556).
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_cli(dir.path(), "/usr/local/bin/claude");
+    let wt = dir.path().join("wt-legacy");
+    std::fs::create_dir_all(&wt).unwrap();
+    let mut unrelated = spawn_unrelated_mentioning_claude();
+    let key = "task-legacy";
+    shared.db.upsert_task(key, "/etc", None).unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    shared
+        .db
+        .set_worktree(key, &wt.display().to_string())
+        .unwrap();
+    let run = shared.db.start_run(key, "claude", "").unwrap();
+    shared
+        .db
+        .set_run_pid_with_token(run, unrelated.id(), None)
+        .unwrap();
+    shared.db.set_run_owner(run, None).unwrap();
+    shared.db.set_task_owner(key, None).unwrap();
+    shared.db.enqueue_message(key, "follow-up", "test").unwrap();
+
+    assert_eq!(reap_orphans_at_start(&shared).unwrap(), 0);
+    assert!(
+        unrelated.is_alive(),
+        "missing-token row must never tree-kill on bare PID"
+    );
+    assert_eq!(
+        recover_restart_orphans(&shared).unwrap(),
+        0,
+        "missing-token row with live PID must not auto-resume"
+    );
+
+    reconcile(&shared).unwrap();
+    let t = shared.db.get_task(key).unwrap().unwrap();
+    assert_eq!(t.status, "needs_attention");
+    assert_eq!(t.result_text, super::reconcile::UNVERIFIED_RUN_PARKED);
+    assert_eq!(shared.db.open_run_for_task(key).unwrap(), Some(run));
+    assert!(unrelated.is_alive(), "reconcile must not kill it");
+
+    // The pending message is not dispatched, and the tree stays taken.
+    assert!(!shared.db.runnable_keys().unwrap().iter().any(|k| k == key));
+    super::dispatch::dispatch_key(&shared, key).await.unwrap();
+    assert_eq!(shared.db.list_runs(Some(key)).unwrap().len(), 1);
+    assert_eq!(shared.db.pending_messages(key).unwrap().len(), 1);
+    assert_eq!(
+        shared.db.get_task(key).unwrap().unwrap().status,
+        "needs_attention"
+    );
+    assert_eq!(
+        shared
+            .db
+            .worktree_blocked_by(&wt, "task-other", &[])
+            .unwrap()
+            .as_deref(),
+        Some(key)
+    );
+
+    // Force-cancel refuses: it can neither kill the bare PID nor free the tree.
+    assert!(shared.cancel(key, true).is_err());
+    assert!(
+        unrelated.is_alive(),
+        "force-cancel must never kill bare PID without start token"
+    );
+    assert_eq!(shared.db.open_run_for_task(key).unwrap(), Some(run));
+    assert_eq!(
+        shared
+            .db
+            .worktree_blocked_by(&wt, "task-other", &[])
+            .unwrap()
+            .as_deref(),
+        Some(key)
+    );
+
+    // Once the process exits, the run is reclaimed and the message re-queued.
+    unrelated.stop();
+    reconcile(&shared).unwrap();
+    let t = shared.db.get_task(key).unwrap().unwrap();
+    assert!(shared.db.open_run_for_task(key).unwrap().is_none());
+    assert_eq!(t.status, "queued", "{}", t.result_text);
+    assert_ne!(t.result_text, super::reconcile::UNVERIFIED_RUN_PARKED);
+    assert_eq!(
+        shared
+            .db
+            .worktree_blocked_by(&wt, "task-other", &[])
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -2318,10 +2751,8 @@ fn provider_hint_wins_over_config_order() {
 }
 
 fn fake_cli(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join(name);
-    std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_exec(&p, "#!/bin/sh\nexit 0\n");
     p
 }
 
@@ -2408,9 +2839,7 @@ fn desktop_tasks_wait_for_unlocked_session() {
     // Fake session probe: ready only while the flag file exists.
     let probe = dir.path().join("fake-session");
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&probe, format!("#!/bin/sh\ntest -e '{}'\n", flag.display())).unwrap();
-        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&probe, format!("#!/bin/sh\ntest -e '{}'\n", flag.display()));
     }
     let locked = needs_cfg(dir.path(), &probe.display().to_string());
     let db = Db::open(&dir.path().join("state.db")).unwrap();
@@ -2859,6 +3288,7 @@ fn is_cap_same_session_retry_requires_resumed_cap_run() {
         provider: "claude".into(),
         model: Some("opus".into()),
         pid: None,
+        pid_started: None,
         started: String::new(),
         ended: None,
         outcome: Some("run_timeout".into()),
@@ -2909,7 +3339,6 @@ fn is_cap_same_session_retry_requires_resumed_cap_run() {
 
 #[tokio::test]
 async fn run_claimed_stops_proof_lane_on_hard_flow_failure() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("app-repo");
     crate::worktree::init_sample_repo(&repo).unwrap();
@@ -2920,7 +3349,7 @@ async fn run_claimed_stops_proof_lane_on_hard_flow_failure() {
     let flow_log = run_dir.join("flow.log");
 
     let cli = dir.path().join("fake-claude");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &cli,
         format!(
             r#"#!/bin/sh
@@ -2943,9 +3372,7 @@ done
             flow_log.display(),
             lanes.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let prompt_file = dir.path().join("p.md");
     std::fs::write(&prompt_file, "sys\n").unwrap();
@@ -3033,7 +3460,6 @@ run_timeout = "60s"
 
 #[tokio::test]
 async fn run_claimed_cap_retry_does_not_fail_with_false_tests_modified() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("app-repo");
     crate::worktree::init_sample_repo(&repo).unwrap();
@@ -3055,16 +3481,14 @@ async fn run_claimed_cap_retry_does_not_fail_with_false_tests_modified() {
     git(&repo, &["commit", "-m", "tests on develop"]);
 
     let cli = dir.path().join("fake-claude");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &cli,
         r#"#!/bin/sh
 cat >/dev/null
 echo '{"type":"system","subtype":"init","session_id":"sess-cap-1"}'
 echo '{"type":"result","subtype":"success","result":"finished retry","usage":{"input_tokens":10,"output_tokens":5}}'
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let prompt_file = dir.path().join("p.md");
     std::fs::write(&prompt_file, "sys\n").unwrap();
@@ -4402,6 +4826,147 @@ fn finish_waiting_stores_the_final_message_before_the_task_shows_waiting() {
 }
 
 #[test]
+fn finish_waiting_patch_diff_timeout_parks_needs_attention_without_finished_notify() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "t"],
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+        &["config", "core.fsmonitor", "sleep 20 #"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("edit.txt"), "hello\n").unwrap();
+
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let cli = existing_true_cli();
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{repo}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[hub_report]
+enabled = true
+hub_url = "http://127.0.0.1:1"
+worker = "w1"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+        repo = repo.display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    // Direct alert cards into `meta` (`hub_alert:*`) synchronously so we can
+    // inspect exactly which notify events fired.
+    shared.db.meta_set("hub_chat_alerts", "1").unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE seen_statuses (status TEXT);
+             CREATE TRIGGER record_status AFTER UPDATE OF status ON tasks
+             BEGIN INSERT INTO seen_statuses VALUES (NEW.status); END;",
+        )
+        .unwrap();
+    }
+
+    let key = "patch-timeout";
+    let patch_out = dir.path().join("out.patch");
+    shared
+        .db
+        .upsert_task_spec(
+            key,
+            &repo.to_string_lossy(),
+            None,
+            Some("git"),
+            Some("patch"),
+            Some(&patch_out.to_string_lossy()),
+            Some("cli"),
+        )
+        .unwrap();
+    shared
+        .db
+        .set_worktree(key, &repo.to_string_lossy())
+        .unwrap();
+    shared.db.set_status(key, "running").unwrap();
+    let run = shared.db.start_run(key, "claude", "m").unwrap();
+    shared
+        .db
+        .insert_event(
+            run,
+            "result",
+            &serde_json::json!({"type": "result", "subtype": "success", "result": "made edit"})
+                .to_string(),
+        )
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+
+    crate::util::with_git_timeout(std::time::Duration::from_millis(400), || {
+        finish_waiting(&shared, &cfg, key, "claude", false).unwrap();
+    });
+
+    assert!(!patch_out.exists(), "patch file must not be written");
+    let task = shared.db.get_task(key).unwrap().unwrap();
+    assert_eq!(task.status, "needs_attention");
+    assert!(
+        task.result_text.contains("Delivery failed:")
+            && task.result_text.contains("git diff unavailable"),
+        "expected delivery error in result_text, got: {}",
+        task.result_text
+    );
+    assert!(
+        task.result_diff.is_empty(),
+        "placeholder must not be persisted"
+    );
+
+    // Status transitioned to `needs_attention` without ever flashing `waiting`.
+    let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
+    let statuses: Vec<String> = conn
+        .prepare("SELECT status FROM seen_statuses")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(!statuses.iter().any(|s| s == "waiting"), "{statuses:?}");
+    assert_eq!(statuses.last().map(String::as_str), Some("needs_attention"));
+
+    // Only NeedsAttention alert was recorded; no Finished notify fired, and
+    // the card still offers `/diff` because `/diff` reads the worktree live.
+    let held = shared.db.meta_with_prefix("hub_alert:").unwrap();
+    let alerts: Vec<serde_json::Value> = held
+        .iter()
+        .filter_map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).ok())
+        .collect();
+    let events: Vec<&str> = alerts
+        .iter()
+        .filter_map(|v| v["alert"]["event"].as_str())
+        .collect();
+    assert_eq!(events, vec!["needs_attention"]);
+    let card_text = alerts[0]["alert"]["text"].as_str().unwrap_or("");
+    assert!(
+        card_text.contains("/diff patch-timeout"),
+        "NeedsAttention card should still offer /diff after failed patch capture: {card_text}"
+    );
+}
+
+#[test]
 fn a_stated_quota_reset_holds_even_the_task_whose_session_is_on_that_provider() {
     // #361: a task resumed with `--conversation` on agy went straight back to
     // agy after its quota error. A plain cooldown still lets the session's
@@ -4872,4 +5437,37 @@ fn code_ending_for_delivery_gap_distinguishes_uncommitted_and_noop_from_push_ref
         body.contains("push refused") && body.contains("protected branch"),
         "{body}"
     );
+}
+
+#[test]
+fn git_diff_says_unavailable_when_git_times_out_or_fails() {
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q"]);
+    git(repo, &["config", "user.email", "t@example.com"]);
+    git(repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-qm", "init"]);
+    assert_eq!(
+        git_diff(repo),
+        "(no unstaged diff; review the branch)",
+        "a clean tree is the empty-diff sentence"
+    );
+    // A hanging fsmonitor hook makes `git diff` run past the limit.
+    git(repo, &["config", "core.fsmonitor", "sleep 20 #"]);
+    let out =
+        crate::util::with_git_timeout(std::time::Duration::from_millis(400), || git_diff(repo));
+    assert_eq!(out, "(git diff unavailable)");
+    // Not a repository: git exits non-zero, which is not an empty diff.
+    let plain = tempfile::tempdir().unwrap();
+    assert_eq!(git_diff(plain.path()), "(git diff unavailable)");
 }

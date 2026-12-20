@@ -879,16 +879,10 @@ fn keychain_lock_is_detected() {
 async fn version_check_detects_locked_keychain() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("cursor-agent");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &script,
         "#!/bin/sh\necho 'Could not access the login keychain (locked)' >&2\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let mut p = stub("cursor");
     p.cli = script;
     let v = check_version(&p).await;

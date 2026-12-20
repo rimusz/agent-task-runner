@@ -27,6 +27,105 @@ pub fn git_capture() -> Command {
     c
 }
 
+/// Longest a git subprocess may run before it is killed (process group).
+/// Local operations finish in well under a second; this leaves room for a
+/// fetch or push over a slow link and still bounds a hung one (#556).
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// [`GIT_TIMEOUT`], or in a test the limit set by [`with_git_timeout`] on
+/// this thread.
+pub fn git_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_GIT_TIMEOUT.with(|c| c.get()) {
+        return d;
+    }
+    GIT_TIMEOUT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with every `git_output` on this thread limited to `timeout`, so a
+/// test can time git out without waiting for [`GIT_TIMEOUT`].
+#[cfg(test)]
+pub(crate) fn with_git_timeout<T>(timeout: Duration, f: impl FnOnce() -> T) -> T {
+    // Restores the limit on every exit, a panic included.
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GIT_TIMEOUT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_GIT_TIMEOUT.with(|c| c.replace(Some(timeout))));
+    f()
+}
+
+/// `output` and `status` for git commands with a time limit: past it the
+/// command's process group is killed (by its own pid) and the call fails with
+/// an `io::ErrorKind::TimedOut` error, so existing `io::Result` handling at
+/// the call sites keeps working.
+pub trait GitRun {
+    fn git_output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output>;
+
+    fn git_output(&mut self) -> std::io::Result<std::process::Output> {
+        self.git_output_within(git_timeout())
+    }
+
+    fn git_status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.git_output().map(|o| o.status)
+    }
+
+    /// Like [`GitRun::git_output`], feeding `input` to the command's stdin
+    /// from a thread, so a large input cannot block this one.
+    fn git_output_stdin(&mut self, input: Vec<u8>) -> std::io::Result<std::process::Output>;
+}
+
+impl GitRun for Command {
+    fn git_output_stdin(&mut self, input: Vec<u8>) -> std::io::Result<std::process::Output> {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe()?;
+        self.stdin(reader);
+        let feeder = std::thread::spawn(move || {
+            let _ = writer.write_all(&input);
+        });
+        let out = self.git_output();
+        // The reader closes when `self` is dropped or the child exits; a
+        // feeder stuck on a killed child ends with EPIPE.
+        self.stdin(Stdio::null());
+        let _ = feeder.join();
+        out
+    }
+
+    fn git_output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output> {
+        // A read-only git (status, diff, rev-list) must not take the index
+        // lock to refresh it: when the time is up the command is killed, and
+        // a killed holder leaves `index.lock` behind. Writers (reset,
+        // checkout, commit) take their locks whatever this says.
+        self.env("GIT_OPTIONAL_LOCKS", "0");
+        output_with_timeout(self, timeout).map_err(|e| match e.downcast::<std::io::Error>() {
+            Ok(io) => io,
+            Err(e) => match e.downcast_ref::<TimedOut>() {
+                Some(t) => std::io::Error::new(std::io::ErrorKind::TimedOut, t.to_string()),
+                None => std::io::Error::other(format!("{e:#}")),
+            },
+        })
+    }
+}
+
+/// Run blocking work (git, disk) from async code without stalling the
+/// runtime's other tasks: `block_in_place` on a multi-thread runtime, inline
+/// anywhere else (a current-thread test runtime cannot hand its worker off).
+pub fn blocking_here<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Bounded HTTP client for outbound calls (Telegram, webhooks, notify).
 /// ureq has no default timeout; without one a hung peer blocks the thread forever.
 /// One client per timeout for the whole process, so calls to the same host
@@ -44,6 +143,62 @@ pub fn ureq_agent(timeout: Duration) -> ureq::Agent {
                 .build()
         })
         .clone()
+}
+
+/// Largest JSON response atr reads from another atr or a service (#555).
+/// ureq's `into_json` reads without a limit; a peer could send without end.
+pub const MAX_JSON_RESPONSE: u64 = 16 * 1024 * 1024;
+
+/// The JSON body of `resp`, read up to [`MAX_JSON_RESPONSE`] bytes; a longer
+/// body is an error. Use instead of `ureq::Response::into_json`.
+pub fn read_json<T: serde::de::DeserializeOwned>(resp: ureq::Response) -> std::io::Result<T> {
+    read_json_capped(resp.into_reader(), MAX_JSON_RESPONSE)
+}
+
+/// Longest error body read from another atr or service ([`read_text`]).
+pub const MAX_ERROR_BODY: u64 = 64 * 1024;
+
+/// A response body as text, cut at [`MAX_ERROR_BODY`] bytes (#555): for
+/// error bodies that are only shown or searched for an `error` field. Empty
+/// when it cannot be read.
+pub fn read_text(resp: ureq::Response) -> String {
+    use std::io::Read;
+    let mut body = Vec::new();
+    let _ = resp
+        .into_reader()
+        .take(MAX_ERROR_BODY)
+        .read_to_end(&mut body);
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// The body of `resp` as UTF-8 text, up to [`MAX_JSON_RESPONSE`] bytes; a
+/// longer body is an error. Use instead of `ureq::Response::into_string` when
+/// reading a structured response body (#594).
+pub fn read_string(resp: ureq::Response) -> std::io::Result<String> {
+    let body = read_bytes_capped(resp.into_reader(), MAX_JSON_RESPONSE)?;
+    String::from_utf8(body).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn read_bytes_capped(reader: impl std::io::Read, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    reader.take(max.saturating_add(1)).read_to_end(&mut body)?;
+    if body.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("response body over {max} bytes"),
+        ));
+    }
+    Ok(body)
+}
+
+/// [`read_json`] over any reader with its own cap.
+pub fn read_json_capped<T: serde::de::DeserializeOwned>(
+    reader: impl std::io::Read,
+    max: u64,
+) -> std::io::Result<T> {
+    let body = read_bytes_capped(reader, max)?;
+    serde_json::from_slice(&body).map_err(std::io::Error::from)
 }
 
 /// Spawning a script right after it was written can fail with ETXTBSY
@@ -713,7 +868,7 @@ pub(crate) fn logs_of<T>(level: tracing::Level, f: impl FnOnce() -> T) -> (T, St
         .with_ansi(false)
         .without_time()
         .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
+    let out = crate::test_trace::with_default(subscriber, f);
     let bytes = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     (out, String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -962,6 +1117,20 @@ pub fn refuse_symlinks_near(path: &std::path::Path, parents: usize) -> anyhow::R
 
 #[cfg(test)]
 mod tests {
+    /// #555: an error body from a peer is read up to a cap, not whole.
+    #[test]
+    fn an_error_body_is_read_up_to_the_cap() {
+        let big = "x".repeat(super::MAX_ERROR_BODY as usize + 10);
+        let resp: ureq::Response = format!("HTTP/1.1 500 X\r\n\r\n{big}").parse().unwrap();
+        assert_eq!(super::read_text(resp).len() as u64, super::MAX_ERROR_BODY);
+        let resp: ureq::Response = "HTTP/1.1 400 X\r\n\r\n{\"error\":\"no\"}".parse().unwrap();
+        assert_eq!(super::read_text(resp), r#"{"error":"no"}"#);
+        let resp: ureq::Response = "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}".parse().unwrap();
+        assert_eq!(super::read_string(resp).unwrap(), r#"{"ok":true}"#);
+        let err = super::read_bytes_capped(b"12345".as_slice(), 4).unwrap_err();
+        assert!(err.to_string().contains("over 4 bytes"), "{err}");
+    }
+
     /// #541: calls with the same timeout share one client, so a second call
     /// to the same host reuses the connection (no new TCP or TLS handshake).
     #[test]
@@ -1224,7 +1393,7 @@ cli = "{cli}"
             .with_ansi(false)
             .without_time()
             .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
+        let out = crate::test_trace::with_default(subscriber, f);
         let bytes = buf.lock().unwrap().clone();
         (out, String::from_utf8(bytes).unwrap())
     }
@@ -1751,6 +1920,59 @@ printf hello
     }
 
     #[test]
+    fn git_run_kills_a_command_that_outlives_its_timeout() {
+        // `sleep` stands in for a hung git: same path, no network needed.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let started = std::time::Instant::now();
+        let err = cmd
+            .git_output_within(Duration::from_millis(200))
+            .expect_err("a 30s command must not finish in 200ms");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let mut quick = git_capture();
+        quick.arg("--version");
+        let out = quick.git_output().expect("git --version");
+        assert!(out.status.success());
+        assert!(quick.git_status().unwrap().success());
+    }
+
+    #[test]
+    fn with_git_timeout_restores_the_limit_after_a_panic() {
+        let before = git_timeout();
+        let caught = std::panic::catch_unwind(|| {
+            with_git_timeout(Duration::from_millis(7), || {
+                assert_eq!(git_timeout(), Duration::from_millis(7));
+                panic!("boom");
+            })
+        });
+        assert!(caught.is_err());
+        assert_eq!(git_timeout(), before);
+    }
+
+    #[test]
+    fn git_output_stdin_feeds_the_command_and_is_bounded() {
+        let mut cat = Command::new("cat");
+        let out = cat.git_output_stdin(b"hello\n".to_vec()).unwrap();
+        assert_eq!(out.stdout, b"hello\n");
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("30");
+        let err = sleeper
+            .git_output_within(Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn git_run_keeps_a_read_only_git_from_taking_the_index_lock() {
+        let mut env = Command::new("sh");
+        env.args(["-c", "printf %s \"$GIT_OPTIONAL_LOCKS\""]);
+        let out = env.git_output().unwrap();
+        assert_eq!(out.stdout, b"0");
+    }
+
+    #[test]
     fn command_name_is_the_program_and_its_first_argument_only() {
         assert_eq!(command_name(&Command::new("/usr/bin/ps")), "ps");
         let mut one = Command::new("cli");
@@ -1806,5 +2028,19 @@ printf hello
             err.or_log_debug("debug ctx");
         });
         assert!(!err_log.contains("WARN"), "{err_log}");
+    }
+}
+
+#[cfg(test)]
+mod read_json_tests {
+    /// #555: a JSON body is read up to the cap; a longer one is an error.
+    #[test]
+    fn a_json_body_over_the_cap_is_refused() {
+        let v: serde_json::Value = super::read_json_capped(&br#"{"ok":true}"#[..], 64).unwrap();
+        assert_eq!(v["ok"], true);
+        let big = format!(r#"{{"x":"{}"}}"#, "a".repeat(100));
+        let err = super::read_json_capped::<serde_json::Value>(big.as_bytes(), 64).unwrap_err();
+        assert!(err.to_string().contains("over 64 bytes"), "{err}");
+        assert!(super::read_json_capped::<serde_json::Value>(&b"not json"[..], 64).is_err());
     }
 }

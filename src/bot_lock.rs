@@ -52,8 +52,18 @@ pub fn lock_path(config_path: &Path, kind: Kind, api_base: &str, token: &str) ->
 /// A held lock; released when dropped (or when the process ends).
 #[derive(Debug)]
 pub struct Claim {
-    _file: File,
+    file: File,
     path: PathBuf,
+}
+
+/// Unlock on drop instead of relying on the close. The lock belongs to the
+/// open file description, and a child forked by another thread holds a copy
+/// of it until it execs, so closing our fd alone can leave the lock held
+/// for a moment after the receiver let it go.
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl Claim {
@@ -90,7 +100,7 @@ pub fn claim(
         Err(e) => return Err(Refused::Io(path, e)),
     };
     match file.try_lock() {
-        Ok(()) => Ok(Claim { _file: file, path }),
+        Ok(()) => Ok(Claim { file, path }),
         Err(TryLockError::WouldBlock) => Err(Refused::Busy(path)),
         Err(TryLockError::Error(e)) => Err(Refused::Io(path, e)),
     }
@@ -207,6 +217,23 @@ mod tests {
         a.release();
         assert!(b.may_receive(&worker, base, "tok-1"), "free again");
         assert!(!a.may_receive(&hub, base, "tok-1"));
+    }
+
+    #[test]
+    fn a_copy_of_the_lock_fd_does_not_keep_it_after_release() {
+        // What a child forked by another thread holds until it execs.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let mut a = Holder::new(Kind::Telegram);
+        let mut b = Holder::new(Kind::Telegram);
+        assert!(a.may_receive(&cfg, "x", "tok"));
+        let forked = a.held.as_ref().unwrap().1.file.try_clone().unwrap();
+        a.release();
+        assert!(
+            b.may_receive(&cfg, "x", "tok"),
+            "free while the copy is open"
+        );
+        drop(forked);
     }
 
     #[test]

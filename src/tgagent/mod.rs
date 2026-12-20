@@ -652,27 +652,32 @@ pub fn proof_label_confirm(
     }
 }
 
-pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgoing {
+pub fn apply_confirmed_result(
+    shared: &Shared,
+    action: AgentAction,
+) -> std::result::Result<String, String> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
-    let text = match action {
-        AgentAction::Remember { text } => memory::remember(&cfg, &text).unwrap_or_else(|e| e),
-        AgentAction::Forget { n } => memory::forget(&cfg, n).unwrap_or_else(|e| e),
+    let res = match action {
+        AgentAction::Remember { text } => memory::remember(&cfg, &text),
+        AgentAction::Forget { n } => memory::forget(&cfg, n),
         AgentAction::Label { repo, issue, label } => {
-            label::apply(&cfg, &shared.config_path, &repo, issue, &label).unwrap_or_else(|e| e)
+            label::apply(&cfg, &shared.config_path, &repo, issue, &label)
         }
-        AgentAction::Note { topic, text } => {
-            memory::note(&cfg, &topic, &text).unwrap_or_else(|e| e)
-        }
-        AgentAction::Soul { text, replace } => {
-            memory::edit_soul(&cfg, &text, replace).unwrap_or_else(|e| e)
-        }
-        AgentAction::BrainNote { file, text } => {
-            brain::note(&cfg, &file, &text).unwrap_or_else(|e| e)
-        }
+        AgentAction::Note { topic, text } => memory::note(&cfg, &topic, &text),
+        AgentAction::Soul { text, replace } => memory::edit_soul(&cfg, &text, replace),
+        AgentAction::BrainNote { file, text } => brain::note(&cfg, &file, &text),
+    };
+    res.map(|s| redact_secrets(&s))
+        .map_err(|e| redact_secrets(&e))
+}
+
+pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgoing {
+    let text = match apply_confirmed_result(shared, action) {
+        Ok(s) | Err(s) => s,
     };
     Outgoing {
         chat_id: chat,
-        text: redact_secrets(&text),
+        text,
         markup: None,
         edit_message_id: None,
         callback_toast: None,

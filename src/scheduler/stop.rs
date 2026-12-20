@@ -51,7 +51,7 @@ pub struct StoppedRun {
 /// See the module text for the order. Returns the number of tasks queued
 /// again.
 pub async fn stop_runs(shared: &Shared) -> usize {
-    let runs = stop_runs_begin(shared);
+    let runs = crate::util::blocking_here(|| stop_runs_begin(shared));
     let end = tokio::time::Instant::now() + RUN_TASKS_WAIT;
     while runs
         .iter()
@@ -67,7 +67,7 @@ pub async fn stop_runs(shared: &Shared) -> usize {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    stop_runs_finish(shared, &runs)
+    crate::util::blocking_here(|| stop_runs_finish(shared, &runs))
 }
 
 /// Steps 1 to 4 without the wait: set the flag, mark and queue the tasks

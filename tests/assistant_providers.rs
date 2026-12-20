@@ -4,6 +4,8 @@
 //! no listed provider can ever run.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use common::Harness;
 use jiff::{SignedDuration, Timestamp};

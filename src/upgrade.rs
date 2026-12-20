@@ -1598,12 +1598,6 @@ echo "installed atr skill (1 CLI dirs) under $home: claude"
         }
     }
 
-    #[cfg(unix)]
-    fn chmod_755(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     #[test]
     fn upgrade_resyncs_skill_via_new_binary() {
         if host_asset() == "unknown" {
@@ -1788,9 +1782,7 @@ echo "installed atr skill (1 CLI dirs) under $home: claude"
         fs::write(&bin, b"CURRENT").unwrap();
         let backup = dir.path().join("backup");
         fs::create_dir_all(&backup).unwrap();
-        fs::write(backup.join("atr"), skill_stub(true)).unwrap();
-        #[cfg(unix)]
-        chmod_755(&backup.join("atr"));
+        crate::test_exec::write_exec(backup.join("atr"), skill_stub(true));
         let cfg = write_cfg(dir.path());
         let msg = rollback_and_resync(&cfg, &bin, &backup, None).unwrap();
         assert!(msg.contains("restored"), "{msg}");

@@ -160,21 +160,21 @@ pub const TABLE: &[Cmd] = &[
         "providers",
         &[],
         "[enable|disable|move|model …]",
-        "Providers & their order",
+        "Config providers, order & defaults",
         Control,
     ),
     c(
         "enable",
         &[],
         "<provider>",
-        "Turn a provider on (temporary)",
+        "Enable a provider until restart",
         Control,
     ),
     c(
         "disable",
         &[],
         "<provider>",
-        "Turn a provider off (temporary)",
+        "Disable a provider until restart",
         Control,
     ),
     c("repos", &[], "", "Watched repos", Control),
@@ -189,44 +189,44 @@ pub const TABLE: &[Cmd] = &[
         "drain",
         &[],
         "<worker> [--cancel]",
-        "Hold a hub worker (hub)",
+        "Hold a hub worker (instant)",
         Control,
     ),
     c(
         "undrain",
         &[],
         "<worker>",
-        "Release a hub worker (hub)",
+        "Release a hub worker (instant)",
         Control,
     ),
     c(
         "worker",
         &[],
         "add|drain|undrain|remove …",
-        "Change a hub worker",
+        "Edit hub workers in config",
         Control,
     ),
     c("shadow", &[], "", "Shadow mode summary", Control),
     c("new", &[], "", "Start a fresh chat session", Chat),
     c(
         "model",
-        &[],
+        &["chat_model"],
         "[provider [model]|reset]",
-        "Chat provider & model",
+        "This chat's provider & model",
         Chat,
     ),
     c(
         "task_model",
         &[],
         "[provider [model]|reset]",
-        "Provider & model for new tasks",
+        "Default provider/model for new tasks",
         Chat,
     ),
     c(
         "assistant",
         &[],
         "[provider|auto]",
-        "Switch chat provider",
+        "Chat provider only (see /model)",
         Chat,
     ),
     c("help", &["start"], "", "Full command guide", Chat),
@@ -339,7 +339,7 @@ impl Shown {
         }
     }
 
-    fn has(self, g: Group) -> bool {
+    pub fn has(self, g: Group) -> bool {
         match g {
             Agent => self.agent,
             Items => self.items,
@@ -362,6 +362,82 @@ pub fn lookup(word: &str) -> Option<&'static Cmd> {
     TABLE
         .iter()
         .find(|c| c.name == w || c.aliases.contains(&w.as_str()))
+}
+
+/// Closest visible command name for an unknown `/command`, or `None` when
+/// nothing in [`TABLE`] is close enough. Only considers groups enabled in
+/// `shown`.
+pub fn suggest(word: &str, shown: Shown) -> Option<&'static str> {
+    let raw = word.trim().trim_start_matches('/').to_ascii_lowercase();
+    if raw.len() < 3 || raw.len() > 32 {
+        return None;
+    }
+    let norm = raw.replace('-', "_");
+    // Exact hyphen-to-underscore match (e.g. `/task-model` -> `task_model`).
+    for c in TABLE.iter().filter(|c| shown.has(c.group)) {
+        if c.name == norm || c.aliases.contains(&norm.as_str()) {
+            return Some(c.name);
+        }
+    }
+    let max_dist = if norm.chars().count() <= 4 { 1 } else { 2 };
+    let mut best: Option<(usize, &'static str)> = None;
+    for c in TABLE.iter().filter(|c| shown.has(c.group)) {
+        for cand in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
+            let d = damerau_levenshtein(&norm, cand);
+            if d <= max_dist && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, c.name));
+            }
+        }
+    }
+    if let Some((_, name)) = best {
+        return Some(name);
+    }
+    // Unambiguous prefix fallback for 4+ char abbreviations (e.g. `/dash`).
+    if norm.chars().count() >= 4 {
+        let mut hits: Vec<&'static str> = TABLE
+            .iter()
+            .filter(|c| shown.has(c.group))
+            .filter(|c| c.name.starts_with(&norm) || c.aliases.iter().any(|a| a.starts_with(&norm)))
+            .map(|c| c.name)
+            .collect();
+        hits.dedup();
+        if hits.len() == 1 {
+            return Some(hits[0]);
+        }
+    }
+    None
+}
+
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(n + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(m + 1) {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut val = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = val;
+        }
+    }
+    dp[n][m]
 }
 
 /// `setMyCommands` entries: every command, the agent and items ones only
@@ -484,7 +560,36 @@ mod tests {
             lookup("task-model").is_none(),
             "only needs-you takes a hyphen"
         );
+        assert_eq!(lookup("/chat_model").unwrap().name, "model");
         assert!(lookup("sh").is_none());
+    }
+
+    #[test]
+    fn suggest_finds_closest_visible_command() {
+        let base = Shown::default();
+        assert_eq!(suggest("/statu", base), Some("status"));
+        assert_eq!(suggest("/stauts", base), Some("status"));
+        assert_eq!(suggest("/task-model", base), Some("task_model"));
+        assert_eq!(suggest("/taskmodel", base), Some("task_model"));
+        assert_eq!(suggest("/rety", base), Some("retry"));
+        assert_eq!(suggest("/cancle", base), Some("cancel"));
+        assert_eq!(suggest("/hlep", base), Some("help"));
+        assert_eq!(suggest("/dash", base), Some("dashboard"));
+        assert_eq!(suggest("/typo", base), None);
+        assert_eq!(suggest("/x", base), None);
+        assert_eq!(suggest("/completelywrongcommand", base), None);
+        // Optional groups are only suggested when enabled.
+        assert_eq!(suggest("/remnd", base), None);
+        assert_eq!(
+            suggest(
+                "/remnd",
+                Shown {
+                    automations: true,
+                    ..base
+                }
+            ),
+            Some("remind")
+        );
     }
 
     #[test]

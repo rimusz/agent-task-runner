@@ -2019,6 +2019,7 @@ mod send_retry {
                 Pending {
                     chat_id: 77,
                     action: Action::Pause,
+                    prompt: "Pause intake?".into(),
                     expires: Instant::now() - Duration::from_secs(5),
                 },
             );
@@ -2030,6 +2031,9 @@ mod send_retry {
             assert!(map.contains_key(&fresh_id));
         }
         assert!(take_pending(fresh_id, 999).is_none());
+        // A wrong chat guessing the id must not burn the owner's confirmation.
+        assert!(take_pending(fresh_id, 77).is_some());
+        assert!(take_pending(fresh_id, 77).is_none());
         // Re-insert for matching chat and verify take removes it cleanly.
         let fresh_id2 = insert_pending(77, Action::Resume);
         assert!(take_pending(fresh_id2, 77).is_some());
@@ -3153,7 +3157,7 @@ fn pr_command_requires_confirm_and_refuses_answer_only_or_empty_diff() {
         "{cbs:?}"
     );
     assert!(
-        crate::output::has_uncommitted(&dir),
+        crate::output::has_uncommitted(&dir).unwrap(),
         "no commit before Confirm"
     );
     // The done card offers the one-tap button (and the button is Confirm-gated too).
@@ -3169,7 +3173,7 @@ fn pr_command_requires_confirm_and_refuses_answer_only_or_empty_diff() {
     // Cancel runs nothing.
     let cancel = tap(&shared, &callbacks_of(&o)[1]);
     assert!(cancel.text.contains("Cancelled"));
-    assert!(crate::output::has_uncommitted(&dir));
+    assert!(crate::output::has_uncommitted(&dir).unwrap());
     // A task that already has a PR is not reopened.
     shared
         .db
@@ -3187,18 +3191,110 @@ fn pr_command_requires_confirm_and_refuses_answer_only_or_empty_diff() {
 }
 
 #[test]
+fn open_pr_command_fails_closed_when_worktree_cannot_be_read() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let wt = seed_git_task(&shared, "pr-broken");
+    // Corrupt the git index so `worktree_unchanged` fails with a non-timeout error.
+    std::fs::write(wt.join(".git/index"), "not an index").unwrap();
+    let o = handle_update(&shared, &priv_msg("/pr pr-broken"))
+        .unwrap()
+        .remove(0);
+    assert!(
+        o.text.contains("could not read the worktree"),
+        "expected fail-closed message, got: {}",
+        o.text
+    );
+    assert!(o.markup.is_none(), "must not offer a PR confirm card");
+}
+
+#[test]
+fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    let wt = seed_git_task(&shared, "df-retry");
+    // Corrupt the git index so `git diff HEAD` fails non-zero during capture.
+    let index_path = wt.join(".git/index");
+    let saved_index = std::fs::read(&index_path).unwrap();
+    std::fs::write(&index_path, "not an index").unwrap();
+
+    let payload = crate::output::capture(&shared, "df-retry").unwrap();
+    assert_eq!(payload["diff"], crate::output::GIT_DIFF_UNAVAILABLE);
+    let task = shared.db.get_task("df-retry").unwrap().unwrap();
+    assert!(
+        task.result_diff.is_empty(),
+        "unavailable placeholder must not be persisted"
+    );
+
+    // Alert card must not offer `/pr` when diff was unavailable
+    // (neither when empty nor if a caller stored the sentinel directly).
+    let cfg = shared.config.read().unwrap().clone();
+    let card = alert::build_task_alert(
+        &shared,
+        &cfg,
+        crate::notify::Event::Finished,
+        "finished df-retry",
+        &task,
+    );
+    assert!(
+        !card.text.contains("/pr df-retry"),
+        "must not offer /pr when diff was unavailable: {}",
+        card.text
+    );
+    let mut with_sentinel = task.clone();
+    with_sentinel.result_diff = crate::output::GIT_DIFF_UNAVAILABLE.into();
+    let card2 = alert::build_task_alert(
+        &shared,
+        &cfg,
+        crate::notify::Event::Finished,
+        "finished df-retry",
+        &with_sentinel,
+    );
+    assert!(
+        !card2.text.contains("/pr df-retry"),
+        "must not offer /pr when result_diff is the unavailable sentinel: {}",
+        card2.text
+    );
+    // A NeedsAttention card still offers `/diff` for a git task with a worktree,
+    // even when capture stored no diff, because `/diff` reads the worktree live.
+    let attn_card = alert::build_task_alert(
+        &shared,
+        &cfg,
+        crate::notify::Event::NeedsAttention,
+        "needs_attention df-retry (delivery failed: git diff unavailable)",
+        &task,
+    );
+    assert!(
+        attn_card.text.contains("/diff df-retry"),
+        "NeedsAttention card must offer /diff when worktree exists: {}",
+        attn_card.text
+    );
+
+    // While still unreadable, `/diff` reports unavailable cleanly.
+    match task_card::diff_reply(&shared, 42, "df-retry") {
+        task_card::DiffReply::Message(m) => {
+            assert!(m.contains(crate::output::GIT_DIFF_UNAVAILABLE), "{m}");
+        }
+        _ => panic!("expected unavailable message from diff_reply"),
+    }
+
+    // Restore the index: `/diff` retries live and renders the real diff.
+    std::fs::write(&index_path, saved_index).unwrap();
+    match task_card::diff_reply(&shared, 42, "df-retry") {
+        task_card::DiffReply::Inline(s) => {
+            assert!(s.contains("README.md") || s.contains("changed"), "{s}");
+        }
+        _ => panic!("expected live inline diff after recovery"),
+    }
+}
+
+#[test]
 fn open_pr_callback_edits_card_with_url_button() {
-    use std::os::unix::fs::PermissionsExt;
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
     let gh_dir = tempfile::tempdir().unwrap().keep();
     let gh = gh_dir.join("gh");
-    std::fs::write(
-        &gh,
-        "#!/bin/sh\ncat >/dev/null\nif [ \"$1\" = pr ]; then echo 'https://github.com/o/r/pull/77'; fi\nexit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_exec(&gh, "#!/bin/sh\ncat >/dev/null\nif [ \"$1\" = pr ]; then echo 'https://github.com/o/r/pull/77'; fi\nexit 0\n");
     shared.config.write().unwrap().github.cli = gh.display().to_string();
     let dir = seed_git_task(&shared, "pr-go");
     let o = handle_update(&shared, &priv_msg("/pr pr-go"))
@@ -3221,7 +3317,7 @@ fn open_pr_callback_edits_card_with_url_button() {
         "{m}"
     );
     assert!(
-        !crate::output::has_uncommitted(&dir),
+        !crate::output::has_uncommitted(&dir).unwrap(),
         "atr committed the edit"
     );
     let t = shared.db.get_task("pr-go").unwrap().unwrap();
@@ -3242,17 +3338,14 @@ fn open_pr_callback_edits_card_with_url_button() {
 
 #[test]
 fn open_pr_failure_is_reported_on_the_card() {
-    use std::os::unix::fs::PermissionsExt;
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
     let gh_dir = tempfile::tempdir().unwrap().keep();
     let gh = gh_dir.join("gh");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &gh,
         "#!/bin/sh\ncat >/dev/null\necho 'gh auth login required' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     shared.config.write().unwrap().github.cli = gh.display().to_string();
     seed_git_task(&shared, "pr-bad");
     let o = handle_update(&shared, &priv_msg("/pr pr-bad"))
@@ -4602,22 +4695,19 @@ fn config_shared_is_read_only_on_a_worker_that_follows_a_hub() {
 #[cfg(unix)]
 #[test]
 fn typed_diag_runs_only_allowed_commands_and_redacts_and_escapes_the_output() {
-    use std::os::unix::fs::PermissionsExt;
     let shared = harness_shared();
     let dir = tempfile::tempdir().unwrap();
     let ran = dir.path().join("ran.txt");
     // Token-like value built at run time (no literal in the source).
     let token = format!("{}{}", "gh", "p_0123456789abcdefghijABCDEFGHIJ012345");
     let stub = dir.path().join("atr");
-    std::fs::write(
+    crate::test_exec::write_exec(
         &stub,
         format!(
             "#!/bin/sh\necho \"$@\" >> \"{}\"\necho 'state <b>ok</b> & token {token}'\n",
             ran.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     crate::telegram::diag::set_thread_bin_for_test(Some(stub));
 
     let out = commands::handle_command(&shared, 42, "/diag@atrbot status");
@@ -5308,4 +5398,567 @@ command_token_file = "{{root}}/hub-command.token"
     let req = got.lock().unwrap().clone();
     assert!(req.contains("POST /hub/command"), "{req}");
     assert!(req.contains("\"m1\""), "{req}");
+}
+
+#[test]
+fn confirm_cards_name_action_state_expiry_and_keep_context_on_settle() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+
+    // 1. /pause: action button label ("Pause intake"), expiry line from PENDING_TTL,
+    //    and confirmed card keeps original prompt context.
+    let card = handle_update(&shared, &priv_msg("/pause")).unwrap();
+    let expected_ttl = pending_ttl_label();
+    assert!(
+        card[0]
+            .text
+            .contains(&format!("Expires in {expected_ttl}.")),
+        "missing expiry footer: {}",
+        card[0].text
+    );
+    let kb = card[0].markup.as_ref().unwrap()["inline_keyboard"][0]
+        .as_array()
+        .unwrap();
+    assert_eq!(kb[0]["text"].as_str(), Some("Pause intake"));
+    assert_eq!(kb[1]["text"].as_str(), Some("Cancel"));
+    let y = kb[0]["callback_data"].as_str().unwrap().to_string();
+    let confirmed = tap(&shared, &y);
+    assert!(
+        confirmed
+            .text
+            .contains("Pause intake (GitHub/shadow/inbox pollers)?"),
+        "confirmed card must keep context: {}",
+        confirmed.text
+    );
+    assert!(
+        !confirmed.text.contains("Expires in"),
+        "settled card drops expiry line: {}",
+        confirmed.text
+    );
+    assert!(
+        confirmed.text.contains("✅ Confirmed — intake paused"),
+        "{}",
+        confirmed.text
+    );
+    assert_eq!(confirmed.callback_toast.as_deref(), Some("Confirmed"));
+
+    // 2. /cancel: positive button names the action ("Cancel task"), negative says "Dismiss",
+    //    and cancelling keeps original prompt context.
+    let c_card = handle_update(&shared, &priv_msg("/cancel demo-9")).unwrap();
+    let c_kb = c_card[0].markup.as_ref().unwrap()["inline_keyboard"][0]
+        .as_array()
+        .unwrap();
+    assert_eq!(c_kb[0]["text"].as_str(), Some("Cancel task"));
+    assert_eq!(c_kb[1]["text"].as_str(), Some("Dismiss"));
+    let n = c_kb[1]["callback_data"].as_str().unwrap().to_string();
+    let cancelled = tap(&shared, &n);
+    assert!(
+        cancelled.text.contains("Cancel demo-9?"),
+        "cancelled card must keep context: {}",
+        cancelled.text
+    );
+    assert!(
+        cancelled.text.contains("✖️ Cancelled"),
+        "{}",
+        cancelled.text
+    );
+    assert_eq!(cancelled.callback_toast.as_deref(), Some("Cancelled"));
+
+    // 3. Expired card keeps original prompt context (both from expired prompt cache
+    //    and from callback message text after restart).
+    let e_card = handle_update(&shared, &priv_msg("/resume")).unwrap();
+    let e_y = callbacks_of(&e_card[0])[0].clone();
+    let e_id: u64 = e_y.strip_prefix("y:").unwrap().parse().unwrap();
+    expire_pending_for_test(e_id);
+    let expired = tap(&shared, &e_y);
+    assert!(
+        expired.text.contains("Resume intake?"),
+        "expired card must keep context: {}",
+        expired.text
+    );
+    assert!(expired.text.contains("✖️ Expired"), "{}", expired.text);
+    assert_eq!(expired.callback_toast.as_deref(), Some("Expired"));
+
+    // After restart (unknown id), callback message text still preserves context.
+    let cb = json!({"callback_query": {
+        "from": {"id": 42},
+        "data": "y:999999",
+        "message": {
+            "message_id": 88,
+            "chat": {"id": 42, "type": "private"},
+            "text": "Disable claude?\n\nExpires in 10 min."
+        }
+    }});
+    let restarted = handle_update(&shared, &cb).unwrap();
+    assert!(
+        restarted[0].text.contains("Disable claude?")
+            && restarted[0].text.contains("✖️ Expired")
+            && !restarted[0].text.contains("Expires in"),
+        "{}",
+        restarted[0].text
+    );
+}
+
+#[test]
+fn failed_confirm_action_shows_failure_never_confirmed_check() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+
+    // Retrying a non-existent task fails on apply.
+    let card = handle_update(&shared, &priv_msg("/retry does-not-exist")).unwrap();
+    let y = callbacks_of(&card[0])[0].clone();
+    let res = tap(&shared, &y);
+    assert!(
+        !res.text.contains("✅") && !res.text.contains("Confirmed"),
+        "failed action must never show Confirmed check: {}",
+        res.text
+    );
+    assert!(res.text.contains("✖️ Failed"), "{}", res.text);
+    assert!(res.text.contains("Retry does-not-exist?"), "{}", res.text);
+    assert_eq!(res.callback_toast.as_deref(), Some("Failed"));
+
+    // Cancelling a non-existent task also fails without a Confirmed check.
+    let c_card = handle_update(&shared, &priv_msg("/cancel missing-1")).unwrap();
+    let c_y = callbacks_of(&c_card[0])[0].clone();
+    let c_res = tap(&shared, &c_y);
+    assert!(
+        !c_res.text.contains("✅") && !c_res.text.contains("Confirmed"),
+        "failed cancel must never show Confirmed check: {}",
+        c_res.text
+    );
+    assert!(c_res.text.contains("✖️ Failed"), "{}", c_res.text);
+    assert_eq!(c_res.callback_toast.as_deref(), Some("Failed"));
+
+    // Queuing a task while intake is paused fails without a Confirmed check.
+    shared.set_intake_paused(true);
+    let a_card = handle_update(&shared, &priv_msg("/add what is 2+2?")).unwrap();
+    let a_y = callbacks_of(&a_card[0])[0].clone();
+    let a_res = tap(&shared, &a_y);
+    assert!(
+        !a_res.text.contains("✅") && !a_res.text.contains("Confirmed"),
+        "paused /add must show failure, not Confirmed: {}",
+        a_res.text
+    );
+    assert!(
+        a_res.text.contains("✖️ Failed") && a_res.text.contains("paused"),
+        "{}",
+        a_res.text
+    );
+    assert_eq!(a_res.callback_toast.as_deref(), Some("Failed"));
+}
+
+#[test]
+fn unknown_command_suggests_closest_and_chat_model_alias_works() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared();
+    shared.config.write().unwrap().telegram.model_commands = true;
+
+    let close = handle_update(&shared, &tg_msg("/statu")).unwrap();
+    assert!(
+        close[0].text.contains("did you mean /status?"),
+        "{}",
+        close[0].text
+    );
+    let hyphen = handle_update(&shared, &tg_msg("/task-model")).unwrap();
+    assert!(
+        hyphen[0].text.contains("did you mean /task_model?"),
+        "{}",
+        hyphen[0].text
+    );
+
+    // /chat_model runs the same handler as /model without breaking /model.
+    let m1 = handle_update(&shared, &tg_msg("/model")).unwrap();
+    let m2 = handle_update(&shared, &tg_msg("/chat_model")).unwrap();
+    assert_eq!(m1[0].text, m2[0].text);
+    assert!(m1[0].text.contains("/task_model"), "{}", m1[0].text);
+}
+
+#[test]
+fn forwarded_hub_command_apply_failure_settles_as_failed_not_confirmed() {
+    use std::io::{Read, Write};
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let hub = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+command_token_file = "{root}/hub-command.token"
+[[worker]]
+name = "m1"
+label = "atr:m1"
+status_url = "http://127.0.0.1:9/status"
+"#,
+    );
+    let hub_root = hub.config.read().unwrap().worktree_root.clone();
+    std::fs::write(
+        hub_root.join("hub-command.token"),
+        "shared-key-0123456789abcdef\n",
+    )
+    .unwrap();
+    hub.role.set(crate::app::Role::Hub).unwrap();
+
+    // Serve real `hub_command::receive` over loopback.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_url = format!("http://{}", listener.local_addr().unwrap());
+    let hub_srv = std::sync::Arc::clone(&hub);
+    let srv = std::thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = c.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                if raw.len() >= he + content_len {
+                    break;
+                }
+            }
+        }
+        let he = header_end.unwrap_or(raw.len());
+        let hdr = String::from_utf8_lossy(&raw[..he]).to_string();
+        let auth = hdr.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("authorization")
+                .then(|| v.trim().to_string())
+        });
+        let reply = crate::hub_command::receive(&hub_srv, auth.as_deref(), &raw[he..]);
+        let body = reply.body.to_string();
+        let _ = write!(
+            c,
+            "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            reply.code,
+            body.len()
+        );
+    });
+
+    let worker = harness_shared_with(&format!(
+        r#"
+[telegram.assistant]
+enabled = true
+provider = "claude"
+[hub_report]
+hub_url = "{hub_url}"
+worker = "m1"
+command_token_file = "{{root}}/hub-command.token"
+"#
+    ));
+    let w_root = worker.config.read().unwrap().worktree_root.clone();
+    std::fs::write(
+        w_root.join("hub-command.token"),
+        "shared-key-0123456789abcdef\n",
+    )
+    .unwrap();
+    worker.role.set(crate::app::Role::Worker).unwrap();
+
+    // Unknown worker fails on the hub inside receive -> HTTP 200 {"ok": false, "text": "failed: ..."}.
+    let outs = assistant_answer(&worker, "tg42", "ATR: /drain unknown-host");
+    let card = outs
+        .iter()
+        .find(|o| o.text.contains("Drain unknown-host?"))
+        .unwrap_or_else(|| panic!("expected Confirm card: {outs:?}"));
+    let yes = callbacks_of(card)
+        .into_iter()
+        .find(|c| c.starts_with("y:"))
+        .unwrap();
+    let settled = tap(&worker, &yes);
+    srv.join().unwrap();
+
+    assert!(
+        settled.text.contains("✖️ Failed"),
+        "forwarded apply failure must settle as Failed: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("✅ Confirmed"),
+        "forwarded apply failure must never show Confirmed check: {}",
+        settled.text
+    );
+    assert!(
+        settled.text.contains("Drain unknown-host?"),
+        "settled card must keep original context: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("the hub refused it") && !settled.text.contains("Nothing changed"),
+        "must preserve the hub's own sentence: {}",
+        settled.text
+    );
+    assert_eq!(settled.callback_toast.as_deref(), Some("Failed"));
+}
+
+#[test]
+fn forwarded_callback_keeps_message_text_context_after_restart() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let worker = harness_shared();
+    let req = crate::hub_chat::Request {
+        kind: crate::hub_chat::Kind::Callback,
+        chat: 42,
+        text: "y:999998".into(),
+        key: String::new(),
+        message_id: Some(77),
+        message_text: Some("Pause intake?\n\nExpires in 10 min.".into()),
+        slack: None,
+        thread: None,
+        id: String::new(),
+    };
+    let (outs, _) = run_forwarded(&worker, &req).unwrap();
+    assert_eq!(outs.len(), 1);
+    assert!(
+        outs[0].text.contains("Pause intake?")
+            && outs[0].text.contains("✖️ Expired")
+            && !outs[0].text.contains("Expires in"),
+        "{}",
+        outs[0].text
+    );
+}
+
+#[test]
+fn settled_confirm_card_caps_context_so_status_fits_plain_and_html() {
+    // Plain path: context + status would exceed MAX_TEXT (3500 bytes), which
+    // would otherwise be truncated from the front by `sanitize` in client.rs.
+    let long_plain = format!("Queue task?\n{}", "a".repeat(MAX_TEXT - 40));
+    let status = "✖️ Failed — could not queue task because intake is paused";
+    let plain_out = confirm::settled_with_context(42, Some(7), Some(&long_plain), status, "Failed");
+    assert!(
+        plain_out.text.len() <= MAX_TEXT,
+        "plain settled text len {} > MAX_TEXT",
+        plain_out.text.len()
+    );
+    assert_eq!(
+        sanitize(&plain_out.text, &[]),
+        plain_out.text,
+        "plain settled text must not be truncated by sanitize()"
+    );
+    assert!(
+        plain_out.text.ends_with(status),
+        "status line must survive intact: {}",
+        plain_out.text
+    );
+    assert!(
+        plain_out.text.contains("…\n\n"),
+        "long context should be clipped with ellipsis: {}",
+        plain_out.text
+    );
+
+    // HTML path: long HTML context with tags & entities + status containing
+    // characters that expand under html_escape (`<`, `>`, `&`).
+    let repeated = "<b>item</b> &amp; <code>x &lt; y</code> ".repeat(110);
+    let long_html = format!("{HTML_MARK}💻 <b>Queue coding task?</b>\n\n{repeated}");
+    let html_status = "✖️ Failed — bad <arg> & \"quote\" > limit";
+    let html_out =
+        confirm::settled_with_context(42, Some(8), Some(&long_html), html_status, "Failed");
+    assert!(html_out.text.starts_with(HTML_MARK));
+    let body = html_out.text.strip_prefix(HTML_MARK).unwrap();
+    assert!(
+        body.len() <= 4096,
+        "HTML settled body len {} > 4096",
+        body.len()
+    );
+    let escaped_status = html_escape(html_status);
+    assert!(
+        body.ends_with(&escaped_status),
+        "escaped status line must survive intact"
+    );
+    let (ctx_part, _) = body.rsplit_once("\n\n").unwrap();
+    assert!(
+        ctx_part.ends_with("…") || ctx_part.ends_with("…</b>") || ctx_part.ends_with("…</code>"),
+        "HTML context should end cleanly without broken tags/entities: {}",
+        &ctx_part[ctx_part.len().saturating_sub(32)..]
+    );
+    assert_eq!(
+        ctx_part.matches("<b>").count(),
+        ctx_part.matches("</b>").count(),
+        "<b> tags must stay balanced after truncation"
+    );
+    assert_eq!(
+        ctx_part.matches("<code>").count(),
+        ctx_part.matches("</code>").count(),
+        "<code> tags must stay balanced after truncation"
+    );
+    assert!(
+        !ctx_part.contains("&am…") && !ctx_part.contains("&l…"),
+        "HTML entities must not be split"
+    );
+
+    // Extreme HTML-escaping expansion in the status line itself still fits 4096
+    // and never splits an entity.
+    let huge_status = format!("✖️ Failed — {}", "<&>".repeat(600));
+    let huge_out =
+        confirm::settled_with_context(42, Some(9), Some(&long_html), &huge_status, "Failed");
+    let huge_body = huge_out.text.strip_prefix(HTML_MARK).unwrap();
+    assert!(
+        huge_body.len() <= 4096,
+        "huge escaped status len {} > 4096",
+        huge_body.len()
+    );
+    assert!(huge_body.starts_with("✖️ Failed — "));
+    assert!(huge_body.ends_with("…"));
+    let before_ellipsis = huge_body.strip_suffix("…").unwrap();
+    assert!(
+        before_ellipsis.ends_with(';'),
+        "escaped status must not split an entity: {}",
+        &before_ellipsis[before_ellipsis.len().saturating_sub(10)..]
+    );
+}
+
+#[test]
+fn remote_drain_cancel_reports_failed_when_queue_worker_cancels_fails() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let hub = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+[[worker]]
+name = "worker-a"
+label = "atr:worker-a"
+status_url = "http://127.0.0.1:9/status"
+"#,
+    );
+    hub.role.set(crate::app::Role::Hub).unwrap();
+    hub.db
+        .hub_replace_issue(
+            "example/app-repo",
+            12,
+            &[crate::db::HubLane {
+                repo: "example/app-repo".into(),
+                issue: 12,
+                intake: "atr:code".into(),
+                kind: "coding".into(),
+                worker: "worker-a".into(),
+                label: "atr:worker-a".into(),
+                state: "assigned".into(),
+                task_key: "app-12".into(),
+                ..crate::db::HubLane::default()
+            }],
+        )
+        .unwrap();
+
+    // Inject a failure specifically on `hub_notes` inserts so `queue_worker_cancels` fails.
+    let db_path = hub.config.read().unwrap().state_db.clone();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_hub_notes BEFORE INSERT ON hub_notes \
+         BEGIN SELECT RAISE(ABORT, 'injected hub_notes failure'); END;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let card = hub_cmds::propose_drain(42, "/drain worker-a --cancel").unwrap();
+    let yes = callbacks_of(&card)
+        .into_iter()
+        .find(|c| c.starts_with("y:"))
+        .unwrap();
+    let settled = tap(&hub, &yes);
+
+    assert!(
+        settled.text.contains("✖️ Failed"),
+        "failed remote cancel must settle as Failed: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("✅ Confirmed"),
+        "failed remote cancel must not settle as Confirmed: {}",
+        settled.text
+    );
+    assert!(
+        settled.text.contains("cancel app-12: failed"),
+        "settled text must name the failed task cancel: {}",
+        settled.text
+    );
+    assert!(
+        !settled.text.contains("cancel requested"),
+        "failed remote cancel must not also say cancel requested: {}",
+        settled.text
+    );
+    assert_eq!(settled.callback_toast.as_deref(), Some("Failed"));
+}
+
+#[test]
+fn worker_undrain_runs_cleanup_even_when_reload_fails() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let hub = harness_shared_with(
+        r#"
+[hub]
+enabled = true
+[[worker]]
+name = "worker-a"
+label = "atr:worker-a"
+status_url = "http://127.0.0.1:9/status"
+drain = true
+"#,
+    );
+    hub.db
+        .hub_replace_issue(
+            "example/app-repo",
+            34,
+            &[crate::db::HubLane {
+                repo: "example/app-repo".into(),
+                issue: 34,
+                intake: "atr:code".into(),
+                kind: "coding".into(),
+                worker: "worker-a".into(),
+                label: "atr:worker-a".into(),
+                state: "assigned".into(),
+                task_key: "app-34".into(),
+                ..crate::db::HubLane::default()
+            }],
+        )
+        .unwrap();
+    assert_eq!(hub.db.hub_mark_reassign_worker("worker-a").unwrap(), 1);
+    assert!(
+        crate::hub_report::queue_worker_cancels(&hub.db, "worker-a", &["app-34".into()]).is_empty()
+    );
+
+    let res = hub_cmds::apply_undrain_with(&hub, "worker-a", |_| {
+        anyhow::bail!("simulated reload failure")
+    });
+    let err = res.expect_err("reload failure must still return Err");
+    assert!(
+        err.contains(" (reload: simulated reload failure)"),
+        "error should report reload failure with apply_edit spacing: {err}"
+    );
+    assert!(
+        err.contains("1 lane(s) no longer waiting to move"),
+        "undrain_cleanup lane message should be included: {err}"
+    );
+    assert!(
+        err.contains("1 queued cancel(s) dropped"),
+        "undrain_cleanup cancel message should be included: {err}"
+    );
+    assert!(
+        crate::hub_report::pending_worker_cancels(&hub.db, "worker-a").is_empty(),
+        "queued worker cancels must be cleared even when reload fails"
+    );
+    let lane = hub
+        .db
+        .hub_lanes_for("example/app-repo", 34)
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        lane.detail, "",
+        "reassign mark must be cleared even when reload fails"
+    );
+    let on_disk = std::fs::read_to_string(&hub.config_path).unwrap();
+    assert!(
+        !on_disk.contains("drain = true"),
+        "config edit should have been written to disk"
+    );
 }

@@ -3,7 +3,6 @@
 //! the base branch. Real `run_claimed`, a fake `gh` and a fake `claude`.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const KEY: &str = "app-7-android";
@@ -25,8 +24,7 @@ fn rev(cwd: &Path, name: &str) -> String {
 }
 
 fn script(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_exec::write_exec(path, body);
 }
 
 struct Fixture {
