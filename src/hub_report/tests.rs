@@ -3246,3 +3246,166 @@ fn interrupt_and_empty_inbox_to_waiting_send_no_tincan_while_real_events_do() {
         std::fs::read_to_string(&w_log).unwrap_or_default()
     );
 }
+
+#[test]
+fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabel() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-80", "example/app-repo", Some(80))
+        .unwrap();
+    worker.db.set_status("app-80", "running").unwrap();
+    worker
+        .db
+        .upsert_task("app-81", "example/app-repo", Some(81))
+        .unwrap();
+    worker.db.set_status("app-81", "running").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    rep.settle(&worker, 0, &Ok(Value::Null));
+
+    // Case 1: `finish_waiting` sets `waiting`, then `Reporter::step` runs during
+    // `output::finalize` before `notify_run_key(Finished)`.
+    let r80 = worker.db.start_run("app-80", "claude", "").unwrap();
+    worker.db.finish_run(r80, "success", Some(0)).unwrap();
+    worker.db.set_status("app-80", "waiting").unwrap();
+
+    let overlap = rep.step(&worker, &w_cfg, &tgt).expect("overlap report");
+    assert_eq!(overlap.events.len(), 1);
+    assert_eq!(overlap.events[0].task, "app-80");
+    assert_eq!(overlap.events[0].kind, "finish");
+    assert!(overlap.events[0].tincan_event.is_empty());
+    assert_eq!(receive(&hub, overlap).code, 200);
+    rep.settle(&worker, 1, &Ok(Value::Null));
+
+    // Now `finalize` completes and `notify_run_key(Finished)` runs.
+    let t80 = worker.db.get_task("app-80").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-80",
+        false,
+        Some(&t80),
+    );
+    let after_finalize = rep
+        .step(&worker, &w_cfg, &tgt)
+        .expect("suppressed finished must still be reported");
+    assert_eq!(after_finalize.events.len(), 1);
+    assert_eq!(after_finalize.events[0].task, "app-80");
+    assert_eq!(after_finalize.events[0].kind, "finish");
+    assert_eq!(after_finalize.events[0].tincan_event, "finished");
+    assert_eq!(receive(&hub, after_finalize).code, 200);
+    rep.settle(&worker, 1, &Ok(Value::Null));
+
+    // A later silent interrupt to `waiting` on app-80 must NOT inherit a label.
+    let r80b = worker.db.start_run("app-80", "claude", "").unwrap();
+    worker
+        .db
+        .finish_run(r80b, "interrupted", Some(130))
+        .unwrap();
+    worker.db.set_status("app-80", "waiting").unwrap();
+    let silent = rep.step(&worker, &w_cfg, &tgt).expect("interrupt report");
+    assert_eq!(silent.events[0].task, "app-80");
+    assert!(silent.events[0].tincan_event.is_empty());
+    assert_eq!(receive(&hub, silent).code, 200);
+    rep.settle(&worker, 1, &Ok(Value::Null));
+
+    // Case 2: `finish_waiting` sees a pending follow-up and sets `queued`,
+    // then calls `notify_run_key(Finished)`. Live status is non-terminal
+    // (`queued`), so the worker sends locally and nothing is stranded.
+    let r81 = worker.db.start_run("app-81", "claude", "").unwrap();
+    worker.db.finish_run(r81, "success", Some(0)).unwrap();
+    worker.db.set_status("app-81", "queued").unwrap();
+    let t81 = worker.db.get_task("app-81").unwrap().unwrap();
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&t81)));
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-81",
+        false,
+        Some(&t81),
+    );
+    let queued_rep = rep.step(&worker, &w_cfg, &tgt).expect("queue report");
+    assert_eq!(queued_rep.events[0].task, "app-81");
+    assert_eq!(queued_rep.events[0].kind, "queue");
+    assert!(queued_rep.events[0].tincan_event.is_empty());
+    assert_eq!(receive(&hub, queued_rep).code, 200);
+    rep.settle(&worker, 1, &Ok(Value::Null));
+
+    // A later empty-inbox return to `waiting` on app-81 must NOT ping either.
+    worker.db.set_status("app-81", "waiting").unwrap();
+    let empty_rep = rep
+        .step(&worker, &w_cfg, &tgt)
+        .expect("empty inbox waiting report");
+    assert_eq!(empty_rep.events[0].task, "app-81");
+    assert_eq!(empty_rep.events[0].kind, "finish");
+    assert!(empty_rep.events[0].tincan_event.is_empty());
+    assert_eq!(receive(&hub, empty_rep).code, 200);
+    rep.settle(&worker, 1, &Ok(Value::Null));
+
+    // Barrier event on the hub to ensure all hub tincan worker jobs flushed.
+    let barrier = Report {
+        worker: "m1".into(),
+        events: vec![TaskEvent {
+            kind: "finish".into(),
+            task: "app-82".into(),
+            status: "waiting".into(),
+            repo: "example/app-repo".into(),
+            issue: Some(82),
+            at: "2026-12-20T12:20:00Z".into(),
+            tincan_event: "finished".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, barrier).code, 200);
+
+    // Hub sent exactly one `finished` for app-80 plus the barrier app-82 (and none for app-81).
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let h_got = wait_tincan_asks(&h_log, 2);
+    assert_eq!(count_lines(&h_got, "ask"), 2, "{h_got}");
+    assert_eq!(h_got.matches("atr finished app-80").count(), 1, "{h_got}");
+    assert!(h_got.contains("atr finished app-82"), "{h_got}");
+    assert!(!h_got.contains("app-81"), "{h_got}");
+
+    // Worker sent exactly one `finished` for app-81 (and none for app-80).
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let w_got = wait_tincan_asks(&w_log, 1);
+    assert_eq!(count_lines(&w_got, "ask"), 1, "{w_got}");
+    assert!(w_got.contains("atr finished app-81"), "{w_got}");
+    assert!(!w_got.contains("app-80"), "{w_got}");
+}

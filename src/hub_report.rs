@@ -1020,7 +1020,7 @@ pub fn hub_handles_tincan(
     let Some(task) = task else {
         return false;
     };
-    if !task_reportable(task) {
+    if !task_reportable(task) || !terminal(&task.status) {
         return false;
     }
     matches!(
@@ -1058,16 +1058,30 @@ pub fn kind_for(status: &str, last_outcome: Option<&str>) -> Option<&'static str
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingTincan {
+    task: String,
+    kind: &'static str,
+    status: String,
+    repo: String,
+    issue: Option<i64>,
+    shadow: bool,
+    tincan_event: String,
+    at: String,
+}
+
 /// Pending worker-suppressed `[notify.tincan]` events keyed by
 /// `(state_db_path, task_key)` so [`annotate_report_events`] attaches the exact
-/// event name onto the matching `finish`/`fail` report event.
+/// event name onto the matching `finish`/`fail` report event (or emits a
+/// dedicated `TaskEvent` when `diff` already observed the terminal status
+/// during `output::finalize`).
 static SUPPRESSED_TINCAN: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<(std::path::PathBuf, String), String>>,
+    std::sync::Mutex<HashMap<(std::path::PathBuf, String), PendingTincan>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// If the hub should send the `[notify.tincan]` ping for `(event, task)`,
-/// record `event` for the worker's next report and return `true` so the caller
-/// skips the local worker ping.
+/// record the event for the worker's next report and return `true` so the
+/// caller skips the local worker ping.
 pub fn defer_tincan_to_hub(
     cfg: &Config,
     event: crate::notify::Event,
@@ -1077,29 +1091,74 @@ pub fn defer_tincan_to_hub(
         return false;
     }
     if let Some(t) = task {
+        let kind = if event == crate::notify::Event::Finished {
+            "finish"
+        } else {
+            "fail"
+        };
+        let entry = PendingTincan {
+            task: clip(&t.key),
+            kind,
+            status: clip(&t.status),
+            repo: clip(t.repo.as_deref().unwrap_or("")),
+            issue: t.issue,
+            shadow: t.shadow,
+            tincan_event: event.as_str().to_string(),
+            at: crate::db::now_rfc3339(),
+        };
         if let Ok(mut map) = SUPPRESSED_TINCAN.lock() {
-            map.insert(
-                (cfg.state_db.clone(), t.key.clone()),
-                event.as_str().to_string(),
-            );
+            map.insert((cfg.state_db.clone(), t.key.clone()), entry);
         }
     }
     true
 }
 
-fn take_suppressed_tincan(state_db: &std::path::Path, task_key: &str) -> Option<String> {
-    SUPPRESSED_TINCAN
-        .lock()
-        .ok()?
-        .remove(&(state_db.to_path_buf(), task_key.to_string()))
+fn drain_suppressed_tincan(state_db: &std::path::Path) -> HashMap<String, PendingTincan> {
+    let mut out = HashMap::new();
+    let Ok(mut map) = SUPPRESSED_TINCAN.lock() else {
+        return out;
+    };
+    let keys: Vec<(std::path::PathBuf, String)> = map
+        .keys()
+        .filter(|(db, _)| db == state_db)
+        .cloned()
+        .collect();
+    for k in keys {
+        if let Some(v) = map.remove(&k) {
+            out.insert(k.1, v);
+        }
+    }
+    out
 }
 
-fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut [TaskEvent]) {
+fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEvent>) {
+    let mut pending = drain_suppressed_tincan(&cfg.state_db);
     for e in events.iter_mut() {
         if matches!(e.kind.as_str(), "finish" | "fail") {
-            if let Some(ev) = take_suppressed_tincan(&cfg.state_db, &e.task) {
-                e.tincan_event = ev;
+            if let Some(p) = pending.remove(&e.task) {
+                e.tincan_event = p.tincan_event;
             }
+        }
+    }
+    // Any remaining entry was suppressed after `diff` already observed the
+    // terminal status (for example during `output::finalize` before
+    // `notify_run`). Emit it now so it is neither dropped nor stranded onto a
+    // later transition.
+    if !pending.is_empty() {
+        let mut extras: Vec<PendingTincan> = pending.into_values().collect();
+        extras.sort_by(|a, b| a.task.cmp(&b.task));
+        for p in extras {
+            events.push(TaskEvent {
+                kind: p.kind.to_string(),
+                task: p.task,
+                status: p.status,
+                repo: p.repo,
+                issue: p.issue,
+                at: p.at,
+                shadow: p.shadow,
+                tincan_event: p.tincan_event,
+                ..TaskEvent::default()
+            });
         }
     }
     for e in events.iter_mut().filter(|e| e.kind == "finish") {
