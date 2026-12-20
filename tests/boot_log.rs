@@ -271,8 +271,27 @@ fn run_launcher(dir: &Path, err: &Path, boot_log: Option<&Path>) {
     if let Some(p) = boot_log {
         c.env("ATR_BOOT_LOG", p);
     }
-    // A script written a moment ago can be busy for an instant on Linux.
-    let status = atr::util::retry_exec_busy(|| c.status()).unwrap();
+    // `retry_exec_busy` covers spawning this script. The script then execs
+    // the stand-in binary, which can still be Text file busy under llvm-cov.
+    // That failure is printed into `err`, so a retry has to put the file back.
+    let before = std::fs::read(err).unwrap_or_default();
+    let mut status = None;
+    for attempt in 0..8 {
+        let ran = atr::util::retry_exec_busy(|| c.status()).unwrap();
+        if ran.success() {
+            status = Some(ran);
+            break;
+        }
+        let said = std::fs::read_to_string(err).unwrap_or_default();
+        if said.contains("Text file busy") && attempt + 1 < 8 {
+            std::fs::write(err, &before).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            continue;
+        }
+        status = Some(ran);
+        break;
+    }
+    let status = status.unwrap();
     assert!(
         status.success(),
         "{}",

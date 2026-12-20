@@ -37,10 +37,14 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
-    /// Write config, prompt, launcher. TTY asks about the user service.
+    /// Write config, prompt, and launcher. On a terminal, asks before installing
+    /// the user service. Ends with the config path and `atr add` for a first task.
     #[command(after_help = INIT_EXAMPLES)]
     Init {
-        /// Accept defaults (non-interactive).
+        /// Non-interactive. Enables every signed-in CLI, writes an MCP token,
+        /// installs the user service when this is the default config, and skips
+        /// Telegram, the issue template, and extra repo questions. Without a
+        /// terminal, pass this or init stops instead of guessing.
         #[arg(long)]
         yes: bool,
         /// Overwrite existing files.
