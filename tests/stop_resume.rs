@@ -9,6 +9,8 @@
 //! `atr serve` must run it again. Then the same task is taken down with
 //! SIGKILL, which no process can handle: the next start has to find it.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -46,7 +48,7 @@ fn free_port() -> u16 {
 fn write_cli(dir: &Path) {
     let cli = dir.join("bin/claude");
     std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-    std::fs::write(
+    test_exec::write_exec(
         &cli,
         format!(
             r#"#!/bin/sh
@@ -67,13 +69,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"done","se
 "#,
             d = dir.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 }
 
 /// The `[host]` load gate is off, as in the other tests that wait for a

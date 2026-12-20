@@ -132,15 +132,32 @@ pub fn list_text(cfg: &Config, shared: Option<&crate::app::Shared>) -> String {
 }
 
 pub fn add(path: &Path, name: &str, opts: AddOpts<'_>) -> Result<()> {
-    crate::config_edit::locked(path, || add_unlocked(path, name, opts))
+    add_with(path, name, opts, apply_builtin_creds)
 }
 
-fn add_unlocked(path: &Path, name: &str, opts: AddOpts<'_>) -> Result<()> {
+fn add_with(
+    path: &Path,
+    name: &str,
+    opts: AddOpts<'_>,
+    creds: impl FnOnce(&Path, &str, &BuiltinPreset, &AddPlan, &AddOpts<'_>) -> Result<()>,
+) -> Result<()> {
+    // Resolve and collect built-in preset credentials (which may prompt on
+    // the terminal) before taking the config lock, so other config edits
+    // (chat `/drain`, `atr config set`) do not wait on operator input (#594).
     let cfg = crate::config::load_config(path).ok();
+    if let Some(cfg) = &cfg {
+        if cfg.provider(name).is_some() {
+            bail!("provider {name} already exists");
+        }
+    }
     let plan = resolve_add(cfg.as_ref(), name, opts.kind, opts.model, opts.cli)?;
     if let Some(bp) = plan.builtin {
-        apply_builtin_creds(path, name, bp, &plan, &opts)?;
+        creds(path, name, bp, &plan, &opts)?;
     }
+    crate::config_edit::locked(path, || add_locked(path, name, &plan, &opts))
+}
+
+fn add_locked(path: &Path, name: &str, plan: &AddPlan, opts: &AddOpts<'_>) -> Result<()> {
     let kind = plan.kind.as_str();
     let mut doc = crate::config_edit::read_doc(path)?;
     let arr = provider_array(&mut doc)?;
@@ -1013,5 +1030,35 @@ enabled = false
         let cfg = crate::config::load_config(&path).unwrap();
         assert_eq!(cfg.providers[0].name, "codex");
         assert_eq!(cfg.providers[1].name, "claude");
+    }
+
+    /// #594: `providers_edit::add` must not hold the config lock while
+    /// gathering built-in preset credentials (which may prompt on a terminal):
+    /// another thread's config edit completes without waiting and both edits
+    /// survive.
+    #[test]
+    fn add_does_not_hold_config_lock_during_builtin_creds() {
+        let (_dir, path) = seed();
+        add_with(
+            &path,
+            "kimi",
+            AddOpts {
+                yes: true,
+                ..AddOpts::empty()
+            },
+            |p, _, _, _, _| {
+                let p = p.to_path_buf();
+                std::thread::spawn(move || {
+                    crate::config_edit::apply_set(&p, "listen", "127.0.0.1:9999")
+                })
+                .join()
+                .unwrap()?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let cfg = crate::config::load_config(&path).unwrap();
+        assert_eq!(cfg.listen, "127.0.0.1:9999");
+        assert!(cfg.provider("kimi").is_some());
     }
 }

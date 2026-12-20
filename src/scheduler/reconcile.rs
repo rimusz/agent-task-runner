@@ -58,16 +58,23 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
     if run.owner_alive() {
         return Ok(false);
     }
-    // A CLI that is exiting on its own counts as gone: when `atr serve` was
-    // killed, the CLI dies of the broken pipe of its output, and until it is
-    // collected `kill -0` still finds it (#379).
-    if run.pid.filter(|p| *p > 0).is_some_and(|p| !pid_exited(p)) {
+    // Do not resume while the recorded CLI is still alive, or while its PID
+    // is alive but cannot be verified (legacy row without a start token, or
+    // a failed token read): reap refused to kill it, and reconcile parks the
+    // task with the run open so nothing double-runs in the worktree. A
+    // gone/zombie process or a reused PID (start token mismatch) counts as
+    // gone (#379, #556).
+    if run.pid_state().occupies() {
         return Ok(false);
     }
     let Some(task) = shared.db.get_task(&run.task_key)? else {
         return Ok(false);
     };
     if task.status == "held" || !task.hold_reason.is_empty() {
+        return Ok(false);
+    }
+    // The dispatcher never runs a reflect task (#605): reconcile fails it.
+    if task.role == crate::lessons::REFLECT_ROLE {
         return Ok(false);
     }
     if last_finished_was_restarted(&shared.db, &run.task_key, run.id)? {
@@ -187,11 +194,12 @@ pub(super) fn drop_restart_continue(shared: &Shared, key: &str) -> Result<()> {
 /// Startup only: a run left open by a previous `atr serve` whose CLI is still
 /// alive (serve was SIGKILLed; the CLI runs in its own process group) would
 /// keep the task `running` forever with nobody reading its output. Kill it
-/// when the PID still looks like that provider's CLI, so `reconcile` fails it.
+/// only when its recorded PID still matches its OS start token (#556); a
+/// mismatched token means the PID was reused (leave the unrelated process
+/// alone), and a missing token (migrated legacy row) is never tree-killed.
 pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
     let mut n = 0;
-    let mut killed: Vec<i64> = Vec::new();
+    let mut killed: Vec<(i64, String)> = Vec::new();
     for r in shared.db.open_runs()? {
         if crate::util::lock_or_recover(&shared.inflight).contains_key(&r.task_key) {
             continue;
@@ -205,38 +213,66 @@ pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
             );
             continue;
         }
-        let Some(pid) = r.pid.filter(|p| *p > 0) else {
-            continue;
-        };
-        // Gone, or exiting on its own and not yet collected: `ps` may no
-        // longer name its command, and there is nothing to kill (#379).
-        if pid_exited(pid) {
-            continue;
+        match r.pid_state() {
+            crate::db::RunPidState::None => continue,
+            crate::db::RunPidState::Unknown => {
+                tracing::warn!(
+                    run = r.id,
+                    task = %r.task_key,
+                    pid = r.pid.unwrap_or(0),
+                    "open run PID lacks a start token; refusing to kill on bare PID match"
+                );
+                continue;
+            }
+            crate::db::RunPidState::Gone => {
+                if let Some(pid) = r.pid.filter(|p| *p > 0) {
+                    if !pid_exited(pid) {
+                        tracing::warn!(
+                            run = r.id,
+                            task = %r.task_key,
+                            pid,
+                            "open run PID start token mismatch (PID reused); leaving unrelated process alone"
+                        );
+                    }
+                }
+                continue;
+            }
+            crate::db::RunPidState::Live => {
+                let Some(pid) = r.pid.filter(|p| *p > 0) else {
+                    continue;
+                };
+                let Some(token) = r.pid_started.clone().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                // Re-check right before the kill: the PID may have been
+                // reused since `pid_state` looked (#556).
+                if !crate::owner::owner_alive(pid, &token) {
+                    continue;
+                }
+                tracing::warn!(
+                    run = r.id,
+                    task = %r.task_key,
+                    pid,
+                    "killing orphaned CLI from a previous serve"
+                );
+                crate::runner::terminate_tree_now(pid as u32);
+                killed.push((pid, token));
+                n += 1;
+            }
         }
-        let Some(p) = cfg.provider(&r.provider) else {
-            continue;
-        };
-        if !pid_looks_like(pid, &p.cli) {
-            tracing::warn!(
-                run = r.id,
-                task = %r.task_key,
-                pid,
-                "open run PID alive but not the provider CLI; leaving it"
-            );
-            continue;
-        }
-        tracing::warn!(run = r.id, task = %r.task_key, pid, "killing orphaned CLI from a previous serve");
-        crate::runner::terminate_tree_now(pid as u32);
-        killed.push(pid);
-        n += 1;
     }
     // `recover_restart_orphans` runs next and resumes only a task whose CLI
     // is gone. A killed process is gone within milliseconds, but not always
     // within a fixed 300 of them on a loaded host: wait for each, up to
     // [`ORPHAN_EXIT_WAIT`], so a slow exit does not leave the task to the
-    // periodic reconcile, which fails it.
+    // periodic reconcile, which fails it. Checking with the start token also
+    // stops waiting immediately if the OS reuses the PID right after exit.
     let end = std::time::Instant::now() + ORPHAN_EXIT_WAIT;
-    while killed.iter().any(|p| !pid_exited(*p)) && std::time::Instant::now() < end {
+    while killed
+        .iter()
+        .any(|(p, tok)| crate::owner::owner_alive(*p, tok))
+        && std::time::Instant::now() < end
+    {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     Ok(n)
@@ -262,31 +298,13 @@ pub(super) fn pid_exited(pid: i64) -> bool {
 /// (SIGKILL) to be gone.
 pub(super) const ORPHAN_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(super) fn pid_looks_like(pid: i64, cli: &std::path::Path) -> bool {
-    let want = cli
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    if want.is_empty() {
-        return false;
-    }
-    let out = std::process::Command::new("ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).contains(&want),
-        _ => false,
-    }
-}
-
 /// Runs `reconcile` every minute so a task whose CLI died outside the
 /// scheduler's view does not stay `running` until the next restart.
 pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         shared.db.touch_owner().or_log("db.touch_owner");
-        match reconcile(&shared) {
+        match crate::util::blocking_here(|| reconcile(&shared)) {
             Ok(n) if n > 0 => tracing::warn!(n, "reconciled orphan runs"),
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile: {e:#}"),
@@ -323,12 +341,35 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
     if r.owner_alive() && r.owner_pid != Some(me.pid) {
         return Ok(false);
     }
-    let alive = r.pid.filter(|p| *p > 0).is_some_and(pid_alive);
-    if alive {
+    // A reflect run belongs to the `lessons::reflect` call that started it,
+    // not to the dispatcher: it has no in-flight entry, and its CLI exits
+    // before that call records the outcome. Reaping it in that gap re-queued
+    // the hidden task and the dispatcher ran it a second time as a normal
+    // task (#605). While this process owns the run, leave it to its owner.
+    let reflect = shared
+        .db
+        .get_task(key)?
+        .is_some_and(|t| t.role == crate::lessons::REFLECT_ROLE);
+    if reflect && owned_by(&r, &me) {
         return Ok(false);
     }
+    let pid_state = r.pid_state();
+    if pid_state == crate::db::RunPidState::Live {
+        return Ok(false);
+    }
+    if pid_state == crate::db::RunPidState::Unknown {
+        // A process still sits at the recorded PID but its identity cannot be
+        // checked (legacy row without a start token, or the token read
+        // failed). Never kill it, and never let go of the run: the open run
+        // is what keeps its worktree and slot from going to another task.
+        // Park the task until the PID is gone (#556).
+        park_unverified_run(shared, key, &r)?;
+        return Ok(false);
+    }
+    unpark_unverified_run(shared, key)?;
     let cfg = crate::util::read_or_recover(&shared.config).clone();
-    if cfg.selfheal.enabled && cfg.selfheal.reap && serve_dispatches(key) {
+    // A reflect run left by a dead process is failed below, never re-queued.
+    if cfg.selfheal.enabled && cfg.selfheal.reap && serve_dispatches(key) && !reflect {
         return crate::selfheal::reap_dead_run(shared, key, &r);
     }
     tracing::warn!(
@@ -351,6 +392,51 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// True when `run` was started by this very process (pid and start token).
+fn owned_by(run: &crate::db::RunRow, me: &crate::owner::OwnerId) -> bool {
+    run.owner_pid == Some(me.pid) && run.owner_started.as_deref() == Some(me.started.as_str())
+}
+
+/// `result_text` of a task parked by [`park_unverified_run`].
+pub const UNVERIFIED_RUN_PARKED: &str =
+    "waiting for the run's process to exit (no verifiable pid start token; process not killed)";
+
+/// Park the task of an open run whose PID exists but cannot be verified in
+/// `needs_attention`. The run stays open, so the worktree, slot and runner
+/// lock stay held and no pending message is dispatched.
+fn park_unverified_run(shared: &Shared, key: &str, r: &crate::db::RunRow) -> Result<()> {
+    let Some(t) = shared.db.get_task(key)? else {
+        return Ok(());
+    };
+    if t.status == "needs_attention" || t.status == "held" {
+        return Ok(());
+    }
+    tracing::warn!(
+        run = r.id,
+        task = %key,
+        pid = ?r.pid,
+        "open run PID alive without a verifiable start token; parking task until it exits"
+    );
+    shared
+        .db
+        .set_task_result(key, UNVERIFIED_RUN_PARKED, "", None)?;
+    shared.db.set_status(key, "needs_attention")?;
+    Ok(())
+}
+
+/// The parked run's PID is gone: put the task back to `running` so the dead
+/// run is reclaimed (failed or self-heal re-queued) like any other.
+fn unpark_unverified_run(shared: &Shared, key: &str) -> Result<()> {
+    if let Some(t) = shared.db.get_task(key)? {
+        if t.status == "needs_attention" && t.result_text == UNVERIFIED_RUN_PARKED {
+            tracing::info!(task = %key, "unverified run process gone; reclaiming");
+            shared.db.set_task_result(key, "", "", None)?;
+            shared.db.set_status(key, "running")?;
+        }
+    }
+    Ok(())
 }
 
 /// After a zombie is closed, pending messages must become `queued` or
@@ -377,7 +463,33 @@ pub fn requeue_if_pending(shared: &Shared, key: &str) -> Result<bool> {
     shared.db.queue_unless_running(key)
 }
 
+/// Backfill the start token of this process's own in-flight runs whose read
+/// failed at record time, so they are not left `Unknown` (#556).
+pub(crate) fn backfill_inflight_pid_tokens(shared: &Shared) -> usize {
+    let own: Vec<(i64, u32)> = crate::util::lock_or_recover(&shared.inflight)
+        .values()
+        .filter(|i| i.run_id > 0)
+        .filter_map(|i| {
+            let pid = i.kill.lock().ok().and_then(|g| *g).filter(|p| *p > 0)?;
+            Some((i.run_id, pid))
+        })
+        .collect();
+    let mut n = 0;
+    for (run_id, pid) in own {
+        match shared.db.backfill_run_pid_token(run_id, pid) {
+            Ok(true) => {
+                tracing::info!(run = run_id, pid, "backfilled run pid start token");
+                n += 1;
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(run = run_id, "backfill run pid start token: {e:#}"),
+        }
+    }
+    n
+}
+
 pub fn reconcile(shared: &Shared) -> Result<usize> {
+    backfill_inflight_pid_tokens(shared);
     let runs = shared.db.open_runs()?;
     let mut n = 0;
     let mut touched: Vec<String> = Vec::new();
@@ -411,7 +523,7 @@ pub fn reconcile(shared: &Shared) -> Result<usize> {
                 .find(|r| r.ended.is_none())
                 .map(|r| {
                     let other_owner = r.owner_alive() && r.owner_pid != Some(me.pid);
-                    other_owner || r.pid.filter(|p| *p > 0).is_some_and(pid_alive)
+                    other_owner || r.pid_state().occupies()
                 })
                 .unwrap_or(false),
             None => false,

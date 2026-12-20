@@ -376,16 +376,11 @@ enabled = false
     let labels = dir.path().join("labels.json");
     fs::write(&labels, "{\"labels\":[]}\n").unwrap();
     let script = dir.path().join("fake-gh");
-    fs::write(
-        &script,
-        format!(
+    crate::test_exec::write_exec(&script, format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = issue ] && [ \"$2\" = view ]; then cat '{}'; exit 0; fi\nif [ \"$1\" = issue ] && [ \"$2\" = edit ]; then exit 0; fi\necho unexpected >&2\nexit 1\n",
             log.display(),
             labels.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        ));
     let shared = shared_with(
         r#"
 [telegram.agent]

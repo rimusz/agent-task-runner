@@ -4,6 +4,8 @@
 //! and the real `atr add` for what the command refuses.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use common::Harness;
 use std::path::{Path, PathBuf};
@@ -251,15 +253,10 @@ fn cli_setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::fs::create_dir_all(root.join("bin")).unwrap();
     std::fs::create_dir_all(root.join("fake")).unwrap();
     let gh = root.join("bin").join("gh");
-    std::fs::copy(
+    test_exec::copy_exec(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-gh.sh"),
         &gh,
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let repo = root.join("repo");
     atr::worktree::init_sample_repo(&repo).unwrap();
     git(root, &["init", "-q", "--bare", "remote.git"]);
@@ -444,13 +441,10 @@ async fn a_rejected_push_to_a_pull_request_branch_is_not_delivered() {
 
 fn reject_pushes(remote: &Path) {
     let hook = remote.join("hooks").join("pre-receive");
-    std::fs::write(
+    test_exec::write_exec(
         &hook,
         "#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 }
 
 /// The same for a `branch` task in a pool slot: its own named branch holds

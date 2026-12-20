@@ -9,6 +9,8 @@
 //! - `fake-tincan.sh` wrote no `---` line under macOS `/bin/sh`.
 
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use atr::proof_target::{self, Target};
 use common::Harness;
@@ -26,10 +28,8 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Copy a fixture script to `dest` and make it executable.
 fn install(name: &str, dest: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    std::fs::copy(fixture(name), dest).unwrap();
-    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    test_exec::copy_exec(fixture(name), dest);
 }
 
 /// Run to the end, however long: for scripts that exit by themselves.

@@ -8,6 +8,7 @@ use crate::config::{
     expand_path, parse_github_slug, repo_short_name, valid_repo_name, Config, DEFAULT_GITHUB_LABEL,
 };
 use crate::util::sighup_daemon_for;
+use crate::util::GitRun;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -356,34 +357,53 @@ fn display_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// A clone can legitimately take minutes, but not forever (#556).
+const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 fn clone_repo(github: &str, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let dest_s = dest.display().to_string();
-    let gh = Command::new("gh")
-        .args(["repo", "clone", github, &dest_s])
-        .status();
-    if let Ok(st) = gh {
-        if st.success() {
+    let existed = dest.exists();
+    let gh = crate::util::output_with_timeout(
+        Command::new("gh").args(["repo", "clone", github, &dest_s]),
+        CLONE_TIMEOUT,
+    );
+    if let Ok(o) = gh {
+        if o.status.success() {
             return Ok(());
         }
     }
-    let https = format!("https://github.com/{github}.git");
-    let st = Command::new("git")
-        .args(["clone", &https, &dest_s])
-        .status()
-        .with_context(|| format!("git clone {https}"))?;
-    if st.success() {
-        return Ok(());
+    if !existed {
+        let _ = std::fs::remove_dir_all(dest);
     }
-    let ssh = format!("git@github.com:{github}.git");
-    let st = Command::new("git")
-        .args(["clone", &ssh, &dest_s])
-        .status()
-        .with_context(|| format!("git clone {ssh}"))?;
-    if st.success() {
-        return Ok(());
+    for url in [
+        format!("https://github.com/{github}.git"),
+        format!("git@github.com:{github}.git"),
+    ] {
+        // A clone can legitimately take minutes, but not forever (#556). One
+        // that is stopped (or fails) leaves nothing it made behind, so the next
+        // address starts clean.
+        let out = Command::new("git")
+            .args(["clone", &url, &dest_s])
+            .git_output_within(CLONE_TIMEOUT);
+        match out {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => eprintln!(
+                "git clone {} failed: {}",
+                crate::util::strip_url_userinfo(&url),
+                crate::util::strip_url_userinfo(String::from_utf8_lossy(&o.stderr).trim())
+            ),
+            Err(e) => eprintln!(
+                "git clone {}: {}",
+                crate::util::strip_url_userinfo(&url),
+                crate::util::strip_url_userinfo(&e.to_string())
+            ),
+        }
+        if !existed {
+            let _ = std::fs::remove_dir_all(dest);
+        }
     }
     bail!("could not clone {github} into {dest_s} (tried gh, https, ssh)");
 }
@@ -400,7 +420,7 @@ fn sighup_ok(path: &Path) {
 pub fn detect_cwd_git() -> Option<(PathBuf, Option<String>)> {
     let out = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
-        .output()
+        .git_output()
         .ok()?;
     if !out.status.success() {
         return None;
@@ -417,7 +437,7 @@ pub fn detect_cwd_git() -> Option<(PathBuf, Option<String>)> {
             "get-url",
             "origin",
         ])
-        .output()
+        .git_output()
         .ok();
     let github = origin.and_then(|o| {
         if !o.status.success() {

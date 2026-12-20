@@ -179,7 +179,7 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
         [] => reply(
             chat,
             format!(
-                "{}\nchoices:\n{}\n/model <provider> [model] · /model reset",
+                "{}\nchoices:\n{}\n/model <provider> [model] · /model reset  (new tasks: /task_model)",
                 settings_text(shared, chat),
                 choices(shared, &cfg)
             ),
@@ -249,7 +249,7 @@ pub(super) fn handle_task_model(shared: &Shared, chat: i64, args: &[&str]) -> Ou
         [] => reply(
             chat,
             format!(
-                "{}\nchoices:\n{}\n/task_model <provider> [model] · /task_model reset",
+                "{}\nchoices:\n{}\n/task_model <provider> [model] · /task_model reset  (this chat: /model)",
                 settings_text(shared, chat),
                 choices(shared, &cfg)
             ),

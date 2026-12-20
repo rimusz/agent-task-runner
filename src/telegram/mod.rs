@@ -86,12 +86,14 @@ pub(crate) fn owner_refusal_for_test(cfg: &crate::config::Config, chat: i64) -> 
     commands::owner_refusal(cfg, chat)
 }
 pub(crate) use chat_md::flatten_for_chat;
+#[cfg(test)]
+pub(crate) use commands::handle_slack_callback;
 use commands::{
     assistant_off_outgoing, bind_task_message, handle_add, handle_command, help_outgoing,
     propose_add,
 };
 pub(crate) use commands::{
-    handle_slack_callback, handle_slack_message,
+    handle_slack_callback_with_text, handle_slack_message,
     normalize_leading_flag_dashes as normalize_flag_dashes, run_forwarded, strip_bot_mention,
 };
 #[cfg(test)]
@@ -100,9 +102,9 @@ pub(crate) use confirm::confirm_agent;
 #[cfg(test)]
 pub(crate) use confirm::expire_pending_for_test;
 pub use confirm::OWNER_ONLY_TOAST;
-use confirm::{confirm, fail, handle_callback, handle_config, handle_providers};
+use confirm::{confirm, fail, handle_callback_with_text, handle_config, handle_providers};
 #[cfg(test)]
-use confirm::{insert_pending, next_id, pending, take_pending};
+use confirm::{handle_callback, insert_pending, next_id, pending, take_pending};
 pub use format::daily_summary_text;
 pub(crate) use format::daily_summary_text_for;
 pub use format::{chat_providers_line, CHAT_PROVIDERS_PREFIX};
@@ -591,11 +593,33 @@ pub(super) enum Action {
 pub(super) struct Pending {
     pub(super) chat_id: i64,
     pub(super) action: Action,
+    pub(super) prompt: String,
     pub(super) expires: Instant,
 }
 
 /// Confirm buttons stay valid long enough to tap on a phone. Lost on restart.
+/// Single source of truth for both enforcement and card expiry labels.
 pub(super) const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Human-readable form of [`PENDING_TTL`], e.g. `"10 min"`.
+pub(super) fn pending_ttl_label() -> String {
+    let secs = PENDING_TTL.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// Footer line appended to Confirm cards, derived from [`PENDING_TTL`].
+pub(super) fn pending_expiry_line(html: bool) -> String {
+    let ttl = pending_ttl_label();
+    if html {
+        format!("<i>Expires in {ttl}.</i>")
+    } else {
+        format!("Expires in {ttl}.")
+    }
+}
 
 /// `sendChatAction` lasts about 5s. Pulse again before it expires.
 pub(super) const TYPING_INTERVAL: Duration = Duration::from_secs(4);

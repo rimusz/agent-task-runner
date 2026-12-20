@@ -1,7 +1,6 @@
 use super::*;
 use jiff::SignedDuration;
 use serde_json::json;
-use std::os::unix::fs::PermissionsExt;
 
 /// A fake `xcrun` on a temp `PATH` dir. `booted` holds one `<udid> <name>`
 /// line per booted device; `simctl shutdown` removes the line and appends
@@ -52,8 +51,7 @@ impl Fake {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let xcrun = bin.join("xcrun");
-        std::fs::write(&xcrun, FAKE_XCRUN).unwrap();
-        std::fs::set_permissions(&xcrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&xcrun, FAKE_XCRUN);
         std::fs::write(bin.join("booted"), "").unwrap();
         let path = std::env::join_paths([dir.path().join("empty"), bin.clone()]).unwrap();
         let sim = Simctl::from_path_env(&path).expect("fake xcrun on PATH");

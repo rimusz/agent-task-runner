@@ -132,11 +132,7 @@ fn hub_with(on: bool, watch: &str) -> Hub {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display().to_string();
     let gh = dir.path().join("gh");
-    std::fs::write(&gh, include_str!("../../tests/fixtures/fake-gh-hub.sh")).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_exec::write_exec(&gh, include_str!("../../tests/fixtures/fake-gh-hub.sh"));
     std::fs::write(dir.path().join("key"), format!("{KEY}\n")).unwrap();
     let (worker, worker_dir, worker_url) = real_worker();
     let cfg = crate::config::parse_config_toml(&format!(
@@ -515,6 +511,7 @@ fn retry_flake_is_sent_to_the_worker_once() {
     assert!(got[0].1.contains("w1/app-14 failed"), "{}", got[0].1);
     assert!(got[0].1.contains("infrastructure flake"), "{}", got[0].1);
     // Never from a report without the hub's key: anyone can POST a report.
+    // It is not even taken: no retry and no message.
     h.report_keyed(report(vec![fail("app-25", flake)], vec![], false), false);
     h.tick();
     assert_eq!(
@@ -522,9 +519,7 @@ fn retry_flake_is_sent_to_the_worker_once() {
         "failed",
         "no key, no retry"
     );
-    let got = sent();
-    assert!(got[0].1.contains("w1/app-25 failed"), "{}", got[0].1);
-    assert!(got[0].1.contains("without the hub's key"), "{}", got[0].1);
+    assert!(sent().is_empty(), "an unkeyed fail event queues nothing");
     // Never for an issue-driven task (its lane retries it), a GitHub one, or
     // one the worker's `/status` does not list.
     for k in ["app-15", "app-26", "app-27"] {
@@ -717,19 +712,23 @@ fn a_report_without_the_key_never_sets_off_the_retry_of_a_keyed_failure() {
 fn a_report_without_the_key_cannot_silence_the_hubs_watch() {
     let _g = lock();
     let h = hub();
-    // An unkeyed heartbeat that says the worker runs watch is not believed.
+    // An unkeyed heartbeat that says the worker runs watch is not believed,
+    // and an unkeyed fail event raises nothing.
     h.report_keyed(report(vec![fail("app-32", "boom")], vec![], true), false);
+    h.tick();
+    assert!(sent().is_empty(), "{:?}", sent());
+    h.report(report(vec![fail("app-32", "boom")], vec![], false));
     h.tick();
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].1.contains("w1/app-32 failed"));
-    // An unkeyed card's `incident` neither marks the incident told nor is
-    // dropped as a duplicate.
+    // An unkeyed card is not posted at all (the worker sends it itself), and
+    // its `incident` neither marks the incident told nor silences the hub.
     let mut wc = card("app-33", "finished", "⚠️ app-33 failed (provider claude).");
     wc.reply_to = "tg:42".into();
     wc.incident = "app-33|failed".into();
     h.report_keyed(report(vec![], vec![wc], false), false);
-    assert_eq!(h.outbox().len(), 1, "sent as an ordinary reply");
+    assert!(h.outbox().is_empty(), "an unkeyed card is not posted");
     h.report(report(vec![fail("app-33", "boom")], vec![], false));
     h.tick();
     let got = sent();
@@ -930,4 +929,18 @@ fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
     assert!(meta(&h.shared, &key).is_none());
     assert_eq!(worker_status(&h.worker, "app-48"), "failed");
     h.worker.inflight.lock().unwrap().remove("app-48");
+}
+
+#[test]
+fn an_unkeyed_fail_event_queues_no_watch_message_but_a_keyed_one_does() {
+    let _g = lock();
+    let h = hub();
+    h.report_keyed(report(vec![fail("app-40", "boom")], vec![], false), false);
+    h.tick();
+    assert!(sent().is_empty(), "unkeyed: {:?}", sent());
+    h.report(report(vec![fail("app-40", "boom")], vec![], false));
+    h.tick();
+    let got = sent();
+    assert_eq!(got.len(), 1, "keyed: {got:?}");
+    assert!(got[0].1.contains("w1/app-40 failed"));
 }

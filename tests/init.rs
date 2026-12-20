@@ -1,3 +1,5 @@
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use atr::config::load_config;
 use atr::init::{run, InitOpts};
 use std::fs;
@@ -9,12 +11,10 @@ fn init_yes_in_temp_home_writes_files() {
     // Skills are only written for installed CLIs: provide a fake claude.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.path().join("fakebin");
         fs::create_dir_all(&bin).unwrap();
         let p = bin.join("claude");
-        fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        test_exec::write_exec(&p, "#!/bin/sh\nexit 0\n");
         let old = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![bin];
         paths.extend(std::env::split_paths(&old));

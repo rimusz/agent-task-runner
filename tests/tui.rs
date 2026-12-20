@@ -1,4 +1,6 @@
 //! `atr tui` / `atr ask` run the engine in-process (no `atr serve`) with fake CLIs.
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use atr::{tui, Shared, SubmitOpts};
 use std::fs;
 use std::io::Write;
@@ -29,12 +31,7 @@ async fn no_serve(providers: &[(&str, bool, &str)]) -> (TempDir, Arc<Shared>, st
         "gemini",
     ] {
         let dest = bin.join(name);
-        fs::copy(&script, &dest).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        test_exec::copy_exec(&script, &dest);
     }
     for (name, _, beh) in providers {
         let cli = match *name {
@@ -1703,12 +1700,7 @@ fn setup_bin_cfg() -> (TempDir, std::path::PathBuf) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-agent.sh");
     for name in ["claude", "grok"] {
         let dest = bin.join(name);
-        fs::copy(&script, &dest).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        test_exec::copy_exec(&script, &dest);
         fs::write(fake_dir.join(format!("{name}.behavior")), "success").unwrap();
     }
     let repo = dir.path().join("repo");

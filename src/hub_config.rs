@@ -792,6 +792,15 @@ pub struct WorkerEntry {
 }
 
 impl WorkerEntry {
+    /// #555: a remote worker whose `status_url` is plain `http://` to
+    /// another host. The hub still reads it (a tailnet already encrypts),
+    /// but warns: anyone on the path can change what the worker reports.
+    pub fn plain_http_status(&self) -> bool {
+        !self.local
+            && !self.status_url.is_empty()
+            && !crate::hub_command::safe_url(&self.status_url)
+    }
+
     pub fn lane_label(&self, lane: &str) -> String {
         format!("{}:{lane}", self.label)
     }
@@ -1510,6 +1519,22 @@ name = "claude"
 kind = "claude"
 cli = "/bin/true"
 "#;
+
+    #[test]
+    fn a_plain_http_status_url_to_another_host_is_flagged() {
+        // #555: plain http to another host can be changed on the way.
+        let c = cfg(&format!(
+            "{BASE}[hub]\nenabled = true\n[[worker]]\nname = \"a\"\nstatus_url = \"http://10.0.0.2:7420/status\"\n[[worker]]\nname = \"b\"\nstatus_url = \"https://b.example/status\"\n[[worker]]\nname = \"c\"\nstatus_url = \"http://127.0.0.1:7420/status\"\n"
+        ))
+        .unwrap();
+        let flagged: Vec<&str> = c
+            .workers
+            .iter()
+            .filter(|w| w.plain_http_status())
+            .map(|w| w.name.as_str())
+            .collect();
+        assert_eq!(flagged, vec!["a"]);
+    }
 
     #[test]
     fn review_lane_labels_are_lanes_and_their_tasks_are_known_by_key_and_label() {

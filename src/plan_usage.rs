@@ -642,7 +642,7 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
         req = req.set(k, v);
     }
     match req.call() {
-        Ok(resp) => resp.into_string().map_err(|e| format!("read body: {e}")),
+        Ok(resp) => crate::util::read_string(resp).map_err(|e| format!("read body: {e}")),
         Err(ureq::Error::Status(code, _)) => Err(format!("http {code}")),
         Err(e) => Err(format!("http transport: {e}")),
     }
@@ -661,9 +661,9 @@ fn http_post_json(url: &str, headers: &[(&str, &str)], body: &str) -> Result<Str
         req = req.set(k, v);
     }
     match req.send_string(body) {
-        Ok(resp) => resp.into_string().map_err(|e| format!("read body: {e}")),
+        Ok(resp) => crate::util::read_string(resp).map_err(|e| format!("read body: {e}")),
         Err(ureq::Error::Status(code, resp)) => {
-            let text = resp.into_string().unwrap_or_default();
+            let text = crate::util::read_text(resp);
             Err(refresh_http_error(code, &text))
         }
         Err(e) => Err(format!("http transport: {e}")),
@@ -2574,18 +2574,10 @@ Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 04:00 +04
 
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("agy");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &bin,
             "#!/bin/sh\necho 'not logged into Antigravity' >&2\nexit 1\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perm = std::fs::metadata(&bin).unwrap().permissions();
-            perm.set_mode(0o755);
-            std::fs::set_permissions(&bin, perm).unwrap();
-        }
+        );
         let err = run_agy_usage(&bin).unwrap_err();
         assert_eq!(err, "unknown: agy not signed in in this session");
 
@@ -2604,22 +2596,14 @@ Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 04:00 +04
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         let bin = dir.path().join("agy");
         let args_log = dir.path().join("agy.args");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &bin,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncat <<'JSON'\n{}\nJSON\n",
                 args_log.display(),
                 AGY_USAGE_JSON_FULL_FIXTURE
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perm = std::fs::metadata(&bin).unwrap().permissions();
-            perm.set_mode(0o755);
-            std::fs::set_permissions(&bin, perm).unwrap();
-        }
+        );
         let mut agy = crate::config::Provider::test_stub("agy");
         agy.kind = "agy".into();
         agy.cli = bin.clone();
@@ -2655,7 +2639,7 @@ Claude and GPT models  Five Hour Limit Remaining  100%  1970-01-01 04:00 +04
 
         // Failing agy degrades to status=unknown (not reported).
         cache_clear();
-        std::fs::write(&bin, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+        crate::test_exec::write_exec(&bin, "#!/bin/sh\necho 'boom' >&2\nexit 1\n");
         let rows = refresh(&[agy, grok], &db).await;
         let agy_rows: Vec<_> = rows.iter().filter(|r| r.provider == "agy").collect();
         assert_eq!(agy_rows.len(), 1, "{agy_rows:?}");
