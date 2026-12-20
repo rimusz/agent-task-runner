@@ -1130,12 +1130,7 @@ mod tests {
         std::fs::create_dir_all(&real_dir).unwrap();
         write_gh_wrapper(&wrap).unwrap();
         let real = real_dir.join("gh");
-        std::fs::write(&real, "#!/bin/sh\necho real\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_exec::write_exec(&real, "#!/bin/sh\necho real\n");
         let path = format!("{}:{}", wrap.display(), real_dir.display());
         let got = resolve_github_cli_in_path("gh", &path).unwrap();
         assert_eq!(got, real.canonicalize().unwrap());

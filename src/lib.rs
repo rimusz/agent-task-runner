@@ -5,6 +5,7 @@ pub mod automations;
 pub mod bootlog;
 pub mod bot_lock;
 pub mod bot_move;
+pub mod bounded_lines;
 pub mod cache_miss;
 pub mod checklist;
 pub mod clock;
@@ -106,6 +107,14 @@ pub mod task;
 pub mod telegram;
 pub mod telegram_health;
 pub mod telegram_setup;
+#[cfg(test)]
+pub(crate) mod test_exec;
+#[cfg(test)]
+mod test_exec_tests;
+#[cfg(test)]
+pub(crate) mod test_trace;
+#[cfg(test)]
+mod test_trace_tests;
 pub mod tgagent;
 pub mod tincan;
 pub mod triage;

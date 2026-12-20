@@ -4,6 +4,8 @@
 //! appended to a file in the test's temp dir, the way launchd does it.
 
 mod serve_child;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -249,16 +251,9 @@ fn serve_leaves_a_small_stderr_file_alone() {
 /// that says one line on stderr.
 fn launcher(dir: &Path) -> PathBuf {
     let fake = dir.join("fake-atr");
-    std::fs::write(&fake, "#!/bin/sh\necho \"fake atr $*\" >&2\n").unwrap();
+    test_exec::write_exec(&fake, "#!/bin/sh\necho \"fake atr $*\" >&2\n");
     let script = dir.join("atr-serve.sh");
-    std::fs::write(&script, atr::service::render_serve_sh(&fake)).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for f in [&fake, &script] {
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
+    test_exec::write_exec(&script, atr::service::render_serve_sh(&fake));
     script
 }
 

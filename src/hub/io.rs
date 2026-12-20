@@ -372,14 +372,19 @@ pub struct RealStatus {
     pub shared: Arc<crate::app::Shared>,
 }
 
-/// GET a worker's `/status` (no token; tailnet only). Blocking.
+/// GET a worker's `/status` (no token; tailnet only). Blocking. No
+/// redirects (#555): a 3xx is a refusal whatever its body, as in
+/// `hub_task::submit_to_worker`.
 pub fn http_status(url: &str, timeout: Duration) -> Result<Value> {
-    let resp = crate::hub_chat::worker_agent(true)
+    let resp = crate::hub_chat::worker_agent()
         .get(url)
         .timeout(timeout)
         .call()
         .map_err(|e| anyhow::anyhow!("GET {url}: {e}"))?;
-    Ok(resp.into_json()?)
+    if (300..400).contains(&resp.status()) {
+        anyhow::bail!("GET {url}: redirect ({}) not followed", resp.status());
+    }
+    Ok(crate::util::read_json(resp)?)
 }
 
 /// Read one worker's `/status` (the local worker: this process) and record the

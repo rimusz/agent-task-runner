@@ -5,6 +5,8 @@
 //! which the operator drains.
 
 mod serve_child;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use serve_child::Said;
 use std::path::{Path, PathBuf};
@@ -41,12 +43,7 @@ fn install(fixture: &str, dest: &Path) {
         .join("tests/fixtures")
         .join(fixture);
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    std::fs::copy(src, dest).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(src, dest);
 }
 
 fn atr_cmd(node: &Path) -> Command {

@@ -327,8 +327,7 @@ pub(super) fn send_message_mode(
         token,
         || match agent.post(&url).send_json(payload.clone()) {
             Ok(resp) => {
-                message_id = resp
-                    .into_json::<Value>()
+                message_id = crate::util::read_json::<Value>(resp)
                     .ok()
                     .and_then(|v| v.pointer("/result/message_id").and_then(|n| n.as_i64()));
                 SendOutcome::Sent
@@ -797,7 +796,7 @@ pub(crate) fn classify_send(r: std::result::Result<ureq::Response, ureq::Error>)
     match r {
         Ok(_) => SendOutcome::Sent,
         Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
+            let body = crate::util::read_text(resp);
             classify_status(code, &body)
         }
         Err(ureq::Error::Transport(t)) => classify_transport(t.kind(), t.to_string()),

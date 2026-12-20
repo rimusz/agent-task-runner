@@ -2,7 +2,6 @@ use super::*;
 use crate::devidle::State;
 use jiff::SignedDuration;
 use serde_json::json;
-use std::os::unix::fs::PermissionsExt;
 
 /// A fake `adb` in a temp dir. `devices` holds one `<serial> <state>
 /// [model [avd]]` line per attached device; `-s <serial> emu avd name`
@@ -71,8 +70,7 @@ impl Fake {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let adb = bin.join("adb");
-        std::fs::write(&adb, FAKE_ADB).unwrap();
-        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&adb, FAKE_ADB);
         std::fs::write(bin.join("devices"), "").unwrap();
         let probe = crate::hostcaps::android_probe_in(
             bin.as_os_str(),

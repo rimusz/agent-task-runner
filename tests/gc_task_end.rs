@@ -4,6 +4,8 @@
 //! tree of a `needs_attention` task.
 #[allow(dead_code)]
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use common::Harness;
 use std::path::{Path, PathBuf};

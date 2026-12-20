@@ -2,19 +2,63 @@ use super::*;
 use crate::util::ResultLogExt;
 
 pub(super) static PENDING: OnceLock<Mutex<HashMap<u64, Pending>>> = OnceLock::new();
+pub(super) static EXPIRED_PROMPTS: OnceLock<Mutex<HashMap<u64, (i64, String)>>> = OnceLock::new();
 pub(super) static NEXT_ID: OnceLock<Mutex<u64>> = OnceLock::new();
+
+const MAX_EXPIRED_PROMPTS: usize = 256;
 
 pub(super) fn pending() -> &'static Mutex<HashMap<u64, Pending>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(super) fn sweep_expired_pending(map: &mut HashMap<u64, Pending>, now: Instant) {
-    map.retain(|_, p| p.expires >= now);
+fn expired_prompts() -> &'static Mutex<HashMap<u64, (i64, String)>> {
+    EXPIRED_PROMPTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(super) fn insert_pending(chat_id: i64, action: Action) -> u64 {
+fn remember_expired_prompt(id: u64, chat_id: i64, prompt: String) {
+    if prompt.is_empty() {
+        return;
+    }
+    let mut map = expired_prompts().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_EXPIRED_PROMPTS {
+        if let Some(&oldest) = map.keys().min() {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(id, (chat_id, prompt));
+}
+
+fn take_expired_prompt(id: u64, chat_id: i64) -> Option<String> {
+    let mut map = expired_prompts().lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(&id) {
+        Some((cid, _)) if *cid == chat_id => map.remove(&id).map(|(_, p)| p),
+        _ => None,
+    }
+}
+
+pub(super) fn sweep_expired_pending(map: &mut HashMap<u64, Pending>, now: Instant) {
+    let mut stale: Vec<(u64, i64, String)> = Vec::new();
+    map.retain(|&id, p| {
+        if p.expires >= now {
+            true
+        } else {
+            stale.push((id, p.chat_id, p.prompt.clone()));
+            false
+        }
+    });
+    for (id, chat_id, prompt) in stale {
+        remember_expired_prompt(id, chat_id, prompt);
+    }
+}
+
+pub(super) fn insert_pending_with_prompt(chat_id: i64, action: Action, prompt: &str) -> u64 {
     let id = next_id();
     let now = Instant::now();
+    let prompt = if prompt.trim().is_empty() {
+        action.summary()
+    } else {
+        prompt.to_string()
+    };
     let mut map = pending().lock().unwrap_or_else(|e| e.into_inner());
     sweep_expired_pending(&mut map, now);
     map.insert(
@@ -22,18 +66,49 @@ pub(super) fn insert_pending(chat_id: i64, action: Action) -> u64 {
         Pending {
             chat_id,
             action,
+            prompt,
             expires: now + PENDING_TTL,
         },
     );
     id
 }
 
-pub(super) fn take_pending(id: u64, chat_id: i64) -> Option<Pending> {
+#[cfg(test)]
+pub(super) fn insert_pending(chat_id: i64, action: Action) -> u64 {
+    let summary = action.summary();
+    insert_pending_with_prompt(chat_id, action, &summary)
+}
+
+pub(super) enum TakePending {
+    Valid(Pending),
+    Expired(Option<String>),
+}
+
+pub(super) fn take_pending_status(id: u64, chat_id: i64) -> TakePending {
     let now = Instant::now();
     let mut map = pending().lock().unwrap_or_else(|e| e.into_inner());
     sweep_expired_pending(&mut map, now);
-    let p = map.remove(&id)?;
-    (p.chat_id == chat_id && p.expires >= now).then_some(p)
+    // Check chat ownership before removing so another chat guessing an id
+    // cannot burn the owner's pending confirmation.
+    if map.get(&id).is_some_and(|p| p.chat_id != chat_id) {
+        return TakePending::Expired(None);
+    }
+    if let Some(p) = map.remove(&id) {
+        if p.expires >= now {
+            return TakePending::Valid(p);
+        }
+        return TakePending::Expired(Some(p.prompt));
+    }
+    drop(map);
+    TakePending::Expired(take_expired_prompt(id, chat_id))
+}
+
+#[cfg(test)]
+pub(super) fn take_pending(id: u64, chat_id: i64) -> Option<Pending> {
+    match take_pending_status(id, chat_id) {
+        TakePending::Valid(p) => Some(p),
+        TakePending::Expired(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -284,15 +359,159 @@ pub(crate) fn confirm_agent(
     confirm(chat, Action::Agent(action), prompt)
 }
 
+const CONFIRM_BUTTON_LIMIT: usize = 32;
+
+fn clip_button_label(raw: String) -> String {
+    if raw.chars().count() <= CONFIRM_BUTTON_LIMIT {
+        raw
+    } else {
+        format!(
+            "{}…",
+            raw.chars()
+                .take(CONFIRM_BUTTON_LIMIT - 1)
+                .collect::<String>()
+        )
+    }
+}
+
+impl Action {
+    /// Action-specific positive button label (never generic "Confirm").
+    pub(super) fn confirm_button_label(&self) -> String {
+        use super::hub_cmds::HubAction;
+        use super::shared_cmds::SharedAction;
+        use crate::tgagent::AgentAction;
+        let label = match self {
+            Action::Cancel { force: true, .. } => "Force cancel".into(),
+            Action::Cancel { force: false, .. } => "Cancel task".into(),
+            Action::Retry { .. } => "Retry task".into(),
+            Action::RetryOn { provider, .. } => format!("Retry on {provider}"),
+            Action::Approve { .. } => "Approve edits".into(),
+            Action::Pause => "Pause intake".into(),
+            Action::Resume => "Resume intake".into(),
+            Action::Enable(name) => format!("Enable {name}"),
+            Action::Disable(name) => format!("Disable {name}"),
+            Action::ConfigSet { .. } => "Save config".into(),
+            Action::ProviderAdd { name, .. } => format!("Add {name}"),
+            Action::ProviderEnable(name) => format!("Enable {name}"),
+            Action::ProviderDisable(name) => format!("Disable {name}"),
+            Action::ProviderMove { name, to } => format!("Move {name} to #{to}"),
+            Action::ProviderModel { name, .. } => format!("Set {name} model"),
+            Action::Add { .. } => "Queue task".into(),
+            Action::OpenPr { .. } => "Open PR".into(),
+            Action::ResetAssistant => "Reset chat".into(),
+            Action::Hub(HubAction::Add { name, .. }) => format!("Add worker {name}"),
+            Action::Hub(HubAction::Drain(n)) => format!("Drain {n}"),
+            Action::Hub(HubAction::Undrain(n)) => format!("Undrain {n}"),
+            Action::Hub(HubAction::DrainNow {
+                name,
+                drain: true,
+                cancel: true,
+            }) => format!("Drain & cancel {name}"),
+            Action::Hub(HubAction::DrainNow {
+                name,
+                drain: true,
+                cancel: false,
+            }) => format!("Drain {name}"),
+            Action::Hub(HubAction::DrainNow {
+                name, drain: false, ..
+            }) => format!("Undrain {name}"),
+            Action::Hub(HubAction::Remove(n)) => format!("Remove {n}"),
+            Action::Hub(HubAction::Reassign { .. }) => "Reassign lanes".into(),
+            Action::Hub(HubAction::Reset { .. }) => "Reset cycle".into(),
+            Action::Shared(SharedAction::ClassSet { name, .. }) => format!("Save {name}"),
+            Action::Shared(SharedAction::ClassRemove(name)) => format!("Remove {name}"),
+            Action::Shared(SharedAction::RepoAdd { .. }) => "Add repo".into(),
+            Action::Shared(SharedAction::RepoRemove(name)) => format!("Remove {name}"),
+            Action::Shared(SharedAction::RepoNotify { name, .. }) => format!("Save {name} notify"),
+            Action::Agent(AgentAction::Remember { .. }) => "Remember fact".into(),
+            Action::Agent(AgentAction::Forget { n }) => format!("Forget #{n}"),
+            Action::Agent(AgentAction::Label { label, .. }) => format!("Add {label}"),
+            Action::Agent(AgentAction::Note { topic, .. }) => format!("Save {topic} note"),
+            Action::Agent(AgentAction::Soul { replace: true, .. }) => "Replace SOUL".into(),
+            Action::Agent(AgentAction::Soul { replace: false, .. }) => "Add to SOUL".into(),
+            Action::Agent(AgentAction::BrainNote { .. }) => "Write & push".into(),
+        };
+        clip_button_label(label)
+    }
+
+    /// Avoid two buttons both reading "Cancel" when cancelling a task.
+    pub(super) fn cancel_button_label(&self) -> &'static str {
+        if matches!(self, Action::Cancel { .. }) {
+            "Dismiss"
+        } else {
+            "Cancel"
+        }
+    }
+
+    /// Fallback one-line summary when a pending entry was created without a prompt.
+    pub(super) fn summary(&self) -> String {
+        use super::hub_cmds::HubAction;
+        use super::shared_cmds::SharedAction;
+        use crate::tgagent::AgentAction;
+        match self {
+            Action::Cancel { key, force: true } => format!("Cancel {key} (force)"),
+            Action::Cancel { key, force: false } => format!("Cancel {key}"),
+            Action::Retry { key } => format!("Retry {key}"),
+            Action::RetryOn { key, provider } => format!("Retry {key} on {provider}"),
+            Action::Approve { key } => format!("Approve test edits for {key}"),
+            Action::Pause => "Pause intake".into(),
+            Action::Resume => "Resume intake".into(),
+            Action::Enable(n) => format!("Enable {n}"),
+            Action::Disable(n) => format!("Disable {n}"),
+            Action::ConfigSet { key, .. } => format!("Set {key}"),
+            Action::ProviderAdd { name, .. } => format!("Add provider {name}"),
+            Action::ProviderEnable(n) => format!("Enable provider {n}"),
+            Action::ProviderDisable(n) => format!("Disable provider {n}"),
+            Action::ProviderMove { name, to } => format!("Move {name} to #{to}"),
+            Action::ProviderModel { name, model } => format!("Set {name} model to {model}"),
+            Action::Add { .. } => "Queue task".into(),
+            Action::OpenPr { key } => format!("Open PR for {key}"),
+            Action::ResetAssistant => "Reset chat session".into(),
+            Action::Hub(HubAction::Add { name, .. }) => format!("Add worker {name}"),
+            Action::Hub(HubAction::Drain(n)) => format!("Drain {n}"),
+            Action::Hub(HubAction::Undrain(n)) => format!("Undrain {n}"),
+            Action::Hub(HubAction::DrainNow {
+                name, drain: true, ..
+            }) => format!("Drain {name}"),
+            Action::Hub(HubAction::DrainNow {
+                name, drain: false, ..
+            }) => format!("Undrain {name}"),
+            Action::Hub(HubAction::Remove(n)) => format!("Remove worker {n}"),
+            Action::Hub(HubAction::Reassign { repo, issue }) => format!("Reassign {repo}#{issue}"),
+            Action::Hub(HubAction::Reset { repo, issue }) => format!("Reset cycle {repo}#{issue}"),
+            Action::Shared(SharedAction::ClassSet { name, .. }) => format!("Update class {name}"),
+            Action::Shared(SharedAction::ClassRemove(name)) => format!("Remove class {name}"),
+            Action::Shared(SharedAction::RepoAdd { github, .. }) => format!("Add repo {github}"),
+            Action::Shared(SharedAction::RepoRemove(n)) => format!("Remove repo {n}"),
+            Action::Shared(SharedAction::RepoNotify { name, .. }) => format!("Set {name} notify"),
+            Action::Agent(AgentAction::Remember { .. }) => "Remember fact".into(),
+            Action::Agent(AgentAction::Forget { n }) => format!("Forget fact #{n}"),
+            Action::Agent(AgentAction::Label {
+                repo, issue, label, ..
+            }) => format!("Add {label} to {repo}#{issue}"),
+            Action::Agent(AgentAction::Note { topic, .. }) => format!("Save note in {topic}.md"),
+            Action::Agent(AgentAction::Soul { replace: true, .. }) => "Replace SOUL.md".into(),
+            Action::Agent(AgentAction::Soul { replace: false, .. }) => "Add to SOUL.md".into(),
+            Action::Agent(AgentAction::BrainNote { file, .. }) => {
+                format!("Write to shared brain {file}")
+            }
+        }
+    }
+}
+
 pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
-    let id = insert_pending(chat, action);
+    let confirm_label = action.confirm_button_label();
+    let cancel_label = action.cancel_button_label();
+    let clean = sanitize(prompt, &[]);
+    let id = insert_pending_with_prompt(chat, action, &clean);
+    let text = format!("{clean}\n\n{}", pending_expiry_line(false));
     Outgoing {
         chat_id: chat,
-        text: sanitize(prompt, &[]),
+        text,
         markup: Some(json!({
             "inline_keyboard": [[
-                {"text": "Confirm", "callback_data": format!("y:{id}")},
-                {"text": "Cancel", "callback_data": format!("n:{id}")},
+                {"text": confirm_label, "callback_data": format!("y:{id}")},
+                {"text": cancel_label, "callback_data": format!("n:{id}")},
             ]]
         })),
         edit_message_id: None,
@@ -307,27 +526,31 @@ pub(super) fn confirm(chat: i64, action: Action, prompt: &str) -> Outgoing {
 /// Switch provider (#402): refuse a running task before anything is
 /// written, then set the hint and retry; if the retry is still refused, the
 /// previous hint and model are put back, so a failed switch changes nothing.
-fn retry_on(shared: &Shared, key: &str, provider: &str) -> String {
+fn retry_on(shared: &Shared, key: &str, provider: &str) -> std::result::Result<String, String> {
     let before = match shared.db.get_task(key) {
         Ok(Some(t)) => t,
-        Ok(None) => return format!("retry failed: unknown task {key}"),
-        Err(e) => return format!("retry failed: {e:#}"),
+        Ok(None) => return Err(format!("retry failed: unknown task {key}")),
+        Err(e) => return Err(format!("retry failed: {e:#}")),
     };
     let in_flight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
     if before.status == "running" || in_flight {
-        return format!("retry failed: task {key} is running; cancel it first");
+        return Err(format!(
+            "retry failed: task {key} is running; cancel it first"
+        ));
     }
     // A strictly pinned task (a compare arm) runs only on its pinned
     // provider; a new hint would not move it, so say so instead.
     if before.pin_strict {
         let pinned = before.provider.as_deref().unwrap_or("its provider");
-        return format!("not switched: {key} is pinned to {pinned}; use Retry, or cancel it");
+        return Err(format!(
+            "not switched: {key} is pinned to {pinned}; use Retry, or cancel it"
+        ));
     }
     if let Err(e) = shared.db.set_provider_hint(key, provider) {
-        return format!("retry failed: {e:#}");
+        return Err(format!("retry failed: {e:#}"));
     }
     match retry_task(shared, key) {
-        Ok(()) => format!("retried {key} on {provider}"),
+        Ok(()) => Ok(format!("retried {key} on {provider}")),
         Err(e) => {
             shared
                 .db
@@ -337,9 +560,197 @@ fn retry_on(shared: &Shared, key: &str, provider: &str) -> String {
                 .db
                 .set_model_override(key, &before.model_override)
                 .or_log("db.set_model_override");
-            format!("retry failed: {e:#}")
+            Err(format!("retry failed: {e:#}"))
         }
     }
+}
+
+/// Strip the transient expiry footer (or any prior settlement footer) from a
+/// card's text so settling keeps the original context cleanly without stacking
+/// lines on repeated taps.
+fn strip_card_footer(raw: &str) -> String {
+    let mut s = raw.trim_end();
+    loop {
+        if let Some((head, tail)) = s.rsplit_once("\n\n") {
+            let t = tail.trim();
+            let plain = t
+                .strip_prefix("<i>")
+                .and_then(|x| x.strip_suffix("</i>"))
+                .or_else(|| t.strip_prefix('_').and_then(|x| x.strip_suffix('_')))
+                .unwrap_or(t);
+            let is_footer = plain.starts_with("Expires in ")
+                || t.starts_with("✅ Confirmed")
+                || t.starts_with("✅ PR opened")
+                || t.starts_with("✖️ Cancelled")
+                || t.starts_with("✖️ Expired")
+                || t.starts_with("✖️ Failed")
+                || t.starts_with("✖️ PR failed")
+                || t.starts_with("✖️ No PR");
+            if is_footer {
+                s = head.trim_end();
+                continue;
+            }
+        }
+        break;
+    }
+    let t = s.trim();
+    if t.starts_with("✖️ Expired") || t.starts_with("✖️ Cancelled") {
+        String::new()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Telegram's per-message length limit (4096 UTF-16 code units; capping raw
+/// UTF-8 bytes at 4096 guarantees both HTML and plain fallback fit).
+const MAX_HTML_TEXT: usize = 4096;
+
+/// Truncate plain text to at most `max_bytes` UTF-8 bytes, appending `…` when
+/// cut. Never splits a UTF-8 code point.
+fn truncate_plain(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let ellipsis = "…";
+    if max_bytes <= ellipsis.len() {
+        return String::new();
+    }
+    let mut end = max_bytes - ellipsis.len();
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ellipsis}", &s[..end])
+}
+
+/// Read the next atomic token from Telegram HTML: a full tag `<...>`, a full
+/// character entity `&...;`, or a single UTF-8 character.
+fn next_html_token(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    if bytes[0] == b'<' {
+        if let Some(end) = rest.find('>') {
+            return &rest[..=end];
+        }
+    } else if bytes[0] == b'&' {
+        if let Some(semi) = rest[1..].find(';') {
+            let inner = &rest[1..1 + semi];
+            if !inner.is_empty()
+                && inner.len() <= 16
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'#')
+            {
+                return &rest[..=1 + semi];
+            }
+        }
+    }
+    let ch = rest.chars().next().unwrap();
+    &rest[..ch.len_utf8()]
+}
+
+/// Update `open_tags` for one HTML tag token `<...>`.
+fn track_html_tag<'a>(token: &'a str, open_tags: &mut Vec<&'a str>) {
+    let Some(inner) = token.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return;
+    };
+    let inner = inner.trim();
+    if inner.is_empty() || inner.starts_with('!') || inner.ends_with('/') {
+        return;
+    }
+    if let Some(rest) = inner.strip_prefix('/') {
+        let name = rest
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        if let Some(pos) = open_tags.iter().rposition(|t| *t == name) {
+            open_tags.remove(pos);
+        }
+    } else {
+        let name = inner
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            open_tags.push(name);
+        }
+    }
+}
+
+/// Truncate Telegram HTML to at most `max_bytes` UTF-8 bytes without splitting
+/// tags, entities, or UTF-8 characters, closing any open tags after `…`.
+fn truncate_html(html: &str, max_bytes: usize) -> String {
+    if html.len() <= max_bytes {
+        return html.to_string();
+    }
+    let ellipsis = "…";
+    if max_bytes <= ellipsis.len() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut open_tags: Vec<&str> = Vec::new();
+    let mut rest = html;
+    while !rest.is_empty() {
+        let token = next_html_token(rest);
+        let mut next_tags = open_tags.clone();
+        if token.starts_with('<') && token.ends_with('>') {
+            track_html_tag(token, &mut next_tags);
+        }
+        let closing_len: usize = next_tags.iter().map(|t| t.len() + 3).sum();
+        if out.len() + token.len() + ellipsis.len() + closing_len > max_bytes {
+            break;
+        }
+        out.push_str(token);
+        open_tags = next_tags;
+        rest = &rest[token.len()..];
+    }
+    out.push_str(ellipsis);
+    for tag in open_tags.iter().rev() {
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
+    }
+    out
+}
+
+/// Format a settled card keeping the original prompt/context above the
+/// settlement status line. Caps the context so the status line always fits in
+/// both plain (`MAX_TEXT`) and HTML (`4096`) paths.
+pub(super) fn settled_with_context(
+    chat: i64,
+    message_id: Option<i64>,
+    context: Option<&str>,
+    status_line: &str,
+    toast: &str,
+) -> Outgoing {
+    let ctx = context.map(strip_card_footer).unwrap_or_default();
+    let sep = "\n\n";
+    let text = if let Some(html_ctx) = ctx.strip_prefix(HTML_MARK) {
+        let status_html = truncate_html(&html_escape(status_line), MAX_HTML_TEXT);
+        let budget = MAX_HTML_TEXT.saturating_sub(sep.len() + status_html.len());
+        if html_ctx.is_empty() || budget <= "…".len() {
+            format!("{HTML_MARK}{status_html}")
+        } else {
+            let clipped = truncate_html(html_ctx, budget);
+            if html_ctx.len() > budget && clipped == "…" {
+                format!("{HTML_MARK}{status_html}")
+            } else {
+                format!("{HTML_MARK}{clipped}{sep}{status_html}")
+            }
+        }
+    } else {
+        let status = truncate_plain(status_line, MAX_TEXT);
+        let budget = MAX_TEXT.saturating_sub(sep.len() + status.len());
+        if ctx.is_empty() || budget <= "…".len() {
+            status
+        } else {
+            let clipped = truncate_plain(&ctx, budget);
+            if ctx.len() > budget && clipped == "…" {
+                status
+            } else {
+                format!("{clipped}{sep}{status}")
+            }
+        }
+    };
+    settled(chat, message_id, text, toast)
 }
 
 fn settled(chat: i64, message_id: Option<i64>, text: String, toast: &str) -> Outgoing {
@@ -448,11 +859,22 @@ fn interrupt_task_button(
 /// Toast of a refused guest press; Slack sends that reply only to the clicker.
 pub const OWNER_ONLY_TOAST: &str = "Owner only";
 
+#[cfg(test)]
 pub(super) fn handle_callback(
     shared: &Shared,
     chat: i64,
     data: &str,
     message_id: Option<i64>,
+) -> Outgoing {
+    handle_callback_with_text(shared, chat, data, message_id, None)
+}
+
+pub(super) fn handle_callback_with_text(
+    shared: &Shared,
+    chat: i64,
+    data: &str,
+    message_id: Option<i64>,
+    original_text: Option<&str>,
 ) -> Outgoing {
     if data.len() > 64 {
         return Outgoing {
@@ -548,62 +970,68 @@ pub(super) fn handle_callback(
     let mut parts = data.split(':');
     let yn = parts.next().unwrap_or("");
     let id: u64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
-    let Some(p) = take_pending(id, chat) else {
-        return settled(
-            chat,
-            message_id,
-            "✖️ Expired — that confirmation expired".into(),
-            "Expired",
-        );
+    let p = match take_pending_status(id, chat) {
+        TakePending::Valid(p) => p,
+        TakePending::Expired(stored_prompt) => {
+            let ctx = stored_prompt.as_deref().or(original_text);
+            return settled_with_context(
+                chat,
+                message_id,
+                ctx,
+                "✖️ Expired — that confirmation expired",
+                "Expired",
+            );
+        }
+    };
+    let card_ctx = if p.prompt.trim().is_empty() {
+        original_text
+    } else {
+        Some(p.prompt.as_str())
     };
     if yn != "y" {
-        return settled(chat, message_id, "✖️ Cancelled".into(), "Cancelled");
+        return settled_with_context(chat, message_id, card_ctx, "✖️ Cancelled", "Cancelled");
     }
     let redact = match &p.action {
         Action::ProviderAdd { key: Some(k), .. } if !k.is_empty() => vec![k.clone()],
         _ => vec![],
     };
     if let Action::OpenPr { key } = &p.action {
-        return open_pr_settled(shared, chat, key, message_id);
+        return open_pr_settled(shared, chat, key, message_id, card_ctx);
     }
     let mut queued = None;
-    let text = match p.action {
+    let outcome: std::result::Result<String, String> = match p.action {
         Action::OpenPr { .. } => unreachable!("handled above"),
         Action::Cancel { key, force } => match shared.cancel(&key, force) {
-            Ok(()) => format!("cancelled {key}"),
-            Err(e) => format!("cancel failed: {e:#}"),
+            Ok(()) => Ok(format!("cancelled {key}")),
+            Err(e) => Err(format!("cancel failed: {e:#}")),
         },
         Action::RetryOn { key, provider } => retry_on(shared, &key, &provider),
         Action::Retry { key } => match retry_task(shared, &key) {
-            Ok(()) => format!("retried {key}"),
-            Err(e) => format!("retry failed: {e:#}"),
+            Ok(()) => Ok(format!("retried {key}")),
+            Err(e) => Err(format!("retry failed: {e:#}")),
         },
         Action::Approve { key } => match approve_task(shared, &key) {
-            Ok(()) => format!("approved {key} (test edits kept; queued for re-run)"),
-            Err(e) => format!("approve failed: {e:#}"),
+            Ok(()) => Ok(format!(
+                "approved {key} (test edits kept; queued for re-run)"
+            )),
+            Err(e) => Err(format!("approve failed: {e:#}")),
         },
         Action::Pause => {
             shared.set_intake_paused(true);
-            "intake paused".into()
+            Ok("intake paused".into())
         }
         Action::Resume => {
             shared.set_intake_paused(false);
-            "intake resumed".into()
+            Ok("intake resumed".into())
         }
-        Action::Enable(name) => {
-            shared
-                .db
-                .set_enabled_override(&name, true)
-                .or_log("db.set_enabled_override");
-            format!("enabled {name}")
-        }
-        Action::Disable(name) => {
-            shared
-                .db
-                .set_enabled_override(&name, false)
-                .or_log("db.set_enabled_override");
-            format!("disabled {name}")
-        }
+        Action::Enable(name) => match shared.db.set_enabled_override(&name, true) {
+            Ok(()) => Ok(format!("enabled {name}")),
+            Err(e) => Err(format!("enable failed: {e:#}")),
+        },
+        Action::Disable(name) => match shared.db.set_enabled_override(&name, false) {
+            Ok(()) => Ok(format!("disabled {name}")),
+            Err(e) => Err(format!("disable failed: {e:#}")),
+        },
         Action::ConfigSet { key, value } => apply_edit(shared, || {
             crate::config_edit::apply_set(&shared.config_path, &key, &value)
                 .map(|c| format!("set {} {} → {}", c.key, c.old, c.new))
@@ -648,27 +1076,46 @@ pub(super) fn handle_callback(
         }),
         Action::Add { raw } => {
             let out = handle_add(shared, chat, &raw);
-            queued = out.task_key;
-            out.text
+            if let Some(k) = out.task_key {
+                queued = Some(k);
+                Ok(out.text)
+            } else {
+                Err(out.text)
+            }
         }
         Action::ResetAssistant => {
             match super::assistant::reset_assistant_session(shared, chat, true) {
-                Ok(text) => text,
-                Err(e) => format!("reset failed: {e:#}"),
+                Ok(text) => Ok(text),
+                Err(e) => Err(format!("reset failed: {e:#}")),
             }
         }
         Action::Hub(action) => super::hub_cmds::apply(shared, action),
         Action::Shared(action) => super::shared_cmds::apply(shared, action),
-        Action::Agent(action) => crate::tgagent::apply_confirmed(shared, chat, action).text,
+        Action::Agent(action) => crate::tgagent::apply_confirmed_result(shared, action),
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
-    let body = sanitize(&text, &secrets);
-    let mut out = settled(
-        chat,
-        message_id,
-        format!("✅ Confirmed — {body}"),
-        "Confirmed",
-    );
+    let mut out = match outcome {
+        Ok(text) => {
+            let body = sanitize(&text, &secrets);
+            settled_with_context(
+                chat,
+                message_id,
+                card_ctx,
+                &format!("✅ Confirmed — {body}"),
+                "Confirmed",
+            )
+        }
+        Err(text) => {
+            let body = sanitize(&text, &secrets);
+            settled_with_context(
+                chat,
+                message_id,
+                card_ctx,
+                &format!("✖️ Failed — {body}"),
+                "Failed",
+            )
+        }
+    };
     // A queued task: the hub notes which worker has it.
     out.task_key = queued;
     out
@@ -676,7 +1123,13 @@ pub(super) fn handle_callback(
 
 /// Run the confirmed `/pr`: edit the card in place; on success it carries a
 /// URL button to the PR.
-fn open_pr_settled(shared: &Shared, chat: i64, key: &str, message_id: Option<i64>) -> Outgoing {
+fn open_pr_settled(
+    shared: &Shared,
+    chat: i64,
+    key: &str,
+    message_id: Option<i64>,
+    card_ctx: Option<&str>,
+) -> Outgoing {
     let result = match shared.db.get_task(key).ok().flatten() {
         None => Err(anyhow::anyhow!("unknown task {key}")),
         Some(t) => {
@@ -686,27 +1139,25 @@ fn open_pr_settled(shared: &Shared, chat: i64, key: &str, message_id: Option<i64
     };
     match result {
         Ok(Some(url)) if url.starts_with("http") => {
-            let mut o = settled(
-                chat,
-                message_id,
-                sanitize(&format!("✅ PR opened — {key}\n{url}"), &[]),
-                "PR opened",
-            );
+            let status = sanitize(&format!("✅ PR opened — {key}\n{url}"), &[]);
+            let mut o = settled_with_context(chat, message_id, card_ctx, &status, "PR opened");
             o.markup = Some(json!({"inline_keyboard": [[
                 {"text": "🔗 Open PR ↗", "url": url}
             ]]}));
             o
         }
-        Ok(_) => settled(
+        Ok(_) => settled_with_context(
             chat,
             message_id,
-            format!("✖️ No PR was opened for {key}"),
+            card_ctx,
+            &format!("✖️ No PR was opened for {key}"),
             "No PR",
         ),
-        Err(e) => settled(
+        Err(e) => settled_with_context(
             chat,
             message_id,
-            sanitize(&format!("✖️ PR failed — {e:#}"), &[]),
+            card_ctx,
+            &sanitize(&format!("✖️ PR failed — {e:#}"), &[]),
             "Failed",
         ),
     }
@@ -766,16 +1217,19 @@ pub(super) fn parse_provider_add<'a>(
     }
 }
 
-pub(super) fn apply_edit(shared: &Shared, f: impl FnOnce() -> Result<String>) -> String {
+pub(super) fn apply_edit(
+    shared: &Shared,
+    f: impl FnOnce() -> Result<String>,
+) -> std::result::Result<String, String> {
     match f() {
         Ok(msg) => {
             if let Err(e) = shared.reload() {
-                format!("{msg} (reload: {e:#})")
+                Err(format!("{msg} (reload: {e:#})"))
             } else {
-                msg
+                Ok(msg)
             }
         }
-        Err(e) => format!("failed: {e:#}"),
+        Err(e) => Err(format!("failed: {e:#}")),
     }
 }
 

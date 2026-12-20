@@ -13,6 +13,7 @@
 //! its tree to the parent (branch renamed to `<prefix>/K`, output delivered
 //! from there), and removes the loser.
 
+use crate::util::GitRun;
 use crate::util::ResultLogExt;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -240,7 +241,7 @@ pub fn diff_stats(wt: &Path, base: &str) -> (u64, u64, u64) {
         let o = Command::new("git")
             .current_dir(wt)
             .args(args)
-            .output()
+            .git_output()
             .ok()?;
         o.status
             .success()
@@ -600,7 +601,10 @@ pub fn footer(d: &Decision) -> String {
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git").current_dir(dir).args(args).output()?;
+    let o = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .git_output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",

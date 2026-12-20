@@ -11,6 +11,7 @@
 //!
 //! The target is kept in `meta` as `target_branch:<task key>`.
 
+use crate::util::GitRun;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -123,7 +124,7 @@ pub fn is_valid_ref(name: &str) -> bool {
     }
     crate::util::git_command()
         .args(["check-ref-format", &format!("refs/heads/{name}")])
-        .status()
+        .git_status()
         .is_ok_and(|s| s.success())
 }
 

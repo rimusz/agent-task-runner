@@ -72,6 +72,10 @@ pub fn preview_set(path: &Path, key: &str, value: &str) -> Result<Change> {
 }
 
 pub fn apply_set(path: &Path, key: &str, value: &str) -> Result<Change> {
+    locked(path, || apply_set_unlocked(path, key, value))
+}
+
+fn apply_set_unlocked(path: &Path, key: &str, value: &str) -> Result<Change> {
     let change = preview_set(path, key, value)?;
     backup_config(path)?;
     let mut doc = read_doc(path)?;
@@ -84,18 +88,159 @@ pub fn apply_set(path: &Path, key: &str, value: &str) -> Result<Change> {
     Ok(change)
 }
 
+/// Run one read-modify-write of the config file at `path` with an exclusive
+/// lock on `.<file name>.lock` beside it (#555): two edits at once (a chat
+/// `/drain` on the hub, `atr config set` in a shell, a second chat command)
+/// each read the file the other wrote, and none is lost. Another process
+/// waits too. Re-entrant on one thread: an edit that calls another edit of
+/// the same file does not wait for itself.
+pub fn locked<R>(path: &Path, f: impl FnOnce() -> Result<R>) -> Result<R> {
+    let lock_path = lock_path(path);
+    if HELD.with(|h| h.borrow().contains(&lock_path)) {
+        return f();
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+    HELD.with(|h| h.borrow_mut().insert(lock_path.clone()));
+    // Given back on drop, so a panic in `f` (caught by `spawn_blocking`,
+    // which reuses the thread) does not leave the path marked held.
+    let _held = Held {
+        path: lock_path,
+        file,
+    };
+    f()
+}
+
+thread_local! {
+    /// The lock files this thread holds now ([`locked`]).
+    static HELD: std::cell::RefCell<std::collections::HashSet<PathBuf>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// One lock taken by [`locked`]: unmarked and unlocked on drop.
+struct Held {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = HELD.try_with(|h| h.borrow_mut().remove(&self.path));
+        let _ = self.file.unlock();
+    }
+}
+
+/// Result of [`replace_if_one_of`]: whether the file still matched an
+/// expected snapshot and was replaced, or had changed in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceOutcome {
+    Written,
+    Changed,
+}
+
+/// Check under [`locked`] that the config file at `path` still holds `was`,
+/// the text a plan was made from (#594). Callers guarding a subsequent
+/// mutation should hold [`locked`] across both this check and the mutation
+/// (it is re-entrant on one thread) so an edit cannot slip in between.
+pub fn check_unchanged(path: &Path, was: &str) -> Result<()> {
+    locked(path, || {
+        let now =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        if now != was {
+            bail!(
+                "{} changed since this plan was made; nothing was changed, run the command again",
+                path.display()
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Write `text` over the config file at `path` under [`locked`], but only
+/// while it still holds one of `expected` (#594): an edit in between (a
+/// chat `/drain`, `atr config set`) is never overwritten. Returns
+/// [`ReplaceOutcome::Changed`] without touching `path` when the file no
+/// longer matches any entry in `expected`.
+pub fn replace_if_one_of(path: &Path, expected: &[&str], text: &str) -> Result<ReplaceOutcome> {
+    locked(path, || {
+        let now =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        if !expected.iter().any(|e| *e == now) {
+            return Ok(ReplaceOutcome::Changed);
+        }
+        write_atomic(path, text)?;
+        Ok(ReplaceOutcome::Written)
+    })
+}
+
+/// Write `text` over the config file at `path` under [`locked`], but only
+/// while it still holds `was`, the text a plan was made from (#594): an
+/// edit in between (a chat `/drain`, `atr config set`) is never overwritten
+/// by a plan that did not see it.
+pub fn replace_if_unchanged(path: &Path, was: &str, text: &str) -> Result<()> {
+    match replace_if_one_of(path, &[was], text)? {
+        ReplaceOutcome::Written => Ok(()),
+        ReplaceOutcome::Changed => bail!(
+            "{} changed since this plan was made; nothing was written to it, run the command again",
+            path.display()
+        ),
+    }
+}
+
+/// `.<file name>.lock` beside the config file.
+fn lock_path(path: &Path) -> PathBuf {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    dir.join(format!(".{name}.lock"))
+}
+
 pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    // Per process and call (#555): two threads never share a temp file.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{seq}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.toml"),
         std::process::id()
     ));
-    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    let prev_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(ref perms) = prev_perms {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(perms.mode() & 0o777);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    let res = (|| -> Result<()> {
+        std::io::Write::write_all(&mut f, text.as_bytes())
+            .with_context(|| format!("write {}", tmp.display()))?;
+        drop(f);
+        if let Some(perms) = prev_perms {
+            std::fs::set_permissions(&tmp, perms)
+                .with_context(|| format!("chmod {}", tmp.display()))?;
+        }
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn normalize_key(key: &str) -> Result<String> {
@@ -372,6 +517,109 @@ model = "opus"
         .unwrap();
         std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
         (dir, path)
+    }
+
+    /// #555: edits from many threads at once each read what the others
+    /// wrote: none is lost. A nested edit of the same file does not wait
+    /// for itself.
+    #[test]
+    fn concurrent_edits_are_serialized_and_none_is_lost() {
+        let (_dir, path) = seed();
+        let edits = [
+            ("github.label", "for:atr"),
+            ("provider.claude.model", "sonnet"),
+            ("telegram.allowed_chat_ids", "[42, 99]"),
+            ("listen", "127.0.0.1:1"),
+        ];
+        let threads: Vec<_> = edits
+            .iter()
+            .map(|(k, v)| {
+                let (p, k, v) = (path.clone(), k.to_string(), v.to_string());
+                std::thread::spawn(move || apply_set(&p, &k, &v))
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        for (k, v) in edits {
+            assert_eq!(get_value(&path, k).unwrap().trim_matches('"'), v, "{k}");
+        }
+        let nested = locked(&path, || apply_set(&path, "github.label", "for:other"));
+        assert!(nested.is_ok());
+        assert_eq!(get_value(&path, "github.label").unwrap(), "\"for:other\"");
+    }
+
+    /// #594: `replace_if_unchanged`, `replace_if_one_of`, and `check_unchanged`
+    /// write only when the file still matches an expected snapshot and never
+    /// overwrite an edit made in between.
+    #[test]
+    fn replace_if_unchanged_refuses_a_changed_file() {
+        let (_dir, path) = seed();
+        let orig = std::fs::read_to_string(&path).unwrap();
+        let next = format!("{orig}\n# plan v1\n");
+        let alt = format!("{orig}\n# plan v2\n");
+
+        check_unchanged(&path, &orig).unwrap();
+        replace_if_unchanged(&path, &orig, &next).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
+
+        // Concurrent edit lands after the plan read `orig`.
+        let edited = format!("{next}\n# concurrent edit\n");
+        std::fs::write(&path, &edited).unwrap();
+
+        let err = check_unchanged(&path, &next).unwrap_err().to_string();
+        assert!(err.contains("changed since this plan was made"), "{err}");
+
+        let err = replace_if_unchanged(&path, &next, &alt)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed since this plan was made"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            edited,
+            "concurrent edit must survive refusal"
+        );
+
+        // `replace_if_one_of` refuses when neither expected text matches,
+        // and writes when one of them does.
+        assert_eq!(
+            replace_if_one_of(&path, &[&orig, &next], &alt).unwrap(),
+            ReplaceOutcome::Changed
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(
+            replace_if_one_of(&path, &[&orig, &edited], &alt).unwrap(),
+            ReplaceOutcome::Written
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), alt);
+    }
+
+    /// #594: `write_atomic` preserves the existing file's mode when replacing it
+    /// and leaves no temp file behind.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_preserves_previous_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "listen = \"127.0.0.1:0\"\n").unwrap();
+
+        for mode in [0o600, 0o640] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let next = format!("listen = \"127.0.0.1:0\"\n# mode {mode:o}\n");
+            write_atomic(&path, &next).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), next);
+            let got = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(got, mode, "expected mode {mode:o}, got {got:o}");
+        }
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 
     #[test]

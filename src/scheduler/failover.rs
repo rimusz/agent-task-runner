@@ -11,13 +11,15 @@ pub(super) async fn handle_failover(
     worktree: &std::path::Path,
 ) -> Result<()> {
     if let Some(task) = shared.db.get_task(key)?.filter(strictly_pinned) {
-        fail_strict(
-            shared,
-            cfg,
-            &task,
-            Some(run_id),
-            &format!("{} ended with {}", current.name, result.outcome),
-        );
+        crate::util::blocking_here(|| {
+            fail_strict(
+                shared,
+                cfg,
+                &task,
+                Some(run_id),
+                &format!("{} ended with {}", current.name, result.outcome),
+            )
+        });
         return Ok(());
     }
     let mut tried = shared
@@ -36,7 +38,7 @@ pub(super) async fn handle_failover(
         .db
         .get_task(key)?
         .ok_or_else(|| anyhow::anyhow!("task {key} vanished during failover"))?;
-    let brief = crate::handoff::build_for_switch(
+    let brief = crate::util::blocking_here(|| crate::handoff::build_for_switch(
         cfg,
         &shared.db,
         key,
@@ -46,7 +48,7 @@ pub(super) async fn handle_failover(
         &result.outcome,
         Some(result),
         Some(run_id),
-    )
+    ))
     .unwrap_or_else(|e| {
         format!(
             "Previous provider {} ended ({}). Continue in the same worktree. Last output: {} ({e:#})",

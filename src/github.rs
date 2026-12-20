@@ -792,12 +792,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(dir.join("fake")).unwrap();
         let gh = bin.join("gh");
-        std::fs::copy(&src, &gh).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_exec::copy_exec(&src, &gh);
         let cfg_path = dir.join("config.toml");
         let prompt = dir.join("p.md");
         std::fs::write(&prompt, "p\n").unwrap();
@@ -1719,7 +1714,7 @@ output = "pull-request"
         let fake = dir.join("fake");
         std::fs::create_dir_all(&fake).unwrap();
         let fake_s = fake.display().to_string().replace('\'', "'\\''");
-        std::fs::write(
+        crate::test_exec::write_exec(
             &gh,
             format!(
                 r#"#!/bin/sh
@@ -1766,13 +1761,7 @@ echo '[]'
 "#,
                 fake = fake_s
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         s
     }
 
@@ -1924,7 +1913,7 @@ echo '[]'
             .with_ansi(false)
             .compact()
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
+        crate::test_trace::with_default(subscriber, f);
         let bytes = buf.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
     }

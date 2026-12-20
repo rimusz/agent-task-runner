@@ -174,16 +174,13 @@ pub fn allocate_key(db: &crate::db::Db, prefix: &str, title: &str) -> Result<Str
     };
     let slug = slugify(title);
     let base = format!("{prefix}-{slug}");
-    if db.get_task(&base)?.is_none() {
-        return Ok(base);
-    }
+    let mut candidates = Vec::with_capacity(99);
+    candidates.push(base.clone());
     for i in 2..100 {
-        let k = format!("{base}-{i}");
-        if db.get_task(&k)?.is_none() {
-            return Ok(k);
-        }
+        candidates.push(format!("{base}-{i}"));
     }
-    bail!("could not allocate a unique task key")
+    db.claim_allocated_key(&candidates)?
+        .ok_or_else(|| anyhow::anyhow!("could not allocate a unique task key"))
 }
 
 /// Default cap for prompts and inbox task files (256 KiB).
@@ -945,5 +942,106 @@ cli = "/bin/true"
         t.model_override.clear();
         t.pin_strict = true;
         assert!(pinned_provider(&t));
+    }
+}
+
+#[cfg(test)]
+mod allocate_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn parallel_allocators_do_not_share_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::db::Db::open(&dir.path().join("s.db")).unwrap());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut keys = Vec::new();
+                for _ in 0..10 {
+                    keys.push(allocate_key(&db, "task", "Same Title").unwrap());
+                }
+                keys
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        let mut sorted = all.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), all.len(), "duplicate keys: {all:?}");
+        assert!(db.list_tasks().unwrap().is_empty(), "a claim is not a task");
+    }
+
+    #[test]
+    fn a_claimed_key_is_not_handed_out_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let key = allocate_key(&db, "task", "Fix the thing").unwrap();
+        assert!(db.list_tasks().unwrap().is_empty());
+        db.upsert_task(&key, "/repo", None).unwrap();
+        assert_eq!(db.list_tasks().unwrap().len(), 1);
+        assert_eq!(
+            db.get_task(&key).unwrap().unwrap().repo.as_deref(),
+            Some("/repo")
+        );
+        let next = allocate_key(&db, "task", "Fix the thing").unwrap();
+        assert_ne!(next, key);
+    }
+
+    #[test]
+    fn a_removed_or_never_inserted_key_can_be_allocated_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+
+        // 1. Committed task row releases the claim; once the task is deleted,
+        // the same key is available again.
+        let key = allocate_key(&db, "task", "Reusable Title").unwrap();
+        let stamp = db.meta_get(&format!("alloc:{key}")).unwrap().unwrap();
+        assert!(stamp.parse::<jiff::Timestamp>().is_ok(), "{stamp}");
+        db.upsert_task(&key, "/repo", None).unwrap();
+        assert_eq!(
+            db.meta_get(&format!("alloc:{key}")).unwrap(),
+            None,
+            "committing the task row must release its alloc claim"
+        );
+        db.set_status(&key, "done").unwrap();
+        db.delete_task(&key).unwrap();
+        let reused = allocate_key(&db, "task", "Reusable Title").unwrap();
+        assert_eq!(reused, key);
+
+        // 2. Even if a stale alloc claim is still present when a task is deleted,
+        // delete_task_rows_conn cleans it up so the key can be allocated again.
+        db.upsert_task(&reused, "/repo", None).unwrap();
+        db.meta_set(&format!("alloc:{reused}"), "1").unwrap();
+        db.set_status(&reused, "done").unwrap();
+        db.delete_task(&reused).unwrap();
+        assert_eq!(db.meta_get(&format!("alloc:{reused}")).unwrap(), None);
+        let reused_again = allocate_key(&db, "task", "Reusable Title").unwrap();
+        assert_eq!(reused_again, key);
+
+        // 3. A failed create (never inserted into tasks) releases the claim
+        // via KeyClaimGuard / release_allocated_key so the key can be allocated again.
+        {
+            let _guard = crate::db::KeyClaimGuard::new(&db, reused_again.clone());
+            // Scope exits without inserting the task row.
+        }
+        assert_eq!(db.meta_get(&format!("alloc:{key}")).unwrap(), None);
+        let after_abort = allocate_key(&db, "task", "Reusable Title").unwrap();
+        assert_eq!(after_abort, key);
+
+        // 4. release_allocated_key leaves a claim untouched if a task row exists.
+        db.upsert_task(&after_abort, "/repo", None).unwrap();
+        db.meta_set(&format!("alloc:{after_abort}"), "1").unwrap();
+        db.release_allocated_key(&after_abort).unwrap();
+        assert_eq!(
+            db.meta_get(&format!("alloc:{after_abort}"))
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
     }
 }
