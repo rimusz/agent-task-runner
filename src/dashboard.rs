@@ -253,7 +253,6 @@ pub fn snapshot_period(
         .map(str::to_string);
     let caps = crate::compute::caps_from_status(&cfg.host, &host);
     let last_start = *crate::util::lock_or_recover(&shared.last_host_start);
-
     let latest_run_by_task = shared.db.latest_runs_by_task().unwrap_or_default();
 
     let mut running = Vec::new();
@@ -433,9 +432,6 @@ pub fn snapshot_period(
             .cloned()
             .unwrap_or_default()
     };
-    // Plan meters for this state db only. The in-memory cache is process-wide
-    // and is filled by other tests (and, outside tests, by a refresh for a
-    // different config in the same process).
     let plan_rows = crate::plan_usage::stored_rows(&shared.db);
     let providers: Vec<Value> = cfg
         .providers

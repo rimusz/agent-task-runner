@@ -71,7 +71,8 @@ pub struct PlanRow {
 const STORED_ROWS_KEY: &str = "plan_usage_rows";
 
 /// Meter rows last written by [`refresh`] for `db`. Empty when this state db
-/// has not been refreshed. This is what the dashboard snapshot reads.
+/// has not been refreshed. This is what the dashboard snapshot reads: the
+/// in-memory cache is process-wide and may hold another state db's meters.
 pub fn stored_rows(db: &Db) -> Vec<PlanRow> {
     let Ok(Some(raw)) = db.meta_get(STORED_ROWS_KEY) else {
         return Vec::new();
