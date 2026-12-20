@@ -1228,6 +1228,16 @@ async fn open_after_init(path: PathBuf, starting: &str) -> Result<std::sync::Arc
     Shared::open(path)
 }
 
+/// `atr tui` / `atr ask`: [`open_after_init`], then log to the session log.
+async fn open_session(path: PathBuf, starting: &str) -> Result<std::sync::Arc<Shared>> {
+    let shared = open_after_init(path, starting).await?;
+    {
+        let log = atr::util::read_or_recover(&shared.config).log.clone();
+        atr::logrotate::init_session_tracing(&log);
+    }
+    Ok(shared)
+}
+
 async fn run(cli: Cli) -> Result<ExitCode> {
     let path = cli.config.unwrap_or_else(default_config_path);
     reject_session_flags(&cli.cmd, &cli.sess)?;
@@ -1265,115 +1275,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Serve {
             role,
             import_history,
-        } => {
-            // Before anything that can fail: a service that cannot start is
-            // started again and again, and every try adds to its stderr file.
-            atr::bootlog::trim_at_start();
-            let shared = Shared::open(path)?;
-            {
-                let log = atr::util::read_or_recover(&shared.config).log.clone();
-                atr::logrotate::init_tracing(Some(&log));
-            }
-            atr::bootlog::spawn_watch();
-            if import_history {
-                let cfg = atr::util::read_or_recover(&shared.config).clone();
-                if cfg.hub.enabled && role != app::Role::Worker {
-                    let dropped = atr::hub::import_history(&shared.db, &cfg)?;
-                    tracing::warn!(
-                        dropped,
-                        "hub: --import-history: tasks the workers show now are adopted, and may be woken for"
-                    );
-                } else {
-                    tracing::warn!("--import-history ignored: this process does not run a hub");
-                }
-            }
-            app::serve(shared, role).await?;
-            Ok(ExitCode::SUCCESS)
-        }
+        } => run_serve(path, role, import_history).await,
         Cmd::Mcp => {
             let shared = Shared::open(path)?;
             atr::mcp::serve_stdio(shared).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Submit {
-            key,
-            message,
-            body,
-            body_file,
-            source,
-            repo,
-            issue,
-            shadow,
-            tests_ok,
-            interrupt,
-            check_only,
-            labels,
-            run_timeout,
-            stall_resumes,
-            overflow_on_cap,
-            liveness_paths,
-        } => {
-            let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
-            let text = match message.as_deref() {
-                Some("-") => read_stdin_body()?,
-                Some(m) => m.to_string(),
-                None => read_body(body, body_file)?,
-            };
-            let cfg = load_config(&path)?;
-            let auth = atr::mcp::auth_header(&cfg.mcp);
-            if let Ok(status) = http_submit(HttpSubmitReq {
-                listen: &cfg.listen,
-                auth: auth.as_deref(),
-                key: &key,
-                body: &text,
-                source: &source,
-                repo: repo.as_deref(),
-                issue,
-                shadow,
-                tests_ok,
-                interrupt,
-                check_only,
-                labels: &labels,
-                run_timeout: run_timeout.as_deref(),
-                stall_resumes,
-                overflow_on_cap,
-                liveness_paths: liveness_paths.as_deref(),
-            }) {
-                return Ok(match status {
-                    200 => ExitCode::SUCCESS,
-                    202 => ExitCode::from(EX_TEMPFAIL as u8),
-                    _ => ExitCode::from(1),
-                });
-            }
-            let shared = Shared::open(path)?;
-            match shared.submit_with(
-                &key,
-                &text,
-                &source,
-                repo.as_deref(),
-                issue,
-                shadow,
-                tests_ok,
-                atr::SubmitOpts {
-                    check_only,
-                    labels: labels.join(","),
-                    run_timeout: run_timeout.clone().unwrap_or_default(),
-                    stall_resumes,
-                    overflow_on_cap,
-                    liveness_paths,
-                    ..atr::SubmitOpts::default()
-                },
-            )? {
-                SubmitOutcome::Accepted => Ok(ExitCode::SUCCESS),
-                SubmitOutcome::Queued => {
-                    if interrupt {
-                        let i = shared.interrupt_live(&key)?;
-                        eprintln!("interrupt: {}", i.as_str());
-                    }
-                    Ok(ExitCode::from(EX_TEMPFAIL as u8))
-                }
-            }
-        }
+        c @ Cmd::Submit { .. } => run_submit(path, c),
         Cmd::Message {
             to,
             all,
@@ -1395,287 +1303,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&receipt)?);
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Add {
-            prompt,
-            body,
-            body_file,
-            dir,
-            repo,
-            output,
-            webhook,
-            patch,
-            key,
-            provider,
-            model,
-            title,
-            needs,
-            after,
-            compare,
-            check_only,
-            labels,
-            run_timeout,
-            stall_resumes,
-            overflow_on_cap,
-            loop_flows,
-            pr,
-            liveness_paths,
-            branch,
-            base,
-        } => {
-            let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
-            let needs = atr::task::parse_needs(&needs)?;
-            let text = if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
-                if body.is_some() || body_file.is_some() {
-                    anyhow::bail!("pass the prompt as an argument or --body, not both");
-                }
-                p
-            } else {
-                read_body(body, body_file)?
-            };
-            let shared = open_after_init(path, "atr add").await?;
-            let cfg = atr::util::read_or_recover(&shared.config).clone();
-            atr::task::check_prompt_bytes(&text, cfg.max_prompt_bytes)?;
-            // Before http_create: any error from it falls back to a local submit.
-            cfg.ensure_one_class_label(&labels.join(","))?;
-            atr::task::validate_overrides(&cfg, provider.as_deref(), model.as_deref(), &needs)?;
-            if let Some(d) = run_timeout.as_deref() {
-                atr::duration::parse_duration(d)?;
-            }
-            let title = title
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| atr::task::title_from_prompt(&text));
-            let mut gh_repo: Option<String> = None;
-            // A key that names a stored task makes this a follow-up (#337):
-            // without --output / --dir / --repo it keeps the task's own.
-            let existing = match key.as_deref() {
-                Some(k) => shared.db.get_task(k)?,
-                None => None,
-            };
-            let output = output.map(|o| o.as_str().to_string());
-            // --compare judges arms on a git diff: it still needs --repo.
-            let keeps_workspace =
-                existing.is_some() && dir.is_none() && repo.is_none() && compare.is_none();
-            let keeps_output = existing.is_some() && output.is_none();
-            let (workspace_kind, repo_path, allow_empty) =
-                if let Some(t) = existing.as_ref().filter(|_| keeps_workspace) {
-                    (
-                        atr::task::WorkspaceKind::parse(&t.workspace_kind)
-                            .unwrap_or(atr::task::WorkspaceKind::None),
-                        None,
-                        false,
-                    )
-                } else if let Some(d) = dir {
-                    let p = atr::task::resolve_dir(&d.display().to_string())?;
-                    (
-                        atr::task::WorkspaceKind::Dir,
-                        Some(p.display().to_string()),
-                        false,
-                    )
-                } else if let Some(r) = repo.as_deref() {
-                    if let Some(entry) = cfg.resolve_repo_filter(r) {
-                        gh_repo = Some(entry.github.clone()).filter(|g| !g.is_empty());
-                        (
-                            atr::task::WorkspaceKind::Git,
-                            Some(entry.path.display().to_string()),
-                            false,
-                        )
-                    } else {
-                        let p = atr::task::resolve_git_repo(r)?;
-                        (
-                            atr::task::WorkspaceKind::Git,
-                            Some(p.display().to_string()),
-                            false,
-                        )
-                    }
-                } else {
-                    (atr::task::WorkspaceKind::None, None, true)
-                };
-            let output_kind = match (output.as_deref(), existing.as_ref()) {
-                (Some(o), _) => atr::task::OutputKind::parse(o)?,
-                (None, Some(t)) => atr::task::OutputKind::parse(&t.output_kind)
-                    .unwrap_or(atr::task::OutputKind::Reply),
-                (None, None) if branch.is_some() => atr::task::OutputKind::Branch,
-                (None, None) => atr::task::OutputKind::Reply,
-            };
-            // Checked on the pair the task ends up with, a kept output too:
-            // a `pr` task moved to --dir must not push from that folder.
-            if output_kind.needs_git() && workspace_kind != atr::task::WorkspaceKind::Git {
-                if keeps_output {
-                    anyhow::bail!(
-                        "this task's output {} needs --repo; pass --output to change it",
-                        output_kind.as_str()
-                    );
-                }
-                anyhow::bail!("output {} needs --repo", output_kind.as_str());
-            }
-            let target_branch = match branch.as_deref() {
-                Some(b) => {
-                    if !matches!(
-                        output_kind,
-                        atr::task::OutputKind::Branch | atr::task::OutputKind::PullRequest
-                    ) {
-                        anyhow::bail!(
-                            "--branch needs --output branch or --output pr, not {}",
-                            output_kind.as_str()
-                        );
-                    }
-                    let repo_dir = PathBuf::from(repo_path.as_deref().unwrap_or_default());
-                    let (target, open) = atr::target_branch::check_for_add(
-                        &cfg,
-                        &shared.config_path,
-                        &repo_dir,
-                        gh_repo.as_deref(),
-                        b,
-                        base.as_deref(),
-                        output_kind == atr::task::OutputKind::PullRequest,
-                    )?;
-                    match open {
-                        Some(pr) => eprintln!("branch {}: updates {}", target.branch, pr.url),
-                        None if output_kind == atr::task::OutputKind::PullRequest => eprintln!(
-                            "branch {}: no open pull request; opens one against {}",
-                            target.branch, target.base
-                        ),
-                        None => eprintln!("branch {}: pushes to origin", target.branch),
-                    }
-                    Some(target)
-                }
-                None => None,
-            };
-            let output_spec = webhook.or_else(|| patch.map(|p| p.display().to_string()));
-            let mut claim_guard = None;
-            let key = match key {
-                Some(k) => k,
-                None => {
-                    let k = atr::task::allocate_key(&shared.db, &cfg.task_key_prefix, &title)?;
-                    claim_guard = Some(atr::db::KeyClaimGuard::new(&shared.db, k.clone()));
-                    k
-                }
-            };
-            let body = format!("# {title}\n\n{text}");
-            if let Some(arms) = compare.as_deref() {
-                if workspace_kind != atr::task::WorkspaceKind::Git {
-                    anyhow::bail!("--compare needs --repo (arms are judged on their git diff)");
-                }
-                let providers = atr::compare::parse_arms(&cfg, arms)?;
-                let keys = atr::compare::add(
-                    &shared,
-                    &cfg,
-                    &atr::compare::CompareSpec {
-                        key: key.clone(),
-                        repo: repo_path.clone().unwrap_or_default(),
-                        issue: None,
-                        message: body,
-                        output_kind: output_kind.as_str().into(),
-                        output_spec: output_spec.unwrap_or_default(),
-                        title: title.clone(),
-                        labels: String::new(),
-                        providers,
-                    },
-                )?;
-                if let Some(g) = claim_guard.as_mut() {
-                    g.keep();
-                }
-                println!("{key}");
-                eprintln!("arms: {}", keys.join(", "));
-                return Ok(ExitCode::SUCCESS);
-            }
-            let auth = atr::mcp::auth_header(&cfg.mcp);
-            if let Ok(status) = http_create(HttpCreateReq {
-                listen: &cfg.listen,
-                auth: auth.as_deref(),
-                key: &key,
-                body: &text,
-                repo: repo_path.as_deref(),
-                workspace: (!keeps_workspace).then_some(workspace_kind.as_str()),
-                output: (!keeps_output).then_some(output_kind.as_str()),
-                output_spec: output_spec.as_deref(),
-                title: title.as_str(),
-                provider: provider.as_deref(),
-                model: model.as_deref(),
-                as_dir: matches!(workspace_kind, atr::task::WorkspaceKind::Dir),
-                needs: &needs,
-                after: &after,
-                check_only,
-                labels: &labels,
-                run_timeout: run_timeout.as_deref(),
-                stall_resumes,
-                overflow_on_cap,
-                loop_flows: loop_flows.as_deref(),
-                pr,
-                liveness_paths: liveness_paths.as_deref(),
-                target_branch: target_branch.as_ref(),
-            }) {
-                if matches!(status, 200 | 202) {
-                    if let Some(g) = claim_guard.as_mut() {
-                        g.keep();
-                    }
-                }
-                println!("{key}");
-                return Ok(match status {
-                    200 => ExitCode::SUCCESS,
-                    202 => ExitCode::from(EX_TEMPFAIL as u8),
-                    _ => ExitCode::from(1),
-                });
-            }
-            drop(cfg);
-            let outcome = shared.submit_with_model(
-                &key,
-                &body,
-                "cli",
-                repo_path.as_deref(),
-                None,
-                false,
-                false,
-                atr::SubmitOpts {
-                    workspace_kind: (!keeps_workspace).then(|| workspace_kind.as_str().into()),
-                    output_kind: (!keeps_output).then(|| output_kind.as_str().into()),
-                    output_spec,
-                    source_kind: Some("cli".into()),
-                    title: Some(title),
-                    allow_empty_repo: allow_empty,
-                    provider_hint: provider.clone(),
-                    needs: needs.clone(),
-                    after: after.clone(),
-                    agent: None,
-                    check_only,
-                    labels: labels.join(","),
-                    run_timeout: run_timeout.clone().unwrap_or_default(),
-                    stall_resumes,
-                    overflow_on_cap,
-                    loop_flows,
-                    pr,
-                    changed_files: None,
-                    liveness_paths,
-                    target_branch,
-                    soft_model: None,
-                    clear_provider_hint: false,
-                },
-                model.as_deref(),
-            )?;
-            if let Some(g) = claim_guard.as_mut() {
-                g.keep();
-            }
-            println!("{key}");
-            match outcome {
-                SubmitOutcome::Accepted => Ok(ExitCode::SUCCESS),
-                SubmitOutcome::Queued => Ok(ExitCode::from(EX_TEMPFAIL as u8)),
-            }
-        }
+        c @ Cmd::Add { .. } => run_add(path, c).await,
         Cmd::Triage { cmd } => run_triage_cmd(path, cmd).await,
         Cmd::Ask { prompt, sess } => {
-            let shared = open_after_init(path, "atr ask").await?;
-            {
-                let log = atr::util::read_or_recover(&shared.config).log.clone();
-                atr::logrotate::init_session_tracing(&log);
-            }
+            let shared = open_session(path, "atr ask").await?;
             atr::tui::run_oneshot(shared, sess.into_tui_opts(Some(prompt), true)).await
         }
         Cmd::Tui { prompt, sess } => {
-            let shared = open_after_init(path, "atr tui").await?;
-            {
-                let log = atr::util::read_or_recover(&shared.config).log.clone();
-                atr::logrotate::init_session_tracing(&log);
-            }
+            let shared = open_session(path, "atr tui").await?;
             atr::tui::run(shared, sess.into_tui_opts(prompt, false)).await
         }
         Cmd::Status {
@@ -1709,339 +1344,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 },
             ))
         }
-        Cmd::Repos { cmd } => {
-            match cmd.unwrap_or(ReposCmd::List) {
-                ReposCmd::List => {
-                    let cfg = load_config(&path)?;
-                    print!("{}", atr::repos::list_text(&cfg));
-                }
-                ReposCmd::Add {
-                    github,
-                    path: repo_path,
-                    label,
-                    name,
-                } => {
-                    let msg = atr::repos::add(
-                        &path,
-                        &github,
-                        atr::repos::AddOpts {
-                            path: &repo_path,
-                            label: label.as_deref(),
-                            name: name.as_deref(),
-                            clone_if_missing: true,
-                        },
-                    )?;
-                    print!("{msg}");
-                }
-                ReposCmd::Enable { name } => {
-                    print!("{}", atr::repos::set_enabled(&path, &name, true)?)
-                }
-                ReposCmd::Disable { name } => {
-                    print!("{}", atr::repos::set_enabled(&path, &name, false)?)
-                }
-                ReposCmd::Rm { name } => print!("{}", atr::repos::remove(&path, &name)?),
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Worker { cmd } => {
-            match cmd.unwrap_or(WorkerCmd::List {
-                json: false,
-                no_check: false,
-            }) {
-                WorkerCmd::List { json, no_check } => {
-                    let cfg = load_config(&path)?;
-                    let local = if !no_check && cfg.workers.iter().any(|w| w.local && w.enabled) {
-                        Shared::open(path.clone()).ok().map(|s| s.status_json())
-                    } else {
-                        None
-                    };
-                    // Heartbeats workers pushed to this hub, from its state db.
-                    let hub_db = cfg
-                        .hub
-                        .enabled
-                        .then(|| atr::db::Db::open(&cfg.state_db).ok())
-                        .flatten();
-                    let rows = atr::worker_cmd::list_with_heartbeats(
-                        &cfg,
-                        hub_db.as_ref(),
-                        &|w| {
-                            if w.local {
-                                return local
-                                    .clone()
-                                    .ok_or_else(|| anyhow::anyhow!("cannot open local state"));
-                            }
-                            atr::hub::http_status(&w.status_url, std::time::Duration::from_secs(8))
-                        },
-                        !no_check,
-                    );
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&rows)?);
-                    } else {
-                        print!("{}", atr::worker_cmd::list_text(&cfg, &rows));
-                    }
-                }
-                WorkerCmd::Add {
-                    name,
-                    label,
-                    status_url,
-                    local,
-                    daytime_only,
-                    window,
-                    capabilities,
-                    runner_lock,
-                    disabled,
-                } => {
-                    let msg = atr::worker_cmd::add(
-                        &path,
-                        atr::worker_cmd::AddOpts {
-                            name: &name,
-                            label: label.as_deref(),
-                            status_url: status_url.as_deref(),
-                            local,
-                            daytime_only,
-                            window: window.as_deref(),
-                            capabilities: &capabilities,
-                            disabled,
-                            runner_lock,
-                        },
-                        &|u| atr::hub::http_status(u, std::time::Duration::from_secs(10)),
-                    )?;
-                    print!("{msg}");
-                }
-                WorkerCmd::Remove { name } => print!("{}", atr::worker_cmd::remove(&path, &name)?),
-                WorkerCmd::Drain { name } => {
-                    print!("{}", atr::worker_cmd::set_drain(&path, &name, true)?)
-                }
-                WorkerCmd::Undrain { name } => {
-                    print!("{}", atr::worker_cmd::set_drain(&path, &name, false)?);
-                    // On the hub: also drop what a `/drain --cancel` left.
-                    let cfg = load_config(&path)?;
-                    if cfg.hub.enabled {
-                        let db = atr::db::Db::open(&cfg.state_db)?;
-                        print!("{}", atr::worker_cmd::undrain_cleanup(&cfg, &db, &name));
-                    }
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Hub { cmd } => {
-            let cfg = load_config(&path)?;
-            let db = atr::db::Db::open(&cfg.state_db)?;
-            match cmd {
-                HubCmd::Cycles { all, json } => {
-                    let rows =
-                        atr::hub_cmd::cycles_with_max_tries(&db, all, cfg.hub.pr_watch_max_tries)?;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&rows)?);
-                    } else {
-                        print!("{}", atr::hub_cmd::cycles_text(&rows, all));
-                    }
-                }
-                HubCmd::Reset {
-                    target,
-                    issue,
-                    reason,
-                } => {
-                    print!(
-                        "{}",
-                        atr::hub_cmd::reset(&cfg, &db, &target, issue, reason.as_deref())?
-                    );
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Config { cmd } => match cmd {
-            ConfigCmd::Migrate => {
-                print!("{}", atr::repos::migrate_text(&path)?);
-                Ok(ExitCode::SUCCESS)
-            }
-            ConfigCmd::Get { key } => {
-                println!("{key} = {}", atr::config_edit::get_value(&path, &key)?);
-                Ok(ExitCode::SUCCESS)
-            }
-            ConfigCmd::Set { key, value } => {
-                let c = atr::config_edit::apply_set(&path, &key, &value.join(" "))?;
-                println!("set {} {} → {}", c.key, c.old, c.new);
-                Ok(ExitCode::SUCCESS)
-            }
-            ConfigCmd::Shared { json, no_check } => {
-                let cfg = load_config(&path)?;
-                let db = atr::db::Db::open(&cfg.state_db).ok();
-                let drifts = if cfg.shared_config.serve {
-                    atr::worker_cmd::shared_drifts(
-                        &cfg,
-                        &|w| {
-                            atr::hub::http_status(&w.status_url, std::time::Duration::from_secs(8))
-                        },
-                        !no_check,
-                    )
-                } else {
-                    Vec::new()
-                };
-                if json {
-                    let v = atr::shared_config::cli_json(&cfg, db.as_ref(), &drifts);
-                    println!("{}", serde_json::to_string_pretty(&v)?);
-                } else {
-                    print!("{}", atr::shared_config::text(&cfg, db.as_ref(), &drifts));
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-            ConfigCmd::Pull => {
-                print!("{}", atr::shared_config::pull_cli(&path)?);
-                Ok(ExitCode::SUCCESS)
-            }
-            ConfigCmd::Class { cmd } => {
-                let c = match cmd {
-                    ClassCmd::Set {
-                        label,
-                        providers,
-                        strict,
-                        loose,
-                    } => {
-                        let words: Vec<&str> = providers.iter().map(String::as_str).collect();
-                        let list = atr::shared_config::parse_provider_list(&words);
-                        if list.is_empty() {
-                            anyhow::bail!("give at least one provider name");
-                        }
-                        let strict = match (strict, loose) {
-                            (true, _) => Some(true),
-                            (_, true) => Some(false),
-                            _ => None,
-                        };
-                        atr::shared_config::set_class(&path, &label, &list, strict)?
-                    }
-                    ClassCmd::Remove { label } => {
-                        atr::shared_config::set_class(&path, &label, &[], None)?
-                    }
-                };
-                println!("{} {} → {}", c.key, c.old, c.new);
-                let cfg = load_config(&path)?;
-                if cfg.shared_config.serve {
-                    println!(
-                        "shared config is now {}; workers pull it on their next poll",
-                        atr::shared_config::Published::from_config(&cfg).version
-                    );
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-        },
-        Cmd::Driver { cmd } => {
-            match cmd {
-                Some(DriverCmd::Set { provider, model }) => {
-                    atr::providers_edit::set_driver(&path, Some(&provider), model.as_deref())?
-                }
-                Some(DriverCmd::Clear) => atr::providers_edit::set_driver(&path, None, None)?,
-                None => {}
-            }
-            print!("{}", atr::providers_edit::driver_text(&load_config(&path)?));
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Providers { cmd } => {
-            match cmd {
-                None => {
-                    let cfg = load_config(&path)?;
-                    let shared = Shared::open(path).ok();
-                    print!(
-                        "{}",
-                        atr::providers_edit::list_text(&cfg, shared.as_deref())
-                    );
-                }
-                Some(ProvidersCmd::Add {
-                    name,
-                    kind,
-                    model,
-                    cli,
-                    overrides,
-                    key,
-                    url,
-                    yes,
-                }) => atr::providers_edit::add(
-                    &path,
-                    &name,
-                    atr::providers_edit::AddOpts {
-                        kind: kind.as_deref(),
-                        model: model.as_deref(),
-                        cli: cli.as_deref(),
-                        overrides: &overrides,
-                        key: key.as_deref(),
-                        url: url.as_deref(),
-                        yes,
-                    },
-                )?,
-                Some(ProvidersCmd::Enable { name }) => {
-                    atr::providers_edit::set_enabled(&path, &name, true)?
-                }
-                Some(ProvidersCmd::Disable { name }) => {
-                    atr::providers_edit::set_enabled(&path, &name, false)?
-                }
-                Some(ProvidersCmd::Move { name, to }) => {
-                    atr::providers_edit::move_to(&path, &name, to)?
-                }
-                Some(ProvidersCmd::Model { name, model }) => {
-                    atr::providers_edit::set_model(&path, &name, &model)?
-                }
-                Some(ProvidersCmd::Detect) => {
-                    let d = atr::detect::discover(&atr::detect::current_env());
-                    let cfg = load_config(&path).ok();
-                    print!("{}", atr::detect::format_report(&d, cfg.as_ref()));
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::Repos { cmd } => run_repos_cmd(path, cmd),
+        Cmd::Worker { cmd } => run_worker_cmd(path, cmd),
+        Cmd::Hub { cmd } => run_hub_cmd(path, cmd),
+        Cmd::Config { cmd } => run_config_cmd(path, cmd),
+        Cmd::Driver { cmd } => run_driver_cmd(path, cmd),
+        Cmd::Providers { cmd } => run_providers_cmd(path, cmd),
         Cmd::Tasks {
             key,
             verbose,
             cmd,
             repo,
-        } => {
-            let shared = Shared::open(path)?;
-            match cmd {
-                Some(TasksCmd::Rm { keys, dry_run, yes }) => {
-                    let preview = format!("would remove {}", keys.join(" "));
-                    if let Some(code) = confirm_or_stop("atr tasks rm", &preview, yes, dry_run)? {
-                        if dry_run {
-                            app::remove_tasks(&shared, &keys, true)?;
-                        }
-                        return Ok(code);
-                    }
-                    app::remove_tasks(&shared, &keys, false)?;
-                }
-                None => {
-                    app::print_tasks(&shared, key.as_deref(), verbose, repo.as_deref())?;
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Usage {
-            days,
-            period,
-            from,
-            to,
-            by,
-            repo,
-            plan,
-            json,
-        } => {
-            let shared = Shared::open(path)?;
-            usage_json_applies(plan, json)?;
-            if plan {
-                let cfg = atr::util::read_or_recover(&shared.config).clone();
-                let rows = atr::plan_usage::refresh(&cfg.providers, &shared.db).await;
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&atr::plan_usage::rows_json(&rows))?
-                    );
-                } else {
-                    print!("{}", atr::plan_usage::format_text(&rows));
-                }
-            } else {
-                let period =
-                    atr::usage::resolve(period.as_deref(), days, from.as_deref(), to.as_deref())?;
-                app::print_usage(&shared, &period, by.group(), repo.as_deref())?;
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        } => run_tasks_cmd(path, key, verbose, cmd, repo),
+        c @ Cmd::Usage { .. } => run_usage(path, c).await,
         Cmd::Doctor {
             cache,
             json,
@@ -2050,232 +1365,25 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             probe_timeout,
             live,
         } => {
-            if live {
-                let cfg = load_config(&path)?;
-                let db = atr::db::Db::open(&cfg.state_db)?;
-                let report = atr::selfcheck::live_report(&cfg, &db);
-                if json {
-                    println!("{}", report.to_json());
-                } else {
-                    print!("{}", report.format());
-                }
-                return Ok(if report.ok() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                });
-            }
-            let probe_opts = if probe {
-                Some(atr::probe::ProbeOpts {
-                    providers: probe_providers,
-                    timeout: atr::duration::parse_duration(&probe_timeout)?,
-                })
-            } else {
-                None
-            };
-            let outcome = atr::init::ensure_config(&path).await?;
-            if outcome.ran_init {
-                if let Some(c) = &outcome.doctor_callout {
-                    eprint!("{c}");
-                }
-                eprintln!("Starting atr doctor…");
-            }
-            let cfg = load_config(&path)?;
-            let mut report =
-                atr::doctor::run_with_probe(&cfg, &path, cache, probe_opts.as_ref()).await;
-            if let Ok(shared) = Shared::open(path.clone()) {
-                let cfg = atr::util::read_or_recover(&shared.config).clone();
-                atr::selfheal::push_queue_checks(&mut report.checks, &cfg, &shared);
-                report.problems = report
-                    .checks
-                    .iter()
-                    .filter(|c| c.status != atr::doctor::Status::Ok)
-                    .count();
-            }
-            if json {
-                println!("{}", report.to_json());
-            } else {
-                print!("{}", report.format());
-            }
-            if report.ok() {
-                Ok(ExitCode::SUCCESS)
-            } else {
-                Ok(ExitCode::from(1))
-            }
-        }
-        Cmd::Selfheal { cmd } => {
-            let shared = open_after_init(path, "atr selfheal").await?;
-            match cmd {
-                SelfhealCmd::Status { json } => {
-                    if json {
-                        println!("{}", atr::selfheal::status_json(&shared));
-                    } else {
-                        print!("{}", atr::selfheal::status_text(&shared));
-                    }
-                    Ok(ExitCode::SUCCESS)
-                }
-            }
-        }
-        Cmd::Gc {
-            dry_run,
-            yes,
-            force,
-            older_than,
-            history_older_than,
-            tasks,
-            repo,
-            status,
-        } => {
-            let older = older_than
-                .as_deref()
-                .map(atr::duration::parse_duration)
-                .transpose()?;
-            let history = history_older_than
-                .as_deref()
-                .map(atr::duration::parse_duration)
-                .transpose()?;
-            let shared = Shared::open(path)?;
-            let filter = tasks.then_some(atr::gc::TaskGc { repo, status });
-            if let Some(code) = confirm_or_stop(
-                "atr gc",
-                "would prune old worktrees, events, runs, and opted-in task rows",
-                yes,
-                dry_run,
-            )? {
-                if dry_run {
-                    let report =
-                        atr::gc::run(&shared, true, force, older, history, filter.as_ref())?;
-                    print!("{}", report.text(true));
-                }
-                return Ok(code);
-            }
-            let report = atr::gc::run(&shared, false, force, older, history, filter.as_ref())?;
-            print!("{}", report.text(false));
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Compare { cmd } => {
-            let shared = Shared::open(path.clone())?;
-            let cfg = atr::util::read_or_recover(&shared.config).clone();
-            match cmd {
-                CompareCmd::Show { key, json } => {
-                    if json {
-                        let v = atr::compare::show_json(&cfg, &shared.db, &key)?;
-                        println!("{}", serde_json::to_string_pretty(&v)?);
-                    } else {
-                        print!("{}", atr::compare::show_text(&cfg, &shared.db, &key)?);
-                    }
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Lessons { cmd } => run_lessons_cmd(path, cmd),
-        Cmd::Shadow { cmd } => match cmd {
-            ShadowCmd::Report {
-                since,
+            run_doctor(
+                path,
+                cache,
                 json,
-                output,
-            } => {
-                let shared = Shared::open(path)?;
-                let since_ts = match since.as_deref() {
-                    Some(s) => Some(atr::shadow::parse_since(s)?),
-                    None => None,
-                };
-                let as_json = json || output.is_some();
-                let cfg = atr::util::read_or_recover(&shared.config).clone();
-                let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
-                let tz = &cfg.display_timezone;
-                let text = if as_json {
-                    atr::shadow::report_json_tz_usage(&shared.db, since_ts.as_deref(), tz, &names)?
-                } else {
-                    atr::shadow::report_text_tz_usage(&shared.db, since_ts.as_deref(), tz, &names)?
-                };
-                if let Some(p) = output {
-                    std::fs::write(&p, &text).with_context(|| format!("write {}", p.display()))?;
-                } else {
-                    print!("{text}");
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-        },
-        Cmd::Slots { json, cmd } => {
-            slots_json_applies(json, cmd.is_some())?;
-            let shared = Shared::open(path)?;
-            match cmd {
-                None => {
-                    let views = atr::poolslots::list(&shared.db)?;
-                    if json {
-                        println!("{}", atr::poolslots::list_json(&views));
-                    } else {
-                        let tz = shared
-                            .config
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .display_timezone
-                            .clone();
-                        print!("{}", atr::poolslots::list_text(&views, &tz));
-                    }
-                    Ok(ExitCode::SUCCESS)
-                }
-                Some(SlotsCmd::Release { targets }) => {
-                    let mut failed = false;
-                    for target in &targets {
-                        match atr::poolslots::release(&shared, target) {
-                            Ok(done) => print!("{}", done.text()),
-                            Err(e) => {
-                                eprintln!("{target}: {e:#}");
-                                failed = true;
-                            }
-                        }
-                    }
-                    Ok(if failed {
-                        ExitCode::FAILURE
-                    } else {
-                        ExitCode::SUCCESS
-                    })
-                }
-            }
+                probe,
+                probe_providers,
+                probe_timeout,
+                live,
+            )
+            .await
         }
-        Cmd::Cancel { key, force } => {
-            if let Ok(cfg) = load_config(&path) {
-                match http_cancel(
-                    &cfg.listen,
-                    atr::mcp::auth_header(&cfg.mcp).as_deref(),
-                    &key,
-                    force,
-                ) {
-                    Ok(()) => {
-                        println!("{}", atr::app::Shared::cancel_ok_line(&key, force));
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if msg.contains("--force") || msg.contains("unknown task") {
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            let shared = Shared::open(path)?;
-            shared.cancel(&key, force)?;
-            println!("{}", atr::app::Shared::cancel_ok_line(&key, force));
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Retry { key } => {
-            let cfg = load_config(&path)?;
-            match http_post_json(&cfg, &format!("tasks/{key}/retry")) {
-                Ok(_) => {}
-                Err(PostErr::Unreachable(e)) => {
-                    // No running service: queue it in the database; the next `atr serve` picks it up.
-                    Shared::open(path)?.retry(&key)?;
-                    eprintln!(
-                        "atr serve not reachable ({e}); queued in the database for the next start"
-                    );
-                }
-                Err(PostErr::Refused(e)) => return Err(e),
-            }
-            println!("retried {key}");
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::Selfheal { cmd } => run_selfheal_cmd(path, cmd).await,
+        c @ Cmd::Gc { .. } => run_gc(path, c),
+        Cmd::Compare { cmd } => run_compare_cmd(path, cmd),
+        Cmd::Lessons { cmd } => run_lessons_cmd(path, cmd),
+        Cmd::Shadow { cmd } => run_shadow_cmd(path, cmd),
+        Cmd::Slots { json, cmd } => run_slots_cmd(path, json, cmd),
+        Cmd::Cancel { key, force } => run_cancel(path, key, force),
+        Cmd::Retry { key } => run_retry(path, key),
         Cmd::Repair {
             cmd: RepairCmd::Output { key, output },
         } => {
@@ -2285,26 +1393,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", done.note);
             Ok(ExitCode::SUCCESS)
         }
-        c @ (Cmd::Pause | Cmd::Resume) => {
-            let pause = matches!(c, Cmd::Pause);
-            let cfg = load_config(&path)?;
-            let route = if pause {
-                "intake/pause"
-            } else {
-                "intake/resume"
-            };
-            match http_post_json(&cfg, route) {
-                Ok(_) => {}
-                Err(PostErr::Unreachable(e)) => {
-                    // Persisted in the db meta table; `atr serve` reads it at start.
-                    Shared::open(path)?.set_intake_paused(pause);
-                    eprintln!("atr serve not reachable ({e}); saved for the next start");
-                }
-                Err(PostErr::Refused(e)) => return Err(e),
-            }
-            println!("intake {}", if pause { "paused" } else { "resumed" });
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::Pause => run_pause(path, true),
+        Cmd::Resume => run_pause(path, false),
         Cmd::Ui { print } => {
             let target = atr::ui::target(&path);
             println!("{}", atr::ui::run(&target, print));
@@ -2328,61 +1418,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             force,
             no_restart,
             follow_hub,
-        } => {
-            if follow_hub {
-                let v = version.as_deref().unwrap_or_default();
-                println!("{}", atr::follow_hub::upgrade_cmd(&path, v)?);
-                return Ok(ExitCode::SUCCESS);
-            }
-            let msg = atr::upgrade::upgrade(version.as_deref(), force, no_restart, &path)?;
-            println!("{msg}");
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Rollback { yes, dry_run } => {
-            if let Some(code) = confirm_or_stop(
-                "atr rollback",
-                "would restore the previous binary, config, and database, then restart services",
-                yes,
-                dry_run,
-            )? {
-                return Ok(code);
-            }
-            let msg = atr::upgrade::rollback(&path)?;
-            println!("{msg}");
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Reset { yes, dry_run } => {
-            let cfg = load_config(&path).ok();
-            let home = atr::service::home_dir();
-            let skill_home = atr::skill::skill_home().unwrap_or_else(|| home.clone());
-            // Uninstall stops the worker and the hub; a host that has only
-            // the hub service installed still needs it.
-            let pair = atr::service::Pair::for_config(&atr::default_config_path());
-            let mut service_file = pair.file(atr::service::Kind::Worker);
-            if !service_file.exists() && pair.file(atr::service::Kind::Hub).exists() {
-                service_file = pair.file(atr::service::Kind::Hub);
-            }
-            let plan = atr::reset::plan(&home, &skill_home, &service_file, &path, cfg.as_ref());
-            print!("{}", atr::reset::render(&plan));
-            if dry_run {
-                println!("dry run: nothing changed");
-                return Ok(ExitCode::SUCCESS);
-            }
-            let tty = std::io::stdin().is_terminal();
-            if atr::reset::confirm_mode(yes, dry_run, tty)? == atr::reset::Confirm::Ask {
-                use std::io::{BufRead, Write};
-                print!("Proceed with full reset? [y/N] ");
-                std::io::stdout().flush()?;
-                let mut line = String::new();
-                std::io::stdin().lock().read_line(&mut line)?;
-                if !atr::reset::answer_is_yes(&line) {
-                    println!("aborted; nothing changed");
-                    return Ok(ExitCode::FAILURE);
-                }
-            }
-            println!("{}", atr::reset::execute(&plan, atr::service::uninstall)?);
-            Ok(ExitCode::SUCCESS)
-        }
+        } => run_upgrade(path, version, force, no_restart, follow_hub),
+        Cmd::Rollback { yes, dry_run } => run_rollback(path, yes, dry_run),
+        Cmd::Reset { yes, dry_run } => run_reset(path, yes, dry_run),
         Cmd::Service { cmd } => run_service_cmd(path, cmd),
         Cmd::Logs { follow, task } => {
             let cfg = load_config(&path)?;
@@ -2391,31 +1429,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Github {
             cmd: GithubCmd::Token { cmd },
-        } => {
-            let text = match cmd {
-                GithubTokenCmd::Set { owner, env_var } => {
-                    let tok =
-                        atr::gh_token_cli::read_secret(&format!("GitHub token for {owner}: "))?;
-                    atr::gh_token_cli::set(&path, &owner, env_var.as_deref(), &tok)?
-                }
-                GithubTokenCmd::List => atr::gh_token_cli::list(&path)?,
-                GithubTokenCmd::Remove {
-                    owner,
-                    yes,
-                    dry_run,
-                } => {
-                    let preview = format!("would remove the GitHub token mapping for {owner}");
-                    if let Some(code) =
-                        confirm_or_stop("atr github token remove", &preview, yes, dry_run)?
-                    {
-                        return Ok(code);
-                    }
-                    atr::gh_token_cli::remove(&path, &owner)?
-                }
-            };
-            print!("{text}");
-            Ok(ExitCode::SUCCESS)
-        }
+        } => run_github_token_cmd(path, cmd),
         Cmd::Slack { cmd } => {
             let SlackCmd::Test = cmd;
             let (text, ok) = atr::slack::check::test(&path)?;
@@ -2435,6 +1449,1179 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// `atr serve`.
+async fn run_serve(path: PathBuf, role: app::Role, import_history: bool) -> Result<ExitCode> {
+    // Before anything that can fail: a service that cannot start is
+    // started again and again, and every try adds to its stderr file.
+    atr::bootlog::trim_at_start();
+    let shared = Shared::open(path)?;
+    {
+        let log = atr::util::read_or_recover(&shared.config).log.clone();
+        atr::logrotate::init_tracing(Some(&log));
+    }
+    atr::bootlog::spawn_watch();
+    if import_history {
+        let cfg = atr::util::read_or_recover(&shared.config).clone();
+        if cfg.hub.enabled && role != app::Role::Worker {
+            let dropped = atr::hub::import_history(&shared.db, &cfg)?;
+            tracing::warn!(
+                dropped,
+                "hub: --import-history: tasks the workers show now are adopted, and may be woken for"
+            );
+        } else {
+            tracing::warn!("--import-history ignored: this process does not run a hub");
+        }
+    }
+    app::serve(shared, role).await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr submit`.
+fn run_submit(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
+    let Cmd::Submit {
+        key,
+        message,
+        body,
+        body_file,
+        source,
+        repo,
+        issue,
+        shadow,
+        tests_ok,
+        interrupt,
+        check_only,
+        labels,
+        run_timeout,
+        stall_resumes,
+        overflow_on_cap,
+        liveness_paths,
+    } = cmd
+    else {
+        unreachable!("called for Cmd::Submit only")
+    };
+    let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
+    let text = match message.as_deref() {
+        Some("-") => read_stdin_body()?,
+        Some(m) => m.to_string(),
+        None => read_body(body, body_file)?,
+    };
+    let cfg = load_config(&path)?;
+    let auth = atr::mcp::auth_header(&cfg.mcp);
+    if let Ok(status) = http_submit(HttpSubmitReq {
+        listen: &cfg.listen,
+        auth: auth.as_deref(),
+        key: &key,
+        body: &text,
+        source: &source,
+        repo: repo.as_deref(),
+        issue,
+        shadow,
+        tests_ok,
+        interrupt,
+        check_only,
+        labels: &labels,
+        run_timeout: run_timeout.as_deref(),
+        stall_resumes,
+        overflow_on_cap,
+        liveness_paths: liveness_paths.as_deref(),
+    }) {
+        return Ok(match status {
+            200 => ExitCode::SUCCESS,
+            202 => ExitCode::from(EX_TEMPFAIL as u8),
+            _ => ExitCode::from(1),
+        });
+    }
+    let shared = Shared::open(path)?;
+    match shared.submit_with(
+        &key,
+        &text,
+        &source,
+        repo.as_deref(),
+        issue,
+        shadow,
+        tests_ok,
+        atr::SubmitOpts {
+            check_only,
+            labels: labels.join(","),
+            run_timeout: run_timeout.clone().unwrap_or_default(),
+            stall_resumes,
+            overflow_on_cap,
+            liveness_paths,
+            ..atr::SubmitOpts::default()
+        },
+    )? {
+        SubmitOutcome::Accepted => Ok(ExitCode::SUCCESS),
+        SubmitOutcome::Queued => {
+            if interrupt {
+                let i = shared.interrupt_live(&key)?;
+                eprintln!("interrupt: {}", i.as_str());
+            }
+            Ok(ExitCode::from(EX_TEMPFAIL as u8))
+        }
+    }
+}
+
+/// `atr add`.
+async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
+    let Cmd::Add {
+        prompt,
+        body,
+        body_file,
+        dir,
+        repo,
+        output,
+        webhook,
+        patch,
+        key,
+        provider,
+        model,
+        title,
+        needs,
+        after,
+        compare,
+        check_only,
+        labels,
+        run_timeout,
+        stall_resumes,
+        overflow_on_cap,
+        loop_flows,
+        pr,
+        liveness_paths,
+        branch,
+        base,
+    } = cmd
+    else {
+        unreachable!("called for Cmd::Add only")
+    };
+    let liveness_paths = (!liveness_paths.is_empty()).then_some(liveness_paths);
+    let needs = atr::task::parse_needs(&needs)?;
+    let text = if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
+        if body.is_some() || body_file.is_some() {
+            anyhow::bail!("pass the prompt as an argument or --body, not both");
+        }
+        p
+    } else {
+        read_body(body, body_file)?
+    };
+    let shared = open_after_init(path, "atr add").await?;
+    let cfg = atr::util::read_or_recover(&shared.config).clone();
+    atr::task::check_prompt_bytes(&text, cfg.max_prompt_bytes)?;
+    // Before http_create: any error from it falls back to a local submit.
+    cfg.ensure_one_class_label(&labels.join(","))?;
+    atr::task::validate_overrides(&cfg, provider.as_deref(), model.as_deref(), &needs)?;
+    if let Some(d) = run_timeout.as_deref() {
+        atr::duration::parse_duration(d)?;
+    }
+    let title = title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| atr::task::title_from_prompt(&text));
+    // A key that names a stored task makes this a follow-up (#337):
+    // without --output / --dir / --repo it keeps the task's own.
+    let existing = match key.as_deref() {
+        Some(k) => shared.db.get_task(k)?,
+        None => None,
+    };
+    let output = output.map(|o| o.as_str().to_string());
+    // --compare judges arms on a git diff: it still needs --repo.
+    let keeps_workspace =
+        existing.is_some() && dir.is_none() && repo.is_none() && compare.is_none();
+    let keeps_output = existing.is_some() && output.is_none();
+    let AddWorkspace {
+        kind: workspace_kind,
+        repo_path,
+        allow_empty,
+        gh_repo,
+    } = add_workspace(
+        &cfg,
+        existing.as_ref().filter(|_| keeps_workspace),
+        dir,
+        repo.as_deref(),
+    )?;
+    let output_kind = add_output_kind(
+        output.as_deref(),
+        existing.as_ref(),
+        branch.is_some(),
+        keeps_output,
+        workspace_kind,
+    )?;
+    let target_branch = match branch.as_deref() {
+        Some(b) => Some(add_target_branch(
+            &shared,
+            &cfg,
+            output_kind,
+            repo_path.as_deref(),
+            gh_repo.as_deref(),
+            b,
+            base.as_deref(),
+        )?),
+        None => None,
+    };
+    let output_spec = webhook.or_else(|| patch.map(|p| p.display().to_string()));
+    let mut claim_guard = None;
+    let key = match key {
+        Some(k) => k,
+        None => {
+            let k = atr::task::allocate_key(&shared.db, &cfg.task_key_prefix, &title)?;
+            claim_guard = Some(atr::db::KeyClaimGuard::new(&shared.db, k.clone()));
+            k
+        }
+    };
+    let body = format!("# {title}\n\n{text}");
+    if let Some(arms) = compare.as_deref() {
+        if workspace_kind != atr::task::WorkspaceKind::Git {
+            anyhow::bail!("--compare needs --repo (arms are judged on their git diff)");
+        }
+        let providers = atr::compare::parse_arms(&cfg, arms)?;
+        let keys = atr::compare::add(
+            &shared,
+            &cfg,
+            &atr::compare::CompareSpec {
+                key: key.clone(),
+                repo: repo_path.clone().unwrap_or_default(),
+                issue: None,
+                message: body,
+                output_kind: output_kind.as_str().into(),
+                output_spec: output_spec.unwrap_or_default(),
+                title: title.clone(),
+                labels: String::new(),
+                providers,
+            },
+        )?;
+        if let Some(g) = claim_guard.as_mut() {
+            g.keep();
+        }
+        println!("{key}");
+        eprintln!("arms: {}", keys.join(", "));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let auth = atr::mcp::auth_header(&cfg.mcp);
+    if let Ok(status) = http_create(HttpCreateReq {
+        listen: &cfg.listen,
+        auth: auth.as_deref(),
+        key: &key,
+        body: &text,
+        repo: repo_path.as_deref(),
+        workspace: (!keeps_workspace).then_some(workspace_kind.as_str()),
+        output: (!keeps_output).then_some(output_kind.as_str()),
+        output_spec: output_spec.as_deref(),
+        title: title.as_str(),
+        provider: provider.as_deref(),
+        model: model.as_deref(),
+        as_dir: matches!(workspace_kind, atr::task::WorkspaceKind::Dir),
+        needs: &needs,
+        after: &after,
+        check_only,
+        labels: &labels,
+        run_timeout: run_timeout.as_deref(),
+        stall_resumes,
+        overflow_on_cap,
+        loop_flows: loop_flows.as_deref(),
+        pr,
+        liveness_paths: liveness_paths.as_deref(),
+        target_branch: target_branch.as_ref(),
+    }) {
+        if matches!(status, 200 | 202) {
+            if let Some(g) = claim_guard.as_mut() {
+                g.keep();
+            }
+        }
+        println!("{key}");
+        return Ok(match status {
+            200 => ExitCode::SUCCESS,
+            202 => ExitCode::from(EX_TEMPFAIL as u8),
+            _ => ExitCode::from(1),
+        });
+    }
+    drop(cfg);
+    let outcome = shared.submit_with_model(
+        &key,
+        &body,
+        "cli",
+        repo_path.as_deref(),
+        None,
+        false,
+        false,
+        atr::SubmitOpts {
+            workspace_kind: (!keeps_workspace).then(|| workspace_kind.as_str().into()),
+            output_kind: (!keeps_output).then(|| output_kind.as_str().into()),
+            output_spec,
+            source_kind: Some("cli".into()),
+            title: Some(title),
+            allow_empty_repo: allow_empty,
+            provider_hint: provider.clone(),
+            needs: needs.clone(),
+            after: after.clone(),
+            agent: None,
+            check_only,
+            labels: labels.join(","),
+            run_timeout: run_timeout.clone().unwrap_or_default(),
+            stall_resumes,
+            overflow_on_cap,
+            loop_flows,
+            pr,
+            changed_files: None,
+            liveness_paths,
+            target_branch,
+            soft_model: None,
+            clear_provider_hint: false,
+        },
+        model.as_deref(),
+    )?;
+    if let Some(g) = claim_guard.as_mut() {
+        g.keep();
+    }
+    println!("{key}");
+    match outcome {
+        SubmitOutcome::Accepted => Ok(ExitCode::SUCCESS),
+        SubmitOutcome::Queued => Ok(ExitCode::from(EX_TEMPFAIL as u8)),
+    }
+}
+
+/// Where an `atr add` task works.
+struct AddWorkspace {
+    kind: atr::task::WorkspaceKind,
+    repo_path: Option<String>,
+    allow_empty: bool,
+    /// The `owner/name` of a configured repo given with `--repo`.
+    gh_repo: Option<String>,
+}
+
+/// `atr add`: the workspace from `--dir` / `--repo`, or the stored task's
+/// own kind when a follow-up keeps it (`kept`).
+fn add_workspace(
+    cfg: &atr::Config,
+    kept: Option<&atr::db::Task>,
+    dir: Option<PathBuf>,
+    repo: Option<&str>,
+) -> Result<AddWorkspace> {
+    let mut gh_repo: Option<String> = None;
+    let (kind, repo_path, allow_empty) = if let Some(t) = kept {
+        (
+            atr::task::WorkspaceKind::parse(&t.workspace_kind)
+                .unwrap_or(atr::task::WorkspaceKind::None),
+            None,
+            false,
+        )
+    } else if let Some(d) = dir {
+        let p = atr::task::resolve_dir(&d.display().to_string())?;
+        (
+            atr::task::WorkspaceKind::Dir,
+            Some(p.display().to_string()),
+            false,
+        )
+    } else if let Some(r) = repo {
+        if let Some(entry) = cfg.resolve_repo_filter(r) {
+            gh_repo = Some(entry.github.clone()).filter(|g| !g.is_empty());
+            (
+                atr::task::WorkspaceKind::Git,
+                Some(entry.path.display().to_string()),
+                false,
+            )
+        } else {
+            let p = atr::task::resolve_git_repo(r)?;
+            (
+                atr::task::WorkspaceKind::Git,
+                Some(p.display().to_string()),
+                false,
+            )
+        }
+    } else {
+        (atr::task::WorkspaceKind::None, None, true)
+    };
+    Ok(AddWorkspace {
+        kind,
+        repo_path,
+        allow_empty,
+        gh_repo,
+    })
+}
+
+/// `atr add`: the output kind from `--output`, the stored task, or `--branch`;
+/// an output that pushes needs a git workspace.
+fn add_output_kind(
+    output: Option<&str>,
+    existing: Option<&atr::db::Task>,
+    has_branch: bool,
+    keeps_output: bool,
+    workspace_kind: atr::task::WorkspaceKind,
+) -> Result<atr::task::OutputKind> {
+    let output_kind = match (output, existing) {
+        (Some(o), _) => atr::task::OutputKind::parse(o)?,
+        (None, Some(t)) => {
+            atr::task::OutputKind::parse(&t.output_kind).unwrap_or(atr::task::OutputKind::Reply)
+        }
+        (None, None) if has_branch => atr::task::OutputKind::Branch,
+        (None, None) => atr::task::OutputKind::Reply,
+    };
+    // Checked on the pair the task ends up with, a kept output too:
+    // a `pr` task moved to --dir must not push from that folder.
+    if output_kind.needs_git() && workspace_kind != atr::task::WorkspaceKind::Git {
+        if keeps_output {
+            anyhow::bail!(
+                "this task's output {} needs --repo; pass --output to change it",
+                output_kind.as_str()
+            );
+        }
+        anyhow::bail!("output {} needs --repo", output_kind.as_str());
+    }
+    Ok(output_kind)
+}
+
+/// `atr add --branch`: check the branch and say what the task will do with it.
+fn add_target_branch(
+    shared: &Shared,
+    cfg: &atr::Config,
+    output_kind: atr::task::OutputKind,
+    repo_path: Option<&str>,
+    gh_repo: Option<&str>,
+    b: &str,
+    base: Option<&str>,
+) -> Result<atr::target_branch::Target> {
+    if !matches!(
+        output_kind,
+        atr::task::OutputKind::Branch | atr::task::OutputKind::PullRequest
+    ) {
+        anyhow::bail!(
+            "--branch needs --output branch or --output pr, not {}",
+            output_kind.as_str()
+        );
+    }
+    let repo_dir = PathBuf::from(repo_path.unwrap_or_default());
+    let (target, open) = atr::target_branch::check_for_add(
+        cfg,
+        &shared.config_path,
+        &repo_dir,
+        gh_repo,
+        b,
+        base,
+        output_kind == atr::task::OutputKind::PullRequest,
+    )?;
+    match open {
+        Some(pr) => eprintln!("branch {}: updates {}", target.branch, pr.url),
+        None if output_kind == atr::task::OutputKind::PullRequest => eprintln!(
+            "branch {}: no open pull request; opens one against {}",
+            target.branch, target.base
+        ),
+        None => eprintln!("branch {}: pushes to origin", target.branch),
+    }
+    Ok(target)
+}
+
+/// `atr repos`.
+fn run_repos_cmd(path: PathBuf, cmd: Option<ReposCmd>) -> Result<ExitCode> {
+    match cmd.unwrap_or(ReposCmd::List) {
+        ReposCmd::List => {
+            let cfg = load_config(&path)?;
+            print!("{}", atr::repos::list_text(&cfg));
+        }
+        ReposCmd::Add {
+            github,
+            path: repo_path,
+            label,
+            name,
+        } => {
+            let msg = atr::repos::add(
+                &path,
+                &github,
+                atr::repos::AddOpts {
+                    path: &repo_path,
+                    label: label.as_deref(),
+                    name: name.as_deref(),
+                    clone_if_missing: true,
+                },
+            )?;
+            print!("{msg}");
+        }
+        ReposCmd::Enable { name } => {
+            print!("{}", atr::repos::set_enabled(&path, &name, true)?)
+        }
+        ReposCmd::Disable { name } => {
+            print!("{}", atr::repos::set_enabled(&path, &name, false)?)
+        }
+        ReposCmd::Rm { name } => print!("{}", atr::repos::remove(&path, &name)?),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr worker`.
+fn run_worker_cmd(path: PathBuf, cmd: Option<WorkerCmd>) -> Result<ExitCode> {
+    match cmd.unwrap_or(WorkerCmd::List {
+        json: false,
+        no_check: false,
+    }) {
+        WorkerCmd::List { json, no_check } => {
+            let cfg = load_config(&path)?;
+            let local = if !no_check && cfg.workers.iter().any(|w| w.local && w.enabled) {
+                Shared::open(path.clone()).ok().map(|s| s.status_json())
+            } else {
+                None
+            };
+            // Heartbeats workers pushed to this hub, from its state db.
+            let hub_db = cfg
+                .hub
+                .enabled
+                .then(|| atr::db::Db::open(&cfg.state_db).ok())
+                .flatten();
+            let rows = atr::worker_cmd::list_with_heartbeats(
+                &cfg,
+                hub_db.as_ref(),
+                &|w| {
+                    if w.local {
+                        return local
+                            .clone()
+                            .ok_or_else(|| anyhow::anyhow!("cannot open local state"));
+                    }
+                    atr::hub::http_status(&w.status_url, std::time::Duration::from_secs(8))
+                },
+                !no_check,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                print!("{}", atr::worker_cmd::list_text(&cfg, &rows));
+            }
+        }
+        WorkerCmd::Add {
+            name,
+            label,
+            status_url,
+            local,
+            daytime_only,
+            window,
+            capabilities,
+            runner_lock,
+            disabled,
+        } => {
+            let msg = atr::worker_cmd::add(
+                &path,
+                atr::worker_cmd::AddOpts {
+                    name: &name,
+                    label: label.as_deref(),
+                    status_url: status_url.as_deref(),
+                    local,
+                    daytime_only,
+                    window: window.as_deref(),
+                    capabilities: &capabilities,
+                    disabled,
+                    runner_lock,
+                },
+                &|u| atr::hub::http_status(u, std::time::Duration::from_secs(10)),
+            )?;
+            print!("{msg}");
+        }
+        WorkerCmd::Remove { name } => print!("{}", atr::worker_cmd::remove(&path, &name)?),
+        WorkerCmd::Drain { name } => {
+            print!("{}", atr::worker_cmd::set_drain(&path, &name, true)?)
+        }
+        WorkerCmd::Undrain { name } => {
+            print!("{}", atr::worker_cmd::set_drain(&path, &name, false)?);
+            // On the hub: also drop what a `/drain --cancel` left.
+            let cfg = load_config(&path)?;
+            if cfg.hub.enabled {
+                let db = atr::db::Db::open(&cfg.state_db)?;
+                print!("{}", atr::worker_cmd::undrain_cleanup(&cfg, &db, &name));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr hub`.
+fn run_hub_cmd(path: PathBuf, cmd: HubCmd) -> Result<ExitCode> {
+    let cfg = load_config(&path)?;
+    let db = atr::db::Db::open(&cfg.state_db)?;
+    match cmd {
+        HubCmd::Cycles { all, json } => {
+            let rows = atr::hub_cmd::cycles_with_max_tries(&db, all, cfg.hub.pr_watch_max_tries)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                print!("{}", atr::hub_cmd::cycles_text(&rows, all));
+            }
+        }
+        HubCmd::Reset {
+            target,
+            issue,
+            reason,
+        } => {
+            print!(
+                "{}",
+                atr::hub_cmd::reset(&cfg, &db, &target, issue, reason.as_deref())?
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr config`.
+fn run_config_cmd(path: PathBuf, cmd: ConfigCmd) -> Result<ExitCode> {
+    match cmd {
+        ConfigCmd::Migrate => {
+            print!("{}", atr::repos::migrate_text(&path)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigCmd::Get { key } => {
+            println!("{key} = {}", atr::config_edit::get_value(&path, &key)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigCmd::Set { key, value } => {
+            let c = atr::config_edit::apply_set(&path, &key, &value.join(" "))?;
+            println!("set {} {} → {}", c.key, c.old, c.new);
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigCmd::Shared { json, no_check } => {
+            let cfg = load_config(&path)?;
+            let db = atr::db::Db::open(&cfg.state_db).ok();
+            let drifts = if cfg.shared_config.serve {
+                atr::worker_cmd::shared_drifts(
+                    &cfg,
+                    &|w| atr::hub::http_status(&w.status_url, std::time::Duration::from_secs(8)),
+                    !no_check,
+                )
+            } else {
+                Vec::new()
+            };
+            if json {
+                let v = atr::shared_config::cli_json(&cfg, db.as_ref(), &drifts);
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print!("{}", atr::shared_config::text(&cfg, db.as_ref(), &drifts));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigCmd::Pull => {
+            print!("{}", atr::shared_config::pull_cli(&path)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ConfigCmd::Class { cmd } => {
+            let c = match cmd {
+                ClassCmd::Set {
+                    label,
+                    providers,
+                    strict,
+                    loose,
+                } => {
+                    let words: Vec<&str> = providers.iter().map(String::as_str).collect();
+                    let list = atr::shared_config::parse_provider_list(&words);
+                    if list.is_empty() {
+                        anyhow::bail!("give at least one provider name");
+                    }
+                    let strict = match (strict, loose) {
+                        (true, _) => Some(true),
+                        (_, true) => Some(false),
+                        _ => None,
+                    };
+                    atr::shared_config::set_class(&path, &label, &list, strict)?
+                }
+                ClassCmd::Remove { label } => {
+                    atr::shared_config::set_class(&path, &label, &[], None)?
+                }
+            };
+            println!("{} {} → {}", c.key, c.old, c.new);
+            let cfg = load_config(&path)?;
+            if cfg.shared_config.serve {
+                println!(
+                    "shared config is now {}; workers pull it on their next poll",
+                    atr::shared_config::Published::from_config(&cfg).version
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// `atr driver`.
+fn run_driver_cmd(path: PathBuf, cmd: Option<DriverCmd>) -> Result<ExitCode> {
+    match cmd {
+        Some(DriverCmd::Set { provider, model }) => {
+            atr::providers_edit::set_driver(&path, Some(&provider), model.as_deref())?
+        }
+        Some(DriverCmd::Clear) => atr::providers_edit::set_driver(&path, None, None)?,
+        None => {}
+    }
+    print!("{}", atr::providers_edit::driver_text(&load_config(&path)?));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr providers`.
+fn run_providers_cmd(path: PathBuf, cmd: Option<ProvidersCmd>) -> Result<ExitCode> {
+    match cmd {
+        None => {
+            let cfg = load_config(&path)?;
+            let shared = Shared::open(path).ok();
+            print!(
+                "{}",
+                atr::providers_edit::list_text(&cfg, shared.as_deref())
+            );
+        }
+        Some(ProvidersCmd::Add {
+            name,
+            kind,
+            model,
+            cli,
+            overrides,
+            key,
+            url,
+            yes,
+        }) => atr::providers_edit::add(
+            &path,
+            &name,
+            atr::providers_edit::AddOpts {
+                kind: kind.as_deref(),
+                model: model.as_deref(),
+                cli: cli.as_deref(),
+                overrides: &overrides,
+                key: key.as_deref(),
+                url: url.as_deref(),
+                yes,
+            },
+        )?,
+        Some(ProvidersCmd::Enable { name }) => {
+            atr::providers_edit::set_enabled(&path, &name, true)?
+        }
+        Some(ProvidersCmd::Disable { name }) => {
+            atr::providers_edit::set_enabled(&path, &name, false)?
+        }
+        Some(ProvidersCmd::Move { name, to }) => atr::providers_edit::move_to(&path, &name, to)?,
+        Some(ProvidersCmd::Model { name, model }) => {
+            atr::providers_edit::set_model(&path, &name, &model)?
+        }
+        Some(ProvidersCmd::Detect) => {
+            let d = atr::detect::discover(&atr::detect::current_env());
+            let cfg = load_config(&path).ok();
+            print!("{}", atr::detect::format_report(&d, cfg.as_ref()));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr tasks`.
+fn run_tasks_cmd(
+    path: PathBuf,
+    key: Option<String>,
+    verbose: bool,
+    cmd: Option<TasksCmd>,
+    repo: Option<String>,
+) -> Result<ExitCode> {
+    let shared = Shared::open(path)?;
+    match cmd {
+        Some(TasksCmd::Rm { keys, dry_run, yes }) => {
+            let preview = format!("would remove {}", keys.join(" "));
+            if let Some(code) = confirm_or_stop("atr tasks rm", &preview, yes, dry_run)? {
+                if dry_run {
+                    app::remove_tasks(&shared, &keys, true)?;
+                }
+                return Ok(code);
+            }
+            app::remove_tasks(&shared, &keys, false)?;
+        }
+        None => {
+            app::print_tasks(&shared, key.as_deref(), verbose, repo.as_deref())?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr usage`.
+async fn run_usage(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
+    let Cmd::Usage {
+        days,
+        period,
+        from,
+        to,
+        by,
+        repo,
+        plan,
+        json,
+    } = cmd
+    else {
+        unreachable!("called for Cmd::Usage only")
+    };
+    let shared = Shared::open(path)?;
+    usage_json_applies(plan, json)?;
+    if plan {
+        let cfg = atr::util::read_or_recover(&shared.config).clone();
+        let rows = atr::plan_usage::refresh(&cfg.providers, &shared.db).await;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&atr::plan_usage::rows_json(&rows))?
+            );
+        } else {
+            print!("{}", atr::plan_usage::format_text(&rows));
+        }
+    } else {
+        let period = atr::usage::resolve(period.as_deref(), days, from.as_deref(), to.as_deref())?;
+        app::print_usage(&shared, &period, by.group(), repo.as_deref())?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr doctor`.
+async fn run_doctor(
+    path: PathBuf,
+    cache: bool,
+    json: bool,
+    probe: bool,
+    probe_providers: Vec<String>,
+    probe_timeout: String,
+    live: bool,
+) -> Result<ExitCode> {
+    if live {
+        let cfg = load_config(&path)?;
+        let db = atr::db::Db::open(&cfg.state_db)?;
+        let report = atr::selfcheck::live_report(&cfg, &db);
+        if json {
+            println!("{}", report.to_json());
+        } else {
+            print!("{}", report.format());
+        }
+        return Ok(if report.ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+    let probe_opts = if probe {
+        Some(atr::probe::ProbeOpts {
+            providers: probe_providers,
+            timeout: atr::duration::parse_duration(&probe_timeout)?,
+        })
+    } else {
+        None
+    };
+    let outcome = atr::init::ensure_config(&path).await?;
+    if outcome.ran_init {
+        if let Some(c) = &outcome.doctor_callout {
+            eprint!("{c}");
+        }
+        eprintln!("Starting atr doctor…");
+    }
+    let cfg = load_config(&path)?;
+    let mut report = atr::doctor::run_with_probe(&cfg, &path, cache, probe_opts.as_ref()).await;
+    if let Ok(shared) = Shared::open(path.clone()) {
+        let cfg = atr::util::read_or_recover(&shared.config).clone();
+        atr::selfheal::push_queue_checks(&mut report.checks, &cfg, &shared);
+        report.problems = report
+            .checks
+            .iter()
+            .filter(|c| c.status != atr::doctor::Status::Ok)
+            .count();
+    }
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.format());
+    }
+    if report.ok() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+/// `atr selfheal`.
+async fn run_selfheal_cmd(path: PathBuf, cmd: SelfhealCmd) -> Result<ExitCode> {
+    let shared = open_after_init(path, "atr selfheal").await?;
+    match cmd {
+        SelfhealCmd::Status { json } => {
+            if json {
+                println!("{}", atr::selfheal::status_json(&shared));
+            } else {
+                print!("{}", atr::selfheal::status_text(&shared));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// `atr gc`.
+fn run_gc(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
+    let Cmd::Gc {
+        dry_run,
+        yes,
+        force,
+        older_than,
+        history_older_than,
+        tasks,
+        repo,
+        status,
+    } = cmd
+    else {
+        unreachable!("called for Cmd::Gc only")
+    };
+    let older = older_than
+        .as_deref()
+        .map(atr::duration::parse_duration)
+        .transpose()?;
+    let history = history_older_than
+        .as_deref()
+        .map(atr::duration::parse_duration)
+        .transpose()?;
+    let shared = Shared::open(path)?;
+    let filter = tasks.then_some(atr::gc::TaskGc { repo, status });
+    if let Some(code) = confirm_or_stop(
+        "atr gc",
+        "would prune old worktrees, events, runs, and opted-in task rows",
+        yes,
+        dry_run,
+    )? {
+        if dry_run {
+            let report = atr::gc::run(&shared, true, force, older, history, filter.as_ref())?;
+            print!("{}", report.text(true));
+        }
+        return Ok(code);
+    }
+    let report = atr::gc::run(&shared, false, force, older, history, filter.as_ref())?;
+    print!("{}", report.text(false));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr compare`.
+fn run_compare_cmd(path: PathBuf, cmd: CompareCmd) -> Result<ExitCode> {
+    let shared = Shared::open(path.clone())?;
+    let cfg = atr::util::read_or_recover(&shared.config).clone();
+    match cmd {
+        CompareCmd::Show { key, json } => {
+            if json {
+                let v = atr::compare::show_json(&cfg, &shared.db, &key)?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print!("{}", atr::compare::show_text(&cfg, &shared.db, &key)?);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr shadow`.
+fn run_shadow_cmd(path: PathBuf, cmd: ShadowCmd) -> Result<ExitCode> {
+    match cmd {
+        ShadowCmd::Report {
+            since,
+            json,
+            output,
+        } => {
+            let shared = Shared::open(path)?;
+            let since_ts = match since.as_deref() {
+                Some(s) => Some(atr::shadow::parse_since(s)?),
+                None => None,
+            };
+            let as_json = json || output.is_some();
+            let cfg = atr::util::read_or_recover(&shared.config).clone();
+            let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
+            let tz = &cfg.display_timezone;
+            let text = if as_json {
+                atr::shadow::report_json_tz_usage(&shared.db, since_ts.as_deref(), tz, &names)?
+            } else {
+                atr::shadow::report_text_tz_usage(&shared.db, since_ts.as_deref(), tz, &names)?
+            };
+            if let Some(p) = output {
+                std::fs::write(&p, &text).with_context(|| format!("write {}", p.display()))?;
+            } else {
+                print!("{text}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// `atr slots`.
+fn run_slots_cmd(path: PathBuf, json: bool, cmd: Option<SlotsCmd>) -> Result<ExitCode> {
+    slots_json_applies(json, cmd.is_some())?;
+    let shared = Shared::open(path)?;
+    match cmd {
+        None => {
+            let views = atr::poolslots::list(&shared.db)?;
+            if json {
+                println!("{}", atr::poolslots::list_json(&views));
+            } else {
+                let tz = shared
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .display_timezone
+                    .clone();
+                print!("{}", atr::poolslots::list_text(&views, &tz));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(SlotsCmd::Release { targets }) => {
+            let mut failed = false;
+            for target in &targets {
+                match atr::poolslots::release(&shared, target) {
+                    Ok(done) => print!("{}", done.text()),
+                    Err(e) => {
+                        eprintln!("{target}: {e:#}");
+                        failed = true;
+                    }
+                }
+            }
+            Ok(if failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+    }
+}
+
+/// `atr cancel`: through the running service, else in the database.
+fn run_cancel(path: PathBuf, key: String, force: bool) -> Result<ExitCode> {
+    if let Ok(cfg) = load_config(&path) {
+        match http_cancel(
+            &cfg.listen,
+            atr::mcp::auth_header(&cfg.mcp).as_deref(),
+            &key,
+            force,
+        ) {
+            Ok(()) => {
+                println!("{}", atr::app::Shared::cancel_ok_line(&key, force));
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("--force") || msg.contains("unknown task") {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    let shared = Shared::open(path)?;
+    shared.cancel(&key, force)?;
+    println!("{}", atr::app::Shared::cancel_ok_line(&key, force));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr retry`: through the running service, else in the database.
+fn run_retry(path: PathBuf, key: String) -> Result<ExitCode> {
+    let cfg = load_config(&path)?;
+    match http_post_json(&cfg, &format!("tasks/{key}/retry")) {
+        Ok(_) => {}
+        Err(PostErr::Unreachable(e)) => {
+            // No running service: queue it in the database; the next `atr serve` picks it up.
+            Shared::open(path)?.retry(&key)?;
+            eprintln!("atr serve not reachable ({e}); queued in the database for the next start");
+        }
+        Err(PostErr::Refused(e)) => return Err(e),
+    }
+    println!("retried {key}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr pause` / `atr resume`: through the running service, else saved for the next start.
+fn run_pause(path: PathBuf, pause: bool) -> Result<ExitCode> {
+    let cfg = load_config(&path)?;
+    let route = if pause {
+        "intake/pause"
+    } else {
+        "intake/resume"
+    };
+    match http_post_json(&cfg, route) {
+        Ok(_) => {}
+        Err(PostErr::Unreachable(e)) => {
+            // Persisted in the db meta table; `atr serve` reads it at start.
+            Shared::open(path)?.set_intake_paused(pause);
+            eprintln!("atr serve not reachable ({e}); saved for the next start");
+        }
+        Err(PostErr::Refused(e)) => return Err(e),
+    }
+    println!("intake {}", if pause { "paused" } else { "resumed" });
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr upgrade`.
+fn run_upgrade(
+    path: PathBuf,
+    version: Option<String>,
+    force: bool,
+    no_restart: bool,
+    follow_hub: bool,
+) -> Result<ExitCode> {
+    if follow_hub {
+        let v = version.as_deref().unwrap_or_default();
+        println!("{}", atr::follow_hub::upgrade_cmd(&path, v)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let msg = atr::upgrade::upgrade(version.as_deref(), force, no_restart, &path)?;
+    println!("{msg}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr rollback`.
+fn run_rollback(path: PathBuf, yes: bool, dry_run: bool) -> Result<ExitCode> {
+    if let Some(code) = confirm_or_stop(
+        "atr rollback",
+        "would restore the previous binary, config, and database, then restart services",
+        yes,
+        dry_run,
+    )? {
+        return Ok(code);
+    }
+    let msg = atr::upgrade::rollback(&path)?;
+    println!("{msg}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr reset`.
+fn run_reset(path: PathBuf, yes: bool, dry_run: bool) -> Result<ExitCode> {
+    let cfg = load_config(&path).ok();
+    let home = atr::service::home_dir();
+    let skill_home = atr::skill::skill_home().unwrap_or_else(|| home.clone());
+    // Uninstall stops the worker and the hub; a host that has only
+    // the hub service installed still needs it.
+    let pair = atr::service::Pair::for_config(&atr::default_config_path());
+    let mut service_file = pair.file(atr::service::Kind::Worker);
+    if !service_file.exists() && pair.file(atr::service::Kind::Hub).exists() {
+        service_file = pair.file(atr::service::Kind::Hub);
+    }
+    let plan = atr::reset::plan(&home, &skill_home, &service_file, &path, cfg.as_ref());
+    print!("{}", atr::reset::render(&plan));
+    if dry_run {
+        println!("dry run: nothing changed");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let tty = std::io::stdin().is_terminal();
+    if atr::reset::confirm_mode(yes, dry_run, tty)? == atr::reset::Confirm::Ask {
+        use std::io::{BufRead, Write};
+        print!("Proceed with full reset? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if !atr::reset::answer_is_yes(&line) {
+            println!("aborted; nothing changed");
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    println!("{}", atr::reset::execute(&plan, atr::service::uninstall)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `atr github token`.
+fn run_github_token_cmd(path: PathBuf, cmd: GithubTokenCmd) -> Result<ExitCode> {
+    let text = match cmd {
+        GithubTokenCmd::Set { owner, env_var } => {
+            let tok = atr::gh_token_cli::read_secret(&format!("GitHub token for {owner}: "))?;
+            atr::gh_token_cli::set(&path, &owner, env_var.as_deref(), &tok)?
+        }
+        GithubTokenCmd::List => atr::gh_token_cli::list(&path)?,
+        GithubTokenCmd::Remove {
+            owner,
+            yes,
+            dry_run,
+        } => {
+            let preview = format!("would remove the GitHub token mapping for {owner}");
+            if let Some(code) = confirm_or_stop("atr github token remove", &preview, yes, dry_run)?
+            {
+                return Ok(code);
+            }
+            atr::gh_token_cli::remove(&path, &owner)?
+        }
+    };
+    print!("{text}");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Print `preview`, then the same confirm rules as `atr reset`.

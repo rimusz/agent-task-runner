@@ -942,335 +942,21 @@ pub async fn run_with_listen(
     listen: ListenCheck,
 ) -> Report {
     let mut checks = Vec::new();
-    push(
-        &mut checks,
-        "config",
-        Status::Ok,
-        config_path.display().to_string(),
-        None,
-    );
-    unknown_keys_check(&mut checks, cfg);
-    timezone_check(&mut checks, cfg);
-    lessons_check(&mut checks, cfg);
-    swarm_awareness_check(&mut checks, cfg);
-    compare_check(&mut checks, cfg);
-    assistant_providers_check(&mut checks, cfg);
-    hub_assistant_check(&mut checks, cfg, worker_root_beside(config_path).as_deref());
-    class_list_checks(&mut checks, cfg);
-
-    github_intake_check(&mut checks, cfg);
-    github_auth_checks(&mut checks, cfg, config_path);
-    github_token_api_check(&mut checks, cfg, config_path).await;
-    repo_path_check(&mut checks, cfg);
-    {
-        // `gh label list` per repo: off the async threads.
-        let c2 = cfg.clone();
-        let p2 = config_path.to_path_buf();
-        let found = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            intake_labels_check(&mut out, &c2, &|repo| real_repo_labels(&c2, &p2, repo));
-            out
-        })
-        .await
-        .unwrap_or_default();
-        checks.extend(found);
-    }
-    shadow_overlap_check(&mut checks, cfg);
-    listen_check(&mut checks, cfg, listen);
-    reported_usage_check(&mut checks, cfg);
-    provider_model_checks(&mut checks, cfg);
-    held_slots_check(&mut checks, cfg);
-    coding_output_check(&mut checks, cfg);
-    proof_app_check(&mut checks, cfg);
-    proof_repo_check(&mut checks, cfg);
-    {
-        // Counts files under worktree_root at most once a day: off the
-        // async threads.
-        let c2 = cfg.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            gc_checks(&mut out, &c2);
-            out
-        })
-        .await
-        .unwrap_or_default();
-        checks.extend(found);
-    }
-    skip_at_check(&mut checks, cfg);
-    telegram_check(&mut checks, cfg, config_path);
-    // #400: the optional chat features, on or off (off = atr as before).
-    checks.push(crate::telegram::features::doctor_check(cfg));
-    // telegram agent: one check only while the agent is on.
-    if let Some(c) = crate::tgagent::doctor_check(cfg) {
-        checks.push(c);
-    }
-    if cfg.slack.enabled {
-        let slack_cfg = cfg.clone();
-        let slack_path = config_path.to_path_buf();
-        match tokio::task::spawn_blocking(move || {
-            crate::slack::doctor_check(&slack_cfg, &slack_path)
-        })
-        .await
-        {
-            Ok(c) => checks.push(c),
-            Err(_) => push(
-                &mut checks,
-                "slack",
-                Status::Warn,
-                "check task failed".into(),
-                None,
-            ),
-        }
-    } else {
-        checks.push(crate::slack::doctor_check(cfg, config_path));
-    }
-    // Pings block for up to a few seconds. Self-heal, MCP, and `/doctor`
-    // await this function on the runtime; keep that wait off the worker.
-    let tincan_cfg = cfg.clone();
-    match tokio::task::spawn_blocking(move || {
-        let mut extra = Vec::new();
-        tincan_check(&mut extra, &tincan_cfg);
-        extra
-    })
-    .await
-    {
-        Ok(extra) => checks.extend(extra),
-        Err(_) => push(
-            &mut checks,
-            "tincan",
-            Status::Warn,
-            "check task failed".into(),
-            None,
-        ),
-    }
-    mcp_check(&mut checks, cfg);
-    path_check(&mut checks);
-    host_slots_check(
-        &mut checks,
-        cfg,
-        crate::host::sample().cores,
-        crate::compute::total_memory_mb(),
-    );
-    shared_config_check(&mut checks, cfg);
-    services_check(&mut checks, &crate::service::Pair::for_config(config_path));
-    chat_bot_check(&mut checks, &crate::service::Pair::for_config(config_path));
-    launchd_keys_check(&mut checks, &crate::service::Pair::for_config(config_path));
-    boot_log_check(&mut checks, &crate::service::Pair::for_config(config_path));
-    state_db_schema_check(
-        &mut checks,
-        config_path,
-        cfg,
-        &crate::service::Pair::for_config(config_path),
-    );
-    desktop_login_check(
-        &mut checks,
-        &crate::service::Pair::for_config(config_path),
-        crate::service::auto_login,
-        crate::service::user_name().as_deref(),
-    );
-    android_check(
-        &mut checks,
-        cfg,
-        &crate::service::Pair::for_config(config_path),
-        &crate::hostcaps::android_probe(),
-    );
-    if cfg.hub.enabled || !cfg.workers.is_empty() {
-        let hub_cfg = cfg.clone();
-        let hub_path = config_path.to_path_buf();
-        // Workers are read over HTTP; keep that wait off the runtime worker.
-        match tokio::task::spawn_blocking(move || {
-            let mut extra = Vec::new();
-            hub_check(&mut extra, &hub_cfg, &|w| {
-                crate::hub::http_status(&w.status_url, std::time::Duration::from_secs(6))
-            });
-            hub_worker_labels_check(&mut extra, &hub_cfg, &|repo| {
-                real_repo_labels(&hub_cfg, &hub_path, repo)
-            });
-            extra
-        })
-        .await
-        {
-            Ok(extra) => checks.extend(extra),
-            Err(_) => push(
-                &mut checks,
-                "hub",
-                Status::Warn,
-                "check task failed".into(),
-                None,
-            ),
-        }
-    }
-
-    // Commit statuses (#356): the hub's token must be allowed to write them.
-    if cfg.hub.enabled && !cfg.hub.review_labels.is_empty() {
-        let (c2, p2) = (cfg.clone(), config_path.to_path_buf());
-        match tokio::task::spawn_blocking(move || {
-            let mut extra = Vec::new();
-            hub_status_check(&mut extra, &c2, &|repo| {
-                crate::hub::statuses::probe_status_write(&c2, &p2, repo)
-            });
-            extra
-        })
-        .await
-        {
-            Ok(extra) => checks.extend(extra),
-            Err(_) => push(
-                &mut checks,
-                "hub commit statuses",
-                Status::Warn,
-                "check task failed".into(),
-                None,
-            ),
-        }
-    }
-
-    push_hub_report_checks(&mut checks, cfg);
-
-    if !cfg.system_prompt_file.exists() {
-        push(
-            &mut checks,
-            "system_prompt",
-            Status::Fail,
-            format!("{} missing", cfg.system_prompt_file.display()),
-            Some("run atr init, or copy config/system-prompt.md".into()),
-        );
-    } else {
-        push(
-            &mut checks,
-            "system_prompt",
-            Status::Ok,
-            cfg.system_prompt_file.display().to_string(),
-            None,
-        );
-    }
-
+    config_checks(&mut checks, cfg, config_path);
+    github_checks(&mut checks, cfg, config_path).await;
+    local_checks(&mut checks, cfg, listen).await;
+    chat_checks(&mut checks, cfg, config_path).await;
+    host_checks(&mut checks, cfg, config_path);
+    hub_checks(&mut checks, cfg, config_path).await;
+    system_prompt_check(&mut checks, cfg);
     for p in &cfg.providers {
-        let v = check_version(p).await;
-        if !v.ok_path {
-            push(
-                &mut checks,
-                &format!("cli {}", p.name),
-                Status::Fail,
-                format!("{} missing", p.cli.display()),
-                Some("install the CLI or set [[provider]] cli".into()),
-            );
-        } else if v.keychain_locked {
-            let (st, detail, hint) = locked_version_verdict(
-                &p.cli.display().to_string(),
-                crate::providers::recorded_version(config_path, &p.name),
-            );
-            push(&mut checks, &format!("cli {}", p.name), st, detail, hint);
-        } else if let Some(err) = v.error.as_deref() {
-            let hint = if looks_like_auth_fail(err) {
-                crate::presets::auth_login_hint(&p.kind).to_string()
-            } else {
-                format!("check that `{} --version` runs", p.cli.display())
-            };
-            push(
-                &mut checks,
-                &format!("cli {}", p.name),
-                Status::Warn,
-                format!("{} version unreadable: {err}", p.cli.display()),
-                Some(hint),
-            );
-        } else {
-            push(
-                &mut checks,
-                &format!("cli {}", p.name),
-                Status::Ok,
-                format!(
-                    "{} {}",
-                    p.cli.display(),
-                    v.version_text.as_deref().unwrap_or("-")
-                ),
-                None,
-            );
-        }
-        if p.kind == "opencode" {
-            opencode_preset_probe(&mut checks, p, config_path);
-        }
-        if p.kind == "grok" && v.ok_path {
-            grok_min_version_check(&mut checks, p, &v);
-        }
-        if p.kind == "gemini" {
-            gemini_auth_check(&mut checks, p, config_path);
-        }
-        if p.kind == "agy" {
-            agy_auth_check(&mut checks, p, config_path);
-        }
+        provider_cli_checks(&mut checks, p, config_path).await;
     }
-
-    if crate::auth_probe::enabled() {
-        let provs = cfg.providers.clone();
-        let notes = tokio::task::spawn_blocking(move || crate::auth_probe::probe_providers(&provs))
-            .await
-            .unwrap_or_default();
-        for note in notes {
-            let st = match note.status {
-                crate::auth_probe::Status::Ok => Status::Ok,
-                crate::auth_probe::Status::Warn => Status::Warn,
-                crate::auth_probe::Status::Fail => Status::Fail,
-            };
-            push(
-                &mut checks,
-                &format!("auth {}", note.provider),
-                st,
-                note.detail,
-                Some(
-                    "checked from this process; cursor uses the login keychain of this session"
-                        .into(),
-                ),
-            );
-        }
-    }
-
-    let legacy: Vec<&str> = cfg
-        .providers
-        .iter()
-        .filter(|p| p.legacy_expected_version)
-        .map(|p| p.name.as_str())
-        .collect();
-    if !legacy.is_empty() {
-        push(
-            &mut checks,
-            "expected_version",
-            Status::Ok,
-            format!(
-                "ignored (CLI version pins were removed); safe to delete from [[provider]] {}",
-                legacy.join(", ")
-            ),
-            None,
-        );
-    }
-
+    auth_probe_checks(&mut checks, cfg).await;
+    legacy_version_check(&mut checks, cfg);
     if cache {
-        let (ok, text) = crate::app::doctor_cache(cfg);
-        if ok {
-            push(
-                &mut checks,
-                "cache prefix",
-                Status::Ok,
-                format!(
-                    "stable; prefix in: {}",
-                    cfg.providers
-                        .iter()
-                        .map(|p| format!("{} {}", p.name, crate::app::prefix_place(p)))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                None,
-            );
-        } else {
-            push(
-                &mut checks,
-                "cache prefix",
-                Status::Fail,
-                text.replace('\n', " "),
-                Some("keep the system prompt and tool preamble byte-stable".into()),
-            );
-        }
+        cache_prefix_check(&mut checks, cfg);
     }
-
     cache_miss_checks(&mut checks, cfg);
 
     if let Some(opts) = probe {
@@ -1281,6 +967,340 @@ pub async fn run_with_listen(
 
     let problems = checks.iter().filter(|c| c.status != Status::Ok).count();
     Report { checks, problems }
+}
+
+/// Run `f` on the blocking pool and add what it found. A check task that
+/// panicked becomes one warn line named `name`.
+async fn blocking_checks<F>(checks: &mut Vec<Check>, name: &str, f: F)
+where
+    F: FnOnce() -> Vec<Check> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(extra) => checks.extend(extra),
+        Err(_) => push(checks, name, Status::Warn, "check task failed".into(), None),
+    }
+}
+
+/// The config file itself and what its keys say.
+fn config_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
+    push(
+        checks,
+        "config",
+        Status::Ok,
+        config_path.display().to_string(),
+        None,
+    );
+    unknown_keys_check(checks, cfg);
+    timezone_check(checks, cfg);
+    lessons_check(checks, cfg);
+    swarm_awareness_check(checks, cfg);
+    compare_check(checks, cfg);
+    assistant_providers_check(checks, cfg);
+    hub_assistant_check(checks, cfg, worker_root_beside(config_path).as_deref());
+    class_list_checks(checks, cfg);
+}
+
+/// GitHub intake, auth, tokens, repo paths and intake labels.
+async fn github_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
+    github_intake_check(checks, cfg);
+    github_auth_checks(checks, cfg, config_path);
+    github_token_api_check(checks, cfg, config_path).await;
+    repo_path_check(checks, cfg);
+    // `gh label list` per repo: off the async threads.
+    let c2 = cfg.clone();
+    let p2 = config_path.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        intake_labels_check(&mut out, &c2, &|repo| real_repo_labels(&c2, &p2, repo));
+        out
+    })
+    .await
+    .unwrap_or_default();
+    checks.extend(found);
+}
+
+/// This process's own settings and state: listen, providers, slots,
+/// outputs, proof, gc and skip_at.
+async fn local_checks(checks: &mut Vec<Check>, cfg: &Config, listen: ListenCheck) {
+    shadow_overlap_check(checks, cfg);
+    listen_check(checks, cfg, listen);
+    reported_usage_check(checks, cfg);
+    provider_model_checks(checks, cfg);
+    held_slots_check(checks, cfg);
+    coding_output_check(checks, cfg);
+    proof_app_check(checks, cfg);
+    proof_repo_check(checks, cfg);
+    // Counts files under worktree_root at most once a day: off the
+    // async threads.
+    let c2 = cfg.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        gc_checks(&mut out, &c2);
+        out
+    })
+    .await
+    .unwrap_or_default();
+    checks.extend(found);
+    skip_at_check(checks, cfg);
+}
+
+/// Telegram, chat features, the telegram agent, Slack and Tincan.
+async fn chat_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
+    telegram_check(checks, cfg, config_path);
+    // #400: the optional chat features, on or off (off = atr as before).
+    checks.push(crate::telegram::features::doctor_check(cfg));
+    // telegram agent: one check only while the agent is on.
+    if let Some(c) = crate::tgagent::doctor_check(cfg) {
+        checks.push(c);
+    }
+    if cfg.slack.enabled {
+        let slack_cfg = cfg.clone();
+        let slack_path = config_path.to_path_buf();
+        blocking_checks(checks, "slack", move || {
+            vec![crate::slack::doctor_check(&slack_cfg, &slack_path)]
+        })
+        .await;
+    } else {
+        checks.push(crate::slack::doctor_check(cfg, config_path));
+    }
+    // Pings block for up to a few seconds. Self-heal, MCP, and `/doctor`
+    // await this function on the runtime; keep that wait off the worker.
+    let tincan_cfg = cfg.clone();
+    blocking_checks(checks, "tincan", move || {
+        let mut extra = Vec::new();
+        tincan_check(&mut extra, &tincan_cfg);
+        extra
+    })
+    .await;
+}
+
+/// MCP, PATH, host capacity and the installed services of this host.
+fn host_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
+    mcp_check(checks, cfg);
+    path_check(checks);
+    host_slots_check(
+        checks,
+        cfg,
+        crate::host::sample().cores,
+        crate::compute::total_memory_mb(),
+    );
+    shared_config_check(checks, cfg);
+    services_check(checks, &crate::service::Pair::for_config(config_path));
+    chat_bot_check(checks, &crate::service::Pair::for_config(config_path));
+    launchd_keys_check(checks, &crate::service::Pair::for_config(config_path));
+    boot_log_check(checks, &crate::service::Pair::for_config(config_path));
+    state_db_schema_check(
+        checks,
+        config_path,
+        cfg,
+        &crate::service::Pair::for_config(config_path),
+    );
+    desktop_login_check(
+        checks,
+        &crate::service::Pair::for_config(config_path),
+        crate::service::auto_login,
+        crate::service::user_name().as_deref(),
+    );
+    android_check(
+        checks,
+        cfg,
+        &crate::service::Pair::for_config(config_path),
+        &crate::hostcaps::android_probe(),
+    );
+}
+
+/// The hub and its workers, commit statuses, and hub reports.
+async fn hub_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
+    if cfg.hub.enabled || !cfg.workers.is_empty() {
+        let hub_cfg = cfg.clone();
+        let hub_path = config_path.to_path_buf();
+        // Workers are read over HTTP; keep that wait off the runtime worker.
+        blocking_checks(checks, "hub", move || {
+            let mut extra = Vec::new();
+            hub_check(&mut extra, &hub_cfg, &|w| {
+                crate::hub::http_status(&w.status_url, std::time::Duration::from_secs(6))
+            });
+            hub_worker_labels_check(&mut extra, &hub_cfg, &|repo| {
+                real_repo_labels(&hub_cfg, &hub_path, repo)
+            });
+            extra
+        })
+        .await;
+    }
+
+    // Commit statuses (#356): the hub's token must be allowed to write them.
+    if cfg.hub.enabled && !cfg.hub.review_labels.is_empty() {
+        let (c2, p2) = (cfg.clone(), config_path.to_path_buf());
+        blocking_checks(checks, "hub commit statuses", move || {
+            let mut extra = Vec::new();
+            hub_status_check(&mut extra, &c2, &|repo| {
+                crate::hub::statuses::probe_status_write(&c2, &p2, repo)
+            });
+            extra
+        })
+        .await;
+    }
+
+    push_hub_report_checks(checks, cfg);
+}
+
+fn system_prompt_check(checks: &mut Vec<Check>, cfg: &Config) {
+    if !cfg.system_prompt_file.exists() {
+        push(
+            checks,
+            "system_prompt",
+            Status::Fail,
+            format!("{} missing", cfg.system_prompt_file.display()),
+            Some("run atr init, or copy config/system-prompt.md".into()),
+        );
+    } else {
+        push(
+            checks,
+            "system_prompt",
+            Status::Ok,
+            cfg.system_prompt_file.display().to_string(),
+            None,
+        );
+    }
+}
+
+/// One provider's CLI: present, version readable, plus the checks its kind needs.
+async fn provider_cli_checks(
+    checks: &mut Vec<Check>,
+    p: &crate::config::Provider,
+    config_path: &Path,
+) {
+    let v = check_version(p).await;
+    if !v.ok_path {
+        push(
+            checks,
+            &format!("cli {}", p.name),
+            Status::Fail,
+            format!("{} missing", p.cli.display()),
+            Some("install the CLI or set [[provider]] cli".into()),
+        );
+    } else if v.keychain_locked {
+        let (st, detail, hint) = locked_version_verdict(
+            &p.cli.display().to_string(),
+            crate::providers::recorded_version(config_path, &p.name),
+        );
+        push(checks, &format!("cli {}", p.name), st, detail, hint);
+    } else if let Some(err) = v.error.as_deref() {
+        let hint = if looks_like_auth_fail(err) {
+            crate::presets::auth_login_hint(&p.kind).to_string()
+        } else {
+            format!("check that `{} --version` runs", p.cli.display())
+        };
+        push(
+            checks,
+            &format!("cli {}", p.name),
+            Status::Warn,
+            format!("{} version unreadable: {err}", p.cli.display()),
+            Some(hint),
+        );
+    } else {
+        push(
+            checks,
+            &format!("cli {}", p.name),
+            Status::Ok,
+            format!(
+                "{} {}",
+                p.cli.display(),
+                v.version_text.as_deref().unwrap_or("-")
+            ),
+            None,
+        );
+    }
+    if p.kind == "opencode" {
+        opencode_preset_probe(checks, p, config_path);
+    }
+    if p.kind == "grok" && v.ok_path {
+        grok_min_version_check(checks, p, &v);
+    }
+    if p.kind == "gemini" {
+        gemini_auth_check(checks, p, config_path);
+    }
+    if p.kind == "agy" {
+        agy_auth_check(checks, p, config_path);
+    }
+}
+
+/// The opt-in auth probe of every provider (`crate::auth_probe`).
+async fn auth_probe_checks(checks: &mut Vec<Check>, cfg: &Config) {
+    if !crate::auth_probe::enabled() {
+        return;
+    }
+    let provs = cfg.providers.clone();
+    let notes = tokio::task::spawn_blocking(move || crate::auth_probe::probe_providers(&provs))
+        .await
+        .unwrap_or_default();
+    for note in notes {
+        let st = match note.status {
+            crate::auth_probe::Status::Ok => Status::Ok,
+            crate::auth_probe::Status::Warn => Status::Warn,
+            crate::auth_probe::Status::Fail => Status::Fail,
+        };
+        push(
+            checks,
+            &format!("auth {}", note.provider),
+            st,
+            note.detail,
+            Some(
+                "checked from this process; cursor uses the login keychain of this session".into(),
+            ),
+        );
+    }
+}
+
+/// `expected_version` left in a `[[provider]]`: ignored, safe to delete.
+fn legacy_version_check(checks: &mut Vec<Check>, cfg: &Config) {
+    let legacy: Vec<&str> = cfg
+        .providers
+        .iter()
+        .filter(|p| p.legacy_expected_version)
+        .map(|p| p.name.as_str())
+        .collect();
+    if !legacy.is_empty() {
+        push(
+            checks,
+            "expected_version",
+            Status::Ok,
+            format!(
+                "ignored (CLI version pins were removed); safe to delete from [[provider]] {}",
+                legacy.join(", ")
+            ),
+            None,
+        );
+    }
+}
+
+/// `atr doctor --cache`: the cached prompt prefix stays byte-stable.
+fn cache_prefix_check(checks: &mut Vec<Check>, cfg: &Config) {
+    let (ok, text) = crate::app::doctor_cache(cfg);
+    if ok {
+        push(
+            checks,
+            "cache prefix",
+            Status::Ok,
+            format!(
+                "stable; prefix in: {}",
+                cfg.providers
+                    .iter()
+                    .map(|p| format!("{} {}", p.name, crate::app::prefix_place(p)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None,
+        );
+    } else {
+        push(
+            checks,
+            "cache prefix",
+            Status::Fail,
+            text.replace('\n', " "),
+            Some("keep the system prompt and tool preamble byte-stable".into()),
+        );
+    }
 }
 
 /// Warn when the running `atr` binary's directory is not on `PATH`.
