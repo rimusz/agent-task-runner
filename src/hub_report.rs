@@ -522,6 +522,11 @@ pub struct TaskEvent {
     /// True when the worker task is a shadow task (hub skips `[notify.tincan]` pings).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shadow: bool,
+    /// True when the worker already sent its own local `[notify.tincan]` ping
+    /// for this transition (e.g., wall-clock cap park sent `cap_reached`, or
+    /// compare win sent `compare`), so the hub skips a duplicate ping.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tincan_local: bool,
 }
 
 /// Longest failure text a `fail` report carries (#513). An event carries a
@@ -1050,6 +1055,45 @@ pub fn kind_for(status: &str, last_outcome: Option<&str>) -> Option<&'static str
     }
 }
 
+fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut [TaskEvent]) {
+    for e in events.iter_mut().filter(|e| e.kind == "finish") {
+        if let Ok(Some(t)) = shared.db.get_task(&e.task) {
+            e.verdict = finish_verdict(cfg, &t);
+            // A compare win promotes the parent to `worker` + `waiting` with
+            // no run of its own and already emitted a local `Event::Compare`.
+            if !t.compare_decision.is_empty()
+                && shared.db.last_run_outcome(&e.task).ok().flatten().is_none()
+            {
+                e.tincan_local = true;
+            }
+        }
+    }
+    // #513: what a failed task said, so the hub's watch can tell a flake
+    // from a code failure without the worker running watch.
+    for e in events
+        .iter_mut()
+        .filter(|e| e.kind == "fail" && e.status == "failed")
+    {
+        if let Ok(Some(t)) = shared.db.get_task(&e.task) {
+            let (text, outcome) = crate::telegram::watch::failure_text(shared, &t);
+            e.error = error_tail(&text);
+            e.outcome = clip(outcome.as_deref().unwrap_or(""));
+        }
+    }
+    // A wall-clock cap park sets `needs_attention` with `cap_exhausted`
+    // result text and already emitted a local `Event::CapReached` ping.
+    for e in events
+        .iter_mut()
+        .filter(|e| e.kind == "fail" && e.status == "needs_attention")
+    {
+        if let Ok(Some(t)) = shared.db.get_task(&e.task) {
+            if crate::notify::needs_attention_class(&t.result_text) == "cap_exhausted" {
+                e.tincan_local = true;
+            }
+        }
+    }
+}
+
 /// Compare the task table with the last look. `prev = None` is the first look
 /// after start: it only sets the baseline (the `boot` report makes the hub
 /// read `/status` anyway). A task that ran again between two looks and ended
@@ -1208,23 +1252,7 @@ impl Reporter {
         );
         self.prev = Some(next);
         let mut events = events;
-        for e in events.iter_mut().filter(|e| e.kind == "finish") {
-            if let Ok(Some(t)) = shared.db.get_task(&e.task) {
-                e.verdict = finish_verdict(cfg, &t);
-            }
-        }
-        // #513: what a failed task said, so the hub's watch can tell a flake
-        // from a code failure without the worker running watch.
-        for e in events
-            .iter_mut()
-            .filter(|e| e.kind == "fail" && e.status == "failed")
-        {
-            if let Ok(Some(t)) = shared.db.get_task(&e.task) {
-                let (text, outcome) = crate::telegram::watch::failure_text(shared, &t);
-                e.error = error_tail(&text);
-                e.outcome = clip(outcome.as_deref().unwrap_or(""));
-            }
-        }
+        annotate_report_events(shared, cfg, &mut events);
         self.queue.extend(events);
         if self.queue.len() > MAX_QUEUED_EVENTS {
             let drop = self.queue.len() - MAX_QUEUED_EVENTS;
@@ -1982,15 +2010,19 @@ fn bound(report: &mut Report) {
 
 /// Map a worker report event to the `[notify.tincan]` lifecycle event the hub
 /// should send, or `None` for `queue`, `start`, or unknown kinds.
-fn report_tincan_event(kind: &str, status: &str) -> Option<crate::notify::Event> {
+fn report_tincan_event(kind: &str, status: &str, outcome: &str) -> Option<crate::notify::Event> {
     use crate::notify::Event;
     match kind {
         "finish" => Some(Event::Finished),
-        "fail" => Some(match status.trim() {
-            "needs_attention" => Event::NeedsAttention,
-            "cancelled" => Event::Cancelled,
-            _ => Event::Failed,
-        }),
+        "fail" => Some(
+            if status.trim() == "cancelled" || outcome.trim() == "cancelled" {
+                Event::Cancelled
+            } else if status.trim() == "needs_attention" {
+                Event::NeedsAttention
+            } else {
+                Event::Failed
+            },
+        ),
         _ => None,
     }
 }
@@ -2022,10 +2054,10 @@ fn notify_report_tincan(
         {
             continue;
         }
-        if e.shadow {
+        if e.shadow || e.tincan_local {
             continue;
         }
-        let Some(event) = report_tincan_event(&e.kind, &e.status) else {
+        let Some(event) = report_tincan_event(&e.kind, &e.status, &e.outcome) else {
             continue;
         };
         if !crate::notify::tincan_allows(&cfg.notify.tincan, event) {

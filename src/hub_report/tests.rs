@@ -2860,3 +2860,217 @@ fn hub_receive_dedupes_retried_report_tincan_pings() {
         "retried fail must not ask twice:\n{got}"
     );
 }
+
+#[test]
+fn cancelled_run_worker_skips_and_hub_pings_cancelled_from_outcome() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-50", "example/app-repo", Some(50))
+        .unwrap();
+    worker.db.set_status("app-50", "running").unwrap();
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    rep.settle(&worker, 0, &Ok(Value::Null));
+
+    // Match scheduler/execute.rs: a cancelled run stores status `failed` with
+    // run outcome `cancelled` and emits `Event::Cancelled`.
+    let run_id = worker.db.start_run("app-50", "claude", "").unwrap();
+    worker
+        .db
+        .finish_run(run_id, "cancelled", Some(130))
+        .unwrap();
+    worker.db.set_status("app-50", "failed").unwrap();
+    let task = worker.db.get_task("app-50").unwrap().unwrap();
+    assert!(hub_handles_tincan(&w_cfg, Event::Cancelled, Some(&task)));
+    crate::notify::emit(
+        &w_cfg,
+        Event::Cancelled,
+        "cancelled app-50",
+        false,
+        Some(&task),
+    );
+
+    let report = rep
+        .step(&worker, &w_cfg, &tgt)
+        .expect("cancelled report due");
+    assert_eq!(report.events.len(), 1);
+    assert_eq!(report.events[0].kind, "fail");
+    assert_eq!(report.events[0].status, "failed");
+    assert_eq!(report.events[0].outcome, "cancelled");
+    assert!(!report.events[0].tincan_local);
+
+    assert_eq!(receive(&hub, report).code, 200);
+
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let got = wait_tincan_asks(&h_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert!(got.contains("atr cancelled app-50"), "{got}");
+    assert!(!got.contains("atr failed app-50"), "{got}");
+
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    assert!(
+        !w_log.exists(),
+        "worker must skip local tincan for cancelled reportable task: {}",
+        std::fs::read_to_string(&w_log).unwrap_or_default()
+    );
+}
+
+#[test]
+fn cap_park_and_compare_win_ping_locally_once_and_hub_skips_duplicate() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             events = [\"cap_reached\", \"compare\", \"finished\", \"needs_attention\"]\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-60", "example/app-repo", Some(60))
+        .unwrap();
+    worker.db.set_status("app-60", "running").unwrap();
+    worker
+        .db
+        .upsert_task("app-61", "example/app-repo", Some(61))
+        .unwrap();
+    worker.db.set_task_role("app-61", "compare").unwrap();
+    worker.db.set_status("app-61", "waiting").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    rep.settle(&worker, 0, &Ok(Value::Null));
+
+    // 1. Cap park: status becomes `needs_attention` with cap_exhausted result text
+    //    and worker emits `Event::CapReached`.
+    let cap_msg = "run wall-clock cap exceeded after 10m (retries 2/2); parked";
+    worker
+        .db
+        .set_task_result("app-60", cap_msg, "", None)
+        .unwrap();
+    worker.db.set_status("app-60", "needs_attention").unwrap();
+    let t60 = worker.db.get_task("app-60").unwrap().unwrap();
+    let c60 =
+        crate::telegram::alert::build_task_alert(&worker, &w_cfg, Event::CapReached, cap_msg, &t60);
+    emit_task_alert(&worker, &w_cfg, Event::CapReached, cap_msg, &c60, &t60);
+
+    // 2. Compare win: parent promoted to `worker` + `waiting` with compare_decision
+    //    (and no run of its own) and worker emits `Event::Compare`.
+    worker.db.set_task_role("app-61", "worker").unwrap();
+    worker
+        .db
+        .set_compare_decision("app-61", r#"{"winner":"app-61-a","reason":"cleaner"}"#)
+        .unwrap();
+    worker.db.set_status("app-61", "waiting").unwrap();
+    let t61 = worker.db.get_task("app-61").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Compare,
+        "compare app-61: app-61-a won",
+        false,
+        Some(&t61),
+    );
+
+    let report = rep
+        .step(&worker, &w_cfg, &tgt)
+        .expect("cap park + compare win report due");
+    assert_eq!(report.events.len(), 2, "{:?}", report.events);
+    assert!(
+        report.events.iter().all(|e| e.tincan_local),
+        "both transitions must set tincan_local: {:?}",
+        report.events
+    );
+    assert_eq!(receive(&hub, report).code, 200);
+
+    // Send one normal finish as a synchronization barrier on the hub tincan log.
+    let barrier = Report {
+        worker: "m1".into(),
+        events: vec![TaskEvent {
+            kind: "finish".into(),
+            task: "app-62".into(),
+            status: "waiting".into(),
+            repo: "example/app-repo".into(),
+            issue: Some(62),
+            at: "2026-12-20T12:10:00Z".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, barrier).code, 200);
+
+    // Worker sent exactly one ask for each local event.
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let w_got = wait_tincan_asks(&w_log, 2);
+    assert_eq!(count_lines(&w_got, "ask"), 2, "{w_got}");
+    assert!(w_got.contains("atr cap_reached app-60"), "{w_got}");
+    assert!(w_got.contains("atr compare app-61"), "{w_got}");
+
+    // Hub sent only the barrier event and skipped both local-pinged transitions.
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let h_got = wait_tincan_asks(&h_log, 1);
+    assert_eq!(count_lines(&h_got, "ask"), 1, "{h_got}");
+    assert!(h_got.contains("atr finished app-62"), "{h_got}");
+    assert!(!h_got.contains("app-60"), "{h_got}");
+    assert!(!h_got.contains("app-61"), "{h_got}");
+}
