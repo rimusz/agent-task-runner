@@ -235,7 +235,13 @@ pub fn run(opts: InitOpts) -> Result<String> {
             Ok(None) => {}
             Err(e) => out.push_str(&format!("issue template: {e:#}\n")),
         }
-        match maybe_add_cwd_repo(&opts.config_path, existing.as_ref(), &cwd_git, &repo_path) {
+        match maybe_add_cwd_repo(
+            &opts.config_path,
+            existing.as_ref(),
+            &cwd_git,
+            &repo_path,
+            &gh_label,
+        ) {
             Ok(Some(msg)) => out.push_str(&msg),
             Ok(None) => {}
             Err(e) => out.push_str(&format!("add current repo: {e:#}\n")),
@@ -483,6 +489,7 @@ fn maybe_add_cwd_repo(
     existing: Option<&crate::config::Config>,
     cwd_git: &Option<(PathBuf, Option<String>)>,
     written_repo_path: &str,
+    gh_label: &str,
 ) -> Result<Option<String>> {
     let Some((root, Some(github))) = cwd_git else {
         return Ok(None);
@@ -506,18 +513,23 @@ fn maybe_add_cwd_repo(
     )? {
         return Ok(None);
     }
-    add_cwd_as_repo(config_path, root, github)
+    add_cwd_as_repo(config_path, root, github, gh_label)
 }
 
 /// Watch `root` as its own `[[repo]]`. A shorthand workspace (no `[[repo]]`
 /// yet) is migrated first, so yes keeps that workspace and adds the cwd.
-fn add_cwd_as_repo(config_path: &Path, root: &Path, github: &str) -> Result<Option<String>> {
+fn add_cwd_as_repo(
+    config_path: &Path,
+    root: &Path,
+    github: &str,
+    gh_label: &str,
+) -> Result<Option<String>> {
     let msg = crate::repos::add(
         config_path,
         github,
         crate::repos::AddOpts {
             path: root,
-            label: None,
+            label: Some(gh_label).filter(|l| !l.is_empty()),
             name: None,
             clone_if_missing: false,
         },
@@ -541,6 +553,23 @@ fn github_slug_for_workspace(
 }
 
 fn git_origin_slug(path: &Path) -> Option<String> {
+    // git walks up to a parent checkout; only the workspace's own root counts.
+    let top = std::process::Command::new("git")
+        .args([
+            "-C",
+            &path.display().to_string(),
+            "rev-parse",
+            "--show-toplevel",
+        ])
+        .output()
+        .ok()?;
+    if !top.status.success() {
+        return None;
+    }
+    let top = PathBuf::from(std::str::from_utf8(&top.stdout).ok()?.trim());
+    if !crate::config::paths_eq(&top, path) {
+        return None;
+    }
     let out = std::process::Command::new("git")
         .args([
             "-C",
@@ -698,7 +727,7 @@ fn choose_picks(d: &Discovery) -> Result<Vec<ProviderPick>> {
                 None => break ans,
                 Some(bad) => {
                     eprintln!(
-                        "unknown provider {}; choose from {}",
+                        "cannot use: {}; choose each enabled provider once from {}",
                         bad.join(", "),
                         detect::default_order_csv(&picks)
                     );
@@ -715,13 +744,21 @@ fn choose_picks(d: &Discovery) -> Result<Vec<ProviderPick>> {
 /// A disabled pick is not accepted: the prompt says to choose from the
 /// enabled list. Empty means the default order. An empty `Some` is not used.
 pub(crate) fn unknown_order_names(order: &str, picks: &[ProviderPick]) -> Option<Vec<String>> {
-    let bad: Vec<String> = order
-        .split(',')
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .filter(|n| !picks.iter().any(|p| p.enabled && p.name == *n))
-        .map(str::to_string)
-        .collect();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
+    for n in order.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let enabled = picks.iter().any(|p| p.enabled && p.name == n);
+        if !enabled {
+            bad.push(match picks.iter().any(|p| p.name == n) {
+                true => format!("{n} (disabled)"),
+                false => format!("{n} (unknown)"),
+            });
+        } else if seen.contains(&n) {
+            bad.push(format!("{n} (listed twice)"));
+        } else {
+            seen.push(n);
+        }
+    }
     if bad.is_empty() {
         None
     } else {
@@ -1170,7 +1207,7 @@ mod tests {
 
         let cfg_yes = tmp.path().join("yes.toml");
         std::fs::write(&cfg_yes, &toml).unwrap();
-        add_cwd_as_repo(&cfg_yes, &cwd, "example/app-repo")
+        add_cwd_as_repo(&cfg_yes, &cwd, "example/app-repo", "for:atr")
             .unwrap()
             .expect("yes adds the cwd");
         let loaded = crate::config::load_config(&cfg_yes).unwrap();
@@ -1184,6 +1221,57 @@ mod tests {
                 .iter()
                 .any(|r| r.path == cwd && r.github == "example/app-repo"),
             "cwd stored: {repos:?}"
+        );
+    }
+
+    #[test]
+    fn origin_slug_needs_the_workspace_to_be_its_own_git_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("sub");
+        std::fs::create_dir_all(&inner).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&outer, &["init"]);
+        git(
+            &outer,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/app-repo.git",
+            ],
+        );
+        // A directory inside the checkout is not that repo's root.
+        assert!(git_origin_slug(&inner).is_none());
+        assert_eq!(git_origin_slug(&outer).as_deref(), Some("example/app-repo"));
+        // Its own root keeps its own origin, not the cwd slug.
+        git(&inner, &["init"]);
+        git(
+            &inner,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/other-repo.git",
+            ],
+        );
+        assert_eq!(
+            git_origin_slug(&inner).as_deref(),
+            Some("example/other-repo")
+        );
+        let cwd_git = Some((outer.clone(), Some("example/app-repo".into())));
+        assert_eq!(
+            github_slug_for_workspace(&inner.display().to_string(), &cwd_git).as_deref(),
+            Some("example/other-repo")
         );
     }
 
@@ -1202,13 +1290,18 @@ mod tests {
         assert!(unknown_order_names("", &picks).is_none());
         assert_eq!(
             unknown_order_names("claude, nope", &picks).as_deref(),
-            Some(&["nope".to_string()][..])
+            Some(&["nope (unknown)".to_string()][..])
         );
+        let on = picks.clone();
         let mut off = picks;
         off[0].enabled = false;
         assert_eq!(
             unknown_order_names("claude", &off).as_deref(),
-            Some(&["claude".to_string()][..])
+            Some(&["claude (disabled)".to_string()][..])
+        );
+        assert_eq!(
+            unknown_order_names("claude, claude", &on).as_deref(),
+            Some(&["claude (listed twice)".to_string()][..])
         );
     }
 
