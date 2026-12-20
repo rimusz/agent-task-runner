@@ -253,7 +253,6 @@ pub fn snapshot_period(
         .map(str::to_string);
     let caps = crate::compute::caps_from_status(&cfg.host, &host);
     let last_start = *crate::util::lock_or_recover(&shared.last_host_start);
-
     let latest_run_by_task = shared.db.latest_runs_by_task().unwrap_or_default();
 
     let mut running = Vec::new();
@@ -433,6 +432,7 @@ pub fn snapshot_period(
             .cloned()
             .unwrap_or_default()
     };
+    let plan_rows = crate::plan_usage::stored_rows(&shared.db);
     let providers: Vec<Value> = cfg
         .providers
         .iter()
@@ -453,7 +453,7 @@ pub fn snapshot_period(
             let usage_line = if spark {
                 "-".to_string()
             } else {
-                dashboard_usage_line(&p.name, &view, tz, now)
+                dashboard_usage_line_from(&p.name, &view, tz, now, &plan_rows)
             };
             let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
             json!({
@@ -599,7 +599,7 @@ pub fn snapshot_period(
         ),
         "finished": finished,
         "providers": providers,
-        "plan_usage": crate::plan_usage::cached_rows(),
+        "plan_usage": plan_rows,
         "today": today,
         "savings": savings,
         "logs": tail_logs(&cfg, &secrets),
@@ -879,7 +879,19 @@ pub(crate) fn dashboard_usage_line(
     tz: &crate::tz::DisplayTz,
     now: Timestamp,
 ) -> String {
-    let rows = crate::plan_usage::cached_rows();
+    dashboard_usage_line_from(provider, view, tz, now, &crate::plan_usage::cached_rows())
+}
+
+/// Same line as [`dashboard_usage_line`], from `rows` instead of the
+/// process-wide cache. The dashboard snapshot passes the rows stored for
+/// its state db.
+pub(crate) fn dashboard_usage_line_from(
+    provider: &str,
+    view: &crate::reported::ProviderUsageView,
+    tz: &crate::tz::DisplayTz,
+    now: Timestamp,
+    rows: &[crate::plan_usage::PlanRow],
+) -> String {
     let mine: Vec<_> = rows.iter().filter(|r| r.provider == provider).collect();
     if mine.iter().any(|r| {
         r.reason.as_deref() == Some(crate::plan_usage::CODEX_API_KEY_REASON)
@@ -1521,6 +1533,14 @@ kind = "claude"
 
     #[test]
     fn snapshot_redacts_secrets_and_lists_tasks() {
+        // The process-wide plan cache may hold another test's meters, or meters
+        // read for a different state db. This snapshot must ignore them.
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        crate::plan_usage::cache_clear();
+        crate::plan_usage::cache_put(vec![
+            ok_row("claude", "five_hour", 1.0, "2026-11-26T13:40:00Z"),
+            ok_row("claude", "seven_day", 4.0, "2026-11-28T00:00:00Z"),
+        ]);
         std::env::set_var("ATR_TEST_DASH_TOKEN", "tok-secret");
         let (shared, _dir) = harness();
         shared
@@ -1581,6 +1601,46 @@ kind = "claude"
         assert!(v["savings"]["first_run"].is_object(), "{v}");
         assert!(v["savings"]["resume"].is_object(), "{v}");
         assert!(v["savings"]["short"].is_object(), "{v}");
+        assert!(
+            v["plan_usage"].as_array().is_some_and(|a| a.is_empty()),
+            "{v}"
+        );
+        crate::plan_usage::cache_clear();
+    }
+
+    /// Meters shown on the machine page come from the state db this snapshot
+    /// was built for, not from the process-wide cache.
+    #[test]
+    fn snapshot_usage_reads_plan_rows_stored_for_its_state_db() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        crate::plan_usage::cache_clear();
+        let (shared, _dir) = harness();
+        crate::plan_usage::store_rows_for_test(
+            &shared.db,
+            vec![
+                ok_row("claude", "five_hour", 1.0, "2026-11-26T13:40:00Z"),
+                ok_row("claude", "seven_day", 4.0, "2026-11-28T00:00:00Z"),
+            ],
+        );
+        // A later write to the process-wide cache must not replace this db's row.
+        crate::plan_usage::cache_clear();
+        crate::plan_usage::cache_put(vec![ok_row(
+            "claude",
+            "weekly",
+            90.0,
+            "2026-12-01T00:00:00Z",
+        )]);
+        let v = snapshot(&shared);
+        assert_eq!(
+            v["providers"][0]["usage"].as_str().unwrap(),
+            "5h 1% · 7d 4% · resets Nov 28"
+        );
+        assert_eq!(v["plan_usage"].as_array().unwrap().len(), 2);
+        let (other, _other_dir) = harness();
+        let w = snapshot(&other);
+        assert_eq!(w["providers"][0]["usage"].as_str().unwrap(), "-");
+        assert!(w["plan_usage"].as_array().unwrap().is_empty());
+        crate::plan_usage::cache_clear();
     }
 
     /// #403: "24 hours" is the rows recorded since now - 24 h, not the two
