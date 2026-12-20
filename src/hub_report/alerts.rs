@@ -12,7 +12,9 @@
 //! whole mesh. A hub that never says `chat_alerts` (one older than this, or
 //! one without a bot) gets nothing to send, and a card the hub has not taken
 //! after [`FALLBACK_SECS`] is sent from the worker after all. `[notify.tincan]`
-//! pings stay with the worker. The reply to the chat that started a task
+//! pings for hub-reported `finish`/`fail` events are sent from the hub, while
+//! other events and non-reportable tasks stay with the worker. The reply to the
+//! chat that started a task
 //! (#447 part 2) goes the same way when the hub says `chat_replies` for that
 //! front end; one the worker must send itself keeps its row until it went
 //! out (a worker without a bot token waits for the hub), for a day at most.
@@ -337,7 +339,8 @@ fn reply_suffix(to: &str, text: &str) -> String {
 /// A task's alert card the usual way, or left to the hub's chat bot when it
 /// sends this worker's cards (#447): the Telegram card and the Slack alert
 /// here or through the hub. Workers with `[hub_report] hub_url` leave
-/// `[notify.tincan]` pings to the hub.
+/// hub-reported `finish`/`fail` `[notify.tincan]` pings to the hub and keep
+/// sending other events and non-reportable tasks locally.
 pub fn emit_task_alert(
     shared: &Shared,
     cfg: &Config,
@@ -347,7 +350,7 @@ pub fn emit_task_alert(
     task: &crate::db::Task,
 ) {
     if leave_alert_to_hub(shared, cfg, event, card, task) {
-        if cfg.hub_report.hub_url.trim().is_empty() {
+        if !hub_handles_tincan(cfg, event, Some(task)) {
             crate::tincan::notify(cfg, event, body, task.shadow, Some(task));
         }
     } else {

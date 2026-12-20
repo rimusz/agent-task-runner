@@ -2662,3 +2662,201 @@ fn hub_receive_sends_nothing_when_tincan_disabled_and_respects_filter() {
         std::fs::read_to_string(&off_log).unwrap_or_default()
     );
 }
+
+#[test]
+fn worker_with_hub_url_still_sends_non_hub_events_and_child_tasks() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let bin = wd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &bin);
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            bin.display()
+        ),
+    );
+    let cfg = worker.config.read().unwrap().clone();
+
+    // Reportable worker task.
+    worker
+        .db
+        .upsert_task("app-1", "example/app-repo", Some(7))
+        .unwrap();
+    worker.db.set_status("app-1", "needs_attention").unwrap();
+    let task = worker.db.get_task("app-1").unwrap().unwrap();
+
+    // Child task (non-reportable because parent_key is set).
+    worker
+        .db
+        .upsert_task("app-1-child", "example/app-repo", Some(7))
+        .unwrap();
+    worker.db.set_parent_key("app-1-child", "app-1").unwrap();
+    worker.db.set_status("app-1-child", "waiting").unwrap();
+    let child = worker.db.get_task("app-1-child").unwrap().unwrap();
+
+    // Non-reportable plan / assistant / TUI tasks also stay local.
+    let mut plan = task.clone();
+    plan.role = "plan".into();
+    assert!(!hub_handles_tincan(&cfg, Event::Finished, Some(&plan)));
+    let mut assistant = task.clone();
+    assistant.key = "tg123".into();
+    assert!(!hub_handles_tincan(&cfg, Event::Finished, Some(&assistant)));
+    let mut tui = task.clone();
+    tui.key = "cli-1".into();
+    assert!(!hub_handles_tincan(&cfg, Event::Finished, Some(&tui)));
+    // Reportable task finish/fail/needs_attention/cancelled are hub-handled.
+    assert!(hub_handles_tincan(&cfg, Event::Finished, Some(&task)));
+    assert!(hub_handles_tincan(&cfg, Event::Failed, Some(&task)));
+    assert!(hub_handles_tincan(&cfg, Event::NeedsAttention, Some(&task)));
+    assert!(hub_handles_tincan(&cfg, Event::Cancelled, Some(&task)));
+
+    // 1. Stall on reportable task.
+    let stall_card =
+        crate::telegram::alert::build_task_alert(&worker, &cfg, Event::Stalled, "stalled", &task);
+    emit_task_alert(&worker, &cfg, Event::Stalled, "stalled", &stall_card, &task);
+
+    // 2. Cap park on reportable task (status = needs_attention, event = CapReached).
+    let cap_body = "run wall-clock cap exceeded after 10m (retries 2/2); parked";
+    let cap_card =
+        crate::telegram::alert::build_task_alert(&worker, &cfg, Event::CapReached, cap_body, &task);
+    emit_task_alert(&worker, &cfg, Event::CapReached, cap_body, &cap_card, &task);
+
+    // 3. Held on reportable task.
+    crate::notify::emit(&cfg, Event::Held, "held app-1", false, Some(&task));
+
+    // 4. Waiting for input on reportable task.
+    crate::notify::emit(
+        &cfg,
+        Event::WaitingForInput,
+        "waiting for input app-1",
+        false,
+        Some(&task),
+    );
+
+    // 5 & 6. Upgrade done and upgrade failed (no task).
+    crate::notify::emit(&cfg, Event::UpgradeDone, "upgraded to v0.2.0", false, None);
+    crate::notify::emit(&cfg, Event::UpgradeFailed, "upgrade failed", false, None);
+
+    // 7 & 8. Child task finish and fail.
+    let child_card = crate::telegram::alert::build_task_alert(
+        &worker,
+        &cfg,
+        Event::Finished,
+        "child done",
+        &child,
+    );
+    emit_task_alert(
+        &worker,
+        &cfg,
+        Event::Finished,
+        "child done",
+        &child_card,
+        &child,
+    );
+    crate::notify::emit(&cfg, Event::Failed, "child failed", false, Some(&child));
+
+    // Reportable task finish must still be skipped on the worker.
+    crate::notify::emit(&cfg, Event::Finished, "finished app-1", false, Some(&task));
+
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    let got = wait_tincan_asks(&log, 8);
+    assert_eq!(count_lines(&got, "ask"), 8, "{got}");
+    assert!(got.contains("atr stalled app-1"), "{got}");
+    assert!(got.contains("atr cap_reached app-1"), "{got}");
+    assert!(got.contains(cap_body), "{got}");
+    assert!(got.contains("atr held app-1"), "{got}");
+    assert!(got.contains("atr waiting_for_input app-1"), "{got}");
+    assert!(got.contains("atr upgrade_done -"), "{got}");
+    assert!(got.contains("atr upgrade_failed -"), "{got}");
+    assert!(got.contains("atr finished app-1-child"), "{got}");
+    assert!(got.contains("atr failed app-1-child"), "{got}");
+    assert!(!got.contains("atr finished app-1\n"), "{got}");
+}
+
+#[test]
+fn hub_receive_dedupes_retried_report_tincan_pings() {
+    let d = tempfile::tempdir().unwrap();
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&hd).unwrap();
+    let bin = hd.join("tincan");
+    crate::test_exec::copy_exec(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    );
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            bin.display()
+        ),
+    );
+
+    let batch = Report {
+        worker: "m1".into(),
+        events: vec![
+            TaskEvent {
+                kind: "finish".into(),
+                task: "app-40".into(),
+                status: "waiting".into(),
+                repo: "example/app-repo".into(),
+                issue: Some(40),
+                at: "2026-12-20T12:00:00Z".into(),
+                ..TaskEvent::default()
+            },
+            TaskEvent {
+                kind: "fail".into(),
+                task: "app-41".into(),
+                status: "failed".into(),
+                repo: "example/app-repo".into(),
+                issue: Some(41),
+                at: "2026-12-20T12:00:01Z".into(),
+                ..TaskEvent::default()
+            },
+        ],
+        ..Report::default()
+    };
+
+    // First receive sends both pings.
+    assert_eq!(receive(&hub, batch.clone()).code, 200);
+    // Retried receive of the exact same events sends nothing.
+    assert_eq!(receive(&hub, batch).code, 200);
+
+    // A later run of app-40 with a new timestamp sends one new ping (3 total).
+    let newer = Report {
+        worker: "m1".into(),
+        events: vec![TaskEvent {
+            kind: "finish".into(),
+            task: "app-40".into(),
+            status: "waiting".into(),
+            repo: "example/app-repo".into(),
+            issue: Some(40),
+            at: "2026-12-20T12:05:00Z".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, newer).code, 200);
+
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    let got = wait_tincan_asks(&log, 3);
+    assert_eq!(count_lines(&got, "ask"), 3, "{got}");
+    assert_eq!(count_lines(&got, "ops-bot"), 3, "{got}");
+    assert_eq!(
+        got.matches("atr finished app-40").count(),
+        2,
+        "first + newer run only:\n{got}"
+    );
+    assert_eq!(
+        got.matches("atr failed app-41").count(),
+        1,
+        "retried fail must not ask twice:\n{got}"
+    );
+}

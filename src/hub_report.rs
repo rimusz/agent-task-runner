@@ -553,6 +553,10 @@ pub fn finish_verdict(cfg: &Config, task: &crate::db::Task) -> String {
 /// each still fit in [`MAX_BODY`].
 const MAX_NOTE_BYTES: usize = 300;
 
+/// `meta` prefix of a hub-sent `[notify.tincan]` ping for a worker report
+/// event, so a retried report does not ping twice.
+const TINCAN_PING_SENT: &str = "hub_tincan_ping:";
+
 /// `meta` prefix of a needs_attention this worker left to its hub and the
 /// hub has not stored yet (#424). Kept in the state db, so a restart or a
 /// long outage does not lose it.
@@ -900,6 +904,12 @@ pub fn flush_sent_back(cfg: &Config, db: &crate::db::Db) {
                 .or_log("db.meta_delete");
         }
     }
+    for (id, at) in db.meta_with_prefix(TINCAN_PING_SENT).unwrap_or_default() {
+        if age(&at).is_none_or(|a| a > KEEP_SECS) {
+            db.meta_delete(&format!("{TINCAN_PING_SENT}{id}"))
+                .or_log("db.meta_delete");
+        }
+    }
     for (id, raw) in db.meta_with_prefix(OUTBOX).unwrap_or_default() {
         let key = format!("{OUTBOX}{id}");
         let Ok(mut out) = serde_json::from_str::<Outgoing>(&raw) else {
@@ -950,13 +960,68 @@ pub struct Seen {
 
 pub type Snapshot = HashMap<String, Seen>;
 
+fn is_reportable_fields(key: &str, role: &str, parent: &str) -> bool {
+    (role.is_empty() || role == "worker")
+        && parent.is_empty()
+        && !crate::telegram::is_assistant_key(key)
+        && !crate::tui::is_tui_key(key)
+}
+
 /// Top-level work tasks only: no plan/reflect/review helpers, no compare
 /// arms, no chat sessions (they flip between running and waiting per message).
 pub fn reportable(row: &TaskReportRow) -> bool {
-    (row.role.is_empty() || row.role == "worker")
-        && row.parent.is_empty()
-        && !crate::telegram::is_assistant_key(&row.key)
-        && !crate::tui::is_tui_key(&row.key)
+    is_reportable_fields(&row.key, &row.role, &row.parent)
+}
+
+/// Same predicate as [`reportable`] for a full [`crate::db::Task`] row.
+pub fn task_reportable(task: &crate::db::Task) -> bool {
+    is_reportable_fields(
+        &task.key,
+        &task.role,
+        task.parent_key.as_deref().unwrap_or(""),
+    )
+}
+
+/// Whether the hub will send the same `[notify.tincan]` lifecycle ping for
+/// `(event, task)` when this worker reports to `[hub_report] hub_url`.
+///
+/// Only `finished`, `failed`, `needs_attention`, and `cancelled` on tasks that
+/// pass [`task_reportable`] are carried as `finish`/`fail` report events and
+/// pinged by the hub. Other events (`stalled`, `cap_reached`, `review`, `held`,
+/// `waiting_for_input`, `upgrade_done`, `upgrade_failed`, …) and
+/// non-reportable tasks (plan/reflect/review/compare/arm, child, assistant,
+/// TUI) keep their local worker ping.
+pub fn hub_handles_tincan(
+    cfg: &Config,
+    event: crate::notify::Event,
+    task: Option<&crate::db::Task>,
+) -> bool {
+    if cfg.hub_report.hub_url.trim().is_empty() {
+        return false;
+    }
+    // A process that is both hub and a `local = true` worker skips hub-side
+    // report pings for itself, so it keeps sending locally.
+    if cfg.hub.enabled
+        && cfg
+            .workers
+            .iter()
+            .any(|w| w.local && w.name == cfg.hub_report.worker)
+    {
+        return false;
+    }
+    let Some(task) = task else {
+        return false;
+    };
+    if !task_reportable(task) {
+        return false;
+    }
+    matches!(
+        event,
+        crate::notify::Event::Finished
+            | crate::notify::Event::Failed
+            | crate::notify::Event::NeedsAttention
+            | crate::notify::Event::Cancelled
+    )
 }
 
 fn terminal(status: &str) -> bool {
@@ -1932,9 +1997,12 @@ fn report_tincan_event(kind: &str, status: &str) -> Option<crate::notify::Event>
 
 /// Send one `[notify.tincan]` ping from the hub for each `finish` or `fail`
 /// event in an accepted worker report, using the hub's own `[notify.tincan]`
-/// config and only the fields the report already carries.
+/// config and only the fields the report already carries. Persists a dedupe
+/// marker in `meta` before calling `tincan::notify_ctx` so a retried report
+/// does not ask twice.
 fn notify_report_tincan(
     cfg: &Config,
+    db: &crate::db::Db,
     worker: &crate::hub_config::WorkerEntry,
     events: &[&TaskEvent],
 ) {
@@ -1954,14 +2022,45 @@ fn notify_report_tincan(
         {
             continue;
         }
+        if e.shadow {
+            continue;
+        }
         let Some(event) = report_tincan_event(&e.kind, &e.status) else {
             continue;
         };
+        if !crate::notify::tincan_allows(&cfg.notify.tincan, event) {
+            continue;
+        }
+        let task_key = clean(&e.task);
+        let status = clean(&e.status);
+        let dedupe_key = format!(
+            "{TINCAN_PING_SENT}{}|{}|{}|{}|{}",
+            worker.name,
+            task_key,
+            e.kind,
+            status,
+            clean(&e.at),
+        );
+        let is_new = db
+            .meta_tx(|tx| {
+                if crate::db::Db::tx_meta_get(tx, &dedupe_key)?.is_some() {
+                    return Ok(false);
+                }
+                crate::db::Db::tx_meta_set(tx, &dedupe_key, &crate::db::now_rfc3339())?;
+                Ok(true)
+            })
+            .unwrap_or_else(|err| {
+                tracing::warn!(key = %dedupe_key, "hub: tincan dedupe write failed: {err:#}");
+                false
+            });
+        if !is_new {
+            continue;
+        }
         let repo = clean(&e.repo);
         let task = crate::tincan::TincanTask {
-            key: clean(&e.task),
+            key: task_key,
             worker: worker.name.clone(),
-            status: clean(&e.status),
+            status,
             repo: (!repo.is_empty()).then_some(repo),
             issue: e.issue,
             ..crate::tincan::TincanTask::default()
@@ -2130,7 +2229,7 @@ pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply 
     // The hub loop hands stored cards to the bot on its next pass; the push
     // makes that pass now. Not here: a send must not hold up the answer.
     if trusted {
-        notify_report_tincan(&cfg, worker, &events);
+        notify_report_tincan(&cfg, &shared.db, worker, &events);
     }
     let poll = !events.is_empty() || report.boot || !alerts_stored.is_empty() || pa_alerts > 0;
     // A chat reply (an assistant answer) goes out at once, on its own
