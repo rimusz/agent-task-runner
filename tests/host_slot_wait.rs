@@ -4,6 +4,8 @@
 //! lane that is in the way.
 
 mod serve_child;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use serve_child::Said;
 use std::path::Path;
@@ -41,7 +43,7 @@ fn free_port() -> u16 {
 fn write_cli(dir: &Path) {
     let cli = dir.join("bin/claude");
     std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
-    std::fs::write(
+    test_exec::write_exec(
         &cli,
         format!(
             r#"#!/bin/sh
@@ -61,13 +63,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"done","se
 "#,
             d = dir.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 }
 
 fn write_config(dir: &Path, port: u16) {

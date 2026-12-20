@@ -170,13 +170,16 @@ impl WsClient {
         let mut stream = if parsed.tls {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .context("tls protocol versions")?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            // rustls 0.23.48 deprecated the ring provider (no post-quantum key
+            // exchange); atr builds rustls on ring only, so keep it until a move
+            // to another provider is made on purpose.
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .context("tls protocol versions")?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
             let server_name = ServerName::try_from(parsed.host.clone())
                 .map_err(|_| anyhow!("invalid TLS server name {}", parsed.host))?;
             let conn = rustls::ClientConnection::new(Arc::new(config), server_name)

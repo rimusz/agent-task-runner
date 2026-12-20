@@ -1,4 +1,6 @@
 mod common;
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use atr::SubmitOutcome;
 use common::{Harness, PATIENT_MS};
@@ -1503,12 +1505,7 @@ async fn verify_fails_then_passes_on_same_session() {
     let script =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-verify.sh");
     let dest = h.dir.path().join("bin").join("verify.sh");
-    std::fs::copy(&script, &dest).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(&script, &dest);
     let count = h.fake_dir.join("verify.count");
     {
         let mut cfg = h.shared.config.write().unwrap();

@@ -35,6 +35,8 @@ broken. Each non-ok line prints a `fix:` hint.
 | `github token api [owner]` (one per token) | token expires within 14 days, or api.github.com unreachable | 401 (revoked/expired), or no access to a watched repo, or no token | Make a new PAT, set `ATR_GH_TOKEN` in `~/.config/atr/shadow.env`, `atr service restart` |
 | `ssh github` | no SSH key (fine for HTTPS remotes) | — | Only needed for SSH remotes |
 | `hub report` (a worker with `[hub_report]`) | the last report to the hub failed, or none got through in three heartbeat intervals | — | Check `[hub_report] hub_url` and `worker`, that the hub is up with `[hub] enabled`, and that it lists this host as a `[[worker]]`. The hub still follows this worker by polling `/status`. See [hub-and-workers.md](hub-and-workers.md#troubleshooting) |
+| `hub report transport` (a worker with `[hub_report]`) | `hub_url` is plain `http://` to another host (#555) | — | The worker ignores the hub's cancels, drain and upgrade slot from it. Use an `https://` hub_url (Tailscale Serve), or set `[hub_report] trust_plain_http = true` on a network that already encrypts between hosts. See [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker) |
+| `hub worker <name> transport` (a hub) | that worker's `status_url` is plain `http://` to another host (#555) | — | Serve its `/status` over `https://` and use that URL; the hub still reads it meanwhile |
 | `hub version` (a worker with `[hub_report]`) / `hub version <worker>` (a hub) | this atr and its hub run different releases (`behind` / `ahead of the hub`); quiet until the hub has answered with its version | — | `behind`: `atr upgrade <hub version>` on the worker host when it is idle. `ahead`: upgrade the hub. See [hub-and-workers.md](hub-and-workers.md#upgrade-order) |
 | `follow hub` (a worker with `[upgrade] follow_hub`) | the last follow-the-hub upgrade failed and was rolled back (6 hour back-off), or the hub's release is held by its notes (`LOCKSTEP`, `WORKERS-FIRST`) | — | Read the failing line and `follow-hub-upgrade.log` beside the state db; `atr upgrade <version>` by hand when idle. See [hub-and-workers.md](hub-and-workers.md#follow-the-hubs-version) |
 | `hub heartbeat <worker>` (a hub) | a worker that reported before has missed three heartbeat intervals | — | Is that worker's `atr serve` up, and can it reach the hub's URL? `atr status` on the worker prints `hub report: …` |
@@ -616,7 +618,7 @@ owner's env var, ok/warn/fail and days left without printing values.
   accept `--agent`).
 - Typed `/add` or an assistant-proposed `/add` but nothing queued: every
   queue path waits for **Confirm** from an allowed private chat and user.
-  Cancel or a stale button (2 minutes or after a restart) is a no-op.
+  Cancel or a stale button (10 minutes or after a restart) is a no-op.
   Plain Q&A and `@provider` questions do not need Confirm.
 - `/add host` folder missing: atr creates `telegram.host_dir` (default
   `~/atr-ops`; `mini_dir` still works as an alias). It is a plain

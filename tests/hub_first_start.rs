@@ -9,6 +9,8 @@
 //! `atr serve --import-history` starts one, is the control: the same leftover
 //! tasks do open cycles and wake there.
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use atr::Shared;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,12 +25,7 @@ fn install(root: &Path, fixture: &str, name: &str) -> PathBuf {
         .join("tests/fixtures")
         .join(fixture);
     let dest = root.join(name);
-    std::fs::copy(src, &dest).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_exec::copy_exec(src, &dest);
     dest
 }
 

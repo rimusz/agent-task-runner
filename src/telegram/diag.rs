@@ -477,7 +477,6 @@ mod tests {
 #[cfg(test)]
 mod secret_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn diag_output_never_shows_env_secrets() {
@@ -485,12 +484,7 @@ mod secret_tests {
         // prints must not reach the chat or the assistant.
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("fake-atr");
-        std::fs::write(
-            &bin,
-            "#!/bin/sh\necho \"telegram=$ATR_TELEGRAM_TOKEN gh=$GH_TOKEN slack=$ATR_SLACK_BOT_TOKEN\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::write_exec(&bin, "#!/bin/sh\necho \"telegram=$ATR_TELEGRAM_TOKEN gh=$GH_TOKEN slack=$ATR_SLACK_BOT_TOKEN\"\n");
         // Made-up values, built at run time so no source line looks like a
         // real token to secret scanners.
         let tg = format!("{}:{}{}", "1".repeat(9), "AA", "x".repeat(33));

@@ -116,7 +116,7 @@ pub fn submit_to_worker(
     let body = serde_json::to_vec(req).context("encode worker task request")?;
     // No redirects: the command key goes to the worker's own URL only, as on
     // the hub's other keyed POSTs (#535).
-    let resp = crate::hub_chat::worker_agent(false)
+    let resp = crate::hub_chat::worker_agent()
         .post(&url)
         .timeout(TIMEOUT)
         .set("Authorization", &format!("Bearer {key}"))
@@ -420,7 +420,9 @@ github = "example/app-repo"
         let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let worker_url = format!("http://{}", redirector.local_addr().unwrap());
         let red_srv = tokio::spawn(async move {
-            let app = axum::Router::new().fallback(move || {
+            // Read the POST body before redirecting, so the server never
+            // closes with bytes unread (a reset on macOS, not the 307).
+            let app = axum::Router::new().fallback(move |_body: axum::body::Bytes| {
                 let to = to.clone();
                 async move { axum::response::Redirect::temporary(&to) }
             });

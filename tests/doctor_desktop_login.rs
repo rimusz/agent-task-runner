@@ -10,6 +10,8 @@
 //! Linux.
 #![cfg(target_os = "macos")]
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -53,13 +55,11 @@ impl Mac {
     }
 
     fn script(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.bin.join(name);
         // Written beside and renamed, so the file that is run was never
         // open for writing in this process.
         let tmp = self.bin.join(format!("{name}.new"));
-        std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        test_exec::write_exec(&tmp, format!("#!/bin/sh\n{body}\n"));
         std::fs::rename(&tmp, &path).unwrap();
         path
     }
@@ -133,7 +133,11 @@ impl Mac {
         self.defaults(answer);
         let (_, out) = self.atr(&["doctor"]);
         let lines: Vec<&str> = out.lines().collect();
-        let at = lines.iter().position(|l| l.contains("desktop login"));
+        // The summary repeats the name. The report line is unindented, and
+        // its next line is the `fix:` hint.
+        let at = lines
+            .iter()
+            .position(|l| !l.starts_with(' ') && l.contains("desktop login"));
         let line = at.map(|i| {
             let (status, rest) = lines[i].split_once("desktop login").unwrap();
             (status.trim().to_string(), rest.trim().to_string())
@@ -143,7 +147,7 @@ impl Mac {
             .and_then(|l| l.trim_start().strip_prefix("fix: "))
             .map(str::to_string);
         assert!(
-            out.lines().filter(|l| l.contains("desktop login")).count() <= 1,
+            out.lines().filter(|l| l.contains("desktop login")).count() <= 2,
             "{out}"
         );
         (line, fix, out)

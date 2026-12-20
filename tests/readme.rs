@@ -979,3 +979,174 @@ fn all_docs_and_skills_atr_commands_exist_in_help() {
         unknown.join("\n")
     );
 }
+
+/// The CONFIG.md key index lists every assignment in config/example.toml
+/// (read by `toml_keys`) once, and nothing else above "Also documented here".
+/// Every entry, including those under "Also documented here", must be a real
+/// field of its table (the same unknown-key check `atr doctor` runs).
+/// Placeholder tables (`labels.<name>`, `proof.repo.<name>`) and quoted
+/// `true` when the unknown-key check `atr doctor` runs reports `key` in
+/// `table` (`""` = top level). `[t]` and `[[t]]` are both tried because the
+/// caller does not say which a table is; `<name>` stands for any name.
+fn unknown_in(table: &str, key: &str) -> bool {
+    let table = table.replace("<name>", "x");
+    let docs = if table.is_empty() {
+        vec![format!("{key} = 1\n")]
+    } else {
+        vec![
+            format!("[{table}]\n{key} = 1\n"),
+            format!("[[{table}]]\n{key} = 1\n"),
+        ]
+    };
+    docs.iter()
+        .any(|d| !atr::config::unknown_keys(d).is_empty())
+}
+
+/// `true` when a (possibly commented) line is a TOML `key = value`, not prose
+/// that happens to hold an `=`.
+fn is_toml_assignment(line: &str) -> bool {
+    let l = line.trim_start();
+    let l = l.strip_prefix('#').unwrap_or(l);
+    toml::from_str::<toml::Table>(l).is_ok()
+}
+
+/// example keys (`"owner/<repo>"`) are matched by their table or skipped.
+/// A commented line whose value is not TOML (`# record = store results ...`)
+/// is prose, not an example key. A commented example key that its table does
+/// not accept but the top level does is a top-level example.
+#[test]
+fn config_md_key_index_matches_the_example_config() {
+    let plain = |k: &str| {
+        !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let norm = |t: &str| {
+        if t.starts_with("labels.") {
+            "labels.<name>".to_string()
+        } else if t.starts_with("proof.repo.") {
+            "proof.repo.<name>".to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    // An uncommented key belongs to the last uncommented table header (a
+    // commented `# [table]` does not open a table for a real parse); a
+    // commented example key belongs to the last header of either kind.
+    let example: BTreeSet<(String, String)> = {
+        let (mut live, mut any) = (String::new(), String::new());
+        let mut out = BTreeSet::new();
+        for line in repo_file("config/example.toml").lines() {
+            let commented = line.trim_start().starts_with('#');
+            match toml_item(line) {
+                Some(TomlItem::Table(t)) => {
+                    if !commented {
+                        live = t.clone();
+                    }
+                    any = t;
+                }
+                Some(TomlItem::Key(k)) if plain(&k) => {
+                    if commented && !is_toml_assignment(line) {
+                        continue;
+                    }
+                    let mut t = norm(if commented { &any } else { &live });
+                    if commented && unknown_in(&t, &k) && !unknown_in("", &k) {
+                        t = String::new();
+                    }
+                    out.insert((t, k));
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+
+    let md = repo_file("docs/CONFIG.md");
+    let section: Vec<&str> = md
+        .lines()
+        .skip_while(|l| *l != "### Key index")
+        .skip(1)
+        .take_while(|l| !l.starts_with("### "))
+        .collect();
+    assert!(!section.is_empty(), "docs/CONFIG.md has no ### Key index");
+    let also_at = section
+        .iter()
+        .position(|l| l.starts_with("**Also documented here"))
+        .unwrap_or(section.len());
+    // `- `[table] key` — ...` lines as (table, key); plain keys only.
+    let entries = |lines: &[&str]| {
+        let mut out = BTreeSet::new();
+        for line in lines {
+            let Some(rest) = line.strip_prefix("- `") else {
+                continue;
+            };
+            let Some((entry, _)) = rest.split_once('`') else {
+                continue;
+            };
+            let (table, key) = match entry.strip_prefix('[') {
+                Some(_) => {
+                    let (t, k) = entry.split_once("] ").expect("`[table] key` entry");
+                    let t = t.trim_start_matches('[');
+                    let t = t.strip_suffix(']').unwrap_or(t);
+                    (t.to_string(), k.to_string())
+                }
+                None => (String::new(), entry.to_string()),
+            };
+            if plain(&key) {
+                assert!(
+                    out.insert((table.clone(), key.clone())),
+                    "key index lists [{table}] {key} twice"
+                );
+            }
+        }
+        out
+    };
+    let index = entries(&section[..also_at]);
+    let also = entries(&section[also_at..]);
+    assert!(
+        !also.is_empty(),
+        "the key index has no \"Also documented here\" entries"
+    );
+    let both: Vec<_> = index.intersection(&also).collect();
+    assert!(
+        both.is_empty(),
+        "key index lists these both above and under \"Also documented here\": {both:?}"
+    );
+    let missing: Vec<_> = example.difference(&index).collect();
+    let extra: Vec<_> = index.difference(&example).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "CONFIG.md key index vs config/example.toml: missing {missing:?}, not in the example {extra:?}"
+    );
+
+    // Every indexed (table, key), including the "Also documented here"
+    // entries, is a real field: a one-line document for
+    // that table has no unknown key. A key that is not a field is reported
+    // whatever its value; a real one is not (a wrong value type is a parse
+    // error, which reports nothing). `[t]` and `[[t]]` are both tried
+    // because the index does not say which a table is.
+    // A table where a made-up key is not reported (a map of user-chosen
+    // names, or a table the doctor check cannot see into) cannot be checked.
+    let all: BTreeSet<&(String, String)> = index.iter().chain(also.iter()).collect();
+    let tables: BTreeSet<&String> = all.iter().map(|(t, _)| t).collect();
+    let checked: BTreeSet<&String> = tables
+        .iter()
+        .copied()
+        .filter(|t| unknown_in(t, "zz_not_a_key"))
+        .collect();
+    for t in ["", "ui", "selfheal", "update", "telegram.agent", "lessons"] {
+        assert!(
+            checked.iter().any(|c| c.as_str() == t),
+            "the schema check cannot tell a bad key in [{t}]; fix the check"
+        );
+    }
+    let wrong: Vec<_> = all
+        .iter()
+        .filter(|(t, k)| checked.contains(t) && unknown_in(t, k))
+        .map(|(t, k)| format!("[{t}] {k}"))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "CONFIG.md key index names keys that are not fields of that table: {wrong:?}"
+    );
+}

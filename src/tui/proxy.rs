@@ -1274,19 +1274,10 @@ Available models:
 
     fn write_models_cli(dir: &Path, name: &str, log: &Path, body: &str) -> PathBuf {
         let cli = dir.join(name);
-        std::fs::write(
-            &cli,
-            format!(
+        crate::test_exec::write_exec(&cli, format!(
                 "#!/bin/sh\nprintf . >> '{}'\nif [ \"$1\" = models ]; then\n{body}\nexit 0\nfi\nexit 1\n",
                 log.display()
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            ));
         cli
     }
 
