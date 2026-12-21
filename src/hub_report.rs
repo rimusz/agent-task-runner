@@ -1194,10 +1194,19 @@ pub fn defer_tincan_to_hub(
             tracing::warn!(task = %entry.task, "tincan ping for the hub not kept, sending it from here: {e:#}");
             return false;
         }
-        let mut map = SUPPRESSED_TINCAN.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(cfg.state_db.clone()).or_default().push(entry);
+        push_pending(&cfg.state_db, entry);
     }
     true
+}
+
+/// Queue `entry` for the next report unless it is queued already (a restart
+/// can read its row back while it is being deferred).
+fn push_pending(state_db: &std::path::Path, entry: PendingTincan) {
+    let mut map = SUPPRESSED_TINCAN.lock().unwrap_or_else(|e| e.into_inner());
+    let list = map.entry(state_db.to_path_buf()).or_default();
+    if !list.iter().any(|p| p.id == entry.id) {
+        list.push(entry);
+    }
 }
 
 fn store_deferred(state_db: &std::path::Path, entry: &PendingTincan) -> Result<()> {
@@ -1208,47 +1217,65 @@ fn store_deferred(state_db: &std::path::Path, entry: &PendingTincan) -> Result<(
     )
 }
 
-/// After a restart (or a new hub target): send from this worker each deferred
-/// `[notify.tincan]` ping that no landed report carried and that is not still
-/// waiting in this process (#614). One the tincan queue refuses stays for the
-/// next start.
-fn replay_deferred_tincan(shared: &Shared, cfg: &Config) {
-    let waiting: Vec<String> = SUPPRESSED_TINCAN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&cfg.state_db)
-        .map(|v| v.iter().map(|p| p.id.clone()).collect())
-        .unwrap_or_default();
+/// After a restart (or a new hub target), or when a full report queue drops
+/// their events (`only`): put deferred `[notify.tincan]` pings that no landed
+/// report carried back on the next report (#614), so the hub still sends
+/// them. If the hub no longer takes pings, this worker sends them itself.
+fn requeue_deferred(shared: &Shared, cfg: &Config, only: Option<&[String]>) {
+    let takes = hub_accepts_tincan_pings(cfg);
     for (id, raw) in shared.db.meta_with_prefix(DEFERRED).unwrap_or_default() {
-        if !waiting.contains(&id) {
-            tracing::info!(id = %id, "sending a tincan ping left to the hub before a restart");
-            send_deferred_here(shared, cfg, &id, &raw);
+        if only.is_some_and(|ids| !ids.contains(&id)) {
+            continue;
+        }
+        let key = format!("{DEFERRED}{id}");
+        let parsed = serde_json::from_str::<PendingTincan>(&raw)
+            .ok()
+            .and_then(|p| Some((report_tincan_event(&p.kind, &p.tincan_event)?, p)));
+        let Some((event, mut p)) = parsed else {
+            shared.db.meta_delete(&key).or_log("db.meta_delete");
+            continue;
+        };
+        p.id = id;
+        let age =
+            crate::rfc3339::parse(&p.at).map(|t| Timestamp::now().duration_since(t).as_secs());
+        if age.is_none_or(|a| a > GIVE_UP_SECS) {
+            tracing::warn!(task = %p.task, "dropping a tincan ping left to the hub over a day ago");
+            shared.db.meta_delete(&key).or_log("db.meta_delete");
+        } else if takes {
+            tracing::info!(task = %p.task, "tincan ping for the hub not reported yet; it goes with the next report");
+            push_pending(&cfg.state_db, p);
+        } else if send_deferred_here(cfg, event, p) {
+            shared.db.meta_delete(&key).or_log("db.meta_delete");
         }
     }
 }
 
-/// Send one deferred ping (`meta` row `id`, value `raw`) from this worker; its
-/// row goes once the tincan queue took it.
-fn send_deferred_here(shared: &Shared, cfg: &Config, id: &str, raw: &str) {
-    let key = format!("{DEFERRED}{id}");
-    let event = serde_json::from_str::<PendingTincan>(raw)
-        .ok()
-        .and_then(|p| Some((report_tincan_event(&p.kind, &p.tincan_event)?, p)));
-    let Some((event, p)) = event else {
-        shared.db.meta_delete(&key).or_log("db.meta_delete");
-        return;
-    };
+/// Send a deferred ping from this worker, the way the hub would have: same
+/// fields, no owner routing (`worker` set). `true` only once the tincan queue
+/// took it (or it is a shadow task's): `false` keeps the row, also when this
+/// worker's own `[notify.tincan]` would send nothing (off, filtered, no agent).
+fn send_deferred_here(cfg: &Config, event: crate::notify::Event, p: PendingTincan) -> bool {
+    if p.shadow {
+        return true;
+    }
     let task = crate::tincan::TincanTask {
         key: p.task,
+        worker: cfg.hub_report.worker.clone(),
         labels: p.labels,
         repo: (!p.repo.is_empty()).then_some(p.repo),
         issue: p.issue,
         status: p.status,
         ..crate::tincan::TincanTask::default()
     };
-    if crate::tincan::try_notify_ctx(cfg, event, "", p.shadow, Some(&task)) {
-        shared.db.meta_delete(&key).or_log("db.meta_delete");
+    if !cfg.notify.tincan.enabled
+        || !crate::notify::tincan_allows(&cfg.notify.tincan, event)
+        || crate::tincan::route_agent(cfg, Some(&task)).is_none()
+    {
+        tracing::warn!(task = %task.key, "the hub no longer takes tincan pings and this worker would not send one; keeping it");
+        return false;
     }
+    tracing::info!(task = %task.key, "the hub no longer takes tincan pings; sending a deferred one from here");
+    crate::tincan::try_notify_ctx(cfg, event, "", false, Some(&task))
 }
 
 /// A report that carried deferred pings landed: they leave the state db.
@@ -1476,7 +1503,7 @@ impl Reporter {
         };
         if self.prev.is_none() {
             seed_hub_tincan_pings(shared, cfg, self.untrusted);
-            replay_deferred_tincan(shared, cfg);
+            requeue_deferred(shared, cfg, None);
         }
         let now = crate::db::now_rfc3339();
         let (next, events) = diff(
@@ -1491,12 +1518,15 @@ impl Reporter {
         self.queue.extend(events);
         if self.queue.len() > MAX_QUEUED_EVENTS {
             let drop = self.queue.len() - MAX_QUEUED_EVENTS;
-            // #614: a deferred ping in a dropped event goes from here now.
-            for e in self.queue.drain(..drop).filter(|e| !e.deferred.is_empty()) {
-                let key = format!("{DEFERRED}{}", e.deferred);
-                if let Ok(Some(raw)) = shared.db.meta_get(&key) {
-                    send_deferred_here(shared, cfg, &e.deferred, &raw);
-                }
+            // #614: a deferred ping in a dropped event rides the next report.
+            let lost: Vec<String> = self
+                .queue
+                .drain(..drop)
+                .filter(|e| !e.deferred.is_empty())
+                .map(|e| e.deferred)
+                .collect();
+            if !lost.is_empty() {
+                requeue_deferred(shared, cfg, Some(&lost));
             }
             if self.dropped == 0 {
                 tracing::warn!(
