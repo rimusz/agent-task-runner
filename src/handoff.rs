@@ -205,8 +205,8 @@ fn event_values(events: &[EventRow]) -> Vec<Value> {
 
 /// Antigravity's final message (#618). The last successful `result` event's
 /// `response` (stream-json), or the `response` of a plain `--output-format
-/// json` object; without either, the `text_delta`s of the last
-/// `agent_response` step that has any, joined in order.
+/// json` object; without either, the answer from the `text_delta`s (see
+/// [`agy_answer_deltas`]).
 fn agy_text(values: &[Value]) -> Option<String> {
     let non_empty = |t: &str| (!t.trim().is_empty()).then(|| t.trim().to_string());
     for v in values.iter().rev() {
@@ -227,23 +227,43 @@ fn agy_text(values: &[Value]) -> Option<String> {
             }
         }
     }
-    let steps: Vec<&Value> = values
+    non_empty(&agy_answer_deltas(values))
+}
+
+/// The `text_delta`s of every `agent_response` step after the last tool or
+/// user step (all of them when there is none), in order. An answer can span
+/// several `agent_response` steps; each step's text is ended with a newline
+/// so two steps do not run into one line.
+fn agy_answer_deltas(values: &[Value]) -> String {
+    let mut steps: Vec<(Option<&Value>, String)> = Vec::new();
+    let updates = values
         .iter()
         .filter(|v| v.get("event").and_then(|e| e.as_str()) == Some("step_update"))
-        .filter_map(|v| v.get("step_update"))
-        .filter(|s| s.get("step_type").and_then(|t| t.as_str()) == Some("agent_response"))
-        .collect();
-    let last = steps
+        .filter_map(|v| v.get("step_update"));
+    for step in updates {
+        let ty = step.get("step_type").and_then(|t| t.as_str()).unwrap_or("");
+        if matches!(ty, "tool" | "user_input") || step.get("tool_name").is_some() {
+            steps.clear();
+            continue;
+        }
+        if ty != "agent_response" {
+            continue;
+        }
+        let Some(delta) = step.get("text_delta").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        let index = step.get("step_index");
+        match steps.last_mut() {
+            Some((i, text)) if *i == index => text.push_str(delta),
+            _ => steps.push((index, delta.to_string())),
+        }
+    }
+    steps
         .iter()
-        .rev()
-        .find(|s| s.get("text_delta").and_then(|t| t.as_str()).is_some())?;
-    let index = last.get("step_index");
-    let joined: String = steps
-        .iter()
-        .filter(|s| s.get("step_index") == index)
-        .filter_map(|s| s.get("text_delta").and_then(|t| t.as_str()))
-        .collect();
-    non_empty(&joined)
+        .map(|(_, t)| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn commands_from_events(events: &[EventRow]) -> Vec<String> {
@@ -1276,6 +1296,36 @@ mod grok_stream_tests {
             .collect();
         let text = last_assistant_text(&agy_stdout(&cut)).expect("agy text deltas");
         assert_eq!(text, "All 12 tests pass on the branch.\nVERDICT: PASS");
+    }
+
+    #[test]
+    fn agy_answer_split_over_several_steps_is_kept_whole_without_a_result_event() {
+        let c = "11111111-2222-4333-8444-555555555563";
+        let step = |i: u32, ty: &str, extra: &str| {
+            format!(
+                r#"{{"event":"step_update","step_update":{{"conversation_id":"{c}","step_index":{i},"state":"DONE","step_type":"{ty}"{extra}}}}}"#
+            )
+        };
+        let blob = [
+            step(0, "user_input", ""),
+            step(
+                1,
+                "agent_response",
+                r#","text_delta":"Running the tests first.""#,
+            ),
+            step(2, "tool", r#","tool_name":"run_command""#),
+            step(
+                3,
+                "agent_response",
+                r#","text_delta":"Tests pass.\nVERDICT: PASS""#,
+            ),
+            step(4, "agent_response", r#","text_delta":"Loops: 5/5""#),
+        ]
+        .join("\n");
+        let text = last_assistant_text(&agy_stdout(&blob)).expect("agy text deltas");
+        assert_eq!(text, "Tests pass.\nVERDICT: PASS\nLoops: 5/5");
+        let (verdict, _) = crate::lane_verdict::parse(&text).expect("a verdict");
+        assert_eq!(verdict, crate::lane_verdict::Verdict::Pass);
     }
 
     #[test]
