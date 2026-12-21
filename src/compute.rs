@@ -192,7 +192,9 @@ pub struct Extras {
 
 pub fn sample_extras(disk_path: &Path) -> Extras {
     Extras {
-        load5: sysinfo::System::load_average().five,
+        load5: sysinfo::System::load_average()
+            .map(|l| l.five)
+            .unwrap_or(0.0),
         total_memory_mb: total_memory_mb(),
         free_disk_mb: free_disk_mb(disk_path),
         power: power_source(),
@@ -202,7 +204,7 @@ pub fn sample_extras(disk_path: &Path) -> Extras {
 pub(crate) fn total_memory_mb() -> Option<u64> {
     static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *TOTAL.get_or_init(|| {
-        let mut sys = sysinfo::System::new();
+        let mut sys = sysinfo::System::new().ok()?;
         sys.refresh_memory();
         Some(sys.total_memory() / (1024 * 1024)).filter(|mb| *mb > 0)
     })

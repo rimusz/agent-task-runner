@@ -876,14 +876,14 @@ fn disk_check(checks: &mut Vec<Check>, cfg: &Config) {
 }
 
 fn disk_free_mb(path: &Path) -> Option<u64> {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     let abs = path
         .canonicalize()
         .ok()
         .or_else(|| path.parent().and_then(|p| p.canonicalize().ok()))
         .unwrap_or_else(|| path.to_path_buf());
     let mut best: Option<(usize, u64)> = None;
-    for d in disks.iter() {
+    for d in &disks {
         let mp = d.mount_point();
         if abs.starts_with(mp) {
             let n = mp.as_os_str().len();
