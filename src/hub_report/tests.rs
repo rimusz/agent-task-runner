@@ -3479,6 +3479,72 @@ fn older_hub_without_tincan_pings_flag_keeps_local_worker_pings() {
     assert!(got.contains("atr finished app-old"), "{got}");
 }
 
+/// #555: a plain-http reply from another host may have been changed on the
+/// way, so its `tincan_pings: true` does not stop the worker's own
+/// lifecycle pings, nor does a flag stored from an earlier trusted link.
+#[test]
+fn untrusted_plain_http_reply_with_tincan_pings_keeps_local_worker_ping() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let w_bin = wd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://hub-a.example:7421\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    assert!(!hub_trusted(&w_cfg));
+    let tgt = target(&w_cfg).unwrap();
+
+    worker
+        .db
+        .upsert_task("app-plain", "example/app-repo", Some(1))
+        .unwrap();
+    worker.db.set_status("app-plain", "waiting").unwrap();
+    let task = worker.db.get_task("app-plain").unwrap().unwrap();
+
+    // A stored `1` from an earlier trusted link is not seeded on this one.
+    worker.db.meta_set(META_TINCAN_PINGS, "1").unwrap();
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+
+    rep.settle(
+        &worker,
+        0,
+        &Ok(serde_json::json!({"ok": true, "tincan_pings": true})),
+    );
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+    assert_eq!(
+        worker.db.meta_get(META_TINCAN_PINGS).unwrap().as_deref(),
+        Some("0")
+    );
+
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-plain",
+        false,
+        Some(&task),
+    );
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let got = wait_tincan_asks(&w_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert!(got.contains("atr finished app-plain"), "{got}");
+}
+
 #[test]
 fn deferred_finished_with_same_tick_interrupt_or_queue_keeps_diff_unlabeled_and_watch_clock() {
     use crate::notify::Event;

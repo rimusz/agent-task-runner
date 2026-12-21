@@ -1032,7 +1032,13 @@ fn settle_tincan_pings(shared: &Shared, takes: bool) {
     set_hub_tincan_pings(&state_db, takes);
 }
 
-fn seed_hub_tincan_pings(shared: &Shared, cfg: &Config) {
+fn seed_hub_tincan_pings(shared: &Shared, cfg: &Config, untrusted: bool) {
+    if untrusted {
+        // #555: a flag stored from an earlier link does not carry over to an
+        // untrusted one.
+        set_hub_tincan_pings(&cfg.state_db, false);
+        return;
+    }
     let already = HUB_TINCAN_PINGS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1387,7 +1393,7 @@ impl Reporter {
             }
         };
         if self.prev.is_none() {
-            seed_hub_tincan_pings(shared, cfg);
+            seed_hub_tincan_pings(shared, cfg, self.untrusted);
         }
         let now = crate::db::now_rfc3339();
         let (next, events) = diff(
@@ -1544,7 +1550,10 @@ impl Reporter {
                     shared.hub_link.reply_held();
                 }
                 alerts::settle_alerts(shared, &std::mem::take(&mut self.alerts_in_flight), reply);
-                let takes_tincan = reply.get("tincan_pings").and_then(Value::as_bool) == Some(true);
+                // #555: an untrusted answer cannot turn off this worker's own
+                // lifecycle pings; `tincan_pings` is not read from it.
+                let takes_tincan = !self.untrusted
+                    && reply.get("tincan_pings").and_then(Value::as_bool) == Some(true);
                 settle_tincan_pings(shared, takes_tincan);
                 self.hub_version = hub_version_of(reply);
                 if self.untrusted {
