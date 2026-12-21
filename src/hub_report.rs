@@ -540,6 +540,10 @@ pub struct TaskEvent {
     /// routing on hub `[notify.tincan]` pings).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub labels: String,
+    /// Worker side only: the state-db id of the deferred `[notify.tincan]`
+    /// ping this event carries (#614), cleared once a report with it lands.
+    #[serde(skip)]
+    pub deferred: String,
 }
 
 /// Longest failure text a `fail` report carries (#513). An event carries a
@@ -1126,10 +1130,13 @@ pub fn kind_for(status: &str, last_outcome: Option<&str>) -> Option<&'static str
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingTincan {
+    /// Its `meta` key after [`DEFERRED`]; not stored in the value.
+    #[serde(skip)]
+    id: String,
     task: String,
-    kind: &'static str,
+    kind: String,
     status: String,
     repo: String,
     issue: Option<i64>,
@@ -1147,9 +1154,15 @@ static SUPPRESSED_TINCAN: std::sync::LazyLock<
     std::sync::Mutex<HashMap<std::path::PathBuf, Vec<PendingTincan>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// `meta` prefix of a `[notify.tincan]` ping this worker deferred to its hub
+/// and no report carrying it has landed yet (#614). A restart sends what is
+/// left from this worker, so a crash does not lose it.
+const DEFERRED: &str = "hub_tincan_deferred:";
+
 /// If the hub should send the `[notify.tincan]` ping for `(event, task)`,
 /// record the event for the worker's next report and return `true` so the
-/// caller skips the local worker ping.
+/// caller skips the local worker ping. The record is kept in the state db
+/// first (#614); if it cannot be, this returns `false` and the worker pings.
 pub fn defer_tincan_to_hub(
     cfg: &Config,
     event: crate::notify::Event,
@@ -1164,9 +1177,10 @@ pub fn defer_tincan_to_hub(
         } else {
             "fail"
         };
-        let entry = PendingTincan {
+        let mut entry = PendingTincan {
+            id: String::new(),
             task: clip(&t.key),
-            kind,
+            kind: kind.to_string(),
             status: clip(&t.status),
             repo: clip(t.repo.as_deref().unwrap_or("")),
             issue: t.issue,
@@ -1175,10 +1189,76 @@ pub fn defer_tincan_to_hub(
             tincan_event: event.as_str().to_string(),
             at: crate::db::now_rfc3339(),
         };
+        entry.id = format!("{}|{}|{}", entry.task, entry.tincan_event, entry.at);
+        if let Err(e) = store_deferred(&cfg.state_db, &entry) {
+            tracing::warn!(task = %entry.task, "tincan ping for the hub not kept, sending it from here: {e:#}");
+            return false;
+        }
         let mut map = SUPPRESSED_TINCAN.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(cfg.state_db.clone()).or_default().push(entry);
     }
     true
+}
+
+fn store_deferred(state_db: &std::path::Path, entry: &PendingTincan) -> Result<()> {
+    let db = crate::db::Db::open(state_db)?;
+    db.meta_set(
+        &format!("{DEFERRED}{}", entry.id),
+        &serde_json::to_string(entry)?,
+    )
+}
+
+/// After a restart (or a new hub target): send from this worker each deferred
+/// `[notify.tincan]` ping that no landed report carried and that is not still
+/// waiting in this process (#614). One the tincan queue refuses stays for the
+/// next start.
+fn replay_deferred_tincan(shared: &Shared, cfg: &Config) {
+    let waiting: Vec<String> = SUPPRESSED_TINCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cfg.state_db)
+        .map(|v| v.iter().map(|p| p.id.clone()).collect())
+        .unwrap_or_default();
+    for (id, raw) in shared.db.meta_with_prefix(DEFERRED).unwrap_or_default() {
+        if !waiting.contains(&id) {
+            tracing::info!(id = %id, "sending a tincan ping left to the hub before a restart");
+            send_deferred_here(shared, cfg, &id, &raw);
+        }
+    }
+}
+
+/// Send one deferred ping (`meta` row `id`, value `raw`) from this worker; its
+/// row goes once the tincan queue took it.
+fn send_deferred_here(shared: &Shared, cfg: &Config, id: &str, raw: &str) {
+    let key = format!("{DEFERRED}{id}");
+    let event = serde_json::from_str::<PendingTincan>(raw)
+        .ok()
+        .and_then(|p| Some((report_tincan_event(&p.kind, &p.tincan_event)?, p)));
+    let Some((event, p)) = event else {
+        shared.db.meta_delete(&key).or_log("db.meta_delete");
+        return;
+    };
+    let task = crate::tincan::TincanTask {
+        key: p.task,
+        labels: p.labels,
+        repo: (!p.repo.is_empty()).then_some(p.repo),
+        issue: p.issue,
+        status: p.status,
+        ..crate::tincan::TincanTask::default()
+    };
+    if crate::tincan::try_notify_ctx(cfg, event, "", p.shadow, Some(&task)) {
+        shared.db.meta_delete(&key).or_log("db.meta_delete");
+    }
+}
+
+/// A report that carried deferred pings landed: they leave the state db.
+fn settle_deferred(shared: &Shared, sent: &[TaskEvent]) {
+    for e in sent.iter().filter(|e| !e.deferred.is_empty()) {
+        shared
+            .db
+            .meta_delete(&format!("{DEFERRED}{}", e.deferred))
+            .or_log("db.meta_delete");
+    }
 }
 
 fn drain_suppressed_tincan(state_db: &std::path::Path) -> Vec<PendingTincan> {
@@ -1202,13 +1282,14 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEv
         }) {
             e.tincan_event = p.tincan_event;
             e.labels = p.labels;
+            e.deferred = p.id;
         } else {
             extras.push(p);
         }
     }
     for p in extras {
         events.push(TaskEvent {
-            kind: p.kind.to_string(),
+            kind: p.kind,
             task: p.task,
             status: p.status,
             repo: p.repo,
@@ -1218,6 +1299,7 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEv
             tincan_event: p.tincan_event,
             tincan_only: true,
             labels: p.labels,
+            deferred: p.id,
             ..TaskEvent::default()
         });
     }
@@ -1394,6 +1476,7 @@ impl Reporter {
         };
         if self.prev.is_none() {
             seed_hub_tincan_pings(shared, cfg, self.untrusted);
+            replay_deferred_tincan(shared, cfg);
         }
         let now = crate::db::now_rfc3339();
         let (next, events) = diff(
@@ -1408,7 +1491,13 @@ impl Reporter {
         self.queue.extend(events);
         if self.queue.len() > MAX_QUEUED_EVENTS {
             let drop = self.queue.len() - MAX_QUEUED_EVENTS;
-            self.queue.drain(..drop);
+            // #614: a deferred ping in a dropped event goes from here now.
+            for e in self.queue.drain(..drop).filter(|e| !e.deferred.is_empty()) {
+                let key = format!("{DEFERRED}{}", e.deferred);
+                if let Ok(Some(raw)) = shared.db.meta_get(&key) {
+                    send_deferred_here(shared, cfg, &e.deferred, &raw);
+                }
+            }
             if self.dropped == 0 {
                 tracing::warn!(
                     "hub report: more than {MAX_QUEUED_EVENTS} task events are waiting for \
@@ -1543,6 +1632,7 @@ impl Reporter {
                 self.keyless_warned = false;
                 self.doorbell = false;
                 let sent = sent.min(self.queue.len());
+                settle_deferred(shared, &self.queue[..sent]);
                 self.queue.drain(..sent);
                 settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);
                 // A full report left rows behind: the next one goes now (#540).
@@ -2186,8 +2276,10 @@ fn report_tincan_event(kind: &str, tincan_event: &str) -> Option<crate::notify::
 /// Send one `[notify.tincan]` ping from the hub for each `finish` or `fail`
 /// event in an accepted worker report whose worker suppressed its local ping
 /// (`tincan_event` set), using the hub's own `[notify.tincan]` config and only
-/// the fields the report already carries. Persists a dedupe marker in `meta`
-/// before calling `tincan::notify_ctx` so a retried report does not ask twice.
+/// the fields the report already carries. A dedupe marker in `meta` keeps a
+/// retried report from asking twice; it is written only after the tincan
+/// queue took the ping (#614), so a full queue or a crash before the hand-off
+/// leaves the ping to the worker's retry.
 fn notify_report_tincan(
     cfg: &Config,
     db: &crate::db::Db,
@@ -2246,23 +2338,39 @@ fn notify_report_tincan(
             status,
             clean(&e.at),
         );
-        let is_new = db
-            .meta_tx(|tx| {
-                if crate::db::Db::tx_meta_get(tx, &dedupe_key)?.is_some() {
-                    return Ok(false);
-                }
-                crate::db::Db::tx_meta_set(tx, &dedupe_key, &crate::db::now_rfc3339())?;
-                Ok(true)
-            })
-            .unwrap_or_else(|err| {
-                tracing::warn!(key = %dedupe_key, "hub: tincan dedupe write failed: {err:#}");
-                false
-            });
-        if !is_new {
-            continue;
-        }
-        crate::tincan::notify_ctx(cfg, event, "", e.shadow, Some(&task));
+        send_report_ping_once(cfg, db, &dedupe_key, event, &task);
     }
+}
+
+/// Hub side: one report ping check-and-send at a time, so two reports that
+/// carry the same event at once do not both send it.
+static REPORT_PING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Send one hub report ping unless `dedupe_key` says it went already, and
+/// mark it sent only once the tincan queue took it (#614).
+fn send_report_ping_once(
+    cfg: &Config,
+    db: &crate::db::Db,
+    dedupe_key: &str,
+    event: crate::notify::Event,
+    task: &crate::tincan::TincanTask,
+) {
+    let _one = REPORT_PING.lock().unwrap_or_else(|e| e.into_inner());
+    match db.meta_get(dedupe_key) {
+        Ok(None) => {}
+        Ok(Some(_)) => return,
+        Err(err) => {
+            tracing::warn!(key = %dedupe_key, "hub: tincan dedupe read failed: {err:#}");
+            return;
+        }
+    }
+    if !crate::tincan::try_notify_ctx(cfg, event, "", false, Some(task)) {
+        // Not marked: the same event in a retried report (the worker did
+        // not get this answer) tries again.
+        return;
+    }
+    db.meta_set(dedupe_key, &crate::db::now_rfc3339())
+        .or_log("db.meta_set");
 }
 
 /// [`receive`]; `keyed`: the report came with the hub's key

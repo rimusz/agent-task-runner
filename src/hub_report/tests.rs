@@ -3928,3 +3928,136 @@ fn hub_tincan_routes_by_task_label_and_leaves_no_marker_when_no_agent() {
         "expected marker for app-lbl only: {markers:?}"
     );
 }
+
+/// #614: a ping deferred to the hub survives a worker restart. One a landed
+/// report carried is not sent again; one no report carried is sent from the
+/// worker on the next start, once.
+#[test]
+fn worker_restart_replays_undelivered_deferred_tincan_ping_once() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let bin = wd.join("tincan");
+    crate::test_exec::copy_exec(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    );
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            bin.display()
+        ),
+    );
+    let cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    set_hub_tincan_pings(&cfg.state_db, true);
+    for (key, issue) in [("app-90", 90), ("app-91", 91)] {
+        worker
+            .db
+            .upsert_task(key, "example/app-repo", Some(issue))
+            .unwrap();
+        worker.db.set_status(key, "waiting").unwrap();
+    }
+    let deferred = |s: &Shared| s.db.meta_with_prefix(DEFERRED).unwrap();
+
+    // app-91 is deferred and a report carrying it lands.
+    let t91 = worker.db.get_task("app-91").unwrap().unwrap();
+    crate::notify::emit(&cfg, Event::Finished, "finished app-91", false, Some(&t91));
+    assert_eq!(deferred(&worker).len(), 1, "kept in the state db");
+    let mut rep = Reporter::default();
+    let first = rep.step(&worker, &cfg, &tgt).expect("boot report");
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].tincan_event, "finished");
+    let sent = first.events.len();
+    rep.settle(
+        &worker,
+        sent,
+        &Ok(json!({"ok": true, "tincan_pings": true})),
+    );
+    assert!(deferred(&worker).is_empty(), "landed: row cleared");
+
+    // app-90 is deferred, then the worker dies before any report lands.
+    let t90 = worker.db.get_task("app-90").unwrap().unwrap();
+    crate::notify::emit(&cfg, Event::Finished, "finished app-90", false, Some(&t90));
+    assert_eq!(deferred(&worker).len(), 1);
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    assert!(!log.exists(), "deferred: no local ping yet");
+    drop(drain_suppressed_tincan(&cfg.state_db));
+
+    // Restart: the first look sends what is left, from the worker.
+    let mut rep = Reporter::default();
+    let _ = rep.step(&worker, &cfg, &tgt);
+    let got = wait_tincan_asks(&log, 1);
+    assert!(got.contains("atr finished app-90"), "{got}");
+    assert!(
+        !got.contains("app-91"),
+        "landed ping not sent again:\n{got}"
+    );
+    assert!(deferred(&worker).is_empty(), "replayed: row cleared");
+
+    // Another restart sends nothing more.
+    let _ = Reporter::default().step(&worker, &cfg, &tgt);
+    std::thread::sleep(Duration::from_millis(200));
+    let got = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+}
+
+/// #614: the hub marks a report ping sent only once the tincan queue took
+/// it. A full queue leaves no marker, so the retried report sends it.
+#[test]
+fn hub_full_tincan_queue_leaves_no_marker_and_retry_sends() {
+    let d = tempfile::tempdir().unwrap();
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&hd).unwrap();
+    let bin = hd.join("tincan");
+    crate::test_exec::copy_exec(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    );
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            bin.display()
+        ),
+    );
+    let batch = Report {
+        worker: "m1".into(),
+        events: vec![TaskEvent {
+            kind: "finish".into(),
+            task: "app-92".into(),
+            status: "waiting".into(),
+            repo: "example/app-repo".into(),
+            issue: Some(92),
+            at: "2026-12-20T12:00:00Z".into(),
+            tincan_event: "finished".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    let markers = |s: &Shared| s.db.meta_with_prefix(TINCAN_PING_SENT).unwrap();
+
+    crate::tincan::drop_next_for_test();
+    assert_eq!(receive(&hub, batch.clone()).code, 200);
+    assert!(markers(&hub).is_empty(), "dropped: no marker");
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    assert!(!log.exists(), "dropped: nothing sent");
+
+    assert_eq!(receive(&hub, batch.clone()).code, 200);
+    let got = wait_tincan_asks(&log, 1);
+    assert!(got.contains("atr finished app-92"), "{got}");
+    assert_eq!(markers(&hub).len(), 1, "sent: marked");
+
+    assert_eq!(receive(&hub, batch).code, 200);
+    std::thread::sleep(Duration::from_millis(200));
+    let got = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        count_lines(&got, "ask"),
+        1,
+        "marked: not sent again:\n{got}"
+    );
+}
