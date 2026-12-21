@@ -1144,6 +1144,11 @@ struct PendingTincan {
     shadow: bool,
     tincan_event: String,
     at: String,
+    /// Read back from the state db ([`requeue_deferred`]): it may have been on
+    /// the wire already, so it keeps its `at` and never joins a newer diff
+    /// row (#616).
+    #[serde(skip)]
+    requeued: bool,
 }
 
 /// Pending worker-suppressed `[notify.tincan]` events keyed by `state_db` path
@@ -1188,6 +1193,7 @@ pub fn defer_tincan_to_hub(
             shadow: t.shadow,
             tincan_event: event.as_str().to_string(),
             at: crate::db::now_rfc3339(),
+            requeued: false,
         };
         entry.id = format!("{}|{}|{}", entry.task, entry.tincan_event, entry.at);
         if let Err(e) = store_deferred(&cfg.state_db, &entry) {
@@ -1238,6 +1244,7 @@ fn requeue_deferred(shared: &Shared, cfg: &Config, only: Option<&[String]>) -> V
             continue;
         };
         p.id = id;
+        p.requeued = true;
         let age =
             crate::rfc3339::parse(&p.at).map(|t| Timestamp::now().duration_since(t).as_secs());
         if age.is_none_or(|a| a > GIVE_UP_SECS) {
@@ -1360,13 +1367,16 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEv
         // extra so unrelated rows (interrupt, queue) are never mis-labeled and
         // `hub_watch` does not move the stuck clock.
         if let Some(e) = events.iter_mut().find(|e| {
-            e.task == p.task
+            !p.requeued
+                && e.task == p.task
                 && e.kind == p.kind
                 && e.status == p.status
                 && e.tincan_event.is_empty()
         }) {
             // #616: a resend (a `tincan_only` event) carries the `at` of
-            // this event, so the hub's dedupe marker matches it.
+            // this event, so the hub's dedupe marker matches it. Only a ping
+            // fresh from `defer_tincan_to_hub` gets here (not `requeued`), so
+            // no `at` the hub may have marked is changed.
             if p.at != e.at {
                 p.at = e.at.clone();
                 if let Ok(raw) = serde_json::to_string(&p) {
@@ -1670,6 +1680,14 @@ impl Reporter {
         }
         let ids = std::mem::take(&mut self.retry_deferred);
         let again = requeue_deferred(shared, cfg, Some(&ids));
+        // A row this worker could not send itself (the hub no longer takes
+        // pings) stays in the state db: try it again with the next report.
+        for id in ids {
+            let kept = shared.db.meta_get(&format!("{DEFERRED}{id}"));
+            if !again.iter().any(|p| p.id == id) && kept.ok().flatten().is_some() {
+                self.retry_deferred.push(id);
+            }
+        }
         self.queue.extend(again.into_iter().map(tincan_only_event));
     }
 

@@ -4065,6 +4065,7 @@ fn worker_restart_sends_deferred_ping_itself_when_hub_stopped_taking_them() {
         shadow: false,
         tincan_event: "finished".into(),
         at: "2020-01-01T00:00:00Z".into(),
+        requeued: false,
     };
     worker
         .db
@@ -4310,4 +4311,85 @@ fn kept_ping_is_sent_here_once_the_hub_stops_taking_pings() {
     let got = wait_tincan_asks(&log, 1);
     assert!(got.contains("atr finished app-97"), "{got}");
     assert!(worker.db.meta_with_prefix(DEFERRED).unwrap().is_empty());
+}
+
+/// #616: a ping deferred on a normal finish rides that diff row; when the
+/// hub's queue refuses it, the heartbeat resend carries the diff row's `at`
+/// (not the defer time), so the hub's marker and ack match it.
+#[test]
+fn deferred_ping_on_a_diff_row_resends_with_that_rows_at() {
+    let d = tempfile::tempdir().unwrap();
+    let (worker, _) = deferring_worker(&d.path().join("worker"), &["app-98"]);
+    let (hub, h_log) = pinging_hub(&d.path().join("hub"));
+    let cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    worker.db.set_status("app-98", "running").unwrap();
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &cfg, &tgt).expect("boot report");
+    rep.settle(&worker, boot.events.len(), &taken_all(&boot.events));
+
+    let run = worker.db.start_run("app-98", "claude", "").unwrap();
+    worker.db.finish_run(run, "success", Some(0)).unwrap();
+    worker.db.set_status("app-98", "waiting").unwrap();
+    defer_finished(&worker, &cfg, "app-98");
+    std::thread::sleep(Duration::from_millis(5));
+    let first = rep.step(&worker, &cfg, &tgt).expect("finish report");
+    let fin = first.events.iter().find(|e| e.kind == "finish").unwrap();
+    assert_eq!(fin.tincan_event, "finished");
+    assert!(!fin.tincan_only, "rides the diff row");
+    crate::tincan::drop_next_for_test();
+    let reply = receive(&hub, first.clone());
+    rep.settle(&worker, first.events.len(), &Ok(reply.body));
+    assert_eq!(worker.db.meta_with_prefix(DEFERRED).unwrap().len(), 1);
+
+    heartbeat_due(&mut rep, &cfg);
+    let again = rep.step(&worker, &cfg, &tgt).expect("heartbeat report");
+    assert_eq!(again.events.len(), 1, "{:?}", again.events);
+    assert!(again.events[0].tincan_only);
+    assert_eq!(again.events[0].at, fin.at, "the diff row's at");
+    let reply = receive(&hub, again.clone());
+    rep.settle(&worker, again.events.len(), &Ok(reply.body));
+    assert!(worker.db.meta_with_prefix(DEFERRED).unwrap().is_empty());
+    let got = wait_tincan_asks(&h_log, 1);
+    assert!(got.contains("atr finished app-98"), "{got}");
+}
+
+/// #616: pings the hub has nothing to send for (shadow, owner-held, filtered
+/// or no agent) are in `tincan_taken`, so the worker drops them; one its
+/// full queue refused is not.
+#[test]
+fn hub_acks_skipped_pings_but_not_a_refused_one() {
+    let d = tempfile::tempdir().unwrap();
+    let (hub, h_log) = pinging_hub(&d.path().join("hub"));
+    let ev = |task: &str, shadow: bool, owner: &str| TaskEvent {
+        kind: "finish".into(),
+        task: task.into(),
+        status: "waiting".into(),
+        repo: "example/app-repo".into(),
+        at: "2026-12-20T12:00:00Z".into(),
+        tincan_event: "finished".into(),
+        shadow,
+        owner: owner.into(),
+        ..TaskEvent::default()
+    };
+    let events = vec![
+        ev("app-shadow", true, ""),
+        ev("app-owned", false, "owner-bot"),
+        ev("app-full", false, ""),
+    ];
+    let batch = Report {
+        worker: "m1".into(),
+        events: events.clone(),
+        ..Report::default()
+    };
+    crate::tincan::drop_next_for_test();
+    let reply = receive(&hub, batch);
+    assert_eq!(reply.code, 200);
+    assert_eq!(
+        reply.body["tincan_taken"],
+        json!([ping_ack_id(&events[0]), ping_ack_id(&events[1])]),
+        "{}",
+        reply.body
+    );
+    assert!(!h_log.exists(), "dropped: nothing sent");
 }
