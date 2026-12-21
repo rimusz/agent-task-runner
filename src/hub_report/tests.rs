@@ -2630,6 +2630,8 @@ fn hub_receive_sends_nothing_when_tincan_disabled_and_respects_filter() {
         },
     );
     assert_eq!(r.code, 200);
+    // It does not take the worker's pings either: the worker keeps them.
+    assert_eq!(r.body["tincan_pings"], false);
 
     // Filtered [notify.tincan] on the hub sends only matching events.
     let flt_dir = d.path().join("hub-filter");
@@ -2667,6 +2669,7 @@ fn hub_receive_sends_nothing_when_tincan_disabled_and_respects_filter() {
         },
     );
     assert_eq!(r.code, 200);
+    assert_eq!(r.body["tincan_pings"], true);
     let flt_log = std::path::PathBuf::from(format!("{}.log", flt_bin.display()));
     let got = wait_tincan_asks(&flt_log, 1);
     assert_eq!(count_lines(&got, "ask"), 1, "{got}");
@@ -3543,6 +3546,95 @@ fn untrusted_plain_http_reply_with_tincan_pings_keeps_local_worker_ping() {
     let got = wait_tincan_asks(&w_log, 1);
     assert_eq!(count_lines(&got, "ask"), 1, "{got}");
     assert!(got.contains("atr finished app-plain"), "{got}");
+}
+
+/// A hub with `[notify.tincan]` off sends no lifecycle pings, so it answers
+/// `tincan_pings: false` and the worker keeps sending its own.
+#[test]
+fn hub_with_tincan_disabled_leaves_finished_ping_on_worker() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    assert!(hub_trusted(&w_cfg));
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = false\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-off", "example/app-repo", Some(1))
+        .unwrap();
+    worker.db.set_status("app-off", "running").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    let boot_reply = receive_keyed(&hub, boot, true);
+    assert_eq!(boot_reply.code, 200);
+    assert_eq!(boot_reply.body["tincan_pings"], false);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // The task finishes; the report carries the finish to the hub.
+    let run = worker.db.start_run("app-off", "claude", "").unwrap();
+    worker.db.finish_run(run, "success", Some(0)).unwrap();
+    worker.db.set_status("app-off", "waiting").unwrap();
+    let task = worker.db.get_task("app-off").unwrap().unwrap();
+    assert!(task_reportable(&task));
+    let fin = rep.step(&worker, &w_cfg, &tgt).expect("finish report");
+    let sent = fin.events.len();
+    assert!(sent > 0);
+    let fin_reply = receive_keyed(&hub, fin, true);
+    assert_eq!(fin_reply.code, 200);
+    assert_eq!(fin_reply.body["tincan_pings"], false);
+    rep.settle(&worker, sent, &Ok(fin_reply.body));
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+    assert_eq!(
+        worker.db.meta_get(META_TINCAN_PINGS).unwrap().as_deref(),
+        Some("0")
+    );
+
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-off",
+        false,
+        Some(&task),
+    );
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let got = wait_tincan_asks(&w_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert!(got.contains("atr finished app-off"), "{got}");
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    assert!(
+        !h_log.exists(),
+        "a hub with tincan off sends nothing: {}",
+        std::fs::read_to_string(&h_log).unwrap_or_default()
+    );
 }
 
 #[test]

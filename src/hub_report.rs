@@ -2506,8 +2506,9 @@ pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply 
             "chat_replies": alerts::reply_fronts(takes_alerts, &cfg),
             // Whether this hub sends `[notify.tincan]` pings for worker-deferred
             // `finish`/`fail` events; an older hub omits this key so workers
-            // keep sending locally.
-            "tincan_pings": trusted && !worker.local,
+            // keep sending locally. A hub with `[notify.tincan]` off sends
+            // none (`notify_report_tincan`), so it must not take them.
+            "tincan_pings": trusted && !worker.local && cfg.notify.tincan.enabled,
             // #418: whether this worker may upgrade now, and the hub's hold.
             "upgrade_slot": slot,
             "upgrade_hold": hold,
