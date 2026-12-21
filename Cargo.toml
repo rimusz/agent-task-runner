@@ -21,7 +21,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # Crossterm backend only: the default features also pull the termwiz and
 # termina backends, whose dependency tree has licenses deny.toml does not allow.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "all-widgets", "layout-cache", "macros"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
 semver = "1"
