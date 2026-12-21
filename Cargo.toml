@@ -3,7 +3,7 @@ name = "atr"
 # First-release floor. Do not bump for shipping — tags inject ATR_RELEASE_VERSION.
 version = "0.1.1"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 description = "Agent task runner — drives official agent CLIs on existing subscription plans"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rimusz/agent-task-runner"
