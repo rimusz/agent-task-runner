@@ -88,16 +88,43 @@ pub fn notify(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option
 }
 
 pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Option<&TincanTask>) {
+    let _ = try_notify_ctx(cfg, event, body, shadow, task);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the next ping queued from this thread is dropped as if the
+    /// queue were full (#614).
+    static DROP_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: drop the next ping this thread queues, as a full queue would.
+#[cfg(test)]
+pub(crate) fn drop_next_for_test() {
+    DROP_NEXT.with(|d| d.set(true));
+}
+
+/// [`notify_ctx`] that says whether the ping is taken care of: `false` only
+/// when a ping was due and the send queue refused it (full), so the caller
+/// can keep it and try again (#614). Nothing to send (shadow, off, filtered,
+/// no agent) is `true`.
+pub fn try_notify_ctx(
+    cfg: &Config,
+    event: Event,
+    body: &str,
+    shadow: bool,
+    task: Option<&TincanTask>,
+) -> bool {
     if shadow {
         tracing::debug!("shadow task; skip tincan");
-        return;
+        return true;
     }
     if !cfg.notify.tincan.enabled {
-        return;
+        return true;
     }
     if !crate::notify::tincan_allows(&cfg.notify.tincan, event) {
         tracing::debug!(event = event.as_str(), "tincan event filtered");
-        return;
+        return true;
     }
     // #424: a needs_attention task goes back to its repo's owner, once, on
     // the same path; human-only classes keep the usual route. Hub-side pings
@@ -113,12 +140,12 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
     };
     let Some(agent) = owner.or_else(|| route_agent(cfg, task)) else {
         tracing::debug!("tincan: no agent; skip");
-        return;
+        return true;
     };
     let cfg = cfg.clone();
     let task = task.cloned();
     let body = body.to_string();
-    let sent = notify_sender().try_send(Box::new(move || {
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
         let budget = cfg.notify.tincan.timeout;
         let started = Instant::now();
         let mut ping = Ping {
@@ -142,9 +169,18 @@ pub fn notify_ctx(cfg: &Config, event: Event, body: &str, shadow: bool, task: Op
         if let Err(e) = deliver(&ping) {
             warn_fail(&e);
         }
-    }));
-    if let Err(e) = sent {
-        warn_fail(&format!("tincan notify dropped: {e}"));
+    });
+    #[cfg(test)]
+    if DROP_NEXT.with(|d| d.replace(false)) {
+        warn_fail(&"tincan notify dropped: test drop");
+        return false;
+    }
+    match notify_sender().try_send(job) {
+        Ok(()) => true,
+        Err(e) => {
+            warn_fail(&format!("tincan notify dropped: {e}"));
+            false
+        }
     }
 }
 

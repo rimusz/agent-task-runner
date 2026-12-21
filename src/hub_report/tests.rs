@@ -3928,3 +3928,236 @@ fn hub_tincan_routes_by_task_label_and_leaves_no_marker_when_no_agent() {
         "expected marker for app-lbl only: {markers:?}"
     );
 }
+
+/// A worker that reports to a hub taking its pings, with a fake `tincan`
+/// (its log path second) and tasks `keys` in `waiting` (#614).
+fn deferring_worker(dir: &std::path::Path, keys: &[&str]) -> (Arc<Shared>, std::path::PathBuf) {
+    std::fs::create_dir_all(dir).unwrap();
+    let bin = dir.join("tincan");
+    crate::test_exec::copy_exec(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    );
+    let worker = shared_with(
+        dir,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            bin.display()
+        ),
+    );
+    let cfg = worker.config.read().unwrap().clone();
+    set_hub_tincan_pings(&cfg.state_db, true);
+    for (i, key) in keys.iter().enumerate() {
+        worker
+            .db
+            .upsert_task(key, "example/app-repo", Some(90 + i as i64))
+            .unwrap();
+        worker.db.set_status(key, "waiting").unwrap();
+    }
+    (
+        worker,
+        std::path::PathBuf::from(format!("{}.log", bin.display())),
+    )
+}
+
+fn defer_finished(worker: &Shared, cfg: &Config, key: &str) {
+    let t = worker.db.get_task(key).unwrap().unwrap();
+    crate::notify::emit(cfg, crate::notify::Event::Finished, "done", false, Some(&t));
+}
+
+/// #614: a ping deferred to the hub survives a worker restart. One a landed
+/// report carried is not reported again; one no report carried goes with the
+/// first report after the restart, once.
+#[test]
+fn worker_restart_reports_undelivered_deferred_tincan_ping_once() {
+    let d = tempfile::tempdir().unwrap();
+    let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-90", "app-91"]);
+    let cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    let deferred = |s: &Shared| s.db.meta_with_prefix(DEFERRED).unwrap();
+    let ok = || Ok(json!({"ok": true, "tincan_pings": true}));
+
+    // app-91 is deferred and a report carrying it lands.
+    defer_finished(&worker, &cfg, "app-91");
+    assert_eq!(deferred(&worker).len(), 1, "kept in the state db");
+    let mut rep = Reporter::default();
+    let first = rep.step(&worker, &cfg, &tgt).expect("boot report");
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].tincan_event, "finished");
+    rep.settle(&worker, first.events.len(), &ok());
+    assert!(deferred(&worker).is_empty(), "landed: row cleared");
+
+    // app-90 is deferred, then the worker dies before any report lands.
+    defer_finished(&worker, &cfg, "app-90");
+    assert_eq!(deferred(&worker).len(), 1);
+    drop(drain_suppressed_tincan(&cfg.state_db));
+
+    // Restart: the first report carries what is left, for the hub.
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &cfg, &tgt).expect("boot report");
+    assert_eq!(boot.events.len(), 1, "{:?}", boot.events);
+    assert_eq!(boot.events[0].task, "app-90");
+    assert_eq!(boot.events[0].tincan_event, "finished");
+    assert!(boot.events[0].tincan_only);
+    rep.settle(&worker, boot.events.len(), &ok());
+    assert!(deferred(&worker).is_empty(), "landed: row cleared");
+
+    // Another restart reports nothing more, and the worker pinged nothing.
+    let again = Reporter::default().step(&worker, &cfg, &tgt).expect("boot");
+    assert!(again.events.is_empty(), "{:?}", again.events);
+    assert!(!log.exists(), "the hub sends these, not the worker");
+}
+
+/// #614: after a restart to a hub that no longer takes pings, the worker
+/// sends a deferred ping itself, once.
+#[test]
+fn worker_restart_sends_deferred_ping_itself_when_hub_stopped_taking_them() {
+    let d = tempfile::tempdir().unwrap();
+    let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-94"]);
+    let cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    defer_finished(&worker, &cfg, "app-94");
+    drop(drain_suppressed_tincan(&cfg.state_db));
+    set_hub_tincan_pings(&cfg.state_db, false);
+
+    // The tincan queue refuses it: the row stays for the next start.
+    crate::tincan::drop_next_for_test();
+    let boot = Reporter::default().step(&worker, &cfg, &tgt).expect("boot");
+    assert!(boot.events.is_empty(), "{:?}", boot.events);
+    assert_eq!(worker.db.meta_with_prefix(DEFERRED).unwrap().len(), 1);
+    assert!(!log.exists(), "dropped: nothing sent");
+
+    // This worker's own tincan would send nothing: the row stays too.
+    let mut off = cfg.clone();
+    off.notify.tincan.enabled = false;
+    let _ = Reporter::default().step(&worker, &off, &tgt);
+    assert_eq!(worker.db.meta_with_prefix(DEFERRED).unwrap().len(), 1);
+
+    let _ = Reporter::default().step(&worker, &cfg, &tgt);
+    let got = wait_tincan_asks(&log, 1);
+    assert!(got.contains("atr finished app-94"), "{got}");
+    assert!(worker.db.meta_with_prefix(DEFERRED).unwrap().is_empty());
+    let _ = Reporter::default().step(&worker, &cfg, &tgt);
+    std::thread::sleep(Duration::from_millis(200));
+    let got = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+
+    // One left over a day ago is given up, not sent.
+    let stale = PendingTincan {
+        id: String::new(),
+        task: "app-94".into(),
+        kind: "finish".into(),
+        status: "waiting".into(),
+        repo: String::new(),
+        issue: None,
+        labels: String::new(),
+        shadow: false,
+        tincan_event: "finished".into(),
+        at: "2020-01-01T00:00:00Z".into(),
+    };
+    worker
+        .db
+        .meta_set(
+            &format!("{DEFERRED}old"),
+            &serde_json::to_string(&stale).unwrap(),
+        )
+        .unwrap();
+    let _ = Reporter::default().step(&worker, &cfg, &tgt);
+    assert!(worker.db.meta_with_prefix(DEFERRED).unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    let got = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+}
+
+/// #614: a deferred ping whose event a full report queue drops rides the
+/// next report instead of being lost.
+#[test]
+fn report_queue_overflow_keeps_deferred_tincan_ping() {
+    let d = tempfile::tempdir().unwrap();
+    let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-93"]);
+    let cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&cfg).unwrap();
+    defer_finished(&worker, &cfg, "app-93");
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &cfg, &tgt).expect("boot report");
+    assert_eq!(boot.events[0].tincan_event, "finished");
+    rep.settle(
+        &worker,
+        boot.events.len(),
+        &Err(anyhow::anyhow!("hub down")),
+    );
+
+    // The outage goes on: newer events push the deferred one out.
+    rep.queue.extend((0..MAX_QUEUED_EVENTS).map(|i| TaskEvent {
+        kind: "queue".into(),
+        task: format!("app-x{i}"),
+        status: "queued".into(),
+        ..TaskEvent::default()
+    }));
+    let _ = rep.step(&worker, &cfg, &tgt);
+    assert!(rep.queue.iter().all(|e| e.task != "app-93"), "dropped");
+    let _ = rep.step(&worker, &cfg, &tgt);
+    let back = rep.queue.last().expect("events");
+    assert_eq!(back.task, "app-93");
+    assert_eq!(back.tincan_event, "finished");
+    assert!(back.tincan_only);
+    assert_eq!(worker.db.meta_with_prefix(DEFERRED).unwrap().len(), 1);
+    assert!(!log.exists(), "still the hub's to send");
+}
+
+/// #614: the hub marks a report ping sent only once the tincan queue took
+/// it. A full queue leaves no marker, so the retried report sends it.
+#[test]
+fn hub_full_tincan_queue_leaves_no_marker_and_retry_sends() {
+    let d = tempfile::tempdir().unwrap();
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&hd).unwrap();
+    let bin = hd.join("tincan");
+    crate::test_exec::copy_exec(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    );
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            bin.display()
+        ),
+    );
+    let batch = Report {
+        worker: "m1".into(),
+        events: vec![TaskEvent {
+            kind: "finish".into(),
+            task: "app-92".into(),
+            status: "waiting".into(),
+            repo: "example/app-repo".into(),
+            issue: Some(92),
+            at: "2026-12-20T12:00:00Z".into(),
+            tincan_event: "finished".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    let markers = |s: &Shared| s.db.meta_with_prefix(TINCAN_PING_SENT).unwrap();
+
+    crate::tincan::drop_next_for_test();
+    assert_eq!(receive(&hub, batch.clone()).code, 200);
+    assert!(markers(&hub).is_empty(), "dropped: no marker");
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    assert!(!log.exists(), "dropped: nothing sent");
+
+    assert_eq!(receive(&hub, batch.clone()).code, 200);
+    let got = wait_tincan_asks(&log, 1);
+    assert!(got.contains("atr finished app-92"), "{got}");
+    assert_eq!(markers(&hub).len(), 1, "sent: marked");
+
+    assert_eq!(receive(&hub, batch).code, 200);
+    std::thread::sleep(Duration::from_millis(200));
+    let got = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        count_lines(&got, "ask"),
+        1,
+        "marked: not sent again:\n{got}"
+    );
+}
