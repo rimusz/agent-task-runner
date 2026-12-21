@@ -1,0 +1,5 @@
+{"event":"init","conversation_id":"11111111-2222-4333-8444-555555555562","init":{"cwd":"/tmp/wt","permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"11111111-2222-4333-8444-555555555562","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"11111111-2222-4333-8444-555555555562","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"I looked at the change "}}
+{"event":"step_update","step_update":{"conversation_id":"11111111-2222-4333-8444-555555555562","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"and found nothing to report.","usage":{"input_tokens":900,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":0,"total_tokens":930}}}
+{"event":"result","result":{"conversation_id":"11111111-2222-4333-8444-555555555562","status":"SUCCESS","response":"I looked at the change and found nothing to report.","duration_seconds":4.1,"num_turns":1,"usage":{"input_tokens":900,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":0,"total_tokens":930}}}

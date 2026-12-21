@@ -170,16 +170,100 @@ pub fn last_assistant_text(events: &[EventRow]) -> Option<String> {
     if let Some(t) = opencode_text(events) {
         return Some(t);
     }
-    for ev in events.iter().rev() {
+    let values = event_values(events);
+    if let Some(t) = agy_text(&values) {
+        return Some(t);
+    }
+    values
+        .iter()
+        .rev()
+        .filter_map(assistant_text)
+        .find(|t| !t.trim().is_empty())
+}
+
+/// Every JSON value in `events`, in order. A row that is not one JSON value
+/// is read line by line (agy stream-json has no `type`, so the runner saves
+/// its whole stdout as one `stdout` row, #618); blank and non-JSON lines are
+/// skipped.
+fn event_values(events: &[EventRow]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for ev in events {
         if let Ok(v) = serde_json::from_str::<Value>(&ev.raw) {
-            if let Some(t) = assistant_text(&v) {
-                if !t.trim().is_empty() {
+            out.push(v);
+            continue;
+        }
+        out.extend(
+            ev.raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok()),
+        );
+    }
+    out
+}
+
+/// Antigravity's final message (#618). The last successful `result` event's
+/// `response` (stream-json), or the `response` of a plain `--output-format
+/// json` object; without either, the answer from the `text_delta`s (see
+/// [`agy_answer_deltas`]).
+fn agy_text(values: &[Value]) -> Option<String> {
+    let non_empty = |t: &str| (!t.trim().is_empty()).then(|| t.trim().to_string());
+    for v in values.iter().rev() {
+        let inner = match v.get("event").and_then(|e| e.as_str()) {
+            Some("result") => v.get("result").unwrap_or(v),
+            None if v.get("conversation_id").is_some() => v,
+            _ => continue,
+        };
+        let ok = inner
+            .get("status")
+            .and_then(|s| s.as_str())
+            .is_none_or(|s| s.eq_ignore_ascii_case("SUCCESS"));
+        if let Some(t) = inner.get("response").and_then(|r| r.as_str()) {
+            if ok {
+                if let Some(t) = non_empty(t) {
                     return Some(t);
                 }
             }
         }
     }
-    None
+    non_empty(&agy_answer_deltas(values))
+}
+
+/// The `text_delta`s of every `agent_response` step after the last tool or
+/// user step (all of them when there is none), in order. An answer can span
+/// several `agent_response` steps; each step's text is ended with a newline
+/// so two steps do not run into one line.
+fn agy_answer_deltas(values: &[Value]) -> String {
+    let mut steps: Vec<(Option<&Value>, String)> = Vec::new();
+    let updates = values
+        .iter()
+        .filter(|v| v.get("event").and_then(|e| e.as_str()) == Some("step_update"))
+        .filter_map(|v| v.get("step_update"));
+    for step in updates {
+        let ty = step.get("step_type").and_then(|t| t.as_str()).unwrap_or("");
+        if matches!(ty, "tool" | "user_input") || step.get("tool_name").is_some() {
+            steps.clear();
+            continue;
+        }
+        if ty != "agent_response" {
+            continue;
+        }
+        let Some(delta) = step.get("text_delta").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        let index = step.get("step_index");
+        match steps.last_mut() {
+            Some((i, text)) if *i == index => text.push_str(delta),
+            _ => steps.push((index, delta.to_string())),
+        }
+    }
+    steps
+        .iter()
+        .map(|(_, t)| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn commands_from_events(events: &[EventRow]) -> Vec<String> {
@@ -1177,5 +1261,95 @@ mod grok_stream_tests {
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#,
         )];
         assert_eq!(last_assistant_text(&events).as_deref(), Some("hi"));
+    }
+
+    const AGY_PASS: &str = include_str!("../tests/fixtures/agy/verdict-pass.jsonl");
+    const AGY_NO_VERDICT: &str = include_str!("../tests/fixtures/agy/no-verdict.jsonl");
+    const AGY_SINGLE_JSON: &str = include_str!("../tests/fixtures/usage/agy-first.json");
+
+    /// agy stdout as the runner saves it: one `stdout` row (#618).
+    fn agy_stdout(blob: &str) -> Vec<EventRow> {
+        vec![ev(blob.trim())]
+    }
+
+    #[test]
+    fn agy_multi_line_jsonl_gives_the_final_message_and_its_verdict() {
+        let text = last_assistant_text(&agy_stdout(AGY_PASS)).expect("agy final message");
+        assert_eq!(text, "All 12 tests pass on the branch.\nVERDICT: PASS");
+        let (verdict, _) = crate::lane_verdict::parse(&text).expect("a verdict");
+        assert_eq!(verdict, crate::lane_verdict::Verdict::Pass);
+    }
+
+    #[test]
+    fn agy_jsonl_without_a_verdict_line_still_has_no_verdict() {
+        let text = last_assistant_text(&agy_stdout(AGY_NO_VERDICT)).expect("agy final message");
+        assert_eq!(text, "I looked at the change and found nothing to report.");
+        assert_eq!(crate::lane_verdict::parse(&text), None);
+    }
+
+    #[test]
+    fn agy_without_a_result_event_falls_back_to_the_last_text_deltas() {
+        let cut: String = AGY_PASS
+            .lines()
+            .filter(|l| !l.contains(r#""event":"result""#))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let text = last_assistant_text(&agy_stdout(&cut)).expect("agy text deltas");
+        assert_eq!(text, "All 12 tests pass on the branch.\nVERDICT: PASS");
+    }
+
+    #[test]
+    fn agy_answer_split_over_several_steps_is_kept_whole_without_a_result_event() {
+        let c = "11111111-2222-4333-8444-555555555563";
+        let step = |i: u32, ty: &str, extra: &str| {
+            format!(
+                r#"{{"event":"step_update","step_update":{{"conversation_id":"{c}","step_index":{i},"state":"DONE","step_type":"{ty}"{extra}}}}}"#
+            )
+        };
+        let blob = [
+            step(0, "user_input", ""),
+            step(
+                1,
+                "agent_response",
+                r#","text_delta":"Running the tests first.""#,
+            ),
+            step(2, "tool", r#","tool_name":"run_command""#),
+            step(
+                3,
+                "agent_response",
+                r#","text_delta":"Tests pass.\nVERDICT: PASS""#,
+            ),
+            step(4, "agent_response", r#","text_delta":"Loops: 5/5""#),
+        ]
+        .join("\n");
+        let text = last_assistant_text(&agy_stdout(&blob)).expect("agy text deltas");
+        assert_eq!(text, "Tests pass.\nVERDICT: PASS\nLoops: 5/5");
+        let (verdict, _) = crate::lane_verdict::parse(&text).expect("a verdict");
+        assert_eq!(verdict, crate::lane_verdict::Verdict::Pass);
+    }
+
+    #[test]
+    fn agy_failed_result_is_not_taken_as_the_final_message() {
+        let failed = AGY_NO_VERDICT.replace(
+            r#""status":"SUCCESS","response":"I looked at the change and found nothing to report.""#,
+            r#""status":"ERROR","response":"quota exceeded""#,
+        );
+        assert_ne!(failed, AGY_NO_VERDICT);
+        let text = last_assistant_text(&agy_stdout(&failed)).expect("agy text deltas");
+        assert_eq!(text, "I looked at the change and found nothing to report.");
+    }
+
+    #[test]
+    fn agy_single_json_output_still_works() {
+        assert_eq!(
+            last_assistant_text(&agy_stdout(AGY_SINGLE_JSON)).as_deref(),
+            Some("pong")
+        );
+    }
+
+    #[test]
+    fn a_multi_line_stdout_row_of_another_cli_is_read_line_by_line() {
+        let blob = "{\"type\":\"system\"}\nnot json\n\n{\"type\":\"result\",\"result\":\"done\"}";
+        assert_eq!(last_assistant_text(&[ev(blob)]).as_deref(), Some("done"));
     }
 }
