@@ -253,6 +253,9 @@ pub fn note_report(
         return;
     }
     for e in events {
+        if e.tincan_only {
+            continue;
+        }
         let task = clean(&e.task);
         if !watched_key(&task) {
             continue;

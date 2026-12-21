@@ -782,7 +782,8 @@ impl Db {
         let mut st = conn.prepare(
             "SELECT t.key, t.status, COALESCE(t.repo, ''), t.issue, t.role,
                  COALESCE(t.parent_key, ''),
-                 COALESCE((SELECT MAX(r.id) FROM runs r WHERE r.task_key = t.key), 0)
+                 COALESCE((SELECT MAX(r.id) FROM runs r WHERE r.task_key = t.key), 0),
+                 t.shadow
              FROM tasks t",
         )?;
         let rows = st
@@ -795,6 +796,7 @@ impl Db {
                     role: r.get(4)?,
                     parent: r.get(5)?,
                     last_run: r.get(6)?,
+                    shadow: r.get::<_, i64>(7)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

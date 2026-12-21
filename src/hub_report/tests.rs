@@ -41,6 +41,7 @@ fn row(key: &str, status: &str, last_run: i64) -> TaskReportRow {
         role: "worker".into(),
         parent: String::new(),
         last_run,
+        shadow: false,
     }
 }
 
@@ -2333,5 +2334,1597 @@ fn a_doorbell_answer_drops_a_stale_upgrade_grant() {
     assert!(
         rep.step(&s, &cfg, &tgt).is_none(),
         "backs off after a doorbell"
+    );
+}
+
+fn count_lines(text: &str, needle: &str) -> usize {
+    text.lines().filter(|l| *l == needle).count()
+}
+
+fn wait_tincan_asks(log: &std::path::Path, want: usize) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let got = std::fs::read_to_string(log).unwrap_or_default();
+        if count_lines(&got, "ask") >= want
+            && count_lines(&got, "ops-bot") >= want
+            && count_lines(&got, "---") >= want
+        {
+            return got;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {want} tincan asks; got:\n{got}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn worker_with_hub_url_skips_tincan_on_finish_and_standalone_still_sends() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let w_bin = wd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    set_hub_tincan_pings(&w_cfg.state_db, true);
+    worker
+        .db
+        .upsert_task("app-1", "example/app-repo", Some(7))
+        .unwrap();
+    worker.db.set_status("app-1", "waiting").unwrap();
+    let w_task = worker.db.get_task("app-1").unwrap().unwrap();
+    let w_card =
+        crate::telegram::alert::build_task_alert(&worker, &w_cfg, Event::Finished, "done", &w_task);
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-1",
+        false,
+        Some(&w_task),
+    );
+    crate::notify::emit_alert(
+        &w_cfg,
+        Event::Finished,
+        "finished app-1",
+        &w_card,
+        false,
+        Some(&w_task),
+    );
+
+    let sd = d.path().join("standalone");
+    std::fs::create_dir_all(&sd).unwrap();
+    let s_bin = sd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &s_bin);
+    let standalone = shared_with(
+        &sd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            s_bin.display()
+        ),
+    );
+    let s_cfg = standalone.config.read().unwrap().clone();
+    standalone
+        .db
+        .upsert_task("app-2", "example/app-repo", Some(8))
+        .unwrap();
+    standalone.db.set_status("app-2", "waiting").unwrap();
+    let s_task = standalone.db.get_task("app-2").unwrap().unwrap();
+    crate::notify::emit(
+        &s_cfg,
+        Event::Finished,
+        "finished app-2",
+        false,
+        Some(&s_task),
+    );
+
+    let s_log = std::path::PathBuf::from(format!("{}.log", s_bin.display()));
+    let got = wait_tincan_asks(&s_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert_eq!(count_lines(&got, "ops-bot"), 1, "{got}");
+    assert!(got.contains("atr finished app-2"), "{got}");
+
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    assert!(
+        !w_log.exists(),
+        "worker with hub_url must not call tincan: {}",
+        std::fs::read_to_string(&w_log).unwrap_or_default()
+    );
+}
+
+#[test]
+fn hub_receive_sends_tincan_for_finish_and_fail_only() {
+    let d = tempfile::tempdir().unwrap();
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&hd).unwrap();
+    let bin = hd.join("tincan");
+    crate::test_exec::copy_exec(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    );
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            bin.display()
+        ),
+    );
+
+    // Heartbeat with no events sends nothing.
+    let hb = receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            ..Report::default()
+        },
+    );
+    assert_eq!(hb.code, 200);
+
+    // Queue, start, and shadow events send nothing.
+    let ignored = receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            events: vec![
+                TaskEvent {
+                    kind: "queue".into(),
+                    task: "app-q".into(),
+                    status: "queued".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(1),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "start".into(),
+                    task: "app-s".into(),
+                    status: "running".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(2),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-shadow".into(),
+                    status: "waiting".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(3),
+                    shadow: true,
+                    tincan_event: "finished".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-unsuppressed".into(),
+                    status: "waiting".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(4),
+                    ..TaskEvent::default()
+                },
+            ],
+            ..Report::default()
+        },
+    );
+    assert_eq!(ignored.code, 200);
+
+    // One finish and three fail statuses (failed, needs_attention, cancelled).
+    let accepted = receive(
+        &hub,
+        Report {
+            worker: "m1".into(),
+            events: vec![
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-10".into(),
+                    status: "waiting".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(10),
+                    tincan_event: "finished".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-11".into(),
+                    status: "failed".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(11),
+                    tincan_event: "failed".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-12".into(),
+                    status: "needs_attention".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(12),
+                    tincan_event: "needs_attention".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-13".into(),
+                    status: "cancelled".into(),
+                    repo: "example/app-repo".into(),
+                    issue: Some(13),
+                    tincan_event: "cancelled".into(),
+                    ..TaskEvent::default()
+                },
+            ],
+            ..Report::default()
+        },
+    );
+    assert_eq!(accepted.code, 200);
+
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    let got = wait_tincan_asks(&log, 4);
+    assert_eq!(count_lines(&got, "ask"), 4, "{got}");
+    assert_eq!(count_lines(&got, "ops-bot"), 4, "{got}");
+    assert!(got.contains("atr finished app-10"), "{got}");
+    assert!(
+        got.contains("task=app-10 event=finished worker=m1 status=waiting repo=example/app-repo issue=https://github.com/example/app-repo/issues/10"),
+        "{got}"
+    );
+    assert!(got.contains("atr failed app-11"), "{got}");
+    assert!(got.contains("atr needs_attention app-12"), "{got}");
+    assert!(got.contains("atr cancelled app-13"), "{got}");
+    assert!(!got.contains("app-q"), "{got}");
+    assert!(!got.contains("app-s"), "{got}");
+    assert!(!got.contains("app-shadow"), "{got}");
+    assert!(!got.contains("app-unsuppressed"), "{got}");
+    assert!(!got.contains("branch="), "{got}");
+    assert!(!got.contains("sha="), "{got}");
+    assert!(!got.contains("pr="), "{got}");
+}
+
+#[test]
+fn hub_receive_sends_nothing_when_tincan_disabled_and_respects_filter() {
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    // Disabled [notify.tincan] on the hub sends nothing.
+    let off_dir = d.path().join("hub-off");
+    std::fs::create_dir_all(&off_dir).unwrap();
+    let off_bin = off_dir.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &off_bin);
+    let hub_off = shared_with(
+        &off_dir,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = false\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            off_bin.display()
+        ),
+    );
+    let r = receive(
+        &hub_off,
+        Report {
+            worker: "m1".into(),
+            events: vec![
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-20".into(),
+                    status: "waiting".into(),
+                    tincan_event: "finished".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-21".into(),
+                    status: "failed".into(),
+                    tincan_event: "failed".into(),
+                    ..TaskEvent::default()
+                },
+            ],
+            ..Report::default()
+        },
+    );
+    assert_eq!(r.code, 200);
+    // It does not take the worker's pings either: the worker keeps them.
+    assert_eq!(r.body["tincan_pings"], false);
+
+    // Filtered [notify.tincan] on the hub sends only matching events.
+    let flt_dir = d.path().join("hub-filter");
+    std::fs::create_dir_all(&flt_dir).unwrap();
+    let flt_bin = flt_dir.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &flt_bin);
+    let hub_flt = shared_with(
+        &flt_dir,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\nevents = [\"failed\"]\n",
+            flt_bin.display()
+        ),
+    );
+    let r = receive(
+        &hub_flt,
+        Report {
+            worker: "m1".into(),
+            events: vec![
+                TaskEvent {
+                    kind: "finish".into(),
+                    task: "app-30".into(),
+                    status: "waiting".into(),
+                    tincan_event: "finished".into(),
+                    ..TaskEvent::default()
+                },
+                TaskEvent {
+                    kind: "fail".into(),
+                    task: "app-31".into(),
+                    status: "failed".into(),
+                    tincan_event: "failed".into(),
+                    ..TaskEvent::default()
+                },
+            ],
+            ..Report::default()
+        },
+    );
+    assert_eq!(r.code, 200);
+    assert_eq!(r.body["tincan_pings"], true);
+    let flt_log = std::path::PathBuf::from(format!("{}.log", flt_bin.display()));
+    let got = wait_tincan_asks(&flt_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert_eq!(count_lines(&got, "ops-bot"), 1, "{got}");
+    assert!(got.contains("atr failed app-31"), "{got}");
+    assert!(!got.contains("app-30"), "{got}");
+
+    let off_log = std::path::PathBuf::from(format!("{}.log", off_bin.display()));
+    assert!(
+        !off_log.exists(),
+        "disabled tincan must send nothing: {}",
+        std::fs::read_to_string(&off_log).unwrap_or_default()
+    );
+}
+
+#[test]
+fn worker_with_hub_url_still_sends_non_hub_events_and_child_tasks() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let bin = wd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &bin);
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            bin.display()
+        ),
+    );
+    let cfg = worker.config.read().unwrap().clone();
+    set_hub_tincan_pings(&cfg.state_db, true);
+
+    // Reportable worker task.
+    worker
+        .db
+        .upsert_task("app-1", "example/app-repo", Some(7))
+        .unwrap();
+    worker.db.set_status("app-1", "needs_attention").unwrap();
+    let task = worker.db.get_task("app-1").unwrap().unwrap();
+
+    // Child task (non-reportable because parent_key is set).
+    worker
+        .db
+        .upsert_task("app-1-child", "example/app-repo", Some(7))
+        .unwrap();
+    worker.db.set_parent_key("app-1-child", "app-1").unwrap();
+    worker.db.set_status("app-1-child", "waiting").unwrap();
+    let child = worker.db.get_task("app-1-child").unwrap().unwrap();
+
+    // Non-reportable plan / assistant / TUI tasks also stay local.
+    let mut plan = task.clone();
+    plan.role = "plan".into();
+    assert!(!hub_handles_tincan(&cfg, Event::Finished, Some(&plan)));
+    let mut assistant = task.clone();
+    assistant.key = "tg123".into();
+    assert!(!hub_handles_tincan(&cfg, Event::Finished, Some(&assistant)));
+    let mut tui = task.clone();
+    tui.key = "cli-1".into();
+    assert!(!hub_handles_tincan(&cfg, Event::Finished, Some(&tui)));
+    // Reportable task finish/fail/needs_attention/cancelled are hub-handled.
+    assert!(hub_handles_tincan(&cfg, Event::Finished, Some(&task)));
+    assert!(hub_handles_tincan(&cfg, Event::Failed, Some(&task)));
+    assert!(hub_handles_tincan(&cfg, Event::NeedsAttention, Some(&task)));
+    assert!(hub_handles_tincan(&cfg, Event::Cancelled, Some(&task)));
+
+    // 1. Stall on reportable task.
+    let stall_card =
+        crate::telegram::alert::build_task_alert(&worker, &cfg, Event::Stalled, "stalled", &task);
+    emit_task_alert(&worker, &cfg, Event::Stalled, "stalled", &stall_card, &task);
+
+    // 2. Cap park on reportable task (status = needs_attention, event = CapReached).
+    let cap_body = "run wall-clock cap exceeded after 10m (retries 2/2); parked";
+    let cap_card =
+        crate::telegram::alert::build_task_alert(&worker, &cfg, Event::CapReached, cap_body, &task);
+    emit_task_alert(&worker, &cfg, Event::CapReached, cap_body, &cap_card, &task);
+
+    // 3. Held on reportable task.
+    crate::notify::emit(&cfg, Event::Held, "held app-1", false, Some(&task));
+
+    // 4. Waiting for input on reportable task.
+    crate::notify::emit(
+        &cfg,
+        Event::WaitingForInput,
+        "waiting for input app-1",
+        false,
+        Some(&task),
+    );
+
+    // 5 & 6. Upgrade done and upgrade failed (no task).
+    crate::notify::emit(&cfg, Event::UpgradeDone, "upgraded to v0.2.0", false, None);
+    crate::notify::emit(&cfg, Event::UpgradeFailed, "upgrade failed", false, None);
+
+    // 7 & 8. Child task finish and fail.
+    let child_card = crate::telegram::alert::build_task_alert(
+        &worker,
+        &cfg,
+        Event::Finished,
+        "child done",
+        &child,
+    );
+    emit_task_alert(
+        &worker,
+        &cfg,
+        Event::Finished,
+        "child done",
+        &child_card,
+        &child,
+    );
+    crate::notify::emit(&cfg, Event::Failed, "child failed", false, Some(&child));
+
+    // Reportable task finish must still be skipped on the worker.
+    crate::notify::emit(&cfg, Event::Finished, "finished app-1", false, Some(&task));
+
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    let got = wait_tincan_asks(&log, 8);
+    assert_eq!(count_lines(&got, "ask"), 8, "{got}");
+    assert!(got.contains("atr stalled app-1"), "{got}");
+    assert!(got.contains("atr cap_reached app-1"), "{got}");
+    assert!(got.contains(cap_body), "{got}");
+    assert!(got.contains("atr held app-1"), "{got}");
+    assert!(got.contains("atr waiting_for_input app-1"), "{got}");
+    assert!(got.contains("atr upgrade_done -"), "{got}");
+    assert!(got.contains("atr upgrade_failed -"), "{got}");
+    assert!(got.contains("atr finished app-1-child"), "{got}");
+    assert!(got.contains("atr failed app-1-child"), "{got}");
+    assert!(!got.contains("atr finished app-1\n"), "{got}");
+}
+
+#[test]
+fn hub_receive_dedupes_retried_report_tincan_pings() {
+    let d = tempfile::tempdir().unwrap();
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&hd).unwrap();
+    let bin = hd.join("tincan");
+    crate::test_exec::copy_exec(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh"),
+        &bin,
+    );
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            bin.display()
+        ),
+    );
+
+    let batch = Report {
+        worker: "m1".into(),
+        events: vec![
+            TaskEvent {
+                kind: "finish".into(),
+                task: "app-40".into(),
+                status: "waiting".into(),
+                repo: "example/app-repo".into(),
+                issue: Some(40),
+                at: "2026-12-20T12:00:00Z".into(),
+                tincan_event: "finished".into(),
+                ..TaskEvent::default()
+            },
+            TaskEvent {
+                kind: "fail".into(),
+                task: "app-41".into(),
+                status: "failed".into(),
+                repo: "example/app-repo".into(),
+                issue: Some(41),
+                at: "2026-12-20T12:00:01Z".into(),
+                tincan_event: "failed".into(),
+                ..TaskEvent::default()
+            },
+        ],
+        ..Report::default()
+    };
+
+    // First receive sends both pings.
+    assert_eq!(receive(&hub, batch.clone()).code, 200);
+    // Retried receive of the exact same events sends nothing.
+    assert_eq!(receive(&hub, batch).code, 200);
+
+    // A later run of app-40 with a new timestamp sends one new ping (3 total).
+    let newer = Report {
+        worker: "m1".into(),
+        events: vec![TaskEvent {
+            kind: "finish".into(),
+            task: "app-40".into(),
+            status: "waiting".into(),
+            repo: "example/app-repo".into(),
+            issue: Some(40),
+            at: "2026-12-20T12:05:00Z".into(),
+            tincan_event: "finished".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, newer).code, 200);
+
+    let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
+    let got = wait_tincan_asks(&log, 3);
+    assert_eq!(count_lines(&got, "ask"), 3, "{got}");
+    assert_eq!(count_lines(&got, "ops-bot"), 3, "{got}");
+    assert_eq!(
+        got.matches("atr finished app-40").count(),
+        2,
+        "first + newer run only:\n{got}"
+    );
+    assert_eq!(
+        got.matches("atr failed app-41").count(),
+        1,
+        "retried fail must not ask twice:\n{got}"
+    );
+}
+
+#[test]
+fn cancelled_run_worker_skips_and_hub_pings_cancelled_from_outcome() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-50", "example/app-repo", Some(50))
+        .unwrap();
+    worker.db.set_status("app-50", "running").unwrap();
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    let boot_reply = receive(&hub, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // Match scheduler/execute.rs: a cancelled run stores status `failed` with
+    // run outcome `cancelled` and emits `Event::Cancelled`.
+    let run_id = worker.db.start_run("app-50", "claude", "").unwrap();
+    worker
+        .db
+        .finish_run(run_id, "cancelled", Some(130))
+        .unwrap();
+    worker.db.set_status("app-50", "failed").unwrap();
+    let task = worker.db.get_task("app-50").unwrap().unwrap();
+    assert!(hub_handles_tincan(&w_cfg, Event::Cancelled, Some(&task)));
+    crate::notify::emit(
+        &w_cfg,
+        Event::Cancelled,
+        "cancelled app-50",
+        false,
+        Some(&task),
+    );
+
+    let report = rep
+        .step(&worker, &w_cfg, &tgt)
+        .expect("cancelled report due");
+    assert_eq!(report.events.len(), 1);
+    assert_eq!(report.events[0].kind, "fail");
+    assert_eq!(report.events[0].status, "failed");
+    assert_eq!(report.events[0].outcome, "cancelled");
+    assert_eq!(report.events[0].tincan_event, "cancelled");
+
+    assert_eq!(receive(&hub, report).code, 200);
+
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let got = wait_tincan_asks(&h_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert!(got.contains("atr cancelled app-50"), "{got}");
+    assert!(!got.contains("atr failed app-50"), "{got}");
+
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    assert!(
+        !w_log.exists(),
+        "worker must skip local tincan for cancelled reportable task: {}",
+        std::fs::read_to_string(&w_log).unwrap_or_default()
+    );
+}
+
+#[test]
+fn cap_park_and_compare_win_ping_locally_once_and_hub_skips_duplicate() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             events = [\"cap_reached\", \"compare\", \"finished\", \"needs_attention\"]\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-60", "example/app-repo", Some(60))
+        .unwrap();
+    worker.db.set_status("app-60", "running").unwrap();
+    worker
+        .db
+        .upsert_task("app-61", "example/app-repo", Some(61))
+        .unwrap();
+    worker.db.set_task_role("app-61", "compare").unwrap();
+    worker.db.set_status("app-61", "waiting").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    let boot_reply = receive(&hub, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // 1. Cap park: status becomes `needs_attention` with cap_exhausted result text
+    //    and worker emits `Event::CapReached`.
+    let cap_msg = "run wall-clock cap exceeded after 10m (retries 2/2); parked";
+    worker
+        .db
+        .set_task_result("app-60", cap_msg, "", None)
+        .unwrap();
+    worker.db.set_status("app-60", "needs_attention").unwrap();
+    let t60 = worker.db.get_task("app-60").unwrap().unwrap();
+    let c60 =
+        crate::telegram::alert::build_task_alert(&worker, &w_cfg, Event::CapReached, cap_msg, &t60);
+    emit_task_alert(&worker, &w_cfg, Event::CapReached, cap_msg, &c60, &t60);
+
+    // 2. Compare win: parent promoted to `worker` + `waiting` with compare_decision
+    //    (and no run of its own) and worker emits `Event::Compare`.
+    worker.db.set_task_role("app-61", "worker").unwrap();
+    worker
+        .db
+        .set_compare_decision("app-61", r#"{"winner":"app-61-a","reason":"cleaner"}"#)
+        .unwrap();
+    worker.db.set_status("app-61", "waiting").unwrap();
+    let t61 = worker.db.get_task("app-61").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Compare,
+        "compare app-61: app-61-a won",
+        false,
+        Some(&t61),
+    );
+
+    let report = rep
+        .step(&worker, &w_cfg, &tgt)
+        .expect("cap park + compare win report due");
+    assert_eq!(report.events.len(), 2, "{:?}", report.events);
+    assert!(
+        report.events.iter().all(|e| e.tincan_event.is_empty()),
+        "both local-pinged transitions must leave tincan_event empty: {:?}",
+        report.events
+    );
+    assert_eq!(receive(&hub, report).code, 200);
+
+    // Send one normal finish as a synchronization barrier on the hub tincan log.
+    let barrier = Report {
+        worker: "m1".into(),
+        events: vec![TaskEvent {
+            kind: "finish".into(),
+            task: "app-62".into(),
+            status: "waiting".into(),
+            repo: "example/app-repo".into(),
+            issue: Some(62),
+            at: "2026-12-20T12:10:00Z".into(),
+            tincan_event: "finished".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, barrier).code, 200);
+
+    // Worker sent exactly one ask for each local event.
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let w_got = wait_tincan_asks(&w_log, 2);
+    assert_eq!(count_lines(&w_got, "ask"), 2, "{w_got}");
+    assert!(w_got.contains("atr cap_reached app-60"), "{w_got}");
+    assert!(w_got.contains("atr compare app-61"), "{w_got}");
+
+    // Hub sent only the barrier event and skipped both local-pinged transitions.
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let h_got = wait_tincan_asks(&h_log, 1);
+    assert_eq!(count_lines(&h_got, "ask"), 1, "{h_got}");
+    assert!(h_got.contains("atr finished app-62"), "{h_got}");
+    assert!(!h_got.contains("app-60"), "{h_got}");
+    assert!(!h_got.contains("app-61"), "{h_got}");
+}
+
+#[test]
+fn interrupt_and_empty_inbox_to_waiting_send_no_tincan_while_real_events_do() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    // Baseline tasks:
+    // - app-70: interrupted with no pending messages -> parks `waiting` without notify_run
+    // - app-71: claimed with empty inbox -> returns to `waiting` without notify_run
+    // - app-72..75: real Finished, Failed, NeedsAttention, Cancelled via worker notify
+    for (key, status) in [
+        ("app-70", "running"),
+        ("app-71", "queued"),
+        ("app-72", "running"),
+        ("app-73", "running"),
+        ("app-74", "running"),
+        ("app-75", "running"),
+    ] {
+        worker
+            .db
+            .upsert_task(key, "example/app-repo", None)
+            .unwrap();
+        worker.db.set_status(key, status).unwrap();
+    }
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    let boot_reply = receive(&hub, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // 1. Interrupt with no pending messages: last_run = "interrupted", status = "waiting", NO notify_run.
+    let r70 = worker.db.start_run("app-70", "claude", "").unwrap();
+    worker.db.finish_run(r70, "interrupted", Some(130)).unwrap();
+    worker.db.set_status("app-70", "waiting").unwrap();
+
+    // 2. Empty-inbox claim: queued -> waiting with NO notify_run.
+    worker.db.set_status("app-71", "waiting").unwrap();
+
+    // 3..6. Real Finished, Failed, NeedsAttention, Cancelled on reportable tasks.
+    let r72 = worker.db.start_run("app-72", "claude", "").unwrap();
+    worker.db.finish_run(r72, "success", Some(0)).unwrap();
+    worker.db.set_status("app-72", "waiting").unwrap();
+    let t72 = worker.db.get_task("app-72").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-72",
+        false,
+        Some(&t72),
+    );
+
+    let r73 = worker.db.start_run("app-73", "claude", "").unwrap();
+    worker.db.finish_run(r73, "error", Some(1)).unwrap();
+    worker.db.set_status("app-73", "failed").unwrap();
+    let t73 = worker.db.get_task("app-73").unwrap().unwrap();
+    crate::notify::emit(&w_cfg, Event::Failed, "failed app-73", false, Some(&t73));
+
+    worker.db.set_status("app-74", "needs_attention").unwrap();
+    let t74 = worker.db.get_task("app-74").unwrap().unwrap();
+    let c74 = crate::telegram::alert::build_task_alert(
+        &worker,
+        &w_cfg,
+        Event::NeedsAttention,
+        "needs attention",
+        &t74,
+    );
+    emit_task_alert(
+        &worker,
+        &w_cfg,
+        Event::NeedsAttention,
+        "needs attention",
+        &c74,
+        &t74,
+    );
+
+    let r75 = worker.db.start_run("app-75", "claude", "").unwrap();
+    worker.db.finish_run(r75, "cancelled", Some(130)).unwrap();
+    worker.db.set_status("app-75", "failed").unwrap();
+    let t75 = worker.db.get_task("app-75").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Cancelled,
+        "cancelled app-75",
+        false,
+        Some(&t75),
+    );
+
+    let report = rep.step(&worker, &w_cfg, &tgt).expect("report due");
+    assert_eq!(report.events.len(), 6, "{:?}", report.events);
+    let by_task = |k: &str| report.events.iter().find(|e| e.task == k).unwrap();
+    assert_eq!(by_task("app-70").kind, "fail");
+    assert_eq!(by_task("app-70").status, "waiting");
+    assert!(by_task("app-70").tincan_event.is_empty());
+    assert_eq!(by_task("app-71").kind, "finish");
+    assert_eq!(by_task("app-71").status, "waiting");
+    assert!(by_task("app-71").tincan_event.is_empty());
+    assert_eq!(by_task("app-72").tincan_event, "finished");
+    assert_eq!(by_task("app-73").tincan_event, "failed");
+    assert_eq!(by_task("app-74").tincan_event, "needs_attention");
+    assert_eq!(by_task("app-75").tincan_event, "cancelled");
+
+    assert_eq!(receive(&hub, report).code, 200);
+
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let h_got = wait_tincan_asks(&h_log, 4);
+    assert_eq!(count_lines(&h_got, "ask"), 4, "{h_got}");
+    assert!(h_got.contains("atr finished app-72"), "{h_got}");
+    assert!(h_got.contains("atr failed app-73"), "{h_got}");
+    assert!(h_got.contains("atr needs_attention app-74"), "{h_got}");
+    assert!(h_got.contains("atr cancelled app-75"), "{h_got}");
+    assert!(!h_got.contains("app-70"), "{h_got}");
+    assert!(!h_got.contains("app-71"), "{h_got}");
+
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    assert!(
+        !w_log.exists(),
+        "worker must not send local tincan for suppressed events: {}",
+        std::fs::read_to_string(&w_log).unwrap_or_default()
+    );
+}
+
+#[test]
+fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabel() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-80", "example/app-repo", Some(80))
+        .unwrap();
+    worker.db.set_status("app-80", "running").unwrap();
+    worker
+        .db
+        .upsert_task("app-81", "example/app-repo", Some(81))
+        .unwrap();
+    worker.db.set_status("app-81", "running").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    let boot_reply = receive(&hub, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // Case 1: `finish_waiting` sets `waiting`, then `Reporter::step` runs during
+    // `output::finalize` before `notify_run_key(Finished)`.
+    let r80 = worker.db.start_run("app-80", "claude", "").unwrap();
+    worker.db.finish_run(r80, "success", Some(0)).unwrap();
+    worker.db.set_status("app-80", "waiting").unwrap();
+
+    let overlap = rep.step(&worker, &w_cfg, &tgt).expect("overlap report");
+    assert_eq!(overlap.events.len(), 1);
+    assert_eq!(overlap.events[0].task, "app-80");
+    assert_eq!(overlap.events[0].kind, "finish");
+    assert!(overlap.events[0].tincan_event.is_empty());
+    let overlap_reply = receive(&hub, overlap);
+    assert_eq!(overlap_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(overlap_reply.body));
+
+    // Now `finalize` completes and `notify_run_key(Finished)` runs.
+    let t80 = worker.db.get_task("app-80").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-80",
+        false,
+        Some(&t80),
+    );
+    let after_finalize = rep
+        .step(&worker, &w_cfg, &tgt)
+        .expect("suppressed finished must still be reported");
+    assert_eq!(after_finalize.events.len(), 1);
+    assert_eq!(after_finalize.events[0].task, "app-80");
+    assert_eq!(after_finalize.events[0].kind, "finish");
+    assert_eq!(after_finalize.events[0].tincan_event, "finished");
+    assert!(after_finalize.events[0].tincan_only);
+    let after_reply = receive(&hub, after_finalize);
+    assert_eq!(after_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(after_reply.body));
+
+    // A later silent interrupt to `waiting` on app-80 must NOT inherit a label.
+    let r80b = worker.db.start_run("app-80", "claude", "").unwrap();
+    worker
+        .db
+        .finish_run(r80b, "interrupted", Some(130))
+        .unwrap();
+    worker.db.set_status("app-80", "waiting").unwrap();
+    let silent = rep.step(&worker, &w_cfg, &tgt).expect("interrupt report");
+    assert_eq!(silent.events[0].task, "app-80");
+    assert!(silent.events[0].tincan_event.is_empty());
+    let silent_reply = receive(&hub, silent);
+    assert_eq!(silent_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(silent_reply.body));
+
+    // Case 2: `finish_waiting` sees a pending follow-up and sets `queued`,
+    // then calls `notify_run_key(Finished)`. Live status is non-terminal
+    // (`queued`), so the worker sends locally and nothing is stranded.
+    let r81 = worker.db.start_run("app-81", "claude", "").unwrap();
+    worker.db.finish_run(r81, "success", Some(0)).unwrap();
+    worker.db.set_status("app-81", "queued").unwrap();
+    let t81 = worker.db.get_task("app-81").unwrap().unwrap();
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&t81)));
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-81",
+        false,
+        Some(&t81),
+    );
+    let queued_rep = rep.step(&worker, &w_cfg, &tgt).expect("queue report");
+    assert_eq!(queued_rep.events[0].task, "app-81");
+    assert_eq!(queued_rep.events[0].kind, "queue");
+    assert!(queued_rep.events[0].tincan_event.is_empty());
+    let queued_reply = receive(&hub, queued_rep);
+    assert_eq!(queued_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(queued_reply.body));
+
+    // A later empty-inbox return to `waiting` on app-81 must NOT ping either.
+    worker.db.set_status("app-81", "waiting").unwrap();
+    let empty_rep = rep
+        .step(&worker, &w_cfg, &tgt)
+        .expect("empty inbox waiting report");
+    assert_eq!(empty_rep.events[0].task, "app-81");
+    assert_eq!(empty_rep.events[0].kind, "finish");
+    assert!(empty_rep.events[0].tincan_event.is_empty());
+    let empty_reply = receive(&hub, empty_rep);
+    assert_eq!(empty_reply.code, 200);
+    rep.settle(&worker, 1, &Ok(empty_reply.body));
+
+    // Barrier event on the hub to ensure all hub tincan worker jobs flushed.
+    let barrier = Report {
+        worker: "m1".into(),
+        events: vec![TaskEvent {
+            kind: "finish".into(),
+            task: "app-82".into(),
+            status: "waiting".into(),
+            repo: "example/app-repo".into(),
+            issue: Some(82),
+            at: "2026-12-20T12:20:00Z".into(),
+            tincan_event: "finished".into(),
+            ..TaskEvent::default()
+        }],
+        ..Report::default()
+    };
+    assert_eq!(receive(&hub, barrier).code, 200);
+
+    // Hub sent exactly one `finished` for app-80 plus the barrier app-82 (and none for app-81).
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let h_got = wait_tincan_asks(&h_log, 2);
+    assert_eq!(count_lines(&h_got, "ask"), 2, "{h_got}");
+    assert_eq!(h_got.matches("atr finished app-80").count(), 1, "{h_got}");
+    assert!(h_got.contains("atr finished app-82"), "{h_got}");
+    assert!(!h_got.contains("app-81"), "{h_got}");
+
+    // Worker sent exactly one `finished` for app-81 (and none for app-80).
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let w_got = wait_tincan_asks(&w_log, 1);
+    assert_eq!(count_lines(&w_got, "ask"), 1, "{w_got}");
+    assert!(w_got.contains("atr finished app-81"), "{w_got}");
+    assert!(!w_got.contains("app-80"), "{w_got}");
+}
+
+#[test]
+fn older_hub_without_tincan_pings_flag_keeps_local_worker_pings() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let w_bin = wd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+
+    worker
+        .db
+        .upsert_task("app-old", "example/app-repo", Some(1))
+        .unwrap();
+    worker.db.set_status("app-old", "waiting").unwrap();
+    let task = worker.db.get_task("app-old").unwrap().unwrap();
+
+    // Before any hub reply, or after an older hub reply without `tincan_pings`,
+    // the worker keeps sending `[notify.tincan]` locally.
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    rep.settle(&worker, 0, &Ok(serde_json::json!({"ok": true})));
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-old",
+        false,
+        Some(&task),
+    );
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let got = wait_tincan_asks(&w_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert!(got.contains("atr finished app-old"), "{got}");
+}
+
+/// #555: a plain-http reply from another host may have been changed on the
+/// way, so its `tincan_pings: true` does not stop the worker's own
+/// lifecycle pings, nor does a flag stored from an earlier trusted link.
+#[test]
+fn untrusted_plain_http_reply_with_tincan_pings_keeps_local_worker_ping() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    std::fs::create_dir_all(&wd).unwrap();
+    let w_bin = wd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://hub-a.example:7421\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    assert!(!hub_trusted(&w_cfg));
+    let tgt = target(&w_cfg).unwrap();
+
+    worker
+        .db
+        .upsert_task("app-plain", "example/app-repo", Some(1))
+        .unwrap();
+    worker.db.set_status("app-plain", "waiting").unwrap();
+    let task = worker.db.get_task("app-plain").unwrap().unwrap();
+
+    // A stored `1` from an earlier trusted link is not seeded on this one.
+    worker.db.meta_set(META_TINCAN_PINGS, "1").unwrap();
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    assert!(boot.boot);
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+
+    rep.settle(
+        &worker,
+        0,
+        &Ok(serde_json::json!({"ok": true, "tincan_pings": true})),
+    );
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+    assert_eq!(
+        worker.db.meta_get(META_TINCAN_PINGS).unwrap().as_deref(),
+        Some("0")
+    );
+
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-plain",
+        false,
+        Some(&task),
+    );
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let got = wait_tincan_asks(&w_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert!(got.contains("atr finished app-plain"), "{got}");
+}
+
+/// A hub with `[notify.tincan]` off sends no lifecycle pings, so it answers
+/// `tincan_pings: false` and the worker keeps sending its own.
+#[test]
+fn hub_with_tincan_disabled_leaves_finished_ping_on_worker() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    assert!(hub_trusted(&w_cfg));
+    let tgt = target(&w_cfg).unwrap();
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = false\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n",
+            h_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-off", "example/app-repo", Some(1))
+        .unwrap();
+    worker.db.set_status("app-off", "running").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    let boot_reply = receive_keyed(&hub, boot, true);
+    assert_eq!(boot_reply.code, 200);
+    assert_eq!(boot_reply.body["tincan_pings"], false);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // The task finishes; the report carries the finish to the hub.
+    let run = worker.db.start_run("app-off", "claude", "").unwrap();
+    worker.db.finish_run(run, "success", Some(0)).unwrap();
+    worker.db.set_status("app-off", "waiting").unwrap();
+    let task = worker.db.get_task("app-off").unwrap().unwrap();
+    assert!(task_reportable(&task));
+    let fin = rep.step(&worker, &w_cfg, &tgt).expect("finish report");
+    let sent = fin.events.len();
+    assert!(sent > 0);
+    let fin_reply = receive_keyed(&hub, fin, true);
+    assert_eq!(fin_reply.code, 200);
+    assert_eq!(fin_reply.body["tincan_pings"], false);
+    rep.settle(&worker, sent, &Ok(fin_reply.body));
+    assert!(!hub_handles_tincan(&w_cfg, Event::Finished, Some(&task)));
+    assert_eq!(
+        worker.db.meta_get(META_TINCAN_PINGS).unwrap().as_deref(),
+        Some("0")
+    );
+
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-off",
+        false,
+        Some(&task),
+    );
+    let w_log = std::path::PathBuf::from(format!("{}.log", w_bin.display()));
+    let got = wait_tincan_asks(&w_log, 1);
+    assert_eq!(count_lines(&got, "ask"), 1, "{got}");
+    assert!(got.contains("atr finished app-off"), "{got}");
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    assert!(
+        !h_log.exists(),
+        "a hub with tincan off sends nothing: {}",
+        std::fs::read_to_string(&h_log).unwrap_or_default()
+    );
+}
+
+#[test]
+fn deferred_finished_with_same_tick_interrupt_or_queue_keeps_diff_unlabeled_and_watch_clock() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd = d.path().join("hub");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let w_bin = wd.join("tincan");
+    let h_bin = hd.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+    const TG_ENV: &str = "ATR_TEST_HUB_TINCAN_TG_TOKEN";
+    std::env::set_var(TG_ENV, "tok");
+    let hub = shared_with(
+        &hd,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [telegram]\nenabled = true\nbot_token_env = \"{TG_ENV}\"\nallowed_chat_ids = [42]\n\
+             [telegram.watch]\nenabled = true\n",
+            h_bin.display()
+        ),
+    );
+    let _ = hub.role.set(crate::app::Role::Hub);
+
+    worker
+        .db
+        .upsert_task("app-90", "example/app-repo", Some(90))
+        .unwrap();
+    worker.db.set_status("app-90", "running").unwrap();
+    worker
+        .db
+        .upsert_task("app-91", "example/app-repo", Some(91))
+        .unwrap();
+    worker.db.set_status("app-91", "running").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    let boot_reply = receive_keyed(&hub, boot, true);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // Both tasks set `waiting` during `output::finalize`, and tick 1 reports them unlabeled.
+    let r90 = worker.db.start_run("app-90", "claude", "").unwrap();
+    worker.db.finish_run(r90, "success", Some(0)).unwrap();
+    worker.db.set_status("app-90", "waiting").unwrap();
+    let r91 = worker.db.start_run("app-91", "claude", "").unwrap();
+    worker.db.finish_run(r91, "success", Some(0)).unwrap();
+    worker.db.set_status("app-91", "waiting").unwrap();
+    let overlap = rep.step(&worker, &w_cfg, &tgt).expect("overlap report");
+    let overlap_reply = receive_keyed(&hub, overlap, true);
+    assert_eq!(overlap_reply.code, 200);
+    rep.settle(&worker, 2, &Ok(overlap_reply.body));
+
+    // Both `finalize` calls end and defer `Event::Finished`.
+    let t90 = worker.db.get_task("app-90").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-90",
+        false,
+        Some(&t90),
+    );
+    let t91 = worker.db.get_task("app-91").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-91",
+        false,
+        Some(&t91),
+    );
+
+    // Before the next reporter tick:
+    // - app-90 gets a silent interrupt (`kind=fail`, `status=waiting`)
+    // - app-91 gets a follow-up `queue` (`kind=queue`, `status=queued`)
+    let r90b = worker.db.start_run("app-90", "claude", "").unwrap();
+    worker
+        .db
+        .finish_run(r90b, "interrupted", Some(130))
+        .unwrap();
+    worker.db.set_status("app-90", "waiting").unwrap();
+    worker.db.set_status("app-91", "queued").unwrap();
+
+    let next = rep.step(&worker, &w_cfg, &tgt).expect("next report");
+    // Expect 4 events: unlabeled interrupt diff + unlabeled queue diff + 2 `tincan_only` finished extras.
+    assert_eq!(next.events.len(), 4, "{:?}", next.events);
+    let diff_90 = next
+        .events
+        .iter()
+        .find(|e| e.task == "app-90" && !e.tincan_only)
+        .unwrap();
+    assert_eq!(diff_90.kind, "fail");
+    assert_eq!(diff_90.status, "waiting");
+    assert!(diff_90.tincan_event.is_empty());
+
+    let diff_91 = next
+        .events
+        .iter()
+        .find(|e| e.task == "app-91" && !e.tincan_only)
+        .unwrap();
+    assert_eq!(diff_91.kind, "queue");
+    assert!(diff_91.tincan_event.is_empty());
+
+    let extras: Vec<&TaskEvent> = next.events.iter().filter(|e| e.tincan_only).collect();
+    assert_eq!(extras.len(), 2, "{:?}", next.events);
+    assert!(extras.iter().all(|e| e.tincan_event == "finished"));
+
+    let next_reply = receive_keyed(&hub, next, true);
+    assert_eq!(next_reply.code, 200);
+    rep.settle(&worker, 4, &Ok(next_reply.body));
+
+    // Watch stuck clock for app-91 must still be set (not cleared by the `tincan_only` finished extra).
+    assert!(
+        hub.db
+            .meta_get("hub_watch.since.m1/app-91")
+            .unwrap()
+            .is_some(),
+        "tincan_only finished extra must not clear the watch stuck clock set by queue"
+    );
+
+    // Hub sent exactly two `finished` asks (app-90 and app-91) and no `failed` ask for the interrupt.
+    let h_log = std::path::PathBuf::from(format!("{}.log", h_bin.display()));
+    let h_got = wait_tincan_asks(&h_log, 2);
+    assert_eq!(count_lines(&h_got, "ask"), 2, "{h_got}");
+    assert!(h_got.contains("atr finished app-90"), "{h_got}");
+    assert!(h_got.contains("atr finished app-91"), "{h_got}");
+    assert!(!h_got.contains("atr failed app-90"), "{h_got}");
+}
+
+#[test]
+fn hub_tincan_routes_by_task_label_and_leaves_no_marker_when_no_agent() {
+    use crate::notify::Event;
+
+    let d = tempfile::tempdir().unwrap();
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tincan.sh");
+
+    let wd = d.path().join("worker");
+    let hd1 = d.path().join("hub-with-default");
+    let hd2 = d.path().join("hub-empty-default");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::create_dir_all(&hd1).unwrap();
+    std::fs::create_dir_all(&hd2).unwrap();
+    let w_bin = wd.join("tincan");
+    let h1_bin = hd1.join("tincan");
+    let h2_bin = hd2.join("tincan");
+    crate::test_exec::copy_exec(&fixture, &w_bin);
+    crate::test_exec::copy_exec(&fixture, &h1_bin);
+    crate::test_exec::copy_exec(&fixture, &h2_bin);
+
+    let worker = shared_with(
+        &wd,
+        &format!(
+            "[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
+            w_bin.display()
+        ),
+    );
+    let w_cfg = worker.config.read().unwrap().clone();
+    let tgt = target(&w_cfg).unwrap();
+
+    // Hub 1: default_agent = "ops-bot", label "team-a" overrides to "label-bot".
+    let hub1 = shared_with(
+        &hd1,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"ops-bot\"\n\
+             [labels.team-a]\nnotify_agent = \"label-bot\"\n",
+            h1_bin.display()
+        ),
+    );
+    // Hub 2: default_agent is empty, only label "team-a" has notify_agent = "label-bot".
+    let hub2 = shared_with(
+        &hd2,
+        &format!(
+            "{HUB}\n[notify.tincan]\nenabled = true\nbin = \"{}\"\ndefault_agent = \"\"\n\
+             [labels.team-a]\nnotify_agent = \"label-bot\"\n",
+            h2_bin.display()
+        ),
+    );
+
+    worker
+        .db
+        .upsert_task("app-lbl", "example/app-repo", Some(100))
+        .unwrap();
+    worker.db.set_task_labels("app-lbl", "team-a").unwrap();
+    worker.db.set_status("app-lbl", "running").unwrap();
+    worker
+        .db
+        .upsert_task("app-unlbl", "example/app-repo", Some(101))
+        .unwrap();
+    worker.db.set_status("app-unlbl", "running").unwrap();
+
+    let mut rep = Reporter::default();
+    let boot = rep.step(&worker, &w_cfg, &tgt).expect("boot report");
+    let boot_reply = receive(&hub1, boot);
+    assert_eq!(boot_reply.code, 200);
+    rep.settle(&worker, 0, &Ok(boot_reply.body));
+
+    // Finish both tasks via worker notify -> deferred to hub with labels carried.
+    worker.db.set_status("app-lbl", "waiting").unwrap();
+    let t_lbl = worker.db.get_task("app-lbl").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-lbl",
+        false,
+        Some(&t_lbl),
+    );
+    worker.db.set_status("app-unlbl", "waiting").unwrap();
+    let t_unlbl = worker.db.get_task("app-unlbl").unwrap().unwrap();
+    crate::notify::emit(
+        &w_cfg,
+        Event::Finished,
+        "finished app-unlbl",
+        false,
+        Some(&t_unlbl),
+    );
+
+    let report = rep.step(&worker, &w_cfg, &tgt).expect("finish report");
+    assert_eq!(report.events.len(), 2);
+    let ev_lbl = report.events.iter().find(|e| e.task == "app-lbl").unwrap();
+    assert_eq!(ev_lbl.labels, "team-a");
+
+    // Hub 1: labeled task goes to "label-bot" (not "ops-bot"), unlabeled goes to "ops-bot".
+    assert_eq!(receive(&hub1, report.clone()).code, 200);
+    let h1_log = std::path::PathBuf::from(format!("{}.log", h1_bin.display()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let h1_got = loop {
+        let got = std::fs::read_to_string(&h1_log).unwrap_or_default();
+        if count_lines(&got, "ask") >= 2 && count_lines(&got, "---") >= 2 {
+            break got;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for hub1 asks:\n{got}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(count_lines(&h1_got, "ask"), 2, "{h1_got}");
+    assert_eq!(count_lines(&h1_got, "label-bot"), 1, "{h1_got}");
+    assert_eq!(count_lines(&h1_got, "ops-bot"), 1, "{h1_got}");
+    assert!(h1_got.contains("atr finished app-lbl"), "{h1_got}");
+    assert!(h1_got.contains("atr finished app-unlbl"), "{h1_got}");
+
+    // Hub 2: default_agent is empty -> only labeled task asks "label-bot",
+    // unlabeled task is skipped with NO dedupe marker left behind.
+    assert_eq!(receive(&hub2, report).code, 200);
+    let h2_log = std::path::PathBuf::from(format!("{}.log", h2_bin.display()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let h2_got = loop {
+        let got = std::fs::read_to_string(&h2_log).unwrap_or_default();
+        if count_lines(&got, "ask") >= 1 && count_lines(&got, "---") >= 1 {
+            break got;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for hub2 ask:\n{got}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(count_lines(&h2_got, "ask"), 1, "{h2_got}");
+    assert_eq!(count_lines(&h2_got, "label-bot"), 1, "{h2_got}");
+    assert!(h2_got.contains("atr finished app-lbl"), "{h2_got}");
+    assert!(!h2_got.contains("app-unlbl"), "{h2_got}");
+
+    let markers = hub2.db.meta_with_prefix(TINCAN_PING_SENT).unwrap();
+    assert_eq!(
+        markers.len(),
+        1,
+        "only the sent ping gets a marker: {markers:?}"
+    );
+    assert!(
+        markers[0].0.contains("|app-lbl|"),
+        "expected marker for app-lbl only: {markers:?}"
     );
 }
