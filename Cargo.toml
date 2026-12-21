@@ -18,7 +18,7 @@ crossterm = "0.28"
 libc = "0.2"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-ratatui = "0.29"
+ratatui = "0.30"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
