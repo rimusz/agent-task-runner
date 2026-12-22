@@ -33,8 +33,10 @@
 use crate::app::Shared;
 use crate::config::Config;
 use crate::db::{Db, Task};
+pub use crate::devidle::Device;
+#[cfg(test)]
+pub use crate::devidle::State;
 use crate::devidle::{Backend, Devices, Kind, Tracker};
-pub use crate::devidle::{Device, Shutdown, State};
 use anyhow::{bail, Context, Result};
 use jiff::Timestamp;
 use serde_json::Value;
@@ -44,7 +46,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// State db `meta` key of [`State`].
+/// State db `meta` key of [`State`](crate::devidle::State).
 pub const META_KEY: &str = "simulator_idle";
 /// `simctl list` answers in well under a second; a hung CoreSimulator does not.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -199,11 +201,6 @@ pub fn parse_booted(text: &str) -> Result<Vec<Device>> {
 /// one (a lane atr cannot place counts as iOS).
 pub fn is_ios_lane(cfg: &Config, task: &Task) -> bool {
     crate::slots::is_proof_lane(cfg, task) && crate::devidle::lane_of(task) != Some("android")
-}
-
-/// iOS lanes running or queued on this host (from the state db).
-pub fn busy_ios_lanes(cfg: &Config, db: &Db) -> Vec<String> {
-    crate::devidle::busy_lanes(&KIND, cfg, db)
 }
 
 /// The simulator tracker of this process.

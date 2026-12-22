@@ -7,7 +7,7 @@
 //! clamps to 0 when the compressor is large, which held every queued task.
 
 use crate::config::{HostConfig, MemoryPressureCap};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Kernel memory-pressure tier. `Unknown` fails open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +47,8 @@ impl MemoryPressure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmitClass {
     Coding,
+    /// Only tests pick this class today; no caller passes it yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     Testing,
 }
 
@@ -387,6 +389,7 @@ fn read_sysinfo() -> Option<HostSnapshot> {
     })
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn pct_from_i32(v: i32) -> Option<u8> {
     u8::try_from(v).ok().filter(|p| *p <= 100)
 }
@@ -403,12 +406,14 @@ pub fn available_pct(available_mb: u64, total_mb: Option<u64>) -> Option<u8> {
 
 /// Linux `/proc/meminfo` fields the gate understands. Missing keys stay unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct MeminfoSample {
     pub available_mb: Option<u64>,
     pub free_pct: Option<u8>,
     pub swap_used_mb: Option<u64>,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_meminfo(text: &str) -> MeminfoSample {
     let mut total_kb: Option<u64> = None;
     let mut avail_kb: Option<u64> = None;
@@ -444,6 +449,7 @@ pub fn parse_meminfo(text: &str) -> MeminfoSample {
 
 /// Page counts from macOS `host_statistics64(HOST_VM_INFO64)` plus the page size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct VmPages {
     pub free: u64,
     pub speculative: u64,
@@ -461,6 +467,7 @@ pub struct VmPages {
 /// reclaimable, so they count (#508). `None` when the sample adds up to 0,
 /// which a live host never reports, so callers treat it as unknown and fail
 /// open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn macos_available_mb(p: &VmPages) -> Option<u64> {
     let pages = p
         .free
@@ -591,6 +598,7 @@ pub fn memory_free_text(available_mb: u64, total_mb: Option<u64>) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn format_line(cfg: &HostConfig, snap: &HostSnapshot) -> String {
     format_line_at(cfg, snap, None, Instant::now())
 }
@@ -642,16 +650,6 @@ pub fn status_value(
         "waiting": waiting,
         "line": format_line_at(cfg, snap, tripped_at, now),
     })
-}
-
-pub fn settle_remaining(cfg: &HostConfig, last_start: Option<Instant>, now: Instant) -> Duration {
-    if !cfg.enabled {
-        return Duration::ZERO;
-    }
-    let Some(t) = last_start else {
-        return Duration::ZERO;
-    };
-    cfg.settle.saturating_sub(now.duration_since(t))
 }
 
 #[cfg(test)]

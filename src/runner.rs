@@ -467,15 +467,6 @@ fn apply_kill(root: u32, tree: &[u32], sig: i32) {
     }
 }
 
-/// Kill the CLI session and every descendant, including those that called `setsid`.
-pub fn kill_process_tree(root: u32, sig: i32) {
-    if root == 0 {
-        return;
-    }
-    let tree = descendant_pids(root);
-    apply_kill(root, &tree, sig);
-}
-
 /// Force-cancel: TERM then KILL the snapshotted tree so orphans cannot reparent.
 pub fn terminate_tree_now(root: u32) {
     if root == 0 {

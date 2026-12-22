@@ -6,7 +6,7 @@
 //! the marked hook calls to compile back to today's behaviour.
 
 use crate::util::ResultLogExt;
-pub mod brain;
+pub(crate) mod brain;
 mod label;
 mod memory;
 mod status;

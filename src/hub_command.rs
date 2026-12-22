@@ -101,12 +101,6 @@ pub fn forward_target(shared: &Shared) -> Option<String> {
     (!url.is_empty()).then_some(url)
 }
 
-/// Bot side: send `req` to the hub at `hub_url` and return the text for the
-/// chat. Every failure says so, and whether anything changed.
-pub fn forward(cfg: &crate::config::Config, hub_url: &str, req: &Request) -> String {
-    send(cfg, hub_url, req).unwrap_or_else(|e| e)
-}
-
 /// Bot side: send `req` to the hub at `hub_url`. `Ok` is the hub's answer;
 /// `Err` is the line for the chat that says what went wrong and whether
 /// anything changed.
@@ -454,12 +448,6 @@ pub fn reassign_result(
     }
 }
 
-pub fn reassign_text(shared: &Shared, repo: &str, issue: i64) -> String {
-    match reassign_result(shared, repo, issue) {
-        Ok(s) | Err(s) => s,
-    }
-}
-
 /// `/hub reset`: drop the hub's rows for the issue (labels stay) and any
 /// stored per-PR watch record. A PR-watch fix task still in flight keeps
 /// its lock, so no second fix starts on the branch while it runs.
@@ -511,6 +499,7 @@ pub fn reset_result(
     }
 }
 
+#[cfg(test)]
 pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> String {
     match reset_result(shared, repo, issue, source) {
         Ok(s) | Err(s) => s,
@@ -630,11 +619,5 @@ pub fn apply_drain_result(
         Err(out)
     } else {
         Ok(out)
-    }
-}
-
-pub fn apply_drain(shared: &Shared, name: &str, drain: bool, cancel: bool) -> String {
-    match apply_drain_result(shared, name, drain, cancel) {
-        Ok(s) | Err(s) => s,
     }
 }

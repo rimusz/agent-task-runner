@@ -129,6 +129,7 @@ fn hooks_json(dir: &Path, stop_test: bool) -> String {
     )
 }
 
+#[cfg(test)]
 pub fn never_touches_grok_home(home: &Path, plugin: &Path) -> bool {
     !plugin.starts_with(home.join(".grok"))
 }

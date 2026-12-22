@@ -8,6 +8,7 @@ use crate::config::Provider;
 use crate::db::Db;
 use crate::providers::ErrorClass;
 use anyhow::Result;
+#[cfg(test)]
 use std::time::Duration;
 
 /// Ordered Claude ids from a signed-in `agy models` listing on the hub host
@@ -146,6 +147,7 @@ pub fn note_limit(
     Ok(next_after(&chain(provider), &cooled))
 }
 
+#[cfg(test)]
 pub fn cooldown_until(d: Duration) -> String {
     crate::db::cooldown_rfc3339(d)
 }

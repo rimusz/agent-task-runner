@@ -4,7 +4,9 @@
 //! `shadow.env`; base URL + `{env:VAR}` go in `~/.config/opencode/opencode.json`.
 //! Claude, Codex, Cursor, Grok, and Gemini stay on their own CLIs.
 
-use crate::config::{is_known_kind, known_kinds_hint, Config, Preset};
+#[cfg(test)]
+use crate::config::Config;
+use crate::config::{is_known_kind, known_kinds_hint, Preset};
 
 /// Built-in `atr providers add <name>` mapping (OpenCode + Chinese / local).
 #[derive(Debug, Clone, Copy)]
@@ -134,11 +136,8 @@ pub fn auth_login_hint(kind: &str) -> &'static str {
     }
 }
 
-pub fn lookup<'a>(cfg: &'a Config, name: &str) -> Option<&'a Preset> {
-    cfg.preset(name)
-}
-
 /// Built-in first, then config `[[preset]]`.
+#[cfg(test)]
 pub fn resolve_named(cfg: Option<&Config>, name: &str) -> Option<Resolved> {
     if let Some(b) = builtin(name) {
         return Some(Resolved {

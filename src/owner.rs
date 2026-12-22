@@ -105,6 +105,7 @@ pub fn process_exited(pid: i64) -> Option<bool> {
 /// parentheses, so we take the 20th whitespace field after the last `)`.
 /// Returns `None` for a zombie (`Z`) or dead (`X`) process: it has already
 /// exited and is only waiting to be reaped by its parent.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_linux_starttime(stat: &str) -> Option<i64> {
     let rest = stat.rsplit_once(')')?.1;
     let mut fields = rest.split_whitespace();
@@ -117,6 +118,7 @@ pub fn parse_linux_starttime(stat: &str) -> Option<i64> {
 
 /// Parse `ps -o stat=,lstart=` (`S+   Thu Oct 29 10:17:41 2026`). Returns
 /// `None` for a zombie (`Z...`) process, which has already exited.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn parse_ps_stat_lstart(line: &str) -> Option<String> {
     let line = line.trim();
     let (stat, rest) = line.split_once(char::is_whitespace)?;
@@ -129,6 +131,7 @@ pub fn parse_ps_stat_lstart(line: &str) -> Option<String> {
 /// Turn BSD/`macOS` `ps -o lstart=` (`Thu Oct 29 10:17:41 2026`, possibly
 /// with a space-padded day) into a whitespace-free unix-epoch token.
 /// `LC_ALL=C` is required at the `ps` call so the month/weekday stay English.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn epoch_from_lstart(lstart: &str) -> Option<String> {
     let mut parts = lstart.split_whitespace();
     let wday = parts.next()?;

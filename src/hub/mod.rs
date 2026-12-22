@@ -12,10 +12,10 @@ mod io;
 pub mod placement;
 mod policy;
 pub mod pr_watch;
-pub mod quota_trend;
+pub(crate) mod quota_trend;
 mod review_wake;
 pub mod router;
-pub mod statuses;
+pub(crate) mod statuses;
 
 #[cfg(test)]
 mod tests;
