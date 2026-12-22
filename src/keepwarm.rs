@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn ping_keeps_exclude_dynamic_sections_like_the_real_resume() {
         let p = claude();
-        crate::providers::set_test_claude_exclude_dynamic(&p.cli, Some(true));
+        let _fake = crate::providers::fake_claude_exclude_dynamic(&p.cli, true);
         let wt = Path::new("/w/claude-0");
         let prompt = Path::new("/s/keepwarm/prompt.md");
         let resume = crate::providers::build_command_opts(
@@ -661,7 +661,6 @@ mod tests {
         )
         .unwrap();
         let ping = build_ping(&p, wt, prompt, "s1", false);
-        crate::providers::set_test_claude_exclude_dynamic(&p.cli, None);
         let flag = crate::providers::CLAUDE_EXCLUDE_DYNAMIC;
         assert!(resume.args.iter().any(|a| a == flag), "{:?}", resume.args);
         assert_eq!(&ping.args[..resume.args.len()], &resume.args[..]);

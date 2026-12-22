@@ -1117,11 +1117,11 @@ fn claude_exclude_dynamic_flag_follows_the_help_probe() {
     for session in [None, Some("s1")] {
         assert_eq!(count(&build_command(&p, wt, pp, "hi", session, false)), 0);
     }
-    set_test_claude_exclude_dynamic(&p.cli, Some(false));
+    let fake = fake_claude_exclude_dynamic(&p.cli, false);
     assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 0);
     // A CLI whose --help lists it: first run and resume both get it, once,
     // right after the configured args.
-    set_test_claude_exclude_dynamic(&p.cli, Some(true));
+    fake.set(true);
     for (session, new) in [(None, false), (Some("s1"), true), (Some("s1"), false)] {
         let spec = build_command(&p, wt, pp, "hi", session, new);
         assert_eq!(count(&spec), 1, "{:?}", spec.args);
@@ -1137,7 +1137,10 @@ fn claude_exclude_dynamic_flag_follows_the_help_probe() {
     let mut g = stub("grok");
     g.cli = p.cli.clone();
     assert_eq!(count(&build_command(&g, wt, pp, "hi", None, false)), 0);
-    set_test_claude_exclude_dynamic(&p.cli, None);
+    // Dropping the guard clears the fake answer.
+    p.extra_args.clear();
+    drop(fake);
+    assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 0);
 }
 
 #[test]
@@ -1152,6 +1155,42 @@ fn help_lists_flag_matches_whole_words_only() {
         b"  --append-system-prompt-file <file>\n",
         CLAUDE_EXCLUDE_DYNAMIC
     ));
+    // Bold/colour escapes around the flag do not hide it.
+    assert!(cmd::help_lists_flag(
+        b"  \x1b[1m--exclude-dynamic-system-prompt-sections\x1b[0m  Move sections\n",
+        CLAUDE_EXCLUDE_DYNAMIC
+    ));
+}
+
+#[test]
+fn claude_help_probe_caches_only_definite_answers() {
+    let cache = Default::default();
+    let key = || (PathBuf::from("/opt/test/claude"), None);
+    let runs = std::cell::Cell::new(0);
+    let probe = |r: Option<bool>| {
+        let runs = &runs;
+        move || {
+            runs.set(runs.get() + 1);
+            r
+        }
+    };
+    // A failed probe (timeout, spawn error, non-zero exit) is not cached.
+    assert!(!cmd::cached_help_probe(&cache, key(), probe(None)));
+    assert!(!cmd::cached_help_probe(&cache, key(), probe(None)));
+    assert_eq!(runs.get(), 2);
+    // The first definite answer is cached; later calls do not probe.
+    assert!(cmd::cached_help_probe(&cache, key(), probe(Some(true))));
+    assert!(cmd::cached_help_probe(&cache, key(), probe(None)));
+    assert_eq!(runs.get(), 3);
+    // A racing probe that finished later cannot flip a cached `true`.
+    let other = || (PathBuf::from("/opt/test/claude-2"), None);
+    let raced = cmd::cached_help_probe(&cache, other(), || {
+        assert!(cmd::cached_help_probe(&cache, other(), || Some(true)));
+        Some(false)
+    });
+    assert!(raced);
+    assert!(cmd::cached_help_probe(&cache, other(), probe(None)));
+    assert_eq!(runs.get(), 3);
 }
 
 #[test]

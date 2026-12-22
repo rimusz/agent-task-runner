@@ -17,13 +17,13 @@ use tokio::process::Command;
 
 #[cfg(test)]
 use cmd::grok_rules_arg_limit;
-#[cfg(test)]
-pub use cmd::set_test_claude_exclude_dynamic;
 pub use cmd::{
     apply_dir_confinement, build_command, build_command_opts, claude_supports_exclude_dynamic,
     has_system_prompt_slot, opencode_config_content, opencode_major, parse_opencode_major,
     CommandSpec, CLAUDE_EXCLUDE_DYNAMIC, CODEX_INSTRUCTIONS_KEY, OPENCODE_V2_DENY,
 };
+#[cfg(test)]
+pub use cmd::{fake_claude_exclude_dynamic, FakeClaudeHelp};
 pub use errors::{classify_error_value, looks_like_keychain_lock, stderr_quota_line};
 #[cfg(test)]
 pub use parse::sum_blob_usage;

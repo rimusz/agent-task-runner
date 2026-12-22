@@ -440,18 +440,35 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Test hook: pretend the Claude CLI at `cli` does (or does not) list
-/// [`CLAUDE_EXCLUDE_DYNAMIC`] in `--help`. Per thread, so parallel tests do
-/// not see each other's answers; unset means unsupported.
+/// Test hook: while the returned guard lives, the Claude CLI at `cli` does
+/// (or does not) list [`CLAUDE_EXCLUDE_DYNAMIC`] in `--help`. Per thread, so
+/// parallel tests do not see each other's answers; unset means unsupported.
+/// Dropping the guard clears the entry, also when the test panics.
 #[cfg(test)]
-pub fn set_test_claude_exclude_dynamic(cli: &Path, supported: Option<bool>) {
-    TEST_CLAUDE_HELP.with(|m| {
-        let mut m = m.borrow_mut();
-        match supported {
-            Some(v) => m.insert(cli.to_path_buf(), v),
-            None => m.remove(cli),
-        };
-    });
+pub fn fake_claude_exclude_dynamic(cli: &Path, supported: bool) -> FakeClaudeHelp {
+    let guard = FakeClaudeHelp(cli.to_path_buf());
+    guard.set(supported);
+    guard
+}
+
+/// Guard from [`fake_claude_exclude_dynamic`].
+#[cfg(test)]
+pub struct FakeClaudeHelp(PathBuf);
+
+#[cfg(test)]
+impl FakeClaudeHelp {
+    /// Change the faked answer for the same CLI.
+    pub fn set(&self, supported: bool) {
+        TEST_CLAUDE_HELP.with(|m| m.borrow_mut().insert(self.0.clone(), supported));
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeClaudeHelp {
+    fn drop(&mut self) {
+        // `try_with`: never panic while the thread-local is being torn down.
+        let _ = TEST_CLAUDE_HELP.try_with(|m| m.borrow_mut().remove(&self.0));
+    }
 }
 
 /// True when `cli --help` lists [`CLAUDE_EXCLUDE_DYNAMIC`]. Older Claude Code
@@ -470,12 +487,13 @@ pub fn claude_supports_exclude_dynamic(cli: &Path) -> bool {
     }
 }
 
+type HelpKey = (PathBuf, Option<std::time::SystemTime>);
+type HelpCache = std::sync::Mutex<std::collections::HashMap<HelpKey, bool>>;
+
 #[cfg_attr(test, allow(dead_code))]
 fn probe_claude_help(cli: &Path) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (PathBuf, Option<std::time::SystemTime>);
-    static CACHE: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<HelpCache> = OnceLock::new();
     let resolved = if cli.components().count() > 1 {
         Some(cli.to_path_buf())
     } else {
@@ -485,28 +503,47 @@ fn probe_claude_help(cli: &Path) -> bool {
         return false;
     };
     let mtime = std::fs::metadata(&resolved).and_then(|m| m.modified()).ok();
-    let key = (resolved, mtime);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = CACHE.get_or_init(Default::default);
+    cached_help_probe(cache, (resolved, mtime), || {
+        let mut cmd = std::process::Command::new(cli);
+        cmd.arg("--help").stdin(Stdio::null());
+        let out = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(15)).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        // Some builds print help to stderr; read both.
+        let mut help = out.stdout;
+        help.push(b'\n');
+        help.extend_from_slice(&out.stderr);
+        Some(help_lists_flag(&help, CLAUDE_EXCLUDE_DYNAMIC))
+    })
+}
+
+/// Look `key` up in `cache`, else run `probe`. Only a definite answer
+/// (`Some`, from a successful `--help`) is cached: a timeout, spawn error or
+/// non-zero exit returns `false` for this call and is probed again next time.
+/// A racing probe can never turn a cached `true` into `false`.
+pub(super) fn cached_help_probe(
+    cache: &HelpCache,
+    key: HelpKey,
+    probe: impl FnOnce() -> Option<bool>,
+) -> bool {
     if let Some(&v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return v;
     }
-    let mut cmd = std::process::Command::new(cli);
-    cmd.arg("--help").stdin(Stdio::null());
-    // A timeout or a spawn error is cached as `false` too: one slow probe per
-    // binary, never one per command.
-    let v = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(15)).is_ok_and(|out| {
-        out.status.success() && help_lists_flag(&out.stdout, CLAUDE_EXCLUDE_DYNAMIC)
-    });
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, v);
-    v
+    let Some(v) = probe() else {
+        return false;
+    };
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = cache.entry(key).or_insert(v);
+    *slot |= v;
+    *slot
 }
 
 /// `flag` appears as a whole word in `--help` output.
+/// ANSI escapes (bold, colour) are stripped first.
 pub(super) fn help_lists_flag(help: &[u8], flag: &str) -> bool {
-    String::from_utf8_lossy(help)
+    crate::detect::strip_ansi(&String::from_utf8_lossy(help))
         .split(|c: char| c.is_whitespace() || c == ',' || c == '=' || c == '[' || c == ']')
         .any(|w| w == flag)
 }
