@@ -19,6 +19,16 @@ if [[ "${1:-}" == "--version" || "${1:-}" == "-V" || "${1:-}" == "-v" ]]; then
   exit 0
 fi
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "Usage: $KIND [options] [prompt]"
+  echo "  -p, --print                  Print response and exit"
+  if [[ "$KIND" == "claude" && "${ATR_FAKE_CLAUDE_EXCLUDE_DYNAMIC:-1}" == "1" ]]; then
+    echo "  --exclude-dynamic-system-prompt-sections"
+    echo "      Move per-machine sections from the system prompt into the first user message."
+  fi
+  exit 0
+fi
+
 if [[ "${1:-}" == "models" ]]; then
   # Live host-b shapes. Parser must take real ids and drop headers.
   if [[ "$KIND" == "grok" ]]; then

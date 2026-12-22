@@ -1101,6 +1101,60 @@ fn grok_stream_timeline_types() {
 }
 
 #[test]
+fn claude_exclude_dynamic_flag_follows_the_help_probe() {
+    let mut p = stub("claude");
+    p.cli = PathBuf::from("/opt/test/claude-626");
+    p.args = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
+    let wt = Path::new("/wt");
+    let pp = Path::new("/wt/.atr/prompt.md");
+    let count = |spec: &CommandSpec| {
+        spec.args
+            .iter()
+            .filter(|a| *a == CLAUDE_EXCLUDE_DYNAMIC)
+            .count()
+    };
+    // Unknown or older CLI: never passed (it would reject the flag).
+    for session in [None, Some("s1")] {
+        assert_eq!(count(&build_command(&p, wt, pp, "hi", session, false)), 0);
+    }
+    set_test_claude_exclude_dynamic(&p.cli, Some(false));
+    assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 0);
+    // A CLI whose --help lists it: first run and resume both get it, once,
+    // right after the configured args.
+    set_test_claude_exclude_dynamic(&p.cli, Some(true));
+    for (session, new) in [(None, false), (Some("s1"), true), (Some("s1"), false)] {
+        let spec = build_command(&p, wt, pp, "hi", session, new);
+        assert_eq!(count(&spec), 1, "{:?}", spec.args);
+        assert_eq!(spec.args[3], CLAUDE_EXCLUDE_DYNAMIC);
+    }
+    // Already in the configured args: not added twice.
+    p.args.push(CLAUDE_EXCLUDE_DYNAMIC.into());
+    assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 1);
+    p.args.pop();
+    p.extra_args = vec![CLAUDE_EXCLUDE_DYNAMIC.into()];
+    assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 1);
+    // Other kinds never get it.
+    let mut g = stub("grok");
+    g.cli = p.cli.clone();
+    assert_eq!(count(&build_command(&g, wt, pp, "hi", None, false)), 0);
+    set_test_claude_exclude_dynamic(&p.cli, None);
+}
+
+#[test]
+fn help_lists_flag_matches_whole_words_only() {
+    let help = b"  --exclude-dynamic-system-prompt-sections\n      Move per-machine sections\n";
+    assert!(cmd::help_lists_flag(help, CLAUDE_EXCLUDE_DYNAMIC));
+    assert!(!cmd::help_lists_flag(
+        b"  --exclude-dynamic-system-prompt-sections-v2\n",
+        CLAUDE_EXCLUDE_DYNAMIC
+    ));
+    assert!(!cmd::help_lists_flag(
+        b"  --append-system-prompt-file <file>\n",
+        CLAUDE_EXCLUDE_DYNAMIC
+    ));
+}
+
+#[test]
 fn claude_permission_mode_is_passed() {
     let mut p = stub("claude");
     p.permission_mode = "bypassPermissions".into();

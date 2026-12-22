@@ -61,6 +61,15 @@ pub fn build_command_opts(
     }
 
     let mut args = p.args.clone();
+    if p.kind == "claude"
+        && !args
+            .iter()
+            .chain(&p.extra_args)
+            .any(|a| a == CLAUDE_EXCLUDE_DYNAMIC)
+        && claude_supports_exclude_dynamic(&p.cli)
+    {
+        args.push(CLAUDE_EXCLUDE_DYNAMIC.into());
+    }
     if !p.model.is_empty() && !p.model_flag.is_empty() {
         args.push(p.model_flag.clone());
         args.push(p.model.clone());
@@ -417,6 +426,89 @@ pub fn opencode_config_content(
         obj.insert("permission".into(), Value::Object(map));
     }
     root.to_string()
+}
+
+/// Claude Code flag that moves the per-machine system-prompt sections (cwd,
+/// environment, memory paths, git status) into the first user message, so the
+/// base system prompt plus atr's `--append-system-prompt-file` prefix is the
+/// same bytes for every task, slot and branch (#626).
+pub const CLAUDE_EXCLUDE_DYNAMIC: &str = "--exclude-dynamic-system-prompt-sections";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLAUDE_HELP: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Test hook: pretend the Claude CLI at `cli` does (or does not) list
+/// [`CLAUDE_EXCLUDE_DYNAMIC`] in `--help`. Per thread, so parallel tests do
+/// not see each other's answers; unset means unsupported.
+#[cfg(test)]
+pub fn set_test_claude_exclude_dynamic(cli: &Path, supported: Option<bool>) {
+    TEST_CLAUDE_HELP.with(|m| {
+        let mut m = m.borrow_mut();
+        match supported {
+            Some(v) => m.insert(cli.to_path_buf(), v),
+            None => m.remove(cli),
+        };
+    });
+}
+
+/// True when `cli --help` lists [`CLAUDE_EXCLUDE_DYNAMIC`]. Older Claude Code
+/// builds reject unknown flags, so the flag is only passed when the CLI says it
+/// has it. Cached per resolved binary and its mtime, so an upgrade in place is
+/// probed again; a missing binary or a failed probe is `false`.
+pub fn claude_supports_exclude_dynamic(cli: &Path) -> bool {
+    #[cfg(test)]
+    {
+        // Unit tests never run a real `claude --help`: off unless set.
+        TEST_CLAUDE_HELP.with(|m| m.borrow().get(cli).copied().unwrap_or(false))
+    }
+    #[cfg(not(test))]
+    {
+        probe_claude_help(cli)
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn probe_claude_help(cli: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, Option<std::time::SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, bool>>> = OnceLock::new();
+    let resolved = if cli.components().count() > 1 {
+        Some(cli.to_path_buf())
+    } else {
+        crate::config::find_in_path(&cli.to_string_lossy())
+    };
+    let Some(resolved) = resolved.and_then(|p| std::fs::canonicalize(p).ok()) else {
+        return false;
+    };
+    let mtime = std::fs::metadata(&resolved).and_then(|m| m.modified()).ok();
+    let key = (resolved, mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return v;
+    }
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg("--help").stdin(Stdio::null());
+    // A timeout or a spawn error is cached as `false` too: one slow probe per
+    // binary, never one per command.
+    let v = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(15)).is_ok_and(|out| {
+        out.status.success() && help_lists_flag(&out.stdout, CLAUDE_EXCLUDE_DYNAMIC)
+    });
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, v);
+    v
+}
+
+/// `flag` appears as a whole word in `--help` output.
+pub(super) fn help_lists_flag(help: &[u8], flag: &str) -> bool {
+    String::from_utf8_lossy(help)
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '=' || c == '[' || c == ']')
+        .any(|w| w == flag)
 }
 
 /// Major version of an OpenCode CLI (`opencode --version` prints

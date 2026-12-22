@@ -137,6 +137,14 @@ async fn model_shows_validates_switches_and_resets_the_chat() {
     assert_eq!(r[1].provider, "claude");
     let args = claude_args(&h);
     assert!(has_model(&args[0], "claude-opus-5-5"), "{:?}", args[0]);
+    // The fake claude's --help lists the flag (#626): the turn passes it.
+    assert!(
+        args[0]
+            .iter()
+            .any(|a| a == "--exclude-dynamic-system-prompt-sections"),
+        "{:?}",
+        args[0]
+    );
     assert!(say(&h, "/model")[0]
         .text
         .contains("chat: claude / claude-opus-5-5"));
