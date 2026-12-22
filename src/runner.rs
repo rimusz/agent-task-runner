@@ -506,7 +506,7 @@ pub fn runtime_files_dir(
 /// turns a `--file` attach into message text that includes the absolute path,
 /// so the path must not name the pool slot or the task. One folder per
 /// provider under the state directory, one file per prefix content
-/// (`<sha256 prefix>.md`): every slot and task with the same prefix attaches
+/// (`<sha256>.md`): every slot and task with the same prefix attaches
 /// the same path and bytes, and two repos with different prefixes never write
 /// the same file.
 pub fn shared_prefix_path(state_db: &Path, provider: &str, prefix: &str) -> std::path::PathBuf {
@@ -522,9 +522,7 @@ pub fn shared_prefix_path(state_db: &Path, provider: &str, prefix: &str) -> std:
         })
         .collect();
     let hash = crate::util::sha256_hex(prefix.as_bytes());
-    root.join("prefix")
-        .join(name)
-        .join(format!("{}.md", &hash[..16]))
+    root.join("prefix").join(name).join(format!("{hash}.md"))
 }
 
 /// Files in a provider's prefix folder untouched this long are removed.
@@ -2025,6 +2023,52 @@ mod tests {
         assert_eq!(p, files.join("system.md"));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "P\n");
         assert!(!state.path().join("prefix").exists());
+    }
+
+    #[test]
+    fn shared_prefix_sweep_drops_only_files_unused_for_seven_days() {
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("state.db");
+        let old = write_shared_prefix(&db, "opencode", "OLD\n").unwrap();
+        let fresh = write_shared_prefix(&db, "opencode", "FRESH\n").unwrap();
+        let dir = old.parent().unwrap().to_path_buf();
+        let stale_tmp = dir.join(".x.md.1.0.tmp");
+        std::fs::write(&stale_tmp, "half").unwrap();
+        let keep_other = dir.join("notes.txt");
+        std::fs::write(&keep_other, "not a prefix").unwrap();
+        let eight_days = std::time::SystemTime::now()
+            - SHARED_PREFIX_KEEP
+            - std::time::Duration::from_secs(24 * 3600);
+        let six_days = std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 24 * 3600);
+        for (p, when) in [
+            (&old, eight_days),
+            (&stale_tmp, eight_days),
+            (&fresh, six_days),
+        ] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let current = write_shared_prefix(&db, "opencode", "CURRENT\n").unwrap();
+        assert!(!old.exists(), "a prefix unused for 8 days is removed");
+        assert!(!stale_tmp.exists(), "a stale temp file is removed");
+        assert!(fresh.exists(), "a prefix used 6 days ago is kept");
+        assert!(keep_other.exists(), "other files are left alone");
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), "CURRENT\n");
+        // A stale file of the prefix being written is refreshed, not removed.
+        std::fs::File::options()
+            .write(true)
+            .open(&current)
+            .unwrap()
+            .set_modified(eight_days)
+            .unwrap();
+        let again = write_shared_prefix(&db, "opencode", "CURRENT\n").unwrap();
+        assert_eq!(again, current);
+        assert_eq!(std::fs::read_to_string(&again).unwrap(), "CURRENT\n");
+        assert!(std::fs::metadata(&again).unwrap().modified().unwrap() > six_days);
     }
 
     #[test]

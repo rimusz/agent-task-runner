@@ -246,8 +246,8 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
    session is started with `--session-id <uuid>` and that id is recorded
    immediately.
 2. **Byte-stable prefix** (enforced by `atr doctor --cache` and a per-run
-   hash), written to `{worktree}/.atr/system.md` and handed to each CLI's
-   system-prompt slot when one exists:
+   hash), written to `{worktree}/.atr/system.md` (OpenCode: the state-dir
+   path below) and handed to each CLI's system-prompt slot when one exists:
    - Claude: `--append-system-prompt-file` (the path)
    - Grok: `--rules` with the file's text. Grok Build 1.0.89 `--help` is
      `--rules <RULES>` ("Extra rules to append to the system prompt").
@@ -264,7 +264,11 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
      prefix stays at the top of the prompt.
    - Codex: `-c model_instructions_file="…"` (replaces Codex's built-in base
      prompt; an operator `model_instructions_file` override wins)
-   - OpenCode: first `--file` (OpenCode 2.x has no `--system`)
+   - OpenCode: first `--file` (OpenCode 2.x has no `--system`), from
+     `<state dir>/prefix/<provider>/<sha256>.md` rather than the worktree.
+     OpenCode puts the attach path into the message text, so one path per
+     provider and prefix content keeps the bytes equal across pool slots and
+     tasks (#628). Files there unused for 7 days are removed.
    - Cursor: no slot; prefix stays in the prompt file
    - Antigravity (`agy`): no slot (#524). It has no system-prompt flag; an
      `always_on` rules file in the workspace (`.agents/rules/`) is cut off
