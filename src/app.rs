@@ -653,7 +653,7 @@ impl Shared {
     /// scheduler chooses again from the current config. A Telegram assistant
     /// task is re-pinned to what `[telegram.assistant]` picks now. Per-provider
     /// sessions are kept here; `retry` clears them first (except assistant chats).
-    fn reresolve_provider(&self, t: &crate::db::Task) -> Result<()> {
+    pub(crate) fn reresolve_provider(&self, t: &crate::db::Task) -> Result<()> {
         self.db.set_tried(&t.key, None)?;
         self.db.set_stall_retries(&t.key, 0)?;
         self.db.set_provider_session(&t.key, None, None)?;

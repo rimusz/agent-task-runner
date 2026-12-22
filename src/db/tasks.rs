@@ -597,6 +597,17 @@ impl Db {
         Ok(())
     }
 
+    /// Store a provider pin and its model in one write (a `None` model clears
+    /// the old one: it belonged to the old provider).
+    pub fn set_provider_pin(&self, key: &str, hint: &str, model: Option<&str>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET provider_hint = ?1, model_override = ?2, updated = ?3 WHERE key = ?4",
+            params![hint, model.unwrap_or(""), now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
     pub fn set_model_override(&self, key: &str, model: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

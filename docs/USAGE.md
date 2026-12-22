@@ -375,7 +375,7 @@ curl -s -X POST http://127.0.0.1:7420/tasks \
   -d '{"body":"Fix the flaky date parser test","provider":"codex","model":"gpt-5.6-sol"}'
 ```
 
-MCP `add_task` takes the same `provider` and `model` arguments. On GitHub, add the labels `provider:codex` and `model:gpt-5.6-sol` next to the intake label (case-insensitive prefix; the model id keeps its case). Labels are read when the task is created.
+MCP `add_task` takes the same `provider` and `model` arguments. On GitHub, add the labels `provider:codex` and `model:gpt-5.6-sol` next to the intake label (case-insensitive prefix; the model id keeps its case). Labels are read when the task is created. A later change of the `provider:` label re-pins the task and runs it again (a running task gets the new pin once it has stopped).
 
 Long proofs can also set a per-task run wall-clock cap and same-session resume budget (`--run-timeout`, `--stall-resumes`, `--overflow-on-cap`, `--labels`, or HTTP/MCP `run_timeout` / `stall_resumes` / `overflow_on_cap` / `labels`). Those override `[labels.<name>]`, which override `[[provider]] run_timeout` / `stall_resumes`. A pinned provider does not overflow when the cap is exhausted unless overflow is allowed. See [CONFIG.md](CONFIG.md#run-wall-clock-cap).
 

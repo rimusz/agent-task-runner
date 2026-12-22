@@ -333,17 +333,10 @@ async fn poll_repo(
                     }
                     return Err(e);
                 }
-            } else if let Some(existing_task) = existing.as_ref().filter(|t| {
-                // A changed `provider:` pin on a task that already exists.
-                let needs = crate::task::needs_from_labels(&labels);
-                matches!(
-                    crate::task::label_overrides(cfg, &key, &labels, &needs),
-                    (Some(p), _) if p != t.provider_hint
-                )
-            }) {
-                let needs = crate::task::needs_from_labels(&labels);
-                let (hint, model) = crate::task::label_overrides(cfg, &key, &labels, &needs);
-                apply_changed_pin(shared, existing_task, hint, model);
+            } else if let Some(existing_task) = existing.as_ref() {
+                if let Some((hint, model)) = changed_pin(cfg, &key, existing_task, &labels) {
+                    apply_changed_pin(shared, existing_task, &hint, model.as_deref());
+                }
             }
             if let (Some(existing_task), Some(t), true) =
                 (existing.as_ref(), pr_target.as_ref(), existed)
@@ -389,32 +382,43 @@ async fn poll_repo(
     }
 }
 
-/// A `provider:` label that now names another provider than the task's pin
-/// (the hub re-pinned the issue). The pin is stored, and a task at rest is
-/// queued again so it runs on the new provider; without this a task that
-/// already ran (or sat idle) on the old provider is never started again and
-/// the hub ends the lane as "not run in this cycle". A running or queued task
-/// only gets the new pin: its next run uses it.
-fn apply_changed_pin(
-    shared: &Shared,
+/// The `provider:` (and `model:`) pin the labels name when it differs from the
+/// task's stored pin. Validated against the task's stored needs plus the
+/// labels', as at creation; an incapable or unknown pin is dropped.
+fn changed_pin(
+    cfg: &crate::config::Config,
+    key: &str,
     task: &crate::db::Task,
-    hint: Option<String>,
-    model: Option<String>,
-) {
-    let Some(hint) = hint else { return };
+    labels: &[&str],
+) -> Option<(String, Option<String>)> {
+    let needs = crate::task::task_needs(&task.needs, &labels.join(","));
+    match crate::task::label_overrides(cfg, key, labels, &needs) {
+        (Some(p), m) if p != task.provider_hint => Some((p, m)),
+        _ => None,
+    }
+}
+
+/// A `provider:` label that now names another provider than the task's pin
+/// (the hub re-pinned the issue). Without this a task that already ran (or sat
+/// idle) on the old provider is never started again and the hub ends the lane
+/// as "not run in this cycle". The pin and its model are stored together, the
+/// old provider's failover history and session are dropped, and a task at rest
+/// is queued again. A queued or cancelled task only gets the pin (its status
+/// stays). A running task is left alone; the next poll applies the pin once it
+/// has left `running`.
+fn apply_changed_pin(shared: &Shared, task: &crate::db::Task, hint: &str, model: Option<&str>) {
     let key = task.key.as_str();
-    if let Err(e) = shared.db.set_provider_hint(key, &hint) {
+    if task.status == "running" {
+        return;
+    }
+    if let Err(e) = shared.db.set_provider_pin(key, hint, model) {
         tracing::warn!(task = %key, "provider pin change not stored: {e:#}");
         return;
     }
-    if let Some(m) = model {
+    if matches!(task.status.as_str(), "queued" | "cancelled") {
         shared
-            .db
-            .set_model_override(key, &m)
-            .or_log("db.set_model_override");
-    }
-    // The old provider's failover history and session do not carry over.
-    if matches!(task.status.as_str(), "queued" | "running" | "cancelled") {
+            .reresolve_provider(task)
+            .or_log("github.reresolve_provider");
         return;
     }
     tracing::info!(task = %key, provider = %hint, "provider pin changed: running the task again");
@@ -1345,6 +1349,69 @@ cli = "/bin/true"
         )
         .await;
         assert_eq!(s.db.get_task("task-12").unwrap().unwrap().status, "waiting");
+    }
+
+    #[tokio::test]
+    async fn a_changed_pin_on_a_queued_task_drops_the_old_failover_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = poll_labels(
+            dir.path(),
+            r#"{"name":"for:atr"},{"name":"provider:codex"}"#,
+            CODEX,
+        )
+        .await;
+        assert_eq!(t.status, "queued");
+        let s = shared(dir.path(), CODEX);
+        s.db.set_provider_session("task-12", Some("codex"), Some("sid"))
+            .unwrap();
+        s.db.set_tried("task-12", Some("claude")).unwrap();
+        s.db.set_stall_retries("task-12", 2).unwrap();
+        repoll(
+            dir.path(),
+            r#"{"name":"for:atr"},{"name":"provider:claude"},{"name":"model:claude-opus-5-5"}"#,
+            &s,
+        )
+        .await;
+        let t = s.db.get_task("task-12").unwrap().unwrap();
+        assert_eq!(t.status, "queued", "a queued task stays queued");
+        assert_eq!(t.provider_hint, "claude");
+        assert_eq!(t.model_override, "claude-opus-5-5");
+        assert_eq!(t.provider, None, "the old provider's pointer is dropped");
+        assert!(t.tried.as_deref().unwrap_or("").is_empty());
+        assert_eq!(t.stall_retries, 0);
+    }
+
+    #[tokio::test]
+    async fn a_changed_pin_waits_for_a_running_task() {
+        let dir = tempfile::tempdir().unwrap();
+        poll_labels(
+            dir.path(),
+            r#"{"name":"for:atr"},{"name":"provider:codex"}"#,
+            CODEX,
+        )
+        .await;
+        let s = shared(dir.path(), CODEX);
+        s.db.set_status("task-12", "running").unwrap();
+        repoll(
+            dir.path(),
+            r#"{"name":"for:atr"},{"name":"provider:claude"}"#,
+            &s,
+        )
+        .await;
+        let t = s.db.get_task("task-12").unwrap().unwrap();
+        assert_eq!(t.provider_hint, "codex");
+        s.db.set_status("task-12", "waiting").unwrap();
+        repoll(
+            dir.path(),
+            r#"{"name":"for:atr"},{"name":"provider:claude"}"#,
+            &s,
+        )
+        .await;
+        let t = s.db.get_task("task-12").unwrap().unwrap();
+        assert_eq!(
+            (t.provider_hint.as_str(), t.status.as_str()),
+            ("claude", "queued")
+        );
     }
 
     fn label_answer(dir: &std::path::Path, label: &str, issue: &str) {
