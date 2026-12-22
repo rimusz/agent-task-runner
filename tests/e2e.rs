@@ -392,6 +392,60 @@ async fn grok_stall_retry_resumes_generated_session_id() {
         "fork must pass a new -s uuid, got {second:?}"
     );
     assert!(!second.contains(&"--session-id"));
+    // #625: the first turn carries the system prompt as `--rules` text.
+    // Grok Build stores it in the session and a `--fork-session` copies it
+    // (checked live on 1.0.116), so the fork sends none.
+    let rules: Vec<_> = first
+        .windows(2)
+        .filter(|w| w[0] == "--rules")
+        .map(|w| w[1])
+        .collect();
+    assert_eq!(
+        rules.len(),
+        1,
+        "one --rules on the first turn, got {first:?}"
+    );
+    assert!(rules[0].contains("STABLE PREFIX"), "{:?}", rules[0]);
+    assert!(
+        !second.contains(&"--rules"),
+        "the fork keeps the stored rules, got {second:?}"
+    );
+}
+
+/// #625: a fresh plugin-mode Grok session runs over `grok agent stdio`,
+/// which takes no `--rules`. The system prompt must then go in the prompt
+/// itself, or Grok never sees it.
+#[tokio::test]
+async fn grok_plugin_new_session_sends_the_full_prompt() {
+    let h = Harness::with_providers(&[("grok", true, "success")], "127.0.0.1:0").await;
+    {
+        let mut cfg = h.shared.config.write().unwrap();
+        let grok = cfg.providers.iter_mut().find(|p| p.kind == "grok").unwrap();
+        grok.plugin = true;
+    }
+    h.submit("demo-625", "plugin grok please");
+    h.wait_status("demo-625", &["waiting", "done"], PATIENT_MS)
+        .await;
+    let grok: Vec<_> = h
+        .invocations()
+        .into_iter()
+        .filter(|v| v["kind"] == "grok" && v["args"][0] == "agent")
+        .collect();
+    assert_eq!(grok.len(), 1, "one grok agent stdio run, got {grok:?}");
+    let args: Vec<_> = grok[0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(args.last(), Some(&"stdio"), "{args:?}");
+    assert!(!args.contains(&"--rules"), "{args:?}");
+    let sent = std::fs::read_to_string(h.fake_dir.join("grok.stdio_prompt")).unwrap();
+    assert!(
+        sent.contains("STABLE PREFIX"),
+        "the system prompt must reach grok in the prompt:\n{sent}"
+    );
+    assert!(sent.contains("plugin grok please"), "{sent}");
 }
 
 #[tokio::test]

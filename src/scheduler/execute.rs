@@ -1281,7 +1281,10 @@ async fn build_run_prompt(
     };
     let resume_delta = !new_session && session.is_some() && !switching && !cannot_resume;
     let repo_label = prompt::repo_label(entry.as_ref().map(|e| e.github.as_str()), repo, wt);
-    let has_slot = crate::providers::has_system_prompt_slot(provider);
+    // A plugin-mode Grok turn goes over `grok agent stdio`, which takes no
+    // `--rules`: it gets the full prompt, prefix included (#625).
+    let has_slot = crate::providers::has_system_prompt_slot(provider)
+        && !runner::uses_grok_stdio(cfg, provider, new_session, sess.fork_from.as_deref());
     // #310: a proof/test lane runs under a standing approval. Its first
     // prompt says so, and so does a resumed turn that brings a comment.
     // Credit carry-over (#504): what earlier runs on this head and Dev
@@ -1620,6 +1623,12 @@ async fn launch_and_run_cli(
         }
     };
     let sys_path = files_dir.join("system.md");
+    // Grok Build keeps the first turn's `--rules` in the session's stored
+    // system message and replays it on `-r`, and a `--fork-session` copies it
+    // (#625, checked with a live two-turn run on Grok Build 1.0.116: the
+    // rules were followed and the cached prefix held on resume; `--rules`
+    // given again on `-r` is ignored). So a resumed or forked turn sends no
+    // system prompt, like every other kind.
     let attach_system = !resume_delta && has_slot;
     if attach_system {
         std::fs::create_dir_all(sys_path.parent().unwrap())?;
