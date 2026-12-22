@@ -50,8 +50,8 @@ use defaults::{
 };
 pub use defaults::{
     default_atr_dir, default_cache_window, default_config_path, default_keep_alive,
-    default_lessons_on, default_state_db_path, default_system_prompt_flag, default_test_globs,
-    is_ollama_model,
+    default_lessons_on, default_native_agents_md, default_state_db_path,
+    default_system_prompt_flag, default_test_globs, is_ollama_model,
 };
 use provider::{fill_model_from_preset, fill_string};
 pub use provider::{
@@ -1674,6 +1674,9 @@ impl Config {
                 keepwarm,
                 capabilities: p.capabilities.clone(),
                 allow_shell: p.allow_shell,
+                native_agents_md: p
+                    .native_agents_md
+                    .unwrap_or_else(|| default_native_agents_md(&p.kind)),
                 name: p.name,
                 kind: p.kind.clone(),
                 preset: p.preset.clone(),

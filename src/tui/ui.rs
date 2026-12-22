@@ -1648,7 +1648,7 @@ fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &Chrom
                     .border_style(pal.overlay_border),
             )
             .highlight_style(pal.overlay_highlight);
-        let mut state = picker.state.clone();
+        let mut state = picker.state;
         f.render_stateful_widget(list, pop, &mut state);
     }
 
@@ -1734,7 +1734,7 @@ fn draw_slash_menu(f: &mut Frame, body: Rect, input: Rect, menu: &SlashMenu, pal
                 .border_style(pal.overlay_border),
         )
         .highlight_style(pal.overlay_highlight);
-    let mut state = menu.state.clone();
+    let mut state = menu.state;
     f.render_stateful_widget(list, pop, &mut state);
 }
 

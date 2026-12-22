@@ -306,6 +306,7 @@ pub fn token_label(key: &str, owner: Option<&str>) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn alert_text(a: &Alert, key: Option<&str>) -> String {
     alert_text_for(a, key.unwrap_or(PRIMARY_KEY), None)
 }

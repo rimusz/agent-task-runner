@@ -96,12 +96,6 @@ pub struct Cleanup {
     pub reverted: Vec<String>,
 }
 
-impl Cleanup {
-    pub fn is_empty(&self) -> bool {
-        self.dropped.is_empty() && self.reverted.is_empty()
-    }
-}
-
 /// Run the enabled cleanup rules (`[scratch] drop` and `revert_docs`) for
 /// task `key` in `wt`.
 pub fn clean_for_task(

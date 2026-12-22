@@ -487,7 +487,7 @@ pub fn assistant_footer_html(provider: &str, secs: u64) -> String {
 }
 
 pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
-    crate::util::lock_or_recover(&shared.inflight)
+    crate::util::lock_or_recover(&shared.run.inflight)
         .get(key)
         .map(|f| f.provider.clone())
         .filter(|p| !p.is_empty())

@@ -19,6 +19,16 @@ if [[ "${1:-}" == "--version" || "${1:-}" == "-V" || "${1:-}" == "-v" ]]; then
   exit 0
 fi
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "Usage: $KIND [options] [prompt]"
+  echo "  -p, --print                  Print response and exit"
+  if [[ "$KIND" == "claude" && "${ATR_FAKE_CLAUDE_EXCLUDE_DYNAMIC:-1}" == "1" ]]; then
+    echo "  --exclude-dynamic-system-prompt-sections"
+    echo "      Move per-machine sections from the system prompt into the first user message."
+  fi
+  exit 0
+fi
+
 if [[ "${1:-}" == "models" ]]; then
   # Live host-b shapes. Parser must take real ids and drop headers.
   if [[ "$KIND" == "grok" ]]; then
@@ -153,6 +163,36 @@ args = sys.argv[3:]
 json.dump({"kind": kind, "pid": pid, "args": args}, sys.stdout)
 sys.stdout.write("\n")
 PY
+
+# Plugin-mode grok run: `grok agent --plugin-dir <dir> ... stdio` (#625).
+# atr sends initialize, session/new and session/prompt, one JSON line each.
+# The prompt text goes to `grok.stdio_prompt` so a test can read what grok
+# was asked; the answers are the shape `crate::grok_stdio` reads.
+if [[ "$KIND" == "grok" && "${1:-}" == "agent" && "${2:-}" == "--plugin-dir" && "${!#}" == "stdio" ]]; then
+  python3 -c '
+import json, sys
+out = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        o = json.loads(line)
+    except Exception:
+        continue
+    m = o.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":o.get("id"),"result":{}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":o.get("id"),"result":{"sessionId":"fake-stdio-session"}}), flush=True)
+    elif m == "session/prompt":
+        with open(out, "w") as f:
+            f.write((o.get("params") or {}).get("text") or "")
+        print(json.dumps({"jsonrpc":"2.0","id":o.get("id"),"result":{"stopReason":"end_turn","_meta":{"totalTokens":7}}}), flush=True)
+        break
+' "$DIR/grok.stdio_prompt"
+  exit 0
+fi
 
 # `grok usage <sid>`: what atr asks after every grok run that reported a
 # session. It is a lookup, not a run: answer at once in the real shape (Grok

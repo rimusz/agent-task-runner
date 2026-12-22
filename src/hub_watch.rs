@@ -482,7 +482,7 @@ pub fn tick(shared: &Shared, cfg: &Config) {
     if watch::quiet_now(cfg) {
         return;
     }
-    let snaps = shared.hub_view.snapshot();
+    let snaps = shared.fleet.hub_view.snapshot();
     for (key, p) in pending {
         shared.db.meta_delete(&key).or_log("db.meta_delete");
         if age(&p.got).is_none_or(|a| a > PENDING_MAX_SECS) {

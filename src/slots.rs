@@ -369,6 +369,7 @@ fn holders_of(cfg: &Config, db: &Db, keys: HashSet<String>) -> SlotHolders {
 
 /// `None` means the task may start. A reason means it stays queued. This is
 /// the short form from the counts alone; [`slot_wait`] names the holders.
+#[cfg(test)]
 pub fn wait_reason(host: &HostConfig, slot: TaskSlot, counts: &SlotCounts) -> Option<String> {
     full_cap(host, slot, counts).map(|(name, used, max)| format!("{name} slot full ({used}/{max})"))
 }

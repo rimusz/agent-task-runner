@@ -383,6 +383,7 @@ pub fn should_send_document(chunks: usize) -> bool {
 }
 
 /// Build a multipart/form-data body for sendDocument.
+#[cfg(test)]
 pub fn multipart_document(
     chat_id: i64,
     filename: &str,

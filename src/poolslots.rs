@@ -301,7 +301,7 @@ fn release_holder(shared: &Shared, holder: &SlotHolder, name: &str) -> Result<Re
     // task at any moment finds its files as they were, and the next task
     // that takes the slot saves leftovers and resets it the normal way.
     let saved = crate::worktree::save_slot_work(path, task)?;
-    let in_flight = crate::util::lock_or_recover(&shared.inflight).contains_key(task);
+    let in_flight = crate::util::lock_or_recover(&shared.run.inflight).contains_key(task);
     if in_flight || !shared.db.release_parked_slot(task, path)? {
         let kept = saved
             .as_deref()
@@ -317,8 +317,8 @@ fn release_holder(shared: &Shared, holder: &SlotHolder, name: &str) -> Result<Re
         saved = saved.as_deref().unwrap_or("-"),
         "released held worktree slot"
     );
-    shared.held_slots.clear();
-    shared.kick.notify_waiters();
+    shared.caches.held_slots.clear();
+    shared.run.kick.notify_waiters();
     Ok(Released {
         slot: name.to_string(),
         path: holder.path.clone(),
@@ -501,7 +501,7 @@ pub fn held_note(h: &HeldSlot, now: Timestamp) -> String {
 /// [`refresh_held_in_background`] keeps it fresh between reads.
 pub fn held_json_cached(shared: &Shared, cfg: &Config, now: Timestamp) -> serde_json::Value {
     let print = shared.db.pool_hold_fingerprint().ok();
-    let cached = print.and_then(|p| shared.held_slots.get(HELD_MAX_STALE, p));
+    let cached = print.and_then(|p| shared.caches.held_slots.get(HELD_MAX_STALE, p));
     let holders = match cached {
         Some(h) => h,
         None => read_holders(shared, print).unwrap_or_default(),
@@ -566,13 +566,13 @@ pub fn refresh_held_in_background(shared: std::sync::Arc<Shared>) {
     let pool = crate::util::read_or_recover(&shared.config)
         .cache
         .worktree_pool;
-    if !pool || shared.held_slots.is_fresh(HELD_FRESH) {
+    if !pool || shared.caches.held_slots.is_fresh(HELD_FRESH) {
         return;
     }
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    if shared.held_slots.busy.swap(true, Ordering::SeqCst) {
+    if shared.caches.held_slots.busy.swap(true, Ordering::SeqCst) {
         return;
     }
     rt.spawn_blocking(move || {
@@ -583,7 +583,7 @@ pub fn refresh_held_in_background(shared: std::sync::Arc<Shared>) {
                 self.0.store(false, Ordering::SeqCst);
             }
         }
-        let _done = Done(&shared.held_slots.busy);
+        let _done = Done(&shared.caches.held_slots.busy);
         let print = shared.db.pool_hold_fingerprint().ok();
         let _ = read_holders(&shared, print);
     });
@@ -594,7 +594,7 @@ pub fn refresh_held_in_background(shared: std::sync::Arc<Shared>) {
 fn read_holders(shared: &Shared, print: Option<u64>) -> Result<Vec<SlotHolder>> {
     let h = shared.db.held_pool_slots()?;
     if let Some(p) = print {
-        shared.held_slots.put(p, h.clone());
+        shared.caches.held_slots.put(p, h.clone());
     }
     Ok(h)
 }

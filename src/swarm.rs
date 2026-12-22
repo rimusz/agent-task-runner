@@ -765,7 +765,7 @@ pub(crate) fn format_overlap_note(
 }
 
 fn task_is_active_for_overlap(shared: &Shared, key: &str) -> bool {
-    if crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
+    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(key) {
         return true;
     }
     shared
@@ -784,7 +784,7 @@ pub fn check_overlaps_sync(shared: &Shared, only_repo: Option<&Path>) -> usize {
         return 0;
     }
     let only_canon = only_repo.map(canon_path);
-    let tracked = shared.swarm.snapshot_tasks();
+    let tracked = shared.caches.swarm.snapshot_tasks();
     if tracked.len() < 2 {
         return 0;
     }
@@ -849,7 +849,7 @@ pub fn check_overlaps_sync(shared: &Shared, only_repo: Option<&Path>) -> usize {
                     if !recip.read_files.contains(&file.path) {
                         continue;
                     }
-                    if !shared.swarm.allow_overlap_note(
+                    if !shared.caches.swarm.allow_overlap_note(
                         &recip.key,
                         &editor.key,
                         &file.path,
@@ -882,7 +882,7 @@ pub fn check_overlaps_sync(shared: &Shared, only_repo: Option<&Path>) -> usize {
                                 stat = %file.stat,
                                 "swarm awareness: queued overlap note for next turn"
                             );
-                            shared.kick.notify_waiters();
+                            shared.run.kick.notify_waiters();
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -980,7 +980,7 @@ fn task_repo_canon(cfg: &Config, task: &Task) -> Option<PathBuf> {
 }
 
 fn task_is_running_now(shared: &Shared, task: &Task) -> bool {
-    crate::util::lock_or_recover(&shared.inflight).contains_key(&task.key)
+    crate::util::lock_or_recover(&shared.run.inflight).contains_key(&task.key)
         || task.status == "running"
 }
 
@@ -1159,7 +1159,7 @@ pub fn send_task_message(shared: &Shared, req: TaskMessageRequest) -> Result<Tas
             delivered = ?delivered,
             "swarm awareness: queued task-to-task message"
         );
-        shared.kick.notify_waiters();
+        shared.run.kick.notify_waiters();
     }
 
     Ok(TaskMessageReceipt {

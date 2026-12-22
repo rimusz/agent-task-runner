@@ -339,6 +339,7 @@ fn stub_provider(name: &str, session_id_flag: &str) -> Provider {
         keep_alive: String::new(),
         capabilities: Vec::new(),
         allow_shell: false,
+        native_agents_md: false,
     }
 }
 
@@ -1416,6 +1417,7 @@ fn an_old_inflight_slot_leaves_the_next_runs_entry_alone() {
     };
     let first = std::sync::Arc::new(std::sync::Mutex::new(None));
     shared
+        .run
         .inflight
         .lock()
         .unwrap()
@@ -1430,12 +1432,13 @@ fn an_old_inflight_slot_leaves_the_next_runs_entry_alone() {
     // The next question is claimed before the old slot drops.
     let next = std::sync::Arc::new(std::sync::Mutex::new(None));
     shared
+        .run
         .inflight
         .lock()
         .unwrap()
         .insert("tg42".into(), entry(&next));
     drop(old_slot);
-    let map = shared.inflight.lock().unwrap();
+    let map = shared.run.inflight.lock().unwrap();
     let kept = map.get("tg42").expect("the next turn keeps its entry");
     assert!(std::sync::Arc::ptr_eq(&kept.kill, &next));
     drop(map);
@@ -1446,7 +1449,7 @@ fn an_old_inflight_slot_leaves_the_next_runs_entry_alone() {
         key: "tg42".into(),
         kill: next,
     });
-    assert!(shared.inflight.lock().unwrap().get("tg42").is_none());
+    assert!(shared.run.inflight.lock().unwrap().get("tg42").is_none());
 }
 
 #[test]
@@ -1595,7 +1598,7 @@ async fn dispatch_never_runs_a_queued_reflect_task() {
     dispatch_available(&shared).await.unwrap();
 
     assert_eq!(shared.db.get_task(&rkey).unwrap().unwrap().status, "queued");
-    assert!(!crate::util::lock_or_recover(&shared.inflight).contains_key(&rkey));
+    assert!(!crate::util::lock_or_recover(&shared.run.inflight).contains_key(&rkey));
     assert!(shared.db.list_runs(Some(&rkey)).unwrap().is_empty());
     assert_eq!(shared.db.pending_messages(&rkey).unwrap().len(), 1);
 }
@@ -1683,7 +1686,7 @@ fn reap_orphans_at_start_leaves_unrelated_or_inflight_pids_alone() {
     shared2.db.upsert_task("task-live", "/etc", None).unwrap();
     let run2 = shared2.db.start_run("task-live", "claude", "").unwrap();
     shared2.db.set_run_pid(run2, child.id()).unwrap();
-    crate::util::lock_or_recover(&shared2.inflight).insert(
+    crate::util::lock_or_recover(&shared2.run.inflight).insert(
         "task-live".into(),
         InFlight {
             provider: "claude".into(),
@@ -1988,7 +1991,7 @@ fn reap_orphans_at_start_spares_live_tui_owner() {
     )
     .unwrap();
     assert!(
-        crate::util::lock_or_recover(&serve.inflight).is_empty(),
+        crate::util::lock_or_recover(&serve.run.inflight).is_empty(),
         "new serve process has empty inflight"
     );
     assert_eq!(reap_orphans_at_start(&serve).unwrap(), 0);
@@ -3979,9 +3982,9 @@ async fn held_slot_wait_is_visible_and_the_task_is_not_claimed() {
     let t = shared.db.get_task("gh-2").unwrap().unwrap();
     assert_eq!(t.status, "queued", "never claimed while its slots are held");
     assert!(shared.db.list_runs(Some("gh-2")).unwrap().is_empty());
-    assert!(crate::util::lock_or_recover(&shared.inflight).is_empty());
+    assert!(crate::util::lock_or_recover(&shared.run.inflight).is_empty());
     assert_eq!(
-        crate::util::lock_or_recover(&shared.slot_wait)
+        crate::util::lock_or_recover(&shared.run.slot_wait)
             .get("gh-2")
             .map(|w| w.reason.clone())
             .as_deref(),
@@ -4359,9 +4362,15 @@ fn status_held_slots_come_from_a_short_lived_cache() {
     };
     let dir = tempfile::tempdir().unwrap();
     let (shared, _repo, wt) = held_slot_fixture(dir.path(), "", "needs_attention");
-    assert!(!shared.held_slots.is_fresh(crate::poolslots::HELD_MAX_STALE));
+    assert!(!shared
+        .caches
+        .held_slots
+        .is_fresh(crate::poolslots::HELD_MAX_STALE));
     assert_eq!(rows(&shared), vec!["gh-1 needs_attention"]);
-    assert!(shared.held_slots.is_fresh(crate::poolslots::HELD_FRESH));
+    assert!(shared
+        .caches
+        .held_slots
+        .is_fresh(crate::poolslots::HELD_FRESH));
 
     // The task started again: the db changed, so the list is read again.
     shared.db.set_status("gh-1", "queued").unwrap();
@@ -4378,7 +4387,7 @@ fn status_held_slots_come_from_a_short_lived_cache() {
         .unwrap();
     assert!(st.success());
     assert_eq!(rows(&shared), vec!["gh-1 waiting"]);
-    shared.held_slots.clear();
+    shared.caches.held_slots.clear();
     assert!(rows(&shared).is_empty());
 
     // The fingerprint is stable, and an outcome-only change moves it.
@@ -4394,7 +4403,10 @@ fn status_held_slots_come_from_a_short_lived_cache() {
     let (shared, _repo, _wt) = held_slot_fixture(dir.path(), "", "needs_attention");
     assert_eq!(rows(&shared), vec!["gh-1 needs_attention"]);
     crate::poolslots::release(&shared, "gh-1").unwrap();
-    assert!(!shared.held_slots.is_fresh(crate::poolslots::HELD_MAX_STALE));
+    assert!(!shared
+        .caches
+        .held_slots
+        .is_fresh(crate::poolslots::HELD_MAX_STALE));
     assert!(rows(&shared).is_empty());
 }
 
@@ -4534,7 +4546,7 @@ fn a_follow_up_around_the_release_keeps_its_tree() {
     };
 
     // Claimed into flight, or queued, before the db is asked: no release.
-    crate::util::lock_or_recover(&shared.inflight).insert(
+    crate::util::lock_or_recover(&shared.run.inflight).insert(
         "gh-1".into(),
         InFlight {
             provider: "claude".into(),
@@ -4546,7 +4558,7 @@ fn a_follow_up_around_the_release_keeps_its_tree() {
     );
     let err = crate::poolslots::release(&shared, "gh-1").unwrap_err();
     assert!(err.to_string().contains("keeps the slot"), "{err}");
-    crate::util::lock_or_recover(&shared.inflight).clear();
+    crate::util::lock_or_recover(&shared.run.inflight).clear();
     shared.db.set_status("gh-1", "queued").unwrap();
     assert!(!shared.db.release_parked_slot("gh-1", &wt).unwrap());
     shared.db.set_status("gh-1", "needs_attention").unwrap();

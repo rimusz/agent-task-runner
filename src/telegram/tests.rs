@@ -2262,7 +2262,8 @@ fn confirm_callback_edits_original_message_and_clears_markup() {
     assert!(out[0].text.contains("intake paused"), "{}", out[0].text);
     assert_eq!(out[0].callback_toast.as_deref(), Some("Confirmed"));
     assert!(shared
-        .intake_paused
+        .intake
+        .paused
         .load(std::sync::atomic::Ordering::Relaxed));
     assert!(
         take_pending(id, 42).is_none(),
@@ -2287,7 +2288,8 @@ fn cancel_callback_edits_original_message_to_cancelled() {
     assert!(out[0].text.contains("Cancelled"), "{}", out[0].text);
     assert_eq!(out[0].callback_toast.as_deref(), Some("Cancelled"));
     assert!(shared
-        .intake_paused
+        .intake
+        .paused
         .load(std::sync::atomic::Ordering::Relaxed));
     let stale = json!({"callback_query":{
         "from": {"id": 42},

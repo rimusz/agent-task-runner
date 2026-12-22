@@ -476,6 +476,7 @@ pub struct ProviderState {
 }
 
 impl ProviderState {
+    #[cfg(test)]
     pub fn ready(name: impl Into<String>, kind: impl Into<String>) -> Self {
         let name = name.into();
         let kind = kind.into();

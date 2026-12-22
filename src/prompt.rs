@@ -11,7 +11,13 @@ Task key, Worktree, Repo, optional Issue, Shell-command timeout,
 optional Shadow mode, optional Provider handoff, then Messages.
 ";
 
-pub fn load_stable_prefix(system_prompt_file: &Path, repo_path: &Path) -> String {
+/// System prompt file, then the repo's `AGENTS.md` unless `include_agents_md`
+/// is false (the CLI loads it itself, `native_agents_md`, #627).
+pub fn load_stable_prefix(
+    system_prompt_file: &Path,
+    repo_path: &Path,
+    include_agents_md: bool,
+) -> String {
     let mut prefix = std::fs::read_to_string(system_prompt_file).unwrap_or_else(|_| {
         tracing::warn!(
             path = %system_prompt_file.display(),
@@ -23,6 +29,9 @@ pub fn load_stable_prefix(system_prompt_file: &Path, repo_path: &Path) -> String
         prefix.push('\n');
     }
     let agents = repo_path.join("AGENTS.md");
+    if !include_agents_md {
+        return prefix;
+    }
     if let Ok(extra) = std::fs::read_to_string(&agents) {
         prefix.push('\n');
         prefix.push_str(&extra);
@@ -89,7 +98,7 @@ pub fn assemble_stable_with(
     prompt_file: Option<&Path>,
 ) -> String {
     let prompt = prompt_file.unwrap_or(&cfg.system_prompt_file);
-    let mut out = load_stable_prefix(prompt, repo_path);
+    let mut out = load_stable_prefix(prompt, repo_path, !provider.native_agents_md);
     if !out.ends_with('\n') {
         out.push('\n');
     }
@@ -424,7 +433,7 @@ mod tests {
         let sys = dir.path().join("sys.md");
         let mut f = std::fs::File::create(&sys).unwrap();
         writeln!(f, "STABLE PREFIX LINE").unwrap();
-        let prefix = load_stable_prefix(&sys, dir.path());
+        let prefix = load_stable_prefix(&sys, dir.path(), true);
         let rendered = render(
             &prefix,
             "acme-1",
@@ -492,6 +501,15 @@ name = "agy"
 kind = "agy"
 cli = "/bin/true"
 system_prompt_flag = "--append-system-prompt-file"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+[[provider]]
+name = "grok-plugin"
+kind = "grok"
+cli = "/bin/true"
+plugin = true
 "#,
             db = dir.path().join("s.db").display(),
             root = dir.path().display(),
@@ -554,6 +572,14 @@ system_prompt_flag = "--append-system-prompt-file"
         assert!(text.contains("agy\tok"), "{text}");
         assert!(
             text.contains("prefix=prompt (agy has no system-prompt slot)"),
+            "{text}"
+        );
+        // #625: grok passes the prefix as `--rules`, except in plugin mode,
+        // where a new session runs over `grok agent stdio` with no `--rules`.
+        assert!(text.contains("grok\tok"), "{text}");
+        assert!(text.contains("prefix=--rules\n"), "{text}");
+        assert!(
+            text.contains("prefix=prompt (plugin grok: `grok agent stdio` has no --rules)"),
             "{text}"
         );
     }
@@ -777,5 +803,97 @@ system_prompt_flag = "--append-system-prompt-file"
         );
         assert!(delta.starts_with("Your previous turn was cut off by an atr restart"));
         assert!(delta.contains("Continue the unfinished task"));
+    }
+
+    /// A config with one provider per kind, for the AGENTS.md tests (#627).
+    fn agents_md_cfg(dir: &Path, extra: &str) -> crate::config::Config {
+        let sys = dir.join("sys.md");
+        std::fs::write(&sys, "STABLE SYSTEM\n").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "REPO AGENTS RULES\n").unwrap();
+        let cfg_txt = format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{sys}"
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+{extra}
+[[provider]]
+name = "codex"
+kind = "codex"
+cli = "/bin/true"
+[[provider]]
+name = "opencode"
+kind = "opencode"
+cli = "/bin/true"
+[[provider]]
+name = "cursor"
+kind = "cursor"
+cli = "/bin/true"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+"#,
+            db = dir.join("s.db").display(),
+            root = dir.display(),
+            sys = sys.display(),
+        );
+        let raw: crate::config::RawConfig = toml::from_str(&cfg_txt).unwrap();
+        crate::config::Config::from_raw(raw).unwrap()
+    }
+
+    #[test]
+    fn agents_md_left_out_of_the_prefix_for_clis_that_load_it_themselves() {
+        let dir = tempdir().unwrap();
+        let cfg = agents_md_cfg(dir.path(), "");
+        for (name, native) in [
+            ("claude", false),
+            ("grok", false),
+            ("codex", true),
+            ("opencode", true),
+            ("cursor", true),
+        ] {
+            let p = cfg.provider(name).unwrap();
+            assert_eq!(p.native_agents_md, native, "{name}");
+            let a = assemble_stable(&cfg, p, dir.path());
+            let b = assemble_stable(&cfg, p, dir.path());
+            assert_eq!(hash_prefix(&a), hash_prefix(&b), "{name}");
+            assert!(a.contains("STABLE SYSTEM") && a.contains("## Provider contract"));
+            assert_eq!(a.contains("REPO AGENTS RULES"), !native, "{name}: {a}");
+        }
+    }
+
+    #[test]
+    fn native_agents_md_overrides_the_kind_default() {
+        let dir = tempdir().unwrap();
+        let off = agents_md_cfg(dir.path(), "");
+        let on = agents_md_cfg(dir.path(), "native_agents_md = true");
+        let with = assemble_stable(&off, off.provider("claude").unwrap(), dir.path());
+        let without = assemble_stable(&on, on.provider("claude").unwrap(), dir.path());
+        assert!(with.contains("REPO AGENTS RULES"));
+        assert!(!without.contains("REPO AGENTS RULES"));
+        assert_ne!(hash_prefix(&with), hash_prefix(&without));
+        // Stable across runs either way.
+        assert_eq!(
+            hash_prefix(&without),
+            hash_prefix(&assemble_stable(
+                &on,
+                on.provider("claude").unwrap(),
+                dir.path()
+            ))
+        );
+        assert!(
+            load_stable_prefix(&dir.path().join("sys.md"), dir.path(), true)
+                .contains("REPO AGENTS RULES")
+        );
+        assert!(
+            !load_stable_prefix(&dir.path().join("sys.md"), dir.path(), false)
+                .contains("REPO AGENTS RULES")
+        );
     }
 }

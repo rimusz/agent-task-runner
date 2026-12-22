@@ -1254,7 +1254,8 @@ label = "atr:go"
         // What `atr serve` reads at start.
         let shared = crate::app::Shared::open(pair.hub_cfg.clone()).unwrap();
         assert!(shared
-            .intake_paused
+            .intake
+            .paused
             .load(std::sync::atomic::Ordering::Relaxed));
     }
 

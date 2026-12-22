@@ -48,7 +48,7 @@ fn write_cli(dir: &Path) {
         format!(
             r#"#!/bin/sh
 D='{d}'
-case "$1" in --version) echo "2.1.287 (Claude Code)"; exit 0 ;; esac
+case "$1" in --version) echo "2.1.287 (Claude Code)"; exit 0 ;; --help) exit 0 ;; esac
 cat > /dev/null
 sid="sess-$ATR_TASK_KEY"
 echo '{{"type":"system","subtype":"init","session_id":"'"$sid"'"}}'

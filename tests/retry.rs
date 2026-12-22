@@ -88,7 +88,7 @@ async fn internal_requeue_still_hits_the_wall_clock() {
         .enqueue_message("demo-r3", "verify follow-up", "verify")
         .unwrap();
     h.shared.db.set_status("demo-r3", "queued").unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
     h.wait_status("demo-r3", &["failed"], 10000).await;
     assert_eq!(outcomes(&h, "demo-r3").last().unwrap(), "task_timeout");
 }

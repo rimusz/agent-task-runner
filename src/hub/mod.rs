@@ -12,10 +12,10 @@ mod io;
 pub mod placement;
 mod policy;
 pub mod pr_watch;
-pub mod quota_trend;
+pub(crate) mod quota_trend;
 mod review_wake;
 pub mod router;
-pub mod statuses;
+pub(crate) mod statuses;
 
 #[cfg(test)]
 mod tests;
@@ -2915,11 +2915,11 @@ pub(crate) async fn chat_reply_loop(shared: Arc<crate::app::Shared>) {
             // A reply was kept after a failed send: try again soon even
             // when no new report comes.
             tokio::select! {
-                _ = shared.hub_link.chat_pushed() => {}
+                _ = shared.fleet.hub_link.chat_pushed() => {}
                 _ = tokio::time::sleep(CHAT_RETRY) => {}
             }
         } else {
-            shared.hub_link.chat_pushed().await;
+            shared.fleet.hub_link.chat_pushed().await;
         }
         let cfg = crate::util::read_or_recover(&shared.config).clone();
         if !cfg.hub.enabled {
@@ -2965,7 +2965,8 @@ async fn pass_loop(shared: Arc<crate::app::Shared>) {
         let due =
             |last: Option<Instant>, every: Duration| last.is_none_or(|t| t.elapsed() >= every);
         let intake_paused = shared
-            .intake_paused
+            .intake
+            .paused
             .load(std::sync::atomic::Ordering::Relaxed);
         let intake = due(last_intake, cfg.hub.poll_interval) && !intake_paused;
         let outcome = due(last_outcome, cfg.hub.status_poll_interval);
@@ -2983,10 +2984,10 @@ async fn pass_loop(shared: Arc<crate::app::Shared>) {
         // has passed, so a report is never dropped, only folded into one pass.
         let pushed = !outcome
             && last_pushed.is_none_or(|t| t.elapsed() >= PUSH_MIN_GAP)
-            && shared.hub_link.take_pushed();
+            && shared.fleet.hub_link.take_pushed();
         if outcome {
             // The scheduled pass reads every worker anyway.
-            shared.hub_link.take_pushed();
+            shared.fleet.hub_link.take_pushed();
         }
         if pushed {
             last_pushed = Some(Instant::now());
@@ -3035,7 +3036,7 @@ async fn pass_loop(shared: Arc<crate::app::Shared>) {
                         }
                     }
                     // Usage history: 5 min cache per worker, so a call is cheap.
-                    history::refresh(&s.db, &s.hub_view.history, &c);
+                    history::refresh(&s.db, &s.fleet.hub_view.history, &c);
                     // #424: needs_attention a worker left to the hub (and pr_watch owner notices).
                     crate::hub_report::flush_sent_back(&c, &s.db);
                     anyhow::Ok(())
@@ -3058,14 +3059,14 @@ async fn pass_loop(shared: Arc<crate::app::Shared>) {
         }
         // A report that arrived inside the gap is still pending: come back
         // when the gap is over rather than after the full idle wait.
-        let idle = if shared.hub_link.is_pending() {
+        let idle = if shared.fleet.hub_link.is_pending() {
             PUSH_MIN_GAP
         } else {
             Duration::from_secs(5)
         };
         tokio::select! {
             _ = tokio::time::sleep(idle) => {}
-            _ = shared.hub_link.pushed() => {}
+            _ = shared.fleet.hub_link.pushed() => {}
         }
     }
 }

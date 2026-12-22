@@ -361,7 +361,7 @@ pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool
         ..crate::app::StatusJsonOpts::default()
     };
     let v = shared.status_json_opts(&opts);
-    let paused = shared.intake_paused.load(Ordering::Relaxed);
+    let paused = shared.intake.paused.load(Ordering::Relaxed);
     let remote = if cfg.hub.enabled || !cfg.workers.is_empty() {
         fetch_remote_workers(&cfg)
     } else {

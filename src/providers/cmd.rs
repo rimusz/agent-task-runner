@@ -61,6 +61,15 @@ pub fn build_command_opts(
     }
 
     let mut args = p.args.clone();
+    if p.kind == "claude"
+        && !args
+            .iter()
+            .chain(&p.extra_args)
+            .any(|a| a == CLAUDE_EXCLUDE_DYNAMIC)
+        && claude_supports_exclude_dynamic(&p.cli)
+    {
+        args.push(CLAUDE_EXCLUDE_DYNAMIC.into());
+    }
     if !p.model.is_empty() && !p.model_flag.is_empty() {
         args.push(p.model_flag.clone());
         args.push(p.model.clone());
@@ -417,6 +426,149 @@ pub fn opencode_config_content(
         obj.insert("permission".into(), Value::Object(map));
     }
     root.to_string()
+}
+
+/// Claude Code flag that moves the per-machine system-prompt sections (cwd,
+/// environment, memory paths, git status) into the first user message, so the
+/// base system prompt plus atr's `--append-system-prompt-file` prefix is the
+/// same bytes for every task, slot and branch (#626).
+pub const CLAUDE_EXCLUDE_DYNAMIC: &str = "--exclude-dynamic-system-prompt-sections";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLAUDE_HELP: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Test hook: while the returned guard lives, the Claude CLI at `cli` does
+/// (or does not) list [`CLAUDE_EXCLUDE_DYNAMIC`] in `--help`. Per thread, so
+/// parallel tests do not see each other's answers; unset means unsupported.
+/// Dropping the guard clears the entry, also when the test panics.
+#[cfg(test)]
+pub fn fake_claude_exclude_dynamic(cli: &Path, supported: bool) -> FakeClaudeHelp {
+    let guard = FakeClaudeHelp(cli.to_path_buf());
+    guard.set(supported);
+    guard
+}
+
+/// Guard from [`fake_claude_exclude_dynamic`].
+#[cfg(test)]
+pub struct FakeClaudeHelp(PathBuf);
+
+#[cfg(test)]
+impl FakeClaudeHelp {
+    /// Change the faked answer for the same CLI.
+    pub fn set(&self, supported: bool) {
+        TEST_CLAUDE_HELP.with(|m| m.borrow_mut().insert(self.0.clone(), supported));
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeClaudeHelp {
+    fn drop(&mut self) {
+        // `try_with`: never panic while the thread-local is being torn down.
+        let _ = TEST_CLAUDE_HELP.try_with(|m| m.borrow_mut().remove(&self.0));
+    }
+}
+
+/// True when `cli --help` lists [`CLAUDE_EXCLUDE_DYNAMIC`]. Older Claude Code
+/// builds reject unknown flags, so the flag is only passed when the CLI says it
+/// has it. Cached per resolved binary and its mtime, so an upgrade in place is
+/// probed again; a missing binary or a failed probe is `false`.
+pub fn claude_supports_exclude_dynamic(cli: &Path) -> bool {
+    #[cfg(test)]
+    {
+        // Unit tests never run a real `claude --help`: off unless set.
+        TEST_CLAUDE_HELP.with(|m| m.borrow().get(cli).copied().unwrap_or(false))
+    }
+    #[cfg(not(test))]
+    {
+        probe_claude_help(cli)
+    }
+}
+
+type HelpKey = (PathBuf, Option<std::time::SystemTime>);
+type HelpCache = std::sync::Mutex<std::collections::HashMap<HelpKey, HelpProbe>>;
+
+/// How long a failed `--help` probe is remembered before it is tried again.
+pub(super) const HELP_PROBE_RETRY: Duration = Duration::from_secs(600);
+
+/// A cached `--help` probe: a definite answer, or the time a probe failed.
+#[derive(Clone, Copy)]
+pub(super) enum HelpProbe {
+    Known(bool),
+    FailedAt(std::time::Instant),
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn probe_claude_help(cli: &Path) -> bool {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<HelpCache> = OnceLock::new();
+    let resolved = if cli.components().count() > 1 {
+        Some(cli.to_path_buf())
+    } else {
+        crate::config::find_in_path(&cli.to_string_lossy())
+    };
+    let Some(resolved) = resolved.and_then(|p| std::fs::canonicalize(p).ok()) else {
+        return false;
+    };
+    let mtime = std::fs::metadata(&resolved).and_then(|m| m.modified()).ok();
+    let cache = CACHE.get_or_init(Default::default);
+    cached_help_probe(cache, (resolved, mtime), std::time::Instant::now(), || {
+        let mut cmd = std::process::Command::new(cli);
+        // Run from a neutral directory: `--help` must never act on whatever
+        // repo atr happens to be started in.
+        cmd.arg("--help")
+            .stdin(Stdio::null())
+            .current_dir(std::env::temp_dir());
+        let out = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(15)).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        // Some builds print help to stderr; read both.
+        let mut help = out.stdout;
+        help.push(b'\n');
+        help.extend_from_slice(&out.stderr);
+        Some(help_lists_flag(&help, CLAUDE_EXCLUDE_DYNAMIC))
+    })
+}
+
+/// Look `key` up in `cache`, else run `probe`. A definite answer (`Some`,
+/// from a successful `--help`) is cached for good. A timeout, spawn error or
+/// non-zero exit is `false` and is remembered for [`HELP_PROBE_RETRY`], so a
+/// broken CLI is not probed (up to 15s) on every command, yet is tried again
+/// later. A racing probe can never turn a cached `true` into `false`.
+pub(super) fn cached_help_probe(
+    cache: &HelpCache,
+    key: HelpKey,
+    now: std::time::Instant,
+    probe: impl FnOnce() -> Option<bool>,
+) -> bool {
+    match cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        Some(HelpProbe::Known(v)) => return *v,
+        Some(HelpProbe::FailedAt(t)) if now.saturating_duration_since(*t) < HELP_PROBE_RETRY => {
+            return false
+        }
+        _ => {}
+    }
+    let result = probe();
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = cache.entry(key).or_insert(HelpProbe::FailedAt(now));
+    match (result, *slot) {
+        (Some(v), HelpProbe::Known(old)) => *slot = HelpProbe::Known(old || v),
+        (Some(v), HelpProbe::FailedAt(_)) => *slot = HelpProbe::Known(v),
+        (None, HelpProbe::Known(_)) => {}
+        (None, HelpProbe::FailedAt(_)) => *slot = HelpProbe::FailedAt(now),
+    }
+    matches!(slot, HelpProbe::Known(true))
+}
+
+/// `flag` appears as a whole word in `--help` output.
+/// ANSI escapes (bold, colour) are stripped first.
+pub(super) fn help_lists_flag(help: &[u8], flag: &str) -> bool {
+    crate::detect::strip_ansi(&String::from_utf8_lossy(help))
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '=' || c == '[' || c == ']')
+        .any(|w| w == flag)
 }
 
 /// Major version of an OpenCode CLI (`opencode --version` prints

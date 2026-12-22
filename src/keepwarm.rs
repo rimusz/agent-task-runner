@@ -39,6 +39,14 @@ pub const PING_TIMEOUT: Duration = Duration::from_secs(120);
 /// first resume of a session rewrites its first turn (~8.9k of a 71k prefix,
 /// 12%) even when warm, while an expired 80k prefix reads only the ~10k shared
 /// tool/system block and writes ~70k (ratio ~7).
+///
+/// Re-checked for `--exclude-dynamic-system-prompt-sections` (#626, Claude
+/// Code 2.1.345): an expired prefix now also reads Claude's base system prompt
+/// and atr's `--append-system-prompt-file` prefix from other tasks' cache, so
+/// the shared part grows from ~12k to ~12k plus atr's prefix (a few k). A
+/// session must be at least `keepwarm_min_tokens` (50k) to be pinged, so a
+/// cold ping still writes more than half of what it reads unless that shared
+/// part passes ~33k; a warm first resume stays near 0.12. 0.5 still holds.
 pub const MAX_WRITE_RATIO: f64 = 0.5;
 /// How often the background loop looks for idle sessions.
 pub const LOOP_EVERY: Duration = Duration::from_secs(60);
@@ -357,7 +365,7 @@ fn parse_ts(s: &str) -> Option<Timestamp> {
 /// Everything [`decide`] needs for one task, read from the DB.
 pub fn candidate(shared: &Shared, task: &Task, provider: &Provider) -> Result<Candidate> {
     let db = &shared.db;
-    let busy = crate::util::lock_or_recover(&shared.inflight).contains_key(&task.key)
+    let busy = crate::util::lock_or_recover(&shared.run.inflight).contains_key(&task.key)
         || db.open_run_for_task(&task.key)?.is_some()
         || !db.pending_messages(&task.key)?.is_empty();
     let session = db.task_session(&task.key, &provider.name)?;
@@ -636,6 +644,30 @@ mod tests {
     }
 
     #[test]
+    fn ping_keeps_exclude_dynamic_sections_like_the_real_resume() {
+        let p = claude();
+        let _fake = crate::providers::fake_claude_exclude_dynamic(&p.cli, true);
+        let wt = Path::new("/w/claude-0");
+        let prompt = Path::new("/s/keepwarm/prompt.md");
+        let resume = crate::providers::build_command_opts(
+            &p,
+            wt,
+            prompt,
+            PING_PROMPT,
+            Some("s1"),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let ping = build_ping(&p, wt, prompt, "s1", false);
+        let flag = crate::providers::CLAUDE_EXCLUDE_DYNAMIC;
+        assert!(resume.args.iter().any(|a| a == flag), "{:?}", resume.args);
+        assert_eq!(&ping.args[..resume.args.len()], &resume.args[..]);
+        assert_eq!(ping.args.iter().filter(|a| *a == flag).count(), 1);
+    }
+
+    #[test]
     fn ping_uses_the_spawned_model_argv() {
         // Found on the hub host: model = "haiku" was dropped for the real turn but
         // passed to the ping, so the ping read 0 and wrote the whole prefix.
@@ -691,6 +723,15 @@ mod tests {
         assert!(ping_was_warm(&first_resume));
         assert!(!ping_was_warm(&expired));
         assert!(!ping_was_warm(&UsageNumbers::default()));
+        // With --exclude-dynamic-system-prompt-sections an expired 50k session
+        // (the smallest keepwarm pings) reads the base prompt plus atr's
+        // prefix (~20k) from other tasks and writes the rest: still cold.
+        let expired_shared = UsageNumbers {
+            cache_read: 20_000,
+            cache_write: 30_000,
+            ..Default::default()
+        };
+        assert!(!ping_was_warm(&expired_shared));
         let out = r#"{"type":"result","subtype":"success","is_error":false,"result":"warm","session_id":"f1","total_cost_usd":0.05,"usage":{"input_tokens":3,"cache_creation_input_tokens":25,"cache_read_input_tokens":80281,"output_tokens":5}}"#;
         let (u, err) = ping_usage("claude", out).unwrap();
         assert!(!err);

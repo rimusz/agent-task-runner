@@ -1353,7 +1353,7 @@ pub async fn pull_loop(shared: Arc<crate::app::Shared>) {
         let result = tokio::task::spawn_blocking(move || pull(&cfg))
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("pull task failed: {e}")));
-        shared.shared_cfg.record_pull(&result);
+        shared.fleet.shared_cfg.record_pull(&result);
         match &result {
             Ok(Pulled::Unchanged(_)) => {}
             Ok(Pulled::Updated { from, to }) => match shared.reload() {

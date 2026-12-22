@@ -240,6 +240,7 @@ fn no_worker(views: &[View], skip: &[String]) -> String {
 /// The worker that runs the assistant for this hub's bot, and a line for the
 /// chat when the hub picked it now (the first time, or after the one it had
 /// went away). `skip`: workers that did not take the connection just now.
+#[cfg(test)]
 pub fn pick(
     shared: &Shared,
     skip: &[String],

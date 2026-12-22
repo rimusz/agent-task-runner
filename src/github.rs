@@ -137,7 +137,7 @@ const MIN_POLL: Duration = Duration::from_secs(5);
 
 fn poller_now(shared: &Shared) -> Poller {
     let cfg = crate::util::read_or_recover(&shared.config);
-    poller_state(&cfg, shared.intake_paused.load(Ordering::Relaxed))
+    poller_state(&cfg, shared.intake.paused.load(Ordering::Relaxed))
 }
 
 /// Log the poller's state when it differs from the one logged last.
@@ -183,7 +183,7 @@ pub async fn poll_loop(shared: Arc<Shared>) {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(wake) => break,
-                _ = shared.github_wake.notified() => {
+                _ = shared.intake.wake.notified() => {
                     if note_poller(&shared, &mut seen) {
                         break;
                     }
@@ -194,7 +194,7 @@ pub async fn poll_loop(shared: Arc<Shared>) {
 }
 
 pub async fn poll_once(shared: &Shared) -> Result<()> {
-    if shared.intake_paused.load(Ordering::Relaxed) {
+    if shared.intake.paused.load(Ordering::Relaxed) {
         tracing::debug!("intake paused; skip github poll");
         return Ok(());
     }

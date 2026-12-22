@@ -97,6 +97,10 @@ if [[ "${1:-}" == "--version" || "${1:-}" == "-V" || "${1:-}" == "-v" ]]; then
   echo "claude 2.1.287"
   exit 0
 fi
+if [[ "${1:-}" == "--help" ]]; then
+  echo "Usage: claude [options]"
+  exit 0
+fi
 if [[ -d .git || -f .git ]]; then
   export GIT_AUTHOR_NAME="tester"
   export GIT_AUTHOR_EMAIL="tester@example.com"

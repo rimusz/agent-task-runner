@@ -246,8 +246,8 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
    session is started with `--session-id <uuid>` and that id is recorded
    immediately.
 2. **Byte-stable prefix** (enforced by `atr doctor --cache` and a per-run
-   hash), written to `{worktree}/.atr/system.md` and handed to each CLI's
-   system-prompt slot when one exists:
+   hash), written to `{worktree}/.atr/system.md` (OpenCode: the state-dir
+   path below) and handed to each CLI's system-prompt slot when one exists:
    - Claude: `--append-system-prompt-file` (the path)
    - Grok: `--rules` with the file's text. Grok Build 1.0.89 `--help` is
      `--rules <RULES>` ("Extra rules to append to the system prompt").
@@ -258,10 +258,17 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
      newlines stay literal. Text longer than one OS argument (Linux
      `MAX_ARG_STRLEN`, 32 pages) is refused before spawn. A
      `system_prompt_flag` other than `--rules` or `--append-system-prompt`
-     is still the path.
+     is still the path. Grok keeps the rules in the session, so resumed and
+     forked turns send none (#625). A `plugin = true` Grok starts new
+     sessions over `grok agent stdio`, which has no `--rules`; there the
+     prefix stays at the top of the prompt.
    - Codex: `-c model_instructions_file="…"` (replaces Codex's built-in base
      prompt; an operator `model_instructions_file` override wins)
-   - OpenCode: first `--file` (OpenCode 2.x has no `--system`)
+   - OpenCode: first `--file` (OpenCode 2.x has no `--system`), from
+     `<state dir>/prefix/<provider>/<sha256>.md` rather than the worktree.
+     OpenCode puts the attach path into the message text, so one path per
+     provider and prefix content keeps the bytes equal across pool slots and
+     tasks (#628). Files there unused for 7 days are removed.
    - Cursor: no slot; prefix stays in the prompt file
    - Antigravity (`agy`): no slot (#524). It has no system-prompt flag; an
      `always_on` rules file in the workspace (`.agents/rules/`) is cut off
@@ -269,8 +276,9 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
      prefix stays at the top of the prompt. `system_prompt_flag` is ignored
      for agy (`providers::has_system_prompt_slot`).
    - **Stable, hashed, must be byte-identical for every task on a provider:**
-     system/append-prompt file + repo `AGENTS.md` + the provider contract
-     block + the task header *template* (field order only).
+     system/append-prompt file + repo `AGENTS.md` (left out when the CLI
+     loads it itself, `native_agents_md`) + the provider contract block +
+     the task header *template* (field order only).
    - **Variable, after `----- atr variable -----`:** Task key, Worktree,
      Repo, Issue, timeout, optional Shadow mode, optional Provider handoff,
      then Messages. First runs with a slot send this tail only.

@@ -49,7 +49,7 @@ pub fn recover_restart_orphans(shared: &Shared) -> Result<usize> {
 }
 
 pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow) -> Result<bool> {
-    if crate::util::lock_or_recover(&shared.inflight).contains_key(&run.task_key) {
+    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&run.task_key) {
         return Ok(false);
     }
     if !serve_dispatches(&run.task_key) {
@@ -201,7 +201,7 @@ pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
     let mut n = 0;
     let mut killed: Vec<(i64, String)> = Vec::new();
     for r in shared.db.open_runs()? {
-        if crate::util::lock_or_recover(&shared.inflight).contains_key(&r.task_key) {
+        if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&r.task_key) {
             continue;
         }
         if r.owner_alive() {
@@ -320,7 +320,7 @@ pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
 /// In-flight runs owned by this process are left alone. Does not overwrite
 /// a non-empty `tasks.result_text` (that may be an older success).
 pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
-    if crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
+    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(key) {
         return Ok(false);
     }
     let me = crate::owner::current();
@@ -442,7 +442,7 @@ fn unpark_unverified_run(shared: &Shared, key: &str) -> Result<()> {
 /// After a zombie is closed, pending messages must become `queued` or
 /// `runnable_keys` (status IN queued/waiting) will never see them.
 pub fn requeue_if_pending(shared: &Shared, key: &str) -> Result<bool> {
-    if crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
+    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(key) {
         return Ok(false);
     }
     if shared.db.open_run_for_task(key)?.is_some() {
@@ -466,7 +466,7 @@ pub fn requeue_if_pending(shared: &Shared, key: &str) -> Result<bool> {
 /// Backfill the start token of this process's own in-flight runs whose read
 /// failed at record time, so they are not left `Unknown` (#556).
 pub(crate) fn backfill_inflight_pid_tokens(shared: &Shared) -> usize {
-    let own: Vec<(i64, u32)> = crate::util::lock_or_recover(&shared.inflight)
+    let own: Vec<(i64, u32)> = crate::util::lock_or_recover(&shared.run.inflight)
         .values()
         .filter(|i| i.run_id > 0)
         .filter_map(|i| {
@@ -503,7 +503,7 @@ pub fn reconcile(shared: &Shared) -> Result<usize> {
         if t.status != "running" {
             continue;
         }
-        if crate::util::lock_or_recover(&shared.inflight).contains_key(&t.key) {
+        if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&t.key) {
             continue;
         }
         let me = crate::owner::current();

@@ -14,11 +14,13 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+
+mod state;
+pub use state::{Caches, FleetState, IntakeState, RunState};
 
 struct LiveRun {
     run_id: i64,
@@ -88,59 +90,27 @@ pub struct InFlight {
     pub shadow: bool,
 }
 
+/// Process-wide state of one atr: the config, the state db, and the
+/// in-process parts in [`state`] (#557).
 pub struct Shared {
     pub config_path: PathBuf,
     pub config: RwLock<Config>,
     pub db: Db,
-    pub inflight: Mutex<HashMap<String, InFlight>>,
-    /// The task each in-flight run executes in, by task key, so a stop of
-    /// `atr serve` can end it (`scheduler::stop_runs`, #292).
-    pub run_tasks: Mutex<HashMap<String, tokio::task::AbortHandle>>,
-    /// Set when `atr serve` began to stop (SIGTERM, Ctrl-C, or `serve`
-    /// ended for another reason). Nothing is dispatched from then on, and a
-    /// run that ends because of the stop is not a failed run (#292).
-    pub stopping: AtomicBool,
-    pub kick: Notify,
-    /// Dispatch passes [`scheduler::scheduler_loop`] has finished. A test
-    /// that checks nothing was started waits for a pass instead of a fixed
-    /// sleep (#348).
-    pub scheduler_passes: AtomicU64,
-    /// Self-heal ticks [`crate::selfheal::selfheal_loop`] has finished
-    /// (reaper, settle, cleanup), for the same reason.
-    pub selfheal_ticks: AtomicU64,
-    pub intake_paused: AtomicBool,
-    /// Wakes the GitHub poller when the config was reloaded or intake was
-    /// paused or resumed, so it logs a start or stop at once (#245).
-    pub github_wake: Notify,
-    /// Last time a task was started while `[host]` gating is on (settle gap).
-    pub last_host_start: Mutex<Option<std::time::Instant>>,
-    /// Last time the host gate blocked a start. Drives `gate_cooldown`.
-    pub host_gate_tripped_at: Mutex<Option<std::time::Instant>>,
-    /// Worker -> hub reports: on a hub, the "a worker reported" signal the hub
-    /// loop waits on.
-    pub hub_link: crate::hub_report::Runtime,
+    /// Runs of this process: in-flight map, stop flag, dispatcher wakes and
+    /// waits.
+    pub run: RunState,
+    /// GitHub intake pause and poller wake.
+    pub intake: IntakeState,
+    /// Hub and worker link state: reports, the hub's view of its workers,
+    /// shared config.
+    pub fleet: FleetState,
+    /// State `/status` and the checks read: swarm tracker, held slots,
+    /// prompt alerts.
+    pub caches: Caches,
     /// Set after this process binds `cfg.listen` (`serve` / `serve_background`).
     pub http_bound: AtomicBool,
-    /// Same-host swarm awareness tracker (read paths, overlap dedupe, rate limit).
-    pub swarm: Arc<crate::swarm::SwarmTracker>,
-    /// Queued tasks the dispatcher found blocked on worktree pool slots:
-    /// when to look again, and the reason already logged (#212).
-    pub slot_wait: Mutex<HashMap<String, SlotWait>>,
-    /// Queued tasks the dispatcher found behind a full `[host]` slot cap, and
-    /// the cap already logged for each, so the wait is logged once (#249).
-    pub host_slot_wait: Mutex<HashMap<String, &'static str>>,
     /// `atr serve --role`, set once by [`serve`]. Unset (tests, CLI, TUI) reads as `Both`.
     pub role: std::sync::OnceLock<Role>,
-    /// Last `/status` the hub read from each worker (hub dashboard, heartbeats).
-    pub hub_view: crate::hub::dash::Cache,
-    /// Shared config: this worker's pull result, and what the hub last saw of
-    /// each worker's applied version.
-    pub shared_cfg: crate::shared_config::Runtime,
-    /// Worktree pool holders for `/status` `held_slots`, read off the request
-    /// path (`git` per parked tree).
-    pub held_slots: crate::poolslots::HeldCache,
-    /// Opt-in worker checks for macOS human prompts and daily CLI login health (#510).
-    pub prompt_alert: crate::prompt_alert::WorkerCache,
 }
 
 /// One queued task waiting for a worktree pool slot.
@@ -285,7 +255,7 @@ impl Shared {
     /// removing that entry let selfheal requeue the live turn and start a
     /// second CLI next to it (#486). Returns whether an entry was removed.
     pub fn release_inflight(&self, key: &str, own: &Arc<Mutex<Option<u32>>>) -> bool {
-        let mut map = crate::util::lock_or_recover(&self.inflight);
+        let mut map = crate::util::lock_or_recover(&self.run.inflight);
         if map.get(key).is_some_and(|i| Arc::ptr_eq(&i.kill, own)) {
             map.remove(key);
             true
@@ -308,32 +278,18 @@ impl Shared {
             config_path,
             config: RwLock::new(config),
             db,
-            inflight: Mutex::new(HashMap::new()),
-            run_tasks: Mutex::new(HashMap::new()),
-            stopping: AtomicBool::new(false),
-            kick: Notify::new(),
-            scheduler_passes: AtomicU64::new(0),
-            selfheal_ticks: AtomicU64::new(0),
-            intake_paused: AtomicBool::new(paused),
-            github_wake: Notify::new(),
-            last_host_start: Mutex::new(None),
-            host_gate_tripped_at: Mutex::new(None),
-            hub_link: crate::hub_report::Runtime::default(),
+            run: RunState::default(),
+            intake: IntakeState::new(paused),
+            fleet: FleetState::default(),
+            caches: Caches::default(),
             http_bound: AtomicBool::new(false),
-            swarm: Arc::new(crate::swarm::SwarmTracker::new()),
-            slot_wait: Mutex::new(HashMap::new()),
-            host_slot_wait: Mutex::new(HashMap::new()),
             role: std::sync::OnceLock::new(),
-            hub_view: crate::hub::dash::Cache::default(),
-            shared_cfg: crate::shared_config::Runtime::default(),
-            held_slots: crate::poolslots::HeldCache::default(),
-            prompt_alert: crate::prompt_alert::WorkerCache::default(),
         }))
     }
 
     /// True once `atr serve` began to stop.
     pub fn is_stopping(&self) -> bool {
-        self.stopping.load(Ordering::SeqCst)
+        self.run.is_stopping()
     }
 
     /// The role this process serves with (`Both` outside `atr serve`).
@@ -345,8 +301,8 @@ impl Shared {
         let cfg = load_config(&self.config_path)?;
         crate::worktree::set_slot_ignore_untracked(&cfg.cache.slot_ignore_untracked);
         *crate::util::write_or_recover(&self.config) = cfg.clone();
-        self.kick.notify_waiters();
-        self.github_wake.notify_one();
+        self.run.kick.notify_waiters();
+        self.intake.wake.notify_one();
         tracing::info!("config reloaded from {}", self.config_path.display());
         Ok(cfg)
     }
@@ -605,7 +561,7 @@ impl Shared {
         }
         crate::scheduler::reclaim_dead_open_run(self, key)
             .or_log("scheduler.reclaim_dead_open_run");
-        let running = crate::util::lock_or_recover(&self.inflight).contains_key(key)
+        let running = crate::util::lock_or_recover(&self.run.inflight).contains_key(key)
             || self.db.task_is_running(key)?
             || self.db.open_run_for_task(key)?.is_some();
         // A new turn on a finished task restarts its wall clock (internal
@@ -627,22 +583,22 @@ impl Shared {
         self.db.enqueue_message(key, body, source)?;
         if running {
             tracing::info!(task = %key, source, "queued follow-up; live run not interrupted");
-            self.kick.notify_waiters();
+            self.run.kick.notify_waiters();
             return Ok(SubmitOutcome::Queued);
         }
         // Atomic: the scheduler may claim the task between the check above
         // and here; never overwrite its `running` with `queued`.
         self.db.queue_unless_running(key)?;
-        self.kick.notify_waiters();
+        self.run.kick.notify_waiters();
         Ok(SubmitOutcome::Accepted)
     }
 
     pub fn set_intake_paused(&self, paused: bool) {
-        self.intake_paused.store(paused, Ordering::Relaxed);
+        self.intake.paused.store(paused, Ordering::Relaxed);
         self.db
             .meta_set("intake_paused", if paused { "1" } else { "0" })
             .or_log("db.meta_set");
-        self.github_wake.notify_one();
+        self.intake.wake.notify_one();
     }
 
     /// Re-queue a finished/failed/cancelled task (Telegram /retry, `atr retry`,
@@ -651,7 +607,9 @@ impl Shared {
         let Some(t) = self.db.get_task(key)? else {
             bail!("{}", unknown_task_line(&self.db, key)?);
         };
-        if t.status == "running" || crate::util::lock_or_recover(&self.inflight).contains_key(key) {
+        if t.status == "running"
+            || crate::util::lock_or_recover(&self.run.inflight).contains_key(key)
+        {
             bail!("task {key} is running");
         }
         // A retry is a fresh attempt: restart the wall clock, and (unless the
@@ -687,7 +645,7 @@ impl Shared {
         self.db.set_status(key, "queued")?;
         // Dependents held because this task failed go back to waiting.
         crate::deps::release_dependents(&self.db, key).or_log("deps.release_dependents");
-        self.kick.notify_waiters();
+        self.run.kick.notify_waiters();
         Ok(())
     }
 
@@ -751,7 +709,7 @@ impl Shared {
             // `interrupted`, not a failure, when the child exits.
             self.db.finish_run(live.run_id, "interrupted", Some(-2))?;
             live.kill_tree();
-            self.kick.notify_waiters();
+            self.run.kick.notify_waiters();
             return Ok(InterruptOutcome::Interrupted);
         }
         let kill = live.kill_tree();
@@ -770,7 +728,7 @@ impl Shared {
         match kill {
             KillResult::Killed => {
                 self.db.finish_run(live.run_id, "interrupted", Some(-2))?;
-                self.kick.notify_waiters();
+                self.run.kick.notify_waiters();
                 Ok(InterruptOutcome::Interrupted)
             }
             // Exited on its own; reconcile closes the run.
@@ -826,7 +784,7 @@ impl Shared {
     /// — owned by this process), else an open run in the DB whose PID still
     /// matches its OS start token (#556).
     fn live_run(&self, key: &str) -> Result<Option<LiveRun>> {
-        if let Some(info) = crate::util::lock_or_recover(&self.inflight)
+        if let Some(info) = crate::util::lock_or_recover(&self.run.inflight)
             .get(key)
             .cloned()
         {
@@ -874,7 +832,7 @@ impl Shared {
     }
 
     pub fn cancel(&self, key: &str, force: bool) -> Result<()> {
-        let running = crate::util::lock_or_recover(&self.inflight)
+        let running = crate::util::lock_or_recover(&self.run.inflight)
             .get(key)
             .cloned();
         if let Some(info) = running {
@@ -898,7 +856,7 @@ impl Shared {
                 .release_pool_slots(key)
                 .or_log("db.release_pool_slots");
             self.release_inflight(key, &info.kill);
-            self.swarm.prune_if_settled(&self.db, key);
+            self.caches.swarm.prune_if_settled(&self.db, key);
             crate::deps::hold_dependents(&self.db, key).or_log("deps.hold_dependents");
             {
                 let cfg = crate::util::read_or_recover(&self.config).clone();
@@ -961,7 +919,7 @@ impl Shared {
 
     pub fn status_json_opts(&self, opts: &StatusJsonOpts<'_>) -> Value {
         let cfg = crate::util::read_or_recover(&self.config).clone();
-        let inflight = crate::util::lock_or_recover(&self.inflight).clone();
+        let inflight = crate::util::lock_or_recover(&self.run.inflight).clone();
         let tasks = if opts.include_reflect {
             self.db.list_all_tasks().unwrap_or_default()
         } else {
@@ -1081,7 +1039,7 @@ impl Shared {
                 })
             })
             .unwrap_or_else(|| json!({"headline_min_input": cfg.cache.headline_min_input}));
-        let host_tripped = *crate::util::lock_or_recover(&self.host_gate_tripped_at);
+        let host_tripped = *crate::util::lock_or_recover(&self.run.host_gate_tripped_at);
         let (host, slot_holders, external_heavy) =
             crate::compute::host_status(crate::compute::HostStatusIn {
                 cfg: &cfg,
@@ -1095,7 +1053,7 @@ impl Shared {
             .and_then(|w| w.as_str())
             .map(str::to_string);
         let caps = crate::compute::caps_from_status(&cfg.host, &host);
-        let last_start = *crate::util::lock_or_recover(&self.last_host_start);
+        let last_start = *crate::util::lock_or_recover(&self.run.last_host_start);
         let cutoff = opts.since.map(|d| {
             Timestamp::now()
                 - SignedDuration::try_from(d).unwrap_or(SignedDuration::from_hours(24 * 30))
@@ -1419,8 +1377,8 @@ impl Shared {
             "listen": cfg.listen,
             "timezone": cfg.display_timezone.label,
             "quota_reset": top_reset.map(|t| cfg.display_timezone.format(t)),
-            "intake_paused": self.intake_paused.load(Ordering::Relaxed),
-            "github_intake": crate::github::poller_state(&cfg, self.intake_paused.load(Ordering::Relaxed)).json(),
+            "intake_paused": self.intake.paused.load(Ordering::Relaxed),
+            "github_intake": crate::github::poller_state(&cfg, self.intake.paused.load(Ordering::Relaxed)).json(),
             "github_auth": crate::gh_token::status_json(&cfg, &self.config_path, Timestamp::now()),
             "telegram_health": crate::telegram_health::status_json(&cfg, &self.config_path, Timestamp::now()),
             "slack_health": crate::slack::health_status_json(&cfg, &self.config_path, Timestamp::now()),
@@ -1442,7 +1400,7 @@ impl Shared {
             "shared_config": crate::shared_config::status_json(
                 &cfg,
                 &self.db,
-                &self.shared_cfg,
+                &self.fleet.shared_cfg,
                 self.http_bound.load(Ordering::Relaxed),
             ),
             "plan_usage": crate::plan_usage::cached_rows(),
@@ -1905,8 +1863,13 @@ pub async fn doctor(config: &Config) -> (bool, Vec<VersionCheck>) {
 }
 
 /// Where a provider's stable prefix goes: the CLI's system-prompt slot, or
-/// the top of the prompt text (agy has no slot, #524).
+/// the top of the prompt text (agy has no slot, #524). A plugin-mode Grok
+/// starts its sessions over `grok agent stdio`, which has no `--rules`, so
+/// its prefix goes in the prompt (#625); resumed turns keep it from there.
 pub fn prefix_place(p: &crate::config::Provider) -> String {
+    if p.kind == "grok" && p.plugin && crate::providers::has_system_prompt_slot(p) {
+        return "prompt (plugin grok: `grok agent stdio` has no --rules)".into();
+    }
     if !crate::providers::has_system_prompt_slot(p) {
         return if p.kind == "agy" {
             "prompt (agy has no system-prompt slot)".into()
@@ -2014,10 +1977,11 @@ pub fn expand_task_keys(keys: &[String]) -> Result<Vec<String>> {
 pub fn remove_tasks(shared: &Shared, keys: &[String], dry_run: bool) -> Result<()> {
     let keys = expand_task_keys(keys)?;
     let mut errors = Vec::new();
-    let live: std::collections::HashSet<String> = crate::util::lock_or_recover(&shared.inflight)
-        .keys()
-        .cloned()
-        .collect();
+    let live: std::collections::HashSet<String> =
+        crate::util::lock_or_recover(&shared.run.inflight)
+            .keys()
+            .cloned()
+            .collect();
     for key in &keys {
         if live.contains(key) {
             errors.push(format!("task {key} is running"));
@@ -2113,8 +2077,8 @@ struct QueuedWaitView {
 
 impl QueuedWaitView {
     fn take(shared: &Shared, cfg: &Config) -> Self {
-        let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
-        let tripped_at = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
+        let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
+        let tripped_at = *crate::util::lock_or_recover(&shared.run.host_gate_tripped_at);
         let (host, holders, external_heavy) =
             crate::compute::host_status(crate::compute::HostStatusIn {
                 cfg,
@@ -2128,7 +2092,7 @@ impl QueuedWaitView {
             .and_then(|w| w.as_str())
             .map(str::to_string);
         let caps = crate::compute::caps_from_status(&cfg.host, &host);
-        let last_start = *crate::util::lock_or_recover(&shared.last_host_start);
+        let last_start = *crate::util::lock_or_recover(&shared.run.last_host_start);
         Self {
             inflight,
             host_wait,
@@ -2411,7 +2375,7 @@ fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> Stri
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = cfg.display_timezone.label.clone();
     let listen = v.get("listen").and_then(|x| x.as_str()).unwrap_or("-");
-    let paused = shared.intake_paused.load(Ordering::Relaxed);
+    let paused = shared.intake.paused.load(Ordering::Relaxed);
     // `intake=` is the pause switch only; `github=` is the label poller, so
     // GitHub intake that is off is not hidden behind `intake=on` (#245).
     let gh_state = v
@@ -3260,7 +3224,7 @@ cli = "/bin/true"
         shared.db.upsert_task("reh-beta-23", "/repo", None).unwrap();
         assert!(shared.db.claim_task("reh-beta-23").unwrap());
         shared.db.upsert_task("reh-beta-24", "/repo", None).unwrap();
-        assert!(crate::util::lock_or_recover(&shared.inflight).is_empty());
+        assert!(crate::util::lock_or_recover(&shared.run.inflight).is_empty());
 
         let v = shared.status_json();
         assert_eq!(v["running"], json!(["reh-beta-22", "reh-beta-23"]), "{v}");
@@ -4012,7 +3976,7 @@ status_url = "http://127.0.0.1:1/status"
             "status-running path: {err}"
         );
 
-        crate::util::lock_or_recover(&shared.inflight).insert(
+        crate::util::lock_or_recover(&shared.run.inflight).insert(
             "acme-live".into(),
             InFlight {
                 provider: "claude".into(),
@@ -4911,7 +4875,7 @@ owner = "app-bot"
         let pid = child.id();
         let run = shared.db.start_run("bk-1", "claude", "").unwrap();
         shared.db.set_run_pid_with_token(run, pid, None).unwrap();
-        crate::util::lock_or_recover(&shared.inflight).insert(
+        crate::util::lock_or_recover(&shared.run.inflight).insert(
             "bk-1".into(),
             InFlight {
                 provider: "claude".into(),

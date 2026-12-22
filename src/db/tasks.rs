@@ -24,7 +24,7 @@ fn is_key_conflict(err: &rusqlite::Error) -> bool {
     match err {
         rusqlite::Error::SqliteFailure(code, msg) => {
             matches!(
-                code.extended_code,
+                code.extended_code.get(),
                 rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
                     | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
             ) && msg.as_deref().is_none_or(|m| m.contains("meta.key"))
@@ -1407,46 +1407,31 @@ mod conflict_tests {
     #[test]
     fn is_key_conflict_matches_only_meta_key_uniqueness() {
         let pk = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
-            },
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
             Some("UNIQUE constraint failed: meta.key".into()),
         );
         assert!(is_key_conflict(&pk));
 
         let uniq = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE,
-            },
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
             Some("UNIQUE constraint failed: meta.key".into()),
         );
         assert!(is_key_conflict(&uniq));
 
         let other_table = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
-            },
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
             Some("UNIQUE constraint failed: tasks.key".into()),
         );
         assert!(!is_key_conflict(&other_table));
 
         let not_null = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL,
-            },
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL),
             Some("NOT NULL constraint failed: meta.value".into()),
         );
         assert!(!is_key_conflict(&not_null));
 
         let check = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error {
-                code: rusqlite::ErrorCode::ConstraintViolation,
-                extended_code: rusqlite::ffi::SQLITE_CONSTRAINT_CHECK,
-            },
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
             Some("CHECK constraint failed".into()),
         );
         assert!(!is_key_conflict(&check));

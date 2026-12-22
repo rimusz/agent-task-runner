@@ -352,7 +352,7 @@ pub(crate) const WARM_SECS: i64 = 30;
 pub fn warm_views(shared: &Shared) {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let t = now();
-    let seen = shared.hub_view.snapshot();
+    let seen = shared.fleet.hub_view.snapshot();
     let stale: Vec<&WorkerEntry> = cfg
         .workers
         .iter()
@@ -383,7 +383,7 @@ pub fn views(shared: &Shared) -> Vec<View> {
         .cloned()
         .collect();
     let t = now();
-    let seen = shared.hub_view.snapshot();
+    let seen = shared.fleet.hub_view.snapshot();
     let stale: Vec<&WorkerEntry> = workers
         .iter()
         .filter(|w| {
@@ -399,7 +399,7 @@ pub fn views(shared: &Shared) -> Vec<View> {
             });
         }
     });
-    let seen = shared.hub_view.snapshot();
+    let seen = shared.fleet.hub_view.snapshot();
     workers
         .into_iter()
         .map(|w| {

@@ -117,6 +117,7 @@ pub(crate) fn stub(kind: &str) -> Provider {
         keep_alive: String::new(),
         capabilities: Vec::new(),
         allow_shell: false,
+        native_agents_md: false,
     }
 }
 
@@ -1098,6 +1099,126 @@ fn grok_stream_timeline_types() {
     )
     .unwrap();
     assert!(matches!(usage, ParsedEvent::Usage { .. }));
+}
+
+#[test]
+fn claude_exclude_dynamic_flag_follows_the_help_probe() {
+    let mut p = stub("claude");
+    p.cli = PathBuf::from("/opt/test/claude-626");
+    p.args = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
+    let wt = Path::new("/wt");
+    let pp = Path::new("/wt/.atr/prompt.md");
+    let count = |spec: &CommandSpec| {
+        spec.args
+            .iter()
+            .filter(|a| *a == CLAUDE_EXCLUDE_DYNAMIC)
+            .count()
+    };
+    // Unknown or older CLI: never passed (it would reject the flag).
+    for session in [None, Some("s1")] {
+        assert_eq!(count(&build_command(&p, wt, pp, "hi", session, false)), 0);
+    }
+    let fake = fake_claude_exclude_dynamic(&p.cli, false);
+    assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 0);
+    // A CLI whose --help lists it: first run and resume both get it, once,
+    // right after the configured args.
+    fake.set(true);
+    for (session, new) in [(None, false), (Some("s1"), true), (Some("s1"), false)] {
+        let spec = build_command(&p, wt, pp, "hi", session, new);
+        assert_eq!(count(&spec), 1, "{:?}", spec.args);
+        assert_eq!(spec.args[3], CLAUDE_EXCLUDE_DYNAMIC);
+    }
+    // Already in the configured args: not added twice.
+    p.args.push(CLAUDE_EXCLUDE_DYNAMIC.into());
+    assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 1);
+    p.args.pop();
+    p.extra_args = vec![CLAUDE_EXCLUDE_DYNAMIC.into()];
+    assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 1);
+    // Other kinds never get it.
+    let mut g = stub("grok");
+    g.cli = p.cli.clone();
+    assert_eq!(count(&build_command(&g, wt, pp, "hi", None, false)), 0);
+    // Dropping the guard clears the fake answer.
+    p.extra_args.clear();
+    drop(fake);
+    assert_eq!(count(&build_command(&p, wt, pp, "hi", None, false)), 0);
+}
+
+#[test]
+fn help_lists_flag_matches_whole_words_only() {
+    let help = b"  --exclude-dynamic-system-prompt-sections\n      Move per-machine sections\n";
+    assert!(cmd::help_lists_flag(help, CLAUDE_EXCLUDE_DYNAMIC));
+    assert!(!cmd::help_lists_flag(
+        b"  --exclude-dynamic-system-prompt-sections-v2\n",
+        CLAUDE_EXCLUDE_DYNAMIC
+    ));
+    assert!(!cmd::help_lists_flag(
+        b"  --append-system-prompt-file <file>\n",
+        CLAUDE_EXCLUDE_DYNAMIC
+    ));
+    // Bold/colour escapes around the flag do not hide it.
+    assert!(cmd::help_lists_flag(
+        b"  \x1b[1m--exclude-dynamic-system-prompt-sections\x1b[0m  Move sections\n",
+        CLAUDE_EXCLUDE_DYNAMIC
+    ));
+}
+
+#[test]
+fn claude_help_probe_caches_answers_and_backs_off_failures() {
+    use std::time::Instant;
+    let cache = Default::default();
+    let key = || (PathBuf::from("/opt/test/claude"), None);
+    let runs = std::cell::Cell::new(0);
+    let probe = |r: Option<bool>| {
+        let runs = &runs;
+        move || {
+            runs.set(runs.get() + 1);
+            r
+        }
+    };
+    let t0 = Instant::now();
+    let later = |d: Duration| t0 + d;
+    // A failed probe (timeout, spawn error, non-zero exit) is `false` and is
+    // not run again inside the backoff window.
+    assert!(!cmd::cached_help_probe(&cache, key(), t0, probe(None)));
+    let inside = later(cmd::HELP_PROBE_RETRY - Duration::from_secs(1));
+    assert!(!cmd::cached_help_probe(
+        &cache,
+        key(),
+        inside,
+        probe(Some(true))
+    ));
+    assert_eq!(runs.get(), 1);
+    // After the window it is probed again; a still-failing probe restarts it.
+    let t1 = later(cmd::HELP_PROBE_RETRY);
+    assert!(!cmd::cached_help_probe(&cache, key(), t1, probe(None)));
+    assert_eq!(runs.get(), 2);
+    let t2 = t1 + cmd::HELP_PROBE_RETRY - Duration::from_secs(1);
+    assert!(!cmd::cached_help_probe(
+        &cache,
+        key(),
+        t2,
+        probe(Some(true))
+    ));
+    assert_eq!(runs.get(), 2);
+    // Once the window passes, a definite answer is cached for good.
+    let t3 = t1 + cmd::HELP_PROBE_RETRY;
+    assert!(cmd::cached_help_probe(&cache, key(), t3, probe(Some(true))));
+    let far = t3 + cmd::HELP_PROBE_RETRY * 10;
+    assert!(cmd::cached_help_probe(&cache, key(), far, probe(None)));
+    assert_eq!(runs.get(), 3);
+    // A racing probe that finished later cannot flip a cached `true`, either
+    // with `false` or with a failure.
+    for late in [Some(false), None] {
+        let other = || (PathBuf::from(format!("/opt/test/claude-{late:?}")), None);
+        let raced = cmd::cached_help_probe(&cache, other(), t0, || {
+            assert!(cmd::cached_help_probe(&cache, other(), t0, || Some(true)));
+            late
+        });
+        assert!(raced);
+        assert!(cmd::cached_help_probe(&cache, other(), far, probe(None)));
+    }
+    assert_eq!(runs.get(), 3);
 }
 
 #[test]

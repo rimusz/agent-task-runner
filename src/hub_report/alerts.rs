@@ -304,7 +304,7 @@ fn hold_reply(
         reply_to: to.to_string(),
         markup,
         incident: clip(incident),
-        answer: clip(&shared.hub_link.batch_answer()),
+        answer: clip(&shared.fleet.hub_link.batch_answer()),
         ..ChatAlert::default()
     };
     let held = HeldAlert { at, alert };
@@ -315,7 +315,7 @@ fn hold_reply(
         Ok(()) => {
             tracing::info!(task = %key, "chat reply left to the hub's chat bot");
             // The report loop sends it now, not on its next tick (#540).
-            shared.hub_link.reply_held();
+            shared.fleet.hub_link.reply_held();
             true
         }
         Err(e) => {
@@ -690,7 +690,7 @@ fn reply_target_ok(cfg: &Config, to: &str) -> bool {
 /// reply goes to the chat that started the task, its buttons kept for the
 /// worker (#447 part 2).
 pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
-    let _one = crate::util::lock_or_recover(&shared.hub_link.flush);
+    let _one = crate::util::lock_or_recover(&shared.fleet.hub_link.flush);
     let db = &shared.db;
     crate::hub_chat::prune(db);
     if crate::hub_chat::routes_here(shared) {

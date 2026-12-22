@@ -313,10 +313,6 @@ impl Tracker {
         }
     }
 
-    pub fn kind(&self) -> &'static Kind {
-        self.kind
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, Lanes> {
         crate::util::lock_or_recover(&self.lanes)
     }

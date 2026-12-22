@@ -103,7 +103,12 @@ async fn a_running_task_is_never_released() {
     let h = harness("hold").await;
     h.submit("demo-365", "keep going");
     h.wait_until("demo-365", 20_000, |h| {
-        h.shared.inflight.lock().unwrap().contains_key("demo-365")
+        h.shared
+            .run
+            .inflight
+            .lock()
+            .unwrap()
+            .contains_key("demo-365")
             && h.shared
                 .db
                 .get_task("demo-365")

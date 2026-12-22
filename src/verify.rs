@@ -15,6 +15,8 @@ pub struct VerifyRun {
     pub skipped: bool,
     pub passed: bool,
     pub checks: Vec<VerifyCheck>,
+    /// Test files the agent changed; read by tests and shown in `{:?}`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub tests_modified: Vec<String>,
     pub reason: Option<String>,
 }
@@ -32,21 +34,6 @@ impl Default for VerifyRun {
 }
 
 impl VerifyRun {
-    pub fn summary(&self) -> String {
-        if self.skipped && self.reason.is_none() {
-            return String::new();
-        }
-        let mut out = format_checks(&self.checks);
-        if self.reason.as_deref() == Some("tests_modified") && !self.tests_modified.is_empty() {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str("tests_modified: ");
-            out.push_str(&self.tests_modified.join(", "));
-        }
-        out
-    }
-
     pub fn failure_followup(&self, max_bytes: usize) -> String {
         let mut out = String::from(
             "The configured verify checks failed. Fix the failures in this worktree. \
@@ -237,6 +224,7 @@ fn git_blob_at(worktree: &Path, rev: &str, rel: &str) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+#[cfg(test)]
 pub async fn run(
     cfg: &Config,
     db: &Db,

@@ -467,15 +467,6 @@ fn apply_kill(root: u32, tree: &[u32], sig: i32) {
     }
 }
 
-/// Kill the CLI session and every descendant, including those that called `setsid`.
-pub fn kill_process_tree(root: u32, sig: i32) {
-    if root == 0 {
-        return;
-    }
-    let tree = descendant_pids(root);
-    apply_kill(root, &tree, sig);
-}
-
 /// Force-cancel: TERM then KILL the snapshotted tree so orphans cannot reparent.
 pub fn terminate_tree_now(root: u32) {
     if root == 0 {
@@ -500,6 +491,99 @@ pub fn runtime_files_dir(
     } else {
         worktree.join(".atr")
     }
+}
+
+/// Where an OpenCode run's stable prefix is attached from (#628). OpenCode
+/// turns a `--file` attach into message text that includes the absolute path,
+/// so the path must not name the pool slot or the task. One folder per
+/// provider under the state directory, one file per prefix content
+/// (`<sha256>.md`): every slot and task with the same prefix attaches
+/// the same path and bytes, and two repos with different prefixes never write
+/// the same file.
+pub fn shared_prefix_path(state_db: &Path, provider: &str, prefix: &str) -> std::path::PathBuf {
+    let root = state_db.parent().unwrap_or_else(|| Path::new("."));
+    let name: String = provider
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let hash = crate::util::sha256_hex(prefix.as_bytes());
+    root.join("prefix").join(name).join(format!("{hash}.md"))
+}
+
+/// Files in a provider's prefix folder untouched this long are removed.
+const SHARED_PREFIX_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Write `prefix` to [`shared_prefix_path`] and drop old prefix files of the
+/// same provider. Returns the path to attach.
+///
+/// Concurrent runs in one `atr serve` (several OpenCode tasks at once) are
+/// serialized by one process-wide lock around the write and the sweep, and
+/// each write uses its own temp file (pid + counter) that is renamed into
+/// place, so a run never reads a torn file and a sweep never unlinks a file
+/// another run has just refreshed.
+pub fn write_shared_prefix(
+    state_db: &Path,
+    provider: &str,
+    prefix: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = shared_prefix_path(state_db, provider, prefix);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if let Err(e) = std::fs::write(&tmp, prefix).and_then(|_| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p == path || p.extension().is_none_or(|x| x != "md" && x != "tmp") {
+                continue;
+            }
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > SHARED_PREFIX_KEEP);
+            if old {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// The stable-prefix file a run attaches (CLI system-prompt slot). OpenCode
+/// gets [`write_shared_prefix`] (#628); every other kind gets
+/// `<files_dir>/system.md`. Writes the file and returns its path.
+pub fn write_attach_prefix(
+    state_db: &Path,
+    provider: &Provider,
+    files_dir: &Path,
+    prefix: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    if provider.kind == "opencode" {
+        return write_shared_prefix(state_db, &provider.name, prefix);
+    }
+    let p = files_dir.join("system.md");
+    std::fs::create_dir_all(files_dir)?;
+    std::fs::write(&p, prefix)?;
+    Ok(p)
 }
 
 /// The agent child process: argv, cwd, piped stdio, and the spec's env.
@@ -652,6 +736,19 @@ fn wire_claude_hooks(
     spec.env.extend(crate::mcp::hook_env(&cfg.mcp));
 }
 
+/// A fresh Grok session with `plugin = true` runs through `grok agent stdio`
+/// (`crate::grok_stdio`), not the headless CLI. `grok agent` has no
+/// `--rules`, so such a turn has no system-prompt slot: the caller sends the
+/// whole rendered prompt instead (#625).
+pub(crate) fn uses_grok_stdio(
+    cfg: &Config,
+    provider: &Provider,
+    new_session: bool,
+    fork_from: Option<&str>,
+) -> bool {
+    provider.kind == "grok" && provider.plugin && new_session && fork_from.is_none() && !cfg.dry_run
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_cli_with_options(
     db: &Db,
@@ -676,12 +773,7 @@ pub(crate) async fn run_cli_with_options(
     proof_poll_interval: Duration,
     swarm: Option<Arc<crate::swarm::SwarmTracker>>,
 ) -> Result<RunResult> {
-    if provider.kind == "grok"
-        && provider.plugin
-        && new_session
-        && fork_from.is_none()
-        && !cfg.dry_run
-    {
+    if uses_grok_stdio(cfg, provider, new_session, fork_from) {
         // Drop reaps setsid leftovers and releases the runner lock, including
         // when this grok stdio run is cancelled or times out.
         let _track = crate::runnerlock::RunTrack::start(cfg, task_key, inflight_pid.clone());
@@ -1854,6 +1946,146 @@ fn display_args(spec: &CommandSpec) -> Vec<String> {
 mod tests {
     use super::*;
     use std::process::{Command as StdCommand, Stdio as StdStdio};
+
+    #[test]
+    fn opencode_prefix_attach_path_is_the_same_for_every_slot_and_task() {
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("state.db");
+        let prefix = "STABLE SYSTEM\n\n## Provider contract\nkind=opencode\n";
+        // Two pool slots and two dir-workspace tasks: their own files dirs differ.
+        let dirs = [
+            runtime_files_dir(&db, "app-1", Path::new("/wt/opencode-0"), false),
+            runtime_files_dir(&db, "app-2", Path::new("/wt/opencode-1"), false),
+            runtime_files_dir(&db, "dir-1", Path::new("/data/a"), true),
+            runtime_files_dir(&db, "dir-2", Path::new("/data/b"), true),
+        ];
+        assert_eq!(
+            dirs.iter().collect::<std::collections::HashSet<_>>().len(),
+            4
+        );
+        let paths: Vec<_> = dirs
+            .iter()
+            .map(|d| {
+                write_attach_prefix(&db, &crate::providers::tests::stub("opencode"), d, prefix)
+                    .unwrap()
+            })
+            .collect();
+        assert!(paths.windows(2).all(|w| w[0] == w[1]), "{paths:?}");
+        let path = &paths[0];
+        assert!(path.starts_with(state.path().join("prefix").join("opencode")));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prefix);
+        // The attach argv is byte-identical for both slots.
+        let p = crate::providers::tests::stub("opencode");
+        let args = |wt: &str| {
+            crate::providers::build_command_opts(
+                &p,
+                Path::new(wt),
+                Path::new("/prompt.md"),
+                "var",
+                None,
+                true,
+                None,
+                Some(path),
+            )
+            .unwrap()
+            .args
+        };
+        let (a, b) = (args("/wt/opencode-0"), args("/wt/opencode-1"));
+        let at = a.iter().position(|x| x == "--file").unwrap();
+        assert_eq!(a[..at + 2], b[..at + 2]);
+        assert_eq!(a[at + 1], path.display().to_string());
+        // Another prefix (another repo) gets its own file, never a shared one.
+        let other = write_shared_prefix(&db, "opencode", "OTHER\n").unwrap();
+        assert_ne!(&other, path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prefix);
+        assert_eq!(
+            shared_prefix_path(&db, "a/b", prefix).parent().unwrap(),
+            state.path().join("prefix").join("a_b")
+        );
+    }
+
+    #[test]
+    fn other_kinds_attach_the_prefix_from_their_files_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("state.db");
+        let files = state.path().join("wt").join(".atr");
+        let p = write_attach_prefix(&db, &crate::providers::tests::stub("claude"), &files, "P\n")
+            .unwrap();
+        assert_eq!(p, files.join("system.md"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "P\n");
+        assert!(!state.path().join("prefix").exists());
+    }
+
+    #[test]
+    fn shared_prefix_sweep_drops_only_files_unused_for_seven_days() {
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("state.db");
+        let old = write_shared_prefix(&db, "opencode", "OLD\n").unwrap();
+        let fresh = write_shared_prefix(&db, "opencode", "FRESH\n").unwrap();
+        let dir = old.parent().unwrap().to_path_buf();
+        let stale_tmp = dir.join(".x.md.1.0.tmp");
+        std::fs::write(&stale_tmp, "half").unwrap();
+        let keep_other = dir.join("notes.txt");
+        std::fs::write(&keep_other, "not a prefix").unwrap();
+        let eight_days = std::time::SystemTime::now()
+            - SHARED_PREFIX_KEEP
+            - std::time::Duration::from_secs(24 * 3600);
+        let six_days = std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 24 * 3600);
+        for (p, when) in [
+            (&old, eight_days),
+            (&stale_tmp, eight_days),
+            (&fresh, six_days),
+        ] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let current = write_shared_prefix(&db, "opencode", "CURRENT\n").unwrap();
+        assert!(!old.exists(), "a prefix unused for 8 days is removed");
+        assert!(!stale_tmp.exists(), "a stale temp file is removed");
+        assert!(fresh.exists(), "a prefix used 6 days ago is kept");
+        assert!(keep_other.exists(), "other files are left alone");
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), "CURRENT\n");
+        // A stale file of the prefix being written is refreshed, not removed.
+        std::fs::File::options()
+            .write(true)
+            .open(&current)
+            .unwrap()
+            .set_modified(eight_days)
+            .unwrap();
+        let again = write_shared_prefix(&db, "opencode", "CURRENT\n").unwrap();
+        assert_eq!(again, current);
+        assert_eq!(std::fs::read_to_string(&again).unwrap(), "CURRENT\n");
+        assert!(std::fs::metadata(&again).unwrap().modified().unwrap() > six_days);
+    }
+
+    #[test]
+    fn concurrent_shared_prefix_writes_publish_whole_files() {
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("state.db");
+        let a = "A".repeat(256 * 1024);
+        let b = "B".repeat(128 * 1024);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let (db, text) = (&db, if i % 2 == 0 { &a } else { &b });
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        let p = write_shared_prefix(db, "opencode", text).unwrap();
+                        assert_eq!(&std::fs::read_to_string(&p).unwrap(), text);
+                    }
+                });
+            }
+        });
+        let dir = state.path().join("prefix").join("opencode");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "no temp files left: {names:?}");
+    }
 
     #[test]
     fn kill_process_tree_reaches_setsid_grandchild() {

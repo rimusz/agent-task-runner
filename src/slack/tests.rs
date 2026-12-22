@@ -485,11 +485,11 @@ enabled = true
     assert_eq!(shared.db.list_tasks().unwrap().len(), 1);
 
     // 2. /pause creates pending Confirm; stale confirm expires and does nothing.
-    assert!(!shared.intake_paused.load(Ordering::Relaxed));
+    assert!(!shared.intake.paused.load(Ordering::Relaxed));
     let pause_out = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D_MAIN", "/pause"));
     let y_pause = find_button_value(&pause_out[0], "y:").expect("pause confirm button");
     let pause_id: u64 = y_pause.strip_prefix("y:").unwrap().parse().unwrap();
-    assert!(!shared.intake_paused.load(Ordering::Relaxed));
+    assert!(!shared.intake.paused.load(Ordering::Relaxed));
 
     // Expire it and click Confirm -> Expired, intake still NOT paused!
     crate::telegram::expire_pending_for_test(pause_id);
@@ -498,7 +498,7 @@ enabled = true
         &slack_action_envelope("U_OWNER", "D_MAIN", Some(true), &y_pause),
     );
     assert!(expired[0].text.contains("Expired"), "{}", expired[0].text);
-    assert!(!shared.intake_paused.load(Ordering::Relaxed));
+    assert!(!shared.intake.paused.load(Ordering::Relaxed));
 
     // Fresh /pause -> Cancel -> intake still NOT paused!
     let pause_out2 = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D_MAIN", "/pause"));
@@ -512,7 +512,7 @@ enabled = true
         "{}",
         cancelled[0].text
     );
-    assert!(!shared.intake_paused.load(Ordering::Relaxed));
+    assert!(!shared.intake.paused.load(Ordering::Relaxed));
 
     // Fresh /pause -> Confirm -> intake IS paused!
     let pause_out3 = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D_MAIN", "/pause"));
@@ -526,7 +526,7 @@ enabled = true
         "{}",
         confirmed[0].text
     );
-    assert!(shared.intake_paused.load(Ordering::Relaxed));
+    assert!(shared.intake.paused.load(Ordering::Relaxed));
 
     // 3. /remember in Slack creates pending Confirm and writes nothing until confirmed.
     let cfg = shared.config.read().unwrap().clone();

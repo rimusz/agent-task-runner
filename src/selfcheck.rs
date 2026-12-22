@@ -229,7 +229,7 @@ impl Ctx<'_> {
     }
 
     fn inflight(&self, key: &str) -> bool {
-        crate::util::lock_or_recover(&self.shared.inflight).contains_key(key)
+        crate::util::lock_or_recover(&self.shared.run.inflight).contains_key(key)
     }
 }
 
@@ -259,7 +259,7 @@ pub fn sweep(shared: &Shared, cfg: &Config, io: &dyn Io) -> Sweep {
     }
     let findings = cx.out;
     if findings.iter().any(Finding::fixed) {
-        shared.kick.notify_waiters();
+        shared.run.kick.notify_waiters();
     }
     let alerted = alert(shared, cfg, io, &findings);
     let s = Sweep {

@@ -166,7 +166,7 @@ async fn wait_until(hub: &Node, what: &str, mut cond: impl FnMut() -> bool) {
             start.elapsed() < Duration::from_secs(60),
             "timed out waiting for: {what}"
         );
-        hub.shared.hub_link.push();
+        hub.shared.fleet.hub_link.push();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

@@ -116,7 +116,7 @@ async fn waits_while_listed_providers_are_only_cooling() {
     assert!(run_providers(&h).is_empty());
     let past = atr::rfc3339::auto(Timestamp::now() - SignedDuration::from_mins(1));
     h.shared.db.set_cooldown("grok", &past).unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
     h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["grok"]);
 }

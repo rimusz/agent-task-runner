@@ -18,6 +18,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Default minimum hit ratio for a run to be classified as a cache hit.
+#[cfg(test)]
 pub const DEFAULT_HIT_THRESHOLD: f64 = 0.70;
 
 /// Classification of one run's prompt-cache outcome.

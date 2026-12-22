@@ -22,7 +22,7 @@ fn requeue_internal(h: &Harness, key: &str) {
         .enqueue_message(key, "keep going", "verify")
         .unwrap();
     h.shared.db.set_status(key, "queued").unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
 }
 
 fn add_lesson(h: &Harness, text: &str) -> i64 {

@@ -38,7 +38,13 @@ async fn fake_provider_that_dies_mid_run_is_not_left_running() {
         !runs.is_empty()
             && runs.iter().all(|r| r.outcome.is_some())
             && task.status != "running"
-            && !h.shared.inflight.lock().unwrap().contains_key("demo-die")
+            && !h
+                .shared
+                .run
+                .inflight
+                .lock()
+                .unwrap()
+                .contains_key("demo-die")
     })
     .await;
     let outcomes: Vec<Option<String>> = h
@@ -100,7 +106,12 @@ async fn hanging_live_cli_is_not_reaped() {
         "running"
     );
     assert!(
-        h.shared.inflight.lock().unwrap().contains_key("demo-hang"),
+        h.shared
+            .run
+            .inflight
+            .lock()
+            .unwrap()
+            .contains_key("demo-hang"),
         "live hang must stay in-flight"
     );
     std::fs::write(h.fake_dir.join("claude.release"), "ok\n").unwrap();

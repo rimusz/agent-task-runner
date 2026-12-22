@@ -249,7 +249,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     ctrl.tick_prompts(
         &wcfg.prompt_alert,
         &desktop_open,
-        &worker.prompt_alert,
+        &worker.caches.prompt_alert,
         t0,
         mono0,
     );
@@ -257,7 +257,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
         &wcfg.prompt_alert,
         &wcfg.providers,
         &logins_bad,
-        &worker.prompt_alert,
+        &worker.caches.prompt_alert,
         t0,
         mono0,
     );
@@ -306,8 +306,8 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     // Repeat report with same open prompt and login states -> ZERO duplicate alerts.
     let repeat_report = atr::hub_report::Report {
         worker: "host-a".into(),
-        prompt_state: worker.prompt_alert.snapshot().0,
-        login_health: worker.prompt_alert.snapshot().1,
+        prompt_state: worker.caches.prompt_alert.snapshot().0,
+        login_health: worker.caches.prompt_alert.snapshot().1,
         ..atr::hub_report::Report::default()
     };
     let post_url = format!("{hub2_url}/hub/report");
@@ -342,7 +342,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     ctrl.tick_prompts(
         &wcfg.prompt_alert,
         &desktop_clean,
-        &worker.prompt_alert,
+        &worker.caches.prompt_alert,
         t1,
         mono1,
     );
@@ -350,14 +350,14 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
         &wcfg.prompt_alert,
         &wcfg.providers,
         &logins_fixed,
-        &worker.prompt_alert,
+        &worker.caches.prompt_alert,
         t1,
         mono1,
     );
     let clear_report = atr::hub_report::Report {
         worker: "host-a".into(),
-        prompt_state: worker.prompt_alert.snapshot().0,
-        login_health: worker.prompt_alert.snapshot().1,
+        prompt_state: worker.caches.prompt_alert.snapshot().0,
+        login_health: worker.caches.prompt_alert.snapshot().1,
         ..atr::hub_report::Report::default()
     };
     let post_url = format!("{hub2_url}/hub/report");
@@ -399,14 +399,14 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
             ..Settings::default()
         },
         &desktop_open,
-        &worker.prompt_alert,
+        &worker.caches.prompt_alert,
         t1 + SignedDuration::from_mins(5),
         mono1 + Duration::from_secs(120),
     );
     let dead_url = format!("{hub2_url}/hub/report");
     let fail_report = atr::hub_report::Report {
         worker: "host-a".into(),
-        prompt_state: worker.prompt_alert.snapshot().0,
+        prompt_state: worker.caches.prompt_alert.snapshot().0,
         ..atr::hub_report::Report::default()
     };
     let res = tokio::task::spawn_blocking(move || atr::hub_report::post(&dead_url, &fail_report))

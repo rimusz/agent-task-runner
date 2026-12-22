@@ -63,7 +63,7 @@ pub(super) fn show(shared: &Shared, chat: i64) -> Outgoing {
 fn pull(shared: &Shared, chat: i64) -> Outgoing {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let result = crate::shared_config::pull(&cfg);
-    shared.shared_cfg.record_pull(&result);
+    shared.fleet.shared_cfg.record_pull(&result);
     let msg = match result {
         Err(e) => format!("pull failed: {e:#}"),
         Ok(crate::shared_config::Pulled::Unchanged(v)) => {

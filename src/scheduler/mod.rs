@@ -170,9 +170,10 @@ impl Drop for InflightSlot {
     fn drop(&mut self) {
         self.shared.release_inflight(&self.key, &self.kill);
         self.shared
+            .caches
             .swarm
             .prune_if_settled(&self.shared.db, &self.key);
-        self.shared.kick.notify_waiters();
+        self.shared.run.kick.notify_waiters();
     }
 }
 
@@ -549,7 +550,7 @@ pub(super) fn finish_waiting(
             .db
             .set_status(key, if more { "queued" } else { "waiting" })?;
         if more {
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
         }
     } else {
         // What the turn left in the worktree is on record before the task
@@ -565,7 +566,7 @@ pub(super) fn finish_waiting(
         }
         if more {
             shared.db.set_status(key, "queued")?;
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
         } else {
             let is_patch = shared.db.get_task(key)?.is_some_and(|t| {
                 crate::task::OutputKind::parse(&t.output_kind).ok()
@@ -600,7 +601,7 @@ pub(super) fn finish_waiting(
                     .db
                     .set_status(key, if more { "queued" } else { "waiting" })?;
                 if more {
-                    shared.kick.notify_waiters();
+                    shared.run.kick.notify_waiters();
                 }
             } else {
                 shared.db.set_status(key, "waiting")?;
@@ -740,14 +741,14 @@ pub(super) fn finish_plan(
                     task,
                 );
             }
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
         }
         Err(e) => {
             tracing::warn!(task = %key, "planner parse failed: {e:#}; running as one task");
             shared.db.unconsume_run(run_id)?;
             shared.db.set_task_role(key, "worker")?;
             shared.db.set_status(key, "queued")?;
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
         }
     }
     Ok(())

@@ -32,7 +32,7 @@ pub(super) async fn maybe_review(
     let prompt = crate::review::review_prompt(key, &diff);
     let run_id = shared.db.start_run(key, &driver.name, &driver.model)?;
     let turn_id = shared.db.start_turn(run_id, key)?;
-    let pid_slot = crate::util::lock_or_recover(&shared.inflight)
+    let pid_slot = crate::util::lock_or_recover(&shared.run.inflight)
         .get(key)
         .map(|slot| slot.kill.clone())
         .unwrap_or_else(|| Arc::new(Mutex::new(None)));
