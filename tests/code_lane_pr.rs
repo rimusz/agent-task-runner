@@ -115,7 +115,7 @@ async fn settled(h: &Harness, key: &str, status: &str) -> atr::db::Task {
             .db
             .list_runs(Some(key))
             .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()));
-        at_rest && runs_ended && !h.shared.inflight.lock().unwrap().contains_key(key)
+        at_rest && runs_ended && !h.shared.run.inflight.lock().unwrap().contains_key(key)
     })
     .await;
     h.shared.db.get_task(key).unwrap().unwrap()
@@ -640,7 +640,7 @@ async fn atr_code_on_pr_per_task_wall_clock_cap_posts_code_verdict_comment() {
         .enqueue_message(key, "retry turn", "github")
         .unwrap();
     h.shared.db.set_status(key, "queued").unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
 
     let _ = settled(&h, key, "failed").await;
 
@@ -693,7 +693,7 @@ async fn intake_does_not_backfill_a_pr_target_onto_a_finished_task() {
             .ok()
             .flatten()
             .is_some_and(|t| !matches!(t.status.as_str(), "queued" | "running"));
-        rest && !h.shared.inflight.lock().unwrap().contains_key(key)
+        rest && !h.shared.run.inflight.lock().unwrap().contains_key(key)
     })
     .await;
     h.shared.db.clear_worktree(key).unwrap();

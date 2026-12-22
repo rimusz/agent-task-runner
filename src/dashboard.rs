@@ -232,13 +232,13 @@ pub fn snapshot_period(
 ) -> Value {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
     let tz = &cfg.display_timezone;
-    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     let tasks = shared.db.list_tasks().unwrap_or_default();
     let runs = shared.db.list_runs(None).unwrap_or_default();
     let secrets = collect_secrets_with_path(&cfg, Some(&shared.config_path));
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let now = crate::clock::Clock::system().now();
-    let host_tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
+    let host_tripped = *crate::util::lock_or_recover(&shared.run.host_gate_tripped_at);
     let (host, slot_holders, external_heavy) =
         crate::compute::host_status(crate::compute::HostStatusIn {
             cfg: &cfg,
@@ -252,7 +252,7 @@ pub fn snapshot_period(
         .and_then(|w| w.as_str())
         .map(str::to_string);
     let caps = crate::compute::caps_from_status(&cfg.host, &host);
-    let last_start = *crate::util::lock_or_recover(&shared.last_host_start);
+    let last_start = *crate::util::lock_or_recover(&shared.run.last_host_start);
     let latest_run_by_task = shared.db.latest_runs_by_task().unwrap_or_default();
 
     let mut running = Vec::new();
@@ -570,10 +570,10 @@ pub fn snapshot_period(
         "timezone": tz.label,
         "bind": cfg.dashboard.bind,
         "listen": cfg.listen,
-        "intake_paused": shared.intake_paused.load(std::sync::atomic::Ordering::Relaxed),
+        "intake_paused": shared.intake.paused.load(std::sync::atomic::Ordering::Relaxed),
         "github_intake": crate::github::poller_state(
             &cfg,
-            shared.intake_paused.load(std::sync::atomic::Ordering::Relaxed),
+            shared.intake.paused.load(std::sync::atomic::Ordering::Relaxed),
         )
         .json(),
         "driver": cfg.driver_name(),
@@ -594,7 +594,7 @@ pub fn snapshot_period(
         "shared_config": crate::shared_config::status_json(
             &cfg,
             &shared.db,
-            &shared.shared_cfg,
+            &shared.fleet.shared_cfg,
             shared.http_bound.load(std::sync::atomic::Ordering::Relaxed),
         ),
         "finished": finished,
@@ -1492,7 +1492,7 @@ kind = "claude"
         shared.db.finish_run(run, "success", Some(0)).unwrap();
         shared.db.set_status("race-1", "waiting").unwrap();
         // Scheduler drops its in-flight slot only after the status flip.
-        shared.inflight.lock().unwrap().insert(
+        shared.run.inflight.lock().unwrap().insert(
             "race-1".into(),
             crate::app::InFlight {
                 provider: "claude".into(),

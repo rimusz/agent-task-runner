@@ -138,7 +138,7 @@ fn in_flight(shared: &Shared, key: &str, body: &str, pid: u32) -> i64 {
     if pid > 0 {
         shared.db.set_run_pid(run, pid).unwrap();
     }
-    crate::util::lock_or_recover(&shared.inflight).insert(
+    crate::util::lock_or_recover(&shared.run.inflight).insert(
         key.to_string(),
         InFlight {
             provider: "claude".into(),
@@ -240,7 +240,7 @@ fn a_task_stopped_between_two_turns_is_queued_again() {
         .enqueue_message("task-prep", "do the work", "test")
         .unwrap();
     shared.db.set_status("task-prep", "running").unwrap();
-    crate::util::lock_or_recover(&shared.inflight).insert(
+    crate::util::lock_or_recover(&shared.run.inflight).insert(
         "task-prep".into(),
         InFlight {
             provider: "claude".into(),
@@ -529,7 +529,7 @@ async fn the_run_task_does_not_fail_a_task_whose_cli_the_stop_killed() {
         .enqueue_message(key, "do the work", "test")
         .unwrap();
     // As the dispatcher does: in flight first, then the claim.
-    crate::util::lock_or_recover(&shared.inflight).insert(
+    crate::util::lock_or_recover(&shared.run.inflight).insert(
         key.into(),
         InFlight {
             provider: "claude".into(),
@@ -549,7 +549,7 @@ async fn the_run_task_does_not_fail_a_task_whose_cli_the_stop_killed() {
     until("the CLI to run", move || starts(&d) == 1).await;
     let s = shared.clone();
     until("the pid of the CLI", move || {
-        crate::util::lock_or_recover(&s.inflight)
+        crate::util::lock_or_recover(&s.run.inflight)
             .get(key)
             .is_some_and(|i| i.run_id > 0 && i.kill.lock().unwrap().is_some_and(|p| p > 0))
     })
@@ -636,12 +636,12 @@ async fn stop_runs_ends_the_run_tasks_of_the_dispatcher() {
         .unwrap();
     shared.db.set_status(key, "queued").unwrap();
     dispatch_available(&shared).await.unwrap();
-    assert_eq!(crate::util::lock_or_recover(&shared.run_tasks).len(), 1);
+    assert_eq!(crate::util::lock_or_recover(&shared.run.run_tasks).len(), 1);
     let d = dir.clone();
     until("the CLI to run", move || starts(&d) == 1).await;
     let s = shared.clone();
     until("the pid of the CLI", move || {
-        crate::util::lock_or_recover(&s.inflight)
+        crate::util::lock_or_recover(&s.run.inflight)
             .get(key)
             .is_some_and(|i| i.kill.lock().unwrap().is_some_and(|p| p > 0))
     })
@@ -657,8 +657,8 @@ async fn stop_runs_ends_the_run_tasks_of_the_dispatcher() {
     let took = began.elapsed();
     assert!(took < Duration::from_secs(30), "the stop took {took:?}");
     // The run task is over: its in-flight slot is dropped with it.
-    assert!(crate::util::lock_or_recover(&shared.inflight).is_empty());
-    assert!(crate::util::lock_or_recover(&shared.run_tasks).is_empty());
+    assert!(crate::util::lock_or_recover(&shared.run.inflight).is_empty());
+    assert!(crate::util::lock_or_recover(&shared.run.run_tasks).is_empty());
     let t = shared.db.get_task(key).unwrap().unwrap();
     assert_eq!(t.status, "queued", "{}", t.result_text);
     assert_eq!(
@@ -672,7 +672,7 @@ async fn stop_runs_ends_the_run_tasks_of_the_dispatcher() {
 
     // A stopping `atr serve` starts nothing, though the task is queued.
     dispatch_available(&shared).await.unwrap();
-    assert!(crate::util::lock_or_recover(&shared.inflight).is_empty());
+    assert!(crate::util::lock_or_recover(&shared.run.inflight).is_empty());
     assert_eq!(starts(&dir), 1);
     assert_eq!(shared.db.get_task(key).unwrap().unwrap().status, "queued");
 }

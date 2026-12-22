@@ -306,9 +306,9 @@ impl Harness {
     /// A pass already going at the call may have read the state before the
     /// test's change; the second pass to end began after it.
     pub async fn wait_scheduler_pass(&self, key: &str) {
-        let start = self.shared.scheduler_passes.load(Ordering::SeqCst);
+        let start = self.shared.run.scheduler_passes.load(Ordering::SeqCst);
         self.wait_until(key, PATIENT_MS, |h| {
-            h.shared.scheduler_passes.load(Ordering::SeqCst) >= start + 2
+            h.shared.run.scheduler_passes.load(Ordering::SeqCst) >= start + 2
         })
         .await;
     }
@@ -316,9 +316,9 @@ impl Harness {
     /// Same as [`Harness::wait_scheduler_pass`] for the self-heal sweep
     /// (reaper, settle, cleanup).
     pub async fn wait_selfheal_tick(&self, key: &str) {
-        let start = self.shared.selfheal_ticks.load(Ordering::SeqCst);
+        let start = self.shared.run.selfheal_ticks.load(Ordering::SeqCst);
         self.wait_until(key, PATIENT_MS, |h| {
-            h.shared.selfheal_ticks.load(Ordering::SeqCst) >= start + 2
+            h.shared.run.selfheal_ticks.load(Ordering::SeqCst) >= start + 2
         })
         .await;
     }
@@ -352,7 +352,7 @@ impl Harness {
                     "timeout waiting for {key} predicate, last={st}, runs={runs:?}, provider={:?}, tried={:?}, inflight={:?}",
                     task.as_ref().and_then(|t| t.provider.clone()),
                     task.as_ref().and_then(|t| t.tried.clone()),
-                    self.shared.inflight.lock().unwrap().keys().collect::<Vec<_>>()
+                    self.shared.run.inflight.lock().unwrap().keys().collect::<Vec<_>>()
                 );
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -94,6 +94,7 @@ pub async fn selfheal_loop(shared: Arc<Shared>) {
             tracing::warn!("selfheal tick: {e:#}");
         }
         shared
+            .run
             .selfheal_ticks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if cfg.selfheal.check {
@@ -114,7 +115,7 @@ pub async fn selfheal_loop(shared: Arc<Shared>) {
 /// Reap one dead open run. First death (and not already `restarted`/`reaped`)
 /// re-queues; a second death marks `needs_attention`. Never kills a live PID.
 pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
-    if crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
+    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(key) {
         return Ok(false);
     }
     if !scheduler::serve_dispatches(key) {
@@ -174,7 +175,7 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
 
 /// Running with no open run (setup died). Same once/exhaust rules.
 pub fn reap_running_without_run(shared: &Shared, task: &Task) -> Result<bool> {
-    if crate::util::lock_or_recover(&shared.inflight).contains_key(&task.key) {
+    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&task.key) {
         return Ok(false);
     }
     if !scheduler::serve_dispatches(&task.key) {
@@ -276,7 +277,7 @@ fn settle_waiting(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Res
         if crate::telegram::is_assistant_key(&t.key) || crate::tui::is_tui_key(&t.key) {
             continue;
         }
-        if crate::util::lock_or_recover(&shared.inflight).contains_key(&t.key) {
+        if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&t.key) {
             continue;
         }
         if !shared.db.pending_messages(&t.key)?.is_empty() {
@@ -406,7 +407,7 @@ fn keep_pool_slot(t: &Task, shared: &Shared, cfg: &Config) -> bool {
     if t.status == "running" || t.status == "queued" {
         return true;
     }
-    if crate::util::lock_or_recover(&shared.inflight).contains_key(&t.key) {
+    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&t.key) {
         return true;
     }
     !age_exceeds(&t.updated, cfg.selfheal.slot_grace)
@@ -590,7 +591,7 @@ fn live_run_pids(db: &Db) -> Result<Vec<i64>> {
 }
 
 fn running_keys(shared: &Shared) -> Vec<String> {
-    let inflight: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
+    let inflight: Vec<String> = crate::util::lock_or_recover(&shared.run.inflight)
         .keys()
         .cloned()
         .collect();
@@ -611,7 +612,7 @@ fn belongs_to_running_task(shared: &Shared, path: &Path) -> bool {
     };
     for t in tasks {
         if t.status != "running"
-            && !crate::util::lock_or_recover(&shared.inflight).contains_key(&t.key)
+            && !crate::util::lock_or_recover(&shared.run.inflight).contains_key(&t.key)
         {
             continue;
         }
@@ -716,7 +717,7 @@ pub fn push_queue_checks(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared)
 
 fn stuck_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
     let mut stuck = Vec::new();
-    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     if let Ok(tasks) = shared.db.list_tasks() {
         for t in tasks {
             if t.status != "running" {
@@ -1253,7 +1254,7 @@ cli = "/bin/true"
     fn inflight_is_left_alone() {
         let (_dir, shared) = harness();
         dead_running(&shared, "task-if");
-        shared.inflight.lock().unwrap().insert(
+        shared.run.inflight.lock().unwrap().insert(
             "task-if".into(),
             crate::app::InFlight {
                 provider: "claude".into(),
@@ -1501,7 +1502,7 @@ cli = "/bin/true"
         fs::write(live.join("log.txt"), "x\n").unwrap();
         shared.db.upsert_task("task-run", "/repo", None).unwrap();
         shared.db.set_status("task-run", "running").unwrap();
-        shared.inflight.lock().unwrap().insert(
+        shared.run.inflight.lock().unwrap().insert(
             "task-run".into(),
             crate::app::InFlight {
                 provider: "claude".into(),

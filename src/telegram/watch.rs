@@ -449,7 +449,8 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
             .iter()
             .any(|a| a == "retry_flake")
         && !shared
-            .intake_paused
+            .intake
+            .paused
             .load(std::sync::atomic::Ordering::Relaxed)
         && meta(shared, &format!("watch.autoretry.{}", task.key)).is_none()
         && auto_retry_allowed(cfg, task)
@@ -537,7 +538,8 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
             .iter()
             .any(|a| a == "retry_flake")
             && !shared
-                .intake_paused
+                .intake
+                .paused
                 .load(std::sync::atomic::Ordering::Relaxed)
             && meta(shared, &format!("watch.autoretry.{}", t.key)).is_none()
             && auto_retry_allowed(cfg, &t);
@@ -618,6 +620,7 @@ fn retry_pending_key(key: &str) -> String {
 
 fn in_flight(shared: &Shared, key: &str) -> bool {
     shared
+        .run
         .inflight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1582,7 +1585,7 @@ cli = "/bin/sh"
                     .to_string(),
             )
             .unwrap();
-        shared.inflight.lock().unwrap().insert(
+        shared.run.inflight.lock().unwrap().insert(
             "demo-f".into(),
             crate::app::InFlight {
                 provider: "claude".into(),
@@ -1607,7 +1610,7 @@ cli = "/bin/sh"
             shared.db.get_task("demo-f").unwrap().unwrap().status,
             "failed"
         );
-        shared.inflight.lock().unwrap().remove("demo-f");
+        shared.run.inflight.lock().unwrap().remove("demo-f");
         on_tick(&shared);
         assert_eq!(
             shared.db.get_task("demo-f").unwrap().unwrap().status,
@@ -2013,7 +2016,7 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
         let t = failed_task(&shared, "demo-g", "Could not resolve host: github.com");
-        shared.inflight.lock().unwrap().insert(
+        shared.run.inflight.lock().unwrap().insert(
             "demo-g".into(),
             crate::app::InFlight {
                 provider: "claude".into(),
@@ -2027,7 +2030,7 @@ cli = "/bin/sh"
             incident(&shared, &cfg(&shared), &t, Kind::Failed),
             Outcome::RetryPending
         );
-        shared.inflight.lock().unwrap().remove("demo-g");
+        shared.run.inflight.lock().unwrap().remove("demo-g");
         // Intake was paused in the meantime: no retry, the plain card.
         shared.set_intake_paused(true);
         on_tick(&shared);

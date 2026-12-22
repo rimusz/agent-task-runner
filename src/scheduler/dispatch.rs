@@ -19,19 +19,20 @@ pub async fn scheduler_loop(shared: Arc<Shared>) {
     loop {
         tokio::select! {
             _ = tick.tick() => {}
-            _ = shared.kick.notified() => {}
+            _ = shared.run.kick.notified() => {}
         }
         if let Err(e) = dispatch_matching(&shared, None, &mut pauses).await {
             tracing::error!("dispatch: {e:#}");
             loop_wait = next_dispatch_backoff(loop_wait);
             tokio::select! {
                 _ = tokio::time::sleep(loop_wait) => {}
-                _ = shared.kick.notified() => {}
+                _ = shared.run.kick.notified() => {}
             }
         } else {
             loop_wait = Duration::ZERO;
         }
         shared
+            .run
             .scheduler_passes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -132,7 +133,7 @@ pub(super) const SLOT_RECHECK: Duration = Duration::from_secs(3);
 /// not once per tick.
 fn note_slot_wait(shared: &Shared, key: &str, block: &crate::poolslots::SlotBlock) {
     let reason = block.reason();
-    let mut map = crate::util::lock_or_recover(&shared.slot_wait);
+    let mut map = crate::util::lock_or_recover(&shared.run.slot_wait);
     if map.get(key).is_none_or(|w| w.reason != reason) {
         tracing::info!(
             task = %key,
@@ -152,7 +153,7 @@ fn note_slot_wait(shared: &Shared, key: &str, block: &crate::poolslots::SlotBloc
 /// Remember that `key` waits behind a full `[host]` slot cap. One INFO line
 /// when the wait starts (or moves to another cap), not one per tick (#249).
 fn note_host_slot_wait(shared: &Shared, key: &str, wait: &crate::slots::SlotWait) {
-    let mut map = crate::util::lock_or_recover(&shared.host_slot_wait);
+    let mut map = crate::util::lock_or_recover(&shared.run.host_slot_wait);
     if map.get(key).copied() == Some(wait.cap) {
         return;
     }
@@ -187,12 +188,12 @@ macro_rules! key_try {
 /// Slot and host waits, and backoffs, of tasks no longer runnable are dropped.
 fn forget_unrunnable(shared: &Shared, pauses: &mut DispatchPauses, keys: &[String]) {
     pauses.retain_keys(keys);
-    let mut waits = crate::util::lock_or_recover(&shared.slot_wait);
+    let mut waits = crate::util::lock_or_recover(&shared.run.slot_wait);
     if !waits.is_empty() {
         waits.retain(|k, _| keys.iter().any(|r| r == k));
     }
     drop(waits);
-    let mut host_waits = crate::util::lock_or_recover(&shared.host_slot_wait);
+    let mut host_waits = crate::util::lock_or_recover(&shared.run.host_slot_wait);
     if !host_waits.is_empty() {
         host_waits.retain(|k, _| keys.iter().any(|r| r == k));
     }
@@ -274,7 +275,7 @@ pub(super) async fn dispatch_matching(
         if pauses.paused(&key, std::time::Instant::now()) {
             continue;
         }
-        if crate::util::lock_or_recover(&shared.inflight).contains_key(&key) {
+        if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&key) {
             continue;
         }
         if key_try!(isolate, pauses, &key, shared.db.open_run_for_task(&key)).is_some() {
@@ -334,10 +335,10 @@ pub(super) async fn dispatch_matching(
         {
             let host = &cfg.host;
             let now = std::time::Instant::now();
-            let tripped = *crate::util::lock_or_recover(&shared.host_gate_tripped_at);
+            let tripped = *crate::util::lock_or_recover(&shared.run.host_gate_tripped_at);
             if let Some(wait) = crate::host::gate(host, &snap, tripped, now) {
                 if crate::host::decide(host, &snap).is_some() {
-                    *crate::util::lock_or_recover(&shared.host_gate_tripped_at) = Some(now);
+                    *crate::util::lock_or_recover(&shared.run.host_gate_tripped_at) = Some(now);
                 }
                 tracing::debug!(task = %key, reason = %wait.reason, "host gate: keeping queued");
                 continue;
@@ -345,7 +346,7 @@ pub(super) async fn dispatch_matching(
             // A chat turn (assistant or TUI) is a short CLI answer someone
             // is waiting for: it does not wait out the settle gap after
             // another start, and does not start that gap for others (#540).
-            let last = *crate::util::lock_or_recover(&shared.last_host_start);
+            let last = *crate::util::lock_or_recover(&shared.run.last_host_start);
             if !chat_turn(&key) && !crate::host::settle_ready(host, last, now) {
                 tracing::debug!(task = %key, "host settle gap");
                 continue;
@@ -366,7 +367,7 @@ pub(super) async fn dispatch_matching(
             );
             continue;
         }
-        let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+        let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
         let slot_holders =
             crate::slots::live_holders(&cfg, &shared.db, inflight.keys().map(String::as_str));
         let slot_counts = slot_holders.counts();
@@ -379,12 +380,12 @@ pub(super) async fn dispatch_matching(
             note_host_slot_wait(shared, &key, &wait);
             continue;
         }
-        crate::util::lock_or_recover(&shared.host_slot_wait).remove(&key);
+        crate::util::lock_or_recover(&shared.run.host_slot_wait).remove(&key);
         if matches!(
             slot,
             crate::slots::TaskSlot::Testing | crate::slots::TaskSlot::Coding
         ) {
-            let last = *crate::util::lock_or_recover(&shared.last_host_start);
+            let last = *crate::util::lock_or_recover(&shared.run.last_host_start);
             if let Some(wait) = crate::host::adaptive_settle_wait(
                 &cfg.host,
                 slot_counts.total(),
@@ -428,7 +429,7 @@ pub(super) async fn dispatch_matching(
         // Worktree pool slots are checked before the claim (#212): a task
         // whose slots are all owned stays `queued` with a visible reason
         // instead of being claimed and re-queued every pass.
-        let slot_recheck_due = crate::util::lock_or_recover(&shared.slot_wait)
+        let slot_recheck_due = crate::util::lock_or_recover(&shared.run.slot_wait)
             .get(&key)
             .is_none_or(|w| w.next_check <= std::time::Instant::now());
         if !slot_recheck_due {
@@ -453,7 +454,7 @@ pub(super) async fn dispatch_matching(
             note_slot_wait(shared, &key, block);
             continue;
         }
-        crate::util::lock_or_recover(&shared.slot_wait).remove(&key);
+        crate::util::lock_or_recover(&shared.run.slot_wait).remove(&key);
         let Some(mut provider) = pick.provider else {
             continue;
         };
@@ -483,7 +484,7 @@ pub(super) async fn dispatch_matching(
         // never sees a `running` row with no in-flight entry.
         let kill = Arc::new(Mutex::new(None));
         {
-            let mut map = crate::util::lock_or_recover(&shared.inflight);
+            let mut map = crate::util::lock_or_recover(&shared.run.inflight);
             map.insert(
                 key.clone(),
                 InFlight {
@@ -499,7 +500,7 @@ pub(super) async fn dispatch_matching(
             Ok(true) => {
                 pauses.clear(&key);
                 if (cfg.host.enabled || crate::host::adaptive_on(&cfg.host)) && !chat_turn(&key) {
-                    *crate::util::lock_or_recover(&shared.last_host_start) =
+                    *crate::util::lock_or_recover(&shared.run.last_host_start) =
                         Some(std::time::Instant::now());
                 }
             }
@@ -546,7 +547,7 @@ pub(super) async fn dispatch_matching(
                 tokio::task::spawn_blocking(move || crate::gc::on_task_end(&shared, &key)).await;
         });
         // So a stop of `atr serve` can end this run task (`stop_runs`).
-        let mut map = crate::util::lock_or_recover(&tasks.run_tasks);
+        let mut map = crate::util::lock_or_recover(&tasks.run.run_tasks);
         map.retain(|_, h| !h.is_finished());
         map.insert(run_key, handle.abort_handle());
     }

@@ -218,6 +218,7 @@ fn a_down_or_older_worker_stops_only_its_own_commands() {
     let _ = views(&m.hub);
     m.hub.config.write().unwrap().workers[1].status_url = "http://127.0.0.1:1/status".into();
     m.hub
+        .fleet
         .hub_view
         .note("m2", Err("GET: connection refused"), jiff::Timestamp::now());
 

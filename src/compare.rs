@@ -757,7 +757,7 @@ pub fn add(shared: &Shared, cfg: &Config, spec: &CompareSpec) -> Result<Vec<Stri
         }
     }
     let keys = create(&shared.db, spec)?;
-    shared.kick.notify_waiters();
+    shared.run.kick.notify_waiters();
     Ok(keys)
 }
 

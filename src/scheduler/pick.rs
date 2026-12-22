@@ -611,7 +611,7 @@ pub fn listed_provider_now(shared: &Shared, names: &[String]) -> Option<String> 
         return None;
     }
     let cfg = crate::util::read_or_recover(&shared.config).clone();
-    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     match list_pick(
         &cfg,
         &shared.db,

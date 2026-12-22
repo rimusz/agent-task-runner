@@ -187,10 +187,13 @@ fn answer_on_worker(m: &Mesh, text: &str) {
 fn an_answer_goes_out_at_once_and_before_the_thinking_message_goes() {
     let m = assistant_mesh();
     report_once(&m);
-    m.worker.hub_link.take_reply();
+    m.worker.fleet.hub_link.take_reply();
     thinking_up(&m, "how is it going?");
     answer_on_worker(&m, "MARK-ORDER all fine");
-    assert!(m.worker.hub_link.take_reply(), "the report loop is woken");
+    assert!(
+        m.worker.fleet.hub_link.take_reply(),
+        "the report loop is woken"
+    );
     report_once(&m);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -199,7 +202,7 @@ fn an_answer_goes_out_at_once_and_before_the_thinking_message_goes() {
     rt.block_on(async {
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            m.hub.hub_link.chat_pushed(),
+            m.hub.fleet.hub_link.chat_pushed(),
         )
         .await
         .expect("the hub's chat-reply loop is woken");
@@ -633,7 +636,10 @@ fn the_hub_moves_the_assistant_off_a_worker_that_went_away_and_says_so() {
         c.workers.insert(0, old);
     }
     let st = m.worker.status_json();
-    m.hub.hub_view.note("old", Ok(&st), jiff::Timestamp::now());
+    m.hub
+        .fleet
+        .hub_view
+        .note("old", Ok(&st), jiff::Timestamp::now());
     m.hub.db.meta_set("hub_assistant_worker", "old").unwrap();
     let outs = say(&m.hub, &tg_msg("hello"));
     assert!(

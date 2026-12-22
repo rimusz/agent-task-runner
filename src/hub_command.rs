@@ -609,7 +609,7 @@ pub fn apply_drain_result(
             out.push_str(&format!("cancel {k}: failed (see the log)\n"));
         }
     }
-    shared.hub_link.push();
+    shared.fleet.hub_link.push();
     if !cancel_failed {
         out.push_str(
             "cancel requested. The hub moves a lane when another worker may take that repo.\n",

@@ -23,6 +23,7 @@ fn report(load: f64, waiting: Option<&str>, tasks: Value, groups: Value) -> Valu
 
 fn seen(m: &Mesh, worker: &str, status: Value) {
     m.hub
+        .fleet
         .hub_view
         .note(worker, Ok(&status), jiff::Timestamp::now());
 }
@@ -177,7 +178,7 @@ fn a_turn_that_started_stays_and_an_answer_ends_the_tending() {
     assert!(crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).is_err());
     m.worker.db.set_status("tg42", "queued").unwrap();
     // The hub's view says queued, but m1 started it meanwhile: it stays.
-    m.worker.inflight.lock().unwrap().insert(
+    m.worker.run.inflight.lock().unwrap().insert(
         "tg42".into(),
         crate::app::InFlight {
             provider: "claude".into(),
@@ -241,7 +242,7 @@ fn bodies(s: &Shared) -> Vec<String> {
 }
 
 fn running_on(s: &Shared) {
-    s.inflight.lock().unwrap().insert(
+    s.run.inflight.lock().unwrap().insert(
         "tg42".into(),
         crate::app::InFlight {
             provider: "claude".into(),
@@ -331,7 +332,7 @@ fn a_follow_up_behind_a_running_reply_stays_behind_then_moves() {
     assert!(t.shown.starts_with("⏳ queued behind"), "{}", t.shown);
     // The first reply ended; the follow-up is queued on a busy m1. Its own
     // wait starts now, and past the limit it moves.
-    m.worker.inflight.lock().unwrap().clear();
+    m.worker.run.inflight.lock().unwrap().clear();
     m.worker.db.set_status("tg42", "queued").unwrap();
     let busy = || {
         report(
@@ -754,7 +755,7 @@ fn the_first_answer_keeps_the_message_for_a_follow_up_that_then_moves() {
     assert_eq!(bubble.edit_message_id, Some(501));
     send_all(&m, outs);
     // The first reply's answer comes back through the hub's bot.
-    m.worker.inflight.lock().unwrap().clear();
+    m.worker.run.inflight.lock().unwrap().clear();
     let first: Vec<i64> = m
         .worker
         .db
@@ -1261,6 +1262,7 @@ fn a_failed_status_read_is_not_acted_on() {
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     seen(&m, "m1", busy_queued());
     m.hub
+        .fleet
         .hub_view
         .note("m1", Err("timed out"), jiff::Timestamp::now());
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
@@ -1304,10 +1306,13 @@ fn warm_views_reads_only_the_old_reads() {
             crate::hub_chat::WARM_SECS + 5,
         ))
         .unwrap();
-    m.hub.hub_view.note("m1", Ok(&json!({"mark": "old"})), old);
+    m.hub
+        .fleet
+        .hub_view
+        .note("m1", Ok(&json!({"mark": "old"})), old);
     seen(&m, "m2", json!({"mark": "fresh"}));
     crate::hub_chat::warm_views(&m.hub);
-    let snap = m.hub.hub_view.snapshot();
+    let snap = m.hub.fleet.hub_view.snapshot();
     let m1 = snap["m1"].status.clone().unwrap();
     assert!(
         m1.get("mark").is_none() && m1.get("tasks").is_some(),
@@ -1345,6 +1350,7 @@ fn an_unsettled_drop_is_asked_again_when_the_status_read_fails() {
     let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
     m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
     m.hub
+        .fleet
         .hub_view
         .note("m1", Err("timed out"), jiff::Timestamp::now());
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
@@ -1358,6 +1364,7 @@ fn an_unsettled_drop_is_asked_again_when_the_status_read_fails() {
     // drop is asked again and the turn moves whole.
     m.hub.config.write().unwrap().workers[0].status_url = m1_url;
     m.hub
+        .fleet
         .hub_view
         .note("m1", Err("timed out"), jiff::Timestamp::now());
     crate::hub_chat::placement::tend_turns(&m.hub);
@@ -1770,6 +1777,7 @@ fn a_failed_read_of_the_target_during_an_unsettled_drop_hands_nothing_back() {
         .checked_sub(jiff::SignedDuration::from_secs(10))
         .unwrap();
     m.hub
+        .fleet
         .hub_view
         .note("m2", Ok(&report(0.1, None, json!([]), json!({}))), ten_ago);
     seen(&m, "m1", busy_queued());

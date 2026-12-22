@@ -303,7 +303,7 @@ pub fn maintain(cfg: &Config, db: &Db) {
 /// Serve shutdown: stop in-flight CLI trees, then the same release as a task end.
 pub fn shutdown_serve(shared: &crate::app::Shared) {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
-    let inflight: Vec<(String, u32)> = crate::util::lock_or_recover(&shared.inflight)
+    let inflight: Vec<(String, u32)> = crate::util::lock_or_recover(&shared.run.inflight)
         .iter()
         .map(|(key, info)| {
             let pid = info
@@ -1826,7 +1826,7 @@ except Exception:
             std::thread::sleep(Duration::from_millis(20));
         }
         let orphan = orphan_pid(&w);
-        w.shared.inflight.lock().unwrap().insert(
+        w.shared.run.inflight.lock().unwrap().insert(
             w.key.clone(),
             InFlight {
                 provider: "claude".into(),
@@ -1864,7 +1864,7 @@ except Exception:
         let w = world("exit0", true, fast());
         let pid = spawn_sleeper(&w.kills);
         write_lock(&w.lock, &w.key, pid, &[pid]);
-        w.shared.inflight.lock().unwrap().insert(
+        w.shared.run.inflight.lock().unwrap().insert(
             w.key.clone(),
             InFlight {
                 provider: "claude".into(),

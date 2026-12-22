@@ -270,7 +270,10 @@ fn a_down_worker_queues_nothing_and_says_so() {
     let m = mesh();
     // The hub read m1 once (it has repo app), then m1 went away.
     let st = m.worker.status_json();
-    m.hub.hub_view.note("m1", Ok(&st), jiff::Timestamp::now());
+    m.hub
+        .fleet
+        .hub_view
+        .note("m1", Ok(&st), jiff::Timestamp::now());
     m.hub.config.write().unwrap().workers[0].status_url = "http://127.0.0.1:1/status".into();
     let outs = say(&m.hub, &tg_msg("/add app fix it"));
     assert!(
@@ -291,6 +294,7 @@ fn a_down_worker_queues_nothing_and_says_so() {
     // Once the hub knows it is down, a repo command names it before sending.
     let _ = views(&m.hub);
     m.hub
+        .fleet
         .hub_view
         .note("m1", Err("GET: connection refused"), jiff::Timestamp::now());
     let outs = say(&m.hub, &tg_msg("/add app fix it"));

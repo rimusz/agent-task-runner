@@ -1011,6 +1011,7 @@ pub(super) fn pulse_drafts(shared: &Shared) {
     };
     let allowed = allowed_chats(&cfg);
     let live: Vec<(String, i64)> = shared
+        .run
         .inflight
         .lock()
         .unwrap_or_else(|e| e.into_inner())

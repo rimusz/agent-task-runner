@@ -48,7 +48,7 @@ fn create(h: &Harness, key: &str) -> Vec<String> {
         },
     )
     .unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
     keys
 }
 
@@ -224,7 +224,7 @@ async fn strict_arm_waits_while_pinned_provider_cools_down() {
     // Once the cooldown ends, the arm runs on its own provider.
     let past = atr::rfc3339::auto(Timestamp::now() - SignedDuration::from_mins(1));
     h.shared.db.set_cooldown("claude", &past).unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
     h.wait_status("demo-c10-a", &["waiting"], PATIENT_MS).await;
     assert_eq!(run_providers(&h, "demo-c10-a"), vec!["claude".to_string()]);
 }

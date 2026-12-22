@@ -342,7 +342,7 @@ async fn dashboard_json(
 }
 
 async fn health(State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    let running = crate::util::lock_or_recover(&shared.inflight).len();
+    let running = crate::util::lock_or_recover(&shared.run.inflight).len();
     Json(json!({
         "ok": true,
         "running": running,
@@ -1695,8 +1695,10 @@ token_file = "{token}"
         assert_eq!(machine_far, 404);
         assert_eq!(dash, 200);
         // The read was cached as the worker's heartbeat.
-        assert!(s.hub_view.snapshot()["up"].ok_at.is_some());
-        assert!(s.hub_view.snapshot()["gone"].error.contains("GET http://"));
+        assert!(s.fleet.hub_view.snapshot()["up"].ok_at.is_some());
+        assert!(s.fleet.hub_view.snapshot()["gone"]
+            .error
+            .contains("GET http://"));
     }
 
     /// A worker whose `/status` answers after `delay`, counting the reads.
@@ -1743,7 +1745,7 @@ token_file = "{token}"
                 crate::hub::dash::refresh_waiting(&s, &cfg, std::time::Duration::ZERO, short);
                 // Again while the first read runs: no second read.
                 crate::hub::dash::refresh_waiting(&s, &cfg, std::time::Duration::ZERO, short);
-                s.hub_view.snapshot()["slow"].clone()
+                s.fleet.hub_view.snapshot()["slow"].clone()
             }
         })
         .await
@@ -1764,7 +1766,7 @@ token_file = "{token}"
         // The read ends on its own and is recorded.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let done = loop {
-            let s = s.hub_view.snapshot()["slow"].clone();
+            let s = s.fleet.hub_view.snapshot()["slow"].clone();
             let ended = s.ok_at.is_some() && s.reading_since.is_none();
             if ended || std::time::Instant::now() > deadline {
                 break s;
@@ -2061,13 +2063,13 @@ token_file = "{token}"
             }
         };
         assert_eq!(post("intake/pause").0, 200);
-        assert!(s.intake_paused.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(s.intake.paused.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(
             s.db.meta_get("intake_paused").unwrap().as_deref(),
             Some("1")
         );
         assert_eq!(post("intake/resume").0, 200);
-        assert!(!s.intake_paused.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!s.intake.paused.load(std::sync::atomic::Ordering::Relaxed));
         let (code, body) = post("tasks/nope-1/retry");
         assert_eq!(code, 400);
         assert!(body.contains("unknown task"), "{body}");

@@ -776,6 +776,7 @@ fn fresh_view_within(
 ) -> Option<View> {
     let t = now();
     let tried = shared
+        .fleet
         .hub_view
         .snapshot()
         .get(&w.name)
@@ -783,7 +784,7 @@ fn fresh_view_within(
     if tried.is_none_or(|at| t.duration_since(at).as_secs() >= max_age) {
         let _ = crate::hub::fetch_worker(shared, w, timeout);
     }
-    let seen = shared.hub_view.snapshot();
+    let seen = shared.fleet.hub_view.snapshot();
     let snap = seen.get(&w.name)?;
     Some(View {
         status: snap.status.clone(),
@@ -1494,7 +1495,7 @@ pub fn release_queued(
     let taken = -mark.max(1);
     // Under the in-flight lock: the scheduler registers a run there before
     // it claims the task, so the turn is either started or dropped.
-    let inflight = crate::util::lock_or_recover(&shared.inflight);
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight);
     let mut bodies = if again {
         shared.db.marked(key, taken).map_err(err)?
     } else {
@@ -1541,7 +1542,7 @@ pub fn restore_dropped(
     key: &str,
     mark: i64,
 ) -> std::result::Result<usize, String> {
-    let _inflight = crate::util::lock_or_recover(&shared.inflight);
+    let _inflight = crate::util::lock_or_recover(&shared.run.inflight);
     shared
         .db
         .restore_marked(key, -mark.max(1))

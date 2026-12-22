@@ -532,7 +532,7 @@ fn retry_on(shared: &Shared, key: &str, provider: &str) -> std::result::Result<S
         Ok(None) => return Err(format!("retry failed: unknown task {key}")),
         Err(e) => return Err(format!("retry failed: {e:#}")),
     };
-    let in_flight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
+    let in_flight = crate::util::lock_or_recover(&shared.run.inflight).contains_key(key);
     if before.status == "running" || in_flight {
         return Err(format!(
             "retry failed: task {key} is running; cancel it first"
@@ -1241,7 +1241,8 @@ pub(super) fn approve_task(shared: &Shared, key: &str) -> Result<()> {
     let Some(t) = shared.db.get_task(key)? else {
         anyhow::bail!("unknown task {key}");
     };
-    if t.status == "running" || crate::util::lock_or_recover(&shared.inflight).contains_key(key) {
+    if t.status == "running" || crate::util::lock_or_recover(&shared.run.inflight).contains_key(key)
+    {
         anyhow::bail!("task {key} is running");
     }
     if t.status != "needs_attention" {
@@ -1262,6 +1263,6 @@ pub(super) fn approve_task(shared: &Shared, key: &str) -> Result<()> {
     )?;
     shared.db.set_status(key, "queued")?;
     crate::deps::release_dependents(&shared.db, key).or_log("deps.release_dependents");
-    shared.kick.notify_waiters();
+    shared.run.kick.notify_waiters();
     Ok(())
 }

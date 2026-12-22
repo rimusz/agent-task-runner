@@ -210,7 +210,10 @@ fn the_hubs_bot_sends_a_workers_card_once_and_the_worker_sends_nothing() {
     assert_eq!(held(&m), 0);
     // Stored first; the hub loop's pass (woken by the report) hands it on.
     assert_eq!(m.hub.db.meta_with_prefix(OUTBOX).unwrap().len(), 1);
-    assert!(m.hub.hub_link.take_pushed(), "the report woke the hub loop");
+    assert!(
+        m.hub.fleet.hub_link.take_pushed(),
+        "the report woke the hub loop"
+    );
     flush(&m);
     assert_eq!(hub_lines("MARK-HA1"), 1);
     assert!(m.hub.db.meta_with_prefix(OUTBOX).unwrap().is_empty());
