@@ -216,7 +216,7 @@ Claude Code, Grok Build, Cursor, Codex, Gemini CLI and OpenCode. OpenCode also o
 
 Antigravity CLI (`agy`): `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once to sign in (over SSH it prints a URL). `kind = "gemini"` is legacy (Code Assist or a paid API key): `brew install gemini-cli` or `npm install -g @google/gemini-cli`. Details: [docs/INSTALL.md](docs/INSTALL.md#signing-in-to-the-coding-clis).
 
-Each CLI gets atr's instructions in its own system-prompt slot. For Codex that is `-c model_instructions_file`, which replaces Codex's built-in base prompt with atr's (details in [docs/CONFIG.md](docs/CONFIG.md#cache); see also [Prompt caching](#prompt-caching-and-token-savings)). For Grok Build, `--rules` is the rules text: atr reads `<worktree>/.atr/system.md` and passes those bytes as the argument (Grok 1.0.89 has no rules-file flag).
+Each CLI gets atr's instructions in its own system-prompt slot. For Codex that is `-c model_instructions_file`, which replaces Codex's built-in base prompt with atr's (details in [docs/CONFIG.md](docs/CONFIG.md#cache); see also [Prompt caching](#prompt-caching-and-token-savings)). For Grok Build, `--rules` is the rules text: atr reads `<worktree>/.atr/system.md` and passes those bytes as the argument (Grok 1.0.89 has no rules-file flag). A Grok provider with `plugin = true` starts new sessions over `grok agent stdio`, which has no `--rules`, so there the prefix goes at the top of the prompt instead.
 
 ### Local models (OpenCode 2.x + Ollama)
 

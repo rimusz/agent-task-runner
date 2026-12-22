@@ -258,7 +258,10 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
      newlines stay literal. Text longer than one OS argument (Linux
      `MAX_ARG_STRLEN`, 32 pages) is refused before spawn. A
      `system_prompt_flag` other than `--rules` or `--append-system-prompt`
-     is still the path.
+     is still the path. Grok keeps the rules in the session, so resumed and
+     forked turns send none (#625). A `plugin = true` Grok starts new
+     sessions over `grok agent stdio`, which has no `--rules`; there the
+     prefix stays at the top of the prompt.
    - Codex: `-c model_instructions_file="…"` (replaces Codex's built-in base
      prompt; an operator `model_instructions_file` override wins)
    - OpenCode: first `--file` (OpenCode 2.x has no `--system`)
