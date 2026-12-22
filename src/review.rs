@@ -20,15 +20,16 @@ struct RawVerdict {
     comments: String,
 }
 
+/// Fixed instructions and schema first, then the task key and the diff, so
+/// the leading bytes are the same for every review (prompt cache, #629).
+pub const REVIEW_INSTRUCTIONS: &str = "/review\n\
+Review the worker's changes for the task named below.\n\
+Approve only if the change is complete and correct.\n\
+If you request changes, comments must tell the worker what to fix.\n\
+Return JSON matching this schema:\n";
+
 pub fn review_prompt(key: &str, diff: &str) -> String {
-    format!(
-        "/review\n\
-         Review the worker's changes for task `{key}`.\n\
-         Return JSON matching this schema:\n{REVIEW_SCHEMA}\n\
-         Approve only if the change is complete and correct.\n\
-         If you request changes, comments must tell the worker what to fix.\n\n\
-         Diff:\n```\n{diff}\n```"
-    )
+    format!("{REVIEW_INSTRUCTIONS}{REVIEW_SCHEMA}\n\nTask: `{key}`\n\nDiff:\n```\n{diff}\n```")
 }
 
 pub fn apply_review_args(p: &mut Provider, max_turns: u32) {
@@ -115,6 +116,19 @@ mod tests {
             Verdict::RequestChanges(c) => assert!(c.contains("fix tests")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn review_prompt_starts_with_the_same_bytes_for_every_task() {
+        let a = review_prompt("repo-1", "diff a");
+        let b = review_prompt("other-22", "diff b\nmore");
+        let fixed = format!("{REVIEW_INSTRUCTIONS}{REVIEW_SCHEMA}\n");
+        assert!(a.starts_with(&fixed) && b.starts_with(&fixed));
+        assert!(a.starts_with("/review\n"));
+        assert!(!fixed.contains("repo-1"));
+        let ka = a.find("repo-1").unwrap();
+        assert!(ka > a.find(REVIEW_SCHEMA).unwrap());
+        assert!(ka < a.find("diff a").unwrap());
     }
 
     #[test]

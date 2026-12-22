@@ -49,6 +49,8 @@ pub struct Provider {
     pub capabilities: Vec<String>,
     /// OpenCode only: keep the model's shell tool (default: denied).
     pub allow_shell: bool,
+    /// The CLI loads `AGENTS.md` itself; atr's stable prefix leaves it out (#627).
+    pub native_agents_md: bool,
 }
 
 impl Provider {

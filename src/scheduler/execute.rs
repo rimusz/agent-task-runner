@@ -982,10 +982,6 @@ fn start_run_session(
     let pending = &prep.pending;
     let entry = &resolved.entry;
     let repo = &resolved.repo;
-    if task.role == "plan" {
-        crate::plan::apply_plan_args(provider, cfg.planner.max_turns);
-    }
-
     let prompt_override = entry.as_ref().and_then(|e| {
         if e.system_prompt_file.as_os_str().is_empty() {
             None
@@ -993,7 +989,11 @@ fn start_run_session(
             Some(e.system_prompt_file.as_path())
         }
     });
-    let mut prefix = prompt::assemble_stable_with(cfg, provider, repo, prompt_override);
+    // The stable prefix is built from the provider as configured: plan args
+    // (grok `permission_mode = "plan"`) come after, so a plan run and a
+    // normal run share the same prefix hash (#629).
+    let mut prefix =
+        crate::plan::stable_prefix_for_role(cfg, provider, &task.role, repo, prompt_override);
     if assistant {
         // telegram agent: name and persona stay in the stable prefix (no-op when off).
         crate::telegram::extend_assistant_prefix(cfg, &mut prefix);
@@ -1622,7 +1622,6 @@ async fn launch_and_run_cli(
             None
         }
     };
-    let sys_path = files_dir.join("system.md");
     // Grok Build keeps the first turn's `--rules` in the session's stored
     // system message and replays it on `-r`, and a `--fork-session` copies it
     // (#625, checked with a live two-turn run on Grok Build 1.0.116: the
@@ -1630,10 +1629,18 @@ async fn launch_and_run_cli(
     // given again on `-r` is ignored). So a resumed or forked turn sends no
     // system prompt, like every other kind.
     let attach_system = !resume_delta && has_slot;
-    if attach_system {
-        std::fs::create_dir_all(sys_path.parent().unwrap())?;
-        std::fs::write(&sys_path, prefix)?;
-    }
+    // #628: OpenCode attaches from one path per provider and prefix
+    // content, never from the pool slot or the task's folder.
+    let sys_path = if attach_system {
+        Some(runner::write_attach_prefix(
+            &cfg.state_db,
+            provider,
+            &files_dir,
+            prefix,
+        )?)
+    } else {
+        None
+    };
     // Snapshot the main checkout so a run that escapes its worktree is
     // caught, whatever the agent's own sandboxing did. A no-shell provider's
     // result is then withheld; a provider with a shell only gets a warning.
@@ -1705,11 +1712,7 @@ async fn launch_and_run_cli(
         pid_slot.clone(),
         path_prepend.as_deref(),
         fork_from.as_deref(),
-        if attach_system {
-            Some(sys_path.as_path())
-        } else {
-            None
-        },
+        sys_path.as_deref(),
         dir_workspace,
         &files_dir,
         &liveness_paths,
