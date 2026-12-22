@@ -328,7 +328,9 @@ pub fn sample() -> HostSnapshot {
 pub const MEMORY_UNKNOWN: u64 = u64::MAX;
 
 fn read_sysinfo() -> Option<HostSnapshot> {
-    let load = sysinfo::System::load_average();
+    let load = sysinfo::System::load_average()
+        .map(|l| l.one)
+        .unwrap_or(0.0);
     // sysinfo's cpu list is empty without a cpu refresh, so this was always
     // available_parallelism() or 1.
     let cores = std::thread::available_parallelism()
@@ -362,13 +364,11 @@ fn read_sysinfo() -> Option<HostSnapshot> {
                 )
             }
             Err(_) => {
-                let mut sys = sysinfo::System::new();
-                sys.refresh_memory();
-                (
-                    Some(sys.available_memory() / (1024 * 1024)).filter(|&mb| mb > 0),
-                    MemoryPressure::Unknown,
-                    None,
-                )
+                let avail = sysinfo::System::new().ok().and_then(|mut sys| {
+                    sys.refresh_memory();
+                    Some(sys.available_memory() / (1024 * 1024)).filter(|&mb| mb > 0)
+                });
+                (avail, MemoryPressure::Unknown, None)
             }
         }
     };
@@ -379,7 +379,7 @@ fn read_sysinfo() -> Option<HostSnapshot> {
         MEMORY_UNKNOWN
     });
     Some(HostSnapshot {
-        load: load.one,
+        load,
         cores,
         available_memory_mb,
         memory_pressure,
