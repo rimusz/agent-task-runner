@@ -42,6 +42,7 @@ impl Hub {
     /// `w1`'s `/status` as the hub last read it.
     fn status(&self, tasks: Value) {
         self.shared
+            .fleet
             .hub_view
             .note("w1", Ok(&json!({ "tasks": tasks })), Timestamp::now());
     }
@@ -834,7 +835,7 @@ fn retry_flake_waits_while_the_workers_run_holds_the_task() {
     let flake = "curl: (6) Could not resolve host: github.com";
     worker_failed(&h.worker, "app-47");
     let run = h.worker.db.list_runs(Some("app-47")).unwrap()[0].id;
-    h.worker.inflight.lock().unwrap().insert(
+    h.worker.run.inflight.lock().unwrap().insert(
         "app-47".into(),
         crate::app::InFlight {
             provider: "claude".into(),
@@ -856,7 +857,7 @@ fn retry_flake_waits_while_the_workers_run_holds_the_task() {
     h.tick();
     assert!(sent().is_empty(), "still waiting");
     // The run lets go: the next pass retries it.
-    h.worker.inflight.lock().unwrap().remove("app-47");
+    h.worker.run.inflight.lock().unwrap().remove("app-47");
     h.tick();
     assert_eq!(worker_status(&h.worker, "app-47"), "queued");
     let got = sent();
@@ -894,7 +895,7 @@ fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
     let flake = "curl: (6) Could not resolve host: github.com";
     worker_failed(&h.worker, "app-48");
     let run = h.worker.db.list_runs(Some("app-48")).unwrap()[0].id;
-    h.worker.inflight.lock().unwrap().insert(
+    h.worker.run.inflight.lock().unwrap().insert(
         "app-48".into(),
         crate::app::InFlight {
             provider: "claude".into(),
@@ -928,7 +929,7 @@ fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
     assert!(got[0].1.contains("is running"), "{}", got[0].1);
     assert!(meta(&h.shared, &key).is_none());
     assert_eq!(worker_status(&h.worker, "app-48"), "failed");
-    h.worker.inflight.lock().unwrap().remove("app-48");
+    h.worker.run.inflight.lock().unwrap().remove("app-48");
 }
 
 #[test]

@@ -462,7 +462,7 @@ async fn hub_report_route_refuses_strangers_browsers_and_bad_bodies() {
     let (code, body) = post(hub_addr, None, report("m1")).await.unwrap();
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("\"poll\":true"), "{body}");
-    assert!(hub.shared.hub_link.take_pushed());
+    assert!(hub.shared.fleet.hub_link.take_pushed());
     assert_eq!(hub.shared.db.hub_heartbeats().unwrap().len(), 1);
 
     // A worker the hub does not list.
@@ -491,7 +491,7 @@ async fn hub_report_route_refuses_strangers_browsers_and_bad_bodies() {
 
     // None of the refused posts stored anything or asked for a poll.
     assert_eq!(hub.shared.db.hub_heartbeats().unwrap()[0].reports, 1);
-    assert!(!hub.shared.hub_link.take_pushed());
+    assert!(!hub.shared.fleet.hub_link.take_pushed());
     // GET is not a route.
     let code = tokio::task::spawn_blocking(move || {
         match ureq::get(&format!("http://{hub_addr}/hub/report")).call() {

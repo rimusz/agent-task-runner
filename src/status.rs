@@ -870,6 +870,7 @@ fn render_telegram_sections(
 
 /// Phone task sections. If `budget` would overflow, drop Done first, then
 /// truncate Waiting; Failing and Running stay.
+#[cfg(test)]
 pub fn format_telegram_task_sections(groups: &Value, budget: usize) -> String {
     format_telegram_task_sections_opts(groups, GroupFilter::all(), false, budget)
 }

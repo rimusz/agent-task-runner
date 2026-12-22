@@ -45,6 +45,7 @@ pub struct Rule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct Phase {
     pub name: String,
     pub flows: Vec<String>,
@@ -207,6 +208,7 @@ pub fn load_scope(repo: Option<&str>, scope_file: Option<&Path>) -> Scope {
     embedded
 }
 
+#[cfg(test)]
 pub fn phase_plan(suite: &[String], loop_flows: &[String], loop_count: u32) -> Vec<Phase> {
     let n = if loop_count == 0 {
         DEFAULT_LOOP_COUNT

@@ -311,7 +311,7 @@ async fn empty_answer_waits_for_a_cooling_next_provider_instead_of_failing() {
     assert_eq!(runs(&h).len(), 1, "grok is not asked again");
     let past = atr::rfc3339::auto(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(1));
     h.shared.db.set_cooldown("claude", &past).unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
     settle(&h, &["waiting"]).await;
     let all = runs(&h);
     assert_eq!(all.len(), 2);

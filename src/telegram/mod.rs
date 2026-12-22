@@ -12,16 +12,16 @@ pub mod features;
 mod format;
 mod hub_cmds;
 mod items_cmds;
-pub mod knowledge;
+pub(crate) mod knowledge;
 mod markdown;
 mod model_cmd;
 mod notify_batch;
 mod shared_cmds;
 mod skills_cmds;
-pub mod suggestions;
+pub(crate) mod suggestions;
 mod task_card;
-pub mod turn;
-pub mod watch;
+pub(crate) mod turn;
+pub(crate) mod watch;
 
 #[cfg(test)]
 mod tests;
@@ -1011,6 +1011,7 @@ pub(super) fn pulse_drafts(shared: &Shared) {
     };
     let allowed = allowed_chats(&cfg);
     let live: Vec<(String, i64)> = shared
+        .run
         .inflight
         .lock()
         .unwrap_or_else(|e| e.into_inner())

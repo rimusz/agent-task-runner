@@ -274,6 +274,7 @@ fn power_source() -> Option<&'static str> {
 
 /// `pmset -g batt` first line: `Now drawing from 'AC Power'` / `'Battery Power'`.
 /// A desktop without a battery reports AC with no battery line: `None`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_pmset(text: &str) -> Option<&'static str> {
     let has_battery = text.contains("InternalBattery");
     if !has_battery {

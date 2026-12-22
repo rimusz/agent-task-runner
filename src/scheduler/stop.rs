@@ -75,12 +75,13 @@ pub async fn stop_runs(shared: &Shared) -> usize {
 /// run tasks. Does nothing a second time.
 pub fn stop_runs_begin(shared: &Shared) -> Vec<StoppedRun> {
     if shared
+        .run
         .stopping
         .swap(true, std::sync::atomic::Ordering::SeqCst)
     {
         return Vec::new();
     }
-    let inflight: Vec<(String, InFlight)> = crate::util::lock_or_recover(&shared.inflight)
+    let inflight: Vec<(String, InFlight)> = crate::util::lock_or_recover(&shared.run.inflight)
         .iter()
         .map(|(k, i)| (k.clone(), i.clone()))
         .collect();
@@ -103,7 +104,7 @@ pub fn stop_runs_begin(shared: &Shared) -> Vec<StoppedRun> {
     // agent is found from its root, and a root that is already gone leaves
     // its children to init.
     crate::runnerlock::shutdown_serve(shared);
-    let mut tasks = crate::util::lock_or_recover(&shared.run_tasks);
+    let mut tasks = crate::util::lock_or_recover(&shared.run.run_tasks);
     for run in &mut runs {
         run.task = tasks.remove(&run.key);
     }

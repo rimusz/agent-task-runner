@@ -503,6 +503,7 @@ fn pct_compact(p: f64) -> String {
 /// Dashboard usage segments: `{text: "5h 0%", reset: "resets Oct 16", reset_full:
 /// "2026-10-16 20:20 Europe/Vilnius"}`. No zone name in `reset` (the page
 /// header shows the display zone once); the full stamp is for a hover title.
+#[cfg(test)]
 pub fn provider_usage_segments(
     view: &ProviderUsageView,
     tz: &crate::tz::DisplayTz,

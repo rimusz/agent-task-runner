@@ -73,7 +73,7 @@ pub fn output(shared: &Shared, key: &str, output: Option<&str>) -> Result<Repair
         bail!("unknown task {key}");
     };
     if r.queued {
-        shared.kick.notify_waiters();
+        shared.run.kick.notify_waiters();
     }
     let changed = if r.before == after {
         format!("{key}: output is already {after}")

@@ -282,13 +282,6 @@ fn resolve_deps(deps: &[String], titles: &[(String, String)], keys: &[String]) -
     out
 }
 
-pub fn deps_ready(db: &Db, task: &Task) -> Result<bool> {
-    Ok(matches!(
-        crate::deps::decide(db, task)?,
-        crate::deps::Decision::Ready
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

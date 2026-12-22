@@ -442,7 +442,7 @@ pub async fn poll_loop(shared: Arc<Shared>) {
 }
 
 pub async fn poll_once(shared: &Shared) -> Result<()> {
-    if shared.intake_paused.load(Ordering::Relaxed) {
+    if shared.intake.paused.load(Ordering::Relaxed) {
         tracing::debug!("intake paused; skip shadow poll");
         return Ok(());
     }

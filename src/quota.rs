@@ -20,10 +20,6 @@ pub struct WindowUsage {
 }
 
 impl WindowUsage {
-    pub fn to_json(&self) -> serde_json::Value {
-        self.to_json_tz(None)
-    }
-
     pub fn to_json_tz(&self, tz: Option<&crate::tz::DisplayTz>) -> serde_json::Value {
         let reset = self.reset.map(|t| match tz {
             Some(z) => z.format(t),

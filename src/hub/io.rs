@@ -400,11 +400,11 @@ pub fn fetch_worker(
     } else {
         let got = http_status(&w.status_url, timeout);
         // Which shared-config version this worker applied (drift on the dashboard).
-        shared.shared_cfg.observe(&w.name, got.as_ref().ok());
+        shared.fleet.shared_cfg.observe(&w.name, got.as_ref().ok());
         got
     };
     let noted = res.as_ref().map_err(|e| format!("{e:#}"));
-    shared.hub_view.record(
+    shared.fleet.hub_view.record(
         &w.name,
         noted.as_ref().map(|v| *v).map_err(String::as_str),
         jiff::Timestamp::now(),

@@ -1605,9 +1605,9 @@ impl Reporter {
         let interval = cfg.hub_report.heartbeat_interval;
         let retry = interval.min(RETRY_MAX);
         let upgrade_to = crate::follow_hub::asking(&shared.db);
-        let (prompt_state, login_health, prompt_alert_rev) = shared.prompt_alert.snapshot();
+        let (prompt_state, login_health, prompt_alert_rev) = shared.caches.prompt_alert.snapshot();
         // A chat reply was held since the last look: it goes now.
-        let reply_now = shared.hub_link.take_reply();
+        let reply_now = shared.fleet.hub_link.take_reply();
         let due = match (self.last_attempt, self.last_ok) {
             (None, _) => true,
             // A new ask for the upgrade slot (or giving it back), or a
@@ -1758,7 +1758,7 @@ impl Reporter {
                 settle_held(shared, &std::mem::take(&mut self.held_in_flight), reply);
                 // A full report left rows behind: the next one goes now (#540).
                 if self.alerts_in_flight.len() >= alerts::MAX_PER_REPORT {
-                    shared.hub_link.reply_held();
+                    shared.fleet.hub_link.reply_held();
                 }
                 alerts::settle_alerts(shared, &std::mem::take(&mut self.alerts_in_flight), reply);
                 // #555: an untrusted answer cannot turn off this worker's own
@@ -1873,7 +1873,7 @@ fn clean(s: &str) -> String {
 }
 
 fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
-    let mut running: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
+    let mut running: Vec<String> = crate::util::lock_or_recover(&shared.run.inflight)
         .keys()
         .cloned()
         .collect();
@@ -1907,7 +1907,7 @@ fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
         live,
         queued: count("queued"),
         held: count("held"),
-        intake_paused: shared.intake_paused.load(Ordering::Relaxed),
+        intake_paused: shared.intake.paused.load(Ordering::Relaxed),
         slots: Some(slots),
         watch: crate::telegram::watch::enabled(shared, cfg)
             && crate::telegram::watch::target(shared, cfg).is_some(),
@@ -2056,7 +2056,7 @@ pub async fn report_loop(shared: Arc<Shared>, hub_here: bool) {
         // answer must not wait for the next tick.
         tokio::select! {
             _ = tokio::time::sleep(TICK) => {}
-            _ = shared.hub_link.reply_wake() => {}
+            _ = shared.fleet.hub_link.reply_wake() => {}
         }
     }
 }
@@ -2686,10 +2686,10 @@ pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply 
         .count();
     if replies > 0 {
         tracing::info!(worker = %worker.name, replies, "hub: worker chat reply stored; sending it now");
-        shared.hub_link.push_chat();
+        shared.fleet.hub_link.push_chat();
     }
     if poll {
-        shared.hub_link.push();
+        shared.fleet.hub_link.push();
     } else {
         tracing::debug!(worker = %worker.name, "hub: heartbeat");
     }

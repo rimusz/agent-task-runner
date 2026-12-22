@@ -187,7 +187,12 @@ async fn queue_does_not_supersede_live_run() {
     }
     assert_eq!(h.submit("demo-30", "first"), SubmitOutcome::Accepted);
     h.wait_until("demo-30", 8000, |h| {
-        h.shared.inflight.lock().unwrap().contains_key("demo-30")
+        h.shared
+            .run
+            .inflight
+            .lock()
+            .unwrap()
+            .contains_key("demo-30")
             && h.shared
                 .db
                 .open_run_for_task("demo-30")
@@ -207,7 +212,12 @@ async fn queue_does_not_supersede_live_run() {
     assert_eq!(still[0].id, first_id);
     assert_eq!(still[0].pid, first_pid);
     assert!(
-        h.shared.inflight.lock().unwrap().contains_key("demo-30"),
+        h.shared
+            .run
+            .inflight
+            .lock()
+            .unwrap()
+            .contains_key("demo-30"),
         "follow-up must not drop the live slot"
     );
     std::fs::write(h.fake_dir.join("claude.release"), "go\n").unwrap();
@@ -889,6 +899,7 @@ async fn cancel_does_not_cool_down_provider() {
     h.wait_until("demo-70", 8000, |h| {
         let live = h
             .shared
+            .run
             .inflight
             .lock()
             .unwrap()
@@ -1309,6 +1320,7 @@ async fn shadow_respects_max_parallel() {
         .count();
     let inflight = h
         .shared
+        .run
         .inflight
         .lock()
         .unwrap()
@@ -1992,7 +2004,8 @@ cli = "/bin/true"
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     loop {
         if shared
-            .intake_paused
+            .intake
+            .paused
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             break;
@@ -2011,7 +2024,8 @@ cli = "/bin/true"
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(shared
-        .intake_paused
+        .intake
+        .paused
         .load(std::sync::atomic::Ordering::Relaxed));
     std::mem::forget(dir);
 }

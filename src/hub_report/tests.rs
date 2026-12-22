@@ -279,7 +279,7 @@ fn receive_refuses_a_non_hub_and_an_unknown_worker() {
     assert!(r.body["error"].as_str().unwrap().contains("unknown worker"));
     // Nothing stored, and the hub loop is not asked to poll.
     assert!(hub.db.hub_heartbeats().unwrap().is_empty());
-    assert!(!hub.hub_link.take_pushed());
+    assert!(!hub.fleet.hub_link.take_pushed());
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
     let r = receive(&hub, beat.clone());
     assert_eq!(r.code, 200, "{}", r.body);
     assert_eq!(r.body["poll"], false);
-    assert!(!hub.hub_link.take_pushed());
+    assert!(!hub.fleet.hub_link.take_pushed());
     let rows = hub.db.hub_heartbeats().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -336,8 +336,8 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
         (r.code, &r.body["events"], &r.body["poll"]),
         (200, &json!(1), &json!(true))
     );
-    assert!(hub.hub_link.take_pushed());
-    assert!(!hub.hub_link.take_pushed(), "one poll per push");
+    assert!(hub.fleet.hub_link.take_pushed());
+    assert!(!hub.fleet.hub_link.take_pushed(), "one poll per push");
     let rows = hub.db.hub_heartbeats().unwrap();
     assert_eq!(rows[0].last_event, "finish app-repo-7-ios");
     assert_eq!(rows[0].reports, 2);
@@ -352,7 +352,7 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
     let mut boot = beat;
     boot.boot = true;
     assert_eq!(receive(&hub, boot).body["poll"], true);
-    assert!(hub.hub_link.take_pushed());
+    assert!(hub.fleet.hub_link.take_pushed());
 
     // Only an unknown kind: nothing to poll for.
     let junk = Report {
@@ -365,7 +365,7 @@ fn receive_stores_the_heartbeat_and_asks_for_a_poll_only_on_a_task_report() {
         ..Report::default()
     };
     assert_eq!(receive(&hub, junk).body["poll"], false);
-    assert!(!hub.hub_link.take_pushed());
+    assert!(!hub.fleet.hub_link.take_pushed());
 }
 
 #[test]
@@ -536,13 +536,13 @@ fn a_held_chat_reply_makes_the_next_report_due_at_once() {
         rep.step(&s, &cfg, &tgt).is_none(),
         "quiet after a good report"
     );
-    s.hub_link.reply_held();
+    s.fleet.hub_link.reply_held();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), s.hub_link.reply_wake())
+        tokio::time::timeout(Duration::from_secs(5), s.fleet.hub_link.reply_wake())
             .await
             .expect("the report loop is woken at once");
     });
@@ -554,13 +554,13 @@ fn a_held_chat_reply_makes_the_next_report_due_at_once() {
     assert!(rep.step(&s, &cfg, &tgt).is_none(), "once per held reply");
     // The rows of one answer: no wake and nothing due until all are held.
     {
-        let _batch = s.hub_link.hold_batch("tg42:7");
-        s.hub_link.reply_held();
-        s.hub_link.reply_held();
+        let _batch = s.fleet.hub_link.hold_batch("tg42:7");
+        s.fleet.hub_link.reply_held();
+        s.fleet.hub_link.reply_held();
         assert!(rep.step(&s, &cfg, &tgt).is_none(), "not while holding");
     }
     rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), s.hub_link.reply_wake())
+        tokio::time::timeout(Duration::from_secs(5), s.fleet.hub_link.reply_wake())
             .await
             .expect("woken once the answer is held");
     });
@@ -658,7 +658,7 @@ fn local_delivery_stores_the_heartbeat_and_wakes_the_hub_loop() {
     let got = deliver(&s, &tgt, report).unwrap();
     assert_eq!(got["worker"], "mhost");
     // The boot report asks for one outcome pass.
-    assert!(s.hub_link.take_pushed());
+    assert!(s.fleet.hub_link.take_pushed());
     assert_eq!(s.db.hub_heartbeats().unwrap()[0].worker, "mhost");
 }
 

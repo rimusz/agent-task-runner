@@ -643,6 +643,7 @@ pub(super) fn lookup_task_message(shared: &Shared, chat: i64, message_id: i64) -
 
 fn task_is_running(shared: &Shared, key: &str) -> bool {
     if shared
+        .run
         .inflight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1539,7 +1540,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             thread_id: None,
         };
     }
-    if shared.intake_paused.load(Ordering::Relaxed) {
+    if shared.intake.paused.load(Ordering::Relaxed) {
         return Outgoing {
             chat_id: chat,
             text: "intake is paused".into(),

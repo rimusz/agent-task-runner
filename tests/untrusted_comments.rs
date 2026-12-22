@@ -75,7 +75,7 @@ async fn poll(h: &Harness) {
     atr::github::poll_once(&h.shared).await.unwrap();
     db.set_cooldown("claude", &at(-SignedDuration::from_mins(1)))
         .unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
 }
 
 fn prompts(h: &Harness) -> Vec<String> {

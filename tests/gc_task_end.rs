@@ -70,7 +70,7 @@ async fn settled(h: &Harness, key: &str, status: &str, runs: usize) {
             .db
             .list_runs(Some(key))
             .is_ok_and(|r| r.len() == runs && r.iter().all(|r| r.outcome.is_some()));
-        at_rest && all_ended && !h.shared.inflight.lock().unwrap().contains_key(key)
+        at_rest && all_ended && !h.shared.run.inflight.lock().unwrap().contains_key(key)
     })
     .await;
 }

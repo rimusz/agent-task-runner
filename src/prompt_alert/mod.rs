@@ -420,12 +420,12 @@ pub async fn worker_loop(shared: Arc<Shared>) {
         let res = tokio::task::spawn_blocking(move || {
             let now = Timestamp::now();
             let mono = Instant::now();
-            ctrl.tick_prompts(&settings, dsrc.as_ref(), &s.prompt_alert, now, mono);
+            ctrl.tick_prompts(&settings, dsrc.as_ref(), &s.caches.prompt_alert, now, mono);
             ctrl.tick_logins(
                 &settings,
                 &providers,
                 lsrc.as_ref(),
-                &s.prompt_alert,
+                &s.caches.prompt_alert,
                 now,
                 mono,
             );

@@ -190,7 +190,7 @@ async fn a_full_testing_slot_names_the_holder_everywhere_and_logs_the_wait_once(
     assert_ne!(why(&s, ANDROID), BEHIND_IOS);
     let detail = crate::app::task_detail_text(&s, ANDROID, false).unwrap();
     assert!(!detail.contains("wait\t"), "{detail}");
-    assert!(crate::util::lock_or_recover(&s.host_slot_wait).is_empty());
+    assert!(crate::util::lock_or_recover(&s.run.host_slot_wait).is_empty());
     assert_eq!(log.waits().len(), 1, "{:?}", log.waits());
 
     // Another lane takes the slot first: a new wait, so one more line.
@@ -222,7 +222,7 @@ async fn a_claimed_holder_without_a_run_yet_is_named_by_another_process() {
     queued(&s, ANDROID);
 
     // No in-flight map here, as in the `atr status` process.
-    assert!(crate::util::lock_or_recover(&s.inflight).is_empty());
+    assert!(crate::util::lock_or_recover(&s.run.inflight).is_empty());
     assert_eq!(why(&s, ANDROID), BEHIND_IOS);
     let detail = crate::app::task_detail_text(&s, ANDROID, false).unwrap();
     assert!(

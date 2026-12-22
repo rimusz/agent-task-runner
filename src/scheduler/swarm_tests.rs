@@ -168,7 +168,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
     let t1_turn = tokio::spawn(run_claimed(shared.clone(), t1.into(), provider.clone()));
     wait_for(&out.join("t1-read"), 20).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while shared.swarm.read_files_for(t1).len() < 2 {
+    while shared.caches.swarm.read_files_for(t1).len() < 2 {
         assert!(
             std::time::Instant::now() < deadline,
             "T1 reads not recorded"
@@ -176,7 +176,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
-        shared.swarm.read_files_for(t1),
+        shared.caches.swarm.read_files_for(t1),
         vec!["notes.md".to_string(), "src/lib.rs".to_string()]
     );
     let t1_run = shared.db.open_run_for_task(t1).unwrap().expect("T1 live");
@@ -307,7 +307,7 @@ async fn default_off_runs_record_nothing_and_queue_nothing() {
     run_claimed(shared.clone(), t2.into(), provider.clone())
         .await
         .unwrap();
-    assert!(shared.swarm.read_files_for(t1).is_empty());
+    assert!(shared.caches.swarm.read_files_for(t1).is_empty());
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 0);
     std::fs::write(out.join("t1-release"), "").unwrap();
     t1_turn.await.unwrap().unwrap();
@@ -499,7 +499,7 @@ async fn provider_without_read_paths_reports_unsupported_and_queues_nothing() {
             .any(|e| e.kind == crate::swarm::UNSUPPORTED_EVENT && e.raw.contains("unsupported")),
         "{events:?}"
     );
-    assert!(shared.swarm.read_files_for(t1).is_empty());
+    assert!(shared.caches.swarm.read_files_for(t1).is_empty());
     run_claimed(shared.clone(), t2.into(), provider)
         .await
         .unwrap();

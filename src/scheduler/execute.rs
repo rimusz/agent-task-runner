@@ -254,7 +254,7 @@ async fn prepare_task_and_provider(
                     &cooldown_rfc3339(provider.cooldown_after_limit),
                 )?;
                 shared.db.set_status(&key, "queued")?;
-                shared.kick.notify_waiters();
+                shared.run.kick.notify_waiters();
                 return Ok(None);
             }
         }
@@ -288,7 +288,7 @@ async fn prepare_task_and_provider(
     let already_on = shared.db.task_session(&key, &provider.name)?.is_some();
     if !already_on && crate::quota::over_quota(&shared.db, &provider, &Clock::system())? {
         shared.db.set_status(&key, "queued")?;
-        shared.kick.notify_waiters();
+        shared.run.kick.notify_waiters();
         return Ok(None);
     }
     if assistant {
@@ -670,7 +670,7 @@ fn acquire_task_worktree(
                 let existing_wt = task.worktree.as_deref().filter(|w| {
                     !w.is_empty() && !worktree::is_none_workspace(std::path::Path::new(w))
                 });
-                let inflight_keys: Vec<String> = crate::util::lock_or_recover(&shared.inflight)
+                let inflight_keys: Vec<String> = crate::util::lock_or_recover(&shared.run.inflight)
                     .keys()
                     .cloned()
                     .collect();
@@ -693,7 +693,7 @@ fn acquire_task_worktree(
                         provider = %provider.name,
                         "worktree slots full; waiting"
                     );
-                    crate::util::lock_or_recover(&shared.slot_wait).insert(
+                    crate::util::lock_or_recover(&shared.run.slot_wait).insert(
                         key.clone(),
                         crate::app::SlotWait {
                             next_check: std::time::Instant::now() + super::dispatch::SLOT_RECHECK,
@@ -1568,7 +1568,7 @@ async fn launch_and_run_cli(
     // call `run_claimed` directly) owns the entry it makes here.
     let mut own_entry = None;
     let pid_slot = {
-        let mut map = crate::util::lock_or_recover(&shared.inflight);
+        let mut map = crate::util::lock_or_recover(&shared.run.inflight);
         if let Some(slot) = map.get_mut(&key) {
             slot.run_id = run_id;
             slot.provider = provider.name.clone();
@@ -1678,6 +1678,7 @@ async fn launch_and_run_cli(
     };
     if crate::swarm::eligible_for_swarm(cfg, task, ws_kind) {
         shared
+            .caches
             .swarm
             .register_run(&shared.db, &key, repo, wt, run_id, provider);
     }
@@ -1720,7 +1721,7 @@ async fn launch_and_run_cli(
         proof_stop_grace,
         proof_poll_interval,
         if crate::swarm::eligible_for_swarm(cfg, task, ws_kind) {
-            Some(shared.swarm.clone())
+            Some(shared.caches.swarm.clone())
         } else {
             None
         },
@@ -1840,7 +1841,7 @@ async fn handle_early_run_end(
         };
         shared.db.set_status(&key, next)?;
         tracing::info!(task = %key, resumable, next, "run interrupted; no provider cooldown");
-        shared.kick.notify_waiters();
+        shared.run.kick.notify_waiters();
         return Ok(None);
     }
 
@@ -1860,7 +1861,7 @@ async fn handle_early_run_end(
         tracing::info!(task = %key, "run was force-cancelled; no provider cooldown");
         if assistant {
             shared.release_inflight(&key, pid_slot);
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
             let sh = Arc::clone(shared);
             let k = key.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1925,7 +1926,7 @@ async fn handle_early_run_end(
                 if !requeued {
                     shared.release_inflight(&key, pid_slot);
                 }
-                shared.kick.notify_waiters();
+                shared.run.kick.notify_waiters();
                 let sh = Arc::clone(shared);
                 let k = key.clone();
                 let pname = provider.name.clone();
@@ -1938,7 +1939,7 @@ async fn handle_early_run_end(
                 })
                 .await;
             }
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
             return Ok(None);
         }
     };
@@ -2552,7 +2553,7 @@ async fn dispatch_outcome(
                 ),
                 task,
             );
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
         }
         "limit" | "auth" => {
             settle_limit_or_auth_outcome(shared, &key, cfg, provider, task, wt, run_id, result)
@@ -2827,7 +2828,7 @@ async fn settle_success_outcome(
                 &format!("verify retry {key} provider={}", provider.name),
                 task,
             );
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
         } else if retry {
             let model_text = crate::output::last_text(shared, &key);
             shared.db.set_status(&key, "needs_attention")?;
@@ -2868,7 +2869,7 @@ async fn settle_success_outcome(
                 task,
             );
             if more {
-                shared.kick.notify_waiters();
+                shared.run.kick.notify_waiters();
             }
         }
     } else if task.role == "plan" {
@@ -2879,7 +2880,7 @@ async fn settle_success_outcome(
         match maybe_review(shared, cfg, &key, task, wt, assistant).await? {
             ReviewAfter::Requeue => {
                 shared.db.set_status(&key, "queued")?;
-                shared.kick.notify_waiters();
+                shared.run.kick.notify_waiters();
             }
             ReviewAfter::Attention => {
                 let model_text = crate::output::last_text(shared, &key);
@@ -2977,7 +2978,7 @@ async fn settle_limit_or_auth_outcome(
                 ),
                 task,
             );
-            shared.kick.notify_waiters();
+            shared.run.kick.notify_waiters();
         } else {
             shared.db.set_cooldown(&provider.name, &until)?;
             shared.db.unconsume_run(run_id)?;
@@ -3084,7 +3085,7 @@ async fn finalize_after_outcome(
         if !requeued {
             shared.release_inflight(&key, pid_slot);
         }
-        shared.kick.notify_waiters();
+        shared.run.kick.notify_waiters();
         let sh = Arc::clone(shared);
         let k = key.clone();
         let out = final_outcome.clone();
@@ -3118,7 +3119,7 @@ async fn finalize_after_outcome(
     if task.role == crate::compare::ARM_ROLE {
         crate::util::blocking_here(|| crate::compare::after_arm(shared, &key));
     }
-    shared.kick.notify_waiters();
+    shared.run.kick.notify_waiters();
     Ok(())
 }
 

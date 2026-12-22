@@ -377,8 +377,8 @@ pub(super) fn reconcile_task_workspace(shared: &Shared, key: &str, ws: &Workspac
     if workspace_matches_task(&t, ws) {
         return Ok(());
     }
-    let running =
-        t.status == "running" || crate::util::lock_or_recover(&shared.inflight).contains_key(key);
+    let running = t.status == "running"
+        || crate::util::lock_or_recover(&shared.run.inflight).contains_key(key);
     if running {
         return Ok(());
     }
@@ -500,7 +500,7 @@ pub(super) fn remember_recent_repo(shared: &Shared, path: &str) {
 /// Queued TUI turn whose preferred provider is at `max_parallel` (serve and
 /// TUI share the limit). Shown in chrome; the turn waits.
 pub fn provider_at_limit(shared: &Shared, key: &str) -> bool {
-    let inflight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight).contains_key(key);
     let status = shared
         .db
         .get_task(key)
@@ -516,7 +516,7 @@ pub fn provider_at_limit(shared: &Shared, key: &str) -> bool {
 
 pub(super) fn provider_block_reason(shared: &Shared, key: &str) -> Option<&'static str> {
     let cfg = crate::util::read_or_recover(&shared.config).clone();
-    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     shared.db.get_task(key).ok().flatten()?;
     let name = session_provider_now(shared, key)?;
     let p = cfg.provider(&name)?;
@@ -534,7 +534,8 @@ pub(super) fn provider_block_reason(shared: &Shared, key: &str) -> Option<&'stat
 
 pub(super) fn reset_session(shared: &Shared, key: &str) -> Result<()> {
     if let Some(t) = shared.db.get_task(key)? {
-        if t.status == "running" || crate::util::lock_or_recover(&shared.inflight).contains_key(key)
+        if t.status == "running"
+            || crate::util::lock_or_recover(&shared.run.inflight).contains_key(key)
         {
             bail!("session {key} is running");
         }
@@ -668,14 +669,14 @@ pub(super) async fn wait_turn(shared: &Arc<Shared>, key: &str) -> Result<()> {
             bail!("timed out waiting for session {key}");
         }
         tokio::select! {
-            _ = shared.kick.notified() => {}
+            _ = shared.run.kick.notified() => {}
             _ = tokio::time::sleep(Duration::from_millis(40)) => {}
         }
     }
 }
 
 pub(crate) fn turn_is_idle(shared: &Shared, key: &str) -> Result<bool> {
-    let inflight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight).contains_key(key);
     let task = shared.db.get_task(key)?;
     let status = task.as_ref().map(|t| t.status.as_str()).unwrap_or("");
     let pending = shared.db.pending_messages(key).ok().unwrap_or_default();
@@ -688,7 +689,7 @@ pub(crate) fn turn_is_idle(shared: &Shared, key: &str) -> Result<bool> {
 }
 
 pub fn check_provider_available(shared: &Shared, key: &str) -> Result<()> {
-    let inflight = crate::util::lock_or_recover(&shared.inflight).contains_key(key);
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight).contains_key(key);
     let task = shared.db.get_task(key)?;
     let status = task.as_ref().map(|t| t.status.as_str()).unwrap_or("");
     if inflight || status != "queued" {

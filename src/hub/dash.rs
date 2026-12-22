@@ -167,11 +167,11 @@ pub(crate) fn refresh_waiting(
     max_age: Duration,
     wait: Duration,
 ) {
-    let Ok(_one) = shared.hub_view.refreshing.try_lock() else {
+    let Ok(_one) = shared.fleet.hub_view.refreshing.try_lock() else {
         return;
     };
     let now = Timestamp::now();
-    let seen = shared.hub_view.snapshot();
+    let seen = shared.fleet.hub_view.snapshot();
     let due: Vec<WorkerEntry> = cfg
         .workers
         .iter()
@@ -181,18 +181,18 @@ pub(crate) fn refresh_waiting(
                 .and_then(|s| s.tried_at)
                 .is_none_or(|t| (now - t).as_secs() >= max_age.as_secs() as i64)
         })
-        .filter(|w| shared.hub_view.begin(&w.name, now))
+        .filter(|w| shared.fleet.hub_view.begin(&w.name, now))
         .cloned()
         .collect();
     // Usage history: its own 5 min cache per worker, so this is mostly a no-op.
-    super::history::refresh(&shared.db, &shared.hub_view.history, cfg);
+    super::history::refresh(&shared.db, &shared.fleet.hub_view.history, cfg);
     let (tx, rx) = std::sync::mpsc::channel();
     let n = due.len();
     for w in due {
         let (shared, tx) = (shared.clone(), tx.clone());
         std::thread::spawn(move || {
             read_then_signal(
-                &shared.hub_view,
+                &shared.fleet.hub_view,
                 &w.name,
                 now,
                 || {
@@ -302,7 +302,7 @@ pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Respon
             ),
         };
         if matches!(range, super::history::Range::Hours(_)) {
-            super::history::refresh_hourly(&shared.db, &shared.hub_view.history, &cfg);
+            super::history::refresh_hourly(&shared.db, &shared.fleet.hub_view.history, &cfg);
         }
         let mut v = snapshot(&shared, &cfg, &range);
         if let Some(e) = range_error {
@@ -335,7 +335,7 @@ pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Respon
 /// with usage history over `range`.
 pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) -> Value {
     let now = Timestamp::now();
-    let mut snaps = shared.hub_view.snapshot();
+    let mut snaps = shared.fleet.hub_view.snapshot();
     settle(&mut snaps, now, down_after(cfg));
     let lanes = shared.db.hub_all_lanes().unwrap_or_default();
     let events = shared.db.hub_recent_events(50).unwrap_or_default();
@@ -389,12 +389,13 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
         gh_ended: &gh_ended,
         hub_version: crate::VERSION,
         intake_paused: shared
-            .intake_paused
+            .intake
+            .paused
             .load(std::sync::atomic::Ordering::Relaxed),
     });
     v["version"] = json!(crate::VERSION);
     v["history"] =
-        super::history::build_range(&shared.db, cfg, &shared.hub_view.history, now, range);
+        super::history::build_range(&shared.db, cfg, &shared.fleet.hub_view.history, now, range);
     let secrets = crate::dashboard::collect_secrets_with_path(cfg, Some(&shared.config_path));
     let mut logs = crate::dashboard::tail_logs(cfg, &secrets);
     if logs.len() > LOG_LINES {
@@ -1804,7 +1805,7 @@ fn worker_version(st: Option<&Value>, hb: Option<&HubHeartbeat>) -> String {
 /// against this hub's, by [`crate::versions::summary`], from the same reads
 /// the dashboard uses (last `/status`, else last heartbeat).
 pub fn host_versions(shared: &Shared, cfg: &Config) -> Value {
-    let snaps = shared.hub_view.snapshot();
+    let snaps = shared.fleet.hub_view.snapshot();
     let heartbeats = shared.db.hub_heartbeats().unwrap_or_default();
     let hosts: Vec<(String, String)> = cfg
         .workers

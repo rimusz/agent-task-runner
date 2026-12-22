@@ -106,7 +106,7 @@ async fn settled(h: &Harness, key: &str, status: &str) -> atr::db::Task {
             .db
             .list_runs(Some(key))
             .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()));
-        at_rest && runs_ended && !h.shared.inflight.lock().unwrap().contains_key(key)
+        at_rest && runs_ended && !h.shared.run.inflight.lock().unwrap().contains_key(key)
     })
     .await;
     h.shared.db.get_task(key).unwrap().unwrap()
@@ -719,7 +719,13 @@ async fn follow_up_after_another_task(pool: bool) {
                 .ok()
                 .flatten()
                 .is_some_and(|t| t.status != "running" && t.status != "queued")
-            && !h.shared.inflight.lock().unwrap().contains_key("repo-420")
+            && !h
+                .shared
+                .run
+                .inflight
+                .lock()
+                .unwrap()
+                .contains_key("repo-420")
     })
     .await;
     let t = h.shared.db.get_task("repo-420").unwrap().unwrap();
@@ -810,7 +816,13 @@ async fn a_second_task_while_the_first_runs_on_the_branch_fails_and_leaves_it_at
             .db
             .list_runs(Some("repo-430"))
             .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()))
-            && !h.shared.inflight.lock().unwrap().contains_key("repo-430")
+            && !h
+                .shared
+                .run
+                .inflight
+                .lock()
+                .unwrap()
+                .contains_key("repo-430")
     })
     .await;
 }
@@ -884,7 +896,7 @@ async fn two_tasks_claim_the_branch_at_once(pool: bool) {
             .db
             .list_runs(Some(winner))
             .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()))
-            && !h.shared.inflight.lock().unwrap().contains_key(winner)
+            && !h.shared.run.inflight.lock().unwrap().contains_key(winner)
     })
     .await;
     assert_eq!(atr::worktree::current_branch(&won).as_deref(), Some(BRANCH));
@@ -963,7 +975,13 @@ async fn follow_ups_on_a_tree_at_the_tip_count_only_their_own_commits() {
                     .ok()
                     .flatten()
                     .is_some_and(|t| t.status != "running" && t.status != "queued")
-                && !h.shared.inflight.lock().unwrap().contains_key("repo-450")
+                && !h
+                    .shared
+                    .run
+                    .inflight
+                    .lock()
+                    .unwrap()
+                    .contains_key("repo-450")
         }
     };
     let last_outcome = |h: &Harness| {
@@ -1064,7 +1082,13 @@ async fn a_cancelled_tasks_unpushed_commit_stays_on_the_branch() {
                 .db
                 .list_runs(Some("repo-460"))
                 .is_ok_and(|r| r.iter().all(|r| r.outcome.is_some()))
-            && !h.shared.inflight.lock().unwrap().contains_key("repo-460")
+            && !h
+                .shared
+                .run
+                .inflight
+                .lock()
+                .unwrap()
+                .contains_key("repo-460")
     })
     .await;
     std::fs::write(h.fake_dir.join("claude.behavior"), "edit_success").unwrap();

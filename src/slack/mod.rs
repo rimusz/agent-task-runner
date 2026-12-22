@@ -3,12 +3,12 @@
 //! Uses the same agent, commands, host-local memory, and Confirm gates as
 //! Telegram (`src/telegram/`, `src/tgagent/`). Default off (`[slack] enabled = false`).
 
-pub mod alert;
+pub(crate) mod alert;
 pub mod check;
-pub mod client;
-pub mod format;
-pub mod health;
-pub mod ws;
+pub(crate) mod client;
+pub(crate) mod format;
+pub(crate) mod health;
+pub(crate) mod ws;
 
 #[cfg(test)]
 mod tests;

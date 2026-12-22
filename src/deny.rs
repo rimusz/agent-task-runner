@@ -157,12 +157,6 @@ pub fn wrapper_dir(state_db: &Path) -> PathBuf {
         .join("deny-bin")
 }
 
-pub fn ensure_wrapper_dir(state_db: &Path, protected: &[String]) -> Result<PathBuf> {
-    let dir = wrapper_dir(state_db);
-    write_wrappers(&dir, protected)?;
-    Ok(dir)
-}
-
 /// Write `git` / `rm` / `launchctl` / `sudo` shims that refuse the default
 /// patterns, then exec the real binary found later on PATH. `protected` are
 /// the extra branch names `git branch -D` refuses (already checked by

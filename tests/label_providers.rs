@@ -114,7 +114,7 @@ async fn cooling_listed_provider_does_not_use_an_unlisted_one() {
     assert!(runs(&h, "t1").is_empty(), "claude is not on the class list");
     let past = atr::rfc3339::auto(Timestamp::now() - SignedDuration::from_mins(1));
     h.shared.db.set_cooldown("grok", &past).unwrap();
-    h.shared.kick.notify_waiters();
+    h.shared.run.kick.notify_waiters();
     h.wait_status("t1", &["waiting"], 12000).await;
     assert_eq!(runs(&h, "t1"), vec!["grok"]);
 }

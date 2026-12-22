@@ -365,7 +365,7 @@ fn parse_ts(s: &str) -> Option<Timestamp> {
 /// Everything [`decide`] needs for one task, read from the DB.
 pub fn candidate(shared: &Shared, task: &Task, provider: &Provider) -> Result<Candidate> {
     let db = &shared.db;
-    let busy = crate::util::lock_or_recover(&shared.inflight).contains_key(&task.key)
+    let busy = crate::util::lock_or_recover(&shared.run.inflight).contains_key(&task.key)
         || db.open_run_for_task(&task.key)?.is_some()
         || !db.pending_messages(&task.key)?.is_empty();
     let session = db.task_session(&task.key, &provider.name)?;

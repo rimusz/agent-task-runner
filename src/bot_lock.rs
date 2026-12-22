@@ -53,7 +53,6 @@ pub fn lock_path(config_path: &Path, kind: Kind, api_base: &str, token: &str) ->
 #[derive(Debug)]
 pub struct Claim {
     file: File,
-    path: PathBuf,
 }
 
 /// Unlock on drop instead of relying on the close. The lock belongs to the
@@ -63,12 +62,6 @@ pub struct Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         let _ = self.file.unlock();
-    }
-}
-
-impl Claim {
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }
 
@@ -100,7 +93,7 @@ pub fn claim(
         Err(e) => return Err(Refused::Io(path, e)),
     };
     match file.try_lock() {
-        Ok(()) => Ok(Claim { file, path }),
+        Ok(()) => Ok(Claim { file }),
         Err(TryLockError::WouldBlock) => Err(Refused::Busy(path)),
         Err(TryLockError::Error(e)) => Err(Refused::Io(path, e)),
     }
@@ -175,6 +168,7 @@ impl Holder {
         self.last_said = None;
     }
 
+    #[cfg(test)]
     pub fn holds(&self) -> bool {
         self.held.is_some()
     }

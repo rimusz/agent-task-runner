@@ -72,7 +72,7 @@ pub(super) async fn handle_failover(
         .or_log("db.release_pool_slots");
     shared.db.set_status(key, "queued")?;
 
-    let inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     let Some(task) = shared.db.get_task(key)? else {
         return Ok(());
     };
@@ -204,7 +204,7 @@ pub(super) fn failover_has_next(
     }
     let mut probe = task.clone();
     probe.tried = Some(tried.join(","));
-    let mut inflight = crate::util::lock_or_recover(&shared.inflight).clone();
+    let mut inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     // This run is still in-flight; a real failover happens after it drops.
     inflight.remove(&task.key);
     Ok(pick_provider(cfg, &shared.db, &inflight, &probe, &Clock::system())?.is_some())
