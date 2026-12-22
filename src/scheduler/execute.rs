@@ -1629,18 +1629,17 @@ async fn launch_and_run_cli(
     // given again on `-r` is ignored). So a resumed or forked turn sends no
     // system prompt, like every other kind.
     let attach_system = !resume_delta && has_slot;
-    let sys_path = if attach_system && provider.kind == "opencode" {
-        // #628: OpenCode puts the attach path into the message text, so
-        // the prefix comes from one path per provider and prefix content,
-        // never from the pool slot or the task's folder.
-        runner::write_shared_prefix(&cfg.state_db, &provider.name, prefix)?
+    // #628: OpenCode attaches from one path per provider and prefix
+    // content, never from the pool slot or the task's folder.
+    let sys_path = if attach_system {
+        Some(runner::write_attach_prefix(
+            &cfg.state_db,
+            provider,
+            &files_dir,
+            prefix,
+        )?)
     } else {
-        let p = files_dir.join("system.md");
-        if attach_system {
-            std::fs::create_dir_all(p.parent().unwrap())?;
-            std::fs::write(&p, prefix)?;
-        }
-        p
+        None
     };
     // Snapshot the main checkout so a run that escapes its worktree is
     // caught, whatever the agent's own sandboxing did. A no-shell provider's
@@ -1713,11 +1712,7 @@ async fn launch_and_run_cli(
         pid_slot.clone(),
         path_prepend.as_deref(),
         fork_from.as_deref(),
-        if attach_system {
-            Some(sys_path.as_path())
-        } else {
-            None
-        },
+        sys_path.as_deref(),
         dir_workspace,
         &files_dir,
         &liveness_paths,

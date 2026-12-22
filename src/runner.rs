@@ -530,28 +530,39 @@ pub fn shared_prefix_path(state_db: &Path, provider: &str, prefix: &str) -> std:
 /// Files in a provider's prefix folder untouched this long are removed.
 const SHARED_PREFIX_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
-/// Write `prefix` to [`shared_prefix_path`] (temp file + rename, so a
-/// concurrent run never reads a half-written file) and drop old prefix files
-/// of the same provider. Returns the path to attach.
+/// Write `prefix` to [`shared_prefix_path`] and drop old prefix files of the
+/// same provider. Returns the path to attach.
+///
+/// Concurrent runs in one `atr serve` (several OpenCode tasks at once) are
+/// serialized by one process-wide lock around the write and the sweep, and
+/// each write uses its own temp file (pid + counter) that is renamed into
+/// place, so a run never reads a torn file and a sweep never unlinks a file
+/// another run has just refreshed.
 pub fn write_shared_prefix(
     state_db: &Path,
     provider: &str,
     prefix: &str,
 ) -> std::io::Result<std::path::PathBuf> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = shared_prefix_path(state_db, provider, prefix);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    std::fs::write(&tmp, prefix)?;
-    std::fs::rename(&tmp, &path)?;
+    if let Err(e) = std::fs::write(&tmp, prefix).and_then(|_| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let p = e.path();
-            if p == path || p.extension().is_none_or(|x| x != "md") {
+            if p == path || p.extension().is_none_or(|x| x != "md" && x != "tmp") {
                 continue;
             }
             let old = e
@@ -566,6 +577,24 @@ pub fn write_shared_prefix(
         }
     }
     Ok(path)
+}
+
+/// The stable-prefix file a run attaches (CLI system-prompt slot). OpenCode
+/// gets [`write_shared_prefix`] (#628); every other kind gets
+/// `<files_dir>/system.md`. Writes the file and returns its path.
+pub fn write_attach_prefix(
+    state_db: &Path,
+    provider: &Provider,
+    files_dir: &Path,
+    prefix: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    if provider.kind == "opencode" {
+        return write_shared_prefix(state_db, &provider.name, prefix);
+    }
+    let p = files_dir.join("system.md");
+    std::fs::create_dir_all(files_dir)?;
+    std::fs::write(&p, prefix)?;
+    Ok(p)
 }
 
 /// The agent child process: argv, cwd, piped stdio, and the spec's env.
@@ -1947,7 +1976,10 @@ mod tests {
         );
         let paths: Vec<_> = dirs
             .iter()
-            .map(|_| write_shared_prefix(&db, "opencode", prefix).unwrap())
+            .map(|d| {
+                write_attach_prefix(&db, &crate::providers::tests::stub("opencode"), d, prefix)
+                    .unwrap()
+            })
             .collect();
         assert!(paths.windows(2).all(|w| w[0] == w[1]), "{paths:?}");
         let path = &paths[0];
@@ -1981,6 +2013,43 @@ mod tests {
             shared_prefix_path(&db, "a/b", prefix).parent().unwrap(),
             state.path().join("prefix").join("a_b")
         );
+    }
+
+    #[test]
+    fn other_kinds_attach_the_prefix_from_their_files_dir() {
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("state.db");
+        let files = state.path().join("wt").join(".atr");
+        let p = write_attach_prefix(&db, &crate::providers::tests::stub("claude"), &files, "P\n")
+            .unwrap();
+        assert_eq!(p, files.join("system.md"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "P\n");
+        assert!(!state.path().join("prefix").exists());
+    }
+
+    #[test]
+    fn concurrent_shared_prefix_writes_publish_whole_files() {
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("state.db");
+        let a = "A".repeat(256 * 1024);
+        let b = "B".repeat(128 * 1024);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let (db, text) = (&db, if i % 2 == 0 { &a } else { &b });
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        let p = write_shared_prefix(db, "opencode", text).unwrap();
+                        assert_eq!(&std::fs::read_to_string(&p).unwrap(), text);
+                    }
+                });
+            }
+        });
+        let dir = state.path().join("prefix").join("opencode");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "no temp files left: {names:?}");
     }
 
     #[test]
