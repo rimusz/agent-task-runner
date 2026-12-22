@@ -770,6 +770,11 @@ Text longer than one OS argument (on Linux, 32 pages minus one byte) is
 refused before spawn. Passing the path made Grok treat the path string as
 the rules, so the system prompt never arrived. A `system_prompt_flag` other
 than `--rules` or `--append-system-prompt` is still passed the path.
+Grok keeps the rules in the session, so a resumed (`-r`) or forked turn gets
+them back without a new `--rules`; Grok Build 1.0.116 ignores `--rules` given
+again on `-r` (#625). With `plugin = true` a new session runs over
+`grok agent stdio`, which has no `--rules`, so the prefix goes at the top of
+the prompt instead, and `atr doctor --cache` says `prompt` for that provider.
 
 **Antigravity CLI (`agy`).** For `kind = "agy"` atr runs
 `agy --output-format stream-json --input-format stream-json --dangerously-skip-permissions`

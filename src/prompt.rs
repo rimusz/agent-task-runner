@@ -492,6 +492,15 @@ name = "agy"
 kind = "agy"
 cli = "/bin/true"
 system_prompt_flag = "--append-system-prompt-file"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+[[provider]]
+name = "grok-plugin"
+kind = "grok"
+cli = "/bin/true"
+plugin = true
 "#,
             db = dir.path().join("s.db").display(),
             root = dir.path().display(),
@@ -554,6 +563,14 @@ system_prompt_flag = "--append-system-prompt-file"
         assert!(text.contains("agy\tok"), "{text}");
         assert!(
             text.contains("prefix=prompt (agy has no system-prompt slot)"),
+            "{text}"
+        );
+        // #625: grok passes the prefix as `--rules`, except in plugin mode,
+        // where a new session runs over `grok agent stdio` with no `--rules`.
+        assert!(text.contains("grok\tok"), "{text}");
+        assert!(text.contains("prefix=--rules\n"), "{text}");
+        assert!(
+            text.contains("prefix=prompt (plugin grok: `grok agent stdio` has no --rules)"),
             "{text}"
         );
     }
