@@ -1905,8 +1905,13 @@ pub async fn doctor(config: &Config) -> (bool, Vec<VersionCheck>) {
 }
 
 /// Where a provider's stable prefix goes: the CLI's system-prompt slot, or
-/// the top of the prompt text (agy has no slot, #524).
+/// the top of the prompt text (agy has no slot, #524). A plugin-mode Grok
+/// starts its sessions over `grok agent stdio`, which has no `--rules`, so
+/// its prefix goes in the prompt (#625); resumed turns keep it from there.
 pub fn prefix_place(p: &crate::config::Provider) -> String {
+    if p.kind == "grok" && p.plugin && crate::providers::has_system_prompt_slot(p) {
+        return "prompt (plugin grok: `grok agent stdio` has no --rules)".into();
+    }
     if !crate::providers::has_system_prompt_slot(p) {
         return if p.kind == "agy" {
             "prompt (agy has no system-prompt slot)".into()

@@ -652,6 +652,19 @@ fn wire_claude_hooks(
     spec.env.extend(crate::mcp::hook_env(&cfg.mcp));
 }
 
+/// A fresh Grok session with `plugin = true` runs through `grok agent stdio`
+/// (`crate::grok_stdio`), not the headless CLI. `grok agent` has no
+/// `--rules`, so such a turn has no system-prompt slot: the caller sends the
+/// whole rendered prompt instead (#625).
+pub(crate) fn uses_grok_stdio(
+    cfg: &Config,
+    provider: &Provider,
+    new_session: bool,
+    fork_from: Option<&str>,
+) -> bool {
+    provider.kind == "grok" && provider.plugin && new_session && fork_from.is_none() && !cfg.dry_run
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_cli_with_options(
     db: &Db,
@@ -676,12 +689,7 @@ pub(crate) async fn run_cli_with_options(
     proof_poll_interval: Duration,
     swarm: Option<Arc<crate::swarm::SwarmTracker>>,
 ) -> Result<RunResult> {
-    if provider.kind == "grok"
-        && provider.plugin
-        && new_session
-        && fork_from.is_none()
-        && !cfg.dry_run
-    {
+    if uses_grok_stdio(cfg, provider, new_session, fork_from) {
         // Drop reaps setsid leftovers and releases the runner lock, including
         // when this grok stdio run is cancelled or times out.
         let _track = crate::runnerlock::RunTrack::start(cfg, task_key, inflight_pid.clone());
