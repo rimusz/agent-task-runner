@@ -53,7 +53,7 @@ fn write_cli(dir: &Path) {
         format!(
             r#"#!/bin/sh
 D='{d}'
-case "$1" in --version) echo "2.1.287 (Claude Code)"; exit 0 ;; esac
+case "$1" in --version) echo "2.1.287 (Claude Code)"; exit 0 ;; --help) exit 0 ;; esac
 n=$(($(wc -l < "$D/starts" 2>/dev/null || echo 0) + 1))
 cat > "$D/prompt-$n"
 sid="sess-$ATR_TASK_KEY"
