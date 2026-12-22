@@ -642,7 +642,9 @@ impl Shared {
                 self.db.unconsume_run(run_id)?;
             }
         }
-        self.db.set_status(key, "queued")?;
+        if !self.db.queue_unless_running(key)? {
+            bail!("task {key} is running");
+        }
         // Dependents held because this task failed go back to waiting.
         crate::deps::release_dependents(&self.db, key).or_log("deps.release_dependents");
         self.run.kick.notify_waiters();

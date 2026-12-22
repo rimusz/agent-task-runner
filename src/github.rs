@@ -408,21 +408,38 @@ fn changed_pin(
 /// has left `running`.
 fn apply_changed_pin(shared: &Shared, task: &crate::db::Task, hint: &str, model: Option<&str>) {
     let key = task.key.as_str();
-    if task.status == "running" {
+    let live = || crate::util::lock_or_recover(&shared.run.inflight).contains_key(key);
+    if task.status == "running" || live() {
         return;
     }
-    if let Err(e) = shared.db.set_provider_pin(key, hint, model) {
-        tracing::warn!(task = %key, "provider pin change not stored: {e:#}");
-        return;
+    let stored = |pinned: Result<bool>| match pinned {
+        Ok(done) => done,
+        Err(e) => {
+            tracing::warn!(task = %key, "provider pin change not stored: {e:#}");
+            false
+        }
+    };
+    match task.status.as_str() {
+        // The task keeps its status (and a held task its dependencies).
+        "queued" | "cancelled" | "held" => {
+            if stored(shared.db.set_provider_pin(key, hint, model)) && task.status != "held" {
+                shared
+                    .reresolve_provider(task)
+                    .or_log("github.reresolve_provider");
+                shared.db.clear_retry(key).or_log("db.clear_retry");
+            }
+        }
+        _ => {
+            // Queue it first: when that loses a race with the scheduler the
+            // pin stays unchanged and the next poll tries again.
+            tracing::info!(task = %key, provider = %hint, "provider pin changed: running the task again");
+            if let Err(e) = shared.retry(key) {
+                tracing::debug!(task = %key, "provider pin change not applied yet: {e:#}");
+                return;
+            }
+            stored(shared.db.set_provider_pin(key, hint, model));
+        }
     }
-    if matches!(task.status.as_str(), "queued" | "cancelled") {
-        shared
-            .reresolve_provider(task)
-            .or_log("github.reresolve_provider");
-        return;
-    }
-    tracing::info!(task = %key, provider = %hint, "provider pin changed: running the task again");
-    shared.retry(key).or_log("github.retry_on_pin_change");
 }
 
 /// Output for a GitHub intake task (#183).
