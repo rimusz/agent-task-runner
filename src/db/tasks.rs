@@ -597,13 +597,16 @@ impl Db {
         Ok(())
     }
 
-    /// Store a provider pin and its model in one write, unless the task is
+    /// Store a provider pin and its model, and drop the last runner, session
+    /// and failover history of the old provider, in one write, unless the task is
     /// running (a `None` model clears the old one: it belonged to the old
     /// provider). False when the task is running or gone.
     pub fn set_provider_pin(&self, key: &str, hint: &str, model: Option<&str>) -> Result<bool> {
         let conn = self.lock();
         let n = conn.execute(
-            "UPDATE tasks SET provider_hint = ?1, model_override = ?2, updated = ?3 WHERE key = ?4 AND status != 'running'",
+            "UPDATE tasks SET provider_hint = ?1, model_override = ?2, provider = NULL, session_id = NULL,
+                    tried = NULL, stall_retries = 0, updated = ?3
+               WHERE key = ?4 AND status != 'running'",
             params![hint, model.unwrap_or(""), now_rfc3339(), key],
         )?;
         Ok(n == 1)

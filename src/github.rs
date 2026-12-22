@@ -419,25 +419,24 @@ fn apply_changed_pin(shared: &Shared, task: &crate::db::Task, hint: &str, model:
             false
         }
     };
+    // The pin and the reset of the old provider's state come first and in one
+    // write that refuses a running task; only then is the task queued, so a
+    // run the scheduler picks up next already sees the new pin.
+    if !stored(shared.db.set_provider_pin(key, hint, model)) {
+        return;
+    }
     match task.status.as_str() {
         // The task keeps its status (and a held task its dependencies).
         "queued" | "cancelled" | "held" => {
-            if stored(shared.db.set_provider_pin(key, hint, model)) && task.status != "held" {
-                shared
-                    .reresolve_provider(task)
-                    .or_log("github.reresolve_provider");
-                shared.db.clear_retry(key).or_log("db.clear_retry");
-            }
+            shared.db.clear_retry(key).or_log("db.clear_retry");
         }
         _ => {
-            // Queue it first: when that loses a race with the scheduler the
-            // pin stays unchanged and the next poll tries again.
             tracing::info!(task = %key, provider = %hint, "provider pin changed: running the task again");
+            // Losing a race with the scheduler leaves the task running on
+            // the new pin already, so there is nothing more to do.
             if let Err(e) = shared.retry(key) {
-                tracing::debug!(task = %key, "provider pin change not applied yet: {e:#}");
-                return;
+                tracing::debug!(task = %key, "provider pin set, task not queued: {e:#}");
             }
-            stored(shared.db.set_provider_pin(key, hint, model));
         }
     }
 }
@@ -1429,6 +1428,35 @@ cli = "/bin/true"
             (t.provider_hint.as_str(), t.status.as_str()),
             ("claude", "queued")
         );
+    }
+
+    #[tokio::test]
+    async fn a_changed_pin_on_a_held_task_keeps_its_status_and_drops_the_old_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        poll_labels(
+            dir.path(),
+            r#"{"name":"for:atr"},{"name":"provider:codex"}"#,
+            CODEX,
+        )
+        .await;
+        let s = shared(dir.path(), CODEX);
+        s.db.set_status("task-12", "held").unwrap();
+        s.db.set_task_deps("task-12", "other").unwrap();
+        s.db.set_provider_session("task-12", Some("codex"), Some("sid"))
+            .unwrap();
+        repoll(
+            dir.path(),
+            r#"{"name":"for:atr"},{"name":"provider:claude"}"#,
+            &s,
+        )
+        .await;
+        let t = s.db.get_task("task-12").unwrap().unwrap();
+        assert_eq!(
+            (t.provider_hint.as_str(), t.status.as_str()),
+            ("claude", "held")
+        );
+        assert_eq!(t.provider, None);
+        assert_eq!(t.deps, "other");
     }
 
     fn label_answer(dir: &std::path::Path, label: &str, issue: &str) {
