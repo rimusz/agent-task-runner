@@ -36,17 +36,49 @@ pub fn is_driver_role(role: &str) -> bool {
     matches!(role, "plan" | "review")
 }
 
-pub fn plan_prompt(issue: &str) -> String {
+/// Planner instructions. Static text: the same for every plan run.
+pub fn planner_instructions() -> String {
     format!(
-        "You are a read-only planner. Do not edit files, run writes, or commit.\n\
+        "## Planner\n\
+         You are a read-only planner. Do not edit files, run writes, or commit.\n\
          Read the issue and the repository. Split the work only if it needs\n\
          more than one independent change.\n\
          Return JSON matching this schema:\n{PLAN_SCHEMA}\n\
          deps is a list of earlier subtask titles this one must wait for.\n\
          provider_hint is an optional atr provider name (claude, grok, …).\n\
          Keep at most a handful of subtasks. If the issue is one change,\n\
-         return a single subtask.\n\n---\n\n{issue}"
+         return a single subtask.\n"
     )
+}
+
+/// The plan run's prompt. When `rendered` carries atr's stable prefix and the
+/// variable marker, the planner text goes after the marker (before the
+/// messages), so a plan run and a normal run share the cached prefix bytes
+/// (#629). A prompt without the marker gets the planner text first.
+pub fn plan_prompt(rendered: &str) -> String {
+    if rendered.contains(crate::prompt::VARIABLE_MARKER) {
+        crate::task::insert_before_messages(rendered, &planner_instructions())
+    } else {
+        format!("{}\n---\n\n{rendered}", planner_instructions())
+    }
+}
+
+/// The run's stable prefix, then the plan args for a plan run. The prefix is
+/// built from the provider as configured, before `apply_plan_args` changes
+/// grok's `permission_mode`, so the provider contract line (and the prefix
+/// hash) is the same for a plan run and a normal run (#629).
+pub fn stable_prefix_for_role(
+    cfg: &Config,
+    p: &mut Provider,
+    role: &str,
+    repo: &std::path::Path,
+    prompt_file: Option<&std::path::Path>,
+) -> String {
+    let prefix = crate::prompt::assemble_stable_with(cfg, p, repo, prompt_file);
+    if role == "plan" {
+        apply_plan_args(p, cfg.planner.max_turns);
+    }
+    prefix
 }
 
 pub fn apply_plan_args(p: &mut Provider, max_turns: u32) {
@@ -260,6 +292,80 @@ pub fn deps_ready(db: &Db, task: &Task) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grok_cfg(dir: &std::path::Path) -> Config {
+        let sys = dir.join("sys.md");
+        std::fs::write(&sys, "STABLE SYSTEM\n").unwrap();
+        let cfg_txt = format!(
+            r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{sys}"
+[[provider]]
+name = "grok"
+kind = "grok"
+cli = "/bin/true"
+permission_mode = "bypassPermissions"
+"#,
+            db = dir.join("s.db").display(),
+            root = dir.display(),
+            sys = sys.display(),
+        );
+        let raw: crate::config::RawConfig = toml::from_str(&cfg_txt).unwrap();
+        Config::from_raw(raw).unwrap()
+    }
+
+    #[test]
+    fn plan_run_and_normal_run_share_the_stable_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = grok_cfg(dir.path());
+        let mut normal = cfg.provider("grok").unwrap().clone();
+        let mut plan = normal.clone();
+        let a = stable_prefix_for_role(&cfg, &mut normal, "code", dir.path(), None);
+        let b = stable_prefix_for_role(&cfg, &mut plan, "plan", dir.path(), None);
+        assert_eq!(
+            crate::prompt::hash_prefix(&a),
+            crate::prompt::hash_prefix(&b)
+        );
+        assert!(b.contains("permission_mode=bypassPermissions"), "{b}");
+        // The plan args still apply to the run itself.
+        assert_eq!(plan.permission_mode, "plan");
+        assert!(plan.extra_args.iter().any(|x| x == "--json-schema"));
+        assert_eq!(normal.permission_mode, "bypassPermissions");
+
+        // Planner text goes after the variable marker, so the rendered plan
+        // prompt starts with the same prefix bytes as a normal one.
+        let rendered = crate::prompt::render(
+            &b,
+            "acme-1",
+            std::path::Path::new("/tmp/wt"),
+            "o/r",
+            Some(1),
+            "15m",
+            None,
+            &["the issue body".into()],
+            false,
+            false,
+            None,
+        );
+        let planned = plan_prompt(&rendered);
+        let (head, tail) = crate::prompt::split_variable(&planned).unwrap();
+        let (normal_head, _) = crate::prompt::split_variable(&rendered).unwrap();
+        assert_eq!(head, normal_head);
+        assert!(planned.starts_with(&a));
+        let at = tail.find("You are a read-only planner").unwrap();
+        assert!(at < tail.find("## Messages").unwrap());
+        assert!(tail.contains(PLAN_SCHEMA) && tail.contains("the issue body"));
+    }
+
+    #[test]
+    fn plan_prompt_without_marker_leads_with_planner_text() {
+        let p = plan_prompt("the issue body");
+        assert!(p.starts_with("## Planner\nYou are a read-only planner"));
+        assert!(p.ends_with("the issue body"));
+    }
 
     #[test]
     fn parses_structured_and_fenced() {

@@ -1032,6 +1032,11 @@ pub struct RawProvider {
     /// denies `shell`/`execute` and does git, gh, and comments itself.
     #[serde(default)]
     pub allow_shell: bool,
+    /// The CLI loads the repo's `AGENTS.md` itself, so atr leaves it out of
+    /// its stable prefix (#627). Unset = kind default (`codex`, `opencode`,
+    /// `cursor`: true; others false).
+    #[serde(default)]
+    pub native_agents_md: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

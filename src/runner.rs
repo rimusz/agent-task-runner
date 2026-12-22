@@ -502,6 +502,72 @@ pub fn runtime_files_dir(
     }
 }
 
+/// Where an OpenCode run's stable prefix is attached from (#628). OpenCode
+/// turns a `--file` attach into message text that includes the absolute path,
+/// so the path must not name the pool slot or the task. One folder per
+/// provider under the state directory, one file per prefix content
+/// (`<sha256 prefix>.md`): every slot and task with the same prefix attaches
+/// the same path and bytes, and two repos with different prefixes never write
+/// the same file.
+pub fn shared_prefix_path(state_db: &Path, provider: &str, prefix: &str) -> std::path::PathBuf {
+    let root = state_db.parent().unwrap_or_else(|| Path::new("."));
+    let name: String = provider
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let hash = crate::util::sha256_hex(prefix.as_bytes());
+    root.join("prefix")
+        .join(name)
+        .join(format!("{}.md", &hash[..16]))
+}
+
+/// Files in a provider's prefix folder untouched this long are removed.
+const SHARED_PREFIX_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Write `prefix` to [`shared_prefix_path`] (temp file + rename, so a
+/// concurrent run never reads a half-written file) and drop old prefix files
+/// of the same provider. Returns the path to attach.
+pub fn write_shared_prefix(
+    state_db: &Path,
+    provider: &str,
+    prefix: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let path = shared_prefix_path(state_db, provider, prefix);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, prefix)?;
+    std::fs::rename(&tmp, &path)?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p == path || p.extension().is_none_or(|x| x != "md") {
+                continue;
+            }
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > SHARED_PREFIX_KEEP);
+            if old {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(path)
+}
+
 /// The agent child process: argv, cwd, piped stdio, and the spec's env.
 ///
 /// `current_dir` alone does not update `$PWD`, and OpenCode 2.x takes its
@@ -1862,6 +1928,60 @@ fn display_args(spec: &CommandSpec) -> Vec<String> {
 mod tests {
     use super::*;
     use std::process::{Command as StdCommand, Stdio as StdStdio};
+
+    #[test]
+    fn opencode_prefix_attach_path_is_the_same_for_every_slot_and_task() {
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("state.db");
+        let prefix = "STABLE SYSTEM\n\n## Provider contract\nkind=opencode\n";
+        // Two pool slots and two dir-workspace tasks: their own files dirs differ.
+        let dirs = [
+            runtime_files_dir(&db, "app-1", Path::new("/wt/opencode-0"), false),
+            runtime_files_dir(&db, "app-2", Path::new("/wt/opencode-1"), false),
+            runtime_files_dir(&db, "dir-1", Path::new("/data/a"), true),
+            runtime_files_dir(&db, "dir-2", Path::new("/data/b"), true),
+        ];
+        assert_eq!(
+            dirs.iter().collect::<std::collections::HashSet<_>>().len(),
+            4
+        );
+        let paths: Vec<_> = dirs
+            .iter()
+            .map(|_| write_shared_prefix(&db, "opencode", prefix).unwrap())
+            .collect();
+        assert!(paths.windows(2).all(|w| w[0] == w[1]), "{paths:?}");
+        let path = &paths[0];
+        assert!(path.starts_with(state.path().join("prefix").join("opencode")));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prefix);
+        // The attach argv is byte-identical for both slots.
+        let p = crate::providers::tests::stub("opencode");
+        let args = |wt: &str| {
+            crate::providers::build_command_opts(
+                &p,
+                Path::new(wt),
+                Path::new("/prompt.md"),
+                "var",
+                None,
+                true,
+                None,
+                Some(path),
+            )
+            .unwrap()
+            .args
+        };
+        let (a, b) = (args("/wt/opencode-0"), args("/wt/opencode-1"));
+        let at = a.iter().position(|x| x == "--file").unwrap();
+        assert_eq!(a[..at + 2], b[..at + 2]);
+        assert_eq!(a[at + 1], path.display().to_string());
+        // Another prefix (another repo) gets its own file, never a shared one.
+        let other = write_shared_prefix(&db, "opencode", "OTHER\n").unwrap();
+        assert_ne!(&other, path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prefix);
+        assert_eq!(
+            shared_prefix_path(&db, "a/b", prefix).parent().unwrap(),
+            state.path().join("prefix").join("a_b")
+        );
+    }
 
     #[test]
     fn kill_process_tree_reaches_setsid_grandchild() {

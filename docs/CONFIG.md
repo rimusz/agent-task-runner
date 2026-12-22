@@ -745,6 +745,30 @@ sets the 24 h avoidable prompt-cache miss rate above which `atr doctor` warns
 (providers reporting no cache numbers show `unknown`, not a miss). See
 [HOW-IT-WORKS.md](HOW-IT-WORKS.md#token-caching) and [USAGE.md](USAGE.md#prompt-cache).
 
+`native_agents_md` (per provider) says the CLI loads the repo's `AGENTS.md`
+from its working directory by itself, so atr leaves the file out of its
+stable prefix and it is not sent twice (#627). Default by kind: `true` for
+`codex`, `opencode` and `cursor`; `false` for the others. Claude Code reads
+`CLAUDE.md`, not `AGENTS.md`: set `native_agents_md = true` on a Claude
+provider when the repo's `CLAUDE.md` includes `@AGENTS.md`. Set it `false`
+to keep atr's copy (for example when `AGENTS.md` is not committed, so the
+worktree has none). Either way the prefix bytes stay the same from run to
+run. Set it with `atr config set provider.claude.native_agents_md true`.
+
+```toml
+[[provider]]
+name = "claude"
+kind = "claude"
+native_agents_md = true   # CLAUDE.md has @AGENTS.md
+```
+
+OpenCode attaches the stable prefix as a file, and OpenCode puts the attached
+path into the message text. atr therefore writes it to one path per provider
+and prefix content under the state directory
+(`<state dir>/prefix/<provider>/<hash>.md`), not into the pool slot or the
+task's folder, so every slot and task with the same prefix sends the same
+bytes (#628). Files there unused for 7 days are removed.
+
 **Codex instructions.** For `kind = "codex"` providers atr passes its stable
 prefix (system prompt, repo `AGENTS.md`, provider contract) as
 `-c model_instructions_file="<worktree>/.atr/system.md"`. This **replaces**
