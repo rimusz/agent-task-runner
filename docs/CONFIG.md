@@ -770,7 +770,8 @@ task's folder, so every slot and task with the same prefix sends the same
 bytes (#628). Files there unused for 7 days are removed.
 
 **Codex instructions.** For `kind = "codex"` providers atr passes its stable
-prefix (system prompt, repo `AGENTS.md`, provider contract) as
+prefix (system prompt, provider contract; repo `AGENTS.md` only with
+`native_agents_md = false`, since Codex loads it itself) as
 `-c model_instructions_file="<worktree>/.atr/system.md"`. This **replaces**
 Codex's built-in base prompt, so Codex follows atr's rules (atr owns commits,
 pushes and PRs; answer format; shadow limits). Needs a codex-cli that reads

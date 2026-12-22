@@ -272,8 +272,9 @@ Grok/Cursor cache server-side; OpenCode/Ollama via a stable prefix +
      prefix stays at the top of the prompt. `system_prompt_flag` is ignored
      for agy (`providers::has_system_prompt_slot`).
    - **Stable, hashed, must be byte-identical for every task on a provider:**
-     system/append-prompt file + repo `AGENTS.md` + the provider contract
-     block + the task header *template* (field order only).
+     system/append-prompt file + repo `AGENTS.md` (left out when the CLI
+     loads it itself, `native_agents_md`) + the provider contract block +
+     the task header *template* (field order only).
    - **Variable, after `----- atr variable -----`:** Task key, Worktree,
      Repo, Issue, timeout, optional Shadow mode, optional Provider handoff,
      then Messages. First runs with a slot send this tail only.
