@@ -1163,7 +1163,8 @@ fn help_lists_flag_matches_whole_words_only() {
 }
 
 #[test]
-fn claude_help_probe_caches_only_definite_answers() {
+fn claude_help_probe_caches_answers_and_backs_off_failures() {
+    use std::time::Instant;
     let cache = Default::default();
     let key = || (PathBuf::from("/opt/test/claude"), None);
     let runs = std::cell::Cell::new(0);
@@ -1174,22 +1175,48 @@ fn claude_help_probe_caches_only_definite_answers() {
             r
         }
     };
-    // A failed probe (timeout, spawn error, non-zero exit) is not cached.
-    assert!(!cmd::cached_help_probe(&cache, key(), probe(None)));
-    assert!(!cmd::cached_help_probe(&cache, key(), probe(None)));
+    let t0 = Instant::now();
+    let later = |d: Duration| t0 + d;
+    // A failed probe (timeout, spawn error, non-zero exit) is `false` and is
+    // not run again inside the backoff window.
+    assert!(!cmd::cached_help_probe(&cache, key(), t0, probe(None)));
+    let inside = later(cmd::HELP_PROBE_RETRY - Duration::from_secs(1));
+    assert!(!cmd::cached_help_probe(
+        &cache,
+        key(),
+        inside,
+        probe(Some(true))
+    ));
+    assert_eq!(runs.get(), 1);
+    // After the window it is probed again; a still-failing probe restarts it.
+    let t1 = later(cmd::HELP_PROBE_RETRY);
+    assert!(!cmd::cached_help_probe(&cache, key(), t1, probe(None)));
     assert_eq!(runs.get(), 2);
-    // The first definite answer is cached; later calls do not probe.
-    assert!(cmd::cached_help_probe(&cache, key(), probe(Some(true))));
-    assert!(cmd::cached_help_probe(&cache, key(), probe(None)));
+    let t2 = t1 + cmd::HELP_PROBE_RETRY - Duration::from_secs(1);
+    assert!(!cmd::cached_help_probe(
+        &cache,
+        key(),
+        t2,
+        probe(Some(true))
+    ));
+    assert_eq!(runs.get(), 2);
+    // Once the window passes, a definite answer is cached for good.
+    let t3 = t1 + cmd::HELP_PROBE_RETRY;
+    assert!(cmd::cached_help_probe(&cache, key(), t3, probe(Some(true))));
+    let far = t3 + cmd::HELP_PROBE_RETRY * 10;
+    assert!(cmd::cached_help_probe(&cache, key(), far, probe(None)));
     assert_eq!(runs.get(), 3);
-    // A racing probe that finished later cannot flip a cached `true`.
-    let other = || (PathBuf::from("/opt/test/claude-2"), None);
-    let raced = cmd::cached_help_probe(&cache, other(), || {
-        assert!(cmd::cached_help_probe(&cache, other(), || Some(true)));
-        Some(false)
-    });
-    assert!(raced);
-    assert!(cmd::cached_help_probe(&cache, other(), probe(None)));
+    // A racing probe that finished later cannot flip a cached `true`, either
+    // with `false` or with a failure.
+    for late in [Some(false), None] {
+        let other = || (PathBuf::from(format!("/opt/test/claude-{late:?}")), None);
+        let raced = cmd::cached_help_probe(&cache, other(), t0, || {
+            assert!(cmd::cached_help_probe(&cache, other(), t0, || Some(true)));
+            late
+        });
+        assert!(raced);
+        assert!(cmd::cached_help_probe(&cache, other(), far, probe(None)));
+    }
     assert_eq!(runs.get(), 3);
 }
 

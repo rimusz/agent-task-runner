@@ -488,7 +488,17 @@ pub fn claude_supports_exclude_dynamic(cli: &Path) -> bool {
 }
 
 type HelpKey = (PathBuf, Option<std::time::SystemTime>);
-type HelpCache = std::sync::Mutex<std::collections::HashMap<HelpKey, bool>>;
+type HelpCache = std::sync::Mutex<std::collections::HashMap<HelpKey, HelpProbe>>;
+
+/// How long a failed `--help` probe is remembered before it is tried again.
+pub(super) const HELP_PROBE_RETRY: Duration = Duration::from_secs(600);
+
+/// A cached `--help` probe: a definite answer, or the time a probe failed.
+#[derive(Clone, Copy)]
+pub(super) enum HelpProbe {
+    Known(bool),
+    FailedAt(std::time::Instant),
+}
 
 #[cfg_attr(test, allow(dead_code))]
 fn probe_claude_help(cli: &Path) -> bool {
@@ -504,9 +514,13 @@ fn probe_claude_help(cli: &Path) -> bool {
     };
     let mtime = std::fs::metadata(&resolved).and_then(|m| m.modified()).ok();
     let cache = CACHE.get_or_init(Default::default);
-    cached_help_probe(cache, (resolved, mtime), || {
+    cached_help_probe(cache, (resolved, mtime), std::time::Instant::now(), || {
         let mut cmd = std::process::Command::new(cli);
-        cmd.arg("--help").stdin(Stdio::null());
+        // Run from a neutral directory: `--help` must never act on whatever
+        // repo atr happens to be started in.
+        cmd.arg("--help")
+            .stdin(Stdio::null())
+            .current_dir(std::env::temp_dir());
         let out = crate::util::output_with_timeout(&mut cmd, Duration::from_secs(15)).ok()?;
         if !out.status.success() {
             return None;
@@ -519,25 +533,34 @@ fn probe_claude_help(cli: &Path) -> bool {
     })
 }
 
-/// Look `key` up in `cache`, else run `probe`. Only a definite answer
-/// (`Some`, from a successful `--help`) is cached: a timeout, spawn error or
-/// non-zero exit returns `false` for this call and is probed again next time.
-/// A racing probe can never turn a cached `true` into `false`.
+/// Look `key` up in `cache`, else run `probe`. A definite answer (`Some`,
+/// from a successful `--help`) is cached for good. A timeout, spawn error or
+/// non-zero exit is `false` and is remembered for [`HELP_PROBE_RETRY`], so a
+/// broken CLI is not probed (up to 15s) on every command, yet is tried again
+/// later. A racing probe can never turn a cached `true` into `false`.
 pub(super) fn cached_help_probe(
     cache: &HelpCache,
     key: HelpKey,
+    now: std::time::Instant,
     probe: impl FnOnce() -> Option<bool>,
 ) -> bool {
-    if let Some(&v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return v;
+    match cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        Some(HelpProbe::Known(v)) => return *v,
+        Some(HelpProbe::FailedAt(t)) if now.saturating_duration_since(*t) < HELP_PROBE_RETRY => {
+            return false
+        }
+        _ => {}
     }
-    let Some(v) = probe() else {
-        return false;
-    };
+    let result = probe();
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = cache.entry(key).or_insert(v);
-    *slot |= v;
-    *slot
+    let slot = cache.entry(key).or_insert(HelpProbe::FailedAt(now));
+    match (result, *slot) {
+        (Some(v), HelpProbe::Known(old)) => *slot = HelpProbe::Known(old || v),
+        (Some(v), HelpProbe::FailedAt(_)) => *slot = HelpProbe::Known(v),
+        (None, HelpProbe::Known(_)) => {}
+        (None, HelpProbe::FailedAt(_)) => *slot = HelpProbe::FailedAt(now),
+    }
+    matches!(slot, HelpProbe::Known(true))
 }
 
 /// `flag` appears as a whole word in `--help` output.
