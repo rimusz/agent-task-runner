@@ -9,7 +9,7 @@ Release binaries: `macos-arm64` (macOS Apple Silicon only), `linux-x86_64` (glib
 ## Manual install
 
 ```bash
-ver=0.1.95
+ver=0.1.96
 platform=macos-arm64   # or linux-x86_64 / linux-arm64 / linux-x86_64-musl
 curl -fsSL -o /tmp/atr.tgz \
   "https://github.com/rimusz/agent-task-runner/releases/download/v${ver}/atr-${ver}-${platform}.tar.gz"
@@ -18,6 +18,8 @@ install -m 755 /tmp/atr ~/.local/bin/atr
 ```
 
 Or from this repo: `cargo install --path .`
+
+Building from source (`cargo install --path .` or `cargo install --git`) needs Rust 1.95 or newer (`rust-version` in Cargo.toml). Prebuilt release binaries need no Rust.
 
 ## `atr: command not found`
 
