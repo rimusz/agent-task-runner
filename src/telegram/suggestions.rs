@@ -12,6 +12,7 @@
 
 use super::watch::Target;
 use super::*;
+use crate::db::Db;
 use crate::util::ResultLogExt;
 
 /// Message source of a suggestions turn (its reply drives no command).
@@ -22,34 +23,29 @@ const META_NEXT: &str = "suggestions.next_at";
 /// Meta key of the last error, for `atr doctor`.
 pub const LAST_ERROR_KEY: &str = "suggestions.last_error";
 
-fn meta(shared: &Shared, key: &str) -> Option<String> {
-    shared
-        .db
-        .meta_get(key)
-        .ok()
-        .flatten()
-        .filter(|s| !s.is_empty())
+fn meta(db: &Db, key: &str) -> Option<String> {
+    db.meta_get(key).ok().flatten().filter(|s| !s.is_empty())
 }
 
 fn turns_key(now: jiff::Timestamp) -> String {
     format!("suggestions.turns.{}", now.strftime("%Y-%m-%d"))
 }
 
-fn turns_today(shared: &Shared, now: jiff::Timestamp) -> u32 {
-    meta(shared, &turns_key(now))
+fn turns_today(db: &Db, now: jiff::Timestamp) -> u32 {
+    meta(db, &turns_key(now))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
 }
 
 /// On in the config and not paused with `/suggestions off`.
-fn active(shared: &Shared, cfg: &Config) -> bool {
-    cfg.telegram.suggestions.enabled && meta(shared, META_ON).as_deref() != Some("off")
+fn active(db: &Db, cfg: &Config) -> bool {
+    cfg.telegram.suggestions.enabled && meta(db, META_ON).as_deref() != Some("off")
 }
 
 /// Where suggestions go: where `/suggestions on` was typed, else the first
 /// owner's Telegram chat, else the first allowed chat.
-pub(super) fn target(shared: &Shared, cfg: &Config) -> Option<Target> {
-    if let Some(t) = meta(shared, META_TARGET).and_then(|s| Target::decode(&s)) {
+pub(super) fn target(db: &Db, cfg: &Config) -> Option<Target> {
+    if let Some(t) = meta(db, META_TARGET).and_then(|s| Target::decode(&s)) {
         return Some(t);
     }
     if let Some(o) = cfg.telegram.agent.owners.iter().find(|o| o.telegram != 0) {
@@ -64,8 +60,8 @@ pub(super) fn target(shared: &Shared, cfg: &Config) -> Option<Target> {
 /// drives no command and no `/diag` follow-up (read-only, and no turn
 /// beyond the budget). A run that also holds the owner's own message keeps
 /// the normal command path, so a pass waiting in the queue never mutes it.
-pub fn run_only_suggestions(shared: &Shared, run_id: i64) -> bool {
-    only_suggestions(&shared.db.messages_for_run(run_id).unwrap_or_default())
+pub fn run_only_suggestions(db: &Db, run_id: i64) -> bool {
+    only_suggestions(&db.messages_for_run(run_id).unwrap_or_default())
 }
 
 /// [`run_only_suggestions`] for messages already read.
@@ -148,15 +144,11 @@ impl Skip {
 
 /// Take one turn from today's budget in one transaction (another process on
 /// the same db cannot take the same one). False when it is used up.
-pub(super) fn claim_turn(
-    shared: &Shared,
-    cfg: &Config,
-    now: jiff::Timestamp,
-) -> Result<Result<(), Skip>> {
+pub(super) fn claim_turn(db: &Db, cfg: &Config, now: jiff::Timestamp) -> Result<Result<(), Skip>> {
     let max = cfg.telegram.suggestions.max_turns_per_day;
     let mut used = 0u32;
     let mut won = false;
-    shared.db.meta_update(&turns_key(now), |old| {
+    db.meta_update(&turns_key(now), |old| {
         used = old.and_then(|s| s.parse().ok()).unwrap_or(0);
         if used < max {
             won = true;
@@ -176,9 +168,9 @@ pub(super) fn claim_turn(
 /// in one transaction. False when another tick or process moved it first:
 /// that one runs the pass, this one does nothing. An empty value counts as
 /// no plan, as [`meta`] reads it.
-pub(super) fn claim_pass(shared: &Shared, seen: Option<&str>, later: &str) -> Result<bool> {
+pub(super) fn claim_pass(db: &Db, seen: Option<&str>, later: &str) -> Result<bool> {
     let mut won = false;
-    shared.db.meta_update(META_NEXT, |old| {
+    db.meta_update(META_NEXT, |old| {
         (old.filter(|s| !s.is_empty()) == seen).then(|| {
             won = true;
             later.to_string()
@@ -188,14 +180,12 @@ pub(super) fn claim_pass(shared: &Shared, seen: Option<&str>, later: &str) -> Re
 }
 
 /// Give a turn back when its pass could not be queued.
-fn refund_turn(shared: &Shared, now: jiff::Timestamp) {
-    shared
-        .db
-        .meta_update(&turns_key(now), |old| {
-            let used: u32 = old.and_then(|s| s.parse().ok()).unwrap_or(0);
-            (used > 0).then(|| (used - 1).to_string())
-        })
-        .or_log("db.meta_update");
+fn refund_turn(db: &Db, now: jiff::Timestamp) {
+    db.meta_update(&turns_key(now), |old| {
+        let used: u32 = old.and_then(|s| s.parse().ok()).unwrap_or(0);
+        (used > 0).then(|| (used - 1).to_string())
+    })
+    .or_log("db.meta_update");
 }
 
 /// The checks before a pass: the assistant is on, there is a chat, and it
@@ -207,8 +197,8 @@ fn ready(shared: &Shared, cfg: &Config) -> std::result::Result<Target, Skip> {
     if !crate::hub_chat::assistant::turns_here(&shared.config, &shared.serve) {
         return Err(Skip::NoTaskRunner);
     }
-    let target = target(shared, cfg).ok_or(Skip::NoChat)?;
-    if !super::watch::can_ask(shared, &target) {
+    let target = target(&shared.db, cfg).ok_or(Skip::NoChat)?;
+    if !super::watch::can_ask(&shared.db, &shared.run, &target) {
         return Err(Skip::Busy);
     }
     Ok(target)
@@ -219,7 +209,7 @@ fn ready(shared: &Shared, cfg: &Config) -> std::result::Result<Target, Skip> {
 /// the planned pass with the same claim as a tick, so a `now` and a due
 /// tick (in this process or another one on the same db) queue one pass.
 fn pass_now(shared: &Shared, cfg: &Config) -> Result<std::result::Result<(), Skip>> {
-    pass_now_from(shared, cfg, meta(shared, META_NEXT))
+    pass_now_from(shared, cfg, meta(&shared.db, META_NEXT))
 }
 
 /// [`pass_now`] with the planned time it read (`seen`).
@@ -237,16 +227,16 @@ pub(super) fn pass_now_from(
     // `now` and a due tick racing for the day's last turn, exactly one
     // queues.
     let later = crate::rfc3339::millis(now + every(cfg));
-    if !claim_pass(shared, seen.as_deref(), &later)? {
+    if !claim_pass(&shared.db, seen.as_deref(), &later)? {
         return Ok(Err(Skip::Taken));
     }
-    if let Err(why) = claim_turn(shared, cfg, now)? {
-        unclaim_pass(shared, seen.as_deref(), &later);
+    if let Err(why) = claim_turn(&shared.db, cfg, now)? {
+        unclaim_pass(&shared.db, seen.as_deref(), &later);
         return Ok(Err(why));
     }
     if let Err(e) = queue(shared, cfg, &target) {
-        refund_turn(shared, now);
-        unclaim_pass(shared, seen.as_deref(), &later);
+        refund_turn(&shared.db, now);
+        unclaim_pass(&shared.db, seen.as_deref(), &later);
         return Err(e);
     }
     Ok(Ok(()))
@@ -255,13 +245,11 @@ pub(super) fn pass_now_from(
 /// Put the planned pass back to `seen` while it is still the `later` this
 /// caller set. An empty value is the same as no plan: the next tick plans
 /// the first pass again.
-pub(super) fn unclaim_pass(shared: &Shared, seen: Option<&str>, later: &str) {
-    shared
-        .db
-        .meta_update(META_NEXT, |old| {
-            (old == Some(later)).then(|| seen.unwrap_or_default().to_string())
-        })
-        .or_log("db.meta_update");
+pub(super) fn unclaim_pass(db: &Db, seen: Option<&str>, later: &str) {
+    db.meta_update(META_NEXT, |old| {
+        (old == Some(later)).then(|| seen.unwrap_or_default().to_string())
+    })
+    .or_log("db.meta_update");
 }
 
 fn every(cfg: &Config) -> jiff::SignedDuration {
@@ -283,13 +271,13 @@ pub fn on_tick(shared: &Shared) {
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         // The hub service runs no tasks, so no chat turn: nothing to plan
         // (#549: unless it runs the assistant itself).
-        if !active(shared, &cfg)
+        if !active(&shared.db, &cfg)
             || !crate::hub_chat::assistant::turns_here(&shared.config, &shared.serve)
         {
             return Ok(());
         }
         let now = jiff::Timestamp::now();
-        let seen = meta(shared, META_NEXT);
+        let seen = meta(&shared.db, META_NEXT);
         let Some(next) = seen.as_deref().and_then(crate::rfc3339::parse) else {
             // The first pass is one interval away.
             let first = crate::rfc3339::millis(now + every(&cfg));
@@ -314,13 +302,13 @@ pub fn on_tick(shared: &Shared) {
         // Move the next time from the one this tick read, in one
         // transaction: only one tick (one process) takes this pass.
         let later = crate::rfc3339::millis(now + every(&cfg));
-        if !claim_pass(shared, seen.as_deref(), &later)? {
+        if !claim_pass(&shared.db, seen.as_deref(), &later)? {
             return Ok(());
         }
-        match claim_turn(shared, &cfg, now)? {
+        match claim_turn(&shared.db, &cfg, now)? {
             Ok(()) => {
                 if let Err(e) = queue(shared, &cfg, &target) {
-                    refund_turn(shared, now);
+                    refund_turn(&shared.db, now);
                     return Err(e);
                 }
             }
@@ -359,10 +347,10 @@ fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
     }
 }
 
-fn status_text(shared: &Shared, cfg: &Config) -> String {
+fn status_text(db: &Db, cfg: &Config) -> String {
     let s = &cfg.telegram.suggestions;
     let now = jiff::Timestamp::now();
-    let place = match target(shared, cfg) {
+    let place = match target(db, cfg) {
         Some(Target::Telegram(c)) => format!("Telegram chat {c}"),
         Some(Target::Slack { channel, thread }) => match thread {
             Some(_) => format!("a Slack thread in {channel}"),
@@ -370,16 +358,16 @@ fn status_text(shared: &Shared, cfg: &Config) -> String {
         },
         None => "nowhere (no allowed chat)".into(),
     };
-    let next = meta(shared, META_NEXT)
+    let next = meta(db, META_NEXT)
         .and_then(|t| crate::rfc3339::parse(&t))
         .map(|t| cfg.display_timezone.format_short(t))
         .unwrap_or_else(|| "one interval after it is on".into());
     format!(
         "suggestions: {}\nevery {} · next {next}\nfocus: {}\nto: {place}\nbudget: {} of {} turns today\n{}/suggestions on · /suggestions off · /suggestions now",
-        if active(shared, cfg) { "on" } else { "off" },
+        if active(db, cfg) { "on" } else { "off" },
         crate::duration::format_duration(s.every),
         if s.focus.is_empty() { "the whole host" } else { &s.focus },
-        turns_today(shared, now),
+        turns_today(db, now),
         s.max_turns_per_day,
         if cfg.telegram.assistant.enabled {
             ""
@@ -399,7 +387,7 @@ pub(super) fn handle(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
         );
     }
     match args {
-        [] | ["status"] => reply(chat, status_text(shared, &cfg)),
+        [] | ["status"] => reply(chat, status_text(&shared.db, &cfg)),
         ["on"] | ["off"] | ["now"] => {
             if let Some(why) = super::commands::owner_refusal(&cfg, chat) {
                 return reply(
@@ -414,11 +402,11 @@ pub(super) fn handle(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
                         .db
                         .meta_set(META_TARGET, &Target::here(chat).encode())
                         .or_log("db.meta_set");
-                    reply(chat, status_text(shared, &cfg))
+                    reply(chat, status_text(&shared.db, &cfg))
                 }
                 "off" => {
                     shared.db.meta_set(META_ON, "off").or_log("db.meta_set");
-                    reply(chat, status_text(shared, &cfg))
+                    reply(chat, status_text(&shared.db, &cfg))
                 }
                 _ => match pass_now(shared, &cfg) {
                     Ok(Ok(())) => reply(chat, "Looking around; the suggestions come in a moment."),

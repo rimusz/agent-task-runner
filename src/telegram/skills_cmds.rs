@@ -4,6 +4,7 @@
 //! owners listed only an owner may use them.
 
 use super::*;
+use crate::app::ConfigHandle;
 
 pub(super) const SKILLS_OFF: &str = "skills are off; set [telegram.skills] enabled = true";
 const OWNER_ONLY: &str = "only an owner ([[telegram.agent.owner]]) can read skills";
@@ -22,8 +23,8 @@ fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
     }
 }
 
-pub(super) fn handle(shared: &Shared, chat: i64, name: &str, rest: &str) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn handle(config: &ConfigHandle, chat: i64, name: &str, rest: &str) -> Outgoing {
+    let cfg = config.snapshot();
     if !crate::assistant_skills::enabled(&cfg) {
         return reply(chat, SKILLS_OFF);
     }

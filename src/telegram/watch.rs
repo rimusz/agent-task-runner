@@ -12,6 +12,7 @@
 //! replaces atr's own alert for the same event (no double message).
 
 use super::*;
+use crate::app::{ConfigHandle, RunState};
 use crate::db::{Db, Task};
 use crate::notify::Event;
 use crate::util::ResultLogExt;
@@ -340,16 +341,14 @@ pub(crate) fn quiet_now(cfg: &Config) -> bool {
     in_quiet_hours(spec, (h, m))
 }
 
-fn recently_told(shared: &Shared, key: &str) -> bool {
-    meta(&shared.db, &format!("watch.last.{key}"))
+fn recently_told(db: &Db, key: &str) -> bool {
+    meta(db, &format!("watch.last.{key}"))
         .and_then(|s| crate::rfc3339::parse(&s))
         .is_some_and(|t| jiff::Timestamp::now().as_second() - t.as_second() < PER_TASK_GAP_SECS)
 }
 
-fn mark_told(shared: &Shared, key: &str) {
-    shared
-        .db
-        .meta_set(&format!("watch.last.{key}"), &crate::db::now_rfc3339())
+fn mark_told(db: &Db, key: &str) {
+    db.meta_set(&format!("watch.last.{key}"), &crate::db::now_rfc3339())
         .or_log("db.meta_set");
 }
 
@@ -380,7 +379,7 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     // replaces a held needs-attention); nothing is told yet, so the hourly
     // limit is not spent.
     if quiet_now(cfg) {
-        if hold(shared, &task.key, &kind) {
+        if hold(&shared.db, &task.key, &kind) {
             return Outcome::Held;
         }
         // Not stored: let atr's own alert go out instead of losing it.
@@ -390,14 +389,14 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     // A ready line is once per pull request head (`watch.ready.<url>`) and
     // does not use the task's hourly slot, so a later failure still alerts.
     if !ready {
-        if recently_told(shared, &task.key) {
+        if recently_told(&shared.db, &task.key) {
             return Outcome::Quiet("told about this task within the hour");
         }
         // A limit is told before failover settles: it does not use the
         // hourly slot, so a failure that follows (no provider left) is
         // still its own incident.
         if kind != Kind::Limit {
-            mark_told(shared, &task.key);
+            mark_told(&shared.db, &task.key);
         }
     }
     let run = last_run(&shared.db, &task.key);
@@ -453,7 +452,7 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
         // A failure is notified from inside its run, which still holds the
         // task's in-flight slot (a retry is refused then): the retry waits
         // for the next tick, once the slot is free.
-        if in_flight(shared, &task.key) {
+        if in_flight(&shared.run, &task.key) {
             shared
                 .db
                 .meta_set(&retry_pending_key(&task.key), "1")
@@ -466,7 +465,10 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     }
 
     // The daily budget is spent only when a turn can actually be queued.
-    if cfg.telegram.assistant.enabled && can_ask(shared, &target) && take_turn(shared, cfg) {
+    if cfg.telegram.assistant.enabled
+        && can_ask(&shared.db, &shared.run, &target)
+        && take_turn(&shared.db, cfg)
+    {
         match ask_assistant(shared, cfg, &target, task, &kind, cause) {
             Ok(key) => return Outcome::AskedAssistant(key),
             Err(e) => tracing::warn!(task = %task.key, "watch: assistant turn not queued: {e:#}"),
@@ -476,8 +478,8 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
         shared,
         cfg,
         &target,
-        fallback_text(shared, task, &kind, cause),
-        incident_markup(shared, &task.key, true),
+        fallback_text(&shared.db, task, &kind, cause),
+        incident_markup(&shared.db, &task.key, true),
         &format!("{}|{}", task.key, kind.tag()),
     );
     Outcome::Posted
@@ -490,7 +492,8 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
 /// a failure is never left unreported. Quiet hours keep it waiting.
 fn drain_pending_retries(shared: &Shared, cfg: &Config) {
     for t in shared.db.list_tasks().unwrap_or_default() {
-        if meta(&shared.db, &retry_pending_key(&t.key)).is_none() || in_flight(shared, &t.key) {
+        if meta(&shared.db, &retry_pending_key(&t.key)).is_none() || in_flight(&shared.run, &t.key)
+        {
             continue;
         }
         let on = enabled(&shared.db, cfg);
@@ -547,8 +550,8 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
             shared,
             cfg,
             &target,
-            fallback_text(shared, &t, &Kind::Failed, cause),
-            incident_markup(shared, &t.key, true),
+            fallback_text(&shared.db, &t, &Kind::Failed, cause),
+            incident_markup(&shared.db, &t.key, true),
             &format!("{}|{}", t.key, Kind::Failed.tag()),
         );
     }
@@ -557,10 +560,8 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
 /// A turn that holds any incident (a watch message, alone or with a user
 /// message). Its prompt carries untrusted task output, so it never drives
 /// commands: no `ATR:` line, no agent extra, no `/diag` follow-up.
-pub fn run_has_watch(shared: &Shared, run_id: i64) -> bool {
-    shared
-        .db
-        .messages_for_run(run_id)
+pub fn run_has_watch(db: &Db, run_id: i64) -> bool {
+    db.messages_for_run(run_id)
         .unwrap_or_default()
         .iter()
         .any(|m| m.source == WATCH_SOURCE)
@@ -568,11 +569,10 @@ pub fn run_has_watch(shared: &Shared, run_id: i64) -> bool {
 
 /// One incident per diagnosis turn: while the watch chat has a turn queued
 /// or running, a new incident gets its own plain card instead of joining it.
-pub(super) fn can_ask(shared: &Shared, target: &Target) -> bool {
+pub(super) fn can_ask(db: &Db, run_state: &RunState, target: &Target) -> bool {
     let key = target.assistant_key();
-    !in_flight(shared, &key)
-        && shared
-            .db
+    !in_flight(run_state, &key)
+        && db
             .pending_messages(&key)
             .map(|m| m.is_empty())
             .unwrap_or(false)
@@ -582,15 +582,12 @@ pub(super) fn can_ask(shared: &Shared, target: &Target) -> bool {
 /// were held for quiet hours: each goes out now as atr's own alert, if the
 /// task is still in that state, and the hold is cleared. A held stuck task
 /// or ready pull request has no atr alert of its own and is dropped.
-fn release_held_to_atr(shared: &Shared, cfg: &Config) {
-    for t in shared.db.list_tasks().unwrap_or_default() {
-        let Some(json) = meta(&shared.db, &held_key(&t.key)) else {
+fn release_held_to_atr(db: &Db, cfg: &Config) {
+    for t in db.list_tasks().unwrap_or_default() {
+        let Some(json) = meta(db, &held_key(&t.key)) else {
             continue;
         };
-        shared
-            .db
-            .meta_set(&held_key(&t.key), "")
-            .or_log("db.meta_set");
+        db.meta_set(&held_key(&t.key), "").or_log("db.meta_set");
         let Ok(kind) = serde_json::from_str::<Kind>(&json) else {
             continue;
         };
@@ -604,8 +601,8 @@ fn release_held_to_atr(shared: &Shared, cfg: &Config) {
             ),
             _ => continue,
         };
-        let card = super::alert::build_task_alert(&shared.db, cfg, event, &body, &t);
-        crate::hub_report::emit_task_alert(&shared.db, cfg, event, &body, &card, &t);
+        let card = super::alert::build_task_alert(db, cfg, event, &body, &t);
+        crate::hub_report::emit_task_alert(db, cfg, event, &body, &card, &t);
     }
 }
 
@@ -613,9 +610,8 @@ fn retry_pending_key(key: &str) -> String {
     format!("watch.retry_pending.{key}")
 }
 
-fn in_flight(shared: &Shared, key: &str) -> bool {
-    shared
-        .run
+fn in_flight(run_state: &RunState, key: &str) -> bool {
+    run_state
         .inflight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -641,7 +637,7 @@ fn auto_retry(shared: &Shared, cfg: &Config, target: &Target, task: &Task, outpu
             task.key,
             tail(output, 300)
         ),
-        incident_markup(shared, &task.key, false),
+        incident_markup(&shared.db, &task.key, false),
         &format!("{}|{}", task.key, Kind::Failed.tag()),
     );
     true
@@ -660,20 +656,16 @@ fn auto_retry_allowed(cfg: &Config, task: &Task) -> bool {
 
 /// One assistant turn from today's budget (`max_turns_per_day`); `false`
 /// when it is used up (the incident then gets a plain card, no LLM).
-fn take_turn(shared: &Shared, cfg: &Config) -> bool {
+fn take_turn(db: &Db, cfg: &Config) -> bool {
     let key = format!(
         "watch.turns.{}",
         jiff::Timestamp::now().strftime("%Y-%m-%d")
     );
-    let used: u32 = meta(&shared.db, &key)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let used: u32 = meta(db, &key).and_then(|s| s.parse().ok()).unwrap_or(0);
     if used >= cfg.telegram.watch.max_turns_per_day {
         return false;
     }
-    shared
-        .db
-        .meta_set(&key, &(used + 1).to_string())
+    db.meta_set(&key, &(used + 1).to_string())
         .or_log("db.meta_set");
     true
 }
@@ -682,11 +674,11 @@ fn take_turn(shared: &Shared, cfg: &Config) -> bool {
 /// pull request's link and head), so it is replayed as itself.
 /// One key per task (`watch.held.<key>`), so two incidents held at once by
 /// different runs never overwrite each other. Returns whether it was stored.
-fn hold(shared: &Shared, key: &str, kind: &Kind) -> bool {
+fn hold(db: &Db, key: &str, kind: &Kind) -> bool {
     let Ok(json) = serde_json::to_string(kind) else {
         return false;
     };
-    shared.db.meta_set(&held_key(key), &json).is_ok()
+    db.meta_set(&held_key(key), &json).is_ok()
 }
 
 fn held_key(key: &str) -> String {
@@ -694,8 +686,8 @@ fn held_key(key: &str) -> String {
 }
 
 /// The incident context the assistant diagnoses (fenced as data).
-pub fn incident_body(shared: &Shared, task: &Task, kind: &Kind, cause: Cause) -> String {
-    let run = last_run(&shared.db, &task.key);
+pub fn incident_body(db: &Db, task: &Task, kind: &Kind, cause: Cause) -> String {
+    let run = last_run(db, &task.key);
     let provider = run
         .as_ref()
         .map(|r| {
@@ -730,7 +722,7 @@ Do not propose ATR: lines: the message already has Retry, Switch provider, Cance
         run.as_ref().and_then(|r| r.outcome.clone()).unwrap_or_else(|| "-".into()),
         link,
         cause.words(),
-        tail(&task_text(&shared.db, task), OUTPUT_TAIL_CHARS).replace("~~~", "~ ~ ~"),
+        tail(&task_text(db, task), OUTPUT_TAIL_CHARS).replace("~~~", "~ ~ ~"),
     )
 }
 
@@ -751,11 +743,11 @@ fn ask_assistant(
     cause: Cause,
 ) -> Result<String> {
     let key = target.assistant_key();
-    if !can_ask(shared, target) {
+    if !can_ask(&shared.db, &shared.run, target) {
         anyhow::bail!("the watch chat already has a turn queued or running");
     }
     let repo = ensure_assistant_repo(cfg)?;
-    let body = incident_body(shared, task, kind, cause);
+    let body = incident_body(&shared.db, task, kind, cause);
     // The message is a `watch` message (its buttons and the no-command rule
     // key on that), but the session is a chat session: Telegram or Slack,
     // so the chat's deny rules and gh wrapper apply to this turn too.
@@ -780,22 +772,22 @@ fn ask_assistant(
 }
 
 /// Plain incident text when no assistant turn is possible (or it failed).
-pub fn fallback_text(shared: &Shared, task: &Task, kind: &Kind, cause: Cause) -> String {
-    let run = last_run(&shared.db, &task.key);
+pub fn fallback_text(db: &Db, task: &Task, kind: &Kind, cause: Cause) -> String {
+    let run = last_run(db, &task.key);
     format!(
         "⚠️ {} {} (provider {}).\nLikely: {}.\n{}",
         task.key,
         kind.words(),
         run.map(|r| r.provider).unwrap_or_else(|| "-".into()),
         cause.words(),
-        tail(&task_text(&shared.db, task), 400)
+        tail(&task_text(db, task), 400)
     )
 }
 
 /// Retry · Switch provider · Cancel · Show log (the existing Confirm paths).
-pub fn incident_markup(shared: &Shared, key: &str, with_retry: bool) -> Option<Value> {
+pub fn incident_markup(db: &Db, key: &str, with_retry: bool) -> Option<Value> {
     let b = |text: &str, prefix: &str| {
-        super::task_card::cb_data(shared, prefix, key)
+        super::task_card::cb_data(db, prefix, key)
             .map(|d| json!({"text": text, "callback_data": d}))
     };
     let mut row = Vec::new();
@@ -810,15 +802,14 @@ pub fn incident_markup(shared: &Shared, key: &str, with_retry: bool) -> Option<V
 
 /// Next provider for a task: the first enabled one with its CLI that is not
 /// the one it last ran on, in the global order.
-pub fn next_provider(shared: &Shared, cfg: &Config, key: &str) -> Option<String> {
-    let last = last_run(&shared.db, key).map(|r| r.provider);
+pub fn next_provider(db: &Db, cfg: &Config, key: &str) -> Option<String> {
+    let last = last_run(db, key).map(|r| r.provider);
     cfg.providers
         .iter()
         .filter(|p| Some(&p.name) != last.as_ref())
         .find(|p| {
             p.cli.exists()
-                && shared
-                    .db
+                && db
                     .enabled_override(&p.name)
                     .ok()
                     .flatten()
@@ -911,7 +902,7 @@ pub fn on_tick(shared: &Shared) {
     let cfg = shared.config.snapshot();
     drain_pending_retries(shared, &cfg);
     if !enabled(&shared.db, &cfg) {
-        release_held_to_atr(shared, &cfg);
+        release_held_to_atr(&shared.db, &cfg);
         return;
     }
     if quiet_now(&cfg) {
@@ -1124,8 +1115,8 @@ pub fn ready_from_json(v: &Value, review_context: &str) -> Option<Ready> {
 }
 
 /// `/watch`, `/watch on`, `/watch off`.
-pub(super) fn handle_watch(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn handle_watch(config: &ConfigHandle, db: &Db, chat: i64, args: &[&str]) -> Outgoing {
+    let cfg = config.snapshot();
     let reply = |text: String| Outgoing {
         chat_id: chat,
         text,
@@ -1136,7 +1127,7 @@ pub(super) fn handle_watch(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
         thread_id: None,
     };
     match args {
-        [] | ["status"] => reply(status_text(shared, &cfg)),
+        [] | ["status"] => reply(status_text(db, &cfg)),
         ["on"] | ["off"] => {
             if let Some(why) = super::commands::owner_refusal(&cfg, chat) {
                 return reply(why);
@@ -1147,27 +1138,23 @@ pub(super) fn handle_watch(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
                     "watch is off in the config; set [telegram.watch] enabled = true".into(),
                 );
             }
-            shared
-                .db
-                .meta_set(META_ON, if on { "on" } else { "off" })
+            db.meta_set(META_ON, if on { "on" } else { "off" })
                 .or_log("db.meta_set");
             if on {
                 let here = Target::here(chat);
-                shared
-                    .db
-                    .meta_set(META_TARGET, &here.encode())
+                db.meta_set(META_TARGET, &here.encode())
                     .or_log("db.meta_set");
             }
-            reply(status_text(shared, &cfg))
+            reply(status_text(db, &cfg))
         }
         _ => reply("usage: /watch [on|off|status]".into()),
     }
 }
 
-fn status_text(shared: &Shared, cfg: &Config) -> String {
+fn status_text(db: &Db, cfg: &Config) -> String {
     let w = &cfg.telegram.watch;
-    let on = enabled(&shared.db, cfg);
-    let place = match target(&shared.db, cfg) {
+    let on = enabled(db, cfg);
+    let place = match target(db, cfg) {
         Some(Target::Telegram(c)) => format!("Telegram chat {c}"),
         Some(Target::Slack { channel, thread }) => match thread {
             Some(_) => format!("a Slack thread in {channel}"),
@@ -1194,6 +1181,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::TEST_LOCK as LOCK;
+    use crate::app::ConfigHandle;
 
     fn shared_with(watch: &str, assistant: bool) -> Arc<Shared> {
         let dir = tempfile::tempdir().unwrap();
@@ -1238,24 +1226,24 @@ cli = "/bin/sh"
         shared
     }
 
-    fn failed_task(shared: &Shared, key: &str, text: &str) -> Task {
-        shared.db.upsert_task(key, "/repo", None).unwrap();
-        let run = shared.db.start_run(key, "claude", "m").unwrap();
-        shared.db.finish_run(run, "failed", Some(1)).unwrap();
-        shared.db.set_task_result(key, text, "", None).unwrap();
-        shared.db.set_status(key, "failed").unwrap();
-        shared.db.get_task(key).unwrap().unwrap()
+    fn failed_task(db: &Db, key: &str, text: &str) -> Task {
+        db.upsert_task(key, "/repo", None).unwrap();
+        let run = db.start_run(key, "claude", "m").unwrap();
+        db.finish_run(run, "failed", Some(1)).unwrap();
+        db.set_task_result(key, text, "", None).unwrap();
+        db.set_status(key, "failed").unwrap();
+        db.get_task(key).unwrap().unwrap()
     }
 
     /// A quiet-hours range around now with an hour of margin each side, so a
     /// test that runs across the top of an hour is still inside it.
-    fn quiet_now_range(shared: &Shared) -> String {
-        let (h, _) = cfg(shared).display_timezone.now_local_hm();
+    fn quiet_now_range(config: &ConfigHandle) -> String {
+        let (h, _) = cfg(config).display_timezone.now_local_hm();
         format!("{:02}:00-{:02}:00", (h + 23) % 24, (h + 2) % 24)
     }
 
-    fn cfg(shared: &Shared) -> Config {
-        shared.config.snapshot()
+    fn cfg(config: &ConfigHandle) -> Config {
+        config.snapshot()
     }
 
     fn buttons(markup: &Option<Value>) -> Vec<String> {
@@ -1276,8 +1264,14 @@ cli = "/bin/sh"
     fn one_message_per_incident_then_quiet_for_the_hour() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
-        let t = failed_task(&shared, "demo-1", "assertion failed: 1 == 2");
-        let out = on_event(&shared, &cfg(&shared), Event::Failed, "failed demo-1", &t);
+        let t = failed_task(&shared.db, "demo-1", "assertion failed: 1 == 2");
+        let out = on_event(
+            &shared,
+            &cfg(&shared.config),
+            Event::Failed,
+            "failed demo-1",
+            &t,
+        );
         assert_eq!(out, Outcome::AskedAssistant("tg42".into()));
         assert!(out.handled(), "atr's own alert is replaced");
         let msgs = shared.db.pending_messages("tg42").unwrap();
@@ -1287,12 +1281,12 @@ cli = "/bin/sh"
         assert!(msgs[0].body.contains("the task itself"), "code, not flake");
         assert_eq!(incident_task(&msgs[0].body).as_deref(), Some("demo-1"));
         // Same task again within the hour: nothing more.
-        let again = on_event(&shared, &cfg(&shared), Event::NeedsAttention, "", &t);
+        let again = on_event(&shared, &cfg(&shared.config), Event::NeedsAttention, "", &t);
         assert!(matches!(again, Outcome::Quiet(_)));
         assert_eq!(shared.db.pending_messages("tg42").unwrap().len(), 1);
         // Other events are atr's as before.
         assert_eq!(
-            on_event(&shared, &cfg(&shared), Event::Start, "", &t),
+            on_event(&shared, &cfg(&shared.config), Event::Start, "", &t),
             Outcome::NotWatched
         );
     }
@@ -1301,9 +1295,9 @@ cli = "/bin/sh"
     fn without_the_assistant_a_plain_card_with_buttons_goes_out() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        let t = failed_task(&shared, "demo-2", "build failed: missing semicolon");
+        let t = failed_task(&shared.db, "demo-2", "build failed: missing semicolon");
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Posted
         );
         let sent = take_sent_for_test();
@@ -1321,12 +1315,12 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
         let t = failed_task(
-            &shared,
+            &shared.db,
             "demo-3",
             "curl: (6) Could not resolve host: github.com",
         );
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::AutoRetried
         );
         assert_eq!(
@@ -1342,19 +1336,19 @@ cli = "/bin/sh"
         // It fails the same way again: no second automatic retry.
         let _ = shared.db.meta_set("watch.last.demo-3", "");
         let t = failed_task(
-            &shared,
+            &shared.db,
             "demo-3",
             "curl: (6) Could not resolve host: github.com",
         );
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Posted
         );
         // Not while intake is paused.
-        let t4 = failed_task(&shared, "demo-4", "connection reset by peer");
+        let t4 = failed_task(&shared.db, "demo-4", "connection reset by peer");
         shared.set_intake_paused(true);
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t4, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t4, Kind::Failed),
             Outcome::Posted
         );
         assert_eq!(
@@ -1363,16 +1357,16 @@ cli = "/bin/sh"
         );
         // Never on an issue-driven task (its issue thread is the record).
         let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
-        let mut t = failed_task(&shared, "demo-11", "ECONNRESET");
+        let mut t = failed_task(&shared.db, "demo-11", "ECONNRESET");
         t.issue = Some(42);
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Posted
         );
         // Never on a proof/test lane (it may hold a device or runner lock).
-        let t = failed_task(&shared, "demo-12-ios", "ECONNRESET");
+        let t = failed_task(&shared.db, "demo-12-ios", "ECONNRESET");
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Posted
         );
         assert_eq!(
@@ -1381,9 +1375,9 @@ cli = "/bin/sh"
         );
         // Off by default (no `auto_actions`).
         let shared = shared_with("", false);
-        let t = failed_task(&shared, "demo-5", "ECONNRESET");
+        let t = failed_task(&shared.db, "demo-5", "ECONNRESET");
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Posted
         );
     }
@@ -1393,24 +1387,24 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
         for key in ["tg42", "sl_C1_t1-2", "cli-default"] {
-            let t = failed_task(&shared, key, "boom");
+            let t = failed_task(&shared.db, key, "boom");
             assert_eq!(
-                on_event(&shared, &cfg(&shared), Event::Failed, "", &t),
+                on_event(&shared, &cfg(&shared.config), Event::Failed, "", &t),
                 Outcome::NotWatched,
                 "{key}"
             );
         }
-        let mut t = failed_task(&shared, "demo-6", "boom");
+        let mut t = failed_task(&shared.db, "demo-6", "boom");
         t.shadow = true;
         assert_eq!(
-            on_event(&shared, &cfg(&shared), Event::Failed, "", &t),
+            on_event(&shared, &cfg(&shared.config), Event::Failed, "", &t),
             Outcome::NotWatched
         );
         // Off: atr alerts as usual.
         let _ = shared.db.meta_set(META_ON, "off");
-        let t = failed_task(&shared, "demo-7", "boom");
+        let t = failed_task(&shared.db, "demo-7", "boom");
         assert_eq!(
-            on_event(&shared, &cfg(&shared), Event::Failed, "", &t),
+            on_event(&shared, &cfg(&shared.config), Event::Failed, "", &t),
             Outcome::NotWatched
         );
     }
@@ -1420,10 +1414,10 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("quiet_hours = \"00:00-00:00\"", false);
         // 00:00-00:00 is empty: use a range that covers now instead.
-        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
-        let t = failed_task(&shared, "demo-8", "boom");
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared.config);
+        let t = failed_task(&shared.db, "demo-8", "boom");
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Held
         );
         assert!(take_sent_for_test().is_empty());
@@ -1442,17 +1436,17 @@ cli = "/bin/sh"
         // what is sent afterwards, and the hold did not spend the hour.
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared.config);
         shared.db.upsert_task("demo-q", "/repo", None).unwrap();
         shared.db.set_status("demo-q", "needs_attention").unwrap();
         let t = shared.db.get_task("demo-q").unwrap().unwrap();
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::NeedsAttention),
+            incident(&shared, &cfg(&shared.config), &t, Kind::NeedsAttention),
             Outcome::Held
         );
-        let t = failed_task(&shared, "demo-q", "boom");
+        let t = failed_task(&shared.db, "demo-q", "boom");
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Held,
             "not Quiet: the held one is replaced"
         );
@@ -1499,11 +1493,11 @@ cli = "/bin/sh"
     fn incidents_held_for_two_tasks_are_both_replayed() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared.config);
         for key in ["demo-h1", "demo-h2"] {
-            let t = failed_task(&shared, key, "boom");
+            let t = failed_task(&shared.db, key, "boom");
             assert_eq!(
-                incident(&shared, &cfg(&shared), &t, Kind::Failed),
+                incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
                 Outcome::Held
             );
         }
@@ -1519,12 +1513,12 @@ cli = "/bin/sh"
     fn a_limit_then_no_provider_left_still_alerts_the_failure() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        let t = failed_task(&shared, "demo-l", "rate limit exceeded");
+        let t = failed_task(&shared.db, "demo-l", "rate limit exceeded");
         shared.db.set_status("demo-l", "running").unwrap();
         let running = shared.db.get_task("demo-l").unwrap().unwrap();
         let limit = on_event(
             &shared,
-            &cfg(&shared),
+            &cfg(&shared.config),
             Event::Fallback,
             "fallback demo-l claude (limit)",
             &running,
@@ -1532,7 +1526,13 @@ cli = "/bin/sh"
         assert_eq!(limit, Outcome::Posted, "{limit:?}");
         // Failover found no provider left: the failure is an incident too.
         shared.db.set_status("demo-l", "failed").unwrap();
-        let failed = on_event(&shared, &cfg(&shared), Event::Failed, "failed demo-l", &t);
+        let failed = on_event(
+            &shared,
+            &cfg(&shared.config),
+            Event::Failed,
+            "failed demo-l",
+            &t,
+        );
         assert!(!matches!(failed, Outcome::Quiet(_)), "{failed:?}");
         let sent = take_sent_for_test();
         assert_eq!(sent.len(), 2, "{sent:?}");
@@ -1543,12 +1543,12 @@ cli = "/bin/sh"
     fn a_held_limit_is_dropped_once_the_task_finished() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared.config);
         shared.db.upsert_task("demo-w", "/repo", None).unwrap();
         shared.db.set_status("demo-w", "running").unwrap();
         let t = shared.db.get_task("demo-w").unwrap().unwrap();
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Limit),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Limit),
             Outcome::Held
         );
         // The next provider finished it during quiet hours.
@@ -1565,7 +1565,7 @@ cli = "/bin/sh"
         // latest run's own output, not a stale result_text.
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
-        let t = failed_task(&shared, "demo-f", "assertion failed (an older run)");
+        let t = failed_task(&shared.db, "demo-f", "assertion failed (an older run)");
         let run = shared
             .db
             .list_runs(Some("demo-f"))
@@ -1593,7 +1593,7 @@ cli = "/bin/sh"
             },
         );
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::RetryPending
         );
         assert!(take_sent_for_test().is_empty());
@@ -1633,7 +1633,7 @@ cli = "/bin/sh"
         // line earlier in the run and a stale result_text must not hide it.
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
-        let t = failed_task(&shared, "demo-e", "assertion failed (an older run)");
+        let t = failed_task(&shared.db, "demo-e", "assertion failed (an older run)");
         let run = shared
             .db
             .list_runs(Some("demo-e"))
@@ -1661,7 +1661,7 @@ cli = "/bin/sh"
             .unwrap();
         assert!(task_text(&shared.db, &t).contains("Could not resolve host"));
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::AutoRetried
         );
         let sent = take_sent_for_test();
@@ -1676,10 +1676,10 @@ cli = "/bin/sh"
     fn a_held_failure_goes_out_as_atrs_alert_when_watch_is_switched_off() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
-        let t = failed_task(&shared, "demo-off", "boom");
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared.config);
+        let t = failed_task(&shared.db, "demo-off", "boom");
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Held
         );
         // The owner turns watch off before quiet hours end.
@@ -1712,9 +1712,12 @@ cli = "/bin/sh"
             sha: "def5678".into(),
             summary: "head def5678 · 2 checks passed · atr/review-cli success".into(),
         };
-        assert_eq!(incident(&shared, &cfg(&shared), &t, ready), Outcome::Posted);
-        let t = failed_task(&shared, "demo-p", "boom");
-        let out = incident(&shared, &cfg(&shared), &t, Kind::Failed);
+        assert_eq!(
+            incident(&shared, &cfg(&shared.config), &t, ready),
+            Outcome::Posted
+        );
+        let t = failed_task(&shared.db, "demo-p", "boom");
+        let out = incident(&shared, &cfg(&shared.config), &t, Kind::Failed);
         assert!(
             !matches!(out, Outcome::Quiet(_)),
             "a failure after a ready line still alerts: {out:?}"
@@ -1727,13 +1730,13 @@ cli = "/bin/sh"
     fn quiet_hours_replay_a_stuck_or_ready_incident_as_itself() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared.config);
         // A stuck task that finished during quiet hours is not replayed.
         shared.db.upsert_task("demo-s", "/repo", None).unwrap();
         shared.db.set_status("demo-s", "running").unwrap();
         let stuck = shared.db.get_task("demo-s").unwrap().unwrap();
         assert_eq!(
-            incident(&shared, &cfg(&shared), &stuck, Kind::Stuck(3 * 3600)),
+            incident(&shared, &cfg(&shared.config), &stuck, Kind::Stuck(3 * 3600)),
             Outcome::Held
         );
         // A ready pull request is held, and not yet recorded as told.
@@ -1747,7 +1750,7 @@ cli = "/bin/sh"
             summary: "head abc1234 · 3 checks passed · atr/review-cli success".into(),
         };
         assert_eq!(
-            incident(&shared, &cfg(&shared), &ready_task, ready),
+            incident(&shared, &cfg(&shared.config), &ready_task, ready),
             Outcome::Held
         );
         assert!(
@@ -1777,7 +1780,7 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
         let shared = shared_with("", false);
-        failed_task(&shared, "demo-9", "boom");
+        failed_task(&shared.db, "demo-9", "boom");
         let press = |data: &str| {
             let cb = json!({"callback_query":{"from":{"id":42},"data":data,"message":{"message_id":3,"chat":{"id":42,"type":"private"}}}});
             super::super::handle_update(&shared, &cb).unwrap()
@@ -1849,7 +1852,7 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
         let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
-        let t = failed_task(&shared, "demo-arm", "Could not resolve host: github.com");
+        let t = failed_task(&shared.db, "demo-arm", "Could not resolve host: github.com");
         shared
             .db
             .set_provider_session("demo-arm", Some("claude"), None)
@@ -1857,7 +1860,7 @@ cli = "/bin/sh"
         shared.db.set_pin_strict("demo-arm", true).unwrap();
         let t = shared.db.get_task("demo-arm").unwrap().unwrap_or(t);
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Posted,
             "no automatic retry for a strict pin"
         );
@@ -1885,8 +1888,8 @@ cli = "/bin/sh"
     fn a_watch_turn_reply_carries_the_buttons_and_a_failed_one_still_reports() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
-        let t = failed_task(&shared, "demo-10", "boom");
-        incident(&shared, &cfg(&shared), &t, Kind::Failed);
+        let t = failed_task(&shared.db, "demo-10", "boom");
+        incident(&shared, &cfg(&shared.config), &t, Kind::Failed);
         let run = shared.db.start_run("tg42", "grok", "").unwrap();
         let ids: Vec<i64> = shared
             .db
@@ -1920,14 +1923,14 @@ cli = "/bin/sh"
     fn a_diagnosis_turn_runs_as_a_chat_session_with_the_chat_deny_rules() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
-        let t = failed_task(&shared, "demo-d", "boom");
+        let t = failed_task(&shared.db, "demo-d", "boom");
         assert!(matches!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::AskedAssistant(_)
         ));
         let session = shared.db.get_task("tg42").unwrap().unwrap();
         assert_eq!(session.source_kind, "telegram");
-        assert!(crate::deny::applies(&cfg(&shared), &session));
+        assert!(crate::deny::applies(&cfg(&shared.config), &session));
         assert_eq!(
             shared.db.pending_messages("tg42").unwrap()[0].source,
             WATCH_SOURCE
@@ -1940,14 +1943,14 @@ cli = "/bin/sh"
         // own plain card with buttons.
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
-        let a = failed_task(&shared, "demo-b1", "boom");
-        let b = failed_task(&shared, "demo-b2", "bang");
+        let a = failed_task(&shared.db, "demo-b1", "boom");
+        let b = failed_task(&shared.db, "demo-b2", "bang");
         assert!(matches!(
-            incident(&shared, &cfg(&shared), &a, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &a, Kind::Failed),
             Outcome::AskedAssistant(_)
         ));
         assert_eq!(
-            incident(&shared, &cfg(&shared), &b, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &b, Kind::Failed),
             Outcome::Posted
         );
         assert_eq!(shared.db.pending_messages("tg42").unwrap().len(), 1);
@@ -1961,8 +1964,8 @@ cli = "/bin/sh"
     fn a_turn_mixing_a_user_message_and_an_incident_gives_the_incident_its_own_card() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
-        let t = failed_task(&shared, "demo-m", "boom");
-        incident(&shared, &cfg(&shared), &t, Kind::Failed);
+        let t = failed_task(&shared.db, "demo-m", "boom");
+        incident(&shared, &cfg(&shared.config), &t, Kind::Failed);
         shared
             .submit_with(
                 "tg42",
@@ -2018,7 +2021,7 @@ cli = "/bin/sh"
     fn a_pending_retry_checks_its_guards_again_when_it_runs() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("auto_actions = [\"retry_flake\"]", false);
-        let t = failed_task(&shared, "demo-g", "Could not resolve host: github.com");
+        let t = failed_task(&shared.db, "demo-g", "Could not resolve host: github.com");
         shared.run.inflight.lock().unwrap().insert(
             "demo-g".into(),
             crate::app::InFlight {
@@ -2030,7 +2033,7 @@ cli = "/bin/sh"
             },
         );
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::RetryPending
         );
         shared.run.inflight.lock().unwrap().remove("demo-g");
@@ -2053,8 +2056,8 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
         shared.config.write().telegram.agent.enabled = true;
-        let t = failed_task(&shared, "demo-x", "boom");
-        incident(&shared, &cfg(&shared), &t, Kind::Failed);
+        let t = failed_task(&shared.db, "demo-x", "boom");
+        incident(&shared, &cfg(&shared.config), &t, Kind::Failed);
         let run = shared.db.start_run("tg42", "grok", "").unwrap();
         let ids: Vec<i64> = shared
             .db
@@ -2064,7 +2067,7 @@ cli = "/bin/sh"
             .map(|m| m.id)
             .collect();
         shared.db.mark_consumed(&ids, run).unwrap();
-        assert!(run_has_watch(&shared, run));
+        assert!(run_has_watch(&shared.db, run));
         shared
             .db
             .insert_event(
@@ -2092,20 +2095,20 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
         shared.config.write().telegram.watch.enabled = false;
-        let st = handle_watch(&shared, 42, &[]).text;
+        let st = handle_watch(&shared.config, &shared.db, 42, &[]).text;
         assert!(st.contains("watch: off"), "{st}");
         // Off in the config: /watch on cannot turn it on, nothing is read.
-        let refused = handle_watch(&shared, 42, &["on"]).text;
+        let refused = handle_watch(&shared.config, &shared.db, 42, &["on"]).text;
         assert!(refused.contains("enabled = true"), "{refused}");
-        assert!(!enabled(&shared.db, &cfg(&shared)));
+        assert!(!enabled(&shared.db, &cfg(&shared.config)));
         shared.config.write().telegram.watch.enabled = true;
-        let on = handle_watch(&shared, 42, &["on"]).text;
+        let on = handle_watch(&shared.config, &shared.db, 42, &["on"]).text;
         assert!(
             on.contains("watch: on") && on.contains("Telegram chat 42"),
             "{on}"
         );
-        assert!(enabled(&shared.db, &cfg(&shared)));
-        let off = handle_watch(&shared, 42, &["off"]).text;
+        assert!(enabled(&shared.db, &cfg(&shared.config)));
+        let off = handle_watch(&shared.config, &shared.db, 42, &["off"]).text;
         assert!(off.contains("watch: off"), "{off}");
     }
 
@@ -2113,14 +2116,14 @@ cli = "/bin/sh"
     fn assistant_turns_stop_at_the_daily_budget() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("max_turns_per_day = 1", true);
-        let t = failed_task(&shared, "demo-13", "assertion failed");
+        let t = failed_task(&shared.db, "demo-13", "assertion failed");
         assert!(matches!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::AskedAssistant(_)
         ));
-        let t = failed_task(&shared, "demo-14", "assertion failed");
+        let t = failed_task(&shared.db, "demo-14", "assertion failed");
         assert_eq!(
-            incident(&shared, &cfg(&shared), &t, Kind::Failed),
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
             Outcome::Posted,
             "budget used: a plain card, no LLM turn"
         );

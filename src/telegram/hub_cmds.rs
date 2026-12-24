@@ -4,6 +4,7 @@
 
 use super::confirm::{apply_edit, usage};
 use super::*;
+use crate::app::{ConfigHandle, ServeState};
 
 #[derive(Debug, Clone)]
 pub(crate) enum HubAction {
@@ -99,15 +100,15 @@ fn after_title(card: &str, line: &str) -> String {
     }
 }
 
-fn known_worker(shared: &Shared, name: &str) -> Option<String> {
-    let cfg = shared.config.read();
+fn known_worker(config: &ConfigHandle, name: &str) -> Option<String> {
+    let cfg = config.read();
     crate::hub_config::find_worker(&cfg.workers, name)
         .ok()
         .map(|w| w.name.clone())
 }
 
 pub(super) fn handle_worker<'a>(
-    shared: &Shared,
+    config: &ConfigHandle,
     chat: i64,
     parts: &mut impl Iterator<Item = &'a str>,
 ) -> Outgoing {
@@ -142,7 +143,7 @@ pub(super) fn handle_worker<'a>(
             )
         }
         "drain" | "undrain" | "remove" => {
-            let Some(name) = known_worker(shared, &name) else {
+            let Some(name) = known_worker(config, &name) else {
                 return text(chat, format!("unknown worker {name}"));
             };
             match sub {
@@ -351,12 +352,17 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> std::result::Result<S
             drain,
             cancel,
         } => drain_now_result(shared, &name, drain, cancel),
-        HubAction::Reassign { repo, issue } => {
-            hub_change(shared, crate::hub_command::Command::Reassign, &repo, issue)
-                .unwrap_or_else(|| crate::hub_command::reassign_result(&shared.db, &repo, issue))
-        }
+        HubAction::Reassign { repo, issue } => hub_change(
+            &shared.config,
+            &shared.serve,
+            crate::hub_command::Command::Reassign,
+            &repo,
+            issue,
+        )
+        .unwrap_or_else(|| crate::hub_command::reassign_result(&shared.db, &repo, issue)),
         HubAction::Reset { repo, issue } => hub_change(
-            shared,
+            &shared.config,
+            &shared.serve,
             crate::hub_command::Command::Reset,
             &repo,
             issue,
@@ -401,13 +407,14 @@ pub(super) fn apply_undrain_with(
 /// A confirmed `/hub reassign` or `/hub reset` on a bot whose hub runs in
 /// another process: sent to that hub (`None` = apply here).
 fn hub_change(
-    shared: &Shared,
+    config: &ConfigHandle,
+    serve: &ServeState,
     command: crate::hub_command::Command,
     repo: &str,
     issue: i64,
 ) -> Option<std::result::Result<String, String>> {
-    let url = crate::hub_command::forward_target(&shared.config, &shared.serve)?;
-    let cfg = shared.config.snapshot();
+    let url = crate::hub_command::forward_target(config, serve)?;
+    let cfg = config.snapshot();
     let req = crate::hub_command::Request {
         repo: repo.to_string(),
         issue,

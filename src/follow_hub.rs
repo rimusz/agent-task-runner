@@ -24,7 +24,7 @@
 //! once per finished upgrade, from the service, so the event does not depend
 //! on the short-lived upgrade process.
 
-use crate::app::Shared;
+use crate::app::{ConfigHandle, Shared};
 use crate::config::Config;
 use crate::db::Db;
 use crate::hub::dash::{version_skew, Skew};
@@ -485,8 +485,8 @@ pub fn event_of(st: &State, host: &str) -> Option<(crate::notify::Event, String)
 }
 
 /// One check in the service. Returns the step it took.
-pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
-    let link = crate::hub_report::delivery(cfg, &shared.db);
+pub fn tick(config: &ConfigHandle, db: &Db, cfg: &Config, now: Timestamp) -> Step {
+    let link = crate::hub_report::delivery(cfg, db);
     let remote_hub = matches!(
         crate::hub_report::target(cfg),
         Some(crate::hub_report::Target::Http { .. })
@@ -499,7 +499,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
     } else {
         cfg.hub_report.worker.as_str()
     };
-    let sent = update(&shared.db, |st| {
+    let sent = update(db, |st| {
         let e = event_of(st, name);
         if e.is_some() {
             st.reported = true;
@@ -523,7 +523,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
         );
     }
     let busy = if cfg.upgrade.follow_hub && remote_hub && crate::hub_report::hub_trusted(cfg) {
-        match crate::idle::busy_of(&shared.db, true) {
+        match crate::idle::busy_of(db, true) {
             Ok(b) if b.is_idle() => None,
             Ok(b) => Some(b.text()),
             Err(e) => Some(format!("work in flight unknown: {e:#}")),
@@ -531,7 +531,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
     } else {
         None
     };
-    let on_disk = (!load(&shared.db).running.is_empty())
+    let on_disk = (!load(db).running.is_empty())
         .then(installed_version)
         .flatten();
     let input = Input {
@@ -546,7 +546,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
     };
     // Decided on what is stored at this moment, in one transaction with the
     // write: an outcome the upgrade process records is never overwritten.
-    let Some(step) = update(&shared.db, |st| {
+    let Some(step) = update(db, |st| {
         let (step, next) = decide(&input, st);
         if next.note != st.note {
             tracing::info!("follow hub: {}", next.note);
@@ -557,10 +557,10 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
         return Step::Wait("the state db could not be read".into());
     };
     if let Step::Go(version) = &step {
-        if let Err(e) = spawn_upgrade(&shared.config.path, cfg, version) {
+        if let Err(e) = spawn_upgrade(&config.path, cfg, version) {
             tracing::warn!("follow hub: could not start the upgrade: {e:#}");
             record(
-                &shared.db,
+                db,
                 &release(crate::VERSION),
                 version,
                 "failed",
@@ -581,7 +581,9 @@ pub async fn follow_loop(shared: Arc<Shared>) {
             !cfg.upgrade.follow_hub && shared.db.meta_get(META).ok().flatten().is_none();
         if !off_and_clean {
             let s = shared.clone();
-            let _ = tokio::task::spawn_blocking(move || tick(&s, &cfg, Timestamp::now())).await;
+            let _ =
+                tokio::task::spawn_blocking(move || tick(&s.config, &s.db, &cfg, Timestamp::now()))
+                    .await;
         }
         tokio::time::sleep(TICK).await;
     }

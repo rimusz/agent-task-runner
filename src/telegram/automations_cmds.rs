@@ -6,7 +6,9 @@
 //! tick, so the bot serves them where it runs (worker or hub service).
 
 use super::*;
+use crate::app::ConfigHandle;
 use crate::automations::{self, Automation, State};
+use crate::db::Db;
 
 pub(super) const AUTOMATIONS_OFF: &str =
     "automations are off; set [telegram.automations] enabled = true";
@@ -41,8 +43,14 @@ impl Scope<'_> {
 }
 
 /// A typed command (`name` from the command table, without the slash).
-pub(super) fn handle(shared: &Shared, chat: i64, name: &str, rest: &str) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn handle(
+    config: &ConfigHandle,
+    db: &Db,
+    chat: i64,
+    name: &str,
+    rest: &str,
+) -> Outgoing {
+    let cfg = config.snapshot();
     if !automations::enabled(&cfg) {
         return reply(chat, AUTOMATIONS_OFF);
     }
@@ -50,15 +58,7 @@ pub(super) fn handle(shared: &Shared, chat: i64, name: &str, rest: &str) -> Outg
         return reply(chat, OWNER_ONLY);
     }
     let origin = super::watch::Target::here(chat).encode();
-    run(
-        shared,
-        &cfg,
-        chat,
-        name,
-        rest,
-        &origin,
-        Scope { origin: None },
-    )
+    run(db, &cfg, chat, name, rest, &origin, Scope { origin: None })
 }
 
 /// An `ATR:` line of the assistant's reply in chat session `session_key`:
@@ -88,7 +88,7 @@ pub(super) fn handle_for_session(
     };
     let name = name.trim_start_matches('/').to_string();
     run(
-        shared,
+        &shared.db,
         &cfg,
         chat,
         &name,
@@ -101,7 +101,7 @@ pub(super) fn handle_for_session(
 }
 
 fn run(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     chat: i64,
     name: &str,
@@ -110,11 +110,11 @@ fn run(
     scope: Scope<'_>,
 ) -> Outgoing {
     let out = match name {
-        "remind" => remind(shared, cfg, chat, rest, origin),
-        "when" => when(shared, cfg, chat, rest, origin),
-        "every" => every(shared, cfg, chat, rest, origin),
-        "automations" => list(shared, cfg, chat, rest, scope),
-        "automation" => one(shared, cfg, chat, rest, scope),
+        "remind" => remind(db, cfg, chat, rest, origin),
+        "when" => when(db, cfg, chat, rest, origin),
+        "every" => every(db, cfg, chat, rest, origin),
+        "automations" => list(db, cfg, chat, rest, scope),
+        "automation" => one(db, cfg, chat, rest, scope),
         _ => Ok(reply(chat, REMIND_USAGE)),
     };
     out.unwrap_or_else(|e| {
@@ -123,13 +123,13 @@ fn run(
     })
 }
 
-fn remind(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+fn remind(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
     let now = jiff::Timestamp::now();
     let (at, spec, text) = match automations::parse_when(rest, &cfg.display_timezone, now) {
         Ok(x) => x,
         Err(e) => return Ok(reply(chat, format!("{e}\n{REMIND_USAGE}"))),
     };
-    let id = shared.db.automation_create(
+    let id = db.automation_create(
         automations::Kind::Remind,
         &spec,
         &text,
@@ -151,14 +151,14 @@ const EVERY_USAGE: &str = "usage: /every <day 09:00 | weekday 09:00 | monday 10:
 
 /// `/every <schedule> <text>`: send the text on a repeating schedule, in
 /// the display time zone, until it is cancelled.
-fn every(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+fn every(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
     let (schedule, text) = match automations::parse_every(rest) {
         Ok(x) => x,
         Err(e) => return Ok(reply(chat, format!("{e}\n{EVERY_USAGE}"))),
     };
     let now = jiff::Timestamp::now();
     let next = schedule.next_after(&cfg.display_timezone, now)?;
-    let id = shared.db.automation_create(
+    let id = db.automation_create(
         automations::Kind::Every,
         &schedule.spec(),
         &text,
@@ -183,7 +183,7 @@ const WHEN_USAGE: &str =
 /// `/when task <key> [note]` and `/when pr <ref> [note]`: tell this chat
 /// once when the task ends or the pull request's checks are green (or it
 /// fails, is merged or closed).
-fn when(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+fn when(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
     let mut words = rest.split_whitespace();
     let what = words.next().unwrap_or("").to_ascii_lowercase();
     let target = words.next().unwrap_or("");
@@ -193,7 +193,7 @@ fn when(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> R
     }
     match what.as_str() {
         "task" => {
-            let Some(task) = shared.db.get_task(target)? else {
+            let Some(task) = db.get_task(target)? else {
                 return Ok(reply(chat, format!("unknown task {target}")));
             };
             // Shadow runs and chat sessions send no events a wait could hear.
@@ -217,13 +217,8 @@ fn when(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> R
             } else {
                 note.as_str()
             };
-            let id = shared.db.automation_create(
-                automations::Kind::WhenTask,
-                target,
-                text,
-                origin,
-                None,
-            )?;
+            let id =
+                db.automation_create(automations::Kind::WhenTask, target, text, origin, None)?;
             Ok(reply(
                 chat,
                 format!("🔔 #{id}: I will tell you here when task {target} ends.\n/automation {id} cancel to drop it"),
@@ -239,7 +234,7 @@ fn when(shared: &Shared, cfg: &Config, chat: i64, rest: &str, origin: &str) -> R
             } else {
                 note.as_str()
             };
-            let id = shared.db.automation_create(
+            let id = db.automation_create(
                 automations::Kind::WhenPr,
                 &url,
                 text,
@@ -315,21 +310,15 @@ fn line(cfg: &Config, a: &Automation) -> String {
     }
 }
 
-fn list(
-    shared: &Shared,
-    cfg: &Config,
-    chat: i64,
-    rest: &str,
-    scope: Scope<'_>,
-) -> Result<Outgoing> {
+fn list(db: &Db, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -> Result<Outgoing> {
     let all = match rest {
         "" => false,
         "all" => true,
         _ => return Ok(reply(chat, "usage: /automations [all]")),
     };
     let rows: Vec<Automation> = match scope.origin {
-        None => shared.db.automations_list(all, LIST_MAX)?,
-        Some(o) => shared.db.automations_list_from(o, all, LIST_MAX)?,
+        None => db.automations_list(all, LIST_MAX)?,
+        Some(o) => db.automations_list_from(o, all, LIST_MAX)?,
     };
     if rows.is_empty() {
         return Ok(reply(
@@ -353,7 +342,7 @@ fn list(
     Ok(reply(chat, text))
 }
 
-fn one(shared: &Shared, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -> Result<Outgoing> {
+fn one(db: &Db, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -> Result<Outgoing> {
     let words: Vec<&str> = rest.split_whitespace().collect();
     let usage = "usage: /automation <n> [cancel]";
     let Some(id) = words
@@ -362,7 +351,7 @@ fn one(shared: &Shared, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -
     else {
         return Ok(reply(chat, usage));
     };
-    let Some(a) = shared.db.automation_get(id)?.filter(|a| scope.sees(a)) else {
+    let Some(a) = db.automation_get(id)?.filter(|a| scope.sees(a)) else {
         return Ok(reply(chat, format!("no automation #{id}")));
     };
     match words.get(1..) {
@@ -382,7 +371,7 @@ fn one(shared: &Shared, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -
             .to_string(),
         )),
         Some(["cancel"]) => {
-            if shared.db.automation_cancel(id)? {
+            if db.automation_cancel(id)? {
                 Ok(reply(
                     chat,
                     format!("✖ automation #{id} cancelled: {}", a.text),

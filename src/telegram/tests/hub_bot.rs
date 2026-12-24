@@ -182,7 +182,7 @@ fn a_backoff_ends_when_the_bot_is_turned_off() {
         .build()
         .unwrap();
     // On: the whole (short) backoff is slept.
-    assert!(!rt.block_on(backoff_while_on(&s, Duration::from_millis(50))));
+    assert!(!rt.block_on(backoff_while_on(&s.config, Duration::from_millis(50))));
     let s2 = s.clone();
     let off = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
@@ -190,7 +190,7 @@ fn a_backoff_ends_when_the_bot_is_turned_off() {
     });
     let t0 = std::time::Instant::now();
     let early = rt.block_on(backoff_while_on(
-        &s,
+        &s.config,
         Duration::from_secs(CONFLICT_BACKOFF_SECS),
     ));
     off.join().unwrap();

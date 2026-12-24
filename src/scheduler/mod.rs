@@ -130,7 +130,15 @@ pub(crate) fn notify_run(
         // The chat or thread that started the task still gets its line.
         let card = crate::telegram::alert::build_task_alert(&shared.db, cfg, event, body, &snap);
         let watch_to = crate::telegram::watch::target(&shared.db, cfg);
-        crate::telegram::report_back_watched(shared, cfg, event, &card, &snap, watch_to.as_ref());
+        crate::telegram::report_back_watched(
+            &shared.db,
+            &shared.fleet,
+            cfg,
+            event,
+            &card,
+            &snap,
+            watch_to.as_ref(),
+        );
         return;
     }
     let card = crate::telegram::alert::build_task_alert(&shared.db, cfg, event, body, &snap);

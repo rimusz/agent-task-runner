@@ -10,6 +10,8 @@
 //! touches tasks.
 
 use super::*;
+use crate::app::ConfigHandle;
+use crate::db::Db;
 use crate::items::{self, Item, Status};
 use crate::util::ResultLogExt;
 
@@ -39,15 +41,21 @@ fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
 }
 
 /// Run one items command (`name` from the command table, without the slash).
-pub(super) fn handle(shared: &Shared, chat: i64, name: &str, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn handle(
+    config: &ConfigHandle,
+    db: &Db,
+    chat: i64,
+    name: &str,
+    args: &[&str],
+) -> Outgoing {
+    let cfg = config.snapshot();
     if !items::enabled(&cfg) {
         return reply(chat, ITEMS_OFF);
     }
     if super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(chat, OWNER_ONLY);
     }
-    run(shared, chat, name, args, OWNER_SCOPE)
+    run(db, chat, name, args, OWNER_SCOPE)
 }
 
 /// An items command from an `ATR:` line of the assistant's reply in the
@@ -84,7 +92,7 @@ pub(super) fn handle_for_session(
         origin: Some(&origin),
         author: "assistant",
     };
-    run(shared, chat, &name, &parts.collect::<Vec<_>>(), scope)
+    run(&shared.db, chat, &name, &parts.collect::<Vec<_>>(), scope)
 }
 
 /// With owners listed (and the agent on), whether a chat session belongs to
@@ -130,21 +138,20 @@ const OWNER_SCOPE: Scope<'static> = Scope {
 
 impl Scope<'_> {
     /// The item, when this scope may see it.
-    fn get(&self, shared: &Shared, id: i64) -> Result<Option<Item>> {
-        Ok(shared
-            .db
+    fn get(&self, db: &Db, id: i64) -> Result<Option<Item>> {
+        Ok(db
             .item_get(id)?
             .filter(|it| self.origin.is_none_or(|o| it.origin == o)))
     }
 }
 
-fn run(shared: &Shared, chat: i64, name: &str, args: &[&str], scope: Scope<'_>) -> Outgoing {
+fn run(db: &Db, chat: i64, name: &str, args: &[&str], scope: Scope<'_>) -> Outgoing {
     let out = match name {
-        "items" => list(shared, chat, args, scope),
-        "item" => item(shared, chat, args, scope),
+        "items" => list(db, chat, args, scope),
+        "item" => item(db, chat, args, scope),
         // The owner closes items; never an `ATR:` line.
-        "done" if scope.origin.is_none() => done(shared, chat, args),
-        "needs_you" => needs_you(shared, chat, args, scope),
+        "done" if scope.origin.is_none() => done(db, chat, args),
+        "needs_you" => needs_you(db, chat, args, scope),
         _ => Ok(reply(chat, "usage: /items [all]")),
     };
     out.unwrap_or_else(|e| {
@@ -191,20 +198,17 @@ fn line(it: &Item) -> String {
     s
 }
 
-fn list(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
+fn list(db: &Db, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     let all = match args {
         [] => false,
         ["all"] => true,
         _ => return Ok(reply(chat, "usage: /items [all]")),
     };
     let (rows, counts) = match scope.origin {
-        None => (
-            shared.db.items_list(!all, LIST_MAX)?,
-            shared.db.item_counts()?,
-        ),
+        None => (db.items_list(!all, LIST_MAX)?, db.item_counts()?),
         // One chat's open items (an `ATR:` line).
         Some(o) => {
-            let rows = shared.db.items_open_from(o, LIST_MAX)?;
+            let rows = db.items_open_from(o, LIST_MAX)?;
             let mut c = items::Counts::default();
             for it in &rows {
                 c.add(it.status, 1);
@@ -244,7 +248,7 @@ fn item_usage() -> &'static str {
     "usage: /item <n> · /item <n> note <text> · /item new <title> [| what done means]"
 }
 
-fn item(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
+fn item(db: &Db, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     match args {
         ["new", rest @ ..] => {
             let text = rest.join(" ");
@@ -256,11 +260,11 @@ fn item(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<O
                 return Ok(reply(chat, item_usage()));
             }
             let origin = super::watch::Target::here(chat).encode();
-            let id = shared.db.item_create(title, done_means, &origin)?;
-            detail(shared, chat, id, Some("Added."))
+            let id = db.item_create(title, done_means, &origin)?;
+            detail(db, chat, id, Some("Added."))
         }
         [n] => match item_number(n) {
-            Some(id) if scope.get(shared, id)?.is_some() => detail(shared, chat, id, None),
+            Some(id) if scope.get(db, id)?.is_some() => detail(db, chat, id, None),
             Some(id) => Ok(reply(chat, format!("no item #{id}"))),
             None => Ok(reply(chat, item_usage())),
         },
@@ -268,11 +272,11 @@ fn item(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<O
             let Some(id) = item_number(n) else {
                 return Ok(reply(chat, item_usage()));
             };
-            if scope.get(shared, id)?.is_none() {
+            if scope.get(db, id)?.is_none() {
                 return Ok(reply(chat, format!("no item #{id}")));
             }
-            match shared.db.item_comment(id, scope.author, &rest.join(" "))? {
-                Some(_) => detail(shared, chat, id, Some("Noted.")),
+            match db.item_comment(id, scope.author, &rest.join(" "))? {
+                Some(_) => detail(db, chat, id, Some("Noted.")),
                 None => Ok(reply(chat, format!("no item #{id}"))),
             }
         }
@@ -280,7 +284,7 @@ fn item(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<O
     }
 }
 
-fn done(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
+fn done(db: &Db, chat: i64, args: &[&str]) -> Result<Outgoing> {
     let Some(id) = args
         .first()
         .and_then(|n| item_number(n))
@@ -288,25 +292,21 @@ fn done(shared: &Shared, chat: i64, args: &[&str]) -> Result<Outgoing> {
     else {
         return Ok(reply(chat, "usage: /done <n>"));
     };
-    if !shared.db.item_set_status(id, Status::Done)? {
+    if !db.item_set_status(id, Status::Done)? {
         return Ok(reply(chat, format!("no item #{id}")));
     }
-    let title = shared
-        .db
-        .item_get(id)?
-        .map(|it| it.title)
-        .unwrap_or_default();
+    let title = db.item_get(id)?.map(|it| it.title).unwrap_or_default();
     Ok(reply(chat, format!("✅ #{id} done: {title}")))
 }
 
-fn needs_you(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
+fn needs_you(db: &Db, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     let Some(id) = args.first().and_then(|n| item_number(n)) else {
         return Ok(reply(
             chat,
             "usage: /needs_you <n> [question [| option | option …]]",
         ));
     };
-    if scope.get(shared, id)?.is_none() {
+    if scope.get(db, id)?.is_none() {
         return Ok(reply(chat, format!("no item #{id}")));
     }
     let rest = args[1..].join(" ");
@@ -314,20 +314,20 @@ fn needs_you(shared: &Shared, chat: i64, args: &[&str], scope: Scope<'_>) -> Res
     let question = pieces.next().unwrap_or("");
     let options: Vec<String> = pieces.map(String::from).collect();
     let found = if question.is_empty() && options.is_empty() {
-        shared.db.item_set_status(id, Status::NeedsYou)?
+        db.item_set_status(id, Status::NeedsYou)?
     } else {
-        shared.db.item_needs_you(id, question, &options)?
+        db.item_needs_you(id, question, &options)?
     };
     if !found {
         return Ok(reply(chat, format!("no item #{id}")));
     }
-    detail(shared, chat, id, None)
+    detail(db, chat, id, None)
 }
 
 /// One item: status, what done means, the open question with its quick
 /// replies, links and the newest comments.
-fn detail(shared: &Shared, chat: i64, id: i64, head: Option<&str>) -> Result<Outgoing> {
-    let Some(it) = shared.db.item_get(id)? else {
+fn detail(db: &Db, chat: i64, id: i64, head: Option<&str>) -> Result<Outgoing> {
+    let Some(it) = db.item_get(id)? else {
         return Ok(reply(chat, format!("no item #{id}")));
     };
     let mut text = String::new();
@@ -349,7 +349,7 @@ fn detail(shared: &Shared, chat: i64, id: i64, head: Option<&str>) -> Result<Out
     if it.status == Status::NeedsYou && !it.question.is_empty() {
         text.push_str(&format!("needs you: {}\n", it.question));
     }
-    let links = shared.db.item_links(id)?;
+    let links = db.item_links(id)?;
     if !links.is_empty() {
         let l: Vec<String> = links
             .iter()
@@ -357,7 +357,7 @@ fn detail(shared: &Shared, chat: i64, id: i64, head: Option<&str>) -> Result<Out
             .collect();
         text.push_str(&format!("links: {}\n", l.join(" · ")));
     }
-    let comments = shared.db.item_comments(id)?;
+    let comments = db.item_comments(id)?;
     if !comments.is_empty() {
         let skip = comments.len().saturating_sub(COMMENTS_SHOWN);
         text.push_str("notes:\n");
@@ -434,12 +434,13 @@ pub(crate) fn answer_status(choice: &str) -> Status {
 /// goes to [`answer_status`]. A button of a question that was answered
 /// or changed since changes nothing.
 pub(super) fn quick_reply(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     data: &str,
     message_id: Option<i64>,
 ) -> Outgoing {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let settle = |text: String, toast: &str| Outgoing {
         chat_id: chat,
         text,
@@ -469,7 +470,7 @@ pub(super) fn quick_reply(
         return settle("that button is not valid".into(), "Invalid");
     };
     let answered = (|| -> Result<Option<(Item, String, Status)>> {
-        let Some(it) = shared.db.item_get(id)? else {
+        let Some(it) = db.item_get(id)? else {
             return Ok(None);
         };
         if it.status != Status::NeedsYou || question_check(&it) != check {
@@ -479,10 +480,7 @@ pub(super) fn quick_reply(
             return Ok(None);
         };
         let then = answer_status(&choice);
-        if !shared
-            .db
-            .item_answer(id, &it.question, &it.options, &choice, then)?
-        {
+        if !db.item_answer(id, &it.question, &it.options, &choice, then)? {
             return Ok(None);
         }
         Ok(Some((it, choice, then)))
@@ -517,30 +515,32 @@ pub(super) fn quick_reply(
 /// `/add`, `/code`, `/test`, or a Confirm of the assistant's proposal),
 /// linked to the task. None while items are off, or when it could not be
 /// made: the task is queued either way, and an error is only logged.
-pub(super) fn item_for_new_task(shared: &Shared, chat: i64, key: &str, title: &str) -> Option<i64> {
-    if !items::enabled(&shared.config.read()) {
+pub(super) fn item_for_new_task(
+    config: &ConfigHandle,
+    db: &Db,
+    chat: i64,
+    key: &str,
+    title: &str,
+) -> Option<i64> {
+    if !items::enabled(&config.read()) {
         return None;
     }
     let origin = super::watch::Target::here(chat).encode();
     let title = if title.trim().is_empty() { key } else { title };
-    let made = shared
-        .db
-        .item_create_linked(title, "", &origin, items::LinkKind::Task, key);
+    let made = db.item_create_linked(title, "", &origin, items::LinkKind::Task, key);
     match made {
         Ok(id) => Some(id),
         Err(e) => {
             tracing::warn!(task = %key, "items: no item for the new task: {e:#}");
-            shared
-                .db
-                .meta_set(
-                    items::LAST_ERROR_KEY,
-                    &format!(
-                        "{} {}",
-                        crate::db::now_rfc3339(),
-                        items::clean(&format!("{e:#}"), 300)
-                    ),
-                )
-                .or_log("db.meta_set");
+            db.meta_set(
+                items::LAST_ERROR_KEY,
+                &format!(
+                    "{} {}",
+                    crate::db::now_rfc3339(),
+                    items::clean(&format!("{e:#}"), 300)
+                ),
+            )
+            .or_log("db.meta_set");
             None
         }
     }
@@ -548,18 +548,13 @@ pub(super) fn item_for_new_task(shared: &Shared, chat: i64, key: &str, title: &s
 
 /// The item made for a task that then could not be queued: cancelled with
 /// a note, so it does not stay open. Errors are only logged.
-pub(super) fn cancel_unqueued_item(shared: &Shared, item: Option<i64>, key: &str) {
+pub(super) fn cancel_unqueued_item(db: &Db, item: Option<i64>, key: &str) {
     let Some(id) = item else {
         return;
     };
-    let done = shared
-        .db
+    let done = db
         .item_set_status(id, Status::Cancelled)
-        .and_then(|_| {
-            shared
-                .db
-                .item_comment(id, "atr", &format!("task {key} was not queued"))
-        });
+        .and_then(|_| db.item_comment(id, "atr", &format!("task {key} was not queued")));
     if let Err(e) = done {
         tracing::warn!(task = %key, "items: item #{id} not cancelled: {e:#}");
     }

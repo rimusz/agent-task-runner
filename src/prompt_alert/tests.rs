@@ -1053,7 +1053,7 @@ events = ["human_prompt"]
     );
 
     // Flush fails against unreachable Telegram -> outbox row MUST remain with tries = 1.
-    flush_hub_alerts_at(&shared, &cfg, t0);
+    flush_hub_alerts_at(&shared.db, &shared.serve, &cfg, t0);
     let out = pending_outbox(&shared.db);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].tries, 1);
@@ -1061,11 +1061,21 @@ events = ["human_prompt"]
     assert!(!out[0].next_try_at.is_empty());
 
     // Before backoff elapses, flush skips it (tries stays 1).
-    flush_hub_alerts_at(&shared, &cfg, t0 + SignedDuration::from_secs(10));
+    flush_hub_alerts_at(
+        &shared.db,
+        &shared.serve,
+        &cfg,
+        t0 + SignedDuration::from_secs(10),
+    );
     assert_eq!(pending_outbox(&shared.db)[0].tries, 1);
 
     // After 24h of failures, outbox drops it cleanly.
-    flush_hub_alerts_at(&shared, &cfg, t0 + SignedDuration::from_hours(25));
+    flush_hub_alerts_at(
+        &shared.db,
+        &shared.serve,
+        &cfg,
+        t0 + SignedDuration::from_hours(25),
+    );
     assert!(pending_outbox(&shared.db).is_empty());
 }
 
@@ -1284,7 +1294,7 @@ events = ["human_prompt", "login_health"]
     assert_eq!(pending_outbox(&shared.db).len(), 2);
 
     // Flush hands both to the chat bot and empties the outbox.
-    flush_hub_alerts(&shared, &cfg);
+    flush_hub_alerts(&shared.db, &shared.serve, &cfg);
     assert!(pending_outbox(&shared.db).is_empty());
 
     // Verify helper formatting edge cases.

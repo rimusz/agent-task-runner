@@ -79,7 +79,7 @@ fn an_assistant_answer_comes_back_through_the_hubs_bot_with_its_confirm() {
     // The hub's bot sent the "thinking" message for the turn.
     let outs = say(&m.hub, &tg_msg("can you change the port?"));
     for o in outs {
-        crate::telegram::send_outgoing_for_test(&m.hub, o);
+        crate::telegram::send_outgoing_for_test(&m.hub.config, &m.hub.db, o);
     }
     assert!(m
         .hub
@@ -155,7 +155,7 @@ fn an_assistant_answer_comes_back_through_the_hubs_bot_with_its_confirm() {
 /// The hub's bot sent the "thinking" message for a new turn of chat 42.
 fn thinking_up(m: &Mesh, text: &str) {
     for o in say(&m.hub, &tg_msg(text)) {
-        crate::telegram::send_outgoing_for_test(&m.hub, o);
+        crate::telegram::send_outgoing_for_test(&m.hub.config, &m.hub.db, o);
     }
     assert!(interim_up(m), "the thinking message is up");
 }
@@ -428,7 +428,7 @@ fn a_later_row_of_an_answer_leaves_the_next_turns_thinking_message() {
                 // "thinking" message posted.
                 tokio::task::spawn_blocking(move || {
                     for o in say(&hub, &tg_msg("and the next question")) {
-                        crate::telegram::send_outgoing_for_test(&hub, o);
+                        crate::telegram::send_outgoing_for_test(&hub.config, &hub.db, o);
                     }
                 })
                 .await
@@ -549,7 +549,7 @@ fn a_thinking_message_recorded_during_the_answer_send_is_taken_down() {
     let hub = m.hub.clone();
     let thinking = std::thread::spawn(move || {
         for o in outs {
-            crate::telegram::send_outgoing_for_test(&hub, o);
+            crate::telegram::send_outgoing_for_test(&hub.config, &hub.db, o);
         }
     });
     let hcfg = m.hub.config.snapshot();
@@ -957,14 +957,14 @@ fn a_thinking_message_with_no_answer_for_an_hour_says_so() {
     let hcfg = m.hub.config.snapshot();
     let now = jiff::Timestamp::now().as_second();
     assert_eq!(
-        crate::telegram::expire_hub_interims(&m.hub, &hcfg.telegram, now),
+        crate::telegram::expire_hub_interims(&m.hub.db, &hcfg.telegram, now),
         0,
         "not yet"
     );
     assert!(interim_up(&m));
     let later = now + crate::telegram::NO_ANSWER_SECS + 1;
     assert_eq!(
-        crate::telegram::expire_hub_interims(&m.hub, &hcfg.telegram, later),
+        crate::telegram::expire_hub_interims(&m.hub.db, &hcfg.telegram, later),
         1
     );
     assert!(!interim_up(&m));

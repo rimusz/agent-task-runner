@@ -696,7 +696,11 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
     let db = &shared.db;
     crate::hub_chat::prune(db);
     if crate::hub_chat::routes_here(&shared.config, &shared.serve) {
-        crate::telegram::expire_hub_interims(shared, &cfg.telegram, Timestamp::now().as_second());
+        crate::telegram::expire_hub_interims(
+            &shared.db,
+            &cfg.telegram,
+            Timestamp::now().as_second(),
+        );
     }
     let now = Timestamp::now();
     for (id, at) in db.meta_with_prefix(SENT).unwrap_or_default() {
@@ -748,10 +752,11 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                     .then(|| crate::telegram::parse_tg_target(&a.reply_to))
                     .flatten();
                 let mark = target
-                    .map(|(chat, thread)| crate::telegram::interim_mark(shared, chat, thread));
+                    .map(|(chat, thread)| crate::telegram::interim_mark(&shared.db, chat, thread));
                 let sending = std::time::Instant::now();
                 let delivery = crate::telegram::send_task_reply(
-                    shared,
+                    &shared.config,
+                    &shared.db,
                     cfg,
                     &a.reply_to,
                     &a.text,
@@ -822,7 +827,7 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                         ) {
                             if gave_up || refused {
                                 crate::telegram::fail_hub_interim(
-                                    shared,
+                                    &shared.db,
                                     &cfg.telegram,
                                     chat,
                                     thread,
@@ -830,7 +835,7 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                                 );
                             } else {
                                 crate::telegram::end_hub_interim_for(
-                                    shared,
+                                    &shared.db,
                                     &cfg.telegram,
                                     chat,
                                     thread,

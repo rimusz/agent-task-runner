@@ -14,7 +14,7 @@
 //! retries never duplicate a channel that already succeeded).
 
 use super::{LoginState, LoginStatus, PromptKind, PromptState};
-use crate::app::Shared;
+use crate::app::ServeState;
 use crate::config::Config;
 use crate::db::Db;
 use crate::notify::{DeliveryOutcome, Event};
@@ -121,39 +121,37 @@ pub fn take_report(
 /// chat/channel settled without retry so delivered messages are never
 /// duplicated. Only clearly retryable failures (DNS/connect, 429, 5xx) remain
 /// in the outbox with backoff retry (up to 24 hours).
-pub fn flush_hub_alerts(shared: &Shared, cfg: &Config) {
-    flush_hub_alerts_with_timeout(shared, cfg, Timestamp::now(), None);
+pub fn flush_hub_alerts(db: &Db, serve: &ServeState, cfg: &Config) {
+    flush_hub_alerts_with_timeout(db, serve, cfg, Timestamp::now(), None);
 }
 
 #[doc(hidden)]
 pub fn flush_hub_alerts_with_timeout(
-    shared: &Shared,
+    db: &Db,
+    serve: &ServeState,
     cfg: &Config,
     now: Timestamp,
     http_timeout: Option<Duration>,
 ) {
-    if !shared.role().runs_hub() || !cfg.hub.enabled {
+    if !serve.role().runs_hub() || !cfg.hub.enabled {
         return;
     }
-    let mut rows = shared
-        .db
-        .meta_with_prefix(META_OUTBOX_PREFIX)
-        .unwrap_or_default();
+    let mut rows = db.meta_with_prefix(META_OUTBOX_PREFIX).unwrap_or_default();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (id, raw) in rows {
         let key = format!("{META_OUTBOX_PREFIX}{id}");
         let Ok(mut alert) = serde_json::from_str::<HubAlert>(&raw) else {
-            shared.db.meta_delete(&key).or_log("db.meta_delete");
+            db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         };
         let Ok(event) = Event::parse_in(&alert.event, "prompt_alert") else {
-            shared.db.meta_delete(&key).or_log("db.meta_delete");
+            db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         };
         let persist = |a: &HubAlert| {
             if let Ok(text) = serde_json::to_string(a) {
-                shared.db.meta_set(&key, &text).or_log("db.meta_set");
+                db.meta_set(&key, &text).or_log("db.meta_set");
             }
         };
 
@@ -171,7 +169,7 @@ pub fn flush_hub_alerts_with_timeout(
                 key = %alert.task_key,
                 "hub: prompt/login alert dropped after 24h in outbox"
             );
-            shared.db.meta_delete(&key).or_log("db.meta_delete");
+            db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         }
 
@@ -294,7 +292,7 @@ pub fn flush_hub_alerts_with_timeout(
                     "hub: prompt/login alert delivered"
                 );
             }
-            shared.db.meta_delete(&key).or_log("db.meta_delete");
+            db.meta_delete(&key).or_log("db.meta_delete");
         } else {
             let err = retry_errs.join("; ");
             let age =
@@ -305,7 +303,7 @@ pub fn flush_hub_alerts_with_timeout(
                     key = %alert.task_key,
                     "hub: prompt/login alert dropped after 24h of retryable failures: {err}"
                 );
-                shared.db.meta_delete(&key).or_log("db.meta_delete");
+                db.meta_delete(&key).or_log("db.meta_delete");
             } else {
                 alert.tries = alert.tries.saturating_add(1);
                 let max_backoff: i64 = 15 * 60;
@@ -326,8 +324,8 @@ pub fn flush_hub_alerts_with_timeout(
 }
 
 #[cfg(test)]
-pub(crate) fn flush_hub_alerts_at(shared: &Shared, cfg: &Config, now: Timestamp) {
-    flush_hub_alerts_with_timeout(shared, cfg, now, None);
+pub(crate) fn flush_hub_alerts_at(db: &Db, serve: &ServeState, cfg: &Config, now: Timestamp) {
+    flush_hub_alerts_with_timeout(db, serve, cfg, now, None);
 }
 
 /// Read currently queued hub alerts without flushing (for tests).

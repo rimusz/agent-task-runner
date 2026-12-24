@@ -1,5 +1,6 @@
 use crate::app::Shared;
 use crate::config::Config;
+use crate::db::Db;
 use crate::providers::hit_ratio_from_sums;
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -268,7 +269,7 @@ pub fn snapshot_period(
         if live {
             let mut j = task_json(&cfg, t, "running", cached_last);
             j["title"] = json!(redact(&t.title, &secret_refs));
-            j["progress"] = json!(progress_for(shared, t, &secrets));
+            j["progress"] = json!(progress_for(&shared.db, t, &secrets));
             running.push(j);
         } else if t.status == "queued" || t.status == "held" {
             let mut j = task_json(&cfg, t, t.status.as_str(), cached_last);
@@ -559,7 +560,7 @@ pub fn snapshot_period(
         "success_rate": (runs_today > 0).then(|| (ok_today as f64 / runs_today as f64 * 100.0).round()),
     });
 
-    let savings = crate::usage::report_filtered(shared, period, repo)
+    let savings = crate::usage::report_filtered(&shared.config, &shared.db, period, repo)
         .map(|r| r.to_json())
         .unwrap_or_else(|_| json!({"period": period.label(), "by_provider": [], "by_day": []}));
     let repos = repo_rows(&cfg, &shared.config.path);
@@ -1030,20 +1031,19 @@ pub(crate) fn first_line(body: &str, max: usize) -> String {
 }
 
 /// One-line hint from the latest event of the task's open run.
-pub(crate) fn progress_for(shared: &Shared, t: &crate::db::Task, secrets: &[String]) -> String {
-    let Some(run) = shared
-        .db
+pub(crate) fn progress_for(db: &Db, t: &crate::db::Task, secrets: &[String]) -> String {
+    let Some(run) = db
         .list_runs(Some(&t.key))
         .ok()
         .and_then(|rs| rs.into_iter().rev().find(|r| r.ended.is_none()))
     else {
         return String::new();
     };
-    progress_for_run(shared, run.id, secrets)
+    progress_for_run(db, run.id, secrets)
 }
 
-pub(crate) fn progress_for_run(shared: &Shared, run_id: i64, secrets: &[String]) -> String {
-    let Some(ev) = shared.db.last_event_for_run(run_id).ok().flatten() else {
+pub(crate) fn progress_for_run(db: &Db, run_id: i64, secrets: &[String]) -> String {
+    let Some(ev) = db.last_event_for_run(run_id).ok().flatten() else {
         return String::new();
     };
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -1681,7 +1681,9 @@ kind = "claude"
                 )
                 .unwrap();
         }
-        let day = crate::usage::report(&shared, &crate::usage::Period::Hours(24)).unwrap();
+        let day =
+            crate::usage::report(&shared.config, &shared.db, &crate::usage::Period::Hours(24))
+                .unwrap();
         let claude = day
             .by_provider
             .iter()
@@ -1693,7 +1695,8 @@ kind = "claude"
         assert_eq!(day.cache_misses.avoidable, 1, "{:?}", day.cache_misses);
         // Two days hold both rows (unless now is just past midnight, when the
         // older one is three days back).
-        let two = crate::usage::report(&shared, &crate::usage::Period::Days(3)).unwrap();
+        let two = crate::usage::report(&shared.config, &shared.db, &crate::usage::Period::Days(3))
+            .unwrap();
         let claude = two
             .by_provider
             .iter()

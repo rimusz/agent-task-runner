@@ -5,6 +5,8 @@
 
 use super::confirm::{apply_edit, usage};
 use super::*;
+use crate::app::ConfigHandle;
+use crate::db::Db;
 
 #[derive(Debug, Clone)]
 pub(crate) enum SharedAction {
@@ -42,8 +44,8 @@ fn text(chat: i64, t: String) -> Outgoing {
 
 /// `/config shared`: the lists, their version, and (on the hub) every
 /// worker's state from a live `/status` read.
-pub(super) fn show(shared: &Shared, chat: i64) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn show(config: &ConfigHandle, db: &Db, chat: i64) -> Outgoing {
+    let cfg = config.snapshot();
     let drifts = if cfg.shared_config.serve {
         crate::worker_cmd::shared_drifts(
             &cfg,
@@ -53,10 +55,7 @@ pub(super) fn show(shared: &Shared, chat: i64) -> Outgoing {
     } else {
         Vec::new()
     };
-    text(
-        chat,
-        crate::shared_config::text(&cfg, Some(&shared.db), &drifts),
-    )
+    text(chat, crate::shared_config::text(&cfg, Some(db), &drifts))
 }
 
 /// `/config pull` (worker): ask the hub now and apply a new version.
@@ -89,7 +88,7 @@ pub(super) fn handle<'a>(
 ) -> Option<Outgoing> {
     let path = &shared.config.path;
     let out = match sub {
-        "shared" | "lists" => show(shared, chat),
+        "shared" | "lists" => show(&shared.config, &shared.db, chat),
         "pull" => pull(shared, chat),
         "class" => match parts.next().unwrap_or("") {
             "set" => {

@@ -104,7 +104,7 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
         );
     }
     // The broken shared brain pulls in the background while the task runs.
-    atr::tgagent::on_notify_tick(&on.shared);
+    atr::tgagent::on_notify_tick(&on.shared.config, &on.shared.db);
     let (t_on, status_on, runs_on) = run_one(&on, "core-1").await;
     no_chat_tasks(&on);
 

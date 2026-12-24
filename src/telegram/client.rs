@@ -1,10 +1,10 @@
 use super::*;
-use crate::app::ConfigHandle;
+use crate::app::{ConfigHandle, RunState};
 use crate::db::Db;
 use crate::util::ResultLogExt;
 
-pub(super) fn send_all(shared: &Shared, text: &str, markup: Option<Value>) {
-    let cfg = shared.config.read().telegram.clone();
+pub(super) fn send_all(config: &ConfigHandle, text: &str, markup: Option<Value>) {
+    let cfg = config.read().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };
@@ -486,8 +486,8 @@ pub fn assistant_footer_html(provider: &str, secs: u64) -> String {
     format!("<i>{} · {secs}s</i>", html_escape(provider))
 }
 
-pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
-    crate::util::lock_or_recover(&shared.run.inflight)
+pub(super) fn inflight_provider(run_state: &RunState, key: &str) -> Option<String> {
+    crate::util::lock_or_recover(&run_state.inflight)
         .get(key)
         .map(|f| f.provider.clone())
         .filter(|p| !p.is_empty())
@@ -495,9 +495,14 @@ pub(super) fn inflight_provider(shared: &Shared, key: &str) -> Option<String> {
 
 /// Send an outgoing message; interim assistant messages are tracked so they
 /// can be edited when a provider is chosen and when the reply arrives.
-pub(super) fn send_outgoing(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> Delivery {
+pub(super) fn send_outgoing(
+    config: &ConfigHandle,
+    db: &Db,
+    cfg: &TelegramConfig,
+    o: Outgoing,
+) -> Delivery {
     let thread = o.thread_id;
-    with_thread(thread, || send_outgoing_inner(shared, cfg, o))
+    with_thread(thread, || send_outgoing_inner(config, db, cfg, o))
 }
 
 /// What became of one message sent to a chat (#540).
@@ -528,7 +533,12 @@ impl Delivery {
     }
 }
 
-fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> Delivery {
+fn send_outgoing_inner(
+    config: &ConfigHandle,
+    db: &Db,
+    cfg: &TelegramConfig,
+    o: Outgoing,
+) -> Delivery {
     let Some(token) = bot_token(cfg) else {
         return Delivery::Refused;
     };
@@ -537,7 +547,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
     // A plain "… is thinking…" line takes this bot's agent name; a queued
     // line or the hub's state of a turn (#525) is shown as it is.
     if interim && is_working_text(&text) {
-        text = interim_working_text(Some(&configured_agent_name(&shared.config)));
+        text = interim_working_text(Some(&configured_agent_name(config)));
     }
     if let Some(mid) = o.edit_message_id {
         let edited = if let Some(html) = text.strip_prefix(HTML_MARK) {
@@ -561,7 +571,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
         // A Confirm card edited to "queued <key>": a reply to it is a
         // follow-up on that task, as for a new message.
         if let (true, Some(key)) = (edited, o.task_key.as_deref()) {
-            bind_task_message(shared, o.chat_id, mid, key);
+            bind_task_message(config, db, o.chat_id, mid, key);
         }
         return if edited {
             Delivery::Sent
@@ -587,7 +597,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
             other => other,
         };
         if let (Some(key), Ok(Some(id))) = (o.task_key.as_deref(), &mid) {
-            bind_task_message(shared, o.chat_id, *id, key);
+            bind_task_message(config, db, o.chat_id, *id, key);
         }
         return Delivery::of(&mid);
     }
@@ -599,20 +609,18 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
     };
     let mid = send_message_mode(cfg, &token, o.chat_id, &body, markup, None);
     if let (Some(key), Ok(Some(id))) = (o.task_key.as_deref(), &mid) {
-        bind_task_message(shared, o.chat_id, *id, key);
+        bind_task_message(config, db, o.chat_id, *id, key);
     }
     if interim {
         if let Ok(Some(id)) = mid {
             let now = Timestamp::now().as_second();
-            shared
-                .db
-                .meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"))
+            db.meta_set(&interim_meta_key(o.chat_id), &format!("{id}:{now}:{body}"))
                 .or_log("db.meta_set");
         }
         // #541: the "thinking" message first, then "typing": the chat sees
         // it one round trip sooner (and a message sent clears "typing").
         // Not when its answer already took it down.
-        let up = matches!(mid, Ok(Some(id)) if interim_get(&shared.db, o.chat_id).map(|(i, _, _)| i) == Some(id));
+        let up = matches!(mid, Ok(Some(id)) if interim_get(db, o.chat_id).map(|(i, _, _)| i) == Some(id));
         if up || !matches!(mid, Ok(Some(_))) {
             arm_typing(o.chat_id);
             let _ = send_chat_action(cfg, &token, o.chat_id, "typing");
@@ -662,9 +670,9 @@ pub fn edit_hub_interim(
 }
 
 /// #525, hub side: send a message a worker answered outside a chat update.
-pub fn send_from_hub(shared: &Shared, o: Outgoing) {
-    let cfg = shared.config.read().telegram.clone();
-    send_outgoing(shared, &cfg, o);
+pub fn send_from_hub(config: &ConfigHandle, db: &Db, o: Outgoing) {
+    let cfg = config.read().telegram.clone();
+    send_outgoing(config, db, &cfg, o);
 }
 
 pub(super) fn interim_get(db: &Db, chat: i64) -> Option<(i64, i64, String)> {
@@ -676,25 +684,25 @@ pub(super) fn interim_get(db: &Db, chat: i64) -> Option<(i64, i64, String)> {
 }
 
 /// Called by the scheduler once a provider is picked for an assistant turn.
-pub fn assistant_started(shared: &Shared, key: &str, provider: &str) {
+pub fn assistant_started(config: &ConfigHandle, db: &Db, key: &str, provider: &str) {
     with_thread(thread_from_assistant_key(key), || {
-        assistant_started_inner(shared, key, provider)
+        assistant_started_inner(config, db, key, provider)
     });
 }
 
-fn assistant_started_inner(shared: &Shared, key: &str, provider: &str) {
+fn assistant_started_inner(config: &ConfigHandle, db: &Db, key: &str, provider: &str) {
     let Some(chat) = chat_from_assistant_key(key) else {
         return;
     };
-    let cfg = shared.config.read().telegram.clone();
+    let cfg = config.read().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };
-    let Some((id, t, old)) = interim_get(&shared.db, chat) else {
+    let Some((id, t, old)) = interim_get(db, chat) else {
         return;
     };
     let _ = provider;
-    let text = interim_working_text(Some(&configured_agent_name(&shared.config)));
+    let text = interim_working_text(Some(&configured_agent_name(config)));
     if old != text
         && edit_message(
             &cfg,
@@ -706,9 +714,7 @@ fn assistant_started_inner(shared: &Shared, key: &str, provider: &str) {
             None,
         )
     {
-        shared
-            .db
-            .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{text}"))
+        db.meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{text}"))
             .or_log("db.meta_set");
     }
 }
@@ -717,19 +723,17 @@ fn assistant_started_inner(shared: &Shared, key: &str, provider: &str) {
 /// reply can carry `<i>provider · Ns</i>`. If delete fails, edit the bubble to
 /// the short done line so it does not stay on "thinking".
 pub(super) fn finish_interim(
-    shared: &Shared,
+    db: &Db,
     cfg: &TelegramConfig,
     chat: i64,
     provider: Option<&str>,
     ok: bool,
 ) -> Option<(String, u64)> {
-    let Some((id, t, _)) = interim_get(&shared.db, chat) else {
+    let Some((id, t, _)) = interim_get(db, chat) else {
         disarm_typing(chat);
         return None;
     };
-    shared
-        .db
-        .meta_set(&interim_meta_key(chat), "")
+    db.meta_set(&interim_meta_key(chat), "")
         .or_log("db.meta_set");
     disarm_typing(chat);
     let secs = (Timestamp::now().as_second() - t).max(0) as u64;

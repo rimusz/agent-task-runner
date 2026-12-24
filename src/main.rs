@@ -1,5 +1,6 @@
 mod cli_http;
 
+use crate::app::ConfigHandle;
 use anyhow::{bail, Context, Result};
 use atr::{app, config::default_config_path, load_config, Shared, SubmitOutcome, EX_TEMPFAIL};
 use clap::{Args, Parser, Subcommand};
@@ -1648,7 +1649,7 @@ async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
     )?;
     let target_branch = match branch.as_deref() {
         Some(b) => Some(add_target_branch(
-            &shared,
+            &shared.config,
             &cfg,
             output_kind,
             repo_path.as_deref(),
@@ -1872,7 +1873,7 @@ fn add_output_kind(
 
 /// `atr add --branch`: check the branch and say what the task will do with it.
 fn add_target_branch(
-    shared: &Shared,
+    config: &ConfigHandle,
     cfg: &atr::Config,
     output_kind: atr::task::OutputKind,
     repo_path: Option<&str>,
@@ -1892,7 +1893,7 @@ fn add_target_branch(
     let repo_dir = PathBuf::from(repo_path.unwrap_or_default());
     let (target, open) = atr::target_branch::check_for_add(
         cfg,
-        &shared.config.path,
+        &config.path,
         &repo_dir,
         gh_repo,
         b,
@@ -2255,7 +2256,13 @@ async fn run_usage(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
         }
     } else {
         let period = atr::usage::resolve(period.as_deref(), days, from.as_deref(), to.as_deref())?;
-        app::print_usage(&shared, &period, by.group(), repo.as_deref())?;
+        app::print_usage(
+            &shared.config,
+            &shared.db,
+            &period,
+            by.group(),
+            repo.as_deref(),
+        )?;
     }
     Ok(ExitCode::SUCCESS)
 }

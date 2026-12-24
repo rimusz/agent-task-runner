@@ -11,8 +11,9 @@ mod label;
 mod memory;
 mod status;
 
-use crate::app::Shared;
+use crate::app::{ConfigHandle, Shared};
 use crate::config::Config;
+use crate::db::Db;
 use crate::github_auth::redact_secrets;
 use crate::telegram::Outgoing;
 use serde_json::Value;
@@ -180,11 +181,9 @@ pub fn speaker_key(task_key: &str) -> String {
 }
 
 /// `telegram:<chat>` or `slack:<user>` for [`speaker_key`].
-pub fn record_speaker(shared: &Shared, task_key: &str, speaker: &str) {
+pub fn record_speaker(db: &Db, task_key: &str, speaker: &str) {
     if !speaker.is_empty() {
-        shared
-            .db
-            .meta_set(&speaker_key(task_key), speaker)
+        db.meta_set(&speaker_key(task_key), speaker)
             .or_log("db.meta_set");
     }
 }
@@ -256,25 +255,23 @@ pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
     redact_secrets(&out)
 }
 
-pub fn on_assistant_turn(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
-    let cfg = shared.config.snapshot();
+pub fn on_assistant_turn(config: &ConfigHandle, db: &Db, key: &str, run_id: i64, outcome: &str) {
+    let cfg = config.snapshot();
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return;
     }
-    let user = shared
-        .db
+    let user = db
         .run_prompt(key, run_id)
         .ok()
         .flatten()
         .unwrap_or_default();
     let reply = if outcome == "success" {
-        let events = shared.db.events_for_run(run_id).unwrap_or_default();
+        let events = db.events_for_run(run_id).unwrap_or_default();
         crate::handoff::last_assistant_text(&events).unwrap_or_default()
     } else {
         outcome.to_string()
     };
-    let provider = shared
-        .db
+    let provider = db
         .list_runs(Some(key))
         .ok()
         .and_then(|rows| rows.into_iter().rev().find(|r| r.id == run_id))
@@ -292,13 +289,13 @@ pub fn on_assistant_turn(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         proposed.join("; ")
     };
     memory::log_turn(&cfg, &provider, &user, &reply, &proposed, "-").or_log("memory.log_turn");
-    memory::settle(&cfg, &shared.db).or_log("memory.settle");
+    memory::settle(&cfg, db).or_log("memory.settle");
 }
 
-pub fn on_notify_tick(shared: &Shared) {
-    let cfg = shared.config.snapshot();
+pub fn on_notify_tick(config: &ConfigHandle, db: &Db) {
+    let cfg = config.snapshot();
     if cfg.telegram.agent.enabled && cfg.telegram.agent.memory.enabled {
-        memory::settle(&cfg, &shared.db).or_log("memory.settle");
+        memory::settle(&cfg, db).or_log("memory.settle");
     }
     brain::maybe_sync(&cfg, false);
 }
@@ -309,8 +306,8 @@ pub fn on_session_start(cfg: &Config) {
     brain::maybe_sync(cfg, true);
 }
 
-pub fn note_queued(shared: &Shared, key: &str) {
-    let cfg = shared.config.snapshot();
+pub fn note_queued(config: &ConfigHandle, key: &str) {
+    let cfg = config.snapshot();
     let _ = memory::note_queued(&cfg, key);
 }
 
@@ -653,15 +650,15 @@ pub fn proof_label_confirm(
 }
 
 pub fn apply_confirmed_result(
-    shared: &Shared,
+    config: &ConfigHandle,
     action: AgentAction,
 ) -> std::result::Result<String, String> {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let res = match action {
         AgentAction::Remember { text } => memory::remember(&cfg, &text),
         AgentAction::Forget { n } => memory::forget(&cfg, n),
         AgentAction::Label { repo, issue, label } => {
-            label::apply(&cfg, &shared.config.path, &repo, issue, &label)
+            label::apply(&cfg, &config.path, &repo, issue, &label)
         }
         AgentAction::Note { topic, text } => memory::note(&cfg, &topic, &text),
         AgentAction::Soul { text, replace } => memory::edit_soul(&cfg, &text, replace),
@@ -671,8 +668,8 @@ pub fn apply_confirmed_result(
         .map_err(|e| redact_secrets(&e))
 }
 
-pub fn apply_confirmed(shared: &Shared, chat: i64, action: AgentAction) -> Outgoing {
-    let text = match apply_confirmed_result(shared, action) {
+pub fn apply_confirmed(config: &ConfigHandle, chat: i64, action: AgentAction) -> Outgoing {
+    let text = match apply_confirmed_result(config, action) {
         Ok(s) | Err(s) => s,
     };
     Outgoing {

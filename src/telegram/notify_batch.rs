@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::ConfigHandle;
 use crate::util::ResultLogExt;
 
 pub(super) const MAX_BATCH_LINES: usize = 500;
@@ -126,7 +127,7 @@ pub(crate) fn pending_notify_lines() -> Vec<String> {
 
 pub fn flush_due(shared: &Shared) {
     // telegram agent: settle queued task keys on the existing notify tick (no-op when off).
-    crate::tgagent::on_notify_tick(shared);
+    crate::tgagent::on_notify_tick(&shared.config, &shared.db);
     // #402 watch: stuck tasks, held incidents, ready pull requests.
     super::watch::on_tick(shared);
     // #402 automations: due reminders (off: returns before any read).
@@ -145,7 +146,7 @@ pub fn flush_due(shared: &Shared) {
         !b.items.is_empty() && (b.items.len() >= 8 || b.last.elapsed() >= cfg.notify_interval)
     };
     if due {
-        flush_now(shared);
+        flush_now(&shared.config);
     }
 }
 
@@ -228,8 +229,8 @@ pub(super) fn format_batch_chunks(
     chunks
 }
 
-pub(super) fn flush_now(shared: &Shared) {
-    let cfg = shared.config.read().telegram.clone();
+pub(super) fn flush_now(config: &ConfigHandle) {
+    let cfg = config.read().telegram.clone();
     let (items, dropped) = {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
         if b.items.is_empty() {
@@ -243,7 +244,7 @@ pub(super) fn flush_now(shared: &Shared) {
     let token = bot_token(&cfg);
     let secret = token.as_deref().unwrap_or("");
     for chunk in format_batch_chunks(items, dropped, secret) {
-        send_all(shared, &chunk, None);
+        send_all(config, &chunk, None);
     }
 }
 
@@ -286,7 +287,7 @@ pub(super) fn maybe_daily(shared: &Shared) {
         "telegram daily digest: sending"
     );
     for chunk in chunks {
-        send_all(shared, &chunk, None);
+        send_all(&shared.config, &chunk, None);
     }
 }
 

@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::ConfigHandle;
+use crate::db::Db;
 
 /// `/status` window. Bare `/status` is the shared default window (#403: the
 /// last 24 hours, rolling). A group name or `all` switches to all-time so
@@ -555,12 +557,17 @@ pub(super) fn nav_outgoing(
     if let Some(q) = status_callback(data) {
         return status_outgoing(shared, chat, &q, edit);
     }
-    if let Some(o) = tasks_nav_callback(shared, chat, data, edit) {
+    if let Some(o) = tasks_nav_callback(&shared.config, &shared.db, chat, data, edit) {
         return vec![o];
     }
     if let Some(tok) = usage_callback(data) {
         return vec![super::commands::usage_outgoing(
-            shared, chat, &tok, None, edit,
+            &shared.config,
+            &shared.db,
+            chat,
+            &tok,
+            None,
+            edit,
         )];
     }
     if data == "ho:refresh" {
@@ -821,20 +828,26 @@ fn parse_task_args(repo: Option<&str>) -> (TaskListScope, Option<String>, usize)
     }
 }
 
-pub(super) fn tasks_command_outgoing(shared: &Shared, chat: i64, arg: Option<&str>) -> Outgoing {
+pub(super) fn tasks_command_outgoing(
+    config: &ConfigHandle,
+    db: &Db,
+    chat: i64,
+    arg: Option<&str>,
+) -> Outgoing {
     let (scope, repo, page) = parse_task_args(arg);
-    tasks_outgoing(shared, chat, scope, repo.as_deref(), page, None)
+    tasks_outgoing(config, db, chat, scope, repo.as_deref(), page, None)
 }
 
 pub(super) fn tasks_outgoing(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     scope: TaskListScope,
     repo: Option<&str>,
     page: usize,
     edit_message_id: Option<i64>,
 ) -> Outgoing {
-    let (text, markup) = tasks_card(shared, scope, repo, page);
+    let (text, markup) = tasks_card(config, db, scope, repo, page);
     Outgoing {
         chat_id: chat,
         text,
@@ -847,18 +860,19 @@ pub(super) fn tasks_outgoing(
 }
 
 fn tasks_card(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     scope: TaskListScope,
     repo: Option<&str>,
     page: usize,
 ) -> (String, Value) {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let utc = utc_tz();
     let now = Timestamp::now();
     let mut rows: Vec<crate::db::Task> = Vec::new();
     let mut older_hidden = 0usize;
     let mut failed_all = 0usize;
-    for t in shared.db.list_tasks().unwrap_or_default() {
+    for t in db.list_tasks().unwrap_or_default() {
         if let Some(f) = repo {
             if !cfg.task_matches_repo(&t, f) {
                 continue;
@@ -1016,7 +1030,8 @@ fn tasks_keyboard(
 }
 
 pub(super) fn tasks_nav_callback(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     data: &str,
     edit: Option<i64>,
@@ -1026,14 +1041,14 @@ pub(super) fn tasks_nav_callback(
     if kind == "ts" {
         let scope = parse_scope_token(parts.next()?)?;
         let page: usize = parts.next()?.parse().unwrap_or(0);
-        return Some(tasks_outgoing(shared, chat, scope, None, page, edit));
+        return Some(tasks_outgoing(config, db, chat, scope, None, page, edit));
     }
     if kind == "ti" {
         let scope = parse_scope_token(parts.next()?)?;
         let page: usize = parts.next()?.parse().unwrap_or(0);
         let idx: usize = parts.next()?.parse().unwrap_or(0);
-        let key = task_key_at(shared, scope, page, idx);
-        let card = key.and_then(|k| super::task_card::task_card(shared, &k));
+        let key = task_key_at(config, db, scope, page, idx);
+        let card = key.and_then(|k| super::task_card::task_card(config, db, &k));
         let (text, markup) = card.unwrap_or_else(|| ("that task is not on this page".into(), None));
         return Some(Outgoing {
             chat_id: chat,
@@ -1048,17 +1063,28 @@ pub(super) fn tasks_nav_callback(
     None
 }
 
-fn task_key_at(shared: &Shared, scope: TaskListScope, page: usize, idx: usize) -> Option<String> {
-    let rows = listed_tasks(shared, scope, None);
+fn task_key_at(
+    config: &ConfigHandle,
+    db: &Db,
+    scope: TaskListScope,
+    page: usize,
+    idx: usize,
+) -> Option<String> {
+    let rows = listed_tasks(config, db, scope, None);
     let start = page * TASK_PAGE;
     rows.get(start + idx).map(|t| t.key.clone())
 }
 
-fn listed_tasks(shared: &Shared, scope: TaskListScope, repo: Option<&str>) -> Vec<crate::db::Task> {
-    let cfg = shared.config.snapshot();
+fn listed_tasks(
+    config: &ConfigHandle,
+    db: &Db,
+    scope: TaskListScope,
+    repo: Option<&str>,
+) -> Vec<crate::db::Task> {
+    let cfg = config.snapshot();
     let now = Timestamp::now();
     let mut rows = Vec::new();
-    for t in shared.db.list_tasks().unwrap_or_default() {
+    for t in db.list_tasks().unwrap_or_default() {
         if let Some(f) = repo {
             if !cfg.task_matches_repo(&t, f) {
                 continue;
@@ -1209,7 +1235,8 @@ pub(super) fn usage_callback(data: &str) -> Option<String> {
 
 /// `/usage [period] [repo]` card: plan quotas first, then tokens and cache.
 pub(super) fn format_usage_card(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     spec: &str,
     repo: Option<&str>,
 ) -> (String, Option<Value>) {
@@ -1217,11 +1244,11 @@ pub(super) fn format_usage_card(
         Ok(p) => p,
         Err(e) => return (format!("usage: {e:#}"), None),
     };
-    match crate::usage::report_filtered(shared, &period, repo) {
+    match crate::usage::report_filtered(config, db, &period, repo) {
         Ok(r) => {
             let mut body = format_usage_body(&r);
             // Plan quotas are per provider, not per repo; keep them on every card.
-            let quotas = plan_quotas_html(shared);
+            let quotas = plan_quotas_html(config, db);
             let at = body
                 .match_indices('\n')
                 .nth(1)
@@ -1237,14 +1264,14 @@ pub(super) fn format_usage_card(
     }
 }
 
-fn plan_quotas_html(shared: &Shared) -> String {
-    let cfg = shared.config.snapshot();
+fn plan_quotas_html(config: &ConfigHandle, db: &Db) -> String {
+    let cfg = config.snapshot();
     let tz = &cfg.display_timezone;
     let now = crate::clock::Clock::system().now();
     let mut out = String::from("<b>Plan quotas</b>\n");
     let mut none = Vec::new();
     for p in cfg.providers.iter().filter(|p| p.enabled) {
-        let view = crate::reported::provider_usage_view(&shared.db, &p.name);
+        let view = crate::reported::provider_usage_view(db, &p.name);
         let raw = crate::dashboard::dashboard_usage_line(&p.name, &view, tz, now);
         match human_usage_line(&raw) {
             Some(line) => out.push_str(&format!(
@@ -1328,8 +1355,8 @@ pub(super) fn fmt_saved(v: Option<f64>) -> String {
         .unwrap_or_else(|| "saved -".into())
 }
 
-pub(super) fn format_repos(shared: &Shared) -> String {
-    let cfg = shared.config.snapshot();
+pub(super) fn format_repos(config: &ConfigHandle) -> String {
+    let cfg = config.snapshot();
     let repos = cfg.effective_repos();
     let mut out = String::from("Repos\n");
     if repos.is_empty() {
@@ -1347,11 +1374,11 @@ pub(super) fn format_repos(shared: &Shared) -> String {
     sanitize(&out, &[])
 }
 
-pub(super) fn format_shadow(shared: &Shared) -> String {
-    let cfg = shared.config.snapshot();
+pub(super) fn format_shadow(config: &ConfigHandle, db: &Db) -> String {
+    let cfg = config.snapshot();
     let tz = &cfg.display_timezone;
     let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
-    let rows = match shared.db.list_shadow_results(None) {
+    let rows = match db.list_shadow_results(None) {
         Ok(r) => r,
         Err(e) => return format!("shadow report: {e:#}"),
     };
@@ -1361,7 +1388,7 @@ pub(super) fn format_shadow(shared: &Shared) -> String {
         let now = crate::clock::Clock::system().now();
         for name in &names {
             let raw = crate::reported::format_provider_usage(
-                &crate::reported::provider_usage_view(&shared.db, name),
+                &crate::reported::provider_usage_view(db, name),
                 tz,
                 now,
             );
@@ -1427,19 +1454,15 @@ pub(super) fn format_shadow(shared: &Shared) -> String {
         rows.len()
     ));
     for r in &latest {
-        if shared
-            .db
-            .session_prefix_changed(&r.task_key)
-            .unwrap_or(false)
-        {
+        if db.session_prefix_changed(&r.task_key).unwrap_or(false) {
             out.push_str(&format!("cache prefix changed · {}\n", r.task_key));
         }
     }
     sanitize(&out, &[])
 }
 
-pub(super) fn format_providers(shared: &Shared) -> String {
-    let cfg = shared.config.snapshot();
+pub(super) fn format_providers(config: &ConfigHandle, db: &Db) -> String {
+    let cfg = config.snapshot();
     let mut out = String::from("Providers\n");
     // Config load refuses an empty `[[provider]]` list, so the `Chat:`
     // line below is always there in practice.
@@ -1448,7 +1471,7 @@ pub(super) fn format_providers(shared: &Shared) -> String {
         return sanitize(&out, &[]);
     }
     for p in &cfg.providers {
-        let over = shared.db.enabled_override(&p.name).ok().flatten();
+        let over = db.enabled_override(&p.name).ok().flatten();
         let en = over.unwrap_or(p.enabled);
         let mut line = format!("• {} · {} · {}", p.name, p.kind, on_off(en));
         if let Some(o) = over {

@@ -10,6 +10,7 @@
 //! which need the owner's Confirm.
 
 use crate::app::Shared;
+use crate::db::Db;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -283,11 +284,11 @@ what is wrong if anything, and the next step. Propose an action only as an `ATR:
 
 /// Diagnosis rounds in a row that ended with `run_id` (runs that consumed
 /// only `/diag` output).
-fn rounds_so_far(shared: &Shared, key: &str, run_id: i64) -> usize {
-    let runs = shared.db.list_runs(Some(key)).unwrap_or_default();
+fn rounds_so_far(db: &Db, key: &str, run_id: i64) -> usize {
+    let runs = db.list_runs(Some(key)).unwrap_or_default();
     let mut n = 0;
     for r in runs.iter().rev().skip_while(|r| r.id != run_id) {
-        let msgs = shared.db.messages_for_run(r.id).unwrap_or_default();
+        let msgs = db.messages_for_run(r.id).unwrap_or_default();
         if !msgs.is_empty() && msgs.iter().all(|m| m.source == DIAG_SOURCE) {
             n += 1;
         } else {
@@ -316,7 +317,7 @@ pub fn after_turn(shared: &Shared, key: &str, run_id: i64, answer: &str) -> Foll
     if cmds.is_empty() {
         return Followup::None;
     }
-    if rounds_so_far(shared, key, run_id) >= MAX_DIAG_ROUNDS {
+    if rounds_so_far(&shared.db, key, run_id) >= MAX_DIAG_ROUNDS {
         tracing::info!(task = %key, "assistant diagnosis round limit reached");
         return Followup::Limit;
     }

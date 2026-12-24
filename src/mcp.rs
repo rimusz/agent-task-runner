@@ -1,8 +1,9 @@
 //! Built-in MCP server: stdio (`atr mcp`) and Streamable HTTP (`/mcp`).
 //! HTTP requires a bearer token. atr never prints that token.
 
-use crate::app::Shared;
+use crate::app::{ConfigHandle, ServeState, Shared};
 use crate::config::McpConfig;
+use crate::db::Db;
 use crate::github_auth::redact_secrets;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -558,19 +559,19 @@ async fn call_tool(shared: &Shared, params: &Value) -> Result<Value, (i64, Strin
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     let out = match name {
         "add_task" => crate::util::blocking_here(|| add_task(shared, &args)),
-        "wait_task" => wait_task(shared, &args).await,
-        "get_result" => get_result(shared, &args).await,
-        "list_tasks" => list_tasks(shared, &args),
-        "task_status" => task_status(shared, &args),
+        "wait_task" => wait_task(&shared.config, &shared.db, &args).await,
+        "get_result" => get_result(&shared.config, &shared.db, &args).await,
+        "list_tasks" => list_tasks(&shared.config, &shared.db, &args),
+        "task_status" => task_status(&shared.config, &shared.db, &args),
         "steer_task" => steer_task(shared, &args),
         "message_task" => message_task(shared, &args),
         "cancel_task" => cancel_task(shared, &args),
-        "list_repos" => list_repos(shared),
+        "list_repos" => list_repos(&shared.config),
         "list_providers" => list_providers(shared),
-        "usage_summary" => usage_summary(shared, &args),
-        "plan_usage" => plan_usage(shared).await,
-        "doctor" => doctor(shared, &args).await,
-        "config_get" => config_get(shared),
+        "usage_summary" => usage_summary(&shared.config, &shared.db, &args),
+        "plan_usage" => plan_usage(&shared.config, &shared.db).await,
+        "doctor" => doctor(&shared.config, &shared.serve, &args).await,
+        "config_get" => config_get(&shared.config),
         "" => return Err((-32602, "missing tool name".into())),
         other => return Err((-32602, format!("unknown tool {other}"))),
     };
@@ -747,7 +748,7 @@ fn terminal_status(status: &str) -> bool {
     )
 }
 
-async fn wait_task(shared: &Shared, args: &Value) -> Result<Value, String> {
+async fn wait_task(config: &ConfigHandle, db: &Db, args: &Value) -> Result<Value, String> {
     let key = arg_str(args, &["key"]).ok_or("missing key")?;
     let timeout = args
         .get("timeout_seconds")
@@ -756,13 +757,12 @@ async fn wait_task(shared: &Shared, args: &Value) -> Result<Value, String> {
         .clamp(1.0, 3600.0);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout);
     loop {
-        let t = shared
-            .db
+        let t = db
             .get_task(&key)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("unknown task {key}"))?;
         if terminal_status(&t.status) {
-            return get_result(shared, args).await;
+            return get_result(config, db, args).await;
         }
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -780,27 +780,25 @@ async fn wait_task(shared: &Shared, args: &Value) -> Result<Value, String> {
     }
 }
 
-async fn get_result(shared: &Shared, args: &Value) -> Result<Value, String> {
+async fn get_result(config: &ConfigHandle, db: &Db, args: &Value) -> Result<Value, String> {
     let key = arg_str(args, &["key"]).ok_or("missing key")?;
-    let t = shared
-        .db
+    let t = db
         .get_task(&key)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("unknown task {key}"))?;
-    let mut payload = crate::output::result_payload_async(&shared.config, &shared.db, &t).await;
+    let mut payload = crate::output::result_payload_async(config, db, &t).await;
     payload["ok"] = json!(true);
     payload["timed_out"] = json!(false);
     Ok(payload)
 }
 
-fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
-    let cfg = shared.config.snapshot();
+fn list_tasks(config: &ConfigHandle, db: &Db, args: &Value) -> Result<Value, String> {
+    let cfg = config.snapshot();
     let repo = arg_str(args, &["repo"]);
     let status = arg_str(args, &["status"]);
     let role = arg_str(args, &["role"]);
     let parent = arg_str(args, &["parent"]);
-    let tasks: Vec<Value> = shared
-        .db
+    let tasks: Vec<Value> = db
         .list_tasks()
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -837,7 +835,7 @@ fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
                 "retry_reason": t.retry_reason,
             });
             // #424: the repo owner a needs_attention task went back to.
-            if let Some(o) = crate::notify::task_sent_back_to(&cfg, &shared.db, &t) {
+            if let Some(o) = crate::notify::task_sent_back_to(&cfg, db, &t) {
                 view["sent_back_to"] = json!(o);
             }
             crate::output::with_task_model(view, &t)
@@ -846,18 +844,17 @@ fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
     Ok(json!({"tasks": tasks}))
 }
 
-fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
+fn task_status(config: &ConfigHandle, db: &Db, args: &Value) -> Result<Value, String> {
     let key = arg_str(args, &["key"]).ok_or("missing key")?;
-    let cfg = shared.config.snapshot();
-    let t = shared
-        .db
+    let cfg = config.snapshot();
+    let t = db
         .get_task(&key)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("unknown task {key}"))?;
-    let runs = shared.db.list_runs(Some(&key)).map_err(|e| e.to_string())?;
+    let runs = db.list_runs(Some(&key)).map_err(|e| e.to_string())?;
     let last_id = runs.last().map(|r| r.id);
     let events = if let Some(id) = last_id {
-        shared.db.events_for_run(id).unwrap_or_default()
+        db.events_for_run(id).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -876,7 +873,7 @@ fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    let kids = shared.db.children_of(&key).unwrap_or_default();
+    let kids = db.children_of(&key).unwrap_or_default();
     let mut view = json!({
         "key": t.key,
         "status": t.status,
@@ -910,7 +907,7 @@ fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
         })),
     });
     // #424: the repo owner a needs_attention task went back to.
-    if let Some(o) = crate::notify::task_sent_back_to(&cfg, &shared.db, &t) {
+    if let Some(o) = crate::notify::task_sent_back_to(&cfg, db, &t) {
         view["sent_back_to"] = json!(o);
     }
     Ok(crate::output::with_task_model(view, &t))
@@ -988,8 +985,8 @@ fn cancel_task(shared: &Shared, args: &Value) -> Result<Value, String> {
     Ok(json!({"ok": true, "key": key, "force": force}))
 }
 
-fn list_repos(shared: &Shared) -> Result<Value, String> {
-    let cfg = shared.config.snapshot();
+fn list_repos(config: &ConfigHandle) -> Result<Value, String> {
+    let cfg = config.snapshot();
     let repos: Vec<Value> = cfg
         .effective_repos()
         .iter()
@@ -1016,9 +1013,9 @@ fn list_providers(shared: &Shared) -> Result<Value, String> {
     }))
 }
 
-async fn plan_usage(shared: &Shared) -> Result<Value, String> {
-    let cfg = shared.config.snapshot();
-    let rows = crate::plan_usage::refresh(&cfg.providers, &shared.db).await;
+async fn plan_usage(config: &ConfigHandle, db: &Db) -> Result<Value, String> {
+    let cfg = config.snapshot();
+    let rows = crate::plan_usage::refresh(&cfg.providers, db).await;
     let text = serde_json::to_string(&rows).unwrap_or_default();
     if text.contains("\"accessToken\":")
         || text.to_ascii_lowercase().contains("bearer ")
@@ -1030,33 +1027,31 @@ async fn plan_usage(shared: &Shared) -> Result<Value, String> {
     Ok(crate::plan_usage::rows_json(&rows))
 }
 
-fn usage_summary(shared: &Shared, args: &Value) -> Result<Value, String> {
+fn usage_summary(config: &ConfigHandle, db: &Db, args: &Value) -> Result<Value, String> {
     let period = match arg_str(args, &["period"]) {
         Some(spec) => crate::usage::parse_period(&spec).map_err(|e| e.to_string())?,
         None => crate::usage::default_period(),
     };
     let repo = arg_str(args, &["repo"]);
-    let report = crate::usage::report_filtered(shared, &period, repo.as_deref())
+    let report = crate::usage::report_filtered(config, db, &period, repo.as_deref())
         .map_err(|e| e.to_string())?;
     Ok(report.to_json())
 }
 
-async fn doctor(shared: &Shared, args: &Value) -> Result<Value, String> {
-    let cfg = shared.config.snapshot();
+async fn doctor(config: &ConfigHandle, serve: &ServeState, args: &Value) -> Result<Value, String> {
+    let cfg = config.snapshot();
     let cache = args.get("cache").and_then(|v| v.as_bool()).unwrap_or(false);
-    let listen =
-        crate::doctor::ListenCheck::held_if(shared.serve.http_bound.load(Ordering::Relaxed));
-    let report =
-        crate::doctor::run_with_listen(&cfg, &shared.config.path, cache, None, listen).await;
+    let listen = crate::doctor::ListenCheck::held_if(serve.http_bound.load(Ordering::Relaxed));
+    let report = crate::doctor::run_with_listen(&cfg, &config.path, cache, None, listen).await;
     let parsed: Value = serde_json::from_str(&report.to_json()).unwrap_or(json!({}));
     Ok(parsed)
 }
 
-fn config_get(shared: &Shared) -> Result<Value, String> {
-    let cfg = shared.config.snapshot();
+fn config_get(config: &ConfigHandle) -> Result<Value, String> {
+    let cfg = config.snapshot();
     let token_configured = read_token(&cfg.mcp).is_some();
     Ok(json!({
-        "file": shared.config.path.display().to_string(),
+        "file": config.path.display().to_string(),
         "listen": cfg.listen,
         "driver": cfg.driver_name(),
         "planner": cfg.planner.mode.as_str(),

@@ -294,7 +294,9 @@ fn plain_drain_text_stays_chat_where_no_hub_is_reachable() {
     // A worker with no hub_url: "drain m1" is not turned into a command.
     let shared = harness_shared_with("");
     shared.serve.role.set(Role::Worker).unwrap();
-    assert!(super::super::commands::plain_drain(&shared, "drain m1").is_none());
+    assert!(
+        super::super::commands::plain_drain(&shared.config, &shared.serve, "drain m1").is_none()
+    );
 }
 
 #[test]

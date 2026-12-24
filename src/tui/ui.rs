@@ -13,7 +13,7 @@ use super::{
     normalize_draft, park_busy_line, step_line, truncate_middle_end, turn_is_idle,
     workspace_chrome_line, BusyEnter, EscAction, PendingTurns, Step, Workspace,
 };
-use crate::app::Shared;
+use crate::app::{ConfigHandle, Shared};
 use crate::config::TuiTheme;
 use crate::scheduler;
 use crate::tz::DisplayTz;
@@ -217,15 +217,15 @@ fn resolve_theme(
     (configured, None)
 }
 
-fn current_theme_resolution(shared: &Shared) -> (TuiTheme, Option<String>) {
-    let configured = shared.config.read().tui.theme;
+fn current_theme_resolution(config: &ConfigHandle) -> (TuiTheme, Option<String>) {
+    let configured = config.read().tui.theme;
     let no_color = std::env::var("NO_COLOR").ok();
     let env_theme = std::env::var("ATR_TUI_THEME").ok();
     resolve_theme(configured, no_color.as_deref(), env_theme.as_deref())
 }
 
-fn current_palette(shared: &Shared) -> Palette {
-    Palette::for_theme(current_theme_resolution(shared).0)
+fn current_palette(config: &ConfigHandle) -> Palette {
+    Palette::for_theme(current_theme_resolution(config).0)
 }
 
 struct TerminalGuard;
@@ -395,7 +395,7 @@ impl App {
             text: welcome,
             at: Timestamp::now(),
         }];
-        if let (_, Some(warn)) = current_theme_resolution(shared) {
+        if let (_, Some(warn)) = current_theme_resolution(&shared.config) {
             tracing::warn!("{warn}");
             messages.push(Msg {
                 role: Role::System,
@@ -468,7 +468,7 @@ impl ChromeSnapshot {
     fn new(shared: &Shared, key: &str, ws: &Workspace) -> Self {
         Self {
             status: composer_status_line(shared, key),
-            workspace: workspace_chrome_line(shared, ws),
+            workspace: workspace_chrome_line(&shared.config, &shared.db, ws),
             ws_debug: format!("{ws:?}"),
             refreshed_at: std::time::Instant::now(),
             inflight: None,
@@ -504,7 +504,7 @@ impl ChromeSnapshot {
                 (
                     ws_now,
                     composer_status_line(&sh, &k),
-                    workspace_chrome_line(&sh, &w),
+                    workspace_chrome_line(&sh.config, &sh.db, &w),
                 )
             }));
         }
@@ -530,7 +530,7 @@ async fn event_loop(
         }
         sync_model_picker(app, shared, key, ws);
         chrome.poll(shared, key, ws).await;
-        term.draw(|f| draw(f, app, shared, key, &chrome))?;
+        term.draw(|f| draw(f, app, &shared.config, key, &chrome))?;
         if app.busy {
             scheduler::dispatch_key(shared, key).await?;
             ticks += 1;
@@ -539,7 +539,7 @@ async fn event_loop(
                 .list_runs(Some(key))
                 .ok()
                 .and_then(|r| r.last().map(|x| x.id));
-            let idle = turn_is_idle(shared, key)?;
+            let idle = turn_is_idle(&shared.db, &shared.run, key)?;
             let run_started = latest_run_id != app.turn_prev_run_id;
             let snap = if run_started || idle {
                 let s = collect_result(shared, key);
@@ -1226,7 +1226,7 @@ fn apply_step(
             Ok(None)
         }
         Step::OpenRepoPicker => {
-            let list = super::repo_choices(shared, ws);
+            let list = super::repo_choices(&shared.config, &shared.db, ws);
             if list.is_empty() {
                 if !quiet {
                     app.push(Role::System, super::slash::repo_pick_usage(&list));
@@ -1553,9 +1553,9 @@ fn layout_composer(
     }
 }
 
-fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &ChromeSnapshot) {
+fn draw(f: &mut Frame, app: &mut App, config: &ConfigHandle, key: &str, chrome: &ChromeSnapshot) {
     let area = f.area();
-    let pal = current_palette(shared);
+    let pal = current_palette(config);
     if pal.canvas != Style::default() {
         f.render_widget(Block::default().style(pal.canvas), area);
     }
@@ -1586,7 +1586,7 @@ fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &Chrom
 
     let width = chunks[1].width.max(1);
     let height = chunks[1].height.max(1);
-    let tz = shared.config.read().display_timezone.clone();
+    let tz = config.read().display_timezone.clone();
     let body = transcript_lines(app, width, &tz, &pal);
     let scroll = scroll_pair_for_len(app, height, body.len());
     // Lines are already wrapped to `width`; wrap stays on as a safety net.

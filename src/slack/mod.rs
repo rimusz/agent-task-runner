@@ -810,7 +810,7 @@ pub fn deliver_assistant_result(
                 }
             }
         }
-        crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+        crate::tgagent::on_assistant_turn(&shared.config, &shared.db, key, run_id, outcome);
         let (line, _queued) = crate::telegram::run_diag_followup(shared, key, run_id, outcome);
         if let Some(line) = line {
             let _ = crate::hub_report::leave_chat_to_hub(shared, &full, "", &to, &line, None);
@@ -828,7 +828,7 @@ pub fn deliver_assistant_result(
             client::send_outgoing(&cfg, &token, &slack_out);
         }
     }
-    crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+    crate::tgagent::on_assistant_turn(&shared.config, &shared.db, key, run_id, outcome);
     // `ATR: /diag …` (#400): run the read-only commands, queue their output.
     let (line, _queued) = crate::telegram::run_diag_followup(shared, key, run_id, outcome);
     if let (Some(line), Some(token)) = (line, bot_token(&cfg)) {
