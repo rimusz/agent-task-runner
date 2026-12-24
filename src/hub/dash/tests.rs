@@ -3792,6 +3792,10 @@ fn assert_real_ime_composition_and_reentry(v: &Value) {
         "Input.dispatchMouseEvent",
         json!({"type": "mousePressed", "x": bx, "y": by, "button": "left", "clickCount": 1}),
     );
+    // A real click holds the button for tens of milliseconds, so timers queued
+    // by compositionend run before the release. Hold it here too, so the test
+    // does not depend on how fast the release arrives.
+    cdp.eval("new Promise(r => setTimeout(r, 50))");
     cdp.call(
         "Input.dispatchMouseEvent",
         json!({"type": "mouseReleased", "x": bx, "y": by, "button": "left", "clickCount": 1}),
@@ -5088,11 +5092,12 @@ global.document = {{
   activeElement: null,
   documentElement: {{ removeAttribute() {{}}, setAttribute() {{}} }},
   getElementById: makeEl,
+  addEventListener() {{}},
   querySelector() {{ return {{ offsetHeight: 0 }}; }},
   querySelectorAll() {{ return []; }},
 }};
 global.localStorage = {{ getItem() {{ return null; }}, setItem() {{}} }};
-global.window = {{ matchMedia() {{ return {{ matches: false }}; }} }};
+global.window = {{ matchMedia() {{ return {{ matches: false }}; }}, addEventListener() {{}} }};
 global.setTimeout = () => 0;
 global.clearTimeout = () => {{}};
 const payload = {json_text};
