@@ -90,16 +90,14 @@ fn rows_and_example_lines_match() {
             problems.push(format!("example line [{table}] {key} has no row"));
             continue;
         };
-        // A key that repeats (each `[[provider]]`) is checked on its first line.
-        if !seen.insert((*table, *key)) {
-            continue;
-        }
+        // A key that repeats (each `[[provider]]`) is placed on its first line only.
+        let first = seen.insert((*table, *key));
         let want = if *commented {
             Place::Commented
         } else {
             Place::Live
         };
-        if row.place != want {
+        if first && row.place != want {
             problems.push(format!(
                 "[{table}] {key}: row says {:?}, example has {want:?}",
                 row.place
@@ -149,10 +147,11 @@ fn the_table_has_a_row_for_every_serde_field_and_no_other() {
     let mut fields = BTreeSet::new();
     for t in &tables {
         for f in t.fields {
+            // A container field (`planner`) may have a row, but needs none.
+            fields.insert((t.table, *f));
             if is_sub(t.table, f) {
                 continue;
             }
-            fields.insert((t.table, *f));
             if !KEYS.iter().any(|k| k.table == t.table && k.key == *f) {
                 problems.push(format!(
                     "serde field [{}] {f} has no row in the schema table",
@@ -187,10 +186,26 @@ fn every_row_default_is_what_serde_gives() {
     let mut problems = Vec::new();
     let mut checked = 0;
     for k in KEYS {
-        let Dflt::Value(v) = k.default else { continue };
         let Some(t) = tables.iter().find(|t| t.table == k.table) else {
             continue;
         };
+        if k.default == Dflt::Required {
+            // Without it the table cannot be read, with the rest it can.
+            let rest: String = t
+                .seed
+                .lines()
+                .filter(|l| !l.starts_with(&format!("{} =", k.key)))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            if !t.seed.contains(&format!("{} =", k.key)) || (t.parse)(&rest).is_some() {
+                problems.push(format!(
+                    "[{}] {} is marked required but is not",
+                    k.table, k.key
+                ));
+            }
+            continue;
+        }
+        let Dflt::Value(v) = k.default else { continue };
         let base = (t.parse)(t.seed).unwrap_or_else(|| panic!("[{}] does not read", k.table));
         let with = (t.parse)(&format!("{}{} = {v}\n", t.seed, k.key));
         checked += 1;
@@ -217,6 +232,9 @@ fn the_unknown_key_hint_reads_the_table() {
     let u = atr::config::unknown_keys("listn = \"x\"\n");
     assert_eq!(u.len(), 1);
     assert_eq!(u[0].nearest.as_deref(), Some("listen"));
+    // A table name is in the vocabulary too.
+    let u = atr::config::unknown_keys("plannr = \"off\"\n");
+    assert_eq!(u[0].nearest.as_deref(), Some("planner"));
     assert!(atr::config::schema::known_names()
         .iter()
         .any(|n| n == "listen"));

@@ -159,12 +159,23 @@ pub fn with_key_index(text: &str) -> Option<String> {
     (start <= end).then(|| format!("{}\n{}{}", &text[..start], render_key_index(), &text[end..]))
 }
 
-/// Every key name the schema knows (for the "did you mean" hint).
+/// Every name the schema knows (for the "did you mean" hint): the keys and
+/// the table names (`planner`, `dashboard`), without user-chosen names.
 pub fn known_names() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut add = |n: &str| {
+        if !n.is_empty()
+            && !n.starts_with('"')
+            && !n.starts_with('<')
+            && !out.iter().any(|o| o == n)
+        {
+            out.push(n.to_string());
+        }
+    };
     for k in KEYS {
-        if !k.key.starts_with('"') && !out.iter().any(|o| o == k.key) {
-            out.push(k.key.to_string());
+        add(k.key);
+        for seg in k.table.split('.') {
+            add(seg);
         }
     }
     out
@@ -477,8 +488,8 @@ leftovers under refs/atr/leftover/ first, "off" keeps it."#, "", "#cleanup-gc"),
     key("provider", true, "model", "string", Dflt::Value(r#""""#), Place::Commented, "", "", "#provider-capabilities"),
     key("provider.quota", true, "window", "string", Dflt::Required, Place::Commented, "", "", "#plan-usage-read-only"),
     key("provider.quota", true, "budget", "float", Dflt::Required, Place::Commented, "", "", "#plan-usage-read-only"),
-    key("provider.quota", true, "unit", "string", Dflt::Required, Place::Commented, "", "", "#plan-usage-read-only"),
-    key("provider.quota", true, "threshold", "float", Dflt::Required, Place::Commented, "", "", "#plan-usage-read-only"),
+    key("provider.quota", true, "unit", "string", Dflt::Value("\"usd\""), Place::Commented, "", "", "#plan-usage-read-only"),
+    key("provider.quota", true, "threshold", "float", Dflt::Value("0.85"), Place::Commented, "", "", "#plan-usage-read-only"),
     key("proof", false, "app_repos", "array", Dflt::Value("[]"), Place::Commented, "", "", "#loop-count-by-cost-proof-loop_count_"),
     key("proof", false, "standing_approval", "string", Dflt::Value(r#""""#), Place::Commented, "", "", "#loop-count-by-cost-proof-loop_count_"),
     key("proof", false, "scope_file", "string", Dflt::Value(r#""""#), Place::Commented, "", "", "#loop-count-by-cost-proof-loop_count_"),
@@ -583,9 +594,9 @@ leftovers under refs/atr/leftover/ first, "off" keeps it."#, "", "#cleanup-gc"),
     key("telegram.agent.shared_brain", false, "subdir", "string", Dflt::Value(r#""""#), Place::Unlisted, "", "", ""),
     key("telegram.agent.shared_brain", false, "interval", "string", Dflt::Value(r#""""#), Place::Unlisted, "", "", ""),
     key("telegram.agent.shared_brain", false, "inject_chars", "integer", Dflt::Value("0"), Place::Unlisted, "", "", ""),
-    key("telegram.agent.owners", true, "name", "string", Dflt::Value(r#""""#), Place::Unlisted, "", "", ""),
-    key("telegram.agent.owners", true, "telegram", "integer", Dflt::Value("0"), Place::Unlisted, "", "", ""),
-    key("telegram.agent.owners", true, "slack", "string", Dflt::Value(r#""""#), Place::Unlisted, "", "", ""),
+    key("telegram.agent.owner", true, "name", "string", Dflt::Value(r#""""#), Place::Unlisted, "", "", ""),
+    key("telegram.agent.owner", true, "telegram", "integer", Dflt::Value("0"), Place::Unlisted, "", "", ""),
+    key("telegram.agent.owner", true, "slack", "string", Dflt::Value(r#""""#), Place::Unlisted, "", "", ""),
     key("slack", false, "bot_token_env", "string", Dflt::Value(r#""ATR_SLACK_BOT_TOKEN""#), Place::Unlisted, "", "", ""),
     key("slack", false, "app_token_env", "string", Dflt::Value(r#""ATR_SLACK_APP_TOKEN""#), Place::Unlisted, "", "", ""),
     key("slack", false, "allowed_user_ids", "array", Dflt::Value("[]"), Place::Unlisted, "", "", ""),
