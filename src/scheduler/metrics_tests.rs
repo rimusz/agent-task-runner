@@ -335,3 +335,46 @@ cli = "{reviewer}"
         "the review turn names its own provider last: {text}"
     );
 }
+
+/// With a level filter above INFO (`RUST_LOG=warn`), the run and CLI spans
+/// stay on, so a warning keeps its task and provider.
+#[test]
+fn a_warning_keeps_its_context_under_a_warn_filter() {
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .compact()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+        .finish();
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_fake_claude(dir.path());
+    let mut provider = shared.config.read().provider("claude").unwrap().clone();
+    provider.name = "reviewer".into();
+    crate::test_trace::with_default(subscriber, || {
+        execute::run_span("metrics-warn", "claude").in_scope(|| {
+            tracing::info!("left out by the filter");
+            tracing::warn!("run warning");
+            crate::runner::cli_span("metrics-warn", &provider)
+                .in_scope(|| tracing::warn!("review warning"));
+        });
+        crate::runner::cli_span("metrics-reflect", &provider)
+            .in_scope(|| tracing::error!("reflect error"));
+    });
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let line = |m: &str| text.lines().find(|l| l.contains(m)).unwrap_or("");
+    assert!(!text.contains("left out by the filter"), "{text}");
+    assert!(
+        line("run warning").ends_with("task=metrics-warn provider=claude"),
+        "{text}"
+    );
+    assert!(
+        line("review warning").ends_with("task=metrics-warn provider=claude provider=reviewer"),
+        "{text}"
+    );
+    assert!(
+        line("reflect error").ends_with("task=metrics-reflect provider=reviewer"),
+        "{text}"
+    );
+}

@@ -26,20 +26,26 @@ pub(super) async fn run_claimed_with_proof_timings(
     proof_stop_grace: Duration,
     proof_poll_interval: Duration,
 ) -> Result<()> {
-    // Every log line of the run carries its task, provider and lane (#557).
-    // The lane is known once the task is read.
-    let span = tracing::info_span!(
-        "run",
-        task = %key,
-        provider = %provider.name,
-        lane = tracing::field::Empty,
-    );
+    let span = run_span(&key, &provider.name);
     let mut counted = RunCount::start(shared.clone());
     let res = run_phases(shared, key, provider, proof_stop_grace, proof_poll_interval)
         .instrument(span)
         .await;
     counted.end(res.is_ok());
     res
+}
+
+/// The span every log line of a run is in: its task, provider and lane
+/// (#557). The lane is recorded once the task is read. ERROR level, so a
+/// level filter (`RUST_LOG=warn`) keeps it on and the run's warnings and
+/// errors keep their context.
+pub(super) fn run_span(key: &str, provider: &str) -> tracing::Span {
+    tracing::error_span!(
+        "run",
+        task = %key,
+        provider = %provider,
+        lane = tracing::field::Empty,
+    )
 }
 
 /// Counts a run in [`crate::scheduler::metrics::RunMetrics`]: started when

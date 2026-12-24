@@ -614,12 +614,12 @@ pub(crate) fn agent_command(spec: &crate::providers::CommandSpec) -> Command {
 /// already has `task`, but this turn can be another provider than the run's
 /// (the review driver), so it names its own `provider`, last on the line.
 /// The run's own CLI turn calls [`run_cli_with_options`] and logs in the run
-/// span only.
-fn cli_span(task_key: &str, provider: &Provider) -> tracing::Span {
+/// span only. ERROR level, like the run span, so a level filter keeps it on.
+pub(crate) fn cli_span(task_key: &str, provider: &Provider) -> tracing::Span {
     if tracing::Span::current().is_none() {
-        tracing::info_span!("cli", task = %task_key, provider = %provider.name)
+        tracing::error_span!("cli", task = %task_key, provider = %provider.name)
     } else {
-        tracing::info_span!("cli", provider = %provider.name)
+        tracing::error_span!("cli", provider = %provider.name)
     }
 }
 
@@ -1063,7 +1063,7 @@ pub(crate) async fn run_cli_with_options(
                 .unwrap_or_default();
                 terminate(pid, cfg.kill_grace).await;
                 let _ = child.wait().await;
-                reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
+                reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
                 let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 db.insert_event(
@@ -1108,7 +1108,7 @@ pub(crate) async fn run_cli_with_options(
             .unwrap_or_default();
             terminate(pid, cfg.kill_grace).await;
             let _ = child.wait().await;
-            reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
+            reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
             let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
             let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Ok(finish(
@@ -1342,7 +1342,7 @@ pub(crate) async fn run_cli_with_options(
                         }
                     }
                 }
-                reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
+                reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
                 let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 return Ok(finish(
@@ -1377,7 +1377,7 @@ pub(crate) async fn run_cli_with_options(
     .await
     .unwrap_or_default();
     let status = child.wait().await?;
-    reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
+    reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
     let mut stderr_handle = stderr_handle;
     if tokio::time::timeout(Duration::from_millis(200), &mut stderr_handle)
         .await
@@ -1811,7 +1811,7 @@ fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
     buf.drain(..cut);
 }
 
-async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace: Duration) {
+async fn reap_leftovers_async(pids: &HashMap<u32, String>, grace: Duration) {
     let snapshot: Vec<(u32, String)> = pids.iter().map(|(&p, t)| (p, t.clone())).collect();
     let alive: Vec<(u32, String)> = crate::util::spawn_blocking_in_span(move || {
         snapshot
@@ -1824,11 +1824,7 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
     if alive.is_empty() {
         return;
     }
-    tracing::info!(
-        task = %task_key,
-        n = alive.len(),
-        "reaping leftover descendant processes"
-    );
+    tracing::info!(n = alive.len(), "reaping leftover descendant processes");
     for (p, token) in &alive {
         if *p == 0 || !crate::owner::owner_alive(i64::from(*p), token) {
             continue;

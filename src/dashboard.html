@@ -329,9 +329,10 @@ function kpi(label, value, sub) {
 }
 function sortVal(s) {
   const t = String(s || "").trim();
-  const dur = /^(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?$/.exec(t);
-  if (dur && (dur[1] != null || dur[2] != null || dur[3] != null)) {
-    return (Number(dur[1] || 0) * 3600) + (Number(dur[2] || 0) * 60) + Number(dur[3] || 0);
+  // 1h 2m, 4m 2s, 1.2s, 900ms: seconds, so phase times sort by value.
+  const dur = /^(?:(\d+)h\s*)?(?:(\d+)m(?!s)\s*)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+)ms)?$/.exec(t);
+  if (dur && (dur[1] != null || dur[2] != null || dur[3] != null || dur[4] != null)) {
+    return (Number(dur[1] || 0) * 3600) + (Number(dur[2] || 0) * 60) + Number(dur[3] || 0) + Number(dur[4] || 0) / 1000;
   }
   if (/^[+\-$%]?\s*[\d,]+(?:\.\d+)?\s*%?$/.test(t)) {
     const n = Number(t.replace(/[$,%\s,]/g, ""));
@@ -728,8 +729,10 @@ function msText(ms) {
   const n = Number(ms) || 0;
   if (n < 1000) return n + "ms";
   if (n < 60000) return (n / 1000).toFixed(1) + "s";
-  const s = Math.floor(n / 1000), m = Math.floor(s / 60);
-  return m < 60 ? m + "m " + (s % 60) + "s" : Math.floor(m / 60) + "h " + (m % 60) + "m";
+  // As `atr status` writes them (secs_human): no zero second or minute.
+  const s = Math.floor(n / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60);
+  if (m < 60) return s % 60 ? m + "m " + (s % 60) + "s" : m + "m";
+  return m % 60 ? h + "h " + (m % 60) + "m" : h + "h";
 }
 // Run counters and phase times of this atr serve since it started (#557).
 function paintRuns(rm) {

@@ -689,7 +689,11 @@ work a run hands to another task or a blocking thread (CLI stdin and stderr
 readers, git and disk steps) logs inside the same span. A second CLI turn
 inside a run (built-in review on the driver provider) logs in a `cli` span
 that adds its own `provider`, last on the line; a CLI turn outside a run (a
-lessons reflect turn) has `task` and `provider` in that span. `/status` has a `run_metrics` object with the counters of this
+lessons reflect turn) has `task` and `provider` in that span. Both spans are
+ERROR level, so a level filter such as `RUST_LOG=warn` keeps them on and a
+warning still names its task and provider. A filter that names only some
+modules (`RUST_LOG=atr::runner=debug`) also turns off the spans of the
+others, as for any tracing span. `/status` has a `run_metrics` object with the counters of this
 `atr serve` process since it started (`since`), kept in memory only:
 
 - `runs`: `started`, `finished`, `failed` and `in_progress`. `finished` is a

@@ -1411,6 +1411,14 @@ kind = "claude"
         assert!(f["finished_at"].is_string());
         assert_eq!(snap["today"][0]["runs"], 1);
         assert_eq!(snap["providers"][0]["runs_7d"], 1);
+        // #557: this process's run counters, `since` also in the display zone.
+        shared.run.metrics.run_started();
+        let snap = snapshot(&shared);
+        assert_eq!(snap["run_metrics"]["runs"]["started"], 1);
+        assert_eq!(snap["run_metrics"]["runs"]["in_progress"], 1);
+        assert!(snap["run_metrics"]["since_local"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
         let html = include_str!("dashboard.html");
         for needle in [
             "cache hit %",
@@ -1420,6 +1428,8 @@ kind = "claude"
             "th.sortable",
             "tr.total",
             "<title>",
+            "Runs since start",
+            "paintRuns(d.run_metrics",
         ] {
             assert!(html.contains(needle), "{needle}");
         }
