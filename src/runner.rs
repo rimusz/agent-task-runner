@@ -608,14 +608,18 @@ pub(crate) fn agent_command(spec: &crate::providers::CommandSpec) -> Command {
     cmd
 }
 
-/// The span a CLI turn logs in when no task run span is open (a lessons
-/// reflect turn): `task` and `provider`, as a run's lines have them (#557).
-/// Inside a run the run span already carries both, so this is no span.
+/// The span a [`run_cli`] turn logs in, so its lines name the provider of
+/// that turn (#557). With no task run span open (a lessons reflect turn) it
+/// has `task` and `provider`. Inside a run (built-in review) the run span
+/// already has `task`, but this turn can be another provider than the run's
+/// (the review driver), so it names its own `provider`, last on the line.
+/// The run's own CLI turn calls [`run_cli_with_options`] and logs in the run
+/// span only.
 fn cli_span(task_key: &str, provider: &Provider) -> tracing::Span {
     if tracing::Span::current().is_none() {
         tracing::info_span!("cli", task = %task_key, provider = %provider.name)
     } else {
-        tracing::Span::none()
+        tracing::info_span!("cli", provider = %provider.name)
     }
 }
 
@@ -950,7 +954,7 @@ pub(crate) async fn run_cli_with_options(
         *inflight_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
         let guard = InflightPidClear(inflight_pid.clone());
         let mut init_seen = HashMap::new();
-        let act = tokio::task::spawn_blocking(move || {
+        let act = crate::util::spawn_blocking_in_span(move || {
             note_descendants(pid, &mut init_seen);
             let act = sample_tree_activity(pid);
             (init_seen, act)
@@ -1051,7 +1055,7 @@ pub(crate) async fn run_cli_with_options(
                     }
                 }
                 let mut desc = std::mem::take(&mut seen_descendants);
-                seen_descendants = tokio::task::spawn_blocking(move || {
+                seen_descendants = crate::util::spawn_blocking_in_span(move || {
                     note_descendants(pid, &mut desc);
                     desc
                 })
@@ -1096,7 +1100,7 @@ pub(crate) async fn run_cli_with_options(
                 }
             }
             let mut desc = std::mem::take(&mut seen_descendants);
-            seen_descendants = tokio::task::spawn_blocking(move || {
+            seen_descendants = crate::util::spawn_blocking_in_span(move || {
                 note_descendants(pid, &mut desc);
                 desc
             })
@@ -1126,7 +1130,7 @@ pub(crate) async fn run_cli_with_options(
         tokio::select! {
             _ = desc_tick.tick() => {
                 if desc_scan.is_none() && pid > 0 {
-                    desc_scan = Some(tokio::task::spawn_blocking(move || {
+                    desc_scan = Some(crate::util::spawn_blocking_in_span(move || {
                         descendant_pids(pid)
                             .into_iter()
                             .filter_map(|p| {
@@ -1139,7 +1143,7 @@ pub(crate) async fn run_cli_with_options(
             _ = proof_tick.tick(), if proof_watch.is_some() && proof_stop_detected.is_none() => {
                 if proof_scan.is_none() {
                     if let Some(watch) = proof_watch.clone() {
-                        proof_scan = Some(tokio::task::spawn_blocking(move || watch.poll()));
+                        proof_scan = Some(crate::util::spawn_blocking_in_span(move || watch.poll()));
                     }
                 }
             }
@@ -1181,7 +1185,7 @@ pub(crate) async fn run_cli_with_options(
                             let cfg = cfg.clone();
                             let row = db.get_task(task_key).ok().flatten();
                             let key = task_key.to_string();
-                            tokio::task::spawn_blocking(move || {
+                            crate::util::spawn_blocking_in_span(move || {
                                 crate::live_state::emit_waiting(&cfg, row.as_ref(), &key);
                             });
                         }
@@ -1265,7 +1269,7 @@ pub(crate) async fn run_cli_with_options(
                 let extra_paths = liveness_paths.to_vec();
                 let ws = window_start;
                 let (next_desc, now_act, worktree_files, extra_files) =
-                    tokio::task::spawn_blocking(move || {
+                    crate::util::spawn_blocking_in_span(move || {
                         note_descendants(pid, &mut desc);
                         let now_act = sample_tree_activity(pid);
                         let worktree_files = worktree_touched_since(&wt, ws);
@@ -1366,7 +1370,7 @@ pub(crate) async fn run_cli_with_options(
         }
     }
     let mut desc = std::mem::take(&mut seen_descendants);
-    seen_descendants = tokio::task::spawn_blocking(move || {
+    seen_descendants = crate::util::spawn_blocking_in_span(move || {
         note_descendants(pid, &mut desc);
         desc
     })
@@ -1476,9 +1480,10 @@ pub(crate) async fn run_cli_with_options(
             // `codex exec --json` never names the model; its rollout does.
             let home = codex_home();
             let sid_owned = sid.clone();
-            if let Ok(Some(model)) =
-                tokio::task::spawn_blocking(move || codex_model_from_rollout(&home?, &sid_owned))
-                    .await
+            if let Ok(Some(model)) = crate::util::spawn_blocking_in_span(move || {
+                codex_model_from_rollout(&home?, &sid_owned)
+            })
+            .await
             {
                 db.set_run_model(run_id, &model).or_log("db.set_run_model");
             }
@@ -1808,7 +1813,7 @@ fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
 
 async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace: Duration) {
     let snapshot: Vec<(u32, String)> = pids.iter().map(|(&p, t)| (p, t.clone())).collect();
-    let alive: Vec<(u32, String)> = tokio::task::spawn_blocking(move || {
+    let alive: Vec<(u32, String)> = crate::util::spawn_blocking_in_span(move || {
         snapshot
             .into_iter()
             .filter(|(p, token)| *p > 0 && crate::owner::owner_alive(i64::from(*p), token))
@@ -1836,7 +1841,7 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
     let start = Instant::now();
     while start.elapsed() < grace {
         let check = alive.clone();
-        let all_dead = tokio::task::spawn_blocking(move || {
+        let all_dead = crate::util::spawn_blocking_in_span(move || {
             check
                 .iter()
                 .all(|(p, tok)| *p == 0 || !crate::owner::owner_alive(i64::from(*p), tok))

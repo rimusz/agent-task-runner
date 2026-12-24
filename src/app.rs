@@ -3802,6 +3802,9 @@ status_url = "http://127.0.0.1:1/status"
                 }],
             },
             "hub_routing": {"waiting": [{"issue": "acme/app#8", "tier": "normal"}]},
+            // #557: every serve's run counters, read on a hub as anywhere.
+            "run_metrics": {"since": "2026-01-01T00:00:00Z",
+                            "runs": {"started": 2, "finished": 2, "failed": 0, "in_progress": 0}},
             // #418: the hub's release summary, one rule for every front end.
             "hub_versions": crate::versions::summary(
                 "0.1.82",
@@ -3818,6 +3821,7 @@ status_url = "http://127.0.0.1:1/status"
         assert_eq!(v["hub_placement"], served["hub_placement"]);
         assert_eq!(v["hub_routing"], served["hub_routing"]);
         assert_eq!(v["hub_versions"], served["hub_versions"]);
+        assert_eq!(v["run_metrics"], served["run_metrics"]);
         assert_eq!(
             v["version"],
             crate::VERSION,

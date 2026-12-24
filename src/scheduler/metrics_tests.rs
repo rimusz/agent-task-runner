@@ -240,3 +240,98 @@ async fn blocking_work_spawned_from_a_run_logs_inside_its_span() {
         "{text}"
     );
 }
+
+/// Built-in review runs a second CLI turn inside the run, on the driver
+/// provider. Its lines name the driver, not the run's provider.
+#[tokio::test(flavor = "current_thread")]
+async fn a_review_turn_inside_a_run_names_its_own_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let coder = root.join("fake-claude");
+    crate::test_exec::write_exec(
+        &coder,
+        r#"#!/bin/sh
+cat > /dev/null
+echo '{"type":"system","subtype":"init","session_id":"sess-c-1"}'
+echo '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+    );
+    let reviewer = root.join("fake-reviewer");
+    crate::test_exec::write_exec(
+        &reviewer,
+        r#"#!/bin/sh
+cat > /dev/null
+echo '{"type":"system","subtype":"init","session_id":"sess-r-1"}'
+echo '{"type":"result","subtype":"success","result":"{\"verdict\":\"approve\"}","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+    );
+    std::fs::write(root.join("p.md"), "p\n").unwrap();
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}/wt"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+driver = "reviewer"
+[host]
+enabled = false
+[verify]
+enabled = false
+[review]
+enabled = true
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{coder}"
+[[provider]]
+name = "reviewer"
+kind = "claude"
+cli = "{reviewer}"
+"#,
+        db = root.join("s.db").display(),
+        root = root.display(),
+        coder = coder.display(),
+        reviewer = reviewer.display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = Shared::from_config(root.join("c.toml"), cfg).unwrap();
+    let provider = shared.config.read().provider("claude").unwrap().clone();
+    queue_text_task(&shared, "metrics-review");
+
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .compact()
+        .finish();
+    let guard = crate::test_trace::set_default(subscriber);
+    run_claimed(shared.clone(), "metrics-review".into(), provider)
+        .await
+        .unwrap();
+    drop(guard);
+
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let starts: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("starting CLI"))
+        .collect();
+    assert_eq!(
+        starts.len(),
+        2,
+        "the run's turn and the review turn: {text}"
+    );
+    assert!(
+        starts[0].ends_with("task=metrics-review provider=claude lane=code"),
+        "{text}"
+    );
+    assert!(
+        starts[1].contains("fake-reviewer")
+            && starts[1]
+                .ends_with("task=metrics-review provider=claude lane=code provider=reviewer"),
+        "the review turn names its own provider last: {text}"
+    );
+}

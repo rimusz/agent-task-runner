@@ -686,7 +686,10 @@ Each task run logs inside a `run` span, so every line it writes ends with
 `review`, `assistant` or `tui`; lines written before the task is read have no
 `lane`). The run's own lines do not repeat `task=` or `provider=`, and the
 work a run hands to another task or a blocking thread (CLI stdin and stderr
-readers, git and disk steps) logs inside the same span. `/status` has a `run_metrics` object with the counters of this
+readers, git and disk steps) logs inside the same span. A second CLI turn
+inside a run (built-in review on the driver provider) logs in a `cli` span
+that adds its own `provider`, last on the line; a CLI turn outside a run (a
+lessons reflect turn) has `task` and `provider` in that span. `/status` has a `run_metrics` object with the counters of this
 `atr serve` process since it started (`since`), kept in memory only:
 
 - `runs`: `started`, `finished`, `failed` and `in_progress`. `finished` is a
