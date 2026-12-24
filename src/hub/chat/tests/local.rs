@@ -328,6 +328,29 @@ fn a_forwarded_request_is_sent_once_more_after_a_connection_reset() {
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
+/// On macOS a reset can come back as EINVAL from the read timeout ureq sets
+/// before each read: that is a reset there too, and only there.
+#[test]
+fn einval_from_a_reset_socket_is_a_reset_on_macos_and_the_bsds() {
+    let transport = |e: std::io::Error| match ureq::Error::from(e) {
+        ureq::Error::Transport(t) => t,
+        other => panic!("{other}"),
+    };
+    let einval = transport(std::io::Error::from_raw_os_error(libc::EINVAL));
+    let bsd = cfg!(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ));
+    assert_eq!(connection_reset(&einval), bsd);
+    let reset = transport(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+    assert!(connection_reset(&reset));
+    let other = transport(std::io::Error::from(std::io::ErrorKind::InvalidData));
+    assert!(!connection_reset(&other));
+}
+
 #[test]
 fn a_connection_closed_without_an_answer_is_tried_once_more() {
     let m = mesh();
