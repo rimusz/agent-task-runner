@@ -1292,13 +1292,28 @@ fn connection_reset(t: &ureq::Transport) -> bool {
             if matches!(
                 io.kind(),
                 ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
-            ) {
+            ) || reset_einval(io)
+            {
                 return true;
             }
         }
         src = e.source();
     }
     false
+}
+
+/// ureq sets the socket's read timeout before each read of the answer. On
+/// macOS and the BSDs `setsockopt` on a socket the peer already reset fails
+/// with EINVAL, so a reset there shows up as "Invalid argument" in the status
+/// line instead of ECONNRESET.
+fn reset_einval(io: &std::io::Error) -> bool {
+    cfg!(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) && io.raw_os_error() == Some(libc::EINVAL)
 }
 
 /// A transport error from a TLS certificate the hub does not accept (an
