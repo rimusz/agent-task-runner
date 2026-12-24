@@ -24,6 +24,7 @@ the example only mentions in prose is under "Also documented here". The link is
 the section that explains it. `atr doctor` warns on a key the schema ignores
 (`config keys`, with the nearest valid name).
 
+<!-- schema:key-index:start (generated from src/config/schema.rs) -->
 **Top level** — [Top level](#useful-keys)
 
 - `listen` — [Top level](#useful-keys)
@@ -474,6 +475,7 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[verify] pass_env` — [Verify environment](#verify-environment)
 - `[[repo]] pr_watch` — [[[repo]]](#repos)
 - `[[provider]] keepwarm_min_tokens` — [[[provider]]](#provider-capabilities)
+<!-- schema:key-index:end -->
 
 
 ### Upgrading: app-specific values are config keys

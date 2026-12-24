@@ -2,6 +2,7 @@ mod defaults;
 mod provider;
 mod raw;
 mod repo;
+pub mod schema;
 mod validate;
 
 #[cfg(test)]

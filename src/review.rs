@@ -51,15 +51,18 @@ pub fn parse_verdict(text: &str) -> Result<Verdict> {
     }
     for key in ["structuredOutput", "structured_output", "result"] {
         if let Some(inner) = v.get(key) {
-            if let Some(verdict) = from_value(inner) {
-                return Ok(verdict);
-            }
+            // A string holding the review JSON first: `from_value` reads any
+            // string as a bare verdict word, so `"{\"verdict\":\"approve\"}"`
+            // would be a request for changes with no comments.
             if let Some(s) = inner.as_str() {
                 if let Ok(inner) = first_json(s) {
                     if let Some(verdict) = from_value(&inner) {
                         return Ok(verdict);
                     }
                 }
+            }
+            if let Some(verdict) = from_value(inner) {
+                return Ok(verdict);
             }
         }
     }
@@ -129,6 +132,20 @@ mod tests {
         let ka = a.find("repo-1").unwrap();
         assert!(ka > a.find(REVIEW_SCHEMA).unwrap());
         assert!(ka < a.find("diff a").unwrap());
+    }
+
+    #[test]
+    fn review_json_in_a_result_string() {
+        let raw = r#"{"type":"result","result":"{\"verdict\":\"approve\"}"}"#;
+        assert_eq!(parse_verdict(raw).unwrap(), Verdict::Approve);
+        let raw = r#"{"type":"result","result":"```json\n{\"verdict\":\"request_changes\",\"comments\":\"add a test\"}\n```"}"#;
+        assert_eq!(
+            parse_verdict(raw).unwrap(),
+            Verdict::RequestChanges("add a test".into())
+        );
+        // A bare word still counts.
+        let raw = r#"{"type":"result","result":"LGTM"}"#;
+        assert_eq!(parse_verdict(raw).unwrap(), Verdict::Approve);
     }
 
     #[test]

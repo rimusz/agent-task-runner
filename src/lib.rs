@@ -23,6 +23,11 @@ pub(crate) mod devices;
 pub mod doctor;
 pub mod duration;
 pub mod follow_hub;
+// Entry points for the cargo-fuzz targets under `fuzz/`; `cargo fuzz` sets
+// `--cfg fuzzing`, normal builds never see this module.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz_api;
 pub mod gc;
 pub(crate) mod gh_token;
 pub mod gh_token_cli;
@@ -50,6 +55,8 @@ pub(crate) mod notify;
 pub(crate) mod opencode_cfg;
 pub mod output;
 pub(crate) mod owner;
+#[cfg(test)]
+mod parser_props;
 pub mod period;
 pub(crate) mod plan;
 pub mod plan_usage;
