@@ -1040,7 +1040,7 @@ pub fn note_undelivered(db: &Db, key: &str) {
     let known = db.meta_get(&name).ok().flatten().unwrap_or_default();
     if known != left {
         if let Err(e) = db.meta_set(&name, &left) {
-            tracing::warn!(task = %key, "undelivered note: {e:#}");
+            tracing::warn!("undelivered note: {e:#}");
         }
     }
 }

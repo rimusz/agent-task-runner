@@ -378,3 +378,56 @@ fn a_warning_keeps_its_context_under_a_warn_filter() {
         "{text}"
     );
 }
+
+/// The run and CLI spans are ERROR level only so filters keep them on. They
+/// add no lines of their own, and a line's level is still its event's: an
+/// ERROR-only view (`RUST_LOG=error`) shows the run's errors and nothing
+/// more, and an INFO line inside a run still reads `INFO`.
+#[test]
+fn error_level_spans_add_no_lines_and_keep_each_line_level() {
+    let errors_only = Buf::default();
+    let all = Buf::default();
+    let make = |buf: &Buf, filter: &str| {
+        tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_target(false)
+            .compact()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .finish()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_fake_claude(dir.path());
+    let provider = shared.config.read().provider("claude").unwrap().clone();
+    let emit = || {
+        execute::run_span("metrics-err", "claude").in_scope(|| {
+            tracing::info!("run info");
+            tracing::warn!("run warning");
+            crate::runner::cli_span("metrics-err", &provider).in_scope(|| {
+                tracing::info!("cli info");
+            });
+            tracing::error!("run error");
+        });
+    };
+    crate::test_trace::with_default(make(&errors_only, "error"), emit);
+    crate::test_trace::with_default(make(&all, "info"), emit);
+    let text = |b: &Buf| String::from_utf8(b.0.lock().unwrap().clone()).unwrap();
+    let errors_only = text(&errors_only);
+    let lines: Vec<&str> = errors_only.lines().collect();
+    assert_eq!(lines.len(), 1, "{errors_only}");
+    assert!(
+        lines[0].contains(" ERROR run: run error")
+            && lines[0].ends_with("task=metrics-err provider=claude"),
+        "{errors_only}"
+    );
+    let all = text(&all);
+    assert_eq!(
+        all.lines().count(),
+        4,
+        "one line per event, none per span: {all}"
+    );
+    assert!(all.contains(" INFO run: run info"), "{all}");
+    assert!(all.contains(" WARN run: run warning"), "{all}");
+    assert!(all.contains(" INFO run:cli: cli info"), "{all}");
+    assert_eq!(all.matches("ERROR").count(), 1, "{all}");
+}

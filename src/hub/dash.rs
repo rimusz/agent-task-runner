@@ -916,6 +916,34 @@ struct Problem {
     text: String,
 }
 
+/// The run counters of a worker's `atr serve` (`run_metrics` of its last
+/// `/status`, #557), as the `atr status` lines, put in the card's Details:
+/// they name lanes, outcomes and phases as atr does (`verify_failed`), and
+/// the card's face keeps plain words. Nothing for a worker that has not
+/// answered or runs an older atr.
+fn add_run_details(card: &mut Value, st: Option<&Value>, when: &When<'_>) {
+    let Some(rm) = st
+        .and_then(|v| v.get("run_metrics"))
+        .filter(|rm| rm.get("runs").is_some())
+    else {
+        return;
+    };
+    let lines = crate::scheduler::metrics::status_lines(rm, &|t| when.stamp(t));
+    let Some(details) = card.get_mut("details").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for line in lines {
+        // `run lanes: code 3` -> ["Run lanes", "code 3"]
+        let (k, v) = line.split_once(": ").unwrap_or(("Runs", line.as_str()));
+        let mut chars = k.chars();
+        let label = match chars.next() {
+            Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        };
+        details.push(json!([label, v]));
+    }
+}
+
 fn pairs(rows: Vec<(&str, String)>) -> Value {
     json!(rows
         .into_iter()
@@ -976,7 +1004,7 @@ pub fn build(i: &Input<'_>) -> Value {
         if let Some(st) = snap.status.as_ref().filter(|_| w.enabled) {
             worker_rows(i, &when, &w.name, st, &mut groups, &mut seen);
         }
-        let card = worker_card(
+        let mut card = worker_card(
             i,
             &when,
             w,
@@ -991,6 +1019,7 @@ pub fn build(i: &Input<'_>) -> Value {
             on_hub_host,
             &mut problems,
         );
+        add_run_details(&mut card, snap.status.as_ref(), &when);
         match card.get("state").and_then(Value::as_str) {
             Some("off") | Some("resting") => {}
             Some("down") => {
