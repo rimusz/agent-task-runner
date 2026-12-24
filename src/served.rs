@@ -18,7 +18,14 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 /// The `/status` fields that exist only in the memory of `atr serve`.
-pub const KEYS: [&str; 3] = ["hub_placement", "hub_routing", "hub_versions"];
+/// `run_metrics` counts the runs of the serving process; the command's own
+/// copy is always zero.
+pub const KEYS: [&str; 4] = [
+    "hub_placement",
+    "hub_routing",
+    "hub_versions",
+    "run_metrics",
+];
 
 /// Long enough for a busy hub to build its `/status`; a hub that is not
 /// running refuses the connection at once.
@@ -207,6 +214,15 @@ mod tests {
                 "hub waiting: acme/app#8 — no worker under limits (w1: busy (coding))",
             ]
         );
+
+        // The serving process's run counters replace the command's zeros.
+        let mut mine = json!({"run_metrics": {"runs": {"started": 0}}});
+        overlay(
+            &mut mine,
+            Ok(json!({"run_metrics": {"runs": {"started": 3}}})),
+            "127.0.0.1:7421",
+        );
+        assert_eq!(mine["run_metrics"]["runs"]["started"], 3);
 
         // A serving process that is not a hub (older config still loaded)
         // sends null: the command's own, empty view stays.

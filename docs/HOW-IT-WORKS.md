@@ -679,6 +679,27 @@ estimated cost and assigns to the worker with the most headroom, or waits with
 `no worker under limits (…)`. See [CONFIG.md](CONFIG.md#heavy-runs-external-jobs-and-build-parallelism)
 and [HUB.md](HUB.md#compute-aware-placement).
 
+## Run context in logs and run metrics
+
+Each task run logs inside a `run` span, so every line it writes ends with
+`task=<key> provider=<name> lane=<lane>` (`lane` is `code`, `plan`, `proof`,
+`review`, `assistant` or `tui`; lines written before the task is read have no
+`lane`). `/status` has a `run_metrics` object with the counters of this
+`atr serve` process since it started (`since`), kept in memory only:
+
+- `runs`: `started`, `finished`, `failed` and `in_progress`. `finished` is a
+  run that returned without an error, whatever the outcome of the task: also
+  one that had nothing to do, or whose CLI was interrupted or cancelled.
+  `failed` is a run that returned an error or was aborted. A run ended by a
+  stop of `atr serve` can count as either.
+- `lanes`: runs by lane.
+- `outcomes`: final outcomes, by count. Only runs that reached the post-run
+  checks have one, so these can add up to less than `finished`.
+- `phases`: a list in run order (`prepare`, `preflight`, `worktree`,
+  `workspace`, `session`, `prompt`, `cli`, `usage`, `checks`, `outcome`,
+  `finalize`) with `count`, `total_ms`, `avg_ms`, `max_ms` and `last_ms` for
+  each phase a run went through.
+
 ## Shared config (hub-owned class lists and repo list)
 
 Off unless `[shared_config]` is set. The hub (`serve = true`) answers
