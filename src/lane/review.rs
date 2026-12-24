@@ -15,8 +15,8 @@
 //! A later run of the same lane on the same commit edits that comment instead
 //! of adding another one.
 
-use crate::app::Shared;
-use crate::db::Task;
+use crate::app::ConfigHandle;
+use crate::db::{Db, Task};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -172,7 +172,7 @@ pub fn existing_comment(
 /// Post (or edit) the verdict comment of a finished review lane task. Does
 /// nothing for any other task. A failure is logged: the task's result stays
 /// in atr either way.
-pub fn deliver(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
+pub fn deliver(config: &ConfigHandle, db: &Db, task: &Task, payload: &Value) -> Result<()> {
     let Some(lane) = crate::hub_config::review_lane_of_task(&task.key, &task.labels) else {
         return Ok(());
     };
@@ -180,7 +180,7 @@ pub fn deliver(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
         tracing::warn!(task = %task.key, "review lane has no issue number; no comment");
         return Ok(());
     };
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let Some(repo) = cfg
         .repo_for_task(task)
         .map(|e| e.github)
@@ -197,7 +197,7 @@ pub fn deliver(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
     let (verdict, findings) = parse(text);
     // For the hub's `atr/review-cli|agy` status, whatever the comment does.
     crate::lane_result::record(
-        shared,
+        db,
         &task.key,
         &crate::lane_result::LaneVerdict {
             lane: lane.to_string(),
@@ -210,16 +210,7 @@ pub fn deliver(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
     let body = comment_body(lane, &sha, verdict, &findings);
     let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
         .unwrap_or_else(|_| PathBuf::from(&cfg.github.cli));
-    if let Err(e) = post_or_edit(
-        &gh,
-        &cfg,
-        &shared.config.path,
-        &repo,
-        issue,
-        lane,
-        &sha,
-        &body,
-    ) {
+    if let Err(e) = post_or_edit(&gh, &cfg, &config.path, &repo, issue, lane, &sha, &body) {
         tracing::warn!(task = %task.key, "review comment: {e:#}");
     } else {
         tracing::info!(task = %task.key, %repo, issue, lane, sha = %sha, verdict = verdict.word(), "review verdict posted");

@@ -4,7 +4,7 @@
 //! reason. Restart recovery (`outcome=restarted`) counts as the one automatic
 //! re-queue so a serve restart cannot loop with this reaper.
 
-use crate::app::Shared;
+use crate::app::{ConfigHandle, RunState, Shared};
 use crate::config::{expand_path, Config, SelfhealConfig};
 use crate::db::{pid_alive, Db, RunRow, Task};
 use crate::doctor::{self, Check, Report, Status};
@@ -61,7 +61,7 @@ pub fn tick(shared: &Shared) -> Result<TickReport> {
         return Ok(TickReport::default());
     }
     let mut report = TickReport::default();
-    crate::runnerlock::maintain_for(shared, &cfg);
+    crate::runnerlock::maintain_for(&shared.db, &shared.serve, &cfg);
     if cfg.selfheal.reap {
         let n = scheduler::reconcile(shared)?;
         if n > 0 {
@@ -69,10 +69,10 @@ pub fn tick(shared: &Shared) -> Result<TickReport> {
         }
     }
     if cfg.selfheal.settle {
-        settle_waiting(shared, &cfg, &mut report)?;
+        settle_waiting(&shared.db, &shared.run, &cfg, &mut report)?;
     }
     if cfg.selfheal.cleanup {
-        cleanup(shared, &cfg, &mut report)?;
+        cleanup(&shared.db, &shared.run, &cfg, &mut report)?;
     }
     Ok(report)
 }
@@ -140,14 +140,15 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
     }
     if missing_worktree(&task) {
         return exhaust(
-            shared,
+            &shared.config,
+            &shared.db,
             key,
             run,
             "selfheal: agent process gone and worktree missing",
         );
     }
     if auto_requeue_used(&shared.db, key, run.id)? {
-        return exhaust(shared, key, run, REAP_EXHAUSTED);
+        return exhaust(&shared.config, &shared.db, key, run, REAP_EXHAUSTED);
     }
     crate::runnerlock::release_for_task(&cfg, key);
     shared.db.finish_run(run.id, "reaped", Some(-2))?;
@@ -163,7 +164,12 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
             .or_log("db.set_task_result");
     }
     shared.db.set_status(key, "queued")?;
-    record(shared, "requeue", key, "agent process gone; re-queued once");
+    record(
+        &shared.db,
+        "requeue",
+        key,
+        "agent process gone; re-queued once",
+    );
     tracing::info!(
         task = %key,
         run = run.id,
@@ -186,13 +192,14 @@ pub fn reap_running_without_run(shared: &Shared, task: &Task) -> Result<bool> {
     }
     if missing_worktree(task) {
         return exhaust_task(
-            shared,
+            &shared.config,
+            &shared.db,
             &task.key,
             "selfheal: running with no run and worktree missing",
         );
     }
     if auto_requeue_used(&shared.db, &task.key, -1)? || task.result_text == REAP_RESULT {
-        return exhaust_task(shared, &task.key, REAP_EXHAUSTED);
+        return exhaust_task(&shared.config, &shared.db, &task.key, REAP_EXHAUSTED);
     }
     if shared.db.pending_messages(&task.key)?.is_empty() {
         shared
@@ -207,7 +214,7 @@ pub fn reap_running_without_run(shared: &Shared, task: &Task) -> Result<bool> {
     }
     shared.db.set_status(&task.key, "queued")?;
     record(
-        shared,
+        &shared.db,
         "requeue",
         &task.key,
         "running with no process; re-queued once",
@@ -220,22 +227,20 @@ pub fn reap_running_without_run(shared: &Shared, task: &Task) -> Result<bool> {
     Ok(true)
 }
 
-fn exhaust(shared: &Shared, key: &str, run: &RunRow, reason: &str) -> Result<bool> {
-    shared.db.finish_run(run.id, "failed", Some(-1))?;
-    exhaust_task(shared, key, reason)
+fn exhaust(config: &ConfigHandle, db: &Db, key: &str, run: &RunRow, reason: &str) -> Result<bool> {
+    db.finish_run(run.id, "failed", Some(-1))?;
+    exhaust_task(config, db, key, reason)
 }
 
-fn exhaust_task(shared: &Shared, key: &str, reason: &str) -> Result<bool> {
+fn exhaust_task(config: &ConfigHandle, db: &Db, key: &str, reason: &str) -> Result<bool> {
     {
-        let cfg = shared.config.snapshot();
+        let cfg = config.snapshot();
         crate::runnerlock::release_for_task(&cfg, key);
     }
-    shared
-        .db
-        .set_task_result(key, reason, "", None)
+    db.set_task_result(key, reason, "", None)
         .or_log("db.set_task_result");
-    shared.db.set_status(key, "needs_attention")?;
-    record(shared, "needs_attention", key, reason);
+    db.set_status(key, "needs_attention")?;
+    record(db, "needs_attention", key, reason);
     tracing::info!(task = %key, reason, "selfheal needs_attention");
     Ok(true)
 }
@@ -269,18 +274,23 @@ fn age_exceeds(ts: &str, d: Duration) -> bool {
 
 /// Parked sessions are stored as `waiting` (shown as `idle`). Settle matches
 /// that stored status, not the display label.
-fn settle_waiting(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Result<()> {
-    for t in shared.db.list_tasks()? {
+fn settle_waiting(
+    db: &Db,
+    run_state: &RunState,
+    cfg: &Config,
+    report: &mut TickReport,
+) -> Result<()> {
+    for t in db.list_tasks()? {
         if t.status != "waiting" {
             continue;
         }
         if crate::telegram::is_assistant_key(&t.key) || crate::tui::is_tui_key(&t.key) {
             continue;
         }
-        if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&t.key) {
+        if crate::util::lock_or_recover(&run_state.inflight).contains_key(&t.key) {
             continue;
         }
-        if !shared.db.pending_messages(&t.key)?.is_empty() {
+        if !db.pending_messages(&t.key)?.is_empty() {
             continue;
         }
         let Some(wt) = t.worktree.as_deref().filter(|s| !s.is_empty()) else {
@@ -289,14 +299,12 @@ fn settle_waiting(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Res
         if !has_sealed_summary(Path::new(wt), &cfg.selfheal.summary_names) {
             continue;
         }
-        shared.db.set_status(&t.key, "done")?;
+        db.set_status(&t.key, "done")?;
         if t.result_text.is_empty() {
-            shared
-                .db
-                .set_task_result(&t.key, SETTLE_REASON, "", None)
+            db.set_task_result(&t.key, SETTLE_REASON, "", None)
                 .or_log("db.set_task_result");
         }
-        record(shared, "settle", &t.key, SETTLE_REASON);
+        record(db, "settle", &t.key, SETTLE_REASON);
         tracing::info!(
             task = %t.key,
             reason = "sealed summary.md",
@@ -352,33 +360,38 @@ fn file_not_writable(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn cleanup(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Result<()> {
-    cleanup_slots(shared, cfg, report)?;
+fn cleanup(db: &Db, run_state: &RunState, cfg: &Config, report: &mut TickReport) -> Result<()> {
+    cleanup_slots(db, run_state, cfg, report)?;
     let mut gc_cfg = cfg.clone();
     gc_cfg.gc.worktree_retention = cfg.selfheal.artifact_age;
     let mut gc_report = crate::gc::GcReport::default();
-    crate::gc::prune_worktrees(&gc_cfg, &shared.db, false, false, &mut gc_report)?;
+    crate::gc::prune_worktrees(&gc_cfg, db, false, false, &mut gc_report)?;
     for p in &gc_report.worktrees {
-        record(shared, "cleanup_worktree", "", p);
+        record(db, "cleanup_worktree", "", p);
         tracing::info!(task = "", reason = %p, "selfheal cleanup worktree");
         report.worktrees.push(p.clone());
     }
-    cleanup_locks(shared, cfg, report)?;
-    cleanup_prune_dirs(shared, cfg, report)?;
+    cleanup_locks(db, run_state, cfg, report)?;
+    cleanup_prune_dirs(db, run_state, cfg, report)?;
     Ok(())
 }
 
-fn cleanup_slots(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Result<()> {
-    for (path, key) in shared.db.list_pool_slots()? {
-        let Some(t) = shared.db.get_task(&key)? else {
-            shared.db.release_pool_slots(&key)?;
-            record(shared, "cleanup_slot", &key, &path);
+fn cleanup_slots(
+    db: &Db,
+    run_state: &RunState,
+    cfg: &Config,
+    report: &mut TickReport,
+) -> Result<()> {
+    for (path, key) in db.list_pool_slots()? {
+        let Some(t) = db.get_task(&key)? else {
+            db.release_pool_slots(&key)?;
+            record(db, "cleanup_slot", &key, &path);
             tracing::info!(task = %key, reason = %path, "selfheal cleanup slot (no task)");
             report.slots.push(key);
             continue;
         };
-        if keep_pool_slot(&t, shared, cfg) {
-            requeue_unstarted_slot_owner(shared, &t, report)?;
+        if keep_pool_slot(&t, run_state, cfg) {
+            requeue_unstarted_slot_owner(db, &t, report)?;
             continue;
         }
         if !Db::removable_status(&t.status) {
@@ -386,15 +399,15 @@ fn cleanup_slots(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Resu
         }
         // A parked task with undelivered work keeps its slot (#183): the
         // next task would otherwise reset/clean that tree.
-        if shared.db.pool_slot_holds_work(&key, Path::new(&path))? {
+        if db.pool_slot_holds_work(&key, Path::new(&path))? {
             tracing::debug!(task = %key, slot = %path, "selfheal keep slot: undelivered work");
             continue;
         }
-        shared.db.release_pool_slots(&key)?;
-        record(shared, "cleanup_slot", &key, &path);
+        db.release_pool_slots(&key)?;
+        record(db, "cleanup_slot", &key, &path);
         tracing::info!(task = %key, reason = %path, "selfheal cleanup slot");
         report.slots.push(key.clone());
-        requeue_unstarted_slot_owner(shared, &t, report)?;
+        requeue_unstarted_slot_owner(db, &t, report)?;
     }
     Ok(())
 }
@@ -403,11 +416,11 @@ fn cleanup_slots(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Resu
 /// grace window after the last status change. There is no stored
 /// `claimed`/`starting` status: `claim_task` writes `running`, and inflight
 /// is registered before that.
-fn keep_pool_slot(t: &Task, shared: &Shared, cfg: &Config) -> bool {
+fn keep_pool_slot(t: &Task, run_state: &RunState, cfg: &Config) -> bool {
     if t.status == "running" || t.status == "queued" {
         return true;
     }
-    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&t.key) {
+    if crate::util::lock_or_recover(&run_state.inflight).contains_key(&t.key) {
         return true;
     }
     !age_exceeds(&t.updated, cfg.selfheal.slot_grace)
@@ -420,22 +433,22 @@ fn has_provider_session(t: &Task) -> bool {
 /// A `waiting` (idle) owner with no session never finished a turn. Re-queue
 /// it so slot cleanup cannot leave that work idle. A finished PASS keeps its
 /// session and is left `waiting`.
-fn requeue_unstarted_slot_owner(shared: &Shared, t: &Task, report: &mut TickReport) -> Result<()> {
+fn requeue_unstarted_slot_owner(db: &Db, t: &Task, report: &mut TickReport) -> Result<()> {
     if t.status != "waiting" || has_provider_session(t) {
         return Ok(());
     }
-    if shared.db.pending_messages(&t.key)?.is_empty() {
-        let Some(run_id) = shared.db.last_finished_run_id(&t.key)? else {
+    if db.pending_messages(&t.key)?.is_empty() {
+        let Some(run_id) = db.last_finished_run_id(&t.key)? else {
             return Ok(());
         };
-        shared.db.unconsume_run(run_id)?;
-        if shared.db.pending_messages(&t.key)?.is_empty() {
+        db.unconsume_run(run_id)?;
+        if db.pending_messages(&t.key)?.is_empty() {
             return Ok(());
         }
     }
-    if shared.db.queue_unless_running(&t.key)? {
+    if db.queue_unless_running(&t.key)? {
         record(
-            shared,
+            db,
             "requeue",
             &t.key,
             "slot reclaim of unstarted task; re-queued",
@@ -450,14 +463,19 @@ fn requeue_unstarted_slot_owner(shared: &Shared, t: &Task, report: &mut TickRepo
     Ok(())
 }
 
-fn cleanup_locks(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Result<()> {
-    let live_pids = live_run_pids(&shared.db)?;
+fn cleanup_locks(
+    db: &Db,
+    run_state: &RunState,
+    cfg: &Config,
+    report: &mut TickReport,
+) -> Result<()> {
+    let live_pids = live_run_pids(db)?;
     let atr_pid = crate::util::pid_path(cfg);
     for path in expand_lock_patterns(&cfg.selfheal.lock_files) {
         if same_path(&path, &atr_pid) {
             continue;
         }
-        if belongs_to_running_task(shared, &path) {
+        if belongs_to_running_task(db, run_state, &path) {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
@@ -479,7 +497,7 @@ fn cleanup_locks(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Resu
         match fs::remove_file(&path) {
             Ok(()) => {
                 let disp = path.display().to_string();
-                record(shared, "cleanup_lock", "", &disp);
+                record(db, "cleanup_lock", "", &disp);
                 tracing::info!(task = "", reason = %disp, "selfheal cleanup lock");
                 report.locks.push(disp);
             }
@@ -489,11 +507,16 @@ fn cleanup_locks(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Resu
     Ok(())
 }
 
-fn cleanup_prune_dirs(shared: &Shared, cfg: &Config, report: &mut TickReport) -> Result<()> {
+fn cleanup_prune_dirs(
+    db: &Db,
+    run_state: &RunState,
+    cfg: &Config,
+    report: &mut TickReport,
+) -> Result<()> {
     let cut = Timestamp::now()
         - SignedDuration::try_from(cfg.selfheal.artifact_age)
             .unwrap_or(SignedDuration::from_hours(24 * 14));
-    let running = running_keys(shared);
+    let running = running_keys(db, run_state);
     for raw in &cfg.selfheal.prune_dirs {
         let dir = expand_path(raw);
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -531,7 +554,7 @@ fn cleanup_prune_dirs(shared: &Shared, cfg: &Config, report: &mut TickReport) ->
             match fs::remove_dir_all(&p) {
                 Ok(()) => {
                     let disp = p.display().to_string();
-                    record(shared, "cleanup_dir", &name, &disp);
+                    record(db, "cleanup_dir", &name, &disp);
                     tracing::info!(task = %name, reason = %disp, "selfheal cleanup dir");
                     report.dirs.push(disp);
                 }
@@ -590,13 +613,13 @@ fn live_run_pids(db: &Db) -> Result<Vec<i64>> {
         .collect())
 }
 
-fn running_keys(shared: &Shared) -> Vec<String> {
-    let inflight: Vec<String> = crate::util::lock_or_recover(&shared.run.inflight)
+fn running_keys(db: &Db, run_state: &RunState) -> Vec<String> {
+    let inflight: Vec<String> = crate::util::lock_or_recover(&run_state.inflight)
         .keys()
         .cloned()
         .collect();
     let mut keys = inflight;
-    if let Ok(tasks) = shared.db.list_tasks() {
+    if let Ok(tasks) = db.list_tasks() {
         for t in tasks {
             if t.status == "running" {
                 keys.push(t.key);
@@ -606,13 +629,13 @@ fn running_keys(shared: &Shared) -> Vec<String> {
     keys
 }
 
-fn belongs_to_running_task(shared: &Shared, path: &Path) -> bool {
-    let Ok(tasks) = shared.db.list_tasks() else {
+fn belongs_to_running_task(db: &Db, run_state: &RunState, path: &Path) -> bool {
+    let Ok(tasks) = db.list_tasks() else {
         return false;
     };
     for t in tasks {
         if t.status != "running"
-            && !crate::util::lock_or_recover(&shared.run.inflight).contains_key(&t.key)
+            && !crate::util::lock_or_recover(&run_state.inflight).contains_key(&t.key)
         {
             continue;
         }
@@ -642,21 +665,21 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn record(shared: &Shared, kind: &str, task: &str, reason: &str) {
+fn record(db: &Db, kind: &str, task: &str, reason: &str) {
     let action = Action {
         at: rfc3339::millis(Timestamp::now()),
         kind: kind.into(),
         task: task.into(),
         reason: reason.into(),
     };
-    let mut acts = load_actions(&shared.db);
+    let mut acts = load_actions(db);
     acts.push(action);
     if acts.len() > MAX_ACTIONS {
         let skip = acts.len() - MAX_ACTIONS;
         acts.drain(..skip);
     }
     if let Ok(s) = serde_json::to_string(&acts) {
-        shared.db.meta_set(ACTIONS_META, &s).or_log("db.meta_set");
+        db.meta_set(ACTIONS_META, &s).or_log("db.meta_set");
     }
 }
 
@@ -693,7 +716,7 @@ pub async fn check_and_write(shared: &Shared) -> Result<Value> {
         doctor::ListenCheck::Held,
     )
     .await;
-    push_queue_checks(&mut report.checks, &cfg, shared);
+    push_queue_checks(&mut report.checks, &cfg, &shared.db, &shared.run);
     report.problems = report
         .checks
         .iter()
@@ -702,23 +725,23 @@ pub async fn check_and_write(shared: &Shared) -> Result<Value> {
     // The chat assistant's snapshot reads this report instead of running
     // doctor again before its CLI starts (#540).
     crate::telegram::note_doctor_report(&shared.config.path, report.format());
-    let snap = snapshot(&cfg, shared, &report);
+    let snap = snapshot(&cfg, &shared.db, &report);
     write_health(&cfg.selfheal, &snap)?;
-    maybe_alert(shared, &cfg, &snap);
+    maybe_alert(&shared.db, &cfg, &snap);
     Ok(snap)
 }
 
-pub fn push_queue_checks(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
-    stuck_check(checks, cfg, shared);
-    retries_check(checks, cfg, shared);
-    cooldown_check(checks, cfg, shared);
+pub fn push_queue_checks(checks: &mut Vec<Check>, cfg: &Config, db: &Db, run_state: &RunState) {
+    stuck_check(checks, cfg, db, run_state);
+    retries_check(checks, cfg, db);
+    cooldown_check(checks, cfg, db);
     disk_check(checks, cfg);
 }
 
-fn stuck_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
+fn stuck_check(checks: &mut Vec<Check>, cfg: &Config, db: &Db, run_state: &RunState) {
     let mut stuck = Vec::new();
-    let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
-    if let Ok(tasks) = shared.db.list_tasks() {
+    let inflight = crate::util::lock_or_recover(&run_state.inflight).clone();
+    if let Ok(tasks) = db.list_tasks() {
         for t in tasks {
             if t.status != "running" {
                 continue;
@@ -729,10 +752,9 @@ fn stuck_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
             if !scheduler::serve_dispatches(&t.key) {
                 continue;
             }
-            let open = shared.db.open_run_for_task(&t.key).ok().flatten();
+            let open = db.open_run_for_task(&t.key).ok().flatten();
             let dead = match open {
-                Some(id) => shared
-                    .db
+                Some(id) => db
                     .list_runs(Some(&t.key))
                     .ok()
                     .and_then(|rs| rs.into_iter().rev().find(|r| r.id == id))
@@ -770,10 +792,10 @@ fn stuck_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
     }
 }
 
-fn retries_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
+fn retries_check(checks: &mut Vec<Check>, cfg: &Config, db: &Db) {
     let max = i64::from(cfg.retry.max_attempts);
     let mut keys = Vec::new();
-    if let Ok(tasks) = shared.db.list_tasks() {
+    if let Ok(tasks) = db.list_tasks() {
         for t in tasks {
             if t.retry_attempt >= max
                 && max > 0
@@ -800,7 +822,7 @@ fn retries_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
     }
 }
 
-fn cooldown_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
+fn cooldown_check(checks: &mut Vec<Check>, cfg: &Config, db: &Db) {
     let enabled: Vec<_> = cfg.providers.iter().filter(|p| p.enabled).collect();
     if enabled.is_empty() {
         checks.push(Check {
@@ -813,12 +835,7 @@ fn cooldown_check(checks: &mut Vec<Check>, cfg: &Config, shared: &Shared) {
     }
     let mut cooling = Vec::new();
     for p in &enabled {
-        if shared
-            .db
-            .provider_blocked(&p.name)
-            .ok()
-            .is_some_and(|(c, _)| c)
-        {
+        if db.provider_blocked(&p.name).ok().is_some_and(|(c, _)| c) {
             cooling.push(p.name.as_str());
         }
     }
@@ -896,7 +913,7 @@ fn disk_free_mb(path: &Path) -> Option<u64> {
     best.map(|(_, mb)| mb)
 }
 
-fn snapshot(cfg: &Config, shared: &Shared, report: &Report) -> Value {
+fn snapshot(cfg: &Config, db: &Db, report: &Report) -> Value {
     let overall = overall_status(report);
     let host = hostname();
     let checked = rfc3339::millis(Timestamp::now());
@@ -919,7 +936,7 @@ fn snapshot(cfg: &Config, shared: &Shared, report: &Report) -> Value {
             "settle": cfg.selfheal.settle,
             "cleanup": cfg.selfheal.cleanup,
             "check": cfg.selfheal.check,
-            "actions": load_actions(&shared.db),
+            "actions": load_actions(db),
         }
     })
 }
@@ -1028,15 +1045,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn maybe_alert(shared: &Shared, cfg: &Config, snap: &Value) {
+fn maybe_alert(db: &Db, cfg: &Config, snap: &Value) {
     let now = snap["status"].as_str().unwrap_or("ok");
-    let prev = shared
-        .db
+    let prev = db
         .meta_get(ALERT_META)
         .ok()
         .flatten()
         .unwrap_or_else(|| "ok".into());
-    shared.db.meta_set(ALERT_META, now).or_log("db.meta_set");
+    db.meta_set(ALERT_META, now).or_log("db.meta_set");
     let kind = if prev != "fail" && now == "fail" {
         Some("selfheal_failed")
     } else if prev == "fail" && now != "fail" {
@@ -1065,8 +1081,8 @@ fn maybe_alert(shared: &Shared, cfg: &Config, snap: &Value) {
     });
 }
 
-pub fn status_json(shared: &Shared) -> Value {
-    let cfg = shared.config.snapshot();
+pub fn status_json(config: &ConfigHandle, db: &Db) -> Value {
+    let cfg = config.snapshot();
     let file = load_health_file(&cfg.selfheal).unwrap_or(json!(null));
     json!({
         "enabled": cfg.selfheal.enabled,
@@ -1077,12 +1093,12 @@ pub fn status_json(shared: &Shared) -> Value {
         "health_json": health_paths(&cfg.selfheal).0.display().to_string(),
         "health_txt": health_paths(&cfg.selfheal).1.display().to_string(),
         "health": file,
-        "actions": load_actions(&shared.db),
+        "actions": load_actions(db),
     })
 }
 
-pub fn status_text(shared: &Shared) -> String {
-    let v = status_json(shared);
+pub fn status_text(config: &ConfigHandle, db: &Db) -> String {
+    let v = status_json(config, db);
     let mut out = format!(
         "selfheal enabled={} reap={} settle={} cleanup={} check={}\n",
         v["enabled"], v["reap"], v["settle"], v["cleanup"], v["check"]
@@ -1165,22 +1181,22 @@ cli = "/bin/true"
         (dir, shared)
     }
 
-    fn dead_running(shared: &Shared, key: &str) -> i64 {
-        shared.db.upsert_task(key, "/repo", None).unwrap();
-        shared.db.set_status(key, "running").unwrap();
-        let run = shared.db.start_run(key, "claude", "").unwrap();
-        shared.db.set_run_pid(run, 1_999_999_991).unwrap();
-        shared.db.set_run_owner(run, None).unwrap();
-        shared.db.set_task_owner(key, None).unwrap();
-        let mid = shared.db.enqueue_message(key, "do work", "cli").unwrap();
-        shared.db.mark_consumed(&[mid], run).unwrap();
+    fn dead_running(db: &Db, key: &str) -> i64 {
+        db.upsert_task(key, "/repo", None).unwrap();
+        db.set_status(key, "running").unwrap();
+        let run = db.start_run(key, "claude", "").unwrap();
+        db.set_run_pid(run, 1_999_999_991).unwrap();
+        db.set_run_owner(run, None).unwrap();
+        db.set_task_owner(key, None).unwrap();
+        let mid = db.enqueue_message(key, "do work", "cli").unwrap();
+        db.mark_consumed(&[mid], run).unwrap();
         run
     }
 
     #[test]
     fn first_dead_run_is_requeued_second_needs_attention() {
         let (_dir, shared) = harness();
-        let run = dead_running(&shared, "task-a");
+        let run = dead_running(&shared.db, "task-a");
         tick(&shared).unwrap();
         let t = shared.db.get_task("task-a").unwrap().unwrap();
         assert_eq!(t.status, "queued", "{}", t.result_text);
@@ -1253,7 +1269,7 @@ cli = "/bin/true"
     #[test]
     fn inflight_is_left_alone() {
         let (_dir, shared) = harness();
-        dead_running(&shared, "task-if");
+        dead_running(&shared.db, "task-if");
         shared.run.inflight.lock().unwrap().insert(
             "task-if".into(),
             crate::app::InFlight {
@@ -1407,11 +1423,11 @@ cli = "/bin/true"
         }
         shared.db.meta_set(ALERT_META, "ok").unwrap();
         let fail = json!({"status":"fail","host":"t","checked_at":"x","checks":[{"name":"disk","status":"fail"}]});
-        maybe_alert(&shared, &shared.config.read(), &fail);
-        maybe_alert(&shared, &shared.config.read(), &fail);
+        maybe_alert(&shared.db, &shared.config.read(), &fail);
+        maybe_alert(&shared.db, &shared.config.read(), &fail);
         let ok = json!({"status":"ok","host":"t","checked_at":"x","checks":[]});
-        maybe_alert(&shared, &shared.config.read(), &ok);
-        maybe_alert(&shared, &shared.config.read(), &ok);
+        maybe_alert(&shared.db, &shared.config.read(), &ok);
+        maybe_alert(&shared.db, &shared.config.read(), &ok);
         std::thread::sleep(Duration::from_millis(200));
         let log = fs::read_to_string(&out).unwrap_or_default();
         let fails = log.lines().filter(|l| *l == "selfheal_failed").count();
@@ -1528,13 +1544,8 @@ cli = "/bin/true"
         rfc3339::millis(Timestamp::now() - SignedDuration::from_mins(mins))
     }
 
-    fn owns_slot(shared: &Shared, key: &str) -> bool {
-        shared
-            .db
-            .list_pool_slots()
-            .unwrap()
-            .iter()
-            .any(|(_, k)| k == key)
+    fn owns_slot(db: &Db, key: &str) -> bool {
+        db.list_pool_slots().unwrap().iter().any(|(_, k)| k == key)
     }
 
     /// Production 03:49: leftover claude-0 from a finished PASS, new task
@@ -1594,7 +1605,7 @@ cli = "/bin/true"
             "new task must still have work to run"
         );
         assert!(
-            owns_slot(&shared, "m1-333"),
+            owns_slot(&shared.db, "m1-333"),
             "new task must keep the slot it was about to use"
         );
         assert_eq!(
@@ -1603,7 +1614,7 @@ cli = "/bin/true"
             "finished predecessor must not be re-queued"
         );
         assert!(
-            !owns_slot(&shared, "m1-325"),
+            !owns_slot(&shared.db, "m1-325"),
             "finished predecessor must not keep the slot"
         );
     }
@@ -1645,7 +1656,7 @@ cli = "/bin/true"
             "retry must still have work to run"
         );
         assert!(
-            owns_slot(&shared, "retry-me"),
+            owns_slot(&shared.db, "retry-me"),
             "retried task must keep its slot"
         );
         assert!(
@@ -1687,7 +1698,7 @@ cli = "/bin/true"
             "waiting"
         );
         assert!(
-            !owns_slot(&shared, "done-pass"),
+            !owns_slot(&shared.db, "done-pass"),
             "aged finished task must drop the slot"
         );
     }
@@ -1725,7 +1736,7 @@ cli = "/bin/true"
             shared.db.set_timestamps("gh-183", &old, &old).unwrap();
             tick(&shared).unwrap();
             assert!(
-                owns_slot(&shared, "gh-183"),
+                owns_slot(&shared.db, "gh-183"),
                 "{status} task with a dirty tree must keep its slot"
             );
         }
@@ -1735,6 +1746,6 @@ cli = "/bin/true"
         let old = ago(30);
         shared.db.set_timestamps("gh-183", &old, &old).unwrap();
         tick(&shared).unwrap();
-        assert!(!owns_slot(&shared, "gh-183"));
+        assert!(!owns_slot(&shared.db, "gh-183"));
     }
 }

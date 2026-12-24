@@ -170,7 +170,7 @@ async fn hub_tick(hub: &Node, memos: &Arc<Memos>, gh: &Gh, intake: bool) {
 /// its verdict on the reviewed commit.
 fn finish_review(n: &Node, key: &str, lane: &str, verdict: &str) {
     atr::lane_result::record(
-        &n.shared,
+        &n.shared.db,
         key,
         &atr::lane_result::LaneVerdict {
             lane: lane.into(),

@@ -105,6 +105,8 @@ pub fn output(shared: &Shared, key: &str, output: Option<&str>) -> Result<Repair
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::ConfigHandle;
+    use crate::db::Db;
 
     fn shared(dir: &std::path::Path, extra: &str) -> std::sync::Arc<Shared> {
         let repo = dir.join("repo");
@@ -144,9 +146,9 @@ cli = "/bin/true"
         Shared::open(path).unwrap()
     }
 
-    fn github_task(s: &Shared, key: &str, labels: &str, status: &str) {
-        let repo = s.config.read().repo_path.display().to_string();
-        s.db.upsert_task_spec(
+    fn github_task(config: &ConfigHandle, db: &Db, key: &str, labels: &str, status: &str) {
+        let repo = config.read().repo_path.display().to_string();
+        db.upsert_task_spec(
             key,
             &repo,
             Some(381),
@@ -156,15 +158,15 @@ cli = "/bin/true"
             Some("github"),
         )
         .unwrap();
-        s.db.set_task_labels(key, labels).unwrap();
-        s.db.set_status(key, status).unwrap();
+        db.set_task_labels(key, labels).unwrap();
+        db.set_status(key, status).unwrap();
     }
 
     #[test]
     fn a_waiting_coding_task_gets_pr_and_a_delivery_turn() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "");
-        github_task(&s, "stage-381", "atr:code", "waiting");
+        github_task(&s.config, &s.db, "stage-381", "atr:code", "waiting");
         let r = output(&s, "stage-381", None).unwrap();
         assert_eq!((r.before.as_str(), r.after.as_str()), ("reply", "pr"));
         assert!(r.queued, "{r:?}");
@@ -185,12 +187,12 @@ cli = "/bin/true"
     fn the_output_follows_coding_output_and_an_explicit_choice_wins() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "coding_output = \"branch\"");
-        github_task(&s, "a-1", "atr:code", "needs_attention");
+        github_task(&s.config, &s.db, "a-1", "atr:code", "needs_attention");
         assert_eq!(output(&s, "a-1", None).unwrap().after, "branch");
-        github_task(&s, "a-2", "atr:code", "needs_attention");
+        github_task(&s.config, &s.db, "a-2", "atr:code", "needs_attention");
         assert_eq!(output(&s, "a-2", Some("pr")).unwrap().after, "pr");
         // No coding label: the default is pr.
-        github_task(&s, "a-3", "for:atr", "waiting");
+        github_task(&s.config, &s.db, "a-3", "for:atr", "waiting");
         assert_eq!(output(&s, "a-3", None).unwrap().after, "pr");
     }
 
@@ -198,11 +200,11 @@ cli = "/bin/true"
     fn a_running_or_done_task_gets_the_output_and_no_turn() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "");
-        github_task(&s, "q-1", "atr:code", "queued");
+        github_task(&s.config, &s.db, "q-1", "atr:code", "queued");
         let r = output(&s, "q-1", None).unwrap();
         assert!(!r.queued);
         assert!(r.note.contains("the turn it is in delivers"), "{}", r.note);
-        github_task(&s, "d-1", "atr:code", "done");
+        github_task(&s.config, &s.db, "d-1", "atr:code", "done");
         let r = output(&s, "d-1", None).unwrap();
         assert!(!r.queued);
         assert_eq!(s.db.get_task("d-1").unwrap().unwrap().status, "done");
@@ -216,7 +218,7 @@ cli = "/bin/true"
     fn a_repair_whose_turn_cannot_be_queued_changes_nothing_and_can_be_run_again() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "");
-        github_task(&s, "stage-381", "atr:code", "waiting");
+        github_task(&s.config, &s.db, "stage-381", "atr:code", "waiting");
         s.db.execute_batch_for_test(
             "CREATE TRIGGER refuse_messages BEFORE INSERT ON messages
              BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
@@ -253,7 +255,7 @@ cli = "/bin/true"
     fn a_task_with_the_output_and_no_delivery_turn_gets_one() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "");
-        github_task(&s, "f-1", "atr:code", "failed");
+        github_task(&s.config, &s.db, "f-1", "atr:code", "failed");
         s.db.upsert_task_spec("f-1", "", None, Some("git"), Some("pr"), None, None)
             .unwrap();
         let r = output(&s, "f-1", None).unwrap();
@@ -272,7 +274,7 @@ cli = "/bin/true"
     fn a_held_task_gets_a_pending_turn_and_keeps_its_dependencies() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "");
-        github_task(&s, "h-1", "atr:code", "waiting");
+        github_task(&s.config, &s.db, "h-1", "atr:code", "waiting");
         let id =
             s.db.enqueue_message("h-1", "do the work", "github")
                 .unwrap();
@@ -302,7 +304,7 @@ cli = "/bin/true"
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "");
         assert!(output(&s, "nope", None).is_err());
-        github_task(&s, "g-1", "atr:code", "waiting");
+        github_task(&s.config, &s.db, "g-1", "atr:code", "waiting");
         assert!(output(&s, "g-1", Some("carrier-pigeon")).is_err());
         s.db.upsert_task_spec(
             "n-1",

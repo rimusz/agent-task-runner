@@ -22,7 +22,7 @@ use std::process::Command;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::app::Shared;
+use crate::app::{RunState, Shared};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::db::{Db, Task};
@@ -512,7 +512,7 @@ fn after_arm_inner(shared: &Shared, arm_key: &str) -> Result<()> {
             }
             guard.disarmed = true;
             for loser in arms.iter().filter(|a| a.key != w) {
-                cleanup_loser(shared, &cfg, loser);
+                cleanup_loser(&shared.db, &cfg, loser);
             }
             notify(
                 &cfg,
@@ -673,7 +673,7 @@ fn promote(
 
     let text = format!(
         "{}{}",
-        crate::output::last_text(shared, &winner.key),
+        crate::output::last_text(&shared.db, &winner.key),
         footer(d)
     );
     db.set_status(&parent.key, "waiting")?;
@@ -691,8 +691,7 @@ fn promote(
 
 /// Remove the losing arm's worktree and its local (never pushed) branch,
 /// and mark it `done` (lost). Its `shadow_results` row is kept.
-fn cleanup_loser(shared: &Shared, cfg: &Config, loser: &Task) {
-    let db = &shared.db;
+fn cleanup_loser(db: &Db, cfg: &Config, loser: &Task) {
     if let Some(wt) = loser.worktree.as_deref().filter(|w| Path::new(w).exists()) {
         let wt = PathBuf::from(wt);
         let branch = crate::worktree::current_branch(&wt);
@@ -732,7 +731,7 @@ fn cleanup_loser(shared: &Shared, cfg: &Config, loser: &Task) {
 /// Validate and create a compare task from the CLI: two usable providers,
 /// neither over quota, and verify commands for the repo (compare can't
 /// judge without them).
-pub fn add(shared: &Shared, cfg: &Config, spec: &CompareSpec) -> Result<Vec<String>> {
+pub fn add(db: &Db, run_state: &RunState, cfg: &Config, spec: &CompareSpec) -> Result<Vec<String>> {
     let repo = Path::new(&spec.repo);
     if !cfg.verify.enabled || crate::verify::commands_for(cfg, repo, repo).is_empty() {
         bail!(
@@ -748,16 +747,16 @@ pub fn add(shared: &Shared, cfg: &Config, spec: &CompareSpec) -> Result<Vec<Stri
             labels: spec.labels.clone(),
             ..Default::default()
         };
-        if let Some(why) = crate::scheduler::strict_pin_unusable(cfg, &shared.db, &probe) {
+        if let Some(why) = crate::scheduler::strict_pin_unusable(cfg, db, &probe) {
             bail!("can't compare: {why}");
         }
         let p = cfg.provider(name).unwrap();
-        if crate::quota::over_quota(&shared.db, p, &clock)? {
+        if crate::quota::over_quota(db, p, &clock)? {
             bail!("can't compare: provider {name} is over quota (a compare never degrades to one run)");
         }
     }
-    let keys = create(&shared.db, spec)?;
-    shared.run.kick.notify_waiters();
+    let keys = create(db, spec)?;
+    run_state.kick.notify_waiters();
     Ok(keys)
 }
 

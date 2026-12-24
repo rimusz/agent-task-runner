@@ -976,10 +976,11 @@ async fn result_of(shared: &Arc<Shared>, key: &str) -> impl IntoResponse {
     match shared.db.get_task(key) {
         Ok(Some(t)) => {
             let sh = Arc::clone(shared);
-            let mut payload =
-                tokio::task::spawn_blocking(move || crate::output::result_payload(&sh, &t))
-                    .await
-                    .unwrap_or_else(|_| json!({}));
+            let mut payload = tokio::task::spawn_blocking(move || {
+                crate::output::result_payload(&sh.config, &sh.db, &t)
+            })
+            .await
+            .unwrap_or_else(|_| json!({}));
             payload["ok"] = json!(true);
             (StatusCode::OK, Json(payload))
         }

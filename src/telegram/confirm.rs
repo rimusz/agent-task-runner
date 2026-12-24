@@ -1134,7 +1134,7 @@ fn open_pr_settled(
         None => Err(anyhow::anyhow!("unknown task {key}")),
         Some(t) => {
             let payload = json!({"text": t.result_text});
-            crate::output::open_pr(shared, &t, &payload)
+            crate::output::open_pr(&shared.config, &shared.db, &t, &payload)
         }
     };
     match result {

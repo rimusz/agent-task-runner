@@ -815,7 +815,7 @@ pub async fn daily_loop(shared: Arc<Shared>) {
     loop {
         {
             let cfg = shared.config.snapshot();
-            crate::runnerlock::maintain_for(&shared, &cfg);
+            crate::runnerlock::maintain_for(&shared.db, &shared.serve, &cfg);
         }
         // git and the filesystem: off the async threads.
         let s = shared.clone();
@@ -829,7 +829,7 @@ pub async fn daily_loop(shared: Arc<Shared>) {
 /// daily run.
 fn tick(shared: &Shared) {
     if shared.role().runs_tasks() {
-        task_end::sweep_recent(shared, task_end::RECENT);
+        task_end::sweep_recent(&shared.config, &shared.db, task_end::RECENT);
         crate::poolslots::auto_release(shared, Timestamp::now());
         let cfg = shared.config.snapshot();
         if maybe_low_disk(shared, disk::free_mb(&cfg), Timestamp::now()) {
@@ -916,7 +916,7 @@ mod tree_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Shared;
+    use crate::app::{ConfigHandle, Shared};
     use crate::worktree;
 
     fn harness() -> (tempfile::TempDir, Arc<Shared>) {
@@ -1360,14 +1360,11 @@ cli = "/bin/true"
             .count()
     }
 
-    fn register_outside(shared: &Shared, key: &str, dest: &Path) {
-        shared.db.upsert_task(key, "/repo", None).unwrap();
-        shared
-            .db
-            .set_worktree(key, &dest.display().to_string())
-            .unwrap();
-        shared.db.set_status(key, "waiting").unwrap();
-        shared.db.set_timestamps(key, &old(20), &old(20)).unwrap();
+    fn register_outside(db: &Db, key: &str, dest: &Path) {
+        db.upsert_task(key, "/repo", None).unwrap();
+        db.set_worktree(key, &dest.display().to_string()).unwrap();
+        db.set_status(key, "waiting").unwrap();
+        db.set_timestamps(key, &old(20), &old(20)).unwrap();
     }
 
     #[test]
@@ -1379,8 +1376,8 @@ cli = "/bin/true"
         std::fs::create_dir_all(&outside_b).unwrap();
         std::fs::write(outside_a.join("keep.txt"), "a\n").unwrap();
         std::fs::write(outside_b.join("keep.txt"), "b\n").unwrap();
-        register_outside(&shared, "out-a", &outside_a);
-        register_outside(&shared, "out-b", &outside_b);
+        register_outside(&shared.db, "out-a", &outside_a);
+        register_outside(&shared.db, "out-b", &outside_b);
 
         let logs1 = capture_logs(|| {
             let report = run(&shared, false, true, None, None, None).unwrap();
@@ -1414,7 +1411,7 @@ cli = "/bin/true"
         let outside_c = dir.path().join("outside-c").join("tree");
         std::fs::create_dir_all(&outside_c).unwrap();
         std::fs::write(outside_c.join("keep.txt"), "c\n").unwrap();
-        register_outside(&shared, "out-c", &outside_c);
+        register_outside(&shared.db, "out-c", &outside_c);
 
         let logs3 = capture_logs(|| {
             let _ = run(&shared, false, true, None, None, None).unwrap();
@@ -1754,13 +1751,12 @@ cli = "/bin/true"
     }
 
     /// An old, clean per-task tree at rest: one the retention pass removes.
-    fn prunable(dir: &Path, shared: &Shared, key: &str) -> PathBuf {
+    fn prunable(dir: &Path, db: &Db, key: &str) -> PathBuf {
         let repo = dir.join("repo");
         if !repo.exists() {
             worktree::init_sample_repo(&repo).unwrap();
         }
         let wt = worktree::ensure_worktree(&repo, &dir.join("work"), key, "atr", "main").unwrap();
-        let db = &shared.db;
         db.upsert_task(key, &repo.display().to_string(), None)
             .unwrap();
         db.set_worktree(key, &wt.display().to_string()).unwrap();
@@ -1770,12 +1766,12 @@ cli = "/bin/true"
     }
 
     /// The retention pass acting on `seen`, a row read earlier.
-    fn prune_seen(shared: &Shared, seen: &crate::db::Task, force: bool) -> GcReport {
-        let cfg = shared.config.snapshot();
+    fn prune_seen(config: &ConfigHandle, db: &Db, seen: &crate::db::Task, force: bool) -> GcReport {
+        let cfg = config.snapshot();
         let mut report = GcReport::default();
         prune_worktree(
             &cfg,
-            &shared.db,
+            db,
             seen,
             false,
             force,
@@ -1785,18 +1781,16 @@ cli = "/bin/true"
         report
     }
 
-    fn snapshot_row(shared: &Shared, key: &str) -> crate::db::Task {
-        shared
-            .db
-            .list_tasks()
+    fn snapshot_row(db: &Db, key: &str) -> crate::db::Task {
+        db.list_tasks()
             .unwrap()
             .into_iter()
             .find(|t| t.key == key)
             .unwrap()
     }
 
-    fn worktree_of(shared: &Shared, key: &str) -> Option<String> {
-        shared.db.get_task(key).unwrap().unwrap().worktree
+    fn worktree_of(db: &Db, key: &str) -> Option<String> {
+        db.get_task(key).unwrap().unwrap().worktree
     }
 
     // #554: the pass works from a `list_tasks` snapshot. A task that got a
@@ -1805,9 +1799,9 @@ cli = "/bin/true"
     #[test]
     fn task_claimed_after_the_snapshot_keeps_tree_and_worktree_column() {
         let (dir, shared) = harness();
-        let wt = prunable(dir.path(), &shared, "demo-claimed");
+        let wt = prunable(dir.path(), &shared.db, "demo-claimed");
         let path = wt.display().to_string();
-        let seen = snapshot_row(&shared, "demo-claimed");
+        let seen = snapshot_row(&shared.db, "demo-claimed");
         assert_eq!(seen.status, "waiting");
 
         // A follow-up arrives and the scheduler claims the task.
@@ -1820,11 +1814,11 @@ cli = "/bin/true"
             .unwrap();
 
         for force in [false, true] {
-            let report = prune_seen(&shared, &seen, force);
+            let report = prune_seen(&shared.config, &shared.db, &seen, force);
             assert!(report.worktrees.is_empty(), "force={force}: {report:?}");
             assert!(wt.join(".git").is_file(), "force={force}: tree removed");
             assert_eq!(
-                worktree_of(&shared, "demo-claimed").as_deref(),
+                worktree_of(&shared.db, "demo-claimed").as_deref(),
                 Some(path.as_str()),
                 "force={force}"
             );
@@ -1840,10 +1834,10 @@ cli = "/bin/true"
             .db
             .set_timestamps("demo-claimed", &old(20), &old(20))
             .unwrap();
-        let report = prune_seen(&shared, &seen, false);
+        let report = prune_seen(&shared.config, &shared.db, &seen, false);
         assert_eq!(report.worktrees, vec![path]);
         assert!(!wt.exists());
-        assert_eq!(worktree_of(&shared, "demo-claimed"), None);
+        assert_eq!(worktree_of(&shared.db, "demo-claimed"), None);
     }
 
     // #554: a follow-up that is only queued (not claimed yet), a run that is
@@ -1853,26 +1847,26 @@ cli = "/bin/true"
         let (dir, shared) = harness();
         let db = &shared.db;
 
-        let queued = prunable(dir.path(), &shared, "demo-queued");
-        let seen_queued = snapshot_row(&shared, "demo-queued");
+        let queued = prunable(dir.path(), &shared.db, "demo-queued");
+        let seen_queued = snapshot_row(&shared.db, "demo-queued");
         db.enqueue_message("demo-queued", "one more thing", "test")
             .unwrap();
         assert!(db.queue_unless_running("demo-queued").unwrap());
         db.set_timestamps("demo-queued", &old(20), &old(20))
             .unwrap();
 
-        let open = prunable(dir.path(), &shared, "demo-open-run");
-        let seen_open = snapshot_row(&shared, "demo-open-run");
+        let open = prunable(dir.path(), &shared.db, "demo-open-run");
+        let seen_open = snapshot_row(&shared.db, "demo-open-run");
         db.start_run("demo-open-run", "claude", "m").unwrap();
 
-        let pending = prunable(dir.path(), &shared, "demo-pending");
-        let seen_pending = snapshot_row(&shared, "demo-pending");
+        let pending = prunable(dir.path(), &shared.db, "demo-pending");
+        let seen_pending = snapshot_row(&shared.db, "demo-pending");
         db.enqueue_message("demo-pending", "one more thing", "test")
             .unwrap();
 
-        let moved = prunable(dir.path(), &shared, "demo-moved");
-        let seen_moved = snapshot_row(&shared, "demo-moved");
-        let other = prunable(dir.path(), &shared, "demo-other");
+        let moved = prunable(dir.path(), &shared.db, "demo-moved");
+        let seen_moved = snapshot_row(&shared.db, "demo-moved");
+        let other = prunable(dir.path(), &shared.db, "demo-other");
         db.set_worktree("demo-moved", &other.display().to_string())
             .unwrap();
         db.set_timestamps("demo-moved", &old(20), &old(20)).unwrap();
@@ -1883,11 +1877,11 @@ cli = "/bin/true"
             (&seen_pending, &pending),
             (&seen_moved, &moved),
         ] {
-            let before = worktree_of(&shared, &seen.key);
-            let report = prune_seen(&shared, seen, true);
+            let before = worktree_of(&shared.db, &seen.key);
+            let report = prune_seen(&shared.config, &shared.db, seen, true);
             assert!(report.worktrees.is_empty(), "{}: {report:?}", seen.key);
             assert!(wt.join(".git").is_file(), "{}: tree removed", seen.key);
-            assert_eq!(worktree_of(&shared, &seen.key), before, "{}", seen.key);
+            assert_eq!(worktree_of(&shared.db, &seen.key), before, "{}", seen.key);
         }
         assert!(other.join(".git").is_file());
     }
@@ -2009,9 +2003,9 @@ cli = "/bin/true"
     #[test]
     fn failed_remove_is_not_reported_and_keeps_the_worktree_column() {
         let (dir, shared) = harness();
-        let wt = prunable(dir.path(), &shared, "demo-stuck");
+        let wt = prunable(dir.path(), &shared.db, "demo-stuck");
         let path = wt.display().to_string();
-        let seen = snapshot_row(&shared, "demo-stuck");
+        let seen = snapshot_row(&shared.db, "demo-stuck");
 
         // The row names a folder that is no repository, so git refuses.
         let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
@@ -2024,12 +2018,13 @@ cli = "/bin/true"
         .unwrap();
         drop(conn);
 
-        let (report, logs) = crate::util::warn_logs_of(|| prune_seen(&shared, &seen, false));
+        let (report, logs) =
+            crate::util::warn_logs_of(|| prune_seen(&shared.config, &shared.db, &seen, false));
         assert!(logs.contains("gc worktree remove"), "{logs}");
         assert!(report.worktrees.is_empty(), "{report:?}");
         assert!(wt.join(".git").is_file(), "tree removed");
         assert_eq!(
-            worktree_of(&shared, "demo-stuck").as_deref(),
+            worktree_of(&shared.db, "demo-stuck").as_deref(),
             Some(path.as_str())
         );
 
@@ -2041,10 +2036,10 @@ cli = "/bin/true"
         )
         .unwrap();
         drop(conn);
-        let report = prune_seen(&shared, &seen, false);
+        let report = prune_seen(&shared.config, &shared.db, &seen, false);
         assert_eq!(report.worktrees, vec![path]);
         assert!(!wt.exists());
-        assert_eq!(worktree_of(&shared, "demo-stuck"), None);
+        assert_eq!(worktree_of(&shared.db, "demo-stuck"), None);
     }
 
     // A state db folder that cannot hold the lock file leaves the gate

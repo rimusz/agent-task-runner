@@ -305,7 +305,8 @@ fn lines(h: &Harness, kind: &str, n: u32) {
 fn add_compare(h: &Harness, key: &str) -> Vec<String> {
     let cfg = h.shared.config.snapshot();
     atr::compare::add(
-        &h.shared,
+        &h.shared.db,
+        &h.shared.run,
         &cfg,
         &atr::compare::CompareSpec {
             key: key.into(),
@@ -476,12 +477,12 @@ async fn add_refuses_without_verify_or_with_unusable_provider() {
         providers: vec!["claude".into(), "grok".into()],
         ..Default::default()
     };
-    let err = atr::compare::add(&h.shared, &cfg, &spec).unwrap_err();
+    let err = atr::compare::add(&h.shared.db, &h.shared.run, &cfg, &spec).unwrap_err();
     assert!(err.to_string().contains("verify"), "{err}");
     set_verify(&h, "true");
     h.shared.db.set_enabled_override("grok", false).unwrap();
     let cfg = h.shared.config.snapshot();
-    let err = atr::compare::add(&h.shared, &cfg, &spec).unwrap_err();
+    let err = atr::compare::add(&h.shared.db, &h.shared.run, &cfg, &spec).unwrap_err();
     assert!(err.to_string().contains("disabled"), "{err}");
     assert!(h.shared.db.get_task("demo-w5").unwrap().is_none());
 }

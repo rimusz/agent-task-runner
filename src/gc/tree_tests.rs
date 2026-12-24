@@ -517,7 +517,7 @@ fn sweep_removes_the_tree_of_a_task_that_ended_lately() {
     let dirty = r.task_tree("dirty-1", "failed");
     std::fs::write(dirty.join("notes.txt"), "x\n").unwrap();
 
-    task_end::sweep_recent(&r.shared, task_end::RECENT);
+    task_end::sweep_recent(&r.shared.config, &r.shared.db, task_end::RECENT);
     assert!(!recent.exists());
     assert!(earlier.exists(), "left to the daily run");
     assert!(dirty.exists());

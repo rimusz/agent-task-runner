@@ -4,6 +4,7 @@
 //! still does not hold vendor API keys; callers sign into CLIs themselves.
 
 use crate::app::{Shared, SubmitOpts, SubmitOutcome};
+use crate::db::Db;
 use crate::task::{self, OutputKind, WorkspaceKind};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -440,7 +441,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
     }
     let hash = request_hash(&spec, &title);
     if let Some(id_key) = spec.idempotency_key.as_deref() {
-        if let Some(out) = replay_if_ready(shared, id_key, &hash)? {
+        if let Some(out) = replay_if_ready(&shared.db, id_key, &hash)? {
             return Ok(out);
         }
     }
@@ -475,8 +476,8 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
     let proposed_key = match spec.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(k) => validate_task_key(k).map_err(CreateError::BadRequest)?,
         None => {
-            let k =
-                allocate_create_key(shared, &cfg, &spec, &title).map_err(CreateError::Internal)?;
+            let k = allocate_create_key(&shared.db, &cfg, &spec, &title)
+                .map_err(CreateError::Internal)?;
             claim_guard = Some(crate::db::KeyClaimGuard::new(&shared.db, k.clone()));
             k
         }
@@ -496,7 +497,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
                 if row.request_hash != hash {
                     return Err(conflict_err());
                 }
-                if let Some(out) = create_out_from_task(shared, &row.task_key, &row.outcome)? {
+                if let Some(out) = create_out_from_task(&shared.db, &row.task_key, &row.outcome)? {
                     return Ok(out);
                 }
                 row.task_key
@@ -613,16 +614,8 @@ fn record_idempotency(db: &crate::db::Db, id_key: &str, key: &str, status: &str)
     }
 }
 
-fn replay_if_ready(
-    shared: &Shared,
-    id_key: &str,
-    hash: &str,
-) -> Result<Option<CreateOut>, CreateError> {
-    let Some(row) = shared
-        .db
-        .get_idempotency(id_key)
-        .map_err(CreateError::Internal)?
-    else {
+fn replay_if_ready(db: &Db, id_key: &str, hash: &str) -> Result<Option<CreateOut>, CreateError> {
+    let Some(row) = db.get_idempotency(id_key).map_err(CreateError::Internal)? else {
         return Ok(None);
     };
     if row.request_hash != hash {
@@ -631,15 +624,15 @@ fn replay_if_ready(
     if row.outcome.is_empty() {
         return Ok(None);
     }
-    create_out_from_task(shared, &row.task_key, &row.outcome)
+    create_out_from_task(db, &row.task_key, &row.outcome)
 }
 
 fn create_out_from_task(
-    shared: &Shared,
+    db: &Db,
     key: &str,
     outcome: &str,
 ) -> Result<Option<CreateOut>, CreateError> {
-    let Some(t) = shared.db.get_task(key).map_err(CreateError::Internal)? else {
+    let Some(t) = db.get_task(key).map_err(CreateError::Internal)? else {
         return Ok(None);
     };
     let status = if outcome == "queued" {
@@ -665,7 +658,7 @@ fn conflict_err() -> CreateError {
 }
 
 fn allocate_create_key(
-    shared: &Shared,
+    db: &Db,
     cfg: &crate::config::Config,
     spec: &CreateIn,
     title: &str,
@@ -685,7 +678,7 @@ fn allocate_create_key(
     } else {
         cfg.task_key_prefix.clone()
     };
-    task::allocate_key(&shared.db, &prefix, title)
+    task::allocate_key(db, &prefix, title)
 }
 
 fn request_hash(spec: &CreateIn, title: &str) -> String {

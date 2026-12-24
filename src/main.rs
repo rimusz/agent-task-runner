@@ -1675,7 +1675,8 @@ async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
         }
         let providers = atr::compare::parse_arms(&cfg, arms)?;
         let keys = atr::compare::add(
-            &shared,
+            &shared.db,
+            &shared.run,
             &cfg,
             &atr::compare::CompareSpec {
                 key: key.clone(),
@@ -2303,7 +2304,7 @@ async fn run_doctor(
     let mut report = atr::doctor::run_with_probe(&cfg, &path, cache, probe_opts.as_ref()).await;
     if let Ok(shared) = Shared::open(path.clone()) {
         let cfg = shared.config.snapshot();
-        atr::selfheal::push_queue_checks(&mut report.checks, &cfg, &shared);
+        atr::selfheal::push_queue_checks(&mut report.checks, &cfg, &shared.db, &shared.run);
         report.problems = report
             .checks
             .iter()
@@ -2328,9 +2329,9 @@ async fn run_selfheal_cmd(path: PathBuf, cmd: SelfhealCmd) -> Result<ExitCode> {
     match cmd {
         SelfhealCmd::Status { json } => {
             if json {
-                println!("{}", atr::selfheal::status_json(&shared));
+                println!("{}", atr::selfheal::status_json(&shared.config, &shared.db));
             } else {
-                print!("{}", atr::selfheal::status_text(&shared));
+                print!("{}", atr::selfheal::status_text(&shared.config, &shared.db));
             }
             Ok(ExitCode::SUCCESS)
         }

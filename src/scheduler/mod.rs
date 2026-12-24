@@ -352,7 +352,7 @@ pub(super) fn record_cap_hit(
             "run wall-clock cap exceeded after {} (retries {n}/{max}); {next}",
             crate::duration::format_duration(policy.run_timeout)
         );
-        let model_text = crate::output::last_text(shared, key);
+        let model_text = crate::output::last_text(&shared.db, key);
         shared
             .db
             .set_task_result(key, &msg, "", None)
@@ -369,7 +369,8 @@ pub(super) fn record_cap_hit(
             .map(|t| t.branch)
             .unwrap_or_default();
         crate::output::maybe_post_code_pr_comment(
-            shared,
+            &shared.config,
+            &shared.db,
             cfg,
             key,
             &crate::output::CodeEnding::NotDelivered {
@@ -462,7 +463,7 @@ pub(super) fn finish_waiting(
         // code lane, do not push broken commits to the PR branch; park in
         // `needs_attention` and post the PR comment with that verdict.
         if let Some(t) = pr_target.as_ref() {
-            let text = crate::output::last_text(shared, key);
+            let text = crate::output::last_text(&shared.db, key);
             if matches!(
                 crate::lane_verdict::parse(&text),
                 Some((crate::lane_verdict::Verdict::Fail, _))
@@ -482,7 +483,8 @@ pub(super) fn finish_waiting(
                     shadow,
                 );
                 crate::output::maybe_post_code_pr_comment(
-                    shared,
+                    &shared.config,
+                    &shared.db,
                     cfg,
                     key,
                     &crate::output::CodeEnding::NotDelivered {
@@ -500,7 +502,7 @@ pub(super) fn finish_waiting(
         });
         let task = shared.db.get_task(key)?.unwrap_or_default();
         if let Some(gap) = crate::output::delivery_gap(cfg, &task) {
-            let text = crate::output::last_text(shared, key);
+            let text = crate::output::last_text(&shared.db, key);
             let report =
                 crate::output::undelivered_report(&task, &gap, delivery_error.as_deref(), &text);
             shared
@@ -521,20 +523,27 @@ pub(super) fn finish_waiting(
             );
             if let Some(t) = pr_target.as_ref() {
                 let ending = code_ending_for_delivery_gap(&t.branch, &gap, delivery_error, text);
-                crate::output::maybe_post_code_pr_comment(shared, cfg, key, &ending);
+                crate::output::maybe_post_code_pr_comment(
+                    &shared.config,
+                    &shared.db,
+                    cfg,
+                    key,
+                    &ending,
+                );
             }
             return Ok(());
         }
-        crate::output::note_undelivered(shared, key);
+        crate::output::note_undelivered(&shared.db, key);
         if let Some(t) = pr_target.as_ref() {
-            let text = crate::output::last_text(shared, key);
+            let text = crate::output::last_text(&shared.db, key);
             let head_sha = task
                 .worktree
                 .as_deref()
                 .filter(|w| !w.is_empty())
                 .and_then(|w| worktree::resolve_commit(std::path::Path::new(w), "HEAD"));
             crate::output::maybe_post_code_pr_comment(
-                shared,
+                &shared.config,
+                &shared.db,
                 cfg,
                 key,
                 &crate::output::CodeEnding::Delivered {
@@ -557,7 +566,7 @@ pub(super) fn finish_waiting(
         // shows `waiting`: a hub that reads `/status` in between must not
         // see a resting coding task with nothing said about its tree.
         if !more {
-            crate::output::note_undelivered(shared, key);
+            crate::output::note_undelivered(&shared.db, key);
             // The turn's final message too (#362): a proof lane's verdict is
             // read from it the moment the task shows `waiting`, and
             // `finalize` below stores it only after a `git diff`. The diff
@@ -576,7 +585,7 @@ pub(super) fn finish_waiting(
                 if let Err(e) = crate::output::finalize(shared, key) {
                     tracing::warn!(task = %key, "output delivery: {e:#}");
                     let task = shared.db.get_task(key)?.unwrap_or_default();
-                    let text = crate::output::last_text(shared, key);
+                    let text = crate::output::last_text(&shared.db, key);
                     let report = if text.trim().is_empty() {
                         format!("Delivery failed: {e:#}")
                     } else {
@@ -663,7 +672,7 @@ fn store_final_text(shared: &Shared, key: &str) -> Result<()> {
     let Some(task) = shared.db.get_task(key)? else {
         return Ok(());
     };
-    let text = crate::output::last_text(shared, key);
+    let text = crate::output::last_text(&shared.db, key);
     shared
         .db
         .set_task_result(key, &text, &task.result_diff, None)
@@ -778,13 +787,14 @@ pub(crate) fn fail_claimed(shared: &Shared, key: &str, err: &anyhow::Error) {
         .map(|t| t.branch)
         .unwrap_or_default();
     crate::output::maybe_post_code_pr_comment(
-        shared,
+        &shared.config,
+        &shared.db,
         &cfg,
         key,
         &crate::output::CodeEnding::NotDelivered {
             branch,
             reason,
-            model_text: crate::output::last_text(shared, key),
+            model_text: crate::output::last_text(&shared.db, key),
         },
     );
 }

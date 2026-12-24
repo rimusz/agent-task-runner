@@ -126,7 +126,7 @@ fn is_failed_status(s: &str) -> bool {
 
 fn result_text_of(shared: &Shared, t: &Task) -> String {
     if t.result_text.trim().is_empty() {
-        crate::output::last_text(shared, &t.key)
+        crate::output::last_text(&shared.db, &t.key)
     } else {
         t.result_text.clone()
     }

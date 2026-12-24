@@ -108,13 +108,14 @@ pub(super) async fn handle_failover(
                 .map(|t| t.branch)
                 .unwrap_or_default();
             crate::output::maybe_post_code_pr_comment(
-                shared,
+                &shared.config,
+                &shared.db,
                 cfg,
                 key,
                 &crate::output::CodeEnding::NotDelivered {
                     branch,
                     reason: why,
-                    model_text: crate::output::last_text(shared, key),
+                    model_text: crate::output::last_text(&shared.db, key),
                 },
             );
         }

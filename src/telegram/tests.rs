@@ -3194,7 +3194,7 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
     let saved_index = std::fs::read(&index_path).unwrap();
     std::fs::write(&index_path, "not an index").unwrap();
 
-    let payload = crate::output::capture(&shared, "df-retry").unwrap();
+    let payload = crate::output::capture(&shared.config, &shared.db, "df-retry").unwrap();
     assert_eq!(payload["diff"], crate::output::GIT_DIFF_UNAVAILABLE);
     let task = shared.db.get_task("df-retry").unwrap().unwrap();
     assert!(

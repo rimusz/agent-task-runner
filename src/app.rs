@@ -1403,7 +1403,7 @@ impl Shared {
                 self.serve.http_bound.load(Ordering::Relaxed),
             ),
             "plan_usage": crate::plan_usage::cached_rows(),
-            "runner_lock": crate::runnerlock::status_for(self, &cfg).to_json(),
+            "runner_lock": crate::runnerlock::status_for(&self.db, &self.serve, &cfg).to_json(),
             "capabilities": crate::hostcaps::capabilities().to_json(),
             "hub_heartbeats": crate::hub_report::hub_status_json(&cfg, &self.db),
             "hub_report": crate::hub_report::worker_status_json(&cfg, &self.db),
@@ -1418,11 +1418,11 @@ impl Shared {
             "restart": {
                 "resume": cfg.restart.resume,
             },
-            "selfheal": crate::selfheal::status_json(self),
+            "selfheal": crate::selfheal::status_json(&self.config, &self.db),
             "driver": cfg.driver_name(),
             "class_lists": cfg.class_lists_value(),
             "held_slots": if cfg.cache.worktree_pool {
-                crate::poolslots::held_json_cached(self, &cfg, Timestamp::now())
+                crate::poolslots::held_json_cached(&self.db, &self.caches, &cfg, Timestamp::now())
             } else {
                 json!([])
             },
@@ -1533,7 +1533,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     tracing::info!(%addr, "atr listening");
     let _ = shared.serve.role.set(role);
     // A previous serve may have been SIGKILLed after the lock dir was removed.
-    crate::runnerlock::maintain_for(&shared, &cfg);
+    crate::runnerlock::maintain_for(&shared.db, &shared.serve, &cfg);
     let port = addr.port();
     match crate::dashboard::surface(&cfg, role) {
         crate::dashboard::Surface::Hub => tracing::info!(
