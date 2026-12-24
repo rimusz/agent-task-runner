@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::app::Role;
+use crate::db::Db;
 use crate::hub_report::{receive_keyed, Report};
 use std::sync::Arc;
 
@@ -115,15 +116,15 @@ command_token_file = "{d}/key"
 }
 
 /// A failed task on the worker (one failed run).
-fn worker_failed(w: &Shared, key: &str) {
-    w.db.upsert_task(key, "/repo", None).unwrap();
-    let run = w.db.start_run(key, "claude", "m").unwrap();
-    w.db.finish_run(run, "failed", Some(1)).unwrap();
-    w.db.set_status(key, "failed").unwrap();
+fn worker_failed(db: &Db, key: &str) {
+    db.upsert_task(key, "/repo", None).unwrap();
+    let run = db.start_run(key, "claude", "m").unwrap();
+    db.finish_run(run, "failed", Some(1)).unwrap();
+    db.set_status(key, "failed").unwrap();
 }
 
-fn worker_status(w: &Shared, key: &str) -> String {
-    w.db.get_task(key).unwrap().unwrap().status
+fn worker_status(db: &Db, key: &str) -> String {
+    db.get_task(key).unwrap().unwrap().status
 }
 
 /// A hub-only service: role hub, its bot on, `[telegram.watch] enabled =
@@ -477,7 +478,7 @@ fn retry_flake_is_sent_to_the_worker_once() {
     let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
     let flake = "curl: (6) Could not resolve host: github.com";
     for k in ["app-14", "app-15", "app-25"] {
-        worker_failed(&h.worker, k);
+        worker_failed(&h.worker.db, k);
     }
     h.status(json!([
         {"key": "app-14", "status": "failed", "source": "cli"},
@@ -488,7 +489,7 @@ fn retry_flake_is_sent_to_the_worker_once() {
     h.report(report(vec![fail("app-14", flake)], vec![], false));
     h.tick();
     // The worker's own `/retry` and Confirm ran: the task is queued again.
-    assert_eq!(worker_status(&h.worker, "app-14"), "queued");
+    assert_eq!(worker_status(&h.worker.db, "app-14"), "queued");
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(
@@ -499,11 +500,11 @@ fn retry_flake_is_sent_to_the_worker_once() {
         got[0].1
     );
     // It fails the same way again: not retried, and reported.
-    worker_failed(&h.worker, "app-14");
+    worker_failed(&h.worker.db, "app-14");
     h.report(report(vec![fail("app-14", flake)], vec![], false));
     h.tick();
     assert_eq!(
-        worker_status(&h.worker, "app-14"),
+        worker_status(&h.worker.db, "app-14"),
         "failed",
         "once per task"
     );
@@ -516,7 +517,7 @@ fn retry_flake_is_sent_to_the_worker_once() {
     h.report_keyed(report(vec![fail("app-25", flake)], vec![], false), false);
     h.tick();
     assert_eq!(
-        worker_status(&h.worker, "app-25"),
+        worker_status(&h.worker.db, "app-25"),
         "failed",
         "no key, no retry"
     );
@@ -528,7 +529,7 @@ fn retry_flake_is_sent_to_the_worker_once() {
         h.tick();
         assert!(sent()[0].1.contains(&format!("w1/{k} failed")), "{k}");
     }
-    assert_eq!(worker_status(&h.worker, "app-15"), "failed");
+    assert_eq!(worker_status(&h.worker.db, "app-15"), "failed");
     // A retry the worker does not do is the plain card with its answer.
     h.status(json!([{"key": "app-28", "status": "failed", "source": "cli"}]));
     h.report(report(vec![fail("app-28", flake)], vec![], false));
@@ -548,11 +549,11 @@ fn retry_flake_is_sent_to_the_worker_once() {
         .is_none());
     // Off by default.
     let h = hub();
-    worker_failed(&h.worker, "app-16");
+    worker_failed(&h.worker.db, "app-16");
     h.status(json!([{"key": "app-16", "status": "failed", "source": "cli"}]));
     h.report(report(vec![fail("app-16", flake)], vec![], false));
     h.tick();
-    assert_eq!(worker_status(&h.worker, "app-16"), "failed");
+    assert_eq!(worker_status(&h.worker.db, "app-16"), "failed");
     assert!(sent()[0].1.contains("w1/app-16 failed"));
 }
 
@@ -666,7 +667,7 @@ fn a_report_without_the_key_never_sets_off_the_retry_of_a_keyed_failure() {
     let _g = lock();
     let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
     for k in ["app-30", "app-31"] {
-        worker_failed(&h.worker, k);
+        worker_failed(&h.worker.db, k);
     }
     h.status(json!([
         {"key": "app-30", "status": "failed", "source": "cli"},
@@ -686,7 +687,11 @@ fn a_report_without_the_key_never_sets_off_the_retry_of_a_keyed_failure() {
     assert!(sent().is_empty(), "held for quiet hours");
     h.shared.config.write().telegram.watch.quiet_hours = String::new();
     h.tick();
-    assert_eq!(worker_status(&h.worker, "app-30"), "failed", "not retried");
+    assert_eq!(
+        worker_status(&h.worker.db, "app-30"),
+        "failed",
+        "not retried"
+    );
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].1.contains("the task itself"), "{}", got[0].1);
@@ -704,7 +709,11 @@ fn a_report_without_the_key_never_sets_off_the_retry_of_a_keyed_failure() {
         false,
     ));
     h.tick();
-    assert_eq!(worker_status(&h.worker, "app-31"), "failed", "not retried");
+    assert_eq!(
+        worker_status(&h.worker.db, "app-31"),
+        "failed",
+        "not retried"
+    );
     let got = sent();
     assert!(got[0].1.contains("the task itself"), "{}", got[0].1);
 }
@@ -801,7 +810,7 @@ fn retry_flake_skips_proof_lanes_and_a_paused_worker() {
     let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
     let flake = "curl: (6) Could not resolve host: github.com";
     for k in ["app-44-ios", "app-45", "app-46"] {
-        worker_failed(&h.worker, k);
+        worker_failed(&h.worker.db, k);
     }
     // A proof lane by key, and one by label only (the worker says `proof`).
     h.status(json!([
@@ -815,7 +824,7 @@ fn retry_flake_skips_proof_lanes_and_a_paused_worker() {
         let got = sent();
         assert_eq!(got.len(), 1, "{k}: {got:?}");
         assert!(got[0].1.contains(&format!("w1/{k} failed")), "{}", got[0].1);
-        assert_eq!(worker_status(&h.worker, k), "failed", "{k}: not retried");
+        assert_eq!(worker_status(&h.worker.db, k), "failed", "{k}: not retried");
     }
     // The worker's heartbeat says its intake is paused: no retry.
     let mut r = report(vec![fail("app-46", flake)], vec![], false);
@@ -825,7 +834,7 @@ fn retry_flake_skips_proof_lanes_and_a_paused_worker() {
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].1.contains("w1/app-46 failed"), "{}", got[0].1);
-    assert_eq!(worker_status(&h.worker, "app-46"), "failed", "paused");
+    assert_eq!(worker_status(&h.worker.db, "app-46"), "failed", "paused");
 }
 
 #[test]
@@ -833,7 +842,7 @@ fn retry_flake_waits_while_the_workers_run_holds_the_task() {
     let _g = lock();
     let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
     let flake = "curl: (6) Could not resolve host: github.com";
-    worker_failed(&h.worker, "app-47");
+    worker_failed(&h.worker.db, "app-47");
     let run = h.worker.db.list_runs(Some("app-47")).unwrap()[0].id;
     h.worker.run.inflight.lock().unwrap().insert(
         "app-47".into(),
@@ -850,16 +859,16 @@ fn retry_flake_waits_while_the_workers_run_holds_the_task() {
     h.tick();
     assert!(sent().is_empty(), "waits for the slot");
     assert!(
-        meta(&h.shared, &format!("{PENDING}w1/app-47|failed")).is_some(),
+        meta(&h.shared.db, &format!("{PENDING}w1/app-47|failed")).is_some(),
         "kept for the next pass"
     );
-    assert!(meta(&h.shared, &format!("{AUTORETRY}w1/app-47")).is_none());
+    assert!(meta(&h.shared.db, &format!("{AUTORETRY}w1/app-47")).is_none());
     h.tick();
     assert!(sent().is_empty(), "still waiting");
     // The run lets go: the next pass retries it.
     h.worker.run.inflight.lock().unwrap().remove("app-47");
     h.tick();
-    assert_eq!(worker_status(&h.worker, "app-47"), "queued");
+    assert_eq!(worker_status(&h.worker.db, "app-47"), "queued");
     let got = sent();
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(
@@ -893,7 +902,7 @@ fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
     let _g = lock();
     let h = hub_with(true, "auto_actions = [\"retry_flake\"]");
     let flake = "curl: (6) Could not resolve host: github.com";
-    worker_failed(&h.worker, "app-48");
+    worker_failed(&h.worker.db, "app-48");
     let run = h.worker.db.list_runs(Some("app-48")).unwrap()[0].id;
     h.worker.run.inflight.lock().unwrap().insert(
         "app-48".into(),
@@ -911,7 +920,7 @@ fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
     assert!(sent().is_empty(), "waits for the slot");
     // The incident has waited past the bound: the plain card with the reason.
     let key = format!("{PENDING}w1/app-48|failed");
-    let mut p: Pending = serde_json::from_str(&meta(&h.shared, &key).unwrap()).unwrap();
+    let mut p: Pending = serde_json::from_str(&meta(&h.shared.db, &key).unwrap()).unwrap();
     p.got = ago(RETRY_WAIT_SECS + 60);
     h.shared
         .db
@@ -927,8 +936,8 @@ fn retry_flake_gives_up_waiting_for_the_workers_run_after_the_bound() {
         got[0].1
     );
     assert!(got[0].1.contains("is running"), "{}", got[0].1);
-    assert!(meta(&h.shared, &key).is_none());
-    assert_eq!(worker_status(&h.worker, "app-48"), "failed");
+    assert!(meta(&h.shared.db, &key).is_none());
+    assert_eq!(worker_status(&h.worker.db, "app-48"), "failed");
     h.worker.run.inflight.lock().unwrap().remove("app-48");
 }
 

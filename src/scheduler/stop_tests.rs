@@ -4,6 +4,7 @@
 
 use super::reconcile::{last_finished_was_restarted, RESTART_RESULT};
 use super::*;
+use crate::app::RunState;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -120,25 +121,24 @@ fn gone(child: &mut std::process::Child) -> bool {
 /// `key` as the dispatcher leaves it while its CLI runs: `running`, an open
 /// run that consumed the task's message, and the in-flight entry with the
 /// pid to kill.
-fn in_flight(shared: &Shared, key: &str, body: &str, pid: u32) -> i64 {
-    shared.db.upsert_task(key, "/etc", None).unwrap();
+fn in_flight(db: &Db, run_state: &RunState, key: &str, body: &str, pid: u32) -> i64 {
+    db.upsert_task(key, "/etc", None).unwrap();
     if !body.is_empty() {
-        shared.db.enqueue_message(key, body, "test").unwrap();
+        db.enqueue_message(key, body, "test").unwrap();
     }
-    shared.db.set_status(key, "running").unwrap();
-    let run = shared.db.start_run(key, "claude", "").unwrap();
-    let ids: Vec<i64> = shared
-        .db
+    db.set_status(key, "running").unwrap();
+    let run = db.start_run(key, "claude", "").unwrap();
+    let ids: Vec<i64> = db
         .pending_messages(key)
         .unwrap()
         .into_iter()
         .map(|m| m.id)
         .collect();
-    shared.db.mark_consumed(&ids, run).unwrap();
+    db.mark_consumed(&ids, run).unwrap();
     if pid > 0 {
-        shared.db.set_run_pid(run, pid).unwrap();
+        db.set_run_pid(run, pid).unwrap();
     }
-    crate::util::lock_or_recover(&shared.run.inflight).insert(
+    crate::util::lock_or_recover(&run_state.inflight).insert(
         key.to_string(),
         InFlight {
             provider: "claude".into(),
@@ -151,20 +151,16 @@ fn in_flight(shared: &Shared, key: &str, body: &str, pid: u32) -> i64 {
     run
 }
 
-fn run_row(shared: &Shared, key: &str, id: i64) -> crate::db::RunRow {
-    shared
-        .db
-        .list_runs(Some(key))
+fn run_row(db: &Db, key: &str, id: i64) -> crate::db::RunRow {
+    db.list_runs(Some(key))
         .unwrap()
         .into_iter()
         .find(|r| r.id == id)
         .unwrap()
 }
 
-fn outcomes(shared: &Shared, key: &str) -> Vec<(String, Option<i64>)> {
-    shared
-        .db
-        .list_runs(Some(key))
+fn outcomes(db: &Db, key: &str) -> Vec<(String, Option<i64>)> {
+    db.list_runs(Some(key))
         .unwrap()
         .into_iter()
         .map(|r| (r.outcome.unwrap_or_else(|| "open".into()), r.exit_code))
@@ -181,7 +177,13 @@ fn a_stop_ends_the_open_run_as_restarted_and_queues_the_task_again() {
     let dir = tempfile::tempdir().unwrap();
     let (_, shared) = world(dir.path(), "");
     let mut cli = sleeper();
-    let run = in_flight(&shared, "task-stop", "do the work", cli.id());
+    let run = in_flight(
+        &shared.db,
+        &shared.run,
+        "task-stop",
+        "do the work",
+        cli.id(),
+    );
     assert!(!shared.is_stopping());
 
     let stopped = stop_runs_begin(&shared);
@@ -189,7 +191,7 @@ fn a_stop_ends_the_open_run_as_restarted_and_queues_the_task_again() {
     assert_eq!(stopped.len(), 1);
     assert!(stopped[0].queued, "{stopped:?}");
     // The run: `restarted`, with the code of a stop, not of a death.
-    let r = run_row(&shared, "task-stop", run);
+    let r = run_row(&shared.db, "task-stop", run);
     assert_eq!(r.outcome.as_deref(), Some("restarted"));
     assert_eq!(r.exit_code, Some(i64::from(STOP_EXIT_CODE)));
     assert!(r.ended.is_some());
@@ -208,7 +210,7 @@ fn a_stop_ends_the_open_run_as_restarted_and_queues_the_task_again() {
     );
     // The CLI is gone.
     assert!(gone(&mut cli), "the agent CLI was not killed");
-    assert_eq!(stop_runs_finish(&shared, &stopped), 1);
+    assert_eq!(stop_runs_finish(&shared.config, &shared.db, &stopped), 1);
     assert_eq!(
         shared.db.get_task("task-stop").unwrap().unwrap().status,
         "queued"
@@ -216,7 +218,7 @@ fn a_stop_ends_the_open_run_as_restarted_and_queues_the_task_again() {
 
     // A second stop (the guard of `serve` after the signal) does nothing.
     assert!(stop_runs_begin(&shared).is_empty());
-    assert_eq!(stop_runs_finish(&shared, &[]), 0);
+    assert_eq!(stop_runs_finish(&shared.config, &shared.db, &[]), 0);
     // The next start has nothing to recover and nothing to fail.
     let next = next_start(dir.path());
     assert_eq!(recover_restart_orphans(&next).unwrap(), 0);
@@ -251,7 +253,7 @@ fn a_task_stopped_between_two_turns_is_queued_again() {
         },
     );
     // Its turn ended well and the checks after it are running.
-    let done = in_flight(&shared, "task-checks", "do the work", 0);
+    let done = in_flight(&shared.db, &shared.run, "task-checks", "do the work", 0);
     shared.db.finish_run(done, "success", Some(0)).unwrap();
 
     let stopped = stop_runs_begin(&shared);
@@ -261,7 +263,7 @@ fn a_task_stopped_between_two_turns_is_queued_again() {
     for key in ["task-prep", "task-checks"] {
         assert_eq!(shared.db.get_task(key).unwrap().unwrap().status, "running");
     }
-    assert_eq!(stop_runs_finish(&shared, &stopped), 2);
+    assert_eq!(stop_runs_finish(&shared.config, &shared.db, &stopped), 2);
 
     let t = shared.db.get_task("task-prep").unwrap().unwrap();
     assert_eq!(
@@ -283,7 +285,7 @@ fn a_task_stopped_between_two_turns_is_queued_again() {
     assert_eq!(pending[0].body, prompt::RESTART_CONTINUE);
     // The turn that ended keeps its outcome.
     assert_eq!(
-        outcomes(&shared, "task-checks"),
+        outcomes(&shared.db, "task-checks"),
         vec![("success".to_string(), Some(0))]
     );
 }
@@ -307,7 +309,7 @@ fn a_task_stopped_20_times_is_queued_20_times_and_keeps_its_automatic_resume() {
         );
         let mut cli = sleeper();
         let body = if round == 1 { "do the work" } else { "" };
-        let run = in_flight(&shared, key, body, cli.id());
+        let run = in_flight(&shared.db, &shared.run, key, body, cli.id());
         shared
             .db
             .set_worktree(key, &wt.display().to_string())
@@ -316,12 +318,16 @@ fn a_task_stopped_20_times_is_queued_20_times_and_keeps_its_automatic_resume() {
         assert!(shared.db.pending_messages(key).unwrap().is_empty());
 
         let stopped = stop_runs_begin(&shared);
-        assert_eq!(stop_runs_finish(&shared, &stopped), 1, "round {round}");
+        assert_eq!(
+            stop_runs_finish(&shared.config, &shared.db, &stopped),
+            1,
+            "round {round}"
+        );
         let t = shared.db.get_task(key).unwrap().unwrap();
         assert_eq!(t.status, "queued", "round {round}: {}", t.result_text);
         assert_eq!(t.result_text, RESTART_RESULT, "round {round}");
         assert_eq!(shared.db.pending_messages(key).unwrap().len(), 1);
-        let r = run_row(&shared, key, run);
+        let r = run_row(&shared.db, key, run);
         assert_eq!(
             (r.outcome.as_deref(), r.exit_code),
             (Some("restarted"), Some(i64::from(STOP_EXIT_CODE))),
@@ -332,7 +338,7 @@ fn a_task_stopped_20_times_is_queued_20_times_and_keeps_its_automatic_resume() {
         assert!(gone(&mut cli), "round {round}: the CLI was not killed");
     }
     let shared = next_start(dir.path());
-    let all = outcomes(&shared, key);
+    let all = outcomes(&shared.db, key);
     assert_eq!(all.len(), 20);
     assert!(
         all.iter()
@@ -361,7 +367,7 @@ fn a_task_stopped_20_times_is_queued_20_times_and_keeps_its_automatic_resume() {
     };
     let run21 = died(&shared);
     assert_eq!(recover_restart_orphans(&shared).unwrap(), 1);
-    let r = run_row(&shared, key, run21);
+    let r = run_row(&shared.db, key, run21);
     assert_eq!(
         (r.outcome.as_deref(), r.exit_code),
         (Some("restarted"), Some(i64::from(DIED_EXIT_CODE)))
@@ -387,13 +393,19 @@ fn a_stop_does_not_use_up_the_selfheal_requeue() {
     let wt = dir.path().join("task-wt");
     std::fs::create_dir_all(&wt).unwrap();
     let mut cli = sleeper();
-    in_flight(&shared, "task-heal", "do the work", cli.id());
+    in_flight(
+        &shared.db,
+        &shared.run,
+        "task-heal",
+        "do the work",
+        cli.id(),
+    );
     shared
         .db
         .set_worktree("task-heal", &wt.display().to_string())
         .unwrap();
     let stopped = stop_runs_begin(&shared);
-    assert_eq!(stop_runs_finish(&shared, &stopped), 1);
+    assert_eq!(stop_runs_finish(&shared.config, &shared.db, &stopped), 1);
     assert!(gone(&mut cli));
 
     // The resumed turn's process dies under a running `atr serve`.
@@ -411,7 +423,7 @@ fn a_stop_does_not_use_up_the_selfheal_requeue() {
     next.db.set_run_pid(run2, 1_999_999_989).unwrap();
     assert!(reconcile(&next).unwrap() >= 1);
     assert_eq!(
-        run_row(&next, "task-heal", run2).outcome.as_deref(),
+        run_row(&next.db, "task-heal", run2).outcome.as_deref(),
         Some("reaped")
     );
     let t = next.db.get_task("task-heal").unwrap().unwrap();
@@ -448,15 +460,15 @@ fn a_stop_with_restart_resume_off_queues_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (_, shared) = world(dir.path(), "[restart]\nresume = false");
     let mut cli = sleeper();
-    let run = in_flight(&shared, "task-off", "do the work", cli.id());
+    let run = in_flight(&shared.db, &shared.run, "task-off", "do the work", cli.id());
     let stopped = stop_runs_begin(&shared);
     assert_eq!(stopped.len(), 1);
     assert!(!stopped[0].queued);
-    assert_eq!(stop_runs_finish(&shared, &stopped), 0);
+    assert_eq!(stop_runs_finish(&shared.config, &shared.db, &stopped), 0);
     // As before #292: the CLI is killed, the run and the task are left for
     // the next start, which does not resume with this setting.
     assert!(gone(&mut cli));
-    assert_eq!(run_row(&shared, "task-off", run).outcome, None);
+    assert_eq!(run_row(&shared.db, "task-off", run).outcome, None);
     assert_eq!(
         shared.db.get_task("task-off").unwrap().unwrap().status,
         "running"
@@ -469,20 +481,20 @@ fn a_stop_with_restart_resume_off_queues_nothing() {
 fn a_stop_leaves_a_cancelled_or_held_task_as_it_is() {
     let dir = tempfile::tempdir().unwrap();
     let (_, shared) = world(dir.path(), "");
-    let cancelled = in_flight(&shared, "task-cancelled", "work", 0);
+    let cancelled = in_flight(&shared.db, &shared.run, "task-cancelled", "work", 0);
     shared
         .db
         .finish_run(cancelled, "cancelled", Some(-1))
         .unwrap();
     shared.db.set_status("task-cancelled", "cancelled").unwrap();
-    let held = in_flight(&shared, "task-held", "work", 0);
+    let held = in_flight(&shared.db, &shared.run, "task-held", "work", 0);
     shared
         .db
         .set_hold("task-held", "waiting for a human", false)
         .unwrap();
 
     let stopped = stop_runs_begin(&shared);
-    assert_eq!(stop_runs_finish(&shared, &stopped), 0);
+    assert_eq!(stop_runs_finish(&shared.config, &shared.db, &stopped), 0);
     assert_eq!(
         shared
             .db
@@ -493,7 +505,7 @@ fn a_stop_leaves_a_cancelled_or_held_task_as_it_is() {
         "cancelled"
     );
     assert_eq!(
-        run_row(&shared, "task-cancelled", cancelled)
+        run_row(&shared.db, "task-cancelled", cancelled)
             .outcome
             .as_deref(),
         Some("cancelled")
@@ -506,7 +518,7 @@ fn a_stop_leaves_a_cancelled_or_held_task_as_it_is() {
     let t = shared.db.get_task("task-held").unwrap().unwrap();
     assert_eq!(t.hold_reason, "waiting for a human");
     assert_ne!(t.result_text, RESTART_RESULT);
-    assert_eq!(run_row(&shared, "task-held", held).outcome, None);
+    assert_eq!(run_row(&shared.db, "task-held", held).outcome, None);
 }
 
 /// The race of #292, made certain: the run task is alive when the stop
@@ -566,13 +578,13 @@ async fn the_run_task_does_not_fail_a_task_whose_cli_the_stop_killed() {
     );
     // The run task goes through its bookkeeping and returns without error.
     run_task.await.unwrap().unwrap();
-    assert_eq!(stop_runs_finish(&shared, &stopped), 1);
+    assert_eq!(stop_runs_finish(&shared.config, &shared.db, &stopped), 1);
 
     let t = shared.db.get_task(key).unwrap().unwrap();
     assert_eq!(t.status, "queued", "{}", t.result_text);
     assert_eq!(t.result_text, RESTART_RESULT);
     assert_eq!(
-        outcomes(&shared, key),
+        outcomes(&shared.db, key),
         vec![("restarted".to_string(), Some(i64::from(STOP_EXIT_CODE)))]
     );
     let pending = shared.db.pending_messages(key).unwrap();
@@ -606,7 +618,7 @@ async fn the_run_task_does_not_fail_a_task_whose_cli_the_stop_killed() {
     let t = next.db.get_task(key).unwrap().unwrap();
     assert_eq!(t.status, "waiting", "{}", t.result_text);
     assert_eq!(
-        outcomes(&next, key),
+        outcomes(&next.db, key),
         vec![
             ("restarted".to_string(), Some(i64::from(STOP_EXIT_CODE))),
             ("success".to_string(), Some(0)),
@@ -659,7 +671,7 @@ async fn stop_runs_ends_the_run_tasks_of_the_dispatcher() {
     let t = shared.db.get_task(key).unwrap().unwrap();
     assert_eq!(t.status, "queued", "{}", t.result_text);
     assert_eq!(
-        outcomes(&shared, key),
+        outcomes(&shared.db, key),
         vec![("restarted".to_string(), Some(i64::from(STOP_EXIT_CODE)))]
     );
     until("the CLI to be gone", move || {

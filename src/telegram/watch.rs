@@ -12,7 +12,7 @@
 //! replaces atr's own alert for the same event (no double message).
 
 use super::*;
-use crate::db::Task;
+use crate::db::{Db, Task};
 use crate::notify::Event;
 use crate::util::ResultLogExt;
 
@@ -154,25 +154,20 @@ impl Target {
     }
 }
 
-fn meta(shared: &Shared, key: &str) -> Option<String> {
-    shared
-        .db
-        .meta_get(key)
-        .ok()
-        .flatten()
-        .filter(|s| !s.is_empty())
+fn meta(db: &Db, key: &str) -> Option<String> {
+    db.meta_get(key).ok().flatten().filter(|s| !s.is_empty())
 }
 
 /// Watch is on: `[telegram.watch] enabled` first (off: nothing is read or
 /// written), then `/watch off` can pause it and `/watch on` resume it.
-pub fn enabled(shared: &Shared, cfg: &Config) -> bool {
-    cfg.telegram.watch.enabled && meta(shared, META_ON).as_deref() != Some("off")
+pub fn enabled(db: &Db, cfg: &Config) -> bool {
+    cfg.telegram.watch.enabled && meta(db, META_ON).as_deref() != Some("off")
 }
 
 /// The watch chat: where `/watch on` was typed, else the first owner's
 /// Telegram chat, else the first allowed chat.
-pub fn target(shared: &Shared, cfg: &Config) -> Option<Target> {
-    if let Some(t) = meta(shared, META_TARGET).and_then(|s| Target::decode(&s)) {
+pub fn target(db: &Db, cfg: &Config) -> Option<Target> {
+    if let Some(t) = meta(db, META_TARGET).and_then(|s| Target::decode(&s)) {
         return Some(t);
     }
     cfg.telegram
@@ -250,10 +245,10 @@ pub fn likely_cause(text: &str, last_outcome: Option<&str>) -> Cause {
 /// notified before `result_text` is written): the CLI's error result first
 /// (`"is_error": true`, a failed turn), so an earlier assistant line never
 /// hides it, then the last assistant text. Only with neither, `result_text`.
-fn task_text(shared: &Shared, task: &Task) -> String {
+fn task_text(db: &Db, task: &Task) -> String {
     let mut parts = Vec::new();
-    if let Some(run) = last_run(shared, &task.key) {
-        let events = shared.db.events_for_run(run.id).unwrap_or_default();
+    if let Some(run) = last_run(db, &task.key) {
+        let events = db.events_for_run(run.id).unwrap_or_default();
         if let Some(err) = last_error_text(&events) {
             parts.push(err);
         }
@@ -273,12 +268,12 @@ fn task_text(shared: &Shared, task: &Task) -> String {
 /// What a failed task said, for its `fail` report to the hub (#513): the
 /// CLI's error when there is one, else the run's own text, and the outcome
 /// of its last run. The hub's watch reads the likely cause from it.
-pub(crate) fn failure_text(shared: &Shared, task: &Task) -> (String, Option<String>) {
-    let run = last_run(shared, &task.key);
+pub(crate) fn failure_text(db: &Db, task: &Task) -> (String, Option<String>) {
+    let run = last_run(db, &task.key);
     let error = run
         .as_ref()
-        .and_then(|r| last_error_text(&shared.db.events_for_run(r.id).unwrap_or_default()));
-    let text = error.unwrap_or_else(|| task_text(shared, task));
+        .and_then(|r| last_error_text(&db.events_for_run(r.id).unwrap_or_default()));
+    let text = error.unwrap_or_else(|| task_text(db, task));
     (text, run.and_then(|r| r.outcome))
 }
 
@@ -303,8 +298,8 @@ fn last_error_text(events: &[crate::db::EventRow]) -> Option<String> {
     })
 }
 
-fn last_run(shared: &Shared, key: &str) -> Option<crate::db::RunRow> {
-    shared.db.list_runs(Some(key)).ok()?.into_iter().last()
+fn last_run(db: &Db, key: &str) -> Option<crate::db::RunRow> {
+    db.list_runs(Some(key)).ok()?.into_iter().last()
 }
 
 pub(crate) fn tail(s: &str, n: usize) -> String {
@@ -346,7 +341,7 @@ pub(crate) fn quiet_now(cfg: &Config) -> bool {
 }
 
 fn recently_told(shared: &Shared, key: &str) -> bool {
-    meta(shared, &format!("watch.last.{key}"))
+    meta(&shared.db, &format!("watch.last.{key}"))
         .and_then(|s| crate::rfc3339::parse(&s))
         .is_some_and(|t| jiff::Timestamp::now().as_second() - t.as_second() < PER_TASK_GAP_SECS)
 }
@@ -375,10 +370,10 @@ pub fn on_event(shared: &Shared, cfg: &Config, event: Event, body: &str, task: &
 /// One incident: the guards, then an automatic action, the assistant, or a
 /// plain message.
 pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outcome {
-    if !enabled(shared, cfg) || !watched(task) {
+    if !enabled(&shared.db, cfg) || !watched(task) {
         return Outcome::NotWatched;
     }
-    let Some(target) = target(shared, cfg) else {
+    let Some(target) = target(&shared.db, cfg) else {
         return Outcome::NotWatched;
     };
     // Quiet hours keep the newest incident per task (a later failure
@@ -405,8 +400,8 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
             mark_told(shared, &task.key);
         }
     }
-    let run = last_run(shared, &task.key);
-    let output = task_text(shared, task);
+    let run = last_run(&shared.db, &task.key);
+    let output = task_text(&shared.db, task);
     // The cause comes from the CLI's error when there is one: an infra word
     // the assistant merely quoted must not make a code failure a "flake".
     let error = run
@@ -452,7 +447,7 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
             .intake
             .paused
             .load(std::sync::atomic::Ordering::Relaxed)
-        && meta(shared, &format!("watch.autoretry.{}", task.key)).is_none()
+        && meta(&shared.db, &format!("watch.autoretry.{}", task.key)).is_none()
         && auto_retry_allowed(cfg, task)
     {
         // A failure is notified from inside its run, which still holds the
@@ -495,10 +490,10 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
 /// a failure is never left unreported. Quiet hours keep it waiting.
 fn drain_pending_retries(shared: &Shared, cfg: &Config) {
     for t in shared.db.list_tasks().unwrap_or_default() {
-        if meta(shared, &retry_pending_key(&t.key)).is_none() || in_flight(shared, &t.key) {
+        if meta(&shared.db, &retry_pending_key(&t.key)).is_none() || in_flight(shared, &t.key) {
             continue;
         }
-        let on = enabled(shared, cfg);
+        let on = enabled(&shared.db, cfg);
         if on && quiet_now(cfg) {
             continue;
         }
@@ -510,18 +505,18 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
             continue;
         }
         let body = format!("failed {}", t.key);
-        let target = target(shared, cfg).filter(|_| on);
+        let target = target(&shared.db, cfg).filter(|_| on);
         let Some(target) = target else {
             // Watch is off now (or has no chat): atr's own alert.
             let card = super::alert::build_task_alert(
-                shared,
+                &shared.db,
                 cfg,
                 crate::notify::Event::Failed,
                 &body,
                 &t,
             );
             crate::hub_report::emit_task_alert(
-                shared,
+                &shared.db,
                 cfg,
                 crate::notify::Event::Failed,
                 &body,
@@ -530,7 +525,7 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
             );
             continue;
         };
-        let output = task_text(shared, &t);
+        let output = task_text(&shared.db, &t);
         let still_allowed = cfg
             .telegram
             .watch
@@ -541,12 +536,12 @@ fn drain_pending_retries(shared: &Shared, cfg: &Config) {
                 .intake
                 .paused
                 .load(std::sync::atomic::Ordering::Relaxed)
-            && meta(shared, &format!("watch.autoretry.{}", t.key)).is_none()
+            && meta(&shared.db, &format!("watch.autoretry.{}", t.key)).is_none()
             && auto_retry_allowed(cfg, &t);
         if still_allowed && auto_retry(shared, cfg, &target, &t, &output) {
             continue;
         }
-        let outcome = last_run(shared, &t.key).and_then(|r| r.outcome);
+        let outcome = last_run(&shared.db, &t.key).and_then(|r| r.outcome);
         let cause = likely_cause(&output, outcome.as_deref());
         post(
             shared,
@@ -589,7 +584,7 @@ pub(super) fn can_ask(shared: &Shared, target: &Target) -> bool {
 /// or ready pull request has no atr alert of its own and is dropped.
 fn release_held_to_atr(shared: &Shared, cfg: &Config) {
     for t in shared.db.list_tasks().unwrap_or_default() {
-        let Some(json) = meta(shared, &held_key(&t.key)) else {
+        let Some(json) = meta(&shared.db, &held_key(&t.key)) else {
             continue;
         };
         shared
@@ -609,8 +604,8 @@ fn release_held_to_atr(shared: &Shared, cfg: &Config) {
             ),
             _ => continue,
         };
-        let card = super::alert::build_task_alert(shared, cfg, event, &body, &t);
-        crate::hub_report::emit_task_alert(shared, cfg, event, &body, &card, &t);
+        let card = super::alert::build_task_alert(&shared.db, cfg, event, &body, &t);
+        crate::hub_report::emit_task_alert(&shared.db, cfg, event, &body, &card, &t);
     }
 }
 
@@ -670,7 +665,9 @@ fn take_turn(shared: &Shared, cfg: &Config) -> bool {
         "watch.turns.{}",
         jiff::Timestamp::now().strftime("%Y-%m-%d")
     );
-    let used: u32 = meta(shared, &key).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let used: u32 = meta(&shared.db, &key)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     if used >= cfg.telegram.watch.max_turns_per_day {
         return false;
     }
@@ -698,7 +695,7 @@ fn held_key(key: &str) -> String {
 
 /// The incident context the assistant diagnoses (fenced as data).
 pub fn incident_body(shared: &Shared, task: &Task, kind: &Kind, cause: Cause) -> String {
-    let run = last_run(shared, &task.key);
+    let run = last_run(&shared.db, &task.key);
     let provider = run
         .as_ref()
         .map(|r| {
@@ -733,7 +730,7 @@ Do not propose ATR: lines: the message already has Retry, Switch provider, Cance
         run.as_ref().and_then(|r| r.outcome.clone()).unwrap_or_else(|| "-".into()),
         link,
         cause.words(),
-        tail(&task_text(shared, task), OUTPUT_TAIL_CHARS).replace("~~~", "~ ~ ~"),
+        tail(&task_text(&shared.db, task), OUTPUT_TAIL_CHARS).replace("~~~", "~ ~ ~"),
     )
 }
 
@@ -784,14 +781,14 @@ fn ask_assistant(
 
 /// Plain incident text when no assistant turn is possible (or it failed).
 pub fn fallback_text(shared: &Shared, task: &Task, kind: &Kind, cause: Cause) -> String {
-    let run = last_run(shared, &task.key);
+    let run = last_run(&shared.db, &task.key);
     format!(
         "⚠️ {} {} (provider {}).\nLikely: {}.\n{}",
         task.key,
         kind.words(),
         run.map(|r| r.provider).unwrap_or_else(|| "-".into()),
         cause.words(),
-        tail(&task_text(shared, task), 400)
+        tail(&task_text(&shared.db, task), 400)
     )
 }
 
@@ -814,7 +811,7 @@ pub fn incident_markup(shared: &Shared, key: &str, with_retry: bool) -> Option<V
 /// Next provider for a task: the first enabled one with its CLI that is not
 /// the one it last ran on, in the global order.
 pub fn next_provider(shared: &Shared, cfg: &Config, key: &str) -> Option<String> {
-    let last = last_run(shared, key).map(|r| r.provider);
+    let last = last_run(&shared.db, key).map(|r| r.provider);
     cfg.providers
         .iter()
         .filter(|p| Some(&p.name) != last.as_ref())
@@ -913,7 +910,7 @@ fn sent_for_test(_target: &Target, _o: &Outgoing) {
 pub fn on_tick(shared: &Shared) {
     let cfg = shared.config.snapshot();
     drain_pending_retries(shared, &cfg);
-    if !enabled(shared, &cfg) {
+    if !enabled(&shared.db, &cfg) {
         release_held_to_atr(shared, &cfg);
         return;
     }
@@ -922,7 +919,7 @@ pub fn on_tick(shared: &Shared) {
     }
     // Held incidents, one per task, if the task is still in that state.
     for t in shared.db.list_tasks().unwrap_or_default() {
-        let Some(json) = meta(shared, &held_key(&t.key)) else {
+        let Some(json) = meta(&shared.db, &held_key(&t.key)) else {
             continue;
         };
         shared
@@ -962,7 +959,7 @@ pub fn on_tick(shared: &Shared) {
         // run has not opened yet (worktree prep, fetch) and a queued one from
         // the last status change. A finished earlier run never counts.
         let open = (t.status == "running")
-            .then(|| last_run(shared, &t.key))
+            .then(|| last_run(&shared.db, &t.key))
             .flatten()
             .filter(|r| r.ended.as_deref().unwrap_or("").is_empty());
         let since = match open {
@@ -972,7 +969,7 @@ pub fn on_tick(shared: &Shared) {
         let Some(since) = since else { continue };
         let age = now - since.as_second();
         let once = format!("watch.stuck.{}.{}", t.key, since.as_second());
-        if age > stuck_after && meta(shared, &once).is_none() {
+        if age > stuck_after && meta(&shared.db, &once).is_none() {
             // Recorded once raised or held; a stuck task inside the hourly
             // limit is checked again on a later tick.
             let out = incident(shared, &cfg, &t, Kind::Stuck(age as u64));
@@ -1007,7 +1004,7 @@ fn ready_to_merge_tick(shared: &Shared, cfg: &Config) {
         let Some(ready) = pr_ready(cfg, &shared.config.path, url) else {
             continue;
         };
-        if meta(shared, &ready_key(url)).as_deref() == Some(ready.sha.as_str()) {
+        if meta(&shared.db, &ready_key(url)).as_deref() == Some(ready.sha.as_str()) {
             continue;
         }
         incident(
@@ -1169,8 +1166,8 @@ pub(super) fn handle_watch(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
 
 fn status_text(shared: &Shared, cfg: &Config) -> String {
     let w = &cfg.telegram.watch;
-    let on = enabled(shared, cfg);
-    let place = match target(shared, cfg) {
+    let on = enabled(&shared.db, cfg);
+    let place = match target(&shared.db, cfg) {
         Some(Target::Telegram(c)) => format!("Telegram chat {c}"),
         Some(Target::Slack { channel, thread }) => match thread {
             Some(_) => format!("a Slack thread in {channel}"),
@@ -1601,7 +1598,7 @@ cli = "/bin/sh"
         );
         assert!(take_sent_for_test().is_empty());
         assert!(
-            meta(&shared, "watch.autoretry.demo-f").is_none(),
+            meta(&shared.db, "watch.autoretry.demo-f").is_none(),
             "not used up yet"
         );
         // Still in flight: the tick waits.
@@ -1662,7 +1659,7 @@ cli = "/bin/sh"
                     .to_string(),
             )
             .unwrap();
-        assert!(task_text(&shared, &t).contains("Could not resolve host"));
+        assert!(task_text(&shared.db, &t).contains("Could not resolve host"));
         assert_eq!(
             incident(&shared, &cfg(&shared), &t, Kind::Failed),
             Outcome::AutoRetried
@@ -1697,7 +1694,7 @@ cli = "/bin/sh"
             "atr's own alert: {lines:?}"
         );
         assert!(
-            meta(&shared, &held_key("demo-off")).is_none(),
+            meta(&shared.db, &held_key("demo-off")).is_none(),
             "hold cleared"
         );
         assert!(take_sent_for_test().is_empty(), "not a watch message");
@@ -1753,7 +1750,10 @@ cli = "/bin/sh"
             incident(&shared, &cfg(&shared), &ready_task, ready),
             Outcome::Held
         );
-        assert!(meta(&shared, &ready_key(url)).is_none(), "held is not told");
+        assert!(
+            meta(&shared.db, &ready_key(url)).is_none(),
+            "held is not told"
+        );
         assert!(take_sent_for_test().is_empty());
         shared.db.set_status("demo-s", "done").unwrap();
         shared.config.write().telegram.watch.quiet_hours = String::new();
@@ -1766,7 +1766,10 @@ cli = "/bin/sh"
             sent[0].1
         );
         assert!(!sent[0].1.contains("stuck"), "{}", sent[0].1);
-        assert_eq!(meta(&shared, &ready_key(url)).as_deref(), Some("abc1234"));
+        assert_eq!(
+            meta(&shared.db, &ready_key(url)).as_deref(),
+            Some("abc1234")
+        );
     }
 
     #[test]
@@ -2041,7 +2044,7 @@ cli = "/bin/sh"
         let sent = take_sent_for_test();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert!(!sent[0].1.contains("retried"), "{}", sent[0].1);
-        assert!(meta(&shared, &retry_pending_key("demo-g")).is_none());
+        assert!(meta(&shared.db, &retry_pending_key("demo-g")).is_none());
         shared.set_intake_paused(false);
     }
 
@@ -2094,14 +2097,14 @@ cli = "/bin/sh"
         // Off in the config: /watch on cannot turn it on, nothing is read.
         let refused = handle_watch(&shared, 42, &["on"]).text;
         assert!(refused.contains("enabled = true"), "{refused}");
-        assert!(!enabled(&shared, &cfg(&shared)));
+        assert!(!enabled(&shared.db, &cfg(&shared)));
         shared.config.write().telegram.watch.enabled = true;
         let on = handle_watch(&shared, 42, &["on"]).text;
         assert!(
             on.contains("watch: on") && on.contains("Telegram chat 42"),
             "{on}"
         );
-        assert!(enabled(&shared, &cfg(&shared)));
+        assert!(enabled(&shared.db, &cfg(&shared)));
         let off = handle_watch(&shared, 42, &["off"]).text;
         assert!(off.contains("watch: off"), "{off}");
     }

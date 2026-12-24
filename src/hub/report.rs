@@ -21,9 +21,9 @@
 //! A single process that is both hub and worker (`local = true`) delivers the
 //! same report in process, with no HTTP.
 
-use crate::app::Shared;
+use crate::app::{ConfigHandle, FleetState, Shared};
 use crate::config::Config;
-use crate::db::{HubHeartbeat, TaskReportRow};
+use crate::db::{Db, HubHeartbeat, TaskReportRow};
 use crate::util::ResultLogExt;
 use anyhow::{bail, Context, Result};
 use jiff::Timestamp;
@@ -620,45 +620,42 @@ pub fn hold_for_hub(
     db.meta_set(&format!("{HELD}{task_key}"), &serde_json::to_string(&held)?)
 }
 
-fn has_held(shared: &Shared) -> bool {
-    shared
-        .db
-        .meta_with_prefix(HELD)
-        .is_ok_and(|rows| !rows.is_empty())
+fn has_held(db: &Db) -> bool {
+    db.meta_with_prefix(HELD).is_ok_and(|rows| !rows.is_empty())
 }
 
 /// The report events for what is held: the owner and a note for each task
 /// that still rests in needs_attention. One the hub has not stored after
 /// [`HELD_FALLBACK_SECS`] is sent the usual way here instead; one whose task
 /// moved on (retried, cancelled, removed) is dropped.
-fn held_events(shared: &Shared, cfg: &Config) -> Vec<TaskEvent> {
+fn held_events(db: &Db, fleet: &FleetState, cfg: &Config) -> Vec<TaskEvent> {
     let now = Timestamp::now();
     let mut out = Vec::new();
-    for (key, raw) in shared.db.meta_with_prefix(HELD).unwrap_or_default() {
+    for (key, raw) in db.meta_with_prefix(HELD).unwrap_or_default() {
         let meta = format!("{HELD}{key}");
-        let task = shared.db.get_task(&key).ok().flatten();
+        let task = db.get_task(&key).ok().flatten();
         let held = serde_json::from_str::<Held>(&raw).ok();
         let (Some(task), Some(held)) = (task, held) else {
-            shared.db.meta_delete(&meta).or_log("db.meta_delete");
+            db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         };
         if task.status != "needs_attention" {
-            shared.db.meta_delete(&meta).or_log("db.meta_delete");
+            db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         }
-        let Some(owner) = crate::notify::task_sent_back_to(cfg, &shared.db, &task) else {
-            notify_here(shared, cfg, &task, &held);
-            shared.db.meta_delete(&meta).or_log("db.meta_delete");
+        let Some(owner) = crate::notify::task_sent_back_to(cfg, db, &task) else {
+            notify_here(db, fleet, cfg, &task, &held);
+            db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         };
         let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
         if age.is_none_or(|a| a > HELD_FALLBACK_SECS) {
             tracing::warn!(task = %key, "the hub did not take a needs_attention in time; sending it from this worker");
-            notify_here(shared, cfg, &task, &held);
-            shared.db.meta_delete(&meta).or_log("db.meta_delete");
+            notify_here(db, fleet, cfg, &task, &held);
+            db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         }
-        let class = crate::notify::task_class(&shared.db, &task);
+        let class = crate::notify::task_class(db, &task);
         let note = crate::tincan::sent_back_note(cfg, &task, &class);
         out.push(TaskEvent {
             kind: "fail".into(),
@@ -720,7 +717,7 @@ fn settle_held(shared: &Shared, sent: &[(String, String)], reply: &Value) {
         } else if refused.contains(&id) {
             tracing::warn!(task = %task, "the hub will not send this needs_attention; sending it from this worker");
             if let Some(t) = shared.db.get_task(task).ok().flatten() {
-                notify_here(shared, &cfg, &t, &held);
+                notify_here(&shared.db, &shared.fleet, &cfg, &t, &held);
             }
             shared.db.meta_delete(&meta).or_log("db.meta_delete");
         }
@@ -729,13 +726,13 @@ fn settle_held(shared: &Shared, sent: &[(String, String)], reply: &Value) {
 
 /// Send a held needs_attention the usual way, from this worker: the card to
 /// Telegram and Slack and the `[notify.tincan]` ping (the owner, if any).
-fn notify_here(shared: &Shared, cfg: &Config, task: &crate::db::Task, held: &Held) {
+fn notify_here(db: &Db, fleet: &FleetState, cfg: &Config, task: &crate::db::Task, held: &Held) {
     let event = crate::notify::Event::parse_in(&held.event, "held event")
         .unwrap_or(crate::notify::Event::NeedsAttention);
-    let card = crate::telegram::alert::build_task_alert(shared, cfg, event, &held.body, task);
+    let card = crate::telegram::alert::build_task_alert(db, cfg, event, &held.body, task);
     crate::notify::emit_chat_alert(cfg, event, &card, task.shadow);
     crate::tincan::notify(cfg, event, &held.body, task.shadow, Some(task));
-    crate::telegram::report_back(shared, cfg, event, &card, task);
+    crate::telegram::report_back(db, fleet, cfg, event, &card, task);
 }
 
 /// Who the hub sends a worker's needs_attention to (#424): its own `[[repo]]
@@ -1025,16 +1022,14 @@ fn hub_accepts_tincan_pings(cfg: &Config) -> bool {
     map.get(&cfg.state_db).copied().unwrap_or(false)
 }
 
-fn settle_tincan_pings(shared: &Shared, takes: bool) {
-    shared
-        .db
-        .meta_set(META_TINCAN_PINGS, if takes { "1" } else { "0" })
+fn settle_tincan_pings(config: &ConfigHandle, db: &Db, takes: bool) {
+    db.meta_set(META_TINCAN_PINGS, if takes { "1" } else { "0" })
         .or_log("db.meta_set");
-    let state_db = shared.config.read().state_db.clone();
+    let state_db = config.read().state_db.clone();
     set_hub_tincan_pings(&state_db, takes);
 }
 
-fn seed_hub_tincan_pings(shared: &Shared, cfg: &Config, untrusted: bool) {
+fn seed_hub_tincan_pings(db: &Db, cfg: &Config, untrusted: bool) {
     if untrusted {
         // #555: a flag stored from an earlier link does not carry over to an
         // untrusted one.
@@ -1046,13 +1041,7 @@ fn seed_hub_tincan_pings(shared: &Shared, cfg: &Config, untrusted: bool) {
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&cfg.state_db);
     if !already {
-        let takes = shared
-            .db
-            .meta_get(META_TINCAN_PINGS)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some("1");
+        let takes = db.meta_get(META_TINCAN_PINGS).ok().flatten().as_deref() == Some("1");
         set_hub_tincan_pings(&cfg.state_db, takes);
     }
 }
@@ -1226,10 +1215,10 @@ fn store_deferred(state_db: &std::path::Path, entry: &PendingTincan) -> Result<(
 /// deferred `[notify.tincan]` pings to put back on a report (#614), so the
 /// hub still sends them. If the hub no longer takes pings, this worker sends
 /// them itself and returns none.
-fn requeue_deferred(shared: &Shared, cfg: &Config, only: Option<&[String]>) -> Vec<PendingTincan> {
+fn requeue_deferred(db: &Db, cfg: &Config, only: Option<&[String]>) -> Vec<PendingTincan> {
     let takes = hub_accepts_tincan_pings(cfg);
     let mut out = Vec::new();
-    for (id, raw) in shared.db.meta_with_prefix(DEFERRED).unwrap_or_default() {
+    for (id, raw) in db.meta_with_prefix(DEFERRED).unwrap_or_default() {
         if only.is_some_and(|ids| !ids.contains(&id)) {
             continue;
         }
@@ -1238,7 +1227,7 @@ fn requeue_deferred(shared: &Shared, cfg: &Config, only: Option<&[String]>) -> V
             .ok()
             .and_then(|p| Some((report_tincan_event(&p.kind, &p.tincan_event)?, p)));
         let Some((event, mut p)) = parsed else {
-            shared.db.meta_delete(&key).or_log("db.meta_delete");
+            db.meta_delete(&key).or_log("db.meta_delete");
             continue;
         };
         p.id = id;
@@ -1247,20 +1236,20 @@ fn requeue_deferred(shared: &Shared, cfg: &Config, only: Option<&[String]>) -> V
             crate::rfc3339::parse(&p.at).map(|t| Timestamp::now().duration_since(t).as_secs());
         if age.is_none_or(|a| a > GIVE_UP_SECS) {
             tracing::warn!(task = %p.task, "dropping a tincan ping left to the hub over a day ago");
-            shared.db.meta_delete(&key).or_log("db.meta_delete");
+            db.meta_delete(&key).or_log("db.meta_delete");
         } else if takes {
             tracing::info!(task = %p.task, "tincan ping for the hub not taken yet; it goes with the next report");
             out.push(p);
         } else if send_deferred_here(cfg, event, p) {
-            shared.db.meta_delete(&key).or_log("db.meta_delete");
+            db.meta_delete(&key).or_log("db.meta_delete");
         }
     }
     out
 }
 
 /// [`requeue_deferred`] onto the next report's pending pings.
-fn requeue_deferred_pending(shared: &Shared, cfg: &Config, only: Option<&[String]>) {
-    for p in requeue_deferred(shared, cfg, only) {
+fn requeue_deferred_pending(db: &Db, cfg: &Config, only: Option<&[String]>) {
+    for p in requeue_deferred(db, cfg, only) {
         push_pending(&cfg.state_db, p);
     }
 }
@@ -1301,7 +1290,7 @@ fn send_deferred_here(cfg: &Config, event: crate::notify::Event, p: PendingTinca
 /// none and every row is kept until a later answer or the one-day drop; the
 /// resend carries the same event (task, kind, status, `at`) and the hub's
 /// dedupe marker keeps it from pinging twice.
-fn settle_deferred(shared: &Shared, sent: &[TaskEvent], reply: &Value) -> Vec<String> {
+fn settle_deferred(db: &Db, sent: &[TaskEvent], reply: &Value) -> Vec<String> {
     let taken: Vec<&str> = reply
         .get("tincan_taken")
         .and_then(Value::as_array)
@@ -1310,9 +1299,7 @@ fn settle_deferred(shared: &Shared, sent: &[TaskEvent], reply: &Value) -> Vec<St
     let mut keep = Vec::new();
     for e in sent.iter().filter(|e| !e.deferred.is_empty()) {
         if taken.contains(&ping_ack_id(e).as_str()) {
-            shared
-                .db
-                .meta_delete(&format!("{DEFERRED}{}", e.deferred))
+            db.meta_delete(&format!("{DEFERRED}{}", e.deferred))
                 .or_log("db.meta_delete");
         } else {
             keep.push(e.deferred.clone());
@@ -1356,7 +1343,7 @@ fn drain_suppressed_tincan(state_db: &std::path::Path) -> Vec<PendingTincan> {
     map.remove(state_db).unwrap_or_default()
 }
 
-fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEvent>) {
+fn annotate_report_events(db: &Db, cfg: &Config, events: &mut Vec<TaskEvent>) {
     let pending = drain_suppressed_tincan(&cfg.state_db);
     let mut extras = Vec::new();
     for mut p in pending {
@@ -1379,7 +1366,7 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEv
                 p.at = e.at.clone();
                 if let Ok(raw) = serde_json::to_string(&p) {
                     let key = format!("{DEFERRED}{}", p.id);
-                    shared.db.meta_set(&key, &raw).or_log("db.meta_set");
+                    db.meta_set(&key, &raw).or_log("db.meta_set");
                 }
             }
             e.tincan_event = p.tincan_event;
@@ -1394,7 +1381,7 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEv
         .iter_mut()
         .filter(|e| e.kind == "finish" && !e.tincan_only)
     {
-        if let Ok(Some(t)) = shared.db.get_task(&e.task) {
+        if let Ok(Some(t)) = db.get_task(&e.task) {
             e.verdict = finish_verdict(cfg, &t);
         }
     }
@@ -1404,8 +1391,8 @@ fn annotate_report_events(shared: &Shared, cfg: &Config, events: &mut Vec<TaskEv
         .iter_mut()
         .filter(|e| e.kind == "fail" && e.status == "failed" && !e.tincan_only)
     {
-        if let Ok(Some(t)) = shared.db.get_task(&e.task) {
-            let (text, outcome) = crate::telegram::watch::failure_text(shared, &t);
+        if let Ok(Some(t)) = db.get_task(&e.task) {
+            let (text, outcome) = crate::telegram::watch::failure_text(db, &t);
             e.error = error_tail(&text);
             e.outcome = clip(outcome.as_deref().unwrap_or(""));
         }
@@ -1566,8 +1553,8 @@ impl Reporter {
             }
         };
         if self.prev.is_none() {
-            seed_hub_tincan_pings(shared, cfg, self.untrusted);
-            requeue_deferred_pending(shared, cfg, None);
+            seed_hub_tincan_pings(&shared.db, cfg, self.untrusted);
+            requeue_deferred_pending(&shared.db, cfg, None);
         }
         let now = crate::db::now_rfc3339();
         let (next, events) = diff(
@@ -1578,7 +1565,7 @@ impl Reporter {
         );
         self.prev = Some(next);
         let mut events = events;
-        annotate_report_events(shared, cfg, &mut events);
+        annotate_report_events(&shared.db, cfg, &mut events);
         self.queue.extend(events);
         if self.queue.len() > MAX_QUEUED_EVENTS {
             let drop = self.queue.len() - MAX_QUEUED_EVENTS;
@@ -1590,7 +1577,7 @@ impl Reporter {
                 .map(|e| e.deferred)
                 .collect();
             if !lost.is_empty() {
-                requeue_deferred_pending(shared, cfg, Some(&lost));
+                requeue_deferred_pending(&shared.db, cfg, Some(&lost));
             }
             if self.dropped == 0 {
                 tracing::warn!(
@@ -1622,7 +1609,8 @@ impl Reporter {
                 !self.queue.is_empty()
                     || reply_now
                     || ok.elapsed() >= interval
-                    || (ok.elapsed() >= HELD_GAP && (has_held(shared) || alerts::has_held(shared)))
+                    || (ok.elapsed() >= HELD_GAP
+                        && (has_held(&shared.db) || alerts::has_held(&shared.db)))
             }
             (Some(at), None) => at.elapsed() >= retry,
         };
@@ -1632,12 +1620,12 @@ impl Reporter {
         }
         self.last_attempt = Some(Instant::now());
         self.asked = upgrade_to.clone();
-        self.retry_deferred_pings(shared, cfg);
+        self.retry_deferred_pings(&shared.db, cfg);
         self.prompt_alert_rev = prompt_alert_rev;
         // #424: the needs_attention events held for the hub ride on every
         // report, after the queue, until the hub says it stored them.
         let held = if matches!(target, Target::Http { .. }) {
-            held_events(shared, cfg)
+            held_events(&shared.db, &shared.fleet, cfg)
         } else {
             Vec::new()
         };
@@ -1649,7 +1637,7 @@ impl Reporter {
         events.extend(held);
         // #447: task alert cards left to the hub's chat bot, the same way.
         let alerts = if matches!(target, Target::Http { .. }) {
-            alerts::held_alerts(shared, cfg)
+            alerts::held_alerts(&shared.db, cfg)
         } else {
             Vec::new()
         };
@@ -1672,16 +1660,16 @@ impl Reporter {
     /// #616: deferred pings the hub did not take go with this report (or,
     /// if the hub no longer takes pings, from this worker), so a long-running
     /// worker does not wait for a restart or the one-day drop.
-    fn retry_deferred_pings(&mut self, shared: &Shared, cfg: &Config) {
+    fn retry_deferred_pings(&mut self, db: &Db, cfg: &Config) {
         if self.retry_deferred.is_empty() {
             return;
         }
         let ids = std::mem::take(&mut self.retry_deferred);
-        let again = requeue_deferred(shared, cfg, Some(&ids));
+        let again = requeue_deferred(db, cfg, Some(&ids));
         // A row this worker could not send itself (the hub no longer takes
         // pings) stays in the state db: try it again with the next report.
         for id in ids {
-            let kept = shared.db.meta_get(&format!("{DEFERRED}{id}"));
+            let kept = db.meta_get(&format!("{DEFERRED}{id}"));
             if !again.iter().any(|p| p.id == id) && kept.ok().flatten().is_some() {
                 self.retry_deferred.push(id);
             }
@@ -1733,7 +1721,7 @@ impl Reporter {
                     reply.get("upgrade_hold").and_then(Value::as_bool)
                 };
                 self.doorbell = true;
-                settle_tincan_pings(shared, false);
+                settle_tincan_pings(&shared.config, &shared.db, false);
                 self.booted = true;
                 self.last_ok = Some(Instant::now());
                 self.last_ok_at = crate::db::now_rfc3339();
@@ -1747,7 +1735,7 @@ impl Reporter {
                 self.keyless_warned = false;
                 self.doorbell = false;
                 let sent = sent.min(self.queue.len());
-                for id in settle_deferred(shared, &self.queue[..sent], reply) {
+                for id in settle_deferred(&shared.db, &self.queue[..sent], reply) {
                     if !self.retry_deferred.contains(&id) {
                         self.retry_deferred.push(id);
                     }
@@ -1758,12 +1746,17 @@ impl Reporter {
                 if self.alerts_in_flight.len() >= alerts::MAX_PER_REPORT {
                     shared.fleet.hub_link.reply_held();
                 }
-                alerts::settle_alerts(shared, &std::mem::take(&mut self.alerts_in_flight), reply);
+                alerts::settle_alerts(
+                    &shared.config,
+                    &shared.db,
+                    &std::mem::take(&mut self.alerts_in_flight),
+                    reply,
+                );
                 // #555: an untrusted answer cannot turn off this worker's own
                 // lifecycle pings; `tincan_pings` is not read from it.
                 let takes_tincan = !self.untrusted
                     && reply.get("tincan_pings").and_then(Value::as_bool) == Some(true);
-                settle_tincan_pings(shared, takes_tincan);
+                settle_tincan_pings(&shared.config, &shared.db, takes_tincan);
                 self.hub_version = hub_version_of(reply);
                 if self.untrusted {
                     // #555: a plain-HTTP answer from another host may have
@@ -1907,8 +1900,8 @@ fn beat(shared: &Shared, cfg: &Config, rows: &[TaskReportRow]) -> Beat {
         held: count("held"),
         intake_paused: shared.intake.paused.load(Ordering::Relaxed),
         slots: Some(slots),
-        watch: crate::telegram::watch::enabled(shared, cfg)
-            && crate::telegram::watch::target(shared, cfg).is_some(),
+        watch: crate::telegram::watch::enabled(&shared.db, cfg)
+            && crate::telegram::watch::target(&shared.db, cfg).is_some(),
     }
 }
 
@@ -2621,16 +2614,31 @@ pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply 
     // Not for an unkeyed report when a key is set: a forged `fail` event
     // would queue a watch message.
     if trusted {
-        crate::hub_watch::note_report(shared, &cfg, worker, &report.heartbeat, &events, keyed);
+        crate::hub_watch::note_report(
+            &shared.db,
+            &shared.serve,
+            &cfg,
+            worker,
+            &report.heartbeat,
+            &events,
+            keyed,
+        );
     }
     let (watch_took, cards) = if trusted {
-        crate::hub_watch::take_cards(shared, &cfg, worker, &report.alerts, keyed)
+        crate::hub_watch::take_cards(
+            &shared.db,
+            &shared.serve,
+            &cfg,
+            worker,
+            &report.alerts,
+            keyed,
+        )
     } else {
         (Vec::new(), report.alerts.clone())
     };
     // #447: task alert cards for this hub's chat bot, stored before the
     // answer like the needs_attention above, then handed to the bot.
-    let takes_alerts = alerts::hub_takes_alerts(shared, &cfg);
+    let takes_alerts = alerts::hub_takes_alerts(&shared.serve, &cfg);
     let (alerts_stored, alerts_refused) = match alerts::take_alerts(
         takes_alerts && trusted,
         &cfg,
@@ -3075,8 +3083,8 @@ pub(crate) fn report_now_for_test(shared: &Shared, cfg: &Config) -> Result<Value
 
 /// Make every card or reply held for the hub `secs` older (tests).
 #[cfg(test)]
-pub(crate) fn age_held_for_test(shared: &Shared, secs: i64) {
-    alerts::age_held_for_test(shared, secs)
+pub(crate) fn age_held_for_test(db: &Db, secs: i64) {
+    alerts::age_held_for_test(db, secs)
 }
 
 /// [`alerts::task_buttons_only`] for tests of other modules.

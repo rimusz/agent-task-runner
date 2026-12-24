@@ -675,7 +675,7 @@ fn an_assistant_answer_waits_for_the_hub_and_the_worker_sends_it_when_the_hub_is
         "MARK-LATE-ANSWER",
         None,
     ));
-    crate::hub_report::age_held_for_test(&m.worker, 3600);
+    crate::hub_report::age_held_for_test(&m.worker.db, 3600);
     m.worker.config.write().hub_report.hub_url = "http://127.0.0.1:1".into();
     let cfg = m.worker.config.snapshot();
     assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());
@@ -750,7 +750,7 @@ fn single_host_keeps_its_own_assistant() {
         &m.worker, &wcfg, "tg42", "tg:42", "x", None
     ));
     // Chat on a worker's own bot is never handed anywhere.
-    assert!(!routes_here(&m.worker));
+    assert!(!routes_here(&m.worker.config, &m.worker.serve));
 }
 
 #[test]
@@ -881,7 +881,7 @@ fn a_private_chat_topic_keeps_its_own_session_and_gets_its_answer() {
         "MARK-TOPIC-LATE",
         None,
     ));
-    crate::hub_report::age_held_for_test(&m.worker, 3600);
+    crate::hub_report::age_held_for_test(&m.worker.db, 3600);
     m.worker.config.write().hub_report.hub_url = "http://127.0.0.1:1".into();
     let cfg = m.worker.config.snapshot();
     assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());

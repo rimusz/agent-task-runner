@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::ConfigHandle;
+use crate::db::Db;
 use crate::util::ResultLogExt;
 
 pub(super) fn send_all(shared: &Shared, text: &str, markup: Option<Value>) {
@@ -459,8 +461,8 @@ pub fn interim_working_text(agent_name: Option<&str>) -> String {
     format!("{INTERIM_PREFIX} {name} is thinking…")
 }
 
-pub fn configured_agent_name(shared: &Shared) -> String {
-    let cfg = shared.config.read();
+pub fn configured_agent_name(config: &ConfigHandle) -> String {
+    let cfg = config.read();
     let name = cfg.telegram.agent.name.trim();
     if name.is_empty() {
         THINKING_NAME_FALLBACK.to_string()
@@ -535,7 +537,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
     // A plain "… is thinking…" line takes this bot's agent name; a queued
     // line or the hub's state of a turn (#525) is shown as it is.
     if interim && is_working_text(&text) {
-        text = interim_working_text(Some(&configured_agent_name(shared)));
+        text = interim_working_text(Some(&configured_agent_name(&shared.config)));
     }
     if let Some(mid) = o.edit_message_id {
         let edited = if let Some(html) = text.strip_prefix(HTML_MARK) {
@@ -610,7 +612,7 @@ fn send_outgoing_inner(shared: &Shared, cfg: &TelegramConfig, o: Outgoing) -> De
         // #541: the "thinking" message first, then "typing": the chat sees
         // it one round trip sooner (and a message sent clears "typing").
         // Not when its answer already took it down.
-        let up = matches!(mid, Ok(Some(id)) if interim_get(shared, o.chat_id).map(|(i, _, _)| i) == Some(id));
+        let up = matches!(mid, Ok(Some(id)) if interim_get(&shared.db, o.chat_id).map(|(i, _, _)| i) == Some(id));
         if up || !matches!(mid, Ok(Some(_))) {
             arm_typing(o.chat_id);
             let _ = send_chat_action(cfg, &token, o.chat_id, "typing");
@@ -627,24 +629,25 @@ pub fn is_working_text(text: &str) -> bool {
 
 /// #525, hub side: the "thinking" message this bot has up in `chat` (topic
 /// `thread`): its id and text.
-pub fn hub_interim(shared: &Shared, chat: i64, thread: Option<i64>) -> Option<(i64, String)> {
-    with_thread(thread, || interim_get(shared, chat)).map(|(id, _, text)| (id, text))
+pub fn hub_interim(db: &Db, chat: i64, thread: Option<i64>) -> Option<(i64, String)> {
+    with_thread(thread, || interim_get(db, chat)).map(|(id, _, text)| (id, text))
 }
 
 /// #525, hub side: show `text` on that "thinking" message in place, with
 /// `markup` (its Cancel button). False when none is up or the edit failed.
 pub fn edit_hub_interim(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     thread: Option<i64>,
     text: &str,
     markup: Option<Value>,
 ) -> bool {
     with_thread(thread, || {
-        let Some((id, t, _)) = interim_get(shared, chat) else {
+        let Some((id, t, _)) = interim_get(db, chat) else {
             return false;
         };
-        let cfg = shared.config.read().telegram.clone();
+        let cfg = config.read().telegram.clone();
         let Some(token) = bot_token(&cfg) else {
             return false;
         };
@@ -652,9 +655,7 @@ pub fn edit_hub_interim(
         if !edit_message(&cfg, &token, chat, id, &body, markup, None) {
             return false;
         }
-        shared
-            .db
-            .meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{body}"))
+        db.meta_set(&interim_meta_key(chat), &format!("{id}:{t}:{body}"))
             .or_log("db.meta_set");
         true
     })
@@ -666,8 +667,8 @@ pub fn send_from_hub(shared: &Shared, o: Outgoing) {
     send_outgoing(shared, &cfg, o);
 }
 
-pub(super) fn interim_get(shared: &Shared, chat: i64) -> Option<(i64, i64, String)> {
-    let v = shared.db.meta_get(&interim_meta_key(chat)).ok().flatten()?;
+pub(super) fn interim_get(db: &Db, chat: i64) -> Option<(i64, i64, String)> {
+    let v = db.meta_get(&interim_meta_key(chat)).ok().flatten()?;
     let mut it = v.splitn(3, ':');
     let id = it.next()?.parse().ok()?;
     let t = it.next()?.parse().ok()?;
@@ -689,11 +690,11 @@ fn assistant_started_inner(shared: &Shared, key: &str, provider: &str) {
     let Some(token) = bot_token(&cfg) else {
         return;
     };
-    let Some((id, t, old)) = interim_get(shared, chat) else {
+    let Some((id, t, old)) = interim_get(&shared.db, chat) else {
         return;
     };
     let _ = provider;
-    let text = interim_working_text(Some(&configured_agent_name(shared)));
+    let text = interim_working_text(Some(&configured_agent_name(&shared.config)));
     if old != text
         && edit_message(
             &cfg,
@@ -722,7 +723,7 @@ pub(super) fn finish_interim(
     provider: Option<&str>,
     ok: bool,
 ) -> Option<(String, u64)> {
-    let Some((id, t, _)) = interim_get(shared, chat) else {
+    let Some((id, t, _)) = interim_get(&shared.db, chat) else {
         disarm_typing(chat);
         return None;
     };

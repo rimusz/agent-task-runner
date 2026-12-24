@@ -179,7 +179,7 @@ fn the_hubs_bot_sends_a_workers_card_once_and_the_worker_sends_nothing() {
     let ev = crate::notify::Event::Failed;
     // Before the hub said it sends chat alerts, the worker keeps its card.
     assert!(!leave_alert_to_hub(
-        &m.worker,
+        &m.worker.db,
         &m.worker.config.read(),
         ev,
         &card("hubalert-0", "MARK-HA0"),
@@ -196,7 +196,7 @@ fn the_hubs_bot_sends_a_workers_card_once_and_the_worker_sends_nothing() {
     // Left to the hub: held here, carried by the next report, stored and
     // handed to the hub's bot before the answer, then dropped here.
     assert!(leave_alert_to_hub(
-        &m.worker,
+        &m.worker.db,
         &wcfg,
         ev,
         &card("hubalert-1", "MARK-HA1"),
@@ -233,7 +233,7 @@ fn the_hubs_bot_sends_a_workers_card_once_and_the_worker_sends_nothing() {
     let mut shadow = task("hubalert-s");
     shadow.shadow = true;
     assert!(!leave_alert_to_hub(
-        &m.worker,
+        &m.worker.db,
         &wcfg,
         ev,
         &card("hubalert-s", "MARK-HAS"),
@@ -249,7 +249,7 @@ fn a_hub_without_a_bot_refuses_and_the_worker_sends_the_card_itself() {
     report_once(&m, &mut rep);
     let wcfg = m.worker.config.snapshot();
     assert!(leave_alert_to_hub(
-        &m.worker,
+        &m.worker.db,
         &wcfg,
         ev,
         &card("hubalert-2", "MARK-HA2"),
@@ -273,7 +273,7 @@ fn a_hub_without_a_bot_refuses_and_the_worker_sends_the_card_itself() {
     // From now on the worker sends its cards itself.
     assert!(!hub_sends_alerts(&wcfg, &m.worker.db));
     assert!(!leave_alert_to_hub(
-        &m.worker,
+        &m.worker.db,
         &wcfg,
         ev,
         &card("hubalert-3", "MARK-HA3"),
@@ -287,9 +287,14 @@ fn an_older_hub_a_late_hub_and_a_worker_with_its_own_bot() {
     let ev = crate::notify::Event::Failed;
     let mut wcfg = m.worker.config.snapshot();
     // A hub that never says `chat_alerts` (older than this) gets nothing.
-    settle_alerts(&m.worker, &[], &json!({"ok": true}));
+    settle_alerts(&m.worker.config, &m.worker.db, &[], &json!({"ok": true}));
     assert!(!hub_sends_alerts(&wcfg, &m.worker.db));
-    settle_alerts(&m.worker, &[], &json!({"ok": true, "chat_alerts": true}));
+    settle_alerts(
+        &m.worker.config,
+        &m.worker.db,
+        &[],
+        &json!({"ok": true, "chat_alerts": true}),
+    );
     assert!(hub_sends_alerts(&wcfg, &m.worker.db));
     // A worker that runs its own bot sends its own cards.
     wcfg.telegram.enabled = true;
@@ -301,7 +306,7 @@ fn an_older_hub_a_late_hub_and_a_worker_with_its_own_bot() {
 
     // A card the hub has not taken in time is sent from the worker.
     assert!(leave_alert_to_hub(
-        &m.worker,
+        &m.worker.db,
         &wcfg,
         ev,
         &card("hubalert-4", "MARK-HA4"),
@@ -314,7 +319,7 @@ fn an_older_hub_a_late_hub_and_a_worker_with_its_own_bot() {
         .db
         .meta_set(&format!("{HELD}{id}"), &serde_json::to_string(&h).unwrap())
         .unwrap();
-    assert!(held_alerts(&m.worker, &wcfg).is_empty());
+    assert!(held_alerts(&m.worker.db, &wcfg).is_empty());
     assert_eq!(held(&m), 0);
     assert!(sent_here(&m, "MARK-HA4"));
 }

@@ -24,6 +24,8 @@
 //! their buttons, one without keeps only a task card's own.
 
 use super::*;
+use crate::app::{ConfigHandle, FleetState, ServeState};
+use crate::db::Db;
 use crate::util::ResultLogExt;
 
 /// One task alert card a worker leaves to its hub's chat bot. Additive on
@@ -146,13 +148,13 @@ pub fn hub_sends_alerts(cfg: &Config, db: &crate::db::Db) -> bool {
 /// it the usual way (no hub that takes it, a shadow task, or it could not be
 /// held).
 pub fn leave_alert_to_hub(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     event: crate::notify::Event,
     card: &crate::telegram::AlertCard,
     task: &crate::db::Task,
 ) -> bool {
-    if task.shadow || !hub_sends_alerts(cfg, &shared.db) {
+    if task.shadow || !hub_sends_alerts(cfg, db) {
         return false;
     }
     let at = crate::db::now_rfc3339();
@@ -170,7 +172,7 @@ pub fn leave_alert_to_hub(
     let held = HeldAlert { at, alert };
     let stored = serde_json::to_string(&held)
         .map_err(anyhow::Error::from)
-        .and_then(|t| shared.db.meta_set(&format!("{HELD}{}", held.alert.id), &t));
+        .and_then(|t| db.meta_set(&format!("{HELD}{}", held.alert.id), &t));
     match stored {
         Ok(()) => {
             tracing::info!(task = %task.key, event = event.as_str(), "task alert left to the hub's chat bot");
@@ -221,17 +223,18 @@ pub(super) fn reply_fronts(takes: bool, cfg: &Config) -> Vec<&'static str> {
 /// held and rides on the next reports, so the caller sends nothing. False:
 /// send it the usual way.
 pub fn leave_reply_to_hub(
-    shared: &Shared,
+    db: &Db,
+    fleet: &FleetState,
     cfg: &Config,
     task: &crate::db::Task,
     to: &str,
     text: &str,
     markup: Option<&Value>,
 ) -> bool {
-    if task.shadow || text.trim().is_empty() || !hub_sends_replies(cfg, &shared.db, to) {
+    if task.shadow || text.trim().is_empty() || !hub_sends_replies(cfg, db, to) {
         return false;
     }
-    hold_reply(shared, &task.key, to, text, markup, "")
+    hold_reply(db, fleet, &task.key, to, text, markup, "")
 }
 
 /// Leave a message of the assistant, watch, items or automations for `to`
@@ -278,11 +281,12 @@ fn leave_watch_to_hub_keyed(
     if text.trim().is_empty() || !hub_sends_replies(cfg, &shared.db, to) {
         return false;
     }
-    hold_reply(shared, key, to, text, markup, incident)
+    hold_reply(&shared.db, &shared.fleet, key, to, text, markup, incident)
 }
 
 fn hold_reply(
-    shared: &Shared,
+    db: &Db,
+    fleet: &FleetState,
     key: &str,
     to: &str,
     text: &str,
@@ -304,18 +308,18 @@ fn hold_reply(
         reply_to: to.to_string(),
         markup,
         incident: clip(incident),
-        answer: clip(&shared.fleet.hub_link.batch_answer()),
+        answer: clip(&fleet.hub_link.batch_answer()),
         ..ChatAlert::default()
     };
     let held = HeldAlert { at, alert };
     let stored = serde_json::to_string(&held)
         .map_err(anyhow::Error::from)
-        .and_then(|t| shared.db.meta_set(&format!("{HELD}{}", held.alert.id), &t));
+        .and_then(|t| db.meta_set(&format!("{HELD}{}", held.alert.id), &t));
     match stored {
         Ok(()) => {
             tracing::info!(task = %key, "chat reply left to the hub's chat bot");
             // The report loop sends it now, not on its next tick (#540).
-            shared.fleet.hub_link.reply_held();
+            fleet.hub_link.reply_held();
             true
         }
         Err(e) => {
@@ -342,14 +346,14 @@ fn reply_suffix(to: &str, text: &str) -> String {
 /// hub-reported `finish`/`fail` `[notify.tincan]` pings to the hub and keep
 /// sending other events and non-reportable tasks locally.
 pub fn emit_task_alert(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     event: crate::notify::Event,
     body: &str,
     card: &crate::telegram::AlertCard,
     task: &crate::db::Task,
 ) {
-    if leave_alert_to_hub(shared, cfg, event, card, task) {
+    if leave_alert_to_hub(db, cfg, event, card, task) {
         if !defer_tincan_to_hub(cfg, event, Some(task)) {
             crate::tincan::notify(cfg, event, body, task.shadow, Some(task));
         }
@@ -358,11 +362,8 @@ pub fn emit_task_alert(
     }
 }
 
-pub(super) fn has_held(shared: &Shared) -> bool {
-    shared
-        .db
-        .meta_with_prefix(HELD)
-        .is_ok_and(|rows| !rows.is_empty())
+pub(super) fn has_held(db: &Db) -> bool {
+    db.meta_with_prefix(HELD).is_ok_and(|rows| !rows.is_empty())
 }
 
 /// Send a held card from this worker after all: its own Telegram and Slack
@@ -383,15 +384,15 @@ fn send_here(cfg: &Config, held: &HeldAlert) -> bool {
 
 /// After a send from here was tried: drop the row when it went out, or when
 /// it is older than a day (nobody could send it); else keep it.
-fn settle_here(shared: &Shared, meta: &str, held: &HeldAlert, sent: bool, now: Timestamp) -> bool {
+fn settle_here(db: &Db, meta: &str, held: &HeldAlert, sent: bool, now: Timestamp) -> bool {
     let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
     if sent {
-        shared.db.meta_delete(meta).or_log("db.meta_delete");
+        db.meta_delete(meta).or_log("db.meta_delete");
         return true;
     }
     if age.is_none_or(|a| a > KEEP_SECS) {
         tracing::warn!(task = %held.alert.task, "a task reply could not be sent for a day (no hub took it and this worker has no bot token); dropping it");
-        shared.db.meta_delete(meta).or_log("db.meta_delete");
+        db.meta_delete(meta).or_log("db.meta_delete");
         return true;
     }
     tracing::debug!(task = %held.alert.task, "task reply not sent from this worker; kept for the hub");
@@ -401,14 +402,14 @@ fn settle_here(shared: &Shared, meta: &str, held: &HeldAlert, sent: bool, now: T
 /// The held cards for the next report, oldest first. One the hub has not
 /// taken after [`FALLBACK_SECS`], or every one once the hub no longer sends
 /// chat alerts, is sent from here instead.
-pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
+pub(super) fn held_alerts(db: &Db, cfg: &Config) -> Vec<ChatAlert> {
     let now = Timestamp::now();
-    let hub_sends = hub_sends_alerts(cfg, &shared.db);
+    let hub_sends = hub_sends_alerts(cfg, db);
     let mut rows: Vec<HeldAlert> = Vec::new();
-    for (id, raw) in shared.db.meta_with_prefix(HELD).unwrap_or_default() {
+    for (id, raw) in db.meta_with_prefix(HELD).unwrap_or_default() {
         let meta = format!("{HELD}{id}");
         let Ok(held) = serde_json::from_str::<HeldAlert>(&raw) else {
-            shared.db.meta_delete(&meta).or_log("db.meta_delete");
+            db.meta_delete(&meta).or_log("db.meta_delete");
             continue;
         };
         let age = crate::rfc3339::parse(&held.at).map(|t| now.duration_since(t).as_secs());
@@ -419,7 +420,7 @@ pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
             } else if sent {
                 tracing::info!(id = %id, "the hub no longer sends chat alerts; sent a held task alert from this worker");
             }
-            if settle_here(shared, &meta, &held, sent, now) || !hub_sends {
+            if settle_here(db, &meta, &held, sent, now) || !hub_sends {
                 continue;
             }
             // Not sent from here: the hub may still take it.
@@ -443,11 +444,9 @@ pub(super) fn held_alerts(shared: &Shared, cfg: &Config) -> Vec<ChatAlert> {
 /// What the hub answered: remember whether it sends chat alerts (an answer
 /// without the key is a hub that does not), drop the cards it stored, send
 /// the ones it refused from here.
-pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
+pub(super) fn settle_alerts(config: &ConfigHandle, db: &Db, sent: &[String], reply: &Value) {
     let takes = reply.get("chat_alerts").and_then(Value::as_bool) == Some(true);
-    shared
-        .db
-        .meta_set(META_CHAT, if takes { "1" } else { "0" })
+    db.meta_set(META_CHAT, if takes { "1" } else { "0" })
         .or_log("db.meta_set");
     let fronts: Vec<&str> = if takes {
         reply
@@ -463,9 +462,7 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
     } else {
         Vec::new()
     };
-    shared
-        .db
-        .meta_set(META_REPLIES, &fronts.join(","))
+    db.meta_set(META_REPLIES, &fronts.join(","))
         .or_log("db.meta_set");
     let ids = |k: &str| -> Vec<String> {
         reply
@@ -480,14 +477,13 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
             .unwrap_or_default()
     };
     let (stored, refused) = (ids("alerts_stored"), ids("alerts_refused"));
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     for id in sent {
         let meta = format!("{HELD}{id}");
         if stored.contains(id) {
-            shared.db.meta_delete(&meta).or_log("db.meta_delete");
+            db.meta_delete(&meta).or_log("db.meta_delete");
         } else if refused.contains(id) {
-            let held = shared
-                .db
+            let held = db
                 .meta_get(&meta)
                 .ok()
                 .flatten()
@@ -498,10 +494,10 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
                     if sent {
                         tracing::warn!(id = %id, "the hub will not send this task alert; sent it from this worker");
                     }
-                    settle_here(shared, &meta, &held, sent, Timestamp::now());
+                    settle_here(db, &meta, &held, sent, Timestamp::now());
                 }
                 None => {
-                    shared.db.meta_delete(&meta).or_log("db.meta_delete");
+                    db.meta_delete(&meta).or_log("db.meta_delete");
                 }
             }
         }
@@ -512,8 +508,8 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
 
 /// Whether this process sends workers' chat alerts: it runs the hub and has
 /// a chat bot turned on.
-pub fn hub_takes_alerts(shared: &Shared, cfg: &Config) -> bool {
-    shared.role().runs_hub() && cfg.hub.enabled && (cfg.telegram.enabled || cfg.slack.enabled)
+pub fn hub_takes_alerts(serve: &ServeState, cfg: &Config) -> bool {
+    serve.role().runs_hub() && cfg.hub.enabled && (cfg.telegram.enabled || cfg.slack.enabled)
 }
 
 /// Store the cards of one report in the hub's outbox before the answer.
@@ -592,12 +588,18 @@ pub(super) fn take_alerts(
 /// watch took it in place of an incident, then did not tell that incident
 /// (watch went off, or the worker runs watch itself now). It goes through
 /// [`take_alerts`] as if it had just come, so it is checked and sent once.
-pub fn requeue_worker_card(shared: &Shared, cfg: &Config, worker: &str, card: &ChatAlert) {
+pub fn requeue_worker_card(
+    db: &Db,
+    serve: &ServeState,
+    cfg: &Config,
+    worker: &str,
+    card: &ChatAlert,
+) {
     let Ok(w) = crate::hub_config::find_worker(&cfg.workers, worker) else {
         return;
     };
-    let takes = hub_takes_alerts(shared, cfg);
-    if let Err(e) = take_alerts(takes, cfg, &shared.db, w, std::slice::from_ref(card), false) {
+    let takes = hub_takes_alerts(serve, cfg);
+    if let Err(e) = take_alerts(takes, cfg, db, w, std::slice::from_ref(card), false) {
         tracing::warn!(worker = %worker, "hub: a worker card the watch held was not put back: {e:#}");
     }
 }
@@ -693,7 +695,7 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
     let _one = crate::util::lock_or_recover(&shared.fleet.hub_link.flush);
     let db = &shared.db;
     crate::hub_chat::prune(db);
-    if crate::hub_chat::routes_here(shared) {
+    if crate::hub_chat::routes_here(&shared.config, &shared.serve) {
         crate::telegram::expire_hub_interims(shared, &cfg.telegram, Timestamp::now().as_second());
     }
     let now = Timestamp::now();
@@ -812,7 +814,11 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                         }
                         // #525: kept for a follow-up that waited behind it.
                         if crate::hub_chat::placement::answer_ends_interim(
-                            shared, chat, thread, &mut kept,
+                            &shared.config,
+                            &shared.db,
+                            chat,
+                            thread,
+                            &mut kept,
                         ) {
                             if gave_up || refused {
                                 crate::telegram::fail_hub_interim(
@@ -874,14 +880,14 @@ fn keep_for_retry(db: &crate::db::Db, id: &str) -> bool {
 mod tests;
 
 #[cfg(test)]
-pub(super) fn age_held_for_test(shared: &Shared, secs: i64) {
+pub(super) fn age_held_for_test(db: &Db, secs: i64) {
     let at = Timestamp::now()
         .checked_sub(jiff::SignedDuration::from_secs(secs))
         .unwrap();
-    for (id, raw) in shared.db.meta_with_prefix(HELD).unwrap() {
+    for (id, raw) in db.meta_with_prefix(HELD).unwrap() {
         let mut held: HeldAlert = serde_json::from_str(&raw).unwrap();
         held.at = crate::rfc3339::secs(at);
-        let _ = shared.db.meta_set(
+        let _ = db.meta_set(
             &format!("{HELD}{id}"),
             &serde_json::to_string(&held).unwrap(),
         );

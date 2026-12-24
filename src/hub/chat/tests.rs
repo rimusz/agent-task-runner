@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::app::Role;
+use crate::db::Db;
 use std::sync::{Arc, Mutex};
 
 const TOKEN_ENV: &str = "ATR_TEST_HUB_CHAT_TG_TOKEN";
@@ -168,10 +169,10 @@ fn buttons(o: &Outgoing) -> Vec<String> {
 }
 
 /// The hub's button whose worker data starts with `prefix`.
-fn button(hub: &Shared, o: &Outgoing, prefix: &str) -> String {
+fn button(db: &Db, o: &Outgoing, prefix: &str) -> String {
     buttons(o)
         .into_iter()
-        .find(|d| kept_callback(&hub.db, d).is_some_and(|(_, w)| w.starts_with(prefix)))
+        .find(|d| kept_callback(db, d).is_some_and(|(_, w)| w.starts_with(prefix)))
         .unwrap_or_else(|| panic!("no {prefix} button in {o:?}"))
 }
 
@@ -192,7 +193,7 @@ fn a_hub_bot_queues_a_task_on_the_worker_through_a_confirm_card() {
         !all.is_empty() && all.iter().all(|d| d.starts_with(CB_PREFIX)),
         "{all:?}"
     );
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     assert_eq!(kept_callback(&m.hub.db, &yes).unwrap().0, "m1");
     // Nothing queued anywhere before the tap.
     assert!(m.worker.db.list_tasks().unwrap().is_empty());
@@ -255,7 +256,7 @@ fn slack_from_a_hub_bot_goes_to_the_worker_and_the_task_answers_that_dm() {
     )
     .unwrap();
     assert!(!buttons(&outs[0]).is_empty(), "{outs:?}");
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     let outs =
         crate::telegram::handle_slack_callback(&m.hub, "D123", None, "U1", &yes, true).unwrap();
     assert!(outs[0].text.contains("queued"), "{outs:?}");
@@ -406,7 +407,8 @@ fn a_task_reply_goes_back_through_the_hubs_bot_with_its_buttons() {
     ));
     let markup = json!({"inline_keyboard": [[{"text": "Retry", "callback_data": "rt:app-7"}]]});
     assert!(crate::hub_report::leave_reply_to_hub(
-        &m.worker,
+        &m.worker.db,
+        &m.worker.fleet,
         &wcfg,
         &task("app-7"),
         "tg:42",
@@ -446,7 +448,8 @@ fn a_task_reply_goes_back_through_the_hubs_bot_with_its_buttons() {
 
     // A chat the hub's bot may not write to: refused, sent by the worker.
     assert!(crate::hub_report::leave_reply_to_hub(
-        &m.worker,
+        &m.worker.db,
+        &m.worker.fleet,
         &wcfg,
         &task("app-8"),
         "tg:999",
@@ -467,7 +470,8 @@ fn a_reply_the_hub_does_not_take_is_sent_by_the_worker_when_the_hub_is_down() {
     report_once(&m);
     let wcfg = m.worker.config.snapshot();
     assert!(crate::hub_report::leave_reply_to_hub(
-        &m.worker,
+        &m.worker.db,
+        &m.worker.fleet,
         &wcfg,
         &task("app-9"),
         "tg:42",
@@ -475,7 +479,7 @@ fn a_reply_the_hub_does_not_take_is_sent_by_the_worker_when_the_hub_is_down() {
         None,
     ));
     // The hub goes down and the reply waits past the fallback.
-    crate::hub_report::age_held_for_test(&m.worker, 3600);
+    crate::hub_report::age_held_for_test(&m.worker.db, 3600);
     m.worker.config.write().hub_report.hub_url = "http://127.0.0.1:1".into();
     let cfg = m.worker.config.snapshot();
     assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());
@@ -490,15 +494,15 @@ fn a_reply_the_hub_does_not_take_is_sent_by_the_worker_when_the_hub_is_down() {
 fn single_host_and_worker_bots_do_not_hand_anything_over() {
     let m = mesh();
     // A worker's own process never routes.
-    assert!(!routes_here(&m.worker));
+    assert!(!routes_here(&m.worker.config, &m.worker.serve));
     let d = tempfile::tempdir().unwrap();
     let both = shared_with(
         d.path(),
         "[hub]\nenabled = true\n[[worker]]\nname = \"local\"\nlocal = true\n",
     );
     both.serve.role.set(Role::Both).unwrap();
-    assert!(!routes_here(&both));
-    assert!(routes_here(&m.hub));
+    assert!(!routes_here(&both.config, &both.serve));
+    assert!(routes_here(&m.hub.config, &m.hub.serve));
     // A worker without `[hub_report] command_token_file` keeps chat intake
     // tied to its own bot.
     let mut cfg = m.worker.config.snapshot();
@@ -599,7 +603,7 @@ fn routing_pieces() {
 fn status_on_a_hub_bot_lists_the_workers_tasks() {
     let m = mesh();
     let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     say(&m.hub, &tg_tap(&yes));
     let key = m.worker.db.list_tasks().unwrap()[0].key.clone();
     let text: String = say(&m.hub, &tg_msg("/status"))
@@ -618,7 +622,7 @@ fn the_hubs_owner_list_holds_for_what_it_hands_over() {
     let m = mesh();
     // A Confirm button the worker made, kept before the owner list is set.
     let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     {
         let mut cfg = m.hub.config.write();
         cfg.telegram.agent.enabled = true;
@@ -716,7 +720,8 @@ fn two_replies_of_one_task_held_at_once_both_reach_the_chat() {
     // The answer, then the report-back line, in the same millisecond.
     for text in ["MARK-TWO-A answer", "MARK-TWO-B failed"] {
         assert!(crate::hub_report::leave_reply_to_hub(
-            &m.worker,
+            &m.worker.db,
+            &m.worker.fleet,
             &wcfg,
             &task("app-11"),
             "tg:42",
@@ -751,7 +756,8 @@ fn a_report_keeps_only_the_task_cards_own_buttons_for_that_task() {
         [{"text": "PR", "url": "https://github.com/example/app-repo/pull/3"}],
     ]});
     assert!(crate::hub_report::leave_reply_to_hub(
-        &m.worker,
+        &m.worker.db,
+        &m.worker.fleet,
         &wcfg,
         &task("app-12"),
         "tg:42",
@@ -853,7 +859,8 @@ fn a_reply_the_worker_cannot_send_is_kept_and_one_it_sends_has_no_buttons() {
     let wcfg = m.worker.config.snapshot();
     let markup = json!({"inline_keyboard": [[{"text": "Retry", "callback_data": "rt:app-41"}]]});
     assert!(crate::hub_report::leave_reply_to_hub(
-        &m.worker,
+        &m.worker.db,
+        &m.worker.fleet,
         &wcfg,
         &task("app-41"),
         "tg:42",
@@ -861,7 +868,7 @@ fn a_reply_the_worker_cannot_send_is_kept_and_one_it_sends_has_no_buttons() {
         Some(&markup),
     ));
     // The hub goes down past the fallback, and this worker has no bot token.
-    crate::hub_report::age_held_for_test(&m.worker, 3600);
+    crate::hub_report::age_held_for_test(&m.worker.db, 3600);
     {
         let mut cfg = m.worker.config.write();
         cfg.hub_report.hub_url = "http://127.0.0.1:1".into();
@@ -984,7 +991,7 @@ fn a_task_queued_through_the_hub_is_found_at_once_with_two_workers() {
     };
     m.hub.config.write().workers.push(m2);
     let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     let outs = say(&m.hub, &tg_tap(&yes));
     let key = m.worker.db.list_tasks().unwrap()[0].key.clone();
     assert!(outs[0].text.contains(&key), "{outs:?}");
@@ -1000,7 +1007,7 @@ fn a_task_queued_through_the_hub_is_found_at_once_with_two_workers() {
 fn a_reply_to_the_edited_confirm_card_is_a_follow_up_on_the_worker() {
     let m = mesh();
     let outs = say(&m.hub, &tg_msg("/add app fix the flaky test"));
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     let mut outs = say(&m.hub, &tg_tap(&yes));
     let key = m.worker.db.list_tasks().unwrap()[0].key.clone();
     let card = outs.remove(0);

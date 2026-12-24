@@ -21,7 +21,8 @@
 //! Part 3: chat with the assistant and its commands go the same way, as kind
 //! `chat`, to the worker that runs the assistant ([`assistant`]).
 
-use crate::app::Shared;
+use crate::app::{ConfigHandle, ServeState, Shared};
+use crate::db::Db;
 use crate::hub_config::WorkerEntry;
 use crate::telegram::Outgoing;
 use crate::util::ResultLogExt;
@@ -225,8 +226,8 @@ pub fn assistant_word(word: &str) -> bool {
 
 /// This process's bot hands task commands to the workers: it runs the hub
 /// and no tasks (the hub service, role `hub`).
-pub fn routes_here(shared: &Shared) -> bool {
-    !shared.role().runs_tasks() && crate::hub_command::hub_here(shared)
+pub fn routes_here(config: &ConfigHandle, serve: &ServeState) -> bool {
+    !serve.role().runs_tasks() && crate::hub_command::hub_here(config, serve)
 }
 
 fn plain(chat: i64, text: String) -> Outgoing {
@@ -567,7 +568,7 @@ fn clip(s: &str, n: usize) -> String {
 
 /// A repo picker over every worker's repos: each button goes to the worker
 /// that has the repo.
-fn picker(shared: &Shared, chat: i64, cmd: &str, views: &[View], note: Option<&str>) -> Outgoing {
+fn picker(db: &Db, chat: i64, cmd: &str, views: &[View], note: Option<&str>) -> Outgoing {
     let prefix = if cmd == "/test" { "tp:" } else { "cd:" };
     let mut seen = std::collections::BTreeMap::<String, Vec<String>>::new();
     for v in views.iter().filter(|v| !v.worker.held()) {
@@ -586,7 +587,7 @@ fn picker(shared: &Shared, chat: i64, cmd: &str, views: &[View], note: Option<&s
             } else {
                 name.clone()
             };
-            let data = keep_callback(&shared.db, w, &format!("{prefix}{name}"));
+            let data = keep_callback(db, w, &format!("{prefix}{name}"));
             buttons.push(json!({"text": text, "callback_data": data}));
         }
     }
@@ -819,7 +820,7 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
     };
     match route_of(word)? {
         Route::Repo => {
-            if word == "/test" && test_on_hub(shared, rest).is_some() {
+            if word == "/test" && test_on_hub(&shared.config, rest).is_some() {
                 return None;
             }
             let views = views(shared);
@@ -827,11 +828,20 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
             match pick_for_repo(&views, word, repo.as_deref(), rest.is_empty()) {
                 Pick::Worker(w) => {
                     let text = named_for(&views, &w, word, rest, cmd);
-                    Some(forward(shared, &w, request(Kind::Message, chat, &text)))
+                    Some(forward(
+                        &shared.config,
+                        &shared.db,
+                        &w,
+                        request(Kind::Message, chat, &text),
+                    ))
                 }
-                Pick::Picker(note) => {
-                    Some(vec![picker(shared, chat, word, &views, note.as_deref())])
-                }
+                Pick::Picker(note) => Some(vec![picker(
+                    &shared.db,
+                    chat,
+                    word,
+                    &views,
+                    note.as_deref(),
+                )]),
                 Pick::Refuse(why) => Some(vec![plain(chat, why)]),
             }
         }
@@ -857,7 +867,12 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
                     } else {
                         format!("{word} {key} {after}")
                     };
-                    Some(forward(shared, &w, request(Kind::Message, chat, &text)))
+                    Some(forward(
+                        &shared.config,
+                        &shared.db,
+                        &w,
+                        request(Kind::Message, chat, &text),
+                    ))
                 }
                 Err(why) => Some(vec![plain(chat, why)]),
             }
@@ -869,9 +884,9 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
 /// repo. The hub's own `/test` then builds the label Confirm card (or says
 /// why it cannot, such as issue labels off). `Some`: the line the hub runs,
 /// with a repo named by its `owner/repo` written as the hub's own name.
-pub fn test_on_hub(shared: &Shared, rest: &str) -> Option<String> {
+pub fn test_on_hub(config: &ConfigHandle, rest: &str) -> Option<String> {
     let toks: Vec<&str> = rest.split_whitespace().collect();
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let is_ref = |t: &str| t.starts_with('#') || t.contains("github.com/");
     let by_slug = |slug: &str| {
         cfg.effective_repos()
@@ -925,14 +940,15 @@ fn request(kind: Kind, chat: i64, text: &str) -> Request {
 
 /// Hub side: a reply to a message the hub sent for `worker`'s task `key`.
 pub fn forward_reply(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     worker: &str,
     key: &str,
     text: &str,
 ) -> Vec<Outgoing> {
     let w = {
-        let cfg = shared.config.read();
+        let cfg = config.read();
         crate::hub_config::find_worker(&cfg.workers, worker)
             .ok()
             .cloned()
@@ -945,12 +961,13 @@ pub fn forward_reply(
     };
     let mut req = request(Kind::Reply, chat, text);
     req.key = key.to_string();
-    forward(shared, &w, req)
+    forward(config, db, &w, req)
 }
 
 /// Hub side: a tap on a button the hub keeps for a worker.
 pub fn forward_callback(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     data: &str,
     message_id: Option<i64>,
@@ -963,11 +980,11 @@ pub fn forward_callback(
             ..plain(chat, text.into())
         }]
     };
-    let Some((worker, d)) = kept_callback(&shared.db, data) else {
+    let Some((worker, d)) = kept_callback(db, data) else {
         return toast("that button has expired; send the command again", "Expired");
     };
     let w = {
-        let cfg = shared.config.read();
+        let cfg = config.read();
         crate::hub_config::find_worker(&cfg.workers, &worker)
             .ok()
             .cloned()
@@ -979,13 +996,13 @@ pub fn forward_callback(
         );
     };
     // Read before the answer keeps its own buttons (the same ids, unmarked).
-    let label = kept_labelled(&shared.db, data);
+    let label = kept_labelled(db, data);
     let mut req = request(Kind::Callback, chat, &d);
     req.message_id = message_id;
     req.message_text = original_text.map(str::to_string);
-    let mut outs = forward(shared, &w, req);
+    let mut outs = forward(config, db, &w, req);
     if label {
-        fanout::label_tap(shared, &mut outs, &w.name);
+        fanout::label_tap(db, &mut outs, &w.name);
     }
     outs
 }
@@ -1011,7 +1028,7 @@ pub fn worker_base(status_url: &str) -> String {
 /// worker's answer comes back to the caller and is not shown (the watch
 /// card says what was done). `Err`: why it was not sent.
 pub fn command(
-    shared: &Shared,
+    config: &ConfigHandle,
     w: &WorkerEntry,
     to: &crate::telegram::watch::Target,
     kind: Kind,
@@ -1020,7 +1037,7 @@ pub fn command(
     let (chat, slack) = match to {
         crate::telegram::watch::Target::Telegram(c) => (*c, None),
         crate::telegram::watch::Target::Slack { channel, thread } => {
-            let cfg = shared.config.read();
+            let cfg = config.read();
             let user = cfg
                 .telegram
                 .agent
@@ -1050,34 +1067,37 @@ pub fn command(
         thread: None,
         id: String::new(),
     };
-    send(shared, w, &req)
+    send(config, w, &req)
 }
 
 /// Hub side: POST `req` to `w` and turn its answer into the hub bot's
 /// messages. Every failure says so, and whether anything changed.
-pub fn forward(shared: &Shared, w: &WorkerEntry, req: Request) -> Vec<Outgoing> {
-    match send(shared, w, &req) {
-        Ok(outs) => answer(shared, w, &req, outs),
+pub fn forward(config: &ConfigHandle, db: &Db, w: &WorkerEntry, req: Request) -> Vec<Outgoing> {
+    match send(config, w, &req) {
+        Ok(outs) => answer(config, db, w, &req, outs),
         Err(why) => failed(&req, why),
     }
 }
 
 /// The hub bot's messages for worker `w`'s answer to `req`: its buttons kept
 /// for `w`, its task keys noted as `<worker>/<key>`, its files sent.
-fn answer(shared: &Shared, w: &WorkerEntry, req: &Request, outs: Vec<Out>) -> Vec<Outgoing> {
+fn answer(
+    config: &ConfigHandle,
+    db: &Db,
+    w: &WorkerEntry,
+    req: &Request,
+    outs: Vec<Out>,
+) -> Vec<Outgoing> {
     let chat = req.chat;
     outs.into_iter()
         .map(|o| {
-            let markup = o
-                .markup
-                .as_ref()
-                .map(|m| keep_markup(&shared.db, &w.name, m));
+            let markup = o.markup.as_ref().map(|m| keep_markup(db, &w.name, m));
             let task_key = o.task_key.as_deref().map(|k| {
-                note_task(&shared.db, &w.name, k);
+                note_task(db, &w.name, k);
                 format!("{}/{k}", w.name)
             });
             let text = match &o.document {
-                Some(d) => send_doc(shared, req, &w.name, d),
+                Some(d) => send_doc(config, req, &w.name, d),
                 None => o.text,
             };
             Outgoing {
@@ -1104,7 +1124,7 @@ fn failed(req: &Request, why: String) -> Vec<Outgoing> {
 
 /// Send a worker's file with the hub's own bot (Telegram), or, in Slack, as
 /// shortened text; the line to show next to it.
-fn send_doc(shared: &Shared, req: &Request, worker: &str, d: &Doc) -> String {
+fn send_doc(config: &ConfigHandle, req: &Request, worker: &str, d: &Doc) -> String {
     if req.slack.is_some() {
         let head = clip(&d.text, 2800);
         return format!(
@@ -1114,7 +1134,7 @@ fn send_doc(shared: &Shared, req: &Request, worker: &str, d: &Doc) -> String {
             d.text.len().div_ceil(1024)
         );
     }
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     if crate::telegram::send_document_to(
         &cfg.telegram,
         req.chat,
@@ -1144,8 +1164,12 @@ fn what(req: &Request) -> &'static str {
     }
 }
 
-fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<Vec<Out>, String> {
-    let cfg = shared.config.snapshot();
+fn send(
+    config: &ConfigHandle,
+    w: &WorkerEntry,
+    req: &Request,
+) -> std::result::Result<Vec<Out>, String> {
+    let cfg = config.snapshot();
     let name = &w.name;
     let unchanged = what(req);
     let Some(path) = cfg.hub.command_token_file.as_deref() else {
@@ -1433,7 +1457,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
         let (mark, again) = match placement::parse_move_ask(&req.text) {
             Some(placement::MoveAsk::Drop { mark, again }) => (mark, again),
             Some(placement::MoveAsk::Undo { mark }) => {
-                return match placement::restore_dropped(shared, &req.key, mark) {
+                return match placement::restore_dropped(&shared.db, &shared.run, &req.key, mark) {
                     Ok(n) => {
                         tracing::info!(task = %req.key, restored = n, "worker chat: the hub gave a dropped assistant turn back");
                         Reply {
@@ -1446,7 +1470,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
             }
             None => return err(400, "not a move"),
         };
-        return match placement::release_queued(shared, &req.key, mark, again) {
+        return match placement::release_queued(&shared.db, &shared.run, &req.key, mark, again) {
             Ok(bodies) => {
                 tracing::info!(task = %req.key, "worker chat: the hub moved a queued assistant turn to another worker");
                 // The turn's messages, for the worker that runs it now.

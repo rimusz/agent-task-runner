@@ -1,7 +1,6 @@
 use super::format::nonempty;
-use crate::app::Shared;
 use crate::config::Config;
-use crate::db::{RunRow, Task, VerifyCheck};
+use crate::db::{Db, RunRow, Task, VerifyCheck};
 use crate::notify::Event;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -166,16 +165,16 @@ fn extract_failed_check(checks: &[VerifyCheck]) -> Option<(String, i64, Option<S
 }
 
 pub fn build_task_alert(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     event: Event,
     raw_body: &str,
     task: &Task,
 ) -> AlertCard {
-    let runs = shared.db.list_runs(Some(&task.key)).unwrap_or_default();
+    let runs = db.list_runs(Some(&task.key)).unwrap_or_default();
     let last_run = runs.last();
     let checks = last_run
-        .and_then(|r| shared.db.verify_checks_for_run(r.id).ok())
+        .and_then(|r| db.verify_checks_for_run(r.id).ok())
         .unwrap_or_default();
     let tests_changed = extract_protect_tests(&checks);
     let failed_check = extract_failed_check(&checks);

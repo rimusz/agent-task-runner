@@ -322,7 +322,7 @@ pub(crate) struct InterimMark {
 /// The [`InterimMark`] of `chat` (topic `thread`) now.
 pub(crate) fn interim_mark(shared: &Shared, chat: i64, thread: Option<i64>) -> InterimMark {
     with_thread(thread, || InterimMark {
-        id: client::interim_get(shared, chat).map(|(id, _, _)| id),
+        id: client::interim_get(&shared.db, chat).map(|(id, _, _)| id),
     })
 }
 
@@ -337,7 +337,7 @@ pub(crate) fn end_hub_interim_for(
     mark: &InterimMark,
 ) {
     with_thread(thread, || {
-        let now = client::interim_get(shared, chat).map(|(id, _, _)| id);
+        let now = client::interim_get(&shared.db, chat).map(|(id, _, _)| id);
         match mark.id {
             Some(id) if now != Some(id) => {
                 // The record holds a newer message: take down only this one.
@@ -366,7 +366,7 @@ pub(crate) fn fail_hub_interim(
         let Some(id) = mark.id else {
             return;
         };
-        if client::interim_get(shared, chat).map(|(i, _, _)| i) == Some(id) {
+        if client::interim_get(&shared.db, chat).map(|(i, _, _)| i) == Some(id) {
             disarm_typing(chat);
             shared
                 .db
@@ -1127,7 +1127,7 @@ pub(crate) fn update_is_slow(update: &Value) -> bool {
 /// command, a reply to a worker's task message, or a tap on a worker's
 /// button.
 fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
-    if !crate::hub_chat::routes_here(shared) {
+    if !crate::hub_chat::routes_here(&shared.config, &shared.serve) {
         return false;
     }
     if let Some(data) = update
@@ -1154,12 +1154,12 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
         // #549: not when the hub runs the assistant itself.
         return crate::hub_chat::route_of(word).is_some()
             || (crate::hub_chat::assistant_word(word)
-                && !crate::hub_chat::assistant::answers_here(shared, &cmd))
+                && !crate::hub_chat::assistant::answers_here(&shared.config, &shared.serve, &cmd))
             || crate::hub_chat::fanout::reach_of(word, rest).is_some();
     }
     // #447 part 3: chat with the assistant goes to the worker that runs it.
     if commands::goes_to_assistant(shared, text)
-        && !crate::hub_chat::assistant::answers_here(shared, text)
+        && !crate::hub_chat::assistant::answers_here(&shared.config, &shared.serve, text)
     {
         return true;
     }

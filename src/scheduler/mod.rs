@@ -20,7 +20,7 @@ mod swarm_tests;
 #[cfg(test)]
 mod tests;
 
-use crate::app::{InFlight, Shared};
+use crate::app::{ConfigHandle, InFlight, Shared};
 use crate::clock::Clock;
 use crate::config::{Config, Provider, ShadowVerifyMode};
 use crate::db::{cooldown_rfc3339, pid_alive, Db};
@@ -60,7 +60,7 @@ pub use stop::{stop_runs, stop_runs_begin, stop_runs_finish, StoppedRun};
 pub(crate) use dispatch::live_provider_count;
 use dispatch::{fail_strict, live_ollama_same_model};
 use execute::{git_diff, run_claimed};
-use failover::{handle_failover, try_transient_retry};
+use failover::{failover_has_next, handle_failover, try_transient_retry};
 use pick::{apply_task_agent, log_skips, pick_detail, pick_with_slots, waiting_for_desktop};
 use review::{maybe_review, ReviewAfter};
 
@@ -128,15 +128,15 @@ pub(crate) fn notify_run(
             crate::tincan::notify(cfg, event, body, snap.shadow, Some(&snap));
         }
         // The chat or thread that started the task still gets its line.
-        let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
-        let watch_to = crate::telegram::watch::target(shared, cfg);
+        let card = crate::telegram::alert::build_task_alert(&shared.db, cfg, event, body, &snap);
+        let watch_to = crate::telegram::watch::target(&shared.db, cfg);
         crate::telegram::report_back_watched(shared, cfg, event, &card, &snap, watch_to.as_ref());
         return;
     }
-    let card = crate::telegram::alert::build_task_alert(shared, cfg, event, body, &snap);
+    let card = crate::telegram::alert::build_task_alert(&shared.db, cfg, event, body, &snap);
     // #447: here, or through the hub's chat bot; Tincan goes via hub_handles_tincan.
-    crate::hub_report::emit_task_alert(shared, cfg, event, body, &card, &snap);
-    crate::telegram::report_back(shared, cfg, event, &card, &snap);
+    crate::hub_report::emit_task_alert(&shared.db, cfg, event, body, &card, &snap);
+    crate::telegram::report_back(&shared.db, &shared.fleet, cfg, event, &card, &snap);
 }
 
 pub(super) fn notify_run_key(
@@ -571,7 +571,7 @@ pub(super) fn finish_waiting(
             // read from it the moment the task shows `waiting`, and
             // `finalize` below stores it only after a `git diff`. The diff
             // stays the previous one until `finalize` replaces it.
-            store_final_text(shared, key)?;
+            store_final_text(&shared.db, key)?;
         }
         if more {
             shared.db.set_status(key, "queued")?;
@@ -629,7 +629,7 @@ pub(super) fn finish_waiting(
         key,
         shadow,
     );
-    maybe_finish_parent(shared, key)?;
+    maybe_finish_parent(&shared.db, key)?;
     Ok(())
 }
 
@@ -668,18 +668,16 @@ pub(super) fn code_ending_for_delivery_gap(
 
 /// Store the task's last agent message as its result, keeping its diff and
 /// pull request as they are (#362).
-fn store_final_text(shared: &Shared, key: &str) -> Result<()> {
-    let Some(task) = shared.db.get_task(key)? else {
+fn store_final_text(db: &Db, key: &str) -> Result<()> {
+    let Some(task) = db.get_task(key)? else {
         return Ok(());
     };
-    let text = crate::output::last_text(&shared.db, key);
-    shared
-        .db
-        .set_task_result(key, &text, &task.result_diff, None)
+    let text = crate::output::last_text(db, key);
+    db.set_task_result(key, &text, &task.result_diff, None)
 }
 
-pub(super) fn maybe_finish_parent(shared: &Shared, child_key: &str) -> Result<()> {
-    let Some(task) = shared.db.get_task(child_key)? else {
+pub(super) fn maybe_finish_parent(db: &Db, child_key: &str) -> Result<()> {
+    let Some(task) = db.get_task(child_key)? else {
         return Ok(());
     };
     let Some(parent) = task.parent_key else {
@@ -689,7 +687,7 @@ pub(super) fn maybe_finish_parent(shared: &Shared, child_key: &str) -> Result<()
     if task.role == crate::compare::ARM_ROLE {
         return Ok(());
     }
-    let kids = shared.db.children_of(&parent)?;
+    let kids = db.children_of(&parent)?;
     if kids.is_empty() {
         return Ok(());
     }
@@ -697,7 +695,7 @@ pub(super) fn maybe_finish_parent(shared: &Shared, child_key: &str) -> Result<()
         .iter()
         .all(|k| matches!(k.status.as_str(), "waiting" | "done"))
     {
-        shared.db.set_status(&parent, "waiting")?;
+        db.set_status(&parent, "waiting")?;
     }
     Ok(())
 }
@@ -763,38 +761,31 @@ pub(super) fn finish_plan(
     Ok(())
 }
 
-pub(crate) fn fail_claimed(shared: &Shared, key: &str, err: &anyhow::Error) {
+pub(crate) fn fail_claimed(config: &ConfigHandle, db: &Db, key: &str, err: &anyhow::Error) {
     let reason = format!("{err:#}");
     tracing::error!(task = %key, "run failed: {reason}");
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     crate::runnerlock::release_for_task(&cfg, key);
-    shared
-        .db
-        .release_pool_slots(key)
-        .or_log("db.release_pool_slots");
-    if let Ok(Some(run_id)) = shared.db.open_run_for_task(key) {
-        shared
-            .db
-            .finish_run(run_id, "failed", Some(-1))
+    db.release_pool_slots(key).or_log("db.release_pool_slots");
+    if let Ok(Some(run_id)) = db.open_run_for_task(key) {
+        db.finish_run(run_id, "failed", Some(-1))
             .or_log("db.finish_run");
     }
-    shared
-        .db
-        .set_task_result(key, &reason, "", None)
+    db.set_task_result(key, &reason, "", None)
         .or_log("db.set_task_result");
-    shared.db.set_status(key, "failed").or_log("db.set_status");
-    let branch = crate::target_branch::get(&shared.db, key)
+    db.set_status(key, "failed").or_log("db.set_status");
+    let branch = crate::target_branch::get(db, key)
         .map(|t| t.branch)
         .unwrap_or_default();
     crate::output::maybe_post_code_pr_comment(
-        &shared.config,
-        &shared.db,
+        config,
+        db,
         &cfg,
         key,
         &crate::output::CodeEnding::NotDelivered {
             branch,
             reason,
-            model_text: crate::output::last_text(&shared.db, key),
+            model_text: crate::output::last_text(db, key),
         },
     );
 }

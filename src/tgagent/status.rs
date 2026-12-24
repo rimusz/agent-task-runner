@@ -295,7 +295,7 @@ pub fn hosts_html(shared: &crate::app::Shared) -> String {
     let summary = cfg
         .hub
         .enabled
-        .then(|| crate::hub::dash::host_versions(shared, &cfg));
+        .then(|| crate::hub::dash::host_versions(&shared.db, &shared.fleet, &cfg));
     let link_hub = shared
         .status_json()
         .pointer("/hub_report/hub_version")

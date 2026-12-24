@@ -1704,9 +1704,9 @@ slack = "U_OWNER"
         text: format!("failed {}: disk check died", task.key),
         is_terminal_failure: true,
     };
-    crate::telegram::report_back(&shared, &cfg, Event::Failed, &card, &task);
+    crate::telegram::report_back(&shared.db, &shared.fleet, &cfg, Event::Failed, &card, &task);
     // Not for a plain start event.
-    crate::telegram::report_back(&shared, &cfg, Event::Start, &card, &task);
+    crate::telegram::report_back(&shared.db, &shared.fleet, &cfg, Event::Start, &card, &task);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while received.lock().unwrap().len() < 2 && Instant::now() < deadline {
@@ -2164,7 +2164,7 @@ fn report_back_is_off_by_default() {
     };
     // No token and no api_base: a send would panic on a missing mock; the
     // gate returns first.
-    crate::telegram::report_back(&shared, &cfg, Event::Failed, &card, &task);
+    crate::telegram::report_back(&shared.db, &shared.fleet, &cfg, Event::Failed, &card, &task);
     let outs = handle_envelope(
         &shared,
         &slack_dm_envelope("U_OWNER", "D1", "/add host check disk"),

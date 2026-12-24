@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::TaskReportRow;
+use crate::db::{Db, TaskReportRow};
 
 fn shared_with(dir: &std::path::Path, extra: &str) -> Arc<Shared> {
     let cfg = crate::config::parse_config_toml(&format!(
@@ -1466,12 +1466,12 @@ github = "example/other-repo"
         .db
         .meta_set(&format!("{HELD}app-1"), &serde_json::to_string(&h).unwrap())
         .unwrap();
-    assert!(held_events(&worker, &cfg).is_empty());
+    assert!(held_events(&worker.db, &worker.fleet, &cfg).is_empty());
     assert!(held().is_empty(), "{:?}", held());
     // A retried task is not held any more either.
     hold_for_hub(&worker.db, "app-1", Event::NeedsAttention, body).unwrap();
     worker.db.set_status("app-1", "queued").unwrap();
-    assert!(held_events(&worker, &cfg).is_empty());
+    assert!(held_events(&worker.db, &worker.fleet, &cfg).is_empty());
     assert!(held().is_empty(), "{:?}", held());
 }
 
@@ -2384,8 +2384,13 @@ fn worker_with_hub_url_skips_tincan_on_finish_and_standalone_still_sends() {
         .unwrap();
     worker.db.set_status("app-1", "waiting").unwrap();
     let w_task = worker.db.get_task("app-1").unwrap().unwrap();
-    let w_card =
-        crate::telegram::alert::build_task_alert(&worker, &w_cfg, Event::Finished, "done", &w_task);
+    let w_card = crate::telegram::alert::build_task_alert(
+        &worker.db,
+        &w_cfg,
+        Event::Finished,
+        "done",
+        &w_task,
+    );
     crate::notify::emit(
         &w_cfg,
         Event::Finished,
@@ -2739,15 +2744,39 @@ fn worker_with_hub_url_still_sends_non_hub_events_and_child_tasks() {
     assert!(hub_handles_tincan(&cfg, Event::Cancelled, Some(&task)));
 
     // 1. Stall on reportable task.
-    let stall_card =
-        crate::telegram::alert::build_task_alert(&worker, &cfg, Event::Stalled, "stalled", &task);
-    emit_task_alert(&worker, &cfg, Event::Stalled, "stalled", &stall_card, &task);
+    let stall_card = crate::telegram::alert::build_task_alert(
+        &worker.db,
+        &cfg,
+        Event::Stalled,
+        "stalled",
+        &task,
+    );
+    emit_task_alert(
+        &worker.db,
+        &cfg,
+        Event::Stalled,
+        "stalled",
+        &stall_card,
+        &task,
+    );
 
     // 2. Cap park on reportable task (status = needs_attention, event = CapReached).
     let cap_body = "run wall-clock cap exceeded after 10m (retries 2/2); parked";
-    let cap_card =
-        crate::telegram::alert::build_task_alert(&worker, &cfg, Event::CapReached, cap_body, &task);
-    emit_task_alert(&worker, &cfg, Event::CapReached, cap_body, &cap_card, &task);
+    let cap_card = crate::telegram::alert::build_task_alert(
+        &worker.db,
+        &cfg,
+        Event::CapReached,
+        cap_body,
+        &task,
+    );
+    emit_task_alert(
+        &worker.db,
+        &cfg,
+        Event::CapReached,
+        cap_body,
+        &cap_card,
+        &task,
+    );
 
     // 3. Held on reportable task.
     crate::notify::emit(&cfg, Event::Held, "held app-1", false, Some(&task));
@@ -2767,14 +2796,14 @@ fn worker_with_hub_url_still_sends_non_hub_events_and_child_tasks() {
 
     // 7 & 8. Child task finish and fail.
     let child_card = crate::telegram::alert::build_task_alert(
-        &worker,
+        &worker.db,
         &cfg,
         Event::Finished,
         "child done",
         &child,
     );
     emit_task_alert(
-        &worker,
+        &worker.db,
         &cfg,
         Event::Finished,
         "child done",
@@ -3038,9 +3067,14 @@ fn cap_park_and_compare_win_ping_locally_once_and_hub_skips_duplicate() {
         .unwrap();
     worker.db.set_status("app-60", "needs_attention").unwrap();
     let t60 = worker.db.get_task("app-60").unwrap().unwrap();
-    let c60 =
-        crate::telegram::alert::build_task_alert(&worker, &w_cfg, Event::CapReached, cap_msg, &t60);
-    emit_task_alert(&worker, &w_cfg, Event::CapReached, cap_msg, &c60, &t60);
+    let c60 = crate::telegram::alert::build_task_alert(
+        &worker.db,
+        &w_cfg,
+        Event::CapReached,
+        cap_msg,
+        &t60,
+    );
+    emit_task_alert(&worker.db, &w_cfg, Event::CapReached, cap_msg, &c60, &t60);
 
     // 2. Compare win: parent promoted to `worker` + `waiting` with compare_decision
     //    (and no run of its own) and worker emits `Event::Compare`.
@@ -3194,14 +3228,14 @@ fn interrupt_and_empty_inbox_to_waiting_send_no_tincan_while_real_events_do() {
     worker.db.set_status("app-74", "needs_attention").unwrap();
     let t74 = worker.db.get_task("app-74").unwrap().unwrap();
     let c74 = crate::telegram::alert::build_task_alert(
-        &worker,
+        &worker.db,
         &w_cfg,
         Event::NeedsAttention,
         "needs attention",
         &t74,
     );
     emit_task_alert(
-        &worker,
+        &worker.db,
         &w_cfg,
         Event::NeedsAttention,
         "needs attention",
@@ -3968,8 +4002,8 @@ fn taken_all(events: &[TaskEvent]) -> Result<Value> {
     Ok(json!({"ok": true, "tincan_pings": true, "tincan_taken": taken}))
 }
 
-fn defer_finished(worker: &Shared, cfg: &Config, key: &str) {
-    let t = worker.db.get_task(key).unwrap().unwrap();
+fn defer_finished(db: &Db, cfg: &Config, key: &str) {
+    let t = db.get_task(key).unwrap().unwrap();
     crate::notify::emit(cfg, crate::notify::Event::Finished, "done", false, Some(&t));
 }
 
@@ -3986,7 +4020,7 @@ fn worker_restart_reports_undelivered_deferred_tincan_ping_once() {
     let ok = taken_all;
 
     // app-91 is deferred and a report carrying it lands.
-    defer_finished(&worker, &cfg, "app-91");
+    defer_finished(&worker.db, &cfg, "app-91");
     assert_eq!(deferred(&worker).len(), 1, "kept in the state db");
     let mut rep = Reporter::default();
     let first = rep.step(&worker, &cfg, &tgt).expect("boot report");
@@ -3996,7 +4030,7 @@ fn worker_restart_reports_undelivered_deferred_tincan_ping_once() {
     assert!(deferred(&worker).is_empty(), "landed: row cleared");
 
     // app-90 is deferred, then the worker dies before any report lands.
-    defer_finished(&worker, &cfg, "app-90");
+    defer_finished(&worker.db, &cfg, "app-90");
     assert_eq!(deferred(&worker).len(), 1);
     drop(drain_suppressed_tincan(&cfg.state_db));
 
@@ -4024,7 +4058,7 @@ fn worker_restart_sends_deferred_ping_itself_when_hub_stopped_taking_them() {
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-94"]);
     let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
-    defer_finished(&worker, &cfg, "app-94");
+    defer_finished(&worker.db, &cfg, "app-94");
     drop(drain_suppressed_tincan(&cfg.state_db));
     set_hub_tincan_pings(&cfg.state_db, false);
 
@@ -4086,7 +4120,7 @@ fn report_queue_overflow_keeps_deferred_tincan_ping() {
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-93"]);
     let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
-    defer_finished(&worker, &cfg, "app-93");
+    defer_finished(&worker.db, &cfg, "app-93");
     let mut rep = Reporter::default();
     let boot = rep.step(&worker, &cfg, &tgt).expect("boot report");
     assert_eq!(boot.events[0].tincan_event, "finished");
@@ -4209,7 +4243,7 @@ fn hub_full_queue_keeps_worker_row_and_later_report_sends_ping_once() {
     let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let deferred = |s: &Shared| s.db.meta_with_prefix(DEFERRED).unwrap();
-    defer_finished(&worker, &cfg, "app-95");
+    defer_finished(&worker.db, &cfg, "app-95");
 
     let mut rep = Reporter::default();
     let first = rep.step(&worker, &cfg, &tgt).expect("boot report");
@@ -4268,7 +4302,7 @@ fn old_hub_reply_without_tincan_taken_keeps_deferred_row() {
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-96"]);
     let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
-    defer_finished(&worker, &cfg, "app-96");
+    defer_finished(&worker.db, &cfg, "app-96");
     let mut rep = Reporter::default();
     let first = rep.step(&worker, &cfg, &tgt).expect("boot report");
     assert_eq!(first.events[0].tincan_event, "finished");
@@ -4295,7 +4329,7 @@ fn kept_ping_is_sent_here_once_the_hub_stops_taking_pings() {
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-97"]);
     let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
-    defer_finished(&worker, &cfg, "app-97");
+    defer_finished(&worker.db, &cfg, "app-97");
     let mut rep = Reporter::default();
     let first = rep.step(&worker, &cfg, &tgt).expect("boot report");
     let off = Ok(json!({"ok": true, "tincan_pings": false, "tincan_taken": []}));
@@ -4328,7 +4362,7 @@ fn deferred_ping_on_a_diff_row_resends_with_that_rows_at() {
     let run = worker.db.start_run("app-98", "claude", "").unwrap();
     worker.db.finish_run(run, "success", Some(0)).unwrap();
     worker.db.set_status("app-98", "waiting").unwrap();
-    defer_finished(&worker, &cfg, "app-98");
+    defer_finished(&worker.db, &cfg, "app-98");
     std::thread::sleep(Duration::from_millis(5));
     let first = rep.step(&worker, &cfg, &tgt).expect("finish report");
     let fin = first.events.iter().find(|e| e.kind == "finish").unwrap();

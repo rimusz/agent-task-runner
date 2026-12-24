@@ -9,9 +9,9 @@
 use super::placement::compute_from_status;
 use super::policy::Avail;
 use super::view_for_at;
-use crate::app::Shared;
+use crate::app::{FleetState, Shared};
 use crate::config::Config;
-use crate::db::{HubEvent, HubHeartbeat, HubLane, HubWorkerSample, QuotaSample};
+use crate::db::{Db, HubEvent, HubHeartbeat, HubLane, HubWorkerSample, QuotaSample};
 use crate::hub_config::WorkerEntry;
 use crate::status::Bucket;
 use crate::tz::DisplayTz;
@@ -1804,9 +1804,9 @@ fn worker_version(st: Option<&Value>, hb: Option<&HubHeartbeat>) -> String {
 /// The hub's `/status` `hub_versions` (#418): every enabled worker's release
 /// against this hub's, by [`crate::versions::summary`], from the same reads
 /// the dashboard uses (last `/status`, else last heartbeat).
-pub fn host_versions(shared: &Shared, cfg: &Config) -> Value {
-    let snaps = shared.fleet.hub_view.snapshot();
-    let heartbeats = shared.db.hub_heartbeats().unwrap_or_default();
+pub fn host_versions(db: &Db, fleet: &FleetState, cfg: &Config) -> Value {
+    let snaps = fleet.hub_view.snapshot();
+    let heartbeats = db.hub_heartbeats().unwrap_or_default();
     let hosts: Vec<(String, String)> = cfg
         .workers
         .iter()

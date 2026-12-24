@@ -92,25 +92,25 @@ fn the_listings_from_a_hub_bot_come_from_every_worker_under_its_name() {
         }
     }
     // A tab on m2's message pages on m2 and keeps its label.
-    let tab = button(&m.hub, p2, "ts:");
+    let tab = button(&m.hub.db, p2, "ts:");
     let page = say(&m.hub, &tg_tap(&tab));
     assert_eq!(page[0].edit_message_id, Some(77), "{page:?}");
     assert!(has_label(&page[0], "worker m2"), "{page:?}");
     // So does a task card opened from that page (a new message), and a
     // range of m2's `/usage`.
-    let open = button(&m.hub, &page[0], "ti:");
+    let open = button(&m.hub.db, &page[0], "ti:");
     let card = say(&m.hub, &tg_tap(&open));
     assert!(has_label(&card[0], "worker m2"), "{card:?}");
     assert!(card[0].text.contains(&k2), "{card:?}");
     let outs = say(&m.hub, &tg_msg("/usage"));
-    let range = button(&m.hub, part(&outs, "worker m2"), "us:");
+    let range = button(&m.hub.db, part(&outs, "worker m2"), "us:");
     let page = say(&m.hub, &tg_tap(&range));
     assert_eq!(page[0].edit_message_id, Some(77), "{page:?}");
     assert!(has_label(&page[0], "worker m2"), "{page:?}");
     // A task command's own card is not a labelled part: its tap answers as
     // before.
     let added = say(&m.hub, &tg_msg("/add app another fix"));
-    let yes = button(&m.hub, &added[0], "y:");
+    let yes = button(&m.hub.db, &added[0], "y:");
     assert!(labels(&say(&m.hub, &tg_tap(&yes))).is_empty());
 
     // The repos each worker can run, and the hub's own watched repos.
@@ -173,7 +173,7 @@ fn a_provider_switch_from_a_hub_bot_goes_to_the_worker_it_names() {
     let outs = say(&m.hub, &tg_msg("/disable claude"));
     from_worker("/disable", &outs);
     assert!(has_label(&outs[0], "worker m1"), "{outs:#?}");
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     assert_eq!(kept_callback(&m.hub.db, &yes).unwrap().0, "m1");
     // The Confirm card's result keeps the label.
     let done = say(&m.hub, &tg_tap(&yes));
@@ -199,7 +199,7 @@ fn a_provider_switch_from_a_hub_bot_goes_to_the_worker_it_names() {
     from_worker("/enable m2/claude", &outs);
     assert!(has_label(&outs[0], "worker m2"), "{outs:#?}");
     assert!(outs[0].text.contains("Enable claude?"), "{outs:#?}");
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     say(&m.hub, &tg_tap(&yes));
     assert_eq!(m2.shared.db.enabled_override("claude").unwrap(), Some(true));
     assert_eq!(m.worker.db.enabled_override("claude").unwrap(), Some(false));
