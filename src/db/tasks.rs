@@ -602,13 +602,21 @@ impl Db {
     /// running (a `None` model clears the old one: it belonged to the old
     /// provider). False when the task is running or gone.
     pub fn set_provider_pin(&self, key: &str, hint: &str, model: Option<&str>) -> Result<bool> {
-        let conn = self.lock();
-        let n = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "UPDATE tasks SET provider_hint = ?1, model_override = ?2, provider = NULL, session_id = NULL,
                     tried = NULL, stall_retries = 0, updated = ?3
                WHERE key = ?4 AND status != 'running'",
             params![hint, model.unwrap_or(""), now_rfc3339(), key],
         )?;
+        if n == 1 {
+            tx.execute(
+                "DELETE FROM task_sessions WHERE task_key = ?1",
+                params![key],
+            )?;
+        }
+        tx.commit()?;
         Ok(n == 1)
     }
 
@@ -823,6 +831,27 @@ impl Db {
             params![now_rfc3339(), owner.pid, owner.started, key],
         )?;
         Ok(n == 1)
+    }
+
+    /// `claim_task`, but only while the task still carries the provider pin and
+    /// model the scheduler picked its provider from. A pin changed after the pick
+    /// refuses the claim, so the next pass picks again instead of running the
+    /// old provider.
+    pub fn claim_task_pinned(&self, key: &str, hint: &str, model: &str) -> Result<bool> {
+        let owner = crate::owner::current();
+        let conn = self.lock();
+        let n = conn.execute(
+            r#"UPDATE tasks SET status = 'running', updated = ?1, finished_at = '',
+                   owner_pid = ?2, owner_started = ?3
+               WHERE key = ?4 AND status IN ('queued', 'waiting')
+                 AND provider_hint = ?5 AND model_override = ?6"#,
+            params![now_rfc3339(), owner.pid, owner.started, key, hint, model],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn claim_task_for(&self, t: &Task) -> Result<bool> {
+        self.claim_task_pinned(&t.key, &t.provider_hint, &t.model_override)
     }
 
     pub fn mark_shadow(&self, key: &str) -> Result<()> {

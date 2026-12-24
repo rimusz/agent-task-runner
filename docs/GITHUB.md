@@ -268,7 +268,7 @@ label` or `[github] label`, such as `for:atr,for:agnt`: an issue with **any** of
 them is picked up, and one with several is still one task. A `[[repo]]` with no
 `label` inherits `[github] label`. `atr repos list` and `atr doctor` show the set.
 
-Next to the intake label, atr reads these when it creates the task (a later change of the `provider:` label re-pins the task and runs it again; a running task gets the new pin once it has stopped):
+Next to the intake label, atr reads these when it creates the task (a later change of the `provider:` label re-pins the task and runs it again; a running task gets the new pin once it has stopped, and a `queued`, `cancelled` or `held` task keeps its status: a cancelled task is not run and a held one is not released by the label; a change of the `model:` label alone, or removing `provider:`, does not re-pin):
 
 | Label | Effect |
 |-------|--------|

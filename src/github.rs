@@ -432,10 +432,26 @@ fn apply_changed_pin(shared: &Shared, task: &crate::db::Task, hint: &str, model:
         }
         _ => {
             tracing::info!(task = %key, provider = %hint, "provider pin changed: running the task again");
-            // Losing a race with the scheduler leaves the task running on
-            // the new pin already, so there is nothing more to do.
+            // The scheduler's claim is conditional on the pin it picked from,
+            // so a run picked before the pin write is refused and picked again.
             if let Err(e) = shared.retry(key) {
-                tracing::debug!(task = %key, "provider pin set, task not queued: {e:#}");
+                // Running already means the scheduler took the new pin. Any
+                // other failure leaves the task unqueued with the pin stored,
+                // and the next poll would see no change: put the old pin back
+                // so that poll applies the change and queues the task again.
+                let running = matches!(
+                    shared.db.get_task(key),
+                    Ok(Some(ref t)) if t.status == "running"
+                );
+                if !running {
+                    tracing::warn!(task = %key, "provider pin set, task not queued; the next poll tries again: {e:#}");
+                    let old_model =
+                        (!task.model_override.is_empty()).then_some(task.model_override.as_str());
+                    shared
+                        .db
+                        .set_provider_pin(key, &task.provider_hint, old_model)
+                        .or_log("db.set_provider_pin");
+                }
             }
         }
     }

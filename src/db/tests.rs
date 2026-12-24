@@ -3184,3 +3184,19 @@ fn backfill_run_pid_token_fills_a_missing_token_once() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn a_claim_follows_the_pin_the_pick_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("pin-1", "/tmp/r", None).unwrap();
+    db.set_provider_hint("pin-1", "codex").unwrap();
+    db.set_provider_session("pin-1", Some("codex"), Some("sid"))
+        .unwrap();
+    assert!(db.set_provider_pin("pin-1", "claude", None).unwrap());
+    assert_eq!(db.task_session("pin-1", "codex").unwrap(), None);
+    // The pick saw the old pin: the claim is refused and the task stays queued.
+    assert!(!db.claim_task_pinned("pin-1", "codex", "").unwrap());
+    assert_eq!(db.get_task("pin-1").unwrap().unwrap().status, "queued");
+    assert!(db.claim_task_pinned("pin-1", "claude", "").unwrap());
+}
