@@ -40,6 +40,12 @@ webpki-roots = "1"
 tempfile = "3"
 # Test certificates for the hub-to-worker https test (#494); ring only.
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# Property tests for the parsers (#557). `std` only: no fork or timeout runner.
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+# `cargo fuzz` builds with `--cfg fuzzing` (src/fuzz_api.rs, fuzz/).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [profile.release]
 lto = false
