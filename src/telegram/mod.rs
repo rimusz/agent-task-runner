@@ -779,7 +779,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let shared2 = shared.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                maybe_daily(&shared2);
+                maybe_daily(&shared2.config, &shared2.db);
                 flush_due(&shared2);
             })
             .await;
@@ -796,7 +796,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             err_streak = 0;
             let shared2 = shared.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                maybe_daily(&shared2);
+                maybe_daily(&shared2.config, &shared2.db);
                 flush_due(&shared2);
             })
             .await;
@@ -807,7 +807,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
         let outcome = tokio::task::spawn_blocking(move || {
             register_commands_once(&shared2.config.read().telegram.clone());
             let out = poll_once(&shared2);
-            maybe_daily(&shared2);
+            maybe_daily(&shared2.config, &shared2.db);
             flush_due(&shared2);
             out
         })

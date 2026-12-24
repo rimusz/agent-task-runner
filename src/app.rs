@@ -2039,7 +2039,8 @@ pub fn print_tasks(
         );
         let wait = (t.status == "queued")
             .then(|| {
-                let view = view.get_or_insert_with(|| QueuedWaitView::take(shared, &cfg));
+                let view =
+                    view.get_or_insert_with(|| QueuedWaitView::take(&shared.db, &shared.run, &cfg));
                 task_slot_wait_in(&shared.db, &cfg, &t, view)
             })
             .flatten();
@@ -2073,13 +2074,13 @@ struct QueuedWaitView {
 }
 
 impl QueuedWaitView {
-    fn take(shared: &Shared, cfg: &Config) -> Self {
-        let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
-        let tripped_at = *crate::util::lock_or_recover(&shared.run.host_gate_tripped_at);
+    fn take(db: &Db, run_state: &RunState, cfg: &Config) -> Self {
+        let inflight = crate::util::lock_or_recover(&run_state.inflight).clone();
+        let tripped_at = *crate::util::lock_or_recover(&run_state.host_gate_tripped_at);
         let (host, holders, external_heavy) =
             crate::compute::host_status(crate::compute::HostStatusIn {
                 cfg,
-                db: &shared.db,
+                db,
                 inflight_keys: inflight.keys().map(String::as_str).collect(),
                 tripped_at,
                 disk_path: &cfg.worktree_root,
@@ -2089,7 +2090,7 @@ impl QueuedWaitView {
             .and_then(|w| w.as_str())
             .map(str::to_string);
         let caps = crate::compute::caps_from_status(&cfg.host, &host);
-        let last_start = *crate::util::lock_or_recover(&shared.run.last_host_start);
+        let last_start = *crate::util::lock_or_recover(&run_state.last_host_start);
         Self {
             inflight,
             host_wait,
@@ -2108,11 +2109,16 @@ impl QueuedWaitView {
 /// dispatcher's order, through the same [`crate::compute::queued_wait_reason`]
 /// as `atr status` and the dashboard; a task that is still waiting on
 /// `after:` or a retry is not at the slot check yet.
-fn task_slot_wait(shared: &Shared, cfg: &Config, t: &crate::db::Task) -> Option<String> {
+fn task_slot_wait(
+    db: &Db,
+    run_state: &RunState,
+    cfg: &Config,
+    t: &crate::db::Task,
+) -> Option<String> {
     if t.status != "queued" {
         return None;
     }
-    task_slot_wait_in(&shared.db, cfg, t, &QueuedWaitView::take(shared, cfg))
+    task_slot_wait_in(db, cfg, t, &QueuedWaitView::take(db, run_state, cfg))
 }
 
 fn task_slot_wait_in(
@@ -2166,7 +2172,7 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
     if !t.model_override.is_empty() {
         buf.push_str(&format!("model\t{}\n", t.model_override));
     }
-    if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+    if let Some(wait) = task_slot_wait(&shared.db, &shared.run, &cfg, &t) {
         buf.push_str(&format!("wait\t{wait}\n"));
     }
     if !t.route_reason.is_empty() {
@@ -2262,7 +2268,7 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
         if t.shadow { "shadow" } else { "-" },
         tz.format_str(&t.updated)
     );
-    if let Some(wait) = task_slot_wait(shared, &cfg, &t) {
+    if let Some(wait) = task_slot_wait(&shared.db, &shared.run, &cfg, &t) {
         out.push_str(&format!("wait\t{wait}\n"));
     }
     if !t.route_reason.is_empty() {

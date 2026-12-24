@@ -785,7 +785,7 @@ fn enable_needs_confirm() {
 fn daily_summary_has_no_secrets() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    let text = daily_summary_text(&shared);
+    let text = daily_summary_text(&shared.config, &shared.db);
     assert!(text.contains("daily"));
     assert!(!text.contains("tok-secret"));
     assert!(!text.contains("ATR_TEST_TG_TOKEN"));
@@ -3684,7 +3684,7 @@ fn daily_summary_counts_today_tasks_not_all_time() {
         )
         .unwrap();
     }
-    let text = daily_summary_text(&shared);
+    let text = daily_summary_text(&shared.config, &shared.db);
     assert!(text.contains("done=1 failed=2"), "{text}");
     assert!(!text.contains("idle="), "{text}");
 }
@@ -4480,7 +4480,7 @@ github = "acme/app"
         )
         .unwrap();
 
-    let text = daily_summary_text(&shared);
+    let text = daily_summary_text(&shared.config, &shared.db);
     assert!(text.contains("Needs you (1)"), "{text}");
     assert!(
         text.contains("app-need — needs you, tests_modified https://github.com/acme/app/issues/10"),
@@ -4813,7 +4813,7 @@ fn daily_summary_provider_lines_cover_the_last_24_hours() {
             )
             .unwrap();
     }
-    let text = daily_summary_text(&shared);
+    let text = daily_summary_text(&shared.config, &shared.db);
     let line = text
         .lines()
         .find(|l| l.starts_with("claude $"))

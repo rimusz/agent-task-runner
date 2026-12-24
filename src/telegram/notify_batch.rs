@@ -248,8 +248,8 @@ pub(super) fn flush_now(config: &ConfigHandle) {
     }
 }
 
-pub(super) fn maybe_daily(shared: &Shared) {
-    let cfg = shared.config.snapshot();
+pub(super) fn maybe_daily(config: &ConfigHandle, db: &Db) {
+    let cfg = config.snapshot();
     let spec = cfg.telegram.daily_summary.trim();
     if spec.is_empty() || !cfg.telegram.enabled {
         return;
@@ -262,21 +262,11 @@ pub(super) fn maybe_daily(shared: &Shared) {
         return;
     }
     let today = tz.today();
-    if shared
-        .db
-        .meta_get("telegram_daily")
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some(today.as_str())
-    {
+    if db.meta_get("telegram_daily").ok().flatten().as_deref() == Some(today.as_str()) {
         return;
     }
-    shared
-        .db
-        .meta_set("telegram_daily", &today)
-        .or_log("db.meta_set");
-    let text = super::format::daily_summary_text_for(shared, &tz);
+    db.meta_set("telegram_daily", &today).or_log("db.meta_set");
+    let text = super::format::daily_summary_text_for(config, db, &tz);
     let chunks = status::split_telegram_text(&text, status::TG_MSG_LIMIT);
     // One line per day, so the log shows the digest fired (the send result
     // itself is in the Telegram health state).
@@ -287,7 +277,7 @@ pub(super) fn maybe_daily(shared: &Shared) {
         "telegram daily digest: sending"
     );
     for chunk in chunks {
-        send_all(&shared.config, &chunk, None);
+        send_all(config, &chunk, None);
     }
 }
 

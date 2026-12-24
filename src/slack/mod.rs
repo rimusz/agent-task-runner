@@ -876,7 +876,7 @@ pub(crate) fn run_socket_session(
             let _ = client.send_close();
             return Ok(());
         }
-        maybe_daily(shared);
+        maybe_daily(&shared.config, &shared.db);
         match client.read_message() {
             Ok(ws::WsMessage::Timeout) => {
                 if let Err(e) = client.send_ping(b"atr") {
@@ -974,7 +974,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
                 );
             }
             let s2 = Arc::clone(&shared);
-            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2)).await;
+            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2.config, &s2.db)).await;
             tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         }
@@ -988,7 +988,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
                 Some(&health::missing_env_error(&cfg.app_token_env)),
             );
             let s2 = Arc::clone(&shared);
-            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2)).await;
+            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2.config, &s2.db)).await;
             tokio::time::sleep(Duration::from_secs(10)).await;
             continue;
         };
@@ -1008,7 +1008,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             // Another process receives for this app token: post, never receive.
             err_streak = 0;
             let s2 = Arc::clone(&shared);
-            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2)).await;
+            let _ = tokio::task::spawn_blocking(move || maybe_daily(&s2.config, &s2.db)).await;
             tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         }
