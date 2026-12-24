@@ -1419,6 +1419,7 @@ impl Shared {
                 "resume": cfg.restart.resume,
             },
             "selfheal": crate::selfheal::status_json(&self.config, &self.db),
+            "run_metrics": self.run.metrics.to_json(),
             "driver": cfg.driver_name(),
             "class_lists": cfg.class_lists_value(),
             "held_slots": if cfg.cache.worktree_pool {

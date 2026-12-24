@@ -1,0 +1,173 @@
+//! Run counters, phase timings and the run span through the real
+//! `run_claimed` (#557): a fake `claude` that answers at once, on a task
+//! with no worktree and a text output.
+
+use super::*;
+
+fn shared_with_fake_claude(dir: &std::path::Path) -> Arc<Shared> {
+    let cli = dir.join("fake-claude");
+    crate::test_exec::write_exec(
+        &cli,
+        r#"#!/bin/sh
+cat > /dev/null
+echo '{"type":"system","subtype":"init","session_id":"sess-m-1"}'
+echo '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+    );
+    std::fs::write(dir.join("p.md"), "p\n").unwrap();
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}/wt"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+[host]
+enabled = false
+[verify]
+enabled = false
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+"#,
+        db = dir.join("s.db").display(),
+        root = dir.display(),
+        cli = cli.display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    Shared::from_config(dir.join("c.toml"), cfg).unwrap()
+}
+
+fn queue_text_task(shared: &Shared, key: &str) {
+    let db = &shared.db;
+    db.upsert_task_spec(key, "", None, Some("none"), Some("text"), None, Some("cli"))
+        .unwrap();
+    db.enqueue_message(key, "say done", "cli").unwrap();
+    db.set_status(key, "running").unwrap();
+}
+
+#[derive(Clone, Default)]
+struct Buf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Buf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+    type Writer = Buf;
+    fn make_writer(&'a self) -> Buf {
+        self.clone()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_run_is_counted_timed_and_logged_with_its_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_fake_claude(dir.path());
+    let provider = shared.config.read().provider("claude").unwrap().clone();
+    queue_text_task(&shared, "metrics-1");
+
+    // The same format `atr serve` logs with (`logrotate::init_tracing`).
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .compact()
+        .finish();
+    let guard = crate::test_trace::set_default(subscriber);
+    run_claimed(shared.clone(), "metrics-1".into(), provider)
+        .await
+        .unwrap();
+    drop(guard);
+
+    let m = shared.status_json()["run_metrics"].clone();
+    assert_eq!(m["runs"]["started"], 1, "{m}");
+    assert_eq!(m["runs"]["finished"], 1, "{m}");
+    assert_eq!(m["runs"]["failed"], 0, "{m}");
+    assert_eq!(m["runs"]["in_progress"], 0, "{m}");
+    assert_eq!(m["lanes"], serde_json::json!({"code": 1}), "{m}");
+    assert_eq!(m["outcomes"]["success"], 1, "{m}");
+    let names: Vec<&str> = m["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        crate::scheduler::metrics::Phase::ALL.map(|p| p.name()),
+        "every phase of a full run is timed once: {m}"
+    );
+    assert!(m["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["count"] == 1));
+
+    // A line logged inside the run carries the run's context.
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.lines().any(
+            |l| l.contains(" run: ") && l.ends_with("task=metrics-1 provider=claude lane=code")
+        ),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_run_that_returns_an_error_is_counted_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_fake_claude(dir.path());
+    let provider = shared.config.read().provider("claude").unwrap().clone();
+    // No task row: the run fails while it reads the task.
+    let err = run_claimed(shared.clone(), "metrics-gone".into(), provider).await;
+    assert!(err.is_err());
+    let m = shared.status_json()["run_metrics"].clone();
+    assert_eq!(m["runs"]["started"], 1, "{m}");
+    assert_eq!(m["runs"]["finished"], 0, "{m}");
+    assert_eq!(m["runs"]["failed"], 1, "{m}");
+    assert_eq!(m["runs"]["in_progress"], 0, "{m}");
+    assert_eq!(m["phases"][0]["phase"], "prepare", "{m}");
+    assert_eq!(m["outcomes"], serde_json::json!({}), "{m}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_aborted_run_does_not_stay_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_fake_claude(dir.path());
+    let provider = shared.config.read().provider("claude").unwrap().clone();
+    queue_text_task(&shared, "metrics-abort");
+    {
+        // Polled once, then dropped, as `stop_runs` aborting the run task
+        // does.
+        let fut = run_claimed(shared.clone(), "metrics-abort".into(), provider);
+        let mut fut = std::pin::pin!(fut);
+        futures_poll_once(fut.as_mut()).await;
+        let m = shared.status_json()["run_metrics"].clone();
+        assert_eq!(m["runs"]["in_progress"], 1, "{m}");
+    }
+    let m = shared.status_json()["run_metrics"].clone();
+    assert_eq!(m["runs"]["started"], 1, "{m}");
+    assert_eq!(m["runs"]["in_progress"], 0, "{m}");
+}
+
+async fn futures_poll_once<F: std::future::Future>(f: std::pin::Pin<&mut F>) {
+    let mut f = Some(f);
+    std::future::poll_fn(|cx| {
+        if let Some(f) = f.take() {
+            let _ = f.poll(cx);
+        }
+        std::task::Poll::Ready(())
+    })
+    .await
+}

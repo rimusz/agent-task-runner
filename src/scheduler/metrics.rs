@@ -1,0 +1,316 @@
+//! Counters and phase timings of the task runs this process made (#557).
+//!
+//! In memory only: they start at zero when the process starts and are not
+//! written to the state db. `/status` reports them as `run_metrics`, so an
+//! operator can see how many runs started, how many ended with an error, and
+//! where a run's time goes (worktree, prompt, the CLI turn, checks).
+
+use jiff::Timestamp;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// A step of `run_claimed`, in the order a run goes through them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase {
+    /// Read the task and its messages, pick the model.
+    Prepare,
+    /// Resolve the repo, branch and pull request target; host preflight.
+    Preflight,
+    /// Take or create the task's worktree.
+    Worktree,
+    /// Finish the worktree: start commit, hardening, skills.
+    Workspace,
+    /// Open the run row and pick or fork the session.
+    Session,
+    /// Render the prompt.
+    Prompt,
+    /// The agent CLI turn itself.
+    Cli,
+    /// Usage, cost and cache bookkeeping.
+    Usage,
+    /// Post-run checks: noop, protected tests, verify.
+    Checks,
+    /// Act on the outcome: deliver, retry, fail over, notify.
+    Outcome,
+    /// Settle the task status and release what the run held.
+    Finalize,
+}
+
+impl Phase {
+    pub const ALL: [Phase; 11] = [
+        Phase::Prepare,
+        Phase::Preflight,
+        Phase::Worktree,
+        Phase::Workspace,
+        Phase::Session,
+        Phase::Prompt,
+        Phase::Cli,
+        Phase::Usage,
+        Phase::Checks,
+        Phase::Outcome,
+        Phase::Finalize,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Prepare => "prepare",
+            Phase::Preflight => "preflight",
+            Phase::Worktree => "worktree",
+            Phase::Workspace => "workspace",
+            Phase::Session => "session",
+            Phase::Prompt => "prompt",
+            Phase::Cli => "cli",
+            Phase::Usage => "usage",
+            Phase::Checks => "checks",
+            Phase::Outcome => "outcome",
+            Phase::Finalize => "finalize",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PhaseStat {
+    count: u64,
+    total_ms: u64,
+    max_ms: u64,
+    last_ms: u64,
+}
+
+#[derive(Default)]
+struct Detail {
+    phases: BTreeMap<Phase, PhaseStat>,
+    /// Final outcome of each run that got past its CLI turn
+    /// (`success`, `verify_failed`, `limit`, ...), by count.
+    outcomes: BTreeMap<String, u64>,
+    /// Runs started, by lane (`code`, `proof`, `review`, ...).
+    lanes: BTreeMap<&'static str, u64>,
+}
+
+/// The run counters of this process. Lives in [`crate::app::RunState`].
+pub struct RunMetrics {
+    since: Timestamp,
+    started: AtomicU64,
+    finished: AtomicU64,
+    failed: AtomicU64,
+    detail: Mutex<Detail>,
+}
+
+impl Default for RunMetrics {
+    fn default() -> Self {
+        Self {
+            since: Timestamp::now(),
+            started: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            detail: Mutex::new(Detail::default()),
+        }
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl RunMetrics {
+    /// A run began (`run_claimed` was called for a claimed task).
+    pub fn run_started(&self) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The lane of a run that started, once the task was read.
+    pub fn run_lane(&self, lane: &'static str) {
+        let mut d = crate::util::lock_or_recover(&self.detail);
+        *d.lanes.entry(lane).or_default() += 1;
+    }
+
+    /// A run returned. `ok` is false when it returned an error, which fails
+    /// the task (or, during a stop of `atr serve`, queues it again).
+    pub fn run_ended(&self, ok: bool) {
+        if ok {
+            self.finished.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The final outcome of a run that got past its CLI turn.
+    pub fn outcome(&self, outcome: &str) {
+        let mut d = crate::util::lock_or_recover(&self.detail);
+        *d.outcomes.entry(outcome.to_string()).or_default() += 1;
+    }
+
+    /// One pass of `phase` that took `took`.
+    pub fn record_phase(&self, phase: Phase, took: Duration) {
+        let ms = millis(took);
+        let mut d = crate::util::lock_or_recover(&self.detail);
+        let s = d.phases.entry(phase).or_default();
+        s.count += 1;
+        s.total_ms = s.total_ms.saturating_add(ms);
+        s.max_ms = s.max_ms.max(ms);
+        s.last_ms = ms;
+    }
+
+    /// Times `phase` until the returned guard drops, so an early return or
+    /// an error out of the phase is timed too.
+    pub fn phase(&self, phase: Phase) -> PhaseTimer<'_> {
+        PhaseTimer {
+            metrics: self,
+            phase,
+            start: Instant::now(),
+        }
+    }
+
+    /// The `run_metrics` field of `/status`.
+    pub fn to_json(&self) -> Value {
+        let started = self.started.load(Ordering::Relaxed);
+        let finished = self.finished.load(Ordering::Relaxed);
+        let failed = self.failed.load(Ordering::Relaxed);
+        let d = crate::util::lock_or_recover(&self.detail);
+        // A list in run order (an object would sort by name).
+        let mut phases = Vec::new();
+        for p in Phase::ALL {
+            let Some(s) = d.phases.get(&p) else {
+                continue;
+            };
+            phases.push(json!({
+                    "phase": p.name(),
+                    "count": s.count,
+                    "total_ms": s.total_ms,
+                    "avg_ms": s.total_ms.checked_div(s.count).unwrap_or(0),
+                    "max_ms": s.max_ms,
+                    "last_ms": s.last_ms,
+            }));
+        }
+        json!({
+            "since": self.since.to_string(),
+            "runs": {
+                "started": started,
+                "finished": finished,
+                "failed": failed,
+                "in_progress": started.saturating_sub(finished + failed),
+            },
+            "lanes": d.lanes,
+            "outcomes": d.outcomes,
+            "phases": phases,
+        })
+    }
+}
+
+/// Records the time since it was made as one pass of its phase when it
+/// drops. Made by [`RunMetrics::phase`].
+pub struct PhaseTimer<'a> {
+    metrics: &'a RunMetrics,
+    phase: Phase,
+    start: Instant,
+}
+
+impl Drop for PhaseTimer<'_> {
+    fn drop(&mut self) {
+        self.metrics.record_phase(self.phase, self.start.elapsed());
+    }
+}
+
+/// The lane a run belongs to, for the run span and the `lanes` counter.
+pub(crate) fn lane_of(cfg: &crate::config::Config, task: &crate::db::Task) -> &'static str {
+    if crate::telegram::is_assistant_key(&task.key) {
+        "assistant"
+    } else if crate::tui::is_tui_key(&task.key) {
+        "tui"
+    } else if crate::slots::is_review_lane(task) {
+        "review"
+    } else if crate::slots::is_proof_lane(cfg, task) || crate::hub::is_proof_key(&task.key) {
+        "proof"
+    } else if task.role == "plan" {
+        "plan"
+    } else {
+        "code"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_process_reports_zero_runs_and_no_phases() {
+        let m = RunMetrics::default();
+        let v = m.to_json();
+        assert_eq!(v["runs"]["started"], 0);
+        assert_eq!(v["runs"]["finished"], 0);
+        assert_eq!(v["runs"]["failed"], 0);
+        assert_eq!(v["runs"]["in_progress"], 0);
+        assert_eq!(v["phases"], json!([]));
+        assert_eq!(v["outcomes"], json!({}));
+        assert!(v["since"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn runs_count_started_finished_failed_and_in_progress() {
+        let m = RunMetrics::default();
+        for _ in 0..4 {
+            m.run_started();
+        }
+        m.run_ended(true);
+        m.run_ended(true);
+        m.run_ended(false);
+        let v = m.to_json();
+        assert_eq!(v["runs"]["started"], 4);
+        assert_eq!(v["runs"]["finished"], 2);
+        assert_eq!(v["runs"]["failed"], 1);
+        assert_eq!(v["runs"]["in_progress"], 1);
+    }
+
+    #[test]
+    fn phase_timings_keep_count_total_avg_max_and_last() {
+        let m = RunMetrics::default();
+        m.record_phase(Phase::Cli, Duration::from_millis(300));
+        m.record_phase(Phase::Cli, Duration::from_millis(100));
+        m.record_phase(Phase::Worktree, Duration::from_millis(40));
+        let v = m.to_json();
+        let phases = v["phases"].as_array().unwrap();
+        // In run order, not by name; unused phases are left out.
+        let names: Vec<&str> = phases
+            .iter()
+            .map(|p| p["phase"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["worktree", "cli"]);
+        let cli = &phases[1];
+        assert_eq!(cli["count"], 2);
+        assert_eq!(cli["total_ms"], 400);
+        assert_eq!(cli["avg_ms"], 200);
+        assert_eq!(cli["max_ms"], 300);
+        assert_eq!(cli["last_ms"], 100);
+        assert_eq!(phases[0]["count"], 1);
+    }
+
+    #[test]
+    fn a_phase_timer_records_when_it_drops() {
+        let m = RunMetrics::default();
+        {
+            let _t = m.phase(Phase::Prompt);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let v = m.to_json();
+        let prompt = &v["phases"][0];
+        assert_eq!(prompt["phase"], "prompt");
+        assert_eq!(prompt["count"], 1);
+        assert!(prompt["last_ms"].as_u64().unwrap() >= 5);
+    }
+
+    #[test]
+    fn outcomes_and_lanes_are_counted_by_name() {
+        let m = RunMetrics::default();
+        m.outcome("success");
+        m.outcome("success");
+        m.outcome("verify_failed");
+        m.run_lane("code");
+        m.run_lane("proof");
+        m.run_lane("code");
+        let v = m.to_json();
+        assert_eq!(v["outcomes"], json!({"success": 2, "verify_failed": 1}));
+        assert_eq!(v["lanes"], json!({"code": 2, "proof": 1}));
+    }
+}

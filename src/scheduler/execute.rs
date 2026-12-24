@@ -1,6 +1,8 @@
 use super::*;
 use crate::app::RunState;
+use crate::scheduler::metrics::Phase;
 use crate::util::ResultLogExt;
+use tracing::Instrument;
 
 pub(super) async fn run_claimed(
     shared: Arc<Shared>,
@@ -24,12 +26,76 @@ pub(super) async fn run_claimed_with_proof_timings(
     proof_stop_grace: Duration,
     proof_poll_interval: Duration,
 ) -> Result<()> {
+    // Every log line of the run carries its task, provider and lane (#557).
+    // The lane is known once the task is read.
+    let span = tracing::info_span!(
+        "run",
+        task = %key,
+        provider = %provider.name,
+        lane = tracing::field::Empty,
+    );
+    let mut counted = RunCount::start(shared.clone());
+    let res = run_phases(shared, key, provider, proof_stop_grace, proof_poll_interval)
+        .instrument(span)
+        .await;
+    counted.end(res.is_ok());
+    res
+}
+
+/// Counts a run in [`crate::scheduler::metrics::RunMetrics`]: started when
+/// made, finished or failed by [`RunCount::end`]. A run task aborted by a
+/// stop of `atr serve` never reaches `end`; it is counted as failed then,
+/// so `in_progress` does not keep it.
+struct RunCount {
+    shared: Arc<Shared>,
+    ended: bool,
+}
+
+impl RunCount {
+    fn start(shared: Arc<Shared>) -> Self {
+        shared.run.metrics.run_started();
+        Self {
+            shared,
+            ended: false,
+        }
+    }
+
+    fn end(&mut self, ok: bool) {
+        if !self.ended {
+            self.ended = true;
+            self.shared.run.metrics.run_ended(ok);
+        }
+    }
+}
+
+impl Drop for RunCount {
+    fn drop(&mut self) {
+        self.end(false);
+    }
+}
+
+async fn run_phases(
+    shared: Arc<Shared>,
+    key: String,
+    provider: Provider,
+    proof_stop_grace: Duration,
+    proof_poll_interval: Duration,
+) -> Result<()> {
+    let metrics = &shared.run.metrics;
+    let t = metrics.phase(Phase::Prepare);
     let Some(mut prep) = prepare_task_and_provider(&shared, &key, provider).await? else {
         return Ok(());
     };
+    drop(t);
+    let lane = crate::scheduler::metrics::lane_of(&prep.cfg, &prep.task);
+    tracing::Span::current().record("lane", tracing::field::display(lane));
+    metrics.run_lane(lane);
+    let t = metrics.phase(Phase::Preflight);
     let Some(resolved) = resolve_target_and_preflight(&shared, &key, &prep).await? else {
         return Ok(());
     };
+    drop(t);
+    let t = metrics.phase(Phase::Worktree);
     // The tree work is git and disk, which can take a while: it must not
     // stall the runtime's other tasks (#556).
     let Some(acquired) = crate::util::blocking_here(|| {
@@ -38,13 +104,21 @@ pub(super) async fn run_claimed_with_proof_timings(
     else {
         return Ok(());
     };
+    drop(t);
+    let t = metrics.phase(Phase::Workspace);
     let ws = crate::util::blocking_here(|| {
         finalize_workspace_setup(&shared.db, &key, &mut prep, &resolved, acquired)
     })?;
+    drop(t);
+    let t = metrics.phase(Phase::Session);
     let Some(sess) = start_run_session(&shared.db, &key, &mut prep, &resolved)? else {
         return Ok(());
     };
+    drop(t);
+    let t = metrics.phase(Phase::Prompt);
     let built = build_run_prompt(&shared, &key, &mut prep, &resolved, &ws, &sess).await?;
+    drop(t);
+    let t = metrics.phase(Phase::Cli);
     let exec = launch_and_run_cli(
         &shared,
         &key,
@@ -70,6 +144,8 @@ pub(super) async fn run_claimed_with_proof_timings(
     else {
         return Ok(());
     };
+    drop(t);
+    let t = metrics.phase(Phase::Usage);
     record_usage_and_cache(
         &shared,
         &key,
@@ -81,6 +157,8 @@ pub(super) async fn run_claimed_with_proof_timings(
         &mut result,
     )
     .await?;
+    drop(t);
+    let t = metrics.phase(Phase::Checks);
     let eval = evaluate_post_run_checks(
         &shared.db,
         &key,
@@ -93,6 +171,9 @@ pub(super) async fn run_claimed_with_proof_timings(
         &result,
     )
     .await?;
+    drop(t);
+    metrics.outcome(&eval.final_outcome);
+    let t = metrics.phase(Phase::Outcome);
     dispatch_outcome(
         &shared,
         &key,
@@ -105,7 +186,10 @@ pub(super) async fn run_claimed_with_proof_timings(
         &eval,
     )
     .await?;
+    drop(t);
+    let t = metrics.phase(Phase::Finalize);
     finalize_after_outcome(&shared, &key, &prep, &sess, &exec.pid_slot, &eval).await?;
+    drop(t);
     drop(exec._own_entry);
     Ok(())
 }

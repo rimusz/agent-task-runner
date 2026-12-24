@@ -104,6 +104,9 @@ pub struct RunState {
     /// Queued tasks the dispatcher found behind a full `[host]` slot cap, and
     /// the cap already logged for each, so the wait is logged once (#249).
     pub host_slot_wait: Mutex<HashMap<String, &'static str>>,
+    /// Run counters and phase timings of this process (`/status`
+    /// `run_metrics`).
+    pub metrics: crate::scheduler::metrics::RunMetrics,
 }
 
 impl RunState {

@@ -2,6 +2,7 @@ use crate::util::ResultLogExt;
 mod dispatch;
 mod execute;
 mod failover;
+pub mod metrics;
 mod pick;
 mod reconcile;
 mod review;
@@ -9,6 +10,8 @@ mod stop;
 
 #[cfg(test)]
 mod host_slot_tests;
+#[cfg(test)]
+mod metrics_tests;
 #[cfg(test)]
 mod proof_lane_tests;
 #[cfg(test)]
