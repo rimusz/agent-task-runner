@@ -24,6 +24,8 @@
 //! part of the reply says so ("older atr"), the others answer as usual.
 
 use super::*;
+use crate::app::ConfigHandle;
+use crate::db::Db;
 
 /// How a bot in the hub service answers one of these commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,9 +79,8 @@ pub fn worker_label(name: &str) -> String {
 /// The label of the hub service's own part.
 pub const HUB_LABEL: &str = "hub service";
 
-fn remote_workers(shared: &Shared) -> Vec<WorkerEntry> {
-    shared
-        .config
+fn remote_workers(config: &ConfigHandle) -> Vec<WorkerEntry> {
+    config
         .read()
         .workers
         .iter()
@@ -100,7 +101,7 @@ pub fn route(
     here: impl FnOnce() -> Outgoing,
 ) -> Option<Vec<Outgoing>> {
     match reach_of(word, rest)? {
-        Reach::One => Some(to_one(shared, chat, word, rest)),
+        Reach::One => Some(to_one(&shared.config, &shared.db, chat, word, rest)),
         Reach::Everyone { hub } => {
             // A `/diag` the hub refuses (or no command), or one of a hub
             // command: the hub's own answer only.
@@ -109,7 +110,9 @@ pub fn route(
             }
             // #549: the hub runs the assistant itself: its own providers
             // are the ones a chat turn uses, so its answer comes first.
-            let hub = hub || (word == "/providers" && super::assistant::runs_here(shared));
+            let hub = hub
+                || (word == "/providers"
+                    && super::assistant::runs_here(&shared.config, &shared.serve));
             Some(everyone(shared, chat, word, cmd, hub.then_some(here)))
         }
     }
@@ -123,14 +126,14 @@ fn everyone(
     cmd: &str,
     here: Option<impl FnOnce() -> Outgoing>,
 ) -> Vec<Outgoing> {
-    let workers = remote_workers(shared);
+    let workers = remote_workers(&shared.config);
     let req = request(Kind::Message, chat, cmd);
     let (mine, answers) = std::thread::scope(|s| {
         let handles: Vec<_> = workers
             .iter()
             .map(|w| {
                 let req = &req;
-                (w, s.spawn(move || send(shared, w, req)))
+                (w, s.spawn(move || send(&shared.config, w, req)))
             })
             .collect();
         // The hub's own part on this thread, while the workers answer.
@@ -147,14 +150,19 @@ fn everyone(
     }
     let answers: Vec<_> = answers
         .into_iter()
-        .map(|(w, a)| (w, a.map(|got| answer(shared, w, &req, got))))
+        .map(|(w, a)| {
+            (
+                w,
+                a.map(|got| answer(&shared.config, &shared.db, w, &req, got)),
+            )
+        })
         .collect();
     if word == "/providers" {
         outs.insert(0, plain(chat, chat_line(shared, &answers)));
     }
     if workers.is_empty() {
         // #549: a hub that runs the assistant itself answered `/providers`.
-        if !(word == "/providers" && super::assistant::runs_here(shared)) {
+        if !(word == "/providers" && super::assistant::runs_here(&shared.config, &shared.serve)) {
             outs.push(plain(
                 chat,
                 format!(
@@ -167,7 +175,7 @@ fn everyone(
     let mut missing = Vec::new();
     for (w, a) in answers {
         match a {
-            Ok(got) => outs.extend(worker_part(shared, &w.name, got)),
+            Ok(got) => outs.extend(worker_part(&shared.db, &w.name, got)),
             // The reason names the worker already ("worker m2 is not
             // reachable …"); a key problem on the hub may not.
             Err(why) if why.contains(&worker_label(&w.name)) => missing.push(format!("• {why}")),
@@ -195,7 +203,7 @@ fn chat_line(
 ) -> String {
     use super::assistant::Choice;
     let prefix = crate::telegram::CHAT_PROVIDERS_PREFIX;
-    if super::assistant::runs_here(shared) {
+    if super::assistant::runs_here(&shared.config, &shared.serve) {
         let cfg = shared.config.read();
         return format!("Chat ({HUB_LABEL}): {}", cfg.telegram.assistant.display());
     }
@@ -232,12 +240,12 @@ fn chat_line(
 }
 
 /// `/enable`, `/disable` or `/providers <sub> …` for one worker.
-fn to_one(shared: &Shared, chat: i64, word: &str, rest: &str) -> Vec<Outgoing> {
+fn to_one(config: &ConfigHandle, db: &Db, chat: i64, word: &str, rest: &str) -> Vec<Outgoing> {
     let mut toks: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
     // The provider name: `/enable <name>`, `/providers <sub> <name> …`.
     let at = usize::from(word == "/providers");
-    let cfg = shared.config.snapshot();
-    let remote = remote_workers(shared);
+    let cfg = config.snapshot();
+    let remote = remote_workers(config);
     let named = toks.get(at).and_then(|t| {
         let (w, p) = t.split_once('/')?;
         crate::hub_config::find_worker(&cfg.workers, w)
@@ -289,15 +297,15 @@ fn to_one(shared: &Shared, chat: i64, word: &str, rest: &str) -> Vec<Outgoing> {
         format!("{word} {}", toks.join(" "))
     };
     let req = request(Kind::Message, chat, &text);
-    worker_part(shared, &w.name, forward(shared, &w, req))
+    worker_part(db, &w.name, forward(config, db, &w, req))
 }
 
 /// Worker `name`'s part: its first message labelled, and every button on it
 /// marked, so the answer to a tap (a page, a task card, the Confirm card's
 /// result) keeps the label ([`label_tap`]).
-fn worker_part(shared: &Shared, name: &str, outs: Vec<Outgoing>) -> Vec<Outgoing> {
+fn worker_part(db: &Db, name: &str, outs: Vec<Outgoing>) -> Vec<Outgoing> {
     for m in outs.iter().filter_map(|o| o.markup.as_ref()) {
-        mark_labelled(&shared.db, m);
+        mark_labelled(db, m);
     }
     let mut outs = outs.into_iter();
     let mut out = Vec::new();
@@ -312,13 +320,13 @@ fn worker_part(shared: &Shared, name: &str, outs: Vec<Outgoing>) -> Vec<Outgoing
 /// ([`kept_labelled`]) keeps the worker's label: a `/tasks` page or task
 /// card, a `/usage` range, a provider switch's Confirm result. Buttons of
 /// the task commands' own cards are not marked and stay as they were.
-pub fn label_tap(shared: &Shared, outs: &mut Vec<Outgoing>, worker: &str) {
+pub fn label_tap(db: &Db, outs: &mut Vec<Outgoing>, worker: &str) {
     let Some(i) = outs.iter().position(|o| !o.text.trim().is_empty()) else {
         return;
     };
     let got = labelled(outs[i].clone(), &worker_label(worker));
     for m in got.iter().filter_map(|o| o.markup.as_ref()) {
-        mark_labelled(&shared.db, m);
+        mark_labelled(db, m);
     }
     outs.splice(i..=i, got);
 }

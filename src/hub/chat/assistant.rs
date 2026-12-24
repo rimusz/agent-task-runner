@@ -23,6 +23,7 @@
 //! workers.
 
 use super::*;
+use crate::app::{ConfigHandle, ServeState};
 use crate::util::ResultLogExt;
 
 /// `meta` key: the worker the hub last picked for the assistant.
@@ -47,20 +48,20 @@ pub fn local_mode(cfg: &crate::config::Config) -> bool {
 
 /// #549: this process is the hub service and runs the assistant's turns
 /// itself ([`local_mode`]).
-pub fn runs_here(shared: &Shared) -> bool {
-    routes_here(shared) && local_mode(&shared.config.read())
+pub fn runs_here(config: &ConfigHandle, serve: &ServeState) -> bool {
+    routes_here(config, serve) && local_mode(&config.read())
 }
 
 /// #549: this process runs assistant turns: a task runner, or a hub service
 /// in [`local_mode`].
-pub fn turns_here(shared: &Shared) -> bool {
-    shared.role().runs_tasks() || runs_here(shared)
+pub fn turns_here(config: &ConfigHandle, serve: &ServeState) -> bool {
+    serve.role().runs_tasks() || runs_here(config, serve)
 }
 
 /// #549: the hub service answers this assistant line (chat or one of the
 /// assistant's commands) itself. `/watch` is about the workers' tasks and
 /// still goes to every worker.
-pub fn answers_here(shared: &Shared, text: &str) -> bool {
+pub fn answers_here(config: &ConfigHandle, serve: &ServeState, text: &str) -> bool {
     let text = text.trim();
     let word = if text.starts_with('/') {
         crate::telegram::strip_bot_mention(text)
@@ -71,7 +72,7 @@ pub fn answers_here(shared: &Shared, text: &str) -> bool {
     } else {
         String::new()
     };
-    word != "/watch" && runs_here(shared)
+    word != "/watch" && runs_here(config, serve)
 }
 
 /// A `status_url` on this host (loopback).
@@ -266,7 +267,7 @@ fn pick_turn(
     let placing = !shared.config.read().hub.assistant_hosts.is_empty();
     if let Some(w) = chat
         .filter(|_| placing)
-        .and_then(|c| super::placement::holder(shared, c, skip))
+        .and_then(|c| super::placement::holder(&shared.config, &shared.db, c, skip))
     {
         let p = super::placement::Placed {
             worker: w.clone(),
@@ -324,7 +325,7 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
         text.to_string()
     };
     if line.split_whitespace().next() == Some("/watch") {
-        return watch_everywhere(shared, chat, &line);
+        return watch_everywhere(&shared.config, chat, &line);
     }
     let auto = {
         let cfg = shared.config.read();
@@ -356,7 +357,7 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
         let placement_ms = placing_at.elapsed().as_millis() as u64;
         let req = request(Kind::Chat, chat, &line);
         let sending_at = std::time::Instant::now();
-        let sent = send(shared, &w, &req);
+        let sent = send(&shared.config, &w, &req);
         tracing::info!(
             worker = %w.name,
             placement_ms,
@@ -366,9 +367,17 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
         );
         match sent {
             Ok(outs) => {
-                let mut outs = answer(shared, &w, &req, outs);
+                let mut outs = answer(&shared.config, &shared.db, &w, &req, outs);
                 if let Some(p) = placed {
-                    super::placement::took(shared, &w, &req, &mut outs, p.busy.as_deref(), p.left);
+                    super::placement::took(
+                        &shared.config,
+                        &shared.db,
+                        &w,
+                        &req,
+                        &mut outs,
+                        p.busy.as_deref(),
+                        p.left,
+                    );
                 }
                 say_where(&mut outs, chat, &w.name, note);
                 return outs;
@@ -419,9 +428,8 @@ fn say_where(outs: &mut Vec<Outgoing>, chat: i64, worker: &str, note: Option<Str
 /// `/watch [on|off|status]` on every enabled worker: each watches its own
 /// tasks and posts to this chat through the hub. One message: what each
 /// worker said, or why it was not sent there.
-fn watch_everywhere(shared: &Shared, chat: i64, line: &str) -> Vec<Outgoing> {
-    let workers: Vec<WorkerEntry> = shared
-        .config
+fn watch_everywhere(config: &ConfigHandle, chat: i64, line: &str) -> Vec<Outgoing> {
+    let workers: Vec<WorkerEntry> = config
         .read()
         .workers
         .iter()
@@ -440,7 +448,7 @@ fn watch_everywhere(shared: &Shared, chat: i64, line: &str) -> Vec<Outgoing> {
             .iter()
             .map(|w| {
                 let req = &req;
-                (w.name.clone(), s.spawn(move || send(shared, w, req)))
+                (w.name.clone(), s.spawn(move || send(config, w, req)))
             })
             .collect();
         handles

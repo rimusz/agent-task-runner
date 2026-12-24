@@ -3206,7 +3206,7 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
     // (neither when empty nor if a caller stored the sentinel directly).
     let cfg = shared.config.snapshot();
     let card = alert::build_task_alert(
-        &shared,
+        &shared.db,
         &cfg,
         crate::notify::Event::Finished,
         "finished df-retry",
@@ -3220,7 +3220,7 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
     let mut with_sentinel = task.clone();
     with_sentinel.result_diff = crate::output::GIT_DIFF_UNAVAILABLE.into();
     let card2 = alert::build_task_alert(
-        &shared,
+        &shared.db,
         &cfg,
         crate::notify::Event::Finished,
         "finished df-retry",
@@ -3234,7 +3234,7 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
     // A NeedsAttention card still offers `/diff` for a git task with a worktree,
     // even when capture stored no diff, because `/diff` reads the worktree live.
     let attn_card = alert::build_task_alert(
-        &shared,
+        &shared.db,
         &cfg,
         crate::notify::Event::NeedsAttention,
         "needs_attention df-retry (delivery failed: git diff unavailable)",

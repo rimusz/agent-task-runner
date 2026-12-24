@@ -108,8 +108,9 @@ pub(super) fn plain_drain(shared: &Shared, text: &str) -> Option<String> {
         return None;
     }
     let cmd = plain_drain_text(text)?;
-    (crate::hub_command::hub_here(shared) || crate::hub_command::forward_target(shared).is_some())
-        .then_some(cmd)
+    (crate::hub_command::hub_here(&shared.config, &shared.serve)
+        || crate::hub_command::forward_target(&shared.config, &shared.serve).is_some())
+    .then_some(cmd)
 }
 
 pub(super) fn plain_drain_text(text: &str) -> Option<String> {
@@ -204,7 +205,9 @@ fn dispatch_callback(
     original_text: Option<&str>,
 ) -> Vec<Outgoing> {
     // #447: a button a worker made, sent by the hub's bot: back to that worker.
-    if data.starts_with(crate::hub_chat::CB_PREFIX) && crate::hub_chat::routes_here(shared) {
+    if data.starts_with(crate::hub_chat::CB_PREFIX)
+        && crate::hub_chat::routes_here(&shared.config, &shared.serve)
+    {
         // The hub's owner list holds for the worker's buttons too: a guest's
         // press of one that changes something is not sent.
         let changes = crate::hub_chat::kept_callback(&shared.db, data).is_some_and(|(_, d)| {
@@ -219,7 +222,14 @@ fn dispatch_callback(
                 ..plain_outgoing(chat, &why)
             }];
         }
-        return crate::hub_chat::forward_callback(shared, chat, data, message_id, original_text);
+        return crate::hub_chat::forward_callback(
+            &shared.config,
+            &shared.db,
+            chat,
+            data,
+            message_id,
+            original_text,
+        );
     }
     if ["st:", "ts:", "ti:", "us:", "ho:", "hp:"]
         .iter()
@@ -247,14 +257,14 @@ fn dispatch_message(
     // #447: a bot in the hub service hands task commands, and replies to a
     // worker's task message, to the worker that runs them.
     let mut turn_here = false;
-    if crate::hub_chat::routes_here(shared) {
+    if crate::hub_chat::routes_here(&shared.config, &shared.serve) {
         if let Some(outs) = route_to_worker(shared, chat, text, reply_to_message_id) {
             return outs;
         }
         // #447 part 3: chat with the assistant and its commands go to the
         // worker that runs the assistant, unless the hub runs it (#549).
         if goes_to_assistant(shared, text) {
-            if !crate::hub_chat::assistant::answers_here(shared, text) {
+            if !crate::hub_chat::assistant::answers_here(&shared.config, &shared.serve, text) {
                 return crate::hub_chat::assistant::route(shared, chat, text);
             }
             turn_here = true;
@@ -342,7 +352,12 @@ pub(super) fn route_to_worker(
                     )]);
                 }
                 return Some(crate::hub_chat::forward_reply(
-                    shared, chat, &worker, &key, text,
+                    &shared.config,
+                    &shared.db,
+                    chat,
+                    &worker,
+                    &key,
+                    text,
                 ));
             }
         }
@@ -363,7 +378,7 @@ pub(super) fn route_to_worker(
             let rest = cmd
                 .split_once(char::is_whitespace)
                 .map_or("", |(_, r)| r.trim());
-            if let Some(line) = crate::hub_chat::test_on_hub(shared, rest) {
+            if let Some(line) = crate::hub_chat::test_on_hub(&shared.config, rest) {
                 return Some(vec![handle_command(shared, chat, &format!("/test {line}"))]);
             }
         }

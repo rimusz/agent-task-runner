@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::RunState;
 use crate::util::ResultLogExt;
 
 /// Visible on the task while it waits to resume after an atr restart.
@@ -41,15 +42,19 @@ pub fn recover_restart_orphans(shared: &Shared) -> Result<usize> {
     }
     let mut n = 0;
     for r in shared.db.open_runs()? {
-        if try_resume_restart_orphan(shared, &r)? {
+        if try_resume_restart_orphan(&shared.db, &shared.run, &r)? {
             n += 1;
         }
     }
     Ok(n)
 }
 
-pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow) -> Result<bool> {
-    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&run.task_key) {
+pub(super) fn try_resume_restart_orphan(
+    db: &Db,
+    run_state: &RunState,
+    run: &crate::db::RunRow,
+) -> Result<bool> {
+    if crate::util::lock_or_recover(&run_state.inflight).contains_key(&run.task_key) {
         return Ok(false);
     }
     if !serve_dispatches(&run.task_key) {
@@ -67,7 +72,7 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
     if run.pid_state().occupies() {
         return Ok(false);
     }
-    let Some(task) = shared.db.get_task(&run.task_key)? else {
+    let Some(task) = db.get_task(&run.task_key)? else {
         return Ok(false);
     };
     if task.status == "held" || !task.hold_reason.is_empty() {
@@ -77,7 +82,7 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
     if task.role == crate::lessons::REFLECT_ROLE {
         return Ok(false);
     }
-    if last_finished_was_restarted(&shared.db, &run.task_key, run.id)? {
+    if last_finished_was_restarted(db, &run.task_key, run.id)? {
         tracing::warn!(
             task = %run.task_key,
             run = run.id,
@@ -85,14 +90,12 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
         );
         // Drop the previous "resuming" note so reconcile's fail reason is visible.
         if task.result_text == RESTART_RESULT {
-            shared
-                .db
-                .set_task_result(&run.task_key, "", "", None)
+            db.set_task_result(&run.task_key, "", "", None)
                 .or_log("db.set_task_result");
         }
         // A continue queued by the first resume must not requeue the task
         // after this fail (window between start_run and mark_consumed).
-        drop_restart_continue(shared, &run.task_key)?;
+        drop_restart_continue(db, &run.task_key)?;
         return Ok(false);
     }
     if !worktree_present(&task) {
@@ -103,10 +106,8 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
         );
         return Ok(false);
     }
-    shared
-        .db
-        .finish_run(run.id, "restarted", Some(DIED_EXIT_CODE))?;
-    requeue_restarted(shared, &task, &run.provider)?;
+    db.finish_run(run.id, "restarted", Some(DIED_EXIT_CODE))?;
+    requeue_restarted(db, &task, &run.provider)?;
     tracing::info!(
         task = %run.task_key,
         run = run.id,
@@ -119,28 +120,20 @@ pub(super) fn try_resume_restart_orphan(shared: &Shared, run: &crate::db::RunRow
 /// Queue `task` again after a stop or a death of `atr serve` cut its turn:
 /// a continue message when nothing else is pending, the note the operator
 /// sees, status `queued`, and its pool slot kept.
-pub(super) fn requeue_restarted(
-    shared: &Shared,
-    task: &crate::db::Task,
-    provider: &str,
-) -> Result<()> {
-    if shared.db.pending_messages(&task.key)?.is_empty() {
-        shared
-            .db
-            .enqueue_message(&task.key, prompt::RESTART_CONTINUE, "restart")?;
+pub(super) fn requeue_restarted(db: &Db, task: &crate::db::Task, provider: &str) -> Result<()> {
+    if db.pending_messages(&task.key)?.is_empty() {
+        db.enqueue_message(&task.key, prompt::RESTART_CONTINUE, "restart")?;
     }
-    shared
-        .db
-        .set_task_result(&task.key, RESTART_RESULT, "", None)
+    db.set_task_result(&task.key, RESTART_RESULT, "", None)
         .or_log("db.set_task_result");
-    shared.db.set_status(&task.key, "queued")?;
-    reserve_restart_pool_slot(shared, task, provider);
+    db.set_status(&task.key, "queued")?;
+    reserve_restart_pool_slot(db, task, provider);
     Ok(())
 }
 
 /// Keep the pool directory this task was using so a task dispatched after
 /// restart cannot check it out before the resume runs.
-pub(super) fn reserve_restart_pool_slot(shared: &Shared, task: &crate::db::Task, provider: &str) {
+pub(super) fn reserve_restart_pool_slot(db: &Db, task: &crate::db::Task, provider: &str) {
     let Some(wt) = task.worktree.as_deref().filter(|w| !w.is_empty()) else {
         return;
     };
@@ -151,7 +144,7 @@ pub(super) fn reserve_restart_pool_slot(shared: &Shared, task: &crate::db::Task,
     let Some(slot) = worktree::slot_from_pool_path(path, provider) else {
         return;
     };
-    match shared.db.hold_pool_slot(&task.key, slot, path, &[]) {
+    match db.hold_pool_slot(&task.key, slot, path, &[]) {
         Ok(true) => tracing::info!(task = %task.key, slot, "kept pool slot across restart"),
         Ok(false) => tracing::warn!(
             task = %task.key,
@@ -182,10 +175,10 @@ pub(super) fn worktree_present(task: &crate::db::Task) -> bool {
     }
 }
 
-pub(super) fn drop_restart_continue(shared: &Shared, key: &str) -> Result<()> {
-    for m in shared.db.pending_messages(key)? {
+pub(super) fn drop_restart_continue(db: &Db, key: &str) -> Result<()> {
+    for m in db.pending_messages(key)? {
         if m.source == "restart" {
-            shared.db.mark_consumed(&[m.id], 0)?;
+            db.mark_consumed(&[m.id], 0)?;
         }
     }
     Ok(())
@@ -197,11 +190,11 @@ pub(super) fn drop_restart_continue(shared: &Shared, key: &str) -> Result<()> {
 /// only when its recorded PID still matches its OS start token (#556); a
 /// mismatched token means the PID was reused (leave the unrelated process
 /// alone), and a missing token (migrated legacy row) is never tree-killed.
-pub fn reap_orphans_at_start(shared: &Shared) -> Result<usize> {
+pub fn reap_orphans_at_start(db: &Db, run_state: &RunState) -> Result<usize> {
     let mut n = 0;
     let mut killed: Vec<(i64, String)> = Vec::new();
-    for r in shared.db.open_runs()? {
-        if crate::util::lock_or_recover(&shared.run.inflight).contains_key(&r.task_key) {
+    for r in db.open_runs()? {
+        if crate::util::lock_or_recover(&run_state.inflight).contains_key(&r.task_key) {
             continue;
         }
         if r.owner_alive() {
@@ -363,10 +356,10 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
         // failed). Never kill it, and never let go of the run: the open run
         // is what keeps its worktree and slot from going to another task.
         // Park the task until the PID is gone (#556).
-        park_unverified_run(shared, key, &r)?;
+        park_unverified_run(&shared.db, key, &r)?;
         return Ok(false);
     }
-    unpark_unverified_run(shared, key)?;
+    unpark_unverified_run(&shared.db, key)?;
     let cfg = shared.config.snapshot();
     // A reflect run left by a dead process is failed below, never re-queued.
     if cfg.selfheal.enabled && cfg.selfheal.reap && serve_dispatches(key) && !reflect {
@@ -406,8 +399,8 @@ pub const UNVERIFIED_RUN_PARKED: &str =
 /// Park the task of an open run whose PID exists but cannot be verified in
 /// `needs_attention`. The run stays open, so the worktree, slot and runner
 /// lock stay held and no pending message is dispatched.
-fn park_unverified_run(shared: &Shared, key: &str, r: &crate::db::RunRow) -> Result<()> {
-    let Some(t) = shared.db.get_task(key)? else {
+fn park_unverified_run(db: &Db, key: &str, r: &crate::db::RunRow) -> Result<()> {
+    let Some(t) = db.get_task(key)? else {
         return Ok(());
     };
     if t.status == "needs_attention" || t.status == "held" {
@@ -419,21 +412,19 @@ fn park_unverified_run(shared: &Shared, key: &str, r: &crate::db::RunRow) -> Res
         pid = ?r.pid,
         "open run PID alive without a verifiable start token; parking task until it exits"
     );
-    shared
-        .db
-        .set_task_result(key, UNVERIFIED_RUN_PARKED, "", None)?;
-    shared.db.set_status(key, "needs_attention")?;
+    db.set_task_result(key, UNVERIFIED_RUN_PARKED, "", None)?;
+    db.set_status(key, "needs_attention")?;
     Ok(())
 }
 
 /// The parked run's PID is gone: put the task back to `running` so the dead
 /// run is reclaimed (failed or self-heal re-queued) like any other.
-fn unpark_unverified_run(shared: &Shared, key: &str) -> Result<()> {
-    if let Some(t) = shared.db.get_task(key)? {
+fn unpark_unverified_run(db: &Db, key: &str) -> Result<()> {
+    if let Some(t) = db.get_task(key)? {
         if t.status == "needs_attention" && t.result_text == UNVERIFIED_RUN_PARKED {
             tracing::info!(task = %key, "unverified run process gone; reclaiming");
-            shared.db.set_task_result(key, "", "", None)?;
-            shared.db.set_status(key, "running")?;
+            db.set_task_result(key, "", "", None)?;
+            db.set_status(key, "running")?;
         }
     }
     Ok(())
@@ -441,32 +432,31 @@ fn unpark_unverified_run(shared: &Shared, key: &str) -> Result<()> {
 
 /// After a zombie is closed, pending messages must become `queued` or
 /// `runnable_keys` (status IN queued/waiting) will never see them.
-pub fn requeue_if_pending(shared: &Shared, key: &str) -> Result<bool> {
-    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(key) {
+pub fn requeue_if_pending(db: &Db, run_state: &RunState, key: &str) -> Result<bool> {
+    if crate::util::lock_or_recover(&run_state.inflight).contains_key(key) {
         return Ok(false);
     }
-    if shared.db.open_run_for_task(key)?.is_some() {
+    if db.open_run_for_task(key)?.is_some() {
         return Ok(false);
     }
-    if shared.db.pending_messages(key)?.is_empty() {
+    if db.pending_messages(key)?.is_empty() {
         return Ok(false);
     }
     // Human-needed `held` / `needs_attention` must survive serve restart
     // and self-heal. `queue_unless_running` would otherwise flip them queued.
-    if shared
-        .db
+    if db
         .get_task(key)?
         .is_some_and(|t| t.status == "held" || t.status == "needs_attention")
     {
         return Ok(false);
     }
-    shared.db.queue_unless_running(key)
+    db.queue_unless_running(key)
 }
 
 /// Backfill the start token of this process's own in-flight runs whose read
 /// failed at record time, so they are not left `Unknown` (#556).
-pub(crate) fn backfill_inflight_pid_tokens(shared: &Shared) -> usize {
-    let own: Vec<(i64, u32)> = crate::util::lock_or_recover(&shared.run.inflight)
+pub(crate) fn backfill_inflight_pid_tokens(db: &Db, run_state: &RunState) -> usize {
+    let own: Vec<(i64, u32)> = crate::util::lock_or_recover(&run_state.inflight)
         .values()
         .filter(|i| i.run_id > 0)
         .filter_map(|i| {
@@ -476,7 +466,7 @@ pub(crate) fn backfill_inflight_pid_tokens(shared: &Shared) -> usize {
         .collect();
     let mut n = 0;
     for (run_id, pid) in own {
-        match shared.db.backfill_run_pid_token(run_id, pid) {
+        match db.backfill_run_pid_token(run_id, pid) {
             Ok(true) => {
                 tracing::info!(run = run_id, pid, "backfilled run pid start token");
                 n += 1;
@@ -489,7 +479,7 @@ pub(crate) fn backfill_inflight_pid_tokens(shared: &Shared) -> usize {
 }
 
 pub fn reconcile(shared: &Shared) -> Result<usize> {
-    backfill_inflight_pid_tokens(shared);
+    backfill_inflight_pid_tokens(&shared.db, &shared.run);
     let runs = shared.db.open_runs()?;
     let mut n = 0;
     let mut touched: Vec<String> = Vec::new();
@@ -566,7 +556,7 @@ pub fn reconcile(shared: &Shared) -> Result<usize> {
         touched.push(t.key);
     }
     for key in touched {
-        requeue_if_pending(shared, &key).or_log("scheduler.requeue_if_pending");
+        requeue_if_pending(&shared.db, &shared.run, &key).or_log("scheduler.requeue_if_pending");
     }
     Ok(n)
 }

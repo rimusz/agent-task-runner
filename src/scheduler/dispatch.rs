@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::{ConfigHandle, RunState};
 use crate::util::ResultLogExt;
 use jiff::Timestamp;
 use std::collections::HashSet;
@@ -115,7 +116,7 @@ pub async fn dispatch_key(shared: &Arc<Shared>, key: &str) -> Result<()> {
     // would block forever (`open_run_for_task` → skip) while messages sit
     // unconsumed. Reclaim first so this tick can start a real turn.
     reclaim_dead_open_run(shared, key).or_log("scheduler.reclaim_dead_open_run");
-    requeue_if_pending(shared, key).or_log("scheduler.requeue_if_pending");
+    requeue_if_pending(&shared.db, &shared.run, key).or_log("scheduler.requeue_if_pending");
     dispatch_matching(shared, Some(key), &mut DispatchPauses::default()).await
 }
 
@@ -131,9 +132,9 @@ pub(super) const SLOT_RECHECK: Duration = Duration::from_secs(3);
 
 /// Remember that `key` is waiting for a worktree slot. Logs once per reason,
 /// not once per tick.
-fn note_slot_wait(shared: &Shared, key: &str, block: &crate::poolslots::SlotBlock) {
+fn note_slot_wait(run_state: &RunState, key: &str, block: &crate::poolslots::SlotBlock) {
     let reason = block.reason();
-    let mut map = crate::util::lock_or_recover(&shared.run.slot_wait);
+    let mut map = crate::util::lock_or_recover(&run_state.slot_wait);
     if map.get(key).is_none_or(|w| w.reason != reason) {
         tracing::info!(
             task = %key,
@@ -152,8 +153,8 @@ fn note_slot_wait(shared: &Shared, key: &str, block: &crate::poolslots::SlotBloc
 
 /// Remember that `key` waits behind a full `[host]` slot cap. One INFO line
 /// when the wait starts (or moves to another cap), not one per tick (#249).
-fn note_host_slot_wait(shared: &Shared, key: &str, wait: &crate::slots::SlotWait) {
-    let mut map = crate::util::lock_or_recover(&shared.run.host_slot_wait);
+fn note_host_slot_wait(run_state: &RunState, key: &str, wait: &crate::slots::SlotWait) {
+    let mut map = crate::util::lock_or_recover(&run_state.host_slot_wait);
     if map.get(key).copied() == Some(wait.cap) {
         return;
     }
@@ -186,14 +187,14 @@ macro_rules! key_try {
 }
 
 /// Slot and host waits, and backoffs, of tasks no longer runnable are dropped.
-fn forget_unrunnable(shared: &Shared, pauses: &mut DispatchPauses, keys: &[String]) {
+fn forget_unrunnable(run_state: &RunState, pauses: &mut DispatchPauses, keys: &[String]) {
     pauses.retain_keys(keys);
-    let mut waits = crate::util::lock_or_recover(&shared.run.slot_wait);
+    let mut waits = crate::util::lock_or_recover(&run_state.slot_wait);
     if !waits.is_empty() {
         waits.retain(|k, _| keys.iter().any(|r| r == k));
     }
     drop(waits);
-    let mut host_waits = crate::util::lock_or_recover(&shared.run.host_slot_wait);
+    let mut host_waits = crate::util::lock_or_recover(&run_state.host_slot_wait);
     if !host_waits.is_empty() {
         host_waits.retain(|k, _| keys.iter().any(|r| r == k));
     }
@@ -248,7 +249,7 @@ pub(super) async fn dispatch_matching(
     // #549: the hub service runs no tasks; with `[hub] assistant_worker =
     // "local"` it runs its own assistant's turns, and only those.
     let hub_only = !shared.role().runs_tasks();
-    if hub_only && !crate::hub_chat::assistant::runs_here(shared) {
+    if hub_only && !crate::hub_chat::assistant::runs_here(&shared.config, &shared.serve) {
         return Ok(());
     }
     // One task's error is logged and that task waits out its own backoff.
@@ -256,9 +257,9 @@ pub(super) async fn dispatch_matching(
     // returns the error to its caller.
     let isolate = only.is_none();
     pauses.prune(std::time::Instant::now());
-    let keys = order_runnable(shared, pauses, only)?;
+    let keys = order_runnable(&shared.config, &shared.db, pauses, only)?;
     if only.is_none() {
-        forget_unrunnable(shared, pauses, &keys);
+        forget_unrunnable(&shared.run, pauses, &keys);
     }
     let mut external_heavy: Option<u32> = None;
     for key in keys {
@@ -378,7 +379,7 @@ pub(super) async fn dispatch_matching(
         let adaptive = crate::host::adaptive_total(&cfg.host, &snap);
         let caps = crate::slots::effective_host(&cfg.host, adaptive.as_ref());
         if let Some(wait) = crate::slots::slot_wait(&caps, slot, &slot_holders) {
-            note_host_slot_wait(shared, &key, &wait);
+            note_host_slot_wait(&shared.run, &key, &wait);
             continue;
         }
         crate::util::lock_or_recover(&shared.run.host_slot_wait).remove(&key);
@@ -452,7 +453,7 @@ pub(super) async fn dispatch_matching(
             }
         }
         if let Some(block) = slot_pick.blocked.as_ref() {
-            note_slot_wait(shared, &key, block);
+            note_slot_wait(&shared.run, &key, block);
             continue;
         }
         crate::util::lock_or_recover(&shared.run.slot_wait).remove(&key);
@@ -535,7 +536,7 @@ pub(super) async fn dispatch_matching(
                         // is queued again by `stop_runs`, not failed (#292).
                         tracing::info!(task = %key, "run ended by the stop of atr serve: {e:#}");
                     } else {
-                        fail_claimed(&shared, &key, &e);
+                        fail_claimed(&shared.config, &shared.db, &key, &e);
                     }
                 }
             }
@@ -892,7 +893,8 @@ pub(super) fn task_over_cap(db: &Db, cfg: &Config, key: &str) -> Result<bool> {
 }
 
 pub(super) fn order_runnable(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     pauses: &mut DispatchPauses,
     only: Option<&str>,
 ) -> Result<Vec<String>> {
@@ -900,9 +902,9 @@ pub(super) fn order_runnable(
     // backoff. One key asked for: only that key is read, so another key's bad
     // row cannot fail it, and its own error goes back to the caller.
     let isolate = only.is_none();
-    let cfg = shared.config.snapshot();
-    let keys = shared.db.runnable_keys()?;
-    let last_provider = shared.db.latest_finished_provider().ok().flatten();
+    let cfg = config.snapshot();
+    let keys = db.runnable_keys()?;
+    let last_provider = db.latest_finished_provider().ok().flatten();
     let clock = Clock::system();
     let mut scored: Vec<(i32, u8, String, String)> = Vec::new();
     let now = std::time::Instant::now();
@@ -916,7 +918,7 @@ pub(super) fn order_runnable(
             scored.push((i32::MAX, u8::MAX, String::new(), key));
             continue;
         }
-        let task = match shared.db.get_task(&key) {
+        let task = match db.get_task(&key) {
             Ok(Some(task)) => task,
             Ok(None) => continue,
             Err(e) if isolate => {
@@ -930,7 +932,7 @@ pub(super) fn order_runnable(
         let pref = task.provider.clone().filter(|s| !s.is_empty());
         let in_window = pref.as_ref().is_some_and(|p| {
             cfg.provider(p)
-                .is_some_and(|prov| last_run_in_window(&shared.db, &key, prov, &clock))
+                .is_some_and(|prov| last_run_in_window(db, &key, prov, &clock))
         });
         let batch = pref.as_ref() == last_provider.as_ref() && pref.is_some();
         let score = if in_window {

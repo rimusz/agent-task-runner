@@ -29,6 +29,7 @@
 
 use super::reconcile::{requeue_restarted, STOP_EXIT_CODE};
 use super::*;
+use crate::app::ConfigHandle;
 
 /// How long a stop waits for the run tasks to end after their CLIs were
 /// killed. They end at their next await, within milliseconds; this bounds a
@@ -67,7 +68,7 @@ pub async fn stop_runs(shared: &Shared) -> usize {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    crate::util::blocking_here(|| stop_runs_finish(shared, &runs))
+    crate::util::blocking_here(|| stop_runs_finish(&shared.config, &shared.db, &runs))
 }
 
 /// Steps 1 to 4 without the wait: set the flag, mark and queue the tasks
@@ -89,7 +90,7 @@ pub fn stop_runs_begin(shared: &Shared) -> Vec<StoppedRun> {
     let mut runs = Vec::new();
     for (key, info) in &inflight {
         let queued = resume
-            && mark_stopped_run(shared, key, info).unwrap_or_else(|e| {
+            && mark_stopped_run(&shared.db, key, info).unwrap_or_else(|e| {
                 tracing::error!(task = %key, "stop: could not queue the task again: {e:#}");
                 false
             });
@@ -120,14 +121,14 @@ pub fn stop_runs_begin(shared: &Shared) -> Vec<StoppedRun> {
 /// Step 5: queue again each stopped task that is still `running`. Those are
 /// the ones that had no open run when the stop began. Returns the number of
 /// tasks this stop queued again, with the ones of step 2.
-pub fn stop_runs_finish(shared: &Shared, runs: &[StoppedRun]) -> usize {
-    let resume = shared.config.read().restart.resume;
+pub fn stop_runs_finish(config: &ConfigHandle, db: &Db, runs: &[StoppedRun]) -> usize {
+    let resume = config.read().restart.resume;
     let mut queued = runs.iter().filter(|r| r.queued).count();
     if !resume {
         return queued;
     }
     for run in runs.iter().filter(|r| !r.queued) {
-        match requeue_stopped_task(shared, run) {
+        match requeue_stopped_task(db, run) {
             Ok(true) => queued += 1,
             Ok(false) => {}
             Err(e) => {
@@ -141,11 +142,11 @@ pub fn stop_runs_finish(shared: &Shared, runs: &[StoppedRun]) -> usize {
 /// The task this stop may queue again: one that `atr serve` dispatches and
 /// that is `running`. A task that was cancelled, held or finished in the
 /// same moment keeps the state it has.
-fn stoppable(shared: &Shared, key: &str) -> Result<Option<crate::db::Task>> {
+fn stoppable(db: &Db, key: &str) -> Result<Option<crate::db::Task>> {
     if !serve_dispatches(key) {
         return Ok(None);
     }
-    let Some(task) = shared.db.get_task(key)? else {
+    let Some(task) = db.get_task(key)? else {
         return Ok(None);
     };
     if task.status != "running" || !task.hold_reason.is_empty() {
@@ -156,22 +157,19 @@ fn stoppable(shared: &Shared, key: &str) -> Result<Option<crate::db::Task>> {
 
 /// Before the CLI is killed: end the task's open run as `restarted` and
 /// queue the task again. False when there is no open run to mark.
-fn mark_stopped_run(shared: &Shared, key: &str, info: &InFlight) -> Result<bool> {
+fn mark_stopped_run(db: &Db, key: &str, info: &InFlight) -> Result<bool> {
     if info.run_id <= 0 {
         return Ok(false);
     }
-    let Some(task) = stoppable(shared, key)? else {
+    let Some(task) = stoppable(db, key)? else {
         return Ok(false);
     };
     // Only a run that has no outcome yet: one that ended by itself in this
     // moment keeps its outcome, and its task goes on to step 5.
-    if !shared
-        .db
-        .finish_run_if_open(info.run_id, "restarted", Some(STOP_EXIT_CODE))?
-    {
+    if !db.finish_run_if_open(info.run_id, "restarted", Some(STOP_EXIT_CODE))? {
         return Ok(false);
     }
-    requeue_restarted(shared, &task, &info.provider)?;
+    requeue_restarted(db, &task, &info.provider)?;
     tracing::info!(
         task = %key,
         run = info.run_id,
@@ -185,17 +183,15 @@ fn mark_stopped_run(shared: &Shared, key: &str, info: &InFlight) -> Result<bool>
 /// After the run tasks ended: a stopped task that is still `running` had no
 /// open run at the stop. Queue it again; a run it opened meanwhile is ended
 /// as `restarted` too.
-fn requeue_stopped_task(shared: &Shared, run: &StoppedRun) -> Result<bool> {
-    let Some(task) = stoppable(shared, &run.key)? else {
+fn requeue_stopped_task(db: &Db, run: &StoppedRun) -> Result<bool> {
+    let Some(task) = stoppable(db, &run.key)? else {
         return Ok(false);
     };
-    let open = shared.db.open_run_for_task(&run.key)?;
+    let open = db.open_run_for_task(&run.key)?;
     if let Some(id) = open {
-        shared
-            .db
-            .finish_run_if_open(id, "restarted", Some(STOP_EXIT_CODE))?;
+        db.finish_run_if_open(id, "restarted", Some(STOP_EXIT_CODE))?;
     }
-    requeue_restarted(shared, &task, &run.provider)?;
+    requeue_restarted(db, &task, &run.provider)?;
     tracing::info!(
         task = %run.key,
         run = ?open,

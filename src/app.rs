@@ -1395,7 +1395,7 @@ impl Shared {
             "host": host,
             "hub_placement": cfg.hub.enabled.then(crate::hub::placement::status_json),
             "hub_routing": cfg.hub.enabled.then(crate::hub::router::status_json),
-            "hub_versions": cfg.hub.enabled.then(|| crate::hub::dash::host_versions(self, &cfg)),
+            "hub_versions": cfg.hub.enabled.then(|| crate::hub::dash::host_versions(&self.db, &self.fleet, &cfg)),
             "shared_config": crate::shared_config::status_json(
                 &cfg,
                 &self.db,
@@ -1521,7 +1521,7 @@ async fn gated<F: std::future::Future<Output = ()>>(on: bool, f: F) {
 }
 
 pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
-    let k = scheduler::reap_orphans_at_start(&shared)?;
+    let k = scheduler::reap_orphans_at_start(&shared.db, &shared.run)?;
     if k > 0 {
         tracing::warn!(k, "killed orphaned CLI runs from a previous serve");
     }
@@ -1685,7 +1685,7 @@ impl Drop for ServeShutdown {
         // error, a loop that returned), this is the stop: the same steps
         // without the wait for the run tasks, which needs the runtime.
         let tasks = scheduler::stop_runs_begin(&self.0);
-        scheduler::stop_runs_finish(&self.0, &tasks);
+        scheduler::stop_runs_finish(&self.0.config, &self.0.db, &tasks);
     }
 }
 
@@ -4877,7 +4877,10 @@ owner = "app-bot"
                 shadow: false,
             },
         );
-        assert_eq!(crate::scheduler::backfill_inflight_pid_tokens(&shared), 1);
+        assert_eq!(
+            crate::scheduler::backfill_inflight_pid_tokens(&shared.db, &shared.run),
+            1
+        );
         let row = shared.db.run_by_id(run).unwrap().unwrap();
         assert_eq!(row.pid_state(), crate::db::RunPidState::Live);
         let _ = child.kill();

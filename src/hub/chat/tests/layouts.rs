@@ -49,7 +49,7 @@ pub(super) fn remote(m: &Mesh, name: &str, repo: &str, extra: &str) -> Remote {
 
 pub(super) fn queue(m: &Mesh, line: &str) -> Vec<Outgoing> {
     let outs = say(&m.hub, &tg_msg(line));
-    let yes = button(&m.hub, &outs[0], "y:");
+    let yes = button(&m.hub.db, &outs[0], "y:");
     say(&m.hub, &tg_tap(&yes))
 }
 
@@ -147,7 +147,7 @@ fn a_hub_with_a_remote_worker_hands_each_command_to_its_worker() {
     // The assistant runs where `assistant_worker` says, nowhere else.
     m.hub.config.write().hub.assistant_worker = "m2".into();
     let outs = say(&m.hub, &tg_msg("hello"));
-    let cancel = button(&m.hub, &outs[0], "");
+    let cancel = button(&m.hub.db, &outs[0], "");
     assert_eq!(kept_callback(&m.hub.db, &cancel).unwrap().0, "m2");
     assert!(m2.shared.db.get_task("tg42").unwrap().is_some());
     assert!(m.worker.db.get_task("tg42").unwrap().is_none());
@@ -182,7 +182,7 @@ fn a_hub_with_a_remote_worker_hands_each_command_to_its_worker() {
         ..crate::db::Task::default()
     };
     assert!(crate::hub_report::leave_alert_to_hub(
-        &m2.shared,
+        &m2.shared.db,
         &cfg2,
         crate::notify::Event::Failed,
         &card,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::RunState;
 use crate::util::ResultLogExt;
 
 pub(super) async fn handle_failover(
@@ -184,7 +185,8 @@ pub(super) fn waiting_on_cooldown(
 }
 
 pub(super) fn failover_has_next(
-    shared: &Shared,
+    db: &Db,
+    run_state: &RunState,
     cfg: &Config,
     task: &crate::db::Task,
     current: &Provider,
@@ -205,10 +207,10 @@ pub(super) fn failover_has_next(
     }
     let mut probe = task.clone();
     probe.tried = Some(tried.join(","));
-    let mut inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
+    let mut inflight = crate::util::lock_or_recover(&run_state.inflight).clone();
     // This run is still in-flight; a real failover happens after it drops.
     inflight.remove(&task.key);
-    Ok(pick_provider(cfg, &shared.db, &inflight, &probe, &Clock::system())?.is_some())
+    Ok(pick_provider(cfg, db, &inflight, &probe, &Clock::system())?.is_some())
 }
 
 pub(super) fn try_transient_retry(
@@ -235,7 +237,7 @@ pub(super) fn try_transient_retry(
     }
     // Another free provider still wins (existing failover). Retry is for
     // when this task would otherwise sit failed or wait on the same CLI.
-    if failover_has_next(shared, cfg, task, provider)? {
+    if failover_has_next(&shared.db, &shared.run, cfg, task, provider)? {
         return Ok(false);
     }
     let attempt = shared

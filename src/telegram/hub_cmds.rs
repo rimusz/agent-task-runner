@@ -53,7 +53,7 @@ fn text(chat: i64, t: String) -> Outgoing {
 /// it shows this process's own record under a one-line note.
 pub(super) fn cycles(shared: &Shared, chat: i64) -> Outgoing {
     use crate::hub_command::{cycles_text, send, Command, Request};
-    if let Some(url) = crate::hub_command::forward_target(shared) {
+    if let Some(url) = crate::hub_command::forward_target(&shared.config, &shared.serve) {
         let cfg = shared.config.snapshot();
         return text(
             chat,
@@ -61,12 +61,12 @@ pub(super) fn cycles(shared: &Shared, chat: i64) -> Outgoing {
                 Ok(t) => t,
                 Err(why) => format!(
                     "hub view not available ({why}); this process's own record:\n{}",
-                    cycles_text(shared)
+                    cycles_text(&shared.config, &shared.db)
                 ),
             },
         );
     }
-    text(chat, cycles_text(shared))
+    text(chat, cycles_text(&shared.config, &shared.db))
 }
 
 /// The `/hosts` card (Telegram HTML body). A bot whose hub runs in another
@@ -74,7 +74,7 @@ pub(super) fn cycles(shared: &Shared, chat: i64) -> Outgoing {
 /// an older hub), this process's own card with a one-line note.
 pub(super) fn hosts_html(shared: &Shared) -> String {
     use crate::hub_command::{send, Command, Request};
-    let Some(url) = crate::hub_command::forward_target(shared) else {
+    let Some(url) = crate::hub_command::forward_target(&shared.config, &shared.serve) else {
         return crate::tgagent::hosts_html(shared);
     };
     let cfg = shared.config.snapshot();
@@ -189,7 +189,7 @@ pub(super) fn handle_hub<'a>(
             let Some((repo, issue)) = repo_issue(parts) else {
                 return usage(chat, HUB_USAGE);
             };
-            let on_hub = crate::hub_command::forward_target(shared)
+            let on_hub = crate::hub_command::forward_target(&shared.config, &shared.serve)
                 .map(|u| format!(" (sent to the hub at {u})"))
                 .unwrap_or_default();
             let (action, prompt) = if sub == "reassign" {
@@ -255,10 +255,10 @@ pub(super) fn drain_now_result(
     drain: bool,
     cancel: bool,
 ) -> std::result::Result<String, String> {
-    if crate::hub_command::hub_here(shared) {
+    if crate::hub_command::hub_here(&shared.config, &shared.serve) {
         return crate::hub_command::apply_drain_result(shared, name, drain, cancel);
     }
-    let Some(url) = crate::hub_command::forward_target(shared) else {
+    let Some(url) = crate::hub_command::forward_target(&shared.config, &shared.serve) else {
         let msg = if shared.role().runs_hub() {
             "drain and undrain run on the hub; this process does not run one ([hub] enabled is off) and reports to none ([hub_report] hub_url)"
         } else {
@@ -353,13 +353,17 @@ pub(super) fn apply(shared: &Shared, action: HubAction) -> std::result::Result<S
         } => drain_now_result(shared, &name, drain, cancel),
         HubAction::Reassign { repo, issue } => {
             hub_change(shared, crate::hub_command::Command::Reassign, &repo, issue)
-                .unwrap_or_else(|| crate::hub_command::reassign_result(shared, &repo, issue))
+                .unwrap_or_else(|| crate::hub_command::reassign_result(&shared.db, &repo, issue))
         }
-        HubAction::Reset { repo, issue } => {
-            hub_change(shared, crate::hub_command::Command::Reset, &repo, issue).unwrap_or_else(
-                || crate::hub_command::reset_result(shared, &repo, issue, "telegram /hub reset"),
-            )
-        }
+        HubAction::Reset { repo, issue } => hub_change(
+            shared,
+            crate::hub_command::Command::Reset,
+            &repo,
+            issue,
+        )
+        .unwrap_or_else(|| {
+            crate::hub_command::reset_result(&shared.db, &repo, issue, "telegram /hub reset")
+        }),
     }
 }
 
@@ -402,7 +406,7 @@ fn hub_change(
     repo: &str,
     issue: i64,
 ) -> Option<std::result::Result<String, String>> {
-    let url = crate::hub_command::forward_target(shared)?;
+    let url = crate::hub_command::forward_target(&shared.config, &shared.serve)?;
     let cfg = shared.config.snapshot();
     let req = crate::hub_command::Request {
         repo: repo.to_string(),

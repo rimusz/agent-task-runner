@@ -211,7 +211,14 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
                     let ch = task.output_spec.trim();
                     if !ch.is_empty() {
                         let body = format!("{}: PR opened\n{url}", task.key);
-                        crate::telegram::deliver_slack_task_reply(shared, &cfg, &task, ch, &body);
+                        crate::telegram::deliver_slack_task_reply(
+                            &shared.db,
+                            &shared.fleet,
+                            &cfg,
+                            &task,
+                            ch,
+                            &body,
+                        );
                     }
                 }
                 Ok(_) => {}
@@ -1362,7 +1369,14 @@ fn deliver_reply(shared: &Shared, task: &Task, source: SourceKind, payload: &Val
                     } else {
                         format!("{}: {text}", task.key)
                     };
-                    crate::telegram::deliver_slack_task_reply(shared, &cfg, task, ch, &body);
+                    crate::telegram::deliver_slack_task_reply(
+                        &shared.db,
+                        &shared.fleet,
+                        &cfg,
+                        task,
+                        ch,
+                        &body,
+                    );
                 }
             }
             Ok(())

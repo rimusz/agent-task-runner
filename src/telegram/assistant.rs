@@ -518,7 +518,7 @@ pub(super) fn handle_assistant(
                     .set_provider_session(&key, Some(&pin), existing_sid.as_deref())
                     .or_log("db.set_provider_session");
             }
-            let name = configured_agent_name(shared);
+            let name = configured_agent_name(&shared.config);
             Outgoing {
                 chat_id: chat,
                 text: match outcome {
@@ -801,7 +801,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     outs.extend(extra_cards);
     // #549: an assistant in the hub service: a task command or listing it
     // proposes goes to the workers, as when it is typed to the hub's bot.
-    let hub = crate::hub_chat::routes_here(shared);
+    let hub = crate::hub_chat::routes_here(&shared.config, &shared.serve);
     for cmd in cmds {
         if let Some(routed) = hub
             .then(|| super::commands::route_to_worker(shared, chat, &cmd, None))
@@ -994,7 +994,8 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     });
     // The footer times the "thinking" message, which stays up until the
     // answer is out (#543): the chat is never left with neither.
-    let up = chat_from_assistant_key(key).and_then(|chat| super::client::interim_get(shared, chat));
+    let up =
+        chat_from_assistant_key(key).and_then(|chat| super::client::interim_get(&shared.db, chat));
     let footer = up.as_ref().map(|(_, t, _)| {
         let secs = (Timestamp::now().as_second() - t).max(0) as u64;
         assistant_footer_html(provider.as_deref().unwrap_or("assistant"), secs)
@@ -1010,7 +1011,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
         }
     }
     if let Some(chat) = chat_from_assistant_key(key) {
-        let now = super::client::interim_get(shared, chat).map(|(id, _, _)| id);
+        let now = super::client::interim_get(&shared.db, chat).map(|(id, _, _)| id);
         match up.map(|(id, _, _)| id) {
             // A message that came while the answer went out put up its own
             // "thinking" message: only the one this answer ends goes.
@@ -1047,7 +1048,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
                 &cfg,
                 Outgoing {
                     chat_id: chat,
-                    text: interim_working_text(Some(&configured_agent_name(shared))),
+                    text: interim_working_text(Some(&configured_agent_name(&shared.config))),
                     markup: None,
                     edit_message_id: None,
                     callback_toast: None,

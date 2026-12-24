@@ -29,14 +29,26 @@ fn on_worker(outs: &[Outgoing]) -> bool {
 #[test]
 fn the_setting_and_its_other_name() {
     let m = local_mesh();
-    assert!(crate::hub_chat::assistant::runs_here(&m.hub));
+    assert!(crate::hub_chat::assistant::runs_here(
+        &m.hub.config,
+        &m.hub.serve
+    ));
     m.hub.config.write().hub.assistant_worker = " Hub ".into();
-    assert!(crate::hub_chat::assistant::runs_here(&m.hub));
+    assert!(crate::hub_chat::assistant::runs_here(
+        &m.hub.config,
+        &m.hub.serve
+    ));
     // Not on a worker, and not on the hub without the setting.
-    assert!(!crate::hub_chat::assistant::runs_here(&m.worker));
+    assert!(!crate::hub_chat::assistant::runs_here(
+        &m.worker.config,
+        &m.worker.serve
+    ));
     for other in ["", "m1", "hub-host"] {
         m.hub.config.write().hub.assistant_worker = other.into();
-        assert!(!crate::hub_chat::assistant::runs_here(&m.hub), "{other:?}");
+        assert!(
+            !crate::hub_chat::assistant::runs_here(&m.hub.config, &m.hub.serve),
+            "{other:?}"
+        );
     }
     // A [[worker]] with that name keeps the older meaning.
     let mut cfg = m.hub.config.snapshot();
@@ -46,10 +58,19 @@ fn the_setting_and_its_other_name() {
     assert!(!crate::hub_chat::assistant::local_mode(&cfg));
     // `/watch` still goes to the workers.
     m.hub.config.write().hub.assistant_worker = "local".into();
-    assert!(crate::hub_chat::assistant::answers_here(&m.hub, "hello"));
-    assert!(crate::hub_chat::assistant::answers_here(&m.hub, "/new"));
+    assert!(crate::hub_chat::assistant::answers_here(
+        &m.hub.config,
+        &m.hub.serve,
+        "hello"
+    ));
+    assert!(crate::hub_chat::assistant::answers_here(
+        &m.hub.config,
+        &m.hub.serve,
+        "/new"
+    ));
     assert!(!crate::hub_chat::assistant::answers_here(
-        &m.hub,
+        &m.hub.config,
+        &m.hub.serve,
         "/watch on"
     ));
 }
@@ -302,7 +323,7 @@ fn a_forwarded_request_is_sent_once_more_after_a_connection_reset() {
     let mut w = m.hub.config.read().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello");
-    let outs = send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
+    let outs = send(&m.hub.config, &w, &req).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(outs[0].text, "MARK-RETRIED");
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
@@ -314,7 +335,7 @@ fn a_connection_closed_without_an_answer_is_tried_once_more() {
     let mut w = m.hub.config.read().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello");
-    let outs = send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
+    let outs = send(&m.hub.config, &w, &req).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(outs[0].text, "MARK-RETRIED");
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
@@ -326,13 +347,13 @@ fn a_reset_on_the_retry_too_is_reported_and_not_tried_a_third_time() {
     let mut w = m.hub.config.read().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello");
-    let why = send(&m.hub, &w, &req).unwrap_err();
+    let why = send(&m.hub.config, &w, &req).unwrap_err();
     assert!(why.contains("worker m1"), "{why}");
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
     // A task command is never sent twice: a reset after the worker read it
     // could queue it twice.
     let req = request(Kind::Message, 42, "/code app fix it");
-    assert!(send(&m.hub, &w, &req).is_err());
+    assert!(send(&m.hub.config, &w, &req).is_err());
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
@@ -429,7 +450,7 @@ fn a_retry_after_the_worker_took_the_turn_queues_nothing_twice() {
     let mut w = m.hub.config.read().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello once");
-    let outs = send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
+    let outs = send(&m.hub.config, &w, &req).unwrap_or_else(|e| panic!("{e}"));
     let ids = ids.lock().unwrap().clone();
     assert_eq!(ids.len(), 2, "sent once more after the reset: {ids:?}");
     assert!(!ids[0].is_empty() && ids[0] == ids[1], "{ids:?}");
@@ -445,7 +466,7 @@ fn a_retry_after_the_worker_took_the_turn_queues_nothing_twice() {
     // A command's reply exists only in that answer: it comes back too.
     let (url, _) = applying_then_resetting(m.worker.clone());
     w.status_url = format!("{url}/status");
-    let first = send(&m.hub, &w, &request(Kind::Chat, 42, "/new"));
+    let first = send(&m.hub.config, &w, &request(Kind::Chat, 42, "/new"));
     let outs = first.unwrap_or_else(|e| panic!("{e}"));
     assert!(
         outs.iter().any(|o| !o.text.trim().is_empty()),

@@ -110,10 +110,8 @@ run_timeout = "60s"
     crate::app::Shared::from_config(cfg_path, cfg).unwrap()
 }
 
-fn overlap_notes(shared: &Shared, key: &str) -> Vec<crate::db::Message> {
-    shared
-        .db
-        .pending_messages(key)
+fn overlap_notes(db: &Db, key: &str) -> Vec<crate::db::Message> {
+    db.pending_messages(key)
         .unwrap()
         .into_iter()
         .filter(|m| m.source == crate::swarm::OVERLAP_SOURCE)
@@ -179,7 +177,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
     run_claimed(shared.clone(), t2.into(), provider.clone())
         .await
         .unwrap();
-    let notes = overlap_notes(&shared, t1);
+    let notes = overlap_notes(&shared.db, t1);
     assert_eq!(notes.len(), 1, "exactly one note: {notes:?}");
     assert!(notes[0].body.contains("`t2-swarm`"), "{}", notes[0].body);
     assert!(notes[0].body.contains("`src/lib.rs`"), "{}", notes[0].body);
@@ -191,7 +189,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
         notes[0].body
     );
     assert!(
-        overlap_notes(&shared, t2).is_empty(),
+        overlap_notes(&shared.db, t2).is_empty(),
         "T2 read nothing, so it gets no notes"
     );
 
@@ -208,7 +206,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
     std::fs::write(t2_wt.join("notes.md"), "notes\nedited by t2\n").unwrap();
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 0);
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, Some(&repo)), 0);
-    assert_eq!(overlap_notes(&shared, t1).len(), 1, "rate-limited");
+    assert_eq!(overlap_notes(&shared.db, t1).len(), 1, "rate-limited");
     // After the window, the other read file gets its own (single) note. The
     // window is closed by shrinking it in the live config, not by sleeping
     // past it: starting T2 again takes longer than a short window on a slow
@@ -216,7 +214,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
     shared.config.write().swarm_awareness.rate_limit = Duration::ZERO;
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 1);
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 0);
-    let notes = overlap_notes(&shared, t1);
+    let notes = overlap_notes(&shared.db, t1);
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[1].body.contains("`notes.md`"), "{}", notes[1].body);
     std::fs::write(out.join("t2-release"), "").unwrap();
@@ -239,7 +237,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
         Some("success")
     );
     assert_eq!(shared.db.get_task(t1).unwrap().unwrap().status, "queued");
-    assert_eq!(overlap_notes(&shared, t1).len(), 2);
+    assert_eq!(overlap_notes(&shared.db, t1).len(), 2);
 
     // Next turn: delivered with it.
     shared.db.set_status(t1, "running").unwrap();
@@ -253,7 +251,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
     );
     assert!(second_prompt.contains("src/lib.rs"), "{second_prompt}");
     assert!(second_prompt.contains("notes.md"), "{second_prompt}");
-    assert!(overlap_notes(&shared, t1).is_empty());
+    assert!(overlap_notes(&shared.db, t1).is_empty());
 
     // Overlap events are on T1's run log.
     let events = shared.db.events_for_run(t1_run).unwrap();
@@ -299,17 +297,15 @@ async fn default_off_runs_record_nothing_and_queue_nothing() {
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 0);
     std::fs::write(out.join("t1-release"), "").unwrap();
     t1_turn.await.unwrap().unwrap();
-    assert!(overlap_notes(&shared, t1).is_empty());
+    assert!(overlap_notes(&shared.db, t1).is_empty());
     assert_eq!(shared.db.get_task(t1).unwrap().unwrap().status, "waiting");
 }
 
-fn running_pair(shared: &Shared, key: &str, repo: &std::path::Path) -> i64 {
-    shared
-        .db
-        .upsert_task(key, &repo.display().to_string(), None)
+fn running_pair(db: &Db, key: &str, repo: &std::path::Path) -> i64 {
+    db.upsert_task(key, &repo.display().to_string(), None)
         .unwrap();
-    shared.db.set_status(key, "running").unwrap();
-    shared.db.start_run(key, "claude", "m").unwrap()
+    db.set_status(key, "running").unwrap();
+    db.start_run(key, "claude", "m").unwrap()
 }
 
 #[test]
@@ -323,13 +319,13 @@ fn task_message_reaches_one_or_all_and_refuses_outsiders() {
     std::fs::write(&cli, "").unwrap();
     let shared = swarm_shared(dir.path(), &repo, &cli, true);
 
-    let a = running_pair(&shared, "a-swarm", &repo);
-    let b = running_pair(&shared, "b-swarm", &repo);
-    let c = running_pair(&shared, "c-swarm", &repo);
-    let elsewhere = running_pair(&shared, "other-repo", &other);
-    running_pair(&shared, "idle-swarm", &repo);
+    let a = running_pair(&shared.db, "a-swarm", &repo);
+    let b = running_pair(&shared.db, "b-swarm", &repo);
+    let c = running_pair(&shared.db, "c-swarm", &repo);
+    let elsewhere = running_pair(&shared.db, "other-repo", &other);
+    running_pair(&shared.db, "idle-swarm", &repo);
     shared.db.set_status("idle-swarm", "waiting").unwrap();
-    running_pair(&shared, "opt-swarm", &repo);
+    running_pair(&shared.db, "opt-swarm", &repo);
     shared
         .db
         .set_task_labels("opt-swarm", "atr:no-swarm")
@@ -491,7 +487,7 @@ async fn provider_without_read_paths_reports_unsupported_and_queues_nothing() {
     run_claimed(shared.clone(), t2.into(), provider)
         .await
         .unwrap();
-    assert!(overlap_notes(&shared, t1).is_empty());
+    assert!(overlap_notes(&shared.db, t1).is_empty());
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 0);
     std::fs::write(out.join("t1-release"), "").unwrap();
     t1_turn.await.unwrap().unwrap();

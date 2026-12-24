@@ -1453,12 +1453,12 @@ local = true
     .unwrap();
     assert!(pr_watch::has_active_fix(&shared.db, REPO, 88));
 
-    let cycles = crate::hub_command::cycles_text(&shared);
+    let cycles = crate::hub_command::cycles_text(&shared.config, &shared.db);
     assert!(cycles.contains("example/app-repo#88"), "{cycles}");
 
     // #535: the reset starts the watch over but keeps the in-flight fix's
     // lock, so the next tick cannot queue a second fix on the same branch.
-    let out = crate::hub_command::reset_text(&shared, REPO, 88, "telegram");
+    let out = crate::hub_command::reset_text(&shared.db, REPO, 88, "telegram");
     assert!(out.contains("cleared PR-watch record"), "{out}");
     assert!(
         out.contains("kept the lock on fix app-repo-pr-88-fix-1"),
@@ -1483,12 +1483,12 @@ local = true
         },
     )
     .unwrap();
-    let out = crate::hub_command::reset_text(&shared, REPO, 88, "telegram");
+    let out = crate::hub_command::reset_text(&shared.db, REPO, 88, "telegram");
     assert!(out.contains("cleared PR-watch record"), "{out}");
     assert!(!out.contains("kept the lock"), "{out}");
     assert!(pr_watch::load_record(&shared.db, REPO, 88).is_none());
     assert_eq!(
-        crate::hub_command::cycles_text(&shared),
+        crate::hub_command::cycles_text(&shared.config, &shared.db),
         "no hub cycles recorded"
     );
 }

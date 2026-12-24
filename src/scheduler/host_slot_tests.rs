@@ -42,21 +42,21 @@ fn shared(dir: &std::path::Path, host: &str, extra: &str) -> Arc<Shared> {
 }
 
 /// A live task: status `running` with an open run this process owns.
-fn running(s: &Shared, key: &str) -> i64 {
-    s.db.upsert_task(key, "/repo", None).unwrap();
-    s.db.set_status(key, "running").unwrap();
-    s.db.start_run(key, "claude", "m").unwrap()
+fn running(db: &Db, key: &str) -> i64 {
+    db.upsert_task(key, "/repo", None).unwrap();
+    db.set_status(key, "running").unwrap();
+    db.start_run(key, "claude", "m").unwrap()
 }
 
-fn queued(s: &Shared, key: &str) {
-    s.db.upsert_task(key, "/repo", None).unwrap();
-    s.db.set_status(key, "queued").unwrap();
-    s.db.enqueue_message(key, "do it", "test").unwrap();
+fn queued(db: &Db, key: &str) {
+    db.upsert_task(key, "/repo", None).unwrap();
+    db.set_status(key, "queued").unwrap();
+    db.enqueue_message(key, "do it", "test").unwrap();
 }
 
-fn finish(s: &Shared, key: &str, run: i64) {
-    s.db.finish_run(run, "success", Some(0)).unwrap();
-    s.db.set_status(key, "waiting").unwrap();
+fn finish(db: &Db, key: &str, run: i64) {
+    db.finish_run(run, "success", Some(0)).unwrap();
+    db.set_status(key, "waiting").unwrap();
 }
 
 /// `why` of `key` in the waiting group of `/status`.
@@ -143,8 +143,8 @@ const BEHIND_IOS: &str = "waiting for a testing slot: 1 of 1 in use by reh-alpha
 async fn a_full_testing_slot_names_the_holder_everywhere_and_logs_the_wait_once() {
     let dir = tempfile::tempdir().unwrap();
     let s = shared(dir.path(), "max_testing = 1\n", "");
-    let run = running(&s, IOS);
-    queued(&s, ANDROID);
+    let run = running(&s.db, IOS);
+    queued(&s.db, ANDROID);
     let (log, _guard) = Log::start();
 
     // Several dispatcher passes: the task stays queued, one line in the log.
@@ -181,7 +181,7 @@ async fn a_full_testing_slot_names_the_holder_everywhere_and_logs_the_wait_once(
 
     // The slot frees: no reason is left anywhere. Both providers are cooling
     // here, so the dispatcher passes the slot check without starting a run.
-    finish(&s, IOS, run);
+    finish(&s.db, IOS, run);
     let until = crate::db::cooldown_rfc3339(std::time::Duration::from_secs(600));
     s.db.set_cooldown("claude", &until).unwrap();
     s.db.set_cooldown("grok", &until).unwrap();
@@ -194,7 +194,7 @@ async fn a_full_testing_slot_names_the_holder_everywhere_and_logs_the_wait_once(
     assert_eq!(log.waits().len(), 1, "{:?}", log.waits());
 
     // Another lane takes the slot first: a new wait, so one more line.
-    running(&s, "reh-alpha-42-ios");
+    running(&s.db, "reh-alpha-42-ios");
     for _ in 0..2 {
         dispatch_available(&s).await.unwrap();
     }
@@ -219,7 +219,7 @@ async fn a_claimed_holder_without_a_run_yet_is_named_by_another_process() {
     s.db.upsert_task(IOS, "/repo", None).unwrap();
     s.db.set_status(IOS, "queued").unwrap();
     assert!(s.db.claim_task(IOS).unwrap());
-    queued(&s, ANDROID);
+    queued(&s.db, ANDROID);
 
     // No in-flight map here, as in the `atr status` process.
     assert!(crate::util::lock_or_recover(&s.run.inflight).is_empty());
@@ -251,8 +251,8 @@ async fn a_full_slot_is_the_reason_before_a_busy_strict_list() {
     let extra = "[labels.\"atr:test\"]\nproviders = [\"claude\"]\nstrict = true\n";
     let s = shared(dir.path(), "max_testing = 1\n", extra);
     s.config.write().providers[0].max_parallel = 1;
-    let run = running(&s, IOS);
-    queued(&s, ANDROID);
+    let run = running(&s.db, IOS);
+    queued(&s.db, ANDROID);
     s.db.set_task_labels(ANDROID, "atr:test").unwrap();
     assert_eq!(why(&s, ANDROID), BEHIND_IOS);
 
@@ -263,7 +263,7 @@ async fn a_full_slot_is_the_reason_before_a_busy_strict_list() {
         !strict.is_empty() && !strict.contains("slot"),
         "strict-list reason expected, got {strict:?}"
     );
-    finish(&s, IOS, run);
+    finish(&s.db, IOS, run);
 }
 
 /// Other classes, the total cap, and a task that is not at the slot check.
@@ -297,8 +297,8 @@ async fn coding_total_and_research_waits_and_tasks_waiting_on_something_else() {
 
     // A testing task has its own class free, but testing plus coding is at
     // `max_total` once a lane runs: the total cap names both holders.
-    running(&s, IOS);
-    queued(&s, ANDROID);
+    running(&s.db, IOS);
+    queued(&s.db, ANDROID);
     dispatch_available(&s).await.unwrap();
     let total = "waiting for a testing or coding slot: 2 of 2 in use by code-1, reh-alpha-40-ios";
     assert_eq!(why(&s, ANDROID), total);
@@ -317,7 +317,7 @@ async fn coding_total_and_research_waits_and_tasks_waiting_on_something_else() {
     assert_eq!(log.waits().len(), 2, "{:?}", log.waits());
 
     // A task waiting on `after:` is not at the slot check: that is its reason.
-    queued(&s, "reh-alpha-43-android");
+    queued(&s.db, "reh-alpha-43-android");
     s.db.set_task_deps("reh-alpha-43-android", "code-1")
         .unwrap();
     assert_eq!(why(&s, "reh-alpha-43-android"), "after code-1");

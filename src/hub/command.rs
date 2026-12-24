@@ -8,7 +8,8 @@
 //! own `[hub] command_token_file` and applies the command exactly as its own
 //! `/drain` does. The key is never logged or shown.
 
-use crate::app::Shared;
+use crate::app::{ConfigHandle, ServeState, Shared};
+use crate::db::Db;
 use crate::util::ResultLogExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -84,17 +85,17 @@ pub fn read_key(path: &Path) -> Option<String> {
 }
 
 /// This process runs the hub (and so applies a chat command itself).
-pub fn hub_here(shared: &Shared) -> bool {
-    shared.role().runs_hub() && shared.config.read().hub.enabled
+pub fn hub_here(config: &ConfigHandle, serve: &ServeState) -> bool {
+    serve.role().runs_hub() && config.read().hub.enabled
 }
 
 /// The hub to forward a chat command to: this process does not run the hub
 /// and reports to one (`[hub_report] hub_url`).
-pub fn forward_target(shared: &Shared) -> Option<String> {
-    if hub_here(shared) {
+pub fn forward_target(config: &ConfigHandle, serve: &ServeState) -> Option<String> {
+    if hub_here(config, serve) {
         return None;
     }
-    let url = shared.config.read().hub_report.hub_url.clone();
+    let url = config.read().hub_report.hub_url.clone();
     (!url.is_empty()).then_some(url)
 }
 
@@ -286,7 +287,7 @@ fn err(code: u16, e: &str) -> Reply {
 /// Hub side: check the key in `authorization` (the raw header), then apply.
 /// Blocking.
 pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Reply {
-    if !hub_here(shared) {
+    if !hub_here(&shared.config, &shared.serve) {
         return err(409, "this atr does not run the hub");
     }
     let path = shared.config.read().hub.command_token_file.clone();
@@ -309,7 +310,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     };
     let result = match req.command {
         Command::Hosts => Ok(crate::tgagent::hosts_html(shared)),
-        Command::Cycles => Ok(cycles_text(shared)),
+        Command::Cycles => Ok(cycles_text(&shared.config, &shared.db)),
         Command::Reassign | Command::Reset => {
             let Some(repo) = repo_slug(&req.repo) else {
                 return err(400, "bad repo (owner/repo)");
@@ -325,9 +326,9 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
                 "hub command from a chat bot"
             );
             if reassign {
-                reassign_result(shared, repo, req.issue)
+                reassign_result(&shared.db, repo, req.issue)
             } else {
-                reset_result(shared, repo, req.issue, "chat /hub reset")
+                reset_result(&shared.db, repo, req.issue, "chat /hub reset")
             }
         }
         Command::Drain | Command::Undrain => {
@@ -370,12 +371,12 @@ fn repo_slug(s: &str) -> Option<&str> {
 
 /// `/hub cycles`: lanes the hub is following (not finished) and any PR watch
 /// records, with state and tries.
-pub fn cycles_text(shared: &Shared) -> String {
-    let lanes = match shared.db.hub_all_lanes() {
+pub fn cycles_text(config: &ConfigHandle, db: &Db) -> String {
+    let lanes = match db.hub_all_lanes() {
         Err(e) => return format!("failed: {e:#}"),
         Ok(l) => l,
     };
-    let watch = crate::hub::pr_watch::load_records(&shared.db);
+    let watch = crate::hub::pr_watch::load_records(db);
     if lanes.is_empty() && watch.is_empty() {
         return "no hub cycles recorded".into();
     }
@@ -400,7 +401,7 @@ pub fn cycles_text(shared: &Shared) -> String {
         }
     }
     if !watch.is_empty() {
-        let max_tries = shared.config.read().hub.pr_watch_max_tries;
+        let max_tries = config.read().hub.pr_watch_max_tries;
         if !out.is_empty() {
             out.push('\n');
         }
@@ -426,12 +427,8 @@ pub fn cycles_text(shared: &Shared) -> String {
 }
 
 /// `/hub reassign`: mark the issue's assigned lanes to move on the next poll.
-pub fn reassign_result(
-    shared: &Shared,
-    repo: &str,
-    issue: i64,
-) -> std::result::Result<String, String> {
-    match shared.db.hub_request_reassign(repo, issue) {
+pub fn reassign_result(db: &Db, repo: &str, issue: i64) -> std::result::Result<String, String> {
+    match db.hub_request_reassign(repo, issue) {
         Ok(0) => Ok(format!("{repo}#{issue}: no assigned lane to move")),
         Ok(n) => Ok(format!(
             "{repo}#{issue}: {n} lane(s) will move on the next hub poll"
@@ -444,21 +441,19 @@ pub fn reassign_result(
 /// stored per-PR watch record. A PR-watch fix task still in flight keeps
 /// its lock, so no second fix starts on the branch while it runs.
 pub fn reset_result(
-    shared: &Shared,
+    db: &Db,
     repo: &str,
     issue: i64,
     source: &str,
 ) -> std::result::Result<String, String> {
     use crate::hub::pr_watch::WatchReset;
-    match shared.db.hub_reset_issue(repo, issue) {
+    match db.hub_reset_issue(repo, issue) {
         Ok(n) => {
-            let watch = match crate::hub::pr_watch::reset_record(&shared.db, repo, issue) {
+            let watch = match crate::hub::pr_watch::reset_record(db, repo, issue) {
                 Ok(w) => w,
                 Err(e) => {
                     if n > 0 {
-                        shared
-                            .db
-                            .hub_record_event(repo, issue, "", "cycle_reset", source)
+                        db.hub_record_event(repo, issue, "", "cycle_reset", source)
                             .or_log("db.hub_record_event");
                     }
                     return Err(format!(
@@ -468,9 +463,7 @@ pub fn reset_result(
             };
             let had_watch = watch != WatchReset::None;
             if n > 0 || had_watch {
-                shared
-                    .db
-                    .hub_record_event(repo, issue, "", "cycle_reset", source)
+                db.hub_record_event(repo, issue, "", "cycle_reset", source)
                     .or_log("db.hub_record_event");
             }
             let cleared = match &watch {
@@ -492,8 +485,8 @@ pub fn reset_result(
 }
 
 #[cfg(test)]
-pub fn reset_text(shared: &Shared, repo: &str, issue: i64, source: &str) -> String {
-    match reset_result(shared, repo, issue, source) {
+pub fn reset_text(db: &Db, repo: &str, issue: i64, source: &str) -> String {
+    match reset_result(db, repo, issue, source) {
         Ok(s) | Err(s) => s,
     }
 }

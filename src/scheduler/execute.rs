@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::RunState;
 use crate::util::ResultLogExt;
 
 pub(super) async fn run_claimed(
@@ -31,15 +32,16 @@ pub(super) async fn run_claimed_with_proof_timings(
     };
     // The tree work is git and disk, which can take a while: it must not
     // stall the runtime's other tasks (#556).
-    let Some(acquired) =
-        crate::util::blocking_here(|| acquire_task_worktree(&shared, &key, &prep, &resolved))?
+    let Some(acquired) = crate::util::blocking_here(|| {
+        acquire_task_worktree(&shared.db, &shared.run, &key, &prep, &resolved)
+    })?
     else {
         return Ok(());
     };
     let ws = crate::util::blocking_here(|| {
-        finalize_workspace_setup(&shared, &key, &mut prep, &resolved, acquired)
+        finalize_workspace_setup(&shared.db, &key, &mut prep, &resolved, acquired)
     })?;
-    let Some(sess) = start_run_session(&shared, &key, &mut prep, &resolved)? else {
+    let Some(sess) = start_run_session(&shared.db, &key, &mut prep, &resolved)? else {
         return Ok(());
     };
     let built = build_run_prompt(&shared, &key, &mut prep, &resolved, &ws, &sess).await?;
@@ -80,7 +82,7 @@ pub(super) async fn run_claimed_with_proof_timings(
     )
     .await?;
     let eval = evaluate_post_run_checks(
-        &shared,
+        &shared.db,
         &key,
         &prep,
         &resolved,
@@ -591,7 +593,8 @@ async fn resolve_existing_pr_target(
 }
 
 fn acquire_task_worktree(
-    shared: &Arc<Shared>,
+    db: &Db,
+    run_state: &RunState,
     key: &str,
     prep: &PreparedTask,
     resolved: &ResolvedTarget,
@@ -629,7 +632,7 @@ fn acquire_task_worktree(
     // as it will be (a tree that still holds undelivered work stays and
     // refuses the task, as before).
     if target.is_some() && ws_kind == crate::task::WorkspaceKind::Git {
-        settle_branch_holders(&shared.db, cfg, repo, &key, &branch);
+        settle_branch_holders(db, cfg, repo, &key, &branch);
     }
     let tree_gate = if target.is_some() {
         worktree::tree_gate_exclusive(&cfg.state_db)
@@ -671,12 +674,12 @@ fn acquire_task_worktree(
                 let existing_wt = task.worktree.as_deref().filter(|w| {
                     !w.is_empty() && !worktree::is_none_workspace(std::path::Path::new(w))
                 });
-                let inflight_keys: Vec<String> = crate::util::lock_or_recover(&shared.run.inflight)
+                let inflight_keys: Vec<String> = crate::util::lock_or_recover(&run_state.inflight)
                     .keys()
                     .cloned()
                     .collect();
                 let Some((slot, dest)) = prepare_pool_slot(
-                    &shared.db,
+                    db,
                     &cfg.worktree_root,
                     repo,
                     &provider.name,
@@ -694,14 +697,14 @@ fn acquire_task_worktree(
                         provider = %provider.name,
                         "worktree slots full; waiting"
                     );
-                    crate::util::lock_or_recover(&shared.run.slot_wait).insert(
+                    crate::util::lock_or_recover(&run_state.slot_wait).insert(
                         key.clone(),
                         crate::app::SlotWait {
                             next_check: std::time::Instant::now() + super::dispatch::SLOT_RECHECK,
                             reason: "worktree slots full".into(),
                         },
                     );
-                    shared.db.set_status(&key, "queued").or_log("db.set_status");
+                    db.set_status(&key, "queued").or_log("db.set_status");
                     return Ok(None);
                 };
                 // Same task/session (stall retry, resume, fork, follow-up):
@@ -715,16 +718,7 @@ fn acquire_task_worktree(
                     && existing_wt
                         .is_some_and(|w| crate::config::paths_eq(std::path::Path::new(w), &dest));
                 let resume = own_slot_gone
-                    .then(|| {
-                        resume_branch(
-                            &shared.db,
-                            repo,
-                            branch_prefix,
-                            &key,
-                            start_rev,
-                            base_branch,
-                        )
-                    })
+                    .then(|| resume_branch(db, repo, branch_prefix, &key, start_rev, base_branch))
                     .flatten();
                 fresh_tree = !keep && resume.is_none();
                 worktree::acquire_pool_worktree_on(
@@ -744,21 +738,12 @@ fn acquire_task_worktree(
                 // stays, and a follow-up continues there. A task on a named
                 // branch starts again at that branch's tip on origin.
                 let resume = (!exists && target.is_none())
-                    .then(|| {
-                        resume_branch(
-                            &shared.db,
-                            repo,
-                            branch_prefix,
-                            &key,
-                            start_rev,
-                            base_branch,
-                        )
-                    })
+                    .then(|| resume_branch(db, repo, branch_prefix, &key, start_rev, base_branch))
                     .flatten();
                 fresh_tree = !exists && resume.is_none();
                 if target.is_some() {
                     let own = worktree::task_tree_path(repo, &cfg.worktree_root, &key);
-                    claim_named_branch(&shared.db, cfg, repo, &key, &branch, &own)?;
+                    claim_named_branch(db, cfg, repo, &key, &branch, &own)?;
                 }
                 worktree::ensure_worktree_on(
                     repo,
@@ -773,7 +758,7 @@ fn acquire_task_worktree(
     if let Some(t) = target.as_ref() {
         // On record before the gate opens: the next task's check of the
         // branch must see this tree as a running task's, not an idle one.
-        shared.db.set_worktree(&key, &wt.display().to_string())?;
+        db.set_worktree(&key, &wt.display().to_string())?;
         worktree::record_task_branch(&wt, &key, &t.branch)?;
         // A kept tree may have been detached by another task on the branch,
         // or be behind what was pushed since: back on the branch at the tip.
@@ -833,7 +818,7 @@ fn acquire_task_worktree(
 }
 
 fn finalize_workspace_setup(
-    shared: &Arc<Shared>,
+    db: &Db,
     key: &str,
     prep: &mut PreparedTask,
     resolved: &ResolvedTarget,
@@ -938,11 +923,9 @@ fn finalize_workspace_setup(
     } else if hardened {
         worktree::ensure_worktree_no_push(&wt)?;
     }
-    shared.db.set_worktree(&key, &wt.display().to_string())?;
+    db.set_worktree(&key, &wt.display().to_string())?;
     if spawn_workspace_changed(task.worktree.as_deref(), &wt) {
-        shared
-            .db
-            .set_provider_session(&key, Some(&provider.name), None)
+        db.set_provider_session(&key, Some(&provider.name), None)
             .or_log("db.set_provider_session");
     }
     crate::intake::materialize_attachments(&cfg.state_db, &key, &wt)?;
@@ -969,7 +952,7 @@ fn finalize_workspace_setup(
 }
 
 fn start_run_session(
-    shared: &Arc<Shared>,
+    db: &Db,
     key: &str,
     prep: &mut PreparedTask,
     resolved: &ResolvedTarget,
@@ -1005,20 +988,19 @@ fn start_run_session(
     // gets a short summary of the chat (below) instead.
     let mut assistant_fresh = false;
     if assistant {
-        if let Some(sid) = shared.db.task_session(&key, &provider.name)? {
+        if let Some(sid) = db.task_session(&key, &provider.name)? {
             let idle = crate::telegram::turn::session_idle(
-                &shared.db,
+                db,
                 &key,
                 &provider.name,
                 &sid,
                 jiff::Timestamp::now(),
             );
-            let prev_prefix = shared.db.last_prefix_hash(&sid, &provider.name, 0)?;
+            let prev_prefix = db.last_prefix_hash(&sid, &provider.name, 0)?;
             // #402 `/model`: a session started on another model is not
             // resumed (only when both models are named; a CLI default that a
             // run reported is not a change).
-            let prev_model = shared
-                .db
+            let prev_model = db
                 .last_session_run(&sid, &provider.name, 0)?
                 .and_then(|r| r.model)
                 .unwrap_or_default();
@@ -1044,16 +1026,14 @@ fn start_run_session(
                     reason = %why,
                     "assistant session is stale; starting a fresh one with a short chat summary"
                 );
-                shared
-                    .db
-                    .set_provider_session(&key, Some(&provider.name), None)?;
+                db.set_provider_session(&key, Some(&provider.name), None)?;
                 assistant_fresh = true;
             }
         }
     }
     stages.mark("session");
 
-    let run_id = match shared.db.try_start_run(
+    let run_id = match db.try_start_run(
         &key,
         &provider.name,
         &provider.model,
@@ -1066,47 +1046,31 @@ fn start_run_session(
                 provider = %provider.name,
                 "provider at limit; waiting"
             );
-            shared
-                .db
-                .release_pool_slots(&key)
-                .or_log("db.release_pool_slots");
-            shared.db.set_status(&key, "queued").or_log("db.set_status");
+            db.release_pool_slots(&key).or_log("db.release_pool_slots");
+            db.set_status(&key, "queued").or_log("db.set_status");
             return Ok(None);
         }
     };
-    let turn_id = shared.db.start_turn(run_id, &key)?;
-    let (mut session, new_session) = ensure_session(&shared.db, &key, provider)?;
-    let fork_from = grok_fork_from(
-        &shared.db,
-        &key,
-        provider,
-        new_session,
-        pending,
-        session.as_deref(),
-    )?;
+    let turn_id = db.start_turn(run_id, &key)?;
+    let (mut session, new_session) = ensure_session(db, &key, provider)?;
+    let fork_from = grok_fork_from(db, &key, provider, new_session, pending, session.as_deref())?;
     if let Some(old) = &fork_from {
         let new_id = new_session_uuid();
         session = Some(new_id.clone());
-        shared
-            .db
-            .set_provider_session(&key, Some(&provider.name), Some(&new_id))?;
+        db.set_provider_session(&key, Some(&provider.name), Some(&new_id))?;
         tracing::info!(task = %key, from = %old, to = %new_id, "forked grok session");
     }
     if let Some(sid) = &session {
-        shared.db.set_run_session(run_id, sid)?;
-        shared
-            .db
-            .set_provider_session(&key, Some(&provider.name), Some(sid))?;
+        db.set_run_session(run_id, sid)?;
+        db.set_provider_session(&key, Some(&provider.name), Some(sid))?;
     } else {
-        shared
-            .db
-            .set_provider_session(&key, Some(&provider.name), None)?;
+        db.set_provider_session(&key, Some(&provider.name), None)?;
     }
     let ids: Vec<i64> = pending.iter().map(|m| m.id).collect();
-    shared.db.mark_consumed(&ids, run_id)?;
+    db.mark_consumed(&ids, run_id)?;
 
     if let Some(sid) = session.as_deref() {
-        if let Ok(Some(prev)) = shared.db.last_prefix_hash(sid, &provider.name, run_id) {
+        if let Ok(Some(prev)) = db.last_prefix_hash(sid, &provider.name, run_id) {
             if prev != prefix_hash {
                 tracing::warn!(
                     task = %key,
@@ -1119,32 +1083,24 @@ fn start_run_session(
             }
         }
     }
-    shared
-        .db
-        .set_run_prefix_hash(run_id, &prefix_hash)
+    db.set_run_prefix_hash(run_id, &prefix_hash)
         .or_log("db.set_run_prefix_hash");
     let cache_sig = crate::cache_miss::RequestSignature::from_run(provider, &prefix_hash);
-    shared
-        .db
-        .set_run_cache_sig(run_id, &cache_sig.to_json_string())
+    db.set_run_cache_sig(run_id, &cache_sig.to_json_string())
         .or_log("db.set_run_cache_sig");
-    let run_started_ts = shared
-        .db
+    let run_started_ts = db
         .run_by_id(run_id)
         .ok()
         .flatten()
         .and_then(|r| crate::rfc3339::parse(&r.started))
         .unwrap_or_else(jiff::Timestamp::now);
     let prior_session_run = session.as_deref().and_then(|sid| {
-        shared
-            .db
-            .last_session_run(sid, &provider.name, run_id)
+        db.last_session_run(sid, &provider.name, run_id)
             .ok()
             .flatten()
     });
     let prior_warm_ping = match (session.as_deref(), prior_session_run.as_ref()) {
-        (Some(sid), Some(prev)) => shared
-            .db
+        (Some(sid), Some(prev)) => db
             .last_warm_keepwarm_ping(&key, &provider.name, sid, &prev.ended)
             .ok()
             .flatten(),
@@ -2101,7 +2057,7 @@ async fn record_usage_and_cache(
 
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_post_run_checks(
-    shared: &Arc<Shared>,
+    db: &Db,
     key: &str,
     prep: &PreparedTask,
     resolved: &ResolvedTarget,
@@ -2140,15 +2096,14 @@ async fn evaluate_post_run_checks(
         && repo != wt
         && crate::util::blocking_here(|| crate::worktree::is_git_repo(wt))
     {
-        let title = shared
-            .db
+        let title = db
             .get_task(&key)
             .ok()
             .flatten()
             .map(|t| t.title)
             .unwrap_or_else(|| task.title.clone());
         let c = crate::util::blocking_here(|| {
-            crate::scratch::clean_for_task(cfg, &shared.db, &key, &title, wt)
+            crate::scratch::clean_for_task(cfg, db, &key, &title, wt)
         });
         if !c.dropped.is_empty() {
             tracing::info!(
@@ -2181,8 +2136,8 @@ async fn evaluate_post_run_checks(
         && task.role != "plan"
         && task.role != crate::compare::ARM_ROLE
     {
-        let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
-        let text = crate::output::last_text(&shared.db, &key);
+        let task_now = db.get_task(&key)?.unwrap_or_else(|| task.clone());
+        let text = crate::output::last_text(db, &key);
         crate::util::blocking_here(|| crate::output::noop_reason(cfg, &task_now, &text))
             .map(|why| crate::output::noop_report(&task_now, &why, &text))
     } else {
@@ -2208,8 +2163,7 @@ async fn evaluate_post_run_checks(
             );
             None
         } else {
-            let task_now = shared
-                .db
+            let task_now = db
                 .get_task(&key)
                 .ok()
                 .flatten()
@@ -2249,17 +2203,17 @@ async fn evaluate_post_run_checks(
     let git_changed = !check_only_changes.is_empty();
     let noop = escaped.or(no_deliver);
     if noop.is_some() && !check_only_ok {
-        shared.db.set_run_outcome(run_id, halt_outcome)?;
-        shared.db.finish_turn(turn_id, halt_outcome)?;
+        db.set_run_outcome(run_id, halt_outcome)?;
+        db.finish_turn(turn_id, halt_outcome)?;
     }
 
     let verify = if result.outcome == "success" && !assistant && noop.is_none() && !task.check_only
     {
-        let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
+        let task_now = db.get_task(&key)?.unwrap_or_else(|| task.clone());
         Some(
             crate::verify::run_with_pre_run(
                 cfg,
-                &shared.db,
+                db,
                 &key,
                 repo,
                 wt,
@@ -2301,25 +2255,23 @@ async fn evaluate_post_run_checks(
         let v = verify.as_ref().cloned().unwrap_or_default();
         if v.reason.as_deref() == Some("tests_modified") {
             final_outcome = "tests_modified".into();
-            shared.db.set_run_outcome(run_id, "tests_modified")?;
-            shared.db.finish_turn(turn_id, "tests_modified")?;
+            db.set_run_outcome(run_id, "tests_modified")?;
+            db.finish_turn(turn_id, "tests_modified")?;
         } else if !v.skipped && !v.passed {
             final_outcome = "verify_failed".into();
-            shared.db.set_run_outcome(run_id, "verify_failed")?;
-            shared.db.finish_turn(turn_id, "verify_failed")?;
+            db.set_run_outcome(run_id, "verify_failed")?;
+            db.finish_turn(turn_id, "verify_failed")?;
         }
     }
     if cfg.checklist.enabled {
         if let Some(text) = crate::checklist::load(wt, cfg.checklist.max_bytes) {
-            shared
-                .db
-                .set_run_checklist(run_id, &text)
+            db.set_run_checklist(run_id, &text)
                 .or_log("db.set_run_checklist");
         }
     }
 
     if result.outcome == "limit" {
-        crate::quota::record_limit_for_run(&shared.db, &provider.name, result, &Clock::system())
+        crate::quota::record_limit_for_run(db, &provider.name, result, &Clock::system())
             .or_log("quota.record_limit_for_run");
     }
 
@@ -2327,7 +2279,7 @@ async fn evaluate_post_run_checks(
         crate::util::blocking_here(|| {
             crate::shadow::record_after_run(
                 cfg,
-                &shared.db,
+                db,
                 &key,
                 wt,
                 &provider.name,
@@ -2609,11 +2561,11 @@ async fn dispatch_outcome(
                 shared.db.unconsume_run(run_id)?;
                 shared.db.set_status(&key, "queued")?;
                 tracing::info!(task = %key, provider = %provider.name, "assistant: retrying on a fresh session");
-            } else if failover::failover_has_next(shared, cfg, &task_now, provider)? {
+            } else if failover_has_next(&shared.db, &shared.run, cfg, &task_now, provider)? {
                 shared.db.unconsume_run(run_id)?;
                 tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer on a fresh session; failing over");
                 handle_failover(shared, cfg, &key, provider, result, run_id, wt).await?;
-            } else if assistant_other_provider_later(shared, cfg, &task_now, provider) {
+            } else if assistant_other_provider_later(&shared.db, cfg, &task_now, provider) {
                 // #400 review: the next provider is only busy, cooling or
                 // limited. Keep the question, skip this provider, and wait
                 // (no `settle_no_provider`: it would clear `tried`).
@@ -3357,7 +3309,7 @@ pub(super) fn grok_fork_from(
 /// `current`, not tried, enabled and has its CLI (it may be busy, cooling or
 /// limited right now).
 fn assistant_other_provider_later(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     task: &crate::db::Task,
     current: &Provider,
@@ -3380,8 +3332,7 @@ fn assistant_other_provider_later(
             && !tried.contains(&n)
             && cfg.provider(n).is_some_and(|p| {
                 p.cli.exists()
-                    && shared
-                        .db
+                    && db
                         .enabled_override(&p.name)
                         .ok()
                         .flatten()
@@ -3844,7 +3795,7 @@ mod tests {
         };
         let res = run_result_ok();
         let eval = evaluate_post_run_checks(
-            &shared, key, &prep, &resolved, &ws, &sess, &None, &None, &res,
+            &shared.db, key, &prep, &resolved, &ws, &sess, &None, &None, &res,
         )
         .await;
         let _ = std::fs::write(&release, "go\n");

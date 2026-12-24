@@ -4,7 +4,8 @@
 
 use super::format::{join_dot, nonempty};
 use super::*;
-use crate::db::Task;
+use crate::app::FleetState;
+use crate::db::{Db, Task};
 
 /// Inline diffs up to this many bytes (escaped) go in an expandable quote;
 /// bigger ones go out as a `.diff` document.
@@ -700,7 +701,8 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
     let full = shared.config.snapshot();
     // #447 part 2: the hub's bot sends it when this worker has none.
     if crate::hub_report::leave_reply_to_hub(
-        shared,
+        &shared.db,
+        &shared.fleet,
         &full,
         task,
         &format!("tg:{}", o.chat_id),
@@ -816,13 +818,22 @@ fn send_tg_here(cfg: &Config, chat: i64, text: &str) -> bool {
 
 /// Slack's task reply, or left to the hub's bot (#447 part 2).
 pub(crate) fn deliver_slack_task_reply(
-    shared: &Shared,
+    db: &Db,
+    fleet: &FleetState,
     cfg: &Config,
     task: &Task,
     spec: &str,
     body: &str,
 ) {
-    if crate::hub_report::leave_reply_to_hub(shared, cfg, task, &format!("sl:{spec}"), body, None) {
+    if crate::hub_report::leave_reply_to_hub(
+        db,
+        fleet,
+        cfg,
+        task,
+        &format!("sl:{spec}"),
+        body,
+        None,
+    ) {
         return;
     }
     crate::slack::deliver_task_reply(cfg, spec, body);
@@ -834,13 +845,14 @@ pub(crate) fn deliver_slack_task_reply(
 /// gets this line; a Telegram chat gets it only when the `[telegram] events`
 /// / `alerts` filters kept the normal alert from it (no duplicate).
 pub(crate) fn report_back(
-    shared: &Shared,
+    db: &Db,
+    fleet: &FleetState,
     cfg: &Config,
     event: crate::notify::Event,
     card: &AlertCard,
     task: &Task,
 ) {
-    report_back_to(shared, cfg, event, card, task, None);
+    report_back_to(db, fleet, cfg, event, card, task, None);
 }
 
 /// [`report_back`] when watch spoke for this event instead of atr's alert
@@ -854,13 +866,22 @@ pub(crate) fn report_back_watched(
     task: &Task,
     watch: Option<&super::watch::Target>,
 ) {
-    report_back_to(shared, cfg, event, card, task, Some(watch));
+    report_back_to(
+        &shared.db,
+        &shared.fleet,
+        cfg,
+        event,
+        card,
+        task,
+        Some(watch),
+    );
 }
 
 /// `watched`: `None` = atr sent its own alert; `Some(target)` = watch took
 /// the alert's place, sending to `target` (if any).
 fn report_back_to(
-    shared: &Shared,
+    db: &Db,
+    fleet: &FleetState,
     cfg: &Config,
     event: crate::notify::Event,
     card: &AlertCard,
@@ -889,7 +910,7 @@ fn report_back_to(
             );
             if !spec.is_empty() && !is_watch_thread {
                 let text = crate::slack::format::telegram_html_to_slack_mrkdwn(&card.text);
-                deliver_slack_task_reply(shared, cfg, task, spec, &text);
+                deliver_slack_task_reply(db, fleet, cfg, task, spec, &text);
             }
         }
         "telegram" => {
@@ -910,8 +931,9 @@ fn report_back_to(
                     return;
                 }
                 let to = format!("tg:{chat}");
-                if !crate::hub_report::leave_reply_to_hub(shared, cfg, task, &to, &card.text, None)
-                {
+                if !crate::hub_report::leave_reply_to_hub(
+                    db, fleet, cfg, task, &to, &card.text, None,
+                ) {
                     send_one(&cfg.telegram, chat, &card.text, None);
                 }
             }
