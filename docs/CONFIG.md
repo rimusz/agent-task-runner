@@ -784,6 +784,28 @@ them. To use your own file instead, set it as a provider override
 atr v0.1.35 and earlier sent `instructions_file`, which codex-cli ignores, so
 Codex ran on its own base prompt without atr's instructions.
 
+**Codex approvals reviewer.** Every headless Codex run atr starts (new and
+resumed) also gets
+`-c approvals_reviewer="user"`. codex-cli 0.180 made eligible
+`workspace-write` sessions default to automatic approval review (`auto_review`,
+a reviewer model that judges sandbox escalation requests, which adds latency
+and tokens per request). atr pins `user`, the pre-0.180 behaviour, so its
+headless runs do not change when a host upgrades Codex. It is a `-c` override
+rather than the 0.180 `--approvals-reviewer` flag because older CLIs know the
+key but not the flag (checked on codex-cli 0.179, which validates the value).
+To opt into automatic review, set it as a provider override (`atr providers
+add codex --kind codex --override 'approvals_reviewer="auto_review"'`); atr
+then adds no pin. atr also adds no pin when `args` or `extra_args` already
+pick the reviewer (`-c`/`--config approvals_reviewer=…`,
+`--approvals-reviewer`, `--approve-for-me`,
+`--dangerously-bypass-approvals-and-sandbox`). Prefer the override:
+`--approve-for-me` conflicts with the `-s` sandbox flag atr passes on new
+runs, so Codex rejects that command line. Only these provider-level choices
+count: a reviewer set in your global Codex `config.toml` or a Codex profile
+is overridden by atr's `-c` pin, so atr runs behave the same on every host.
+The pin covers atr's headless runs only. A native `/cli` handoff starts Codex
+without it, so Codex's own default applies there.
+
 **Grok rules.** For `kind = "grok"` providers atr passes that same stable
 prefix as the `--rules` value. Grok Build 1.0.89 `--help` defines
 `--rules <RULES>` as "Extra rules to append to the system prompt".

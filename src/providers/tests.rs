@@ -1683,6 +1683,140 @@ fn codex_always_skips_git_repo_check() {
 }
 
 #[test]
+fn codex_pins_user_approvals_reviewer() {
+    // #637: Codex 0.180 defaults eligible workspace-write sessions to
+    // automatic approval review. atr pins the reviewer with a `-c` override
+    // (accepted by CLIs older than the 0.180 `--approvals-reviewer` flag) so
+    // headless runs do not change across Codex versions.
+    let p = stub("codex");
+    for session in [None, Some("thr-1")] {
+        let spec = build_command(
+            &p,
+            Path::new("/wt"),
+            Path::new("/wt/.atr/prompt.md"),
+            "hi",
+            session,
+            false,
+        );
+        let pins: Vec<_> = spec
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "-c" && w[1].starts_with("approvals_reviewer="))
+            .collect();
+        assert_eq!(
+            pins,
+            vec![["-c".to_string(), "approvals_reviewer=\"user\"".to_string()]],
+            "session={session:?} args={:?}",
+            spec.args
+        );
+        assert!(!spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("--approvals-reviewer")));
+    }
+    let new = build_command(
+        &p,
+        Path::new("/wt"),
+        Path::new("/wt/.atr/prompt.md"),
+        "hi",
+        None,
+        false,
+    );
+    let mut want: Vec<String> = [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        "/wt",
+        "-s",
+        "workspace-write",
+        "-m",
+        "m",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for ov in &p.config_overrides {
+        want.push("-c".into());
+        want.push(ov.clone());
+    }
+    want.push("-c".into());
+    want.push("approvals_reviewer=\"user\"".into());
+    assert_eq!(new.args, want);
+}
+
+#[test]
+fn codex_operator_reviewer_choice_wins() {
+    // Each case sets the reviewer one way; atr must add no pin and keep the
+    // operator's own tokens on the argv (new and resumed runs).
+    let cases: &[(&str, &[&str])] = &[
+        ("override", &[]),
+        ("override-spaced", &[]),
+        ("args", &["--approvals-reviewer", "auto_review"]),
+        ("extra_args", &["--approvals-reviewer", "auto_review"]),
+        ("extra_args", &["--approvals-reviewer=auto_review"]),
+        ("args", &["--approve-for-me"]),
+        (
+            "extra_args",
+            &["--dangerously-bypass-approvals-and-sandbox"],
+        ),
+        ("args", &["-c", "approvals_reviewer=auto_review"]),
+        ("extra_args", &["-c", "approvals_reviewer=auto_review"]),
+        ("args", &["--config", "approvals_reviewer=\"auto_review\""]),
+        (
+            "extra_args",
+            &["--config", "approvals_reviewer=\"auto_review\""],
+        ),
+        ("args", &["--config=approvals_reviewer=auto_review"]),
+        ("extra_args", &["-c=approvals_reviewer=auto_review"]),
+        ("args", &["-capprovals_reviewer=auto_review"]),
+    ];
+    for (i, (slot, tokens)) in cases.iter().enumerate() {
+        let mut p = stub("codex");
+        let tokens: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
+        let want: Vec<String> = match *slot {
+            "override" => {
+                p.config_overrides
+                    .push("approvals_reviewer=\"auto_review\"".into());
+                vec!["-c".into(), "approvals_reviewer=\"auto_review\"".into()]
+            }
+            "override-spaced" => {
+                p.config_overrides.push(" approvals_reviewer = user".into());
+                vec!["-c".into(), " approvals_reviewer = user".into()]
+            }
+            "args" => {
+                p.args.extend(tokens.clone());
+                tokens
+            }
+            _ => {
+                p.extra_args.extend(tokens.clone());
+                tokens
+            }
+        };
+        for session in [None, Some("thr-1")] {
+            let spec = build_command(
+                &p,
+                Path::new("/wt"),
+                Path::new("/wt/.atr/prompt.md"),
+                "hi",
+                session,
+                false,
+            );
+            assert!(
+                !spec.args.iter().any(|a| a == "approvals_reviewer=\"user\""),
+                "case {i} session={session:?}: {:?}",
+                spec.args
+            );
+            assert!(
+                spec.args.windows(want.len()).any(|w| w == want.as_slice()),
+                "case {i} session={session:?}: operator choice missing: {:?}",
+                spec.args
+            );
+        }
+    }
+}
+
+#[test]
 fn grok_usage_cost_is_ticks_not_dollars() {
     // Regression: costUsdTicks is 1e-10 USD; reading it as dollars made
     // ~19k tokens show as $126.
