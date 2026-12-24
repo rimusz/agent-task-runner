@@ -29,8 +29,6 @@
 //! `atr init`) when config is missing, then continues. Non-TTY / CI
 //! fails with a pointer to `atr init` / `atr init --yes`.
 
-use crate::app::{ConfigHandle, Shared, SubmitOpts};
-use crate::db::Db;
 use crate::util::ResultLogExt;
 mod chrome;
 mod history;
@@ -40,6 +38,8 @@ mod session;
 mod slash;
 mod ui;
 
+use crate::app::{ConfigHandle, Shared, SubmitOpts};
+use crate::db::Db;
 use crate::providers::{cache_hit_ratio, UsageNumbers};
 use crate::scheduler;
 use crate::task::{self, OutputKind, WorkspaceKind};

@@ -1,5 +1,3 @@
-use crate::app::{ConfigHandle, ServeState, Shared, SubmitOutcome};
-use crate::db::Db;
 use crate::util::ResultLogExt;
 pub(crate) mod alert;
 mod assistant;
@@ -30,7 +28,9 @@ pub(crate) mod watch;
 #[cfg(test)]
 mod tests;
 
+use crate::app::{ConfigHandle, ServeState, Shared, SubmitOutcome};
 use crate::config::{Config, TelegramConfig};
+use crate::db::Db;
 use crate::providers::hit_ratio_from_sums;
 use crate::status;
 use anyhow::Result;
@@ -76,8 +76,8 @@ use client::{
     with_thread,
 };
 pub use commands::handle_update;
+
 /// Send `o` with the live Telegram settings, as the poll loop does.
-/// Send `o` with `shared`'s Telegram settings, as the poll loop does.
 #[cfg(test)]
 pub(crate) fn send_outgoing_for_test(config: &ConfigHandle, db: &Db, o: Outgoing) {
     let cfg = config.read().telegram.clone();

@@ -5,15 +5,15 @@
 //! the table) leaves every existing path unchanged. Delete this module and
 //! the marked hook calls to compile back to today's behaviour.
 
-use crate::app::{ConfigHandle, Shared};
-use crate::db::Db;
 use crate::util::ResultLogExt;
 pub(crate) mod brain;
 mod label;
 mod memory;
 mod status;
 
+use crate::app::{ConfigHandle, Shared};
 use crate::config::Config;
+use crate::db::Db;
 use crate::github_auth::redact_secrets;
 use crate::telegram::Outgoing;
 use serde_json::Value;
