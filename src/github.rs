@@ -425,7 +425,13 @@ fn apply_changed_pin(shared: &Shared, task: &crate::db::Task, hint: &str, model:
     if !stored(shared.db.set_provider_pin(key, hint, model)) {
         return;
     }
-    match task.status.as_str() {
+    // The status may have changed since the task was read (a hold set by a
+    // dependency, a cancel): decide on what it is now.
+    let status = match shared.db.get_task(key) {
+        Ok(Some(t)) => t.status,
+        _ => return,
+    };
+    match status.as_str() {
         // The task keeps its status (and a held task its dependencies).
         "queued" | "cancelled" | "held" => {
             shared.db.clear_retry(key).or_log("db.clear_retry");
