@@ -1382,20 +1382,41 @@ $("tasks").addEventListener("compositionstart", e => {
   if (!e.target || e.target.id !== "q") return;
   clearTimeout(composeTimer);
   composeTimer = null;
+  flushOnRelease = null;
   composing = true;
 });
 $("tasks").addEventListener("input", e => {
   if (!e.target || e.target.id !== "q" || e.isComposing || composing) return;
   applySearch(e.target);
 });
+// A press ends the IME session on pointerdown, but its click comes only on
+// release. Redrawing in between would replace the pressed button, and the
+// click would land on its parent, so a press holds the redraw until release.
+let pointerHeld = false;
+let flushOnRelease = null;
+document.addEventListener("pointerdown", () => { pointerHeld = true; }, true);
+function pointerReleased() {
+  pointerHeld = false;
+  const f = flushOnRelease;
+  flushOnRelease = null;
+  if (!f) return;
+  clearTimeout(composeTimer);
+  // Queued here, it runs after this release's click.
+  composeTimer = setTimeout(f, 0);
+}
+document.addEventListener("pointerup", pointerReleased, true);
+document.addEventListener("pointercancel", pointerReleased, true);
 function endComposition(input) {
   composing = false;
   work.q = input.value;
   const at = input.selectionStart;
   clearTimeout(composeTimer);
+  composeTimer = null;
   // Defer the redraw so an activating click or Tab that ended the IME session
   // runs on the live DOM first and keeps focus on the activated control.
-  composeTimer = setTimeout(() => flushSearch(at), 0);
+  const flush = () => flushSearch(at);
+  if (pointerHeld) flushOnRelease = flush;
+  else composeTimer = setTimeout(flush, 0);
 }
 $("tasks").addEventListener("compositionend", e => {
   if (!e.target || e.target.id !== "q") return;
