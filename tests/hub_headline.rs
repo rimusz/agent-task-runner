@@ -5,7 +5,7 @@
 //! which the operator drains.
 
 mod serve_child;
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 
 use serve_child::Said;

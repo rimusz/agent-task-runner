@@ -5,7 +5,7 @@
 //! task at rest and its verdict) and the hub's commit statuses are read back
 //! with `gh api repos/<repo>/commits/<sha>/statuses`.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use atr::hub::{placement, router, Env, GhSeen, Hub, RealActions, RealGh, RealStatus};
 use atr::Shared;

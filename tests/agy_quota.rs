@@ -5,7 +5,7 @@
 //! is on agy starts the next provider with a fresh session.
 #[allow(dead_code)]
 mod common;
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 
 use common::{Harness, Stall};

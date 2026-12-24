@@ -34,21 +34,13 @@ pub(crate) mod host;
 pub(crate) mod hostcaps;
 pub mod http;
 pub mod hub;
-pub(crate) mod hub_chat;
-pub mod hub_cmd;
-pub(crate) mod hub_command;
-pub(crate) mod hub_config;
-pub mod hub_report;
-pub(crate) mod hub_task;
-pub(crate) mod hub_watch;
 pub(crate) mod idle;
 pub(crate) mod inbox;
 pub mod init;
 pub mod intake;
 pub mod items;
 pub(crate) mod keepwarm;
-pub mod lane_result;
-pub mod lane_verdict;
+pub mod lane;
 pub mod lessons;
 pub(crate) mod live_state;
 pub mod logrotate;
@@ -78,7 +70,6 @@ pub mod repos;
 pub mod reset;
 pub(crate) mod retry;
 pub(crate) mod review;
-pub(crate) mod review_lane;
 pub mod rfc3339;
 pub(crate) mod runner;
 pub(crate) mod runnerlock;
@@ -99,16 +90,8 @@ pub mod swarm;
 pub mod target_branch;
 pub mod task;
 pub mod telegram;
-pub(crate) mod telegram_health;
-pub mod telegram_setup;
 #[cfg(test)]
-pub(crate) mod test_exec;
-#[cfg(test)]
-mod test_exec_tests;
-#[cfg(test)]
-pub(crate) mod test_trace;
-#[cfg(test)]
-mod test_trace_tests;
+pub(crate) mod test_support;
 pub mod tgagent;
 pub(crate) mod tincan;
 pub mod triage;
@@ -127,11 +110,22 @@ pub mod worktree;
 // Family re-exports (#557): the modules moved into a family directory keep
 // their old crate-root paths.
 pub(crate) use devices::{emu as emuidle, idle as devidle, sim as simidle};
+pub(crate) use hub::{
+    chat as hub_chat, command as hub_command, config as hub_config, task as hub_task,
+    watch as hub_watch,
+};
+pub use hub::{cmd as hub_cmd, report as hub_report};
+pub(crate) use lane::review as review_lane;
+pub use lane::{result as lane_result, verdict as lane_verdict};
 pub use proof::target as proof_target;
 pub(crate) use proof::{
     credit as proof_credit, evidence as proof_evidence, preflight as proof_preflight,
     scope as proof_scope,
 };
+pub(crate) use telegram::health as telegram_health;
+pub use telegram::setup as telegram_setup;
+#[cfg(test)]
+pub(crate) use test_support::{exec as test_exec, trace as test_trace};
 
 pub use app::{
     serve, serve_background, InterruptOutcome, Shared, StatusCli, SubmitOpts, SubmitOutcome,

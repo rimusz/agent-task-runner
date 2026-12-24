@@ -9,7 +9,7 @@
 //! `atr serve` must run it again. Then the same task is taken down with
 //! SIGKILL, which no process can handle: the next start has to find it.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};

@@ -133,7 +133,7 @@ fn hub_with(on: bool, watch: &str) -> Hub {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display().to_string();
     let gh = dir.path().join("gh");
-    crate::test_exec::write_exec(&gh, include_str!("../../tests/fixtures/fake-gh-hub.sh"));
+    crate::test_exec::write_exec(&gh, include_str!("../../../tests/fixtures/fake-gh-hub.sh"));
     std::fs::write(dir.path().join("key"), format!("{KEY}\n")).unwrap();
     let (worker, worker_dir, worker_url) = real_worker();
     let cfg = crate::config::parse_config_toml(&format!(

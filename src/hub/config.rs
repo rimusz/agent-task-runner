@@ -106,7 +106,7 @@ pub struct RawHub {
     #[serde(default = "default_review_status_prefix")]
     pub review_status_prefix: String,
     /// Reserved and unused. Workers push their reports over HTTP
-    /// (`[hub_report]`, `src/hub_report.rs`), not over Tincan.
+    /// (`[hub_report]`, `src/hub/report.rs`), not over Tincan.
     #[serde(default)]
     pub listen_agent: String,
     /// Post a one-line `atr-hub: assigned ...` comment on the issue.

@@ -2,7 +2,7 @@
 //! and `cost_usd` from `Db::run_totals(run_id)`, with missing totals as `null`,
 //! and the hub dashboard reads them onto `/hub.json`.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

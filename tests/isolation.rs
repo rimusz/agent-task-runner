@@ -8,7 +8,7 @@
 //!   ran a side call (`grok usage <sid>`) from the test's cwd.
 //! - The runner fails a test binary that changed README.md.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use std::fs;
 use std::path::{Path, PathBuf};

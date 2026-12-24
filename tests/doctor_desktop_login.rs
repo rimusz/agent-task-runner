@@ -10,7 +10,7 @@
 //! Linux.
 #![cfg(target_os = "macos")]
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use std::path::{Path, PathBuf};
 use std::process::Command;

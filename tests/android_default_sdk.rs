@@ -10,7 +10,7 @@
 //! `launchctl` and `systemctl` are stand-ins that only note that they were
 //! run, and nothing is loaded (ATR_INIT_SKIP_LOAD).
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use std::path::{Path, PathBuf};
 use std::process::Command;

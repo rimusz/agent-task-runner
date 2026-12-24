@@ -1,7 +1,7 @@
 //! `atr service install` writes its files under $HOME without loading the
 //! job (ATR_INIT_SKIP_LOAD=1). Own test binary: it changes HOME.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use atr::service::{InstallOpts, InstallRole, Kind, Pair};
 
