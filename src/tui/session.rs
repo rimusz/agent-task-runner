@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::{ConfigHandle, RunState};
+use crate::db::Db;
 use crate::util::ResultLogExt;
 
 pub fn is_tui_key(key: &str) -> bool {
@@ -145,8 +147,13 @@ pub fn session_model(shared: &Shared, key: &str) -> Option<String> {
 
 /// Last run that used this provider name (not a foreign provider's model).
 /// Catalog junk (`Available`, …) is dropped — never a spawn `--model`.
-pub(crate) fn last_run_model_for(shared: &Shared, key: &str, provider: &str) -> Option<String> {
-    let runs = shared.db.list_runs(Some(key)).ok()?;
+pub(crate) fn last_run_model_for(
+    config: &ConfigHandle,
+    db: &Db,
+    key: &str,
+    provider: &str,
+) -> Option<String> {
+    let runs = db.list_runs(Some(key)).ok()?;
     let raw = runs
         .iter()
         .rev()
@@ -155,8 +162,7 @@ pub(crate) fn last_run_model_for(shared: &Shared, key: &str, provider: &str) -> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)?;
-    let kind = shared
-        .config
+    let kind = config
         .read()
         .provider(provider)
         .map(|p| p.kind.clone())
@@ -261,7 +267,12 @@ pub fn set_session_model(shared: &Shared, key: &str, model: &str) -> Result<()> 
     store_session_model(shared, key, model)
 }
 
-pub(super) fn resolve_workspace(shared: &Shared, key: &str, opts: &TuiOpts) -> Result<Workspace> {
+pub(super) fn resolve_workspace(
+    config: &ConfigHandle,
+    db: &Db,
+    key: &str,
+    opts: &TuiOpts,
+) -> Result<Workspace> {
     if let Some(d) = &opts.dir {
         let p = task::resolve_dir(&d.display().to_string())?;
         return Ok(Workspace {
@@ -270,9 +281,9 @@ pub(super) fn resolve_workspace(shared: &Shared, key: &str, opts: &TuiOpts) -> R
         });
     }
     if let Some(r) = opts.repo.as_deref() {
-        return resolve_repo_spec(shared, r);
+        return resolve_repo_spec(config, r);
     }
-    if let Some(ws) = load_workspace(shared, key) {
+    if let Some(ws) = load_workspace(db, key) {
         return Ok(ws);
     }
     Ok(Workspace {
@@ -289,7 +300,7 @@ pub(super) fn reload_tui_config(shared: &Shared) {
 
 /// Same resolve as `atr tui --repo` / `resolve_repo_filter`, plus `.` and `none`.
 /// Config entries that are not git roots are refused (no mega-repo).
-pub(super) fn resolve_repo_spec(shared: &Shared, spec: &str) -> Result<Workspace> {
+pub(super) fn resolve_repo_spec(config: &ConfigHandle, spec: &str) -> Result<Workspace> {
     let spec = spec.trim();
     if spec.is_empty() {
         bail!("empty /repo spec");
@@ -309,7 +320,7 @@ pub(super) fn resolve_repo_spec(shared: &Shared, spec: &str) -> Result<Workspace
             repo: Some(root.display().to_string()),
         });
     }
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     if let Some(entry) = cfg.resolve_repo_filter(spec) {
         if crate::worktree::is_git_repo(&entry.path) {
             return Ok(Workspace {
@@ -349,11 +360,11 @@ pub(super) fn switch_workspace(
     }
     if next.kind == WorkspaceKind::Git {
         if let Some(p) = next.repo.as_deref() {
-            remember_recent_repo(shared, p);
+            remember_recent_repo(&shared.db, p);
         }
     }
     *ws = next;
-    save_workspace(shared, key, ws);
+    save_workspace(&shared.db, key, ws);
     Ok(())
 }
 
@@ -382,7 +393,7 @@ pub(super) fn reconcile_task_workspace(shared: &Shared, key: &str, ws: &Workspac
     if running {
         return Ok(());
     }
-    forget_task_sessions(shared, key)?;
+    forget_task_sessions(&shared.config, &shared.db, key)?;
     shared.db.clear_worktree(key)?;
     Ok(())
 }
@@ -410,38 +421,29 @@ pub(super) fn workspace_matches_task(t: &crate::db::Task, ws: &Workspace) -> boo
     }
 }
 
-pub(super) fn forget_task_sessions(shared: &Shared, key: &str) -> Result<()> {
-    let cfg = shared.config.snapshot();
+pub(super) fn forget_task_sessions(config: &ConfigHandle, db: &Db, key: &str) -> Result<()> {
+    let cfg = config.snapshot();
     for p in &cfg.providers {
-        shared
-            .db
-            .set_provider_session(key, Some(&p.name), None)
+        db.set_provider_session(key, Some(&p.name), None)
             .or_log("db.set_provider_session");
     }
-    shared
-        .db
-        .set_provider_session(key, None, None)
+    db.set_provider_session(key, None, None)
         .or_log("db.set_provider_session");
     Ok(())
 }
 
-pub(super) fn save_workspace(shared: &Shared, key: &str, ws: &Workspace) {
+pub(super) fn save_workspace(db: &Db, key: &str, ws: &Workspace) {
     let value = match ws.kind {
         WorkspaceKind::None => "none".to_string(),
         WorkspaceKind::Dir => format!("dir\t{}", ws.repo.as_deref().unwrap_or("")),
         WorkspaceKind::Git => format!("git\t{}", ws.repo.as_deref().unwrap_or("")),
     };
-    shared
-        .db
-        .meta_set(&format!("{WS_META_PREFIX}{key}"), &value)
+    db.meta_set(&format!("{WS_META_PREFIX}{key}"), &value)
         .or_log("db.meta_set");
 }
 
-pub(super) fn load_workspace(shared: &Shared, key: &str) -> Option<Workspace> {
-    let raw = shared
-        .db
-        .meta_get(&format!("{WS_META_PREFIX}{key}"))
-        .ok()??;
+pub(super) fn load_workspace(db: &Db, key: &str) -> Option<Workspace> {
+    let raw = db.meta_get(&format!("{WS_META_PREFIX}{key}")).ok()??;
     let raw = raw.trim();
     if raw.is_empty() || raw == "none" {
         return Some(Workspace {
@@ -468,9 +470,8 @@ pub(super) fn load_workspace(shared: &Shared, key: &str) -> Option<Workspace> {
     }
 }
 
-pub(crate) fn load_recent_repos(shared: &Shared) -> Vec<String> {
-    let raw = shared
-        .db
+pub(crate) fn load_recent_repos(db: &Db) -> Vec<String> {
+    let raw = db
         .meta_get(REPO_RECENT_META)
         .ok()
         .flatten()
@@ -482,18 +483,16 @@ pub(crate) fn load_recent_repos(shared: &Shared) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn remember_recent_repo(shared: &Shared, path: &str) {
+pub(super) fn remember_recent_repo(db: &Db, path: &str) {
     let path = path.trim();
     if path.is_empty() {
         return;
     }
-    let mut items = load_recent_repos(shared);
+    let mut items = load_recent_repos(db);
     items.retain(|p| !crate::config::paths_eq(Path::new(p), Path::new(path)));
     items.insert(0, path.to_string());
     items.truncate(REPO_RECENT_MAX);
-    shared
-        .db
-        .meta_set(REPO_RECENT_META, &items.join("\n"))
+    db.meta_set(REPO_RECENT_META, &items.join("\n"))
         .or_log("db.meta_set");
 }
 
@@ -565,28 +564,31 @@ pub(super) fn reset_session(shared: &Shared, key: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn pin_session_provider(shared: &Shared, key: &str, name: &str) -> Result<()> {
-    if shared.db.get_task(key)?.is_none() {
+pub(super) fn pin_session_provider(db: &Db, key: &str, name: &str) -> Result<()> {
+    if db.get_task(key)?.is_none() {
         return Ok(());
     }
-    let sid = shared.db.task_session(key, name).ok().flatten();
-    shared
-        .db
-        .set_provider_session(key, Some(name), sid.as_deref())?;
-    shared.db.set_provider_hint(key, name)?;
+    let sid = db.task_session(key, name).ok().flatten();
+    db.set_provider_session(key, Some(name), sid.as_deref())?;
+    db.set_provider_hint(key, name)?;
     Ok(())
 }
 
-pub(super) fn set_session_provider(shared: &Shared, key: &str, name: &str) -> Result<()> {
-    let cfg = shared.config.snapshot();
+pub(super) fn set_session_provider(
+    config: &ConfigHandle,
+    db: &Db,
+    key: &str,
+    name: &str,
+) -> Result<()> {
+    let cfg = config.snapshot();
     if cfg.provider(name).is_none() {
         bail!("provider {name:?} is not in config");
     }
-    if shared.db.get_task(key)?.is_none() {
-        shared.db.meta_set(&format!("tui-pin:{key}"), name)?;
+    if db.get_task(key)?.is_none() {
+        db.meta_set(&format!("tui-pin:{key}"), name)?;
         return Ok(());
     }
-    pin_session_provider(shared, key, name)
+    pin_session_provider(db, key, name)
 }
 
 pub(super) async fn run_turn(
@@ -639,10 +641,10 @@ pub(crate) fn enqueue_turn(
         shared.db.set_task_role(key, "").or_log("db.set_task_role");
     }
     if let Some(p) = launch_pin {
-        pin_session_provider(shared, key, p)?;
+        pin_session_provider(&shared.db, key, p)?;
     } else if let Ok(Some(pending)) = shared.db.meta_get(&format!("tui-pin:{key}")) {
         if !pending.trim().is_empty() {
-            pin_session_provider(shared, key, pending.trim())?;
+            pin_session_provider(&shared.db, key, pending.trim())?;
             shared
                 .db
                 .meta_set(&format!("tui-pin:{key}"), "")
@@ -658,7 +660,7 @@ pub(super) async fn wait_turn(shared: &Arc<Shared>, key: &str) -> Result<()> {
     loop {
         scheduler::dispatch_key(shared, key).await?;
         ticks += 1;
-        if turn_is_idle(shared, key)? {
+        if turn_is_idle(&shared.db, &shared.run, key)? {
             return Ok(());
         }
         if ticks >= 3 {
@@ -675,11 +677,11 @@ pub(super) async fn wait_turn(shared: &Arc<Shared>, key: &str) -> Result<()> {
     }
 }
 
-pub(crate) fn turn_is_idle(shared: &Shared, key: &str) -> Result<bool> {
-    let inflight = crate::util::lock_or_recover(&shared.run.inflight).contains_key(key);
-    let task = shared.db.get_task(key)?;
+pub(crate) fn turn_is_idle(db: &Db, run_state: &RunState, key: &str) -> Result<bool> {
+    let inflight = crate::util::lock_or_recover(&run_state.inflight).contains_key(key);
+    let task = db.get_task(key)?;
     let status = task.as_ref().map(|t| t.status.as_str()).unwrap_or("");
-    let pending = shared.db.pending_messages(key).ok().unwrap_or_default();
+    let pending = db.pending_messages(key).ok().unwrap_or_default();
     Ok(!inflight
         && pending.is_empty()
         && matches!(

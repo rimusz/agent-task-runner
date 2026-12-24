@@ -456,13 +456,14 @@ fn a_chat_turn_sees_only_the_items_asked_for_in_that_chat() {
 fn an_item_for_a_task_that_was_not_queued_is_cancelled() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ITEMS_ON);
-    let id = items_cmds::item_for_new_task(&shared, 42, "k-x", "Try it").unwrap();
-    items_cmds::cancel_unqueued_item(&shared, Some(id), "k-x");
+    let id =
+        items_cmds::item_for_new_task(&shared.config, &shared.db, 42, "k-x", "Try it").unwrap();
+    items_cmds::cancel_unqueued_item(&shared.db, Some(id), "k-x");
     let it = shared.db.item_get(id).unwrap().unwrap();
     assert_eq!(it.status, crate::items::Status::Cancelled);
     assert_eq!(
         shared.db.item_comments(id).unwrap().pop().unwrap().body,
         "task k-x was not queued"
     );
-    items_cmds::cancel_unqueued_item(&shared, None, "k-y");
+    items_cmds::cancel_unqueued_item(&shared.db, None, "k-y");
 }

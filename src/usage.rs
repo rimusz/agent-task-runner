@@ -6,9 +6,9 @@
 //! Claude-style includes cache_write in the hit denominator; Codex does not
 //! (write was already inside the original inclusive input).
 
-use crate::app::Shared;
+use crate::app::ConfigHandle;
 use crate::config::Config;
-use crate::db::UsageDay;
+use crate::db::{Db, UsageDay};
 use crate::providers::hit_ratio_from_sums;
 use crate::tz::DisplayTz;
 use anyhow::{bail, Result};
@@ -553,16 +553,17 @@ pub fn report_from_days(
     }
 }
 
-pub fn report(shared: &Shared, period: &Period) -> Result<SavingsReport> {
-    report_filtered(shared, period, None)
+pub fn report(config: &ConfigHandle, db: &Db, period: &Period) -> Result<SavingsReport> {
+    report_filtered(config, db, period, None)
 }
 
 pub fn report_filtered(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     period: &Period,
     repo: Option<&str>,
 ) -> Result<SavingsReport> {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let tz = &cfg.display_timezone;
     let now = Timestamp::now();
     let (from, to) = period.range(tz, now)?;
@@ -580,7 +581,7 @@ pub fn report_filtered(
         }
         out
     });
-    let days = shared.db.usage_by_day_range_since(
+    let days = db.usage_by_day_range_since(
         &from.to_string(),
         &to.to_string(),
         tz,
@@ -588,7 +589,7 @@ pub fn report_filtered(
         since,
     )?;
     let mut report = report_from_days(&cfg, period, from, to, &days);
-    let details = shared.db.usage_detail_range(
+    let details = db.usage_detail_range(
         &from.to_string(),
         &to.to_string(),
         tz,
@@ -596,7 +597,7 @@ pub fn report_filtered(
         since,
     )?;
     apply_cache_splits(&cfg, &mut report, &details);
-    let miss_rows = shared.db.cache_miss_runs_range(
+    let miss_rows = db.cache_miss_runs_range(
         &from.to_string(),
         &to.to_string(),
         tz,

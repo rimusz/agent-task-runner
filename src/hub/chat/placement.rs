@@ -828,7 +828,7 @@ pub fn tend_turns(shared: &Shared) {
                 // A real give-up: the chat is told, not left waiting.
                 tracing::error!(task = %turn.key(), "hub: {} message(s) kept for the assistant turn could not reach worker {}; the chat is told", turn.held.len(), turn.worker);
                 crate::telegram::send_from_hub(
-                    shared,
+                    &shared.config, &shared.db,
                     crate::telegram::Outgoing {
                         chat_id: turn.chat,
                         text: format!(
@@ -841,8 +841,7 @@ pub fn tend_turns(shared: &Shared) {
                         callback_toast: None,
                         task_key: None,
                         thread_id: turn.thread,
-                    },
-                );
+                    });
             }
             shared.db.meta_delete(&meta).or_log("db.meta_delete");
         }
@@ -985,7 +984,7 @@ fn tend(shared: &Shared, cfg: &crate::config::Config, turn: &mut Turn) -> bool {
         // went by while the hub kept the message for a follow-up): done.
         Some(_) if turn.idle_since > 0 && t - turn.idle_since > IDLE_END_SECS => {
             let cfg_tg = cfg.telegram.clone();
-            crate::telegram::end_hub_interim(shared, &cfg_tg, turn.chat, turn.thread);
+            crate::telegram::end_hub_interim(&shared.db, &cfg_tg, turn.chat, turn.thread);
             false
         }
         Some(_) => {
@@ -1423,7 +1422,7 @@ fn move_turn(
                     continue;
                 }
                 o.thread_id = turn.thread;
-                crate::telegram::send_from_hub(shared, o);
+                crate::telegram::send_from_hub(&shared.config, &shared.db, o);
             }
             keep_for(&shared.db, turn.chat, turn.thread, &new.name);
             turn.clear_held();

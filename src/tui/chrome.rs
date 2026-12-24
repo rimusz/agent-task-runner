@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::ConfigHandle;
+use crate::db::Db;
 
 pub(super) fn native_cli_hint(shared: &Shared, key: &str) -> String {
     match proxy::current_kind_cli(shared, key) {
@@ -10,8 +12,8 @@ pub(super) fn native_cli_hint(shared: &Shared, key: &str) -> String {
     }
 }
 
-pub(super) fn warn_if_no_provider(shared: &Shared, oneshot: bool) -> Result<()> {
-    let cfg = shared.config.snapshot();
+pub(super) fn warn_if_no_provider(config: &ConfigHandle, oneshot: bool) -> Result<()> {
+    let cfg = config.snapshot();
     let Some(msg) = crate::init::no_provider_next_steps(&cfg) else {
         return Ok(());
     };
@@ -35,11 +37,11 @@ pub(super) fn warn_if_no_provider(shared: &Shared, oneshot: bool) -> Result<()> 
 
 pub fn banner_text(shared: &Shared, key: &str) -> String {
     let status = composer_status_line(shared, key);
-    let ws = load_workspace(shared, key).unwrap_or(Workspace {
+    let ws = load_workspace(&shared.db, key).unwrap_or(Workspace {
         kind: WorkspaceKind::None,
         repo: None,
     });
-    let workspace = workspace_chrome_line(shared, &ws);
+    let workspace = workspace_chrome_line(&shared.config, &shared.db, &ws);
     let head = match session_chrome_label(key) {
         None => format!("atr tui · {status} · {workspace}"),
         Some(name) => format!("atr tui  {name} · {status} · {workspace}"),
@@ -89,9 +91,9 @@ pub(super) fn print_oneshot(out: &TurnResult) -> Result<()> {
 
 /// Honest workspace chrome: `answer-only` | `dir <path>` | `git <name|path> [@ branch]`.
 /// Never paints process cwd as the workspace when [`WorkspaceKind::None`].
-pub(crate) fn workspace_chrome_line(shared: &Shared, ws: &Workspace) -> String {
-    let mut line = workspace_kind_text(shared, ws);
-    if tui_serve_loaded(shared) {
+pub(crate) fn workspace_chrome_line(config: &ConfigHandle, db: &Db, ws: &Workspace) -> String {
+    let mut line = workspace_kind_text(config, ws);
+    if tui_serve_loaded(config, db) {
         line.push_str(" · serve");
     }
     line
@@ -104,7 +106,12 @@ pub(super) fn append_limit_notice(shared: &Shared, key: &str, line: &mut String)
 }
 
 /// Test helper: chrome for an explicit kind/path (ignores session meta).
-pub fn workspace_chrome_for(shared: &Shared, kind: &str, repo: Option<&str>) -> Result<String> {
+pub fn workspace_chrome_for(
+    config: &ConfigHandle,
+    db: &Db,
+    kind: &str,
+    repo: Option<&str>,
+) -> Result<String> {
     let ws = match kind {
         "none" => Workspace {
             kind: WorkspaceKind::None,
@@ -120,10 +127,10 @@ pub fn workspace_chrome_for(shared: &Shared, kind: &str, repo: Option<&str>) -> 
         },
         other => bail!("unknown workspace kind {other}"),
     };
-    Ok(workspace_chrome_line(shared, &ws))
+    Ok(workspace_chrome_line(config, db, &ws))
 }
 
-pub(super) fn workspace_kind_text(shared: &Shared, ws: &Workspace) -> String {
+pub(super) fn workspace_kind_text(config: &ConfigHandle, ws: &Workspace) -> String {
     match ws.kind {
         WorkspaceKind::None => "answer-only".into(),
         WorkspaceKind::Dir => {
@@ -133,7 +140,7 @@ pub(super) fn workspace_kind_text(shared: &Shared, ws: &Workspace) -> String {
         WorkspaceKind::Git => {
             let path = ws.repo.as_deref().unwrap_or("");
             let p = Path::new(path);
-            let cfg = shared.config.snapshot();
+            let cfg = config.snapshot();
             let label = cfg
                 .repo_for_path(p)
                 .map(|r| r.name)
@@ -156,26 +163,25 @@ pub(super) fn workspace_kind_text(shared: &Shared, ws: &Workspace) -> String {
     }
 }
 
-pub(super) fn tui_serve_loaded(shared: &Shared) -> bool {
-    if shared
-        .db
+pub(super) fn tui_serve_loaded(config: &ConfigHandle, db: &Db) -> bool {
+    if db
         .live_owner_kind(crate::owner::KIND_SERVE)
         .unwrap_or(false)
     {
         return true;
     }
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     if crate::util::pidfile_owner_alive(&cfg) {
         return true;
     }
-    let label = crate::service::launchd_label_for(&shared.config.path);
+    let label = crate::service::launchd_label_for(&config.path);
     crate::service::service_loaded(&label)
         || crate::service::service_loaded(crate::service::LAUNCHD_LABEL)
 }
 
 pub(super) fn status_text(shared: &Shared, key: &str, ws: &Workspace) -> String {
     let chrome = session_chrome(shared, key).footer_line(key);
-    let workspace = workspace_chrome_line(shared, ws);
+    let workspace = workspace_chrome_line(&shared.config, &shared.db, ws);
     let mut line = if chrome.is_empty() {
         workspace
     } else {
@@ -221,7 +227,7 @@ pub(super) fn session_chrome(shared: &Shared, key: &str) -> SessionChrome {
         (!cli.as_os_str().is_empty()).then_some(cli.as_path()),
         &[
             session_model_for(&shared.db, key, &provider),
-            last_run_model_for(shared, key, &provider),
+            last_run_model_for(&shared.config, &shared.db, key, &provider),
             cfg.provider(&provider)
                 .map(|p| p.model.clone())
                 .filter(|s| !s.is_empty()),
@@ -268,7 +274,7 @@ pub(super) fn session_chrome(shared: &Shared, key: &str) -> SessionChrome {
 /// Line-mode / `/status` chrome: `key · provider / model · tok · cache · workspace`.
 /// Same session provider+model as [`composer_status_line`].
 pub fn footer_line(shared: &Shared, key: &str) -> String {
-    let ws = load_workspace(shared, key).unwrap_or(Workspace {
+    let ws = load_workspace(&shared.db, key).unwrap_or(Workspace {
         kind: WorkspaceKind::None,
         repo: None,
     });

@@ -29,6 +29,8 @@
 //! `atr init`) when config is missing, then continues. Non-TTY / CI
 //! fails with a pointer to `atr init` / `atr init --yes`.
 
+use crate::app::{ConfigHandle, Shared, SubmitOpts};
+use crate::db::Db;
 use crate::util::ResultLogExt;
 mod chrome;
 mod history;
@@ -38,8 +40,6 @@ mod session;
 mod slash;
 mod ui;
 
-use crate::app::{Shared, SubmitOpts};
-use crate::db::Db;
 use crate::providers::{cache_hit_ratio, UsageNumbers};
 use crate::scheduler;
 use crate::task::{self, OutputKind, WorkspaceKind};
@@ -155,7 +155,7 @@ pub async fn run(shared: Arc<Shared>, opts: TuiOpts) -> Result<ExitCode> {
     if opts.new {
         reset_session(&shared, &key)?;
         save_workspace(
-            &shared,
+            &shared.db,
             &key,
             &Workspace {
                 kind: WorkspaceKind::None,
@@ -163,10 +163,10 @@ pub async fn run(shared: Arc<Shared>, opts: TuiOpts) -> Result<ExitCode> {
             },
         );
     }
-    let ws = resolve_workspace(&shared, &key, &opts)?;
-    save_workspace(&shared, &key, &ws);
+    let ws = resolve_workspace(&shared.config, &shared.db, &key, &opts)?;
+    save_workspace(&shared.db, &key, &ws);
     warn_if_no_provider(
-        &shared,
+        &shared.config,
         opts.require_prompt || opts.prompt.as_deref().is_some_and(|s| !s.trim().is_empty()),
     )?;
 
@@ -204,7 +204,7 @@ pub async fn run_session_turn(
     text: &str,
 ) -> Result<TurnResult> {
     let key = tui_task_key(session)?;
-    let ws = load_workspace(&shared, &key).unwrap_or(Workspace {
+    let ws = load_workspace(&shared.db, &key).unwrap_or(Workspace {
         kind: WorkspaceKind::None,
         repo: None,
     });
@@ -346,7 +346,7 @@ pub(crate) fn step_line(
         Some(slash::Slash::New) => {
             reset_session(shared, key)?;
             if let Some(p) = pin {
-                pin_session_provider(shared, key, p)?;
+                pin_session_provider(&shared.db, key, p)?;
             }
             Ok(Step::Note(format!("new session {key}")))
         }
@@ -439,7 +439,7 @@ pub(crate) fn apply_knob_pick(
     match knobs::parse_knob(knob, &kind, &picked) {
         Ok(value) => {
             knobs::store_knob(&shared.db, key, &provider, knob, value.as_deref())?;
-            let ws = load_workspace(shared, key).unwrap_or(Workspace {
+            let ws = load_workspace(&shared.db, key).unwrap_or(Workspace {
                 kind: WorkspaceKind::None,
                 repo: None,
             });
@@ -456,7 +456,7 @@ pub(crate) fn apply_knob_pick(
 
 pub(super) fn set_model_note(shared: &Shared, key: &str, name: &str) -> Result<Step> {
     store_session_model(shared, key, name)?;
-    let ws = load_workspace(shared, key).unwrap_or(Workspace {
+    let ws = load_workspace(&shared.db, key).unwrap_or(Workspace {
         kind: WorkspaceKind::None,
         repo: None,
     });
@@ -473,16 +473,20 @@ pub(crate) fn apply_repo_pick(
     input: &str,
 ) -> Result<Step> {
     reload_tui_config(shared);
-    let list = repo_choices(shared, ws);
+    let list = repo_choices(&shared.config, &shared.db, ws);
     let tokens: Vec<String> = list.iter().map(|r| r.token.clone()).collect();
     let spec = slash::pick_choice(&tokens, input).unwrap_or_else(|| input.trim().to_string());
     if spec.is_empty() {
         return Ok(Step::OpenRepoPicker);
     }
-    match resolve_repo_spec(shared, &spec) {
+    match resolve_repo_spec(&shared.config, &spec) {
         Ok(next) => {
             switch_workspace(shared, key, ws, next)?;
-            Ok(Step::Note(workspace_chrome_line(shared, ws)))
+            Ok(Step::Note(workspace_chrome_line(
+                &shared.config,
+                &shared.db,
+                ws,
+            )))
         }
         Err(e) => Ok(Step::Note(format!(
             "{e:#}.\n{}",
@@ -493,17 +497,21 @@ pub(crate) fn apply_repo_pick(
 
 pub(super) fn repo_picker_text(shared: &Shared, ws: &Workspace) -> String {
     reload_tui_config(shared);
-    slash::repo_pick_usage(&repo_choices(shared, ws))
+    slash::repo_pick_usage(&repo_choices(&shared.config, &shared.db, ws))
 }
 
-pub(crate) fn repo_choices(shared: &Shared, ws: &Workspace) -> Vec<slash::RepoChoice> {
-    let cfg = shared.config.snapshot();
+pub(crate) fn repo_choices(
+    config: &ConfigHandle,
+    db: &Db,
+    ws: &Workspace,
+) -> Vec<slash::RepoChoice> {
+    let cfg = config.snapshot();
     let current = ws
         .repo
         .as_deref()
         .filter(|_| ws.kind == WorkspaceKind::Git)
         .map(Path::new);
-    slash::list_repos(&cfg, current, &load_recent_repos(shared))
+    slash::list_repos(&cfg, current, &load_recent_repos(db))
 }
 
 pub(super) fn model_picker_text(shared: &Shared, key: &str, ws: &Workspace) -> String {
@@ -643,7 +651,7 @@ pub async fn submit_parked_turn(
         return Ok(None);
     };
     let key = tui_task_key(session)?;
-    let ws = load_workspace(&shared, &key).unwrap_or(Workspace {
+    let ws = load_workspace(&shared.db, &key).unwrap_or(Workspace {
         kind: WorkspaceKind::None,
         repo: None,
     });
@@ -681,7 +689,7 @@ pub fn classify_line(line: &str) -> &'static str {
 /// Run a TUI slash/chat classify+apply without spawning a turn.
 /// Returns `turn` only when the line would enqueue a provider run.
 pub fn preview_line(shared: &Shared, key: &str, line: &str) -> Result<String> {
-    let mut ws = load_workspace(shared, key).unwrap_or(Workspace {
+    let mut ws = load_workspace(&shared.db, key).unwrap_or(Workspace {
         kind: WorkspaceKind::None,
         repo: None,
     });
@@ -718,7 +726,7 @@ pub(crate) fn apply_provider_pick(
     match slash::pick_choice(&names, input) {
         Some(name) => {
             let prev = proxy::current_kind_cli(shared, key);
-            set_session_provider(shared, key, &name)?;
+            set_session_provider(&shared.config, &shared.db, key, &name)?;
             if let Some((kind, cli, _)) = prev {
                 let same = proxy::current_kind_cli(shared, key)
                     .is_some_and(|(k, c, _)| k == kind && c == cli);

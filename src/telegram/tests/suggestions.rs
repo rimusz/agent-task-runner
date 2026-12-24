@@ -232,12 +232,16 @@ fn the_budget_is_taken_once_even_by_two_callers() {
         .db
         .meta_set(&format!("suggestions.turns.{day}"), "1")
         .unwrap();
-    assert!(crate::telegram::suggestions::claim_turn(&shared, &cfg, now)
-        .unwrap()
-        .is_ok());
-    assert!(crate::telegram::suggestions::claim_turn(&shared, &cfg, now)
-        .unwrap()
-        .is_err());
+    assert!(
+        crate::telegram::suggestions::claim_turn(&shared.db, &cfg, now)
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        crate::telegram::suggestions::claim_turn(&shared.db, &cfg, now)
+            .unwrap()
+            .is_err()
+    );
     assert_eq!(
         shared
             .db
@@ -305,11 +309,13 @@ fn a_second_tick_that_read_the_same_due_time_does_not_run_the_pass() {
     // The winner moves the planned pass from the time both ticks read.
     let later =
         crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24));
-    assert!(crate::telegram::suggestions::claim_pass(&shared, seen.as_deref(), &later).unwrap());
+    assert!(crate::telegram::suggestions::claim_pass(&shared.db, seen.as_deref(), &later).unwrap());
     // The second tick still holds the old time: it loses and changes nothing.
     let other =
         crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(48));
-    assert!(!crate::telegram::suggestions::claim_pass(&shared, seen.as_deref(), &other).unwrap());
+    assert!(
+        !crate::telegram::suggestions::claim_pass(&shared.db, seen.as_deref(), &other).unwrap()
+    );
     assert_eq!(
         shared.db.meta_get("suggestions.next_at").unwrap(),
         Some(later)
@@ -377,7 +383,7 @@ fn a_pass_now_that_loses_the_claim_queues_nothing() {
     // A due tick (here or in another process) takes the pass first.
     let later =
         crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24));
-    assert!(crate::telegram::suggestions::claim_pass(&shared, seen.as_deref(), &later).unwrap());
+    assert!(crate::telegram::suggestions::claim_pass(&shared.db, seen.as_deref(), &later).unwrap());
     let out = crate::telegram::suggestions::pass_now_from(&shared, &cfg, seen).unwrap();
     assert_eq!(out, Err(crate::telegram::suggestions::Skip::Taken));
     assert!(shared
@@ -454,8 +460,8 @@ fn a_refused_pass_now_before_the_first_tick_leaves_the_plan_free() {
     let fresh = harness_shared_with(ON);
     let later =
         crate::rfc3339::millis(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24));
-    assert!(crate::telegram::suggestions::claim_pass(&fresh, None, &later).unwrap());
-    crate::telegram::suggestions::unclaim_pass(&fresh, None, &later);
+    assert!(crate::telegram::suggestions::claim_pass(&fresh.db, None, &later).unwrap());
+    crate::telegram::suggestions::unclaim_pass(&fresh.db, None, &later);
     assert!(say(&fresh, "/suggestions now")
         .text
         .contains("Looking around"));

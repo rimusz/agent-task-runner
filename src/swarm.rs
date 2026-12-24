@@ -11,7 +11,7 @@
 //!    queue and owner-only auth as `steer_task`, logging the message on both
 //!    sender and recipient.
 
-use crate::app::Shared;
+use crate::app::{RunState, Shared};
 use crate::config::{Config, Provider};
 use crate::db::{Db, Task};
 use crate::task::WorkspaceKind;
@@ -764,13 +764,11 @@ pub(crate) fn format_overlap_note(
     )
 }
 
-fn task_is_active_for_overlap(shared: &Shared, key: &str) -> bool {
-    if crate::util::lock_or_recover(&shared.run.inflight).contains_key(key) {
+fn task_is_active_for_overlap(db: &Db, run_state: &RunState, key: &str) -> bool {
+    if crate::util::lock_or_recover(&run_state.inflight).contains_key(key) {
         return true;
     }
-    shared
-        .db
-        .get_task(key)
+    db.get_task(key)
         .ok()
         .flatten()
         .is_some_and(|t| matches!(t.status.as_str(), "running" | "queued"))
@@ -796,7 +794,7 @@ pub fn check_overlaps_sync(shared: &Shared, only_repo: Option<&Path>) -> usize {
                 continue;
             }
         }
-        if !task_is_active_for_overlap(shared, &entry.key) {
+        if !task_is_active_for_overlap(&shared.db, &shared.run, &entry.key) {
             continue;
         }
         let Ok(Some(task)) = shared.db.get_task(&entry.key) else {
@@ -979,8 +977,8 @@ fn task_repo_canon(cfg: &Config, task: &Task) -> Option<PathBuf> {
     None
 }
 
-fn task_is_running_now(shared: &Shared, task: &Task) -> bool {
-    crate::util::lock_or_recover(&shared.run.inflight).contains_key(&task.key)
+fn task_is_running_now(run_state: &RunState, task: &Task) -> bool {
+    crate::util::lock_or_recover(&run_state.inflight).contains_key(&task.key)
         || task.status == "running"
 }
 
@@ -1022,7 +1020,7 @@ pub fn send_task_message(shared: &Shared, req: TaskMessageRequest) -> Result<Tas
     let Some(from_task) = shared.db.get_task(&from_key)? else {
         bail!("unknown sender task {from_key}");
     };
-    if !task_is_running_now(shared, &from_task) {
+    if !task_is_running_now(&shared.run, &from_task) {
         bail!(
             "sender task {from_key} is not running (status: {})",
             from_task.status
@@ -1057,7 +1055,7 @@ pub fn send_task_message(shared: &Shared, req: TaskMessageRequest) -> Result<Tas
                         t.role.as_str(),
                         "arm" | "compare" | "parent" | "reflect" | "plan"
                     )
-                    && task_is_running_now(shared, t)
+                    && task_is_running_now(&shared.run, t)
                     && task_repo_canon(&cfg, t).as_deref() == Some(from_repo.as_path())
             })
             .collect();
@@ -1078,7 +1076,7 @@ pub fn send_task_message(shared: &Shared, req: TaskMessageRequest) -> Result<Tas
         {
             bail!("task {to_key} is not on the same repo as {from_key}");
         }
-        if !task_is_running_now(shared, &to_task) {
+        if !task_is_running_now(&shared.run, &to_task) {
             bail!("task {to_key} is not running (status: {})", to_task.status);
         }
         if opted_out(&cfg, &to_task) {

@@ -143,7 +143,7 @@ fn providers_list_shows_the_chat_assistant_order() {
     let shared = harness_shared();
     shared.config.write().telegram.assistant.providers =
         vec!["grok".into(), "agy".into(), "spark".into()];
-    let text = format::format_providers(&shared);
+    let text = format::format_providers(&shared.config, &shared.db);
     assert!(text.ends_with("Chat: grok > agy > spark\n"), "{text}");
     let mut cfg = shared.config.snapshot();
     cfg.telegram.assistant.providers.clear();
@@ -2459,7 +2459,7 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
         "not taken, sent again: {snap}"
     );
     // Its CLI took it (a session came back).
-    commit_snapshot_hash(&shared, "tg77", "s1");
+    commit_snapshot_hash(&shared.db, "tg77", "s1");
     // The next turn resumes its session: doctor and config are the same.
     let (snap, _) = rt.block_on(assistant_snapshot_timed(
         &shared,
@@ -2474,7 +2474,7 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
         Some(("tg77", Some("other-provider-session"))),
     ));
     assert!(snap.contains("MARK-DOCTOR"), "{snap}");
-    commit_snapshot_hash(&shared, "tg77", "s1");
+    commit_snapshot_hash(&shared.db, "tg77", "s1");
     // A changed report goes again in full, and again after a turn whose
     // CLI failed to start.
     note_doctor_report(&shared.config.path, "warn  config   MARK-CHANGED\n".into());
@@ -2488,7 +2488,7 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
         Some(("tg77", Some("s1"))),
     ));
     assert!(snap.contains("MARK-CHANGED"), "{snap}");
-    commit_snapshot_hash(&shared, "tg77", "s1");
+    commit_snapshot_hash(&shared.db, "tg77", "s1");
     let (snap, _) = rt.block_on(assistant_snapshot_timed(
         &shared,
         Some(("tg77", Some("s1"))),
@@ -2642,7 +2642,7 @@ fn reply_to_task_card_queues_followup_on_that_task_key() {
     shared.db.set_status("demo-fix", "running").unwrap();
     let card = handle_update(&shared, &priv_msg("/task demo-fix")).unwrap();
     assert_eq!(card[0].task_key.as_deref(), Some("demo-fix"));
-    bind_task_message(&shared, 42, 77, "demo-fix");
+    bind_task_message(&shared.config, &shared.db, 42, 77, "demo-fix");
     let reply = json!({
         "message": {
             "chat": {"id": 42, "type": "private"},
@@ -2805,7 +2805,7 @@ fn diff_command_inline_expandable_when_small_and_document_when_large() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
     seed_done_task(&shared, "df-small", SMALL_DIFF, "", "");
-    match task_card::diff_reply(&shared, 42, "df-small") {
+    match task_card::diff_reply(&shared.config, &shared.db, 42, "df-small") {
         task_card::DiffReply::Inline(h) => {
             assert!(
                 h.contains("<blockquote expandable><pre><code class=\"language-diff\">"),
@@ -2817,7 +2817,7 @@ fn diff_command_inline_expandable_when_small_and_document_when_large() {
     }
     let big = format!("{SMALL_DIFF}{}", "+line of added text\n".repeat(400));
     seed_done_task(&shared, "df-big", &big, "", "");
-    match task_card::diff_reply(&shared, 42, "df-big") {
+    match task_card::diff_reply(&shared.config, &shared.db, 42, "df-big") {
         task_card::DiffReply::Document { name, bytes, .. } => {
             assert_eq!(name, "df-big.diff");
             assert!(bytes.len() > 2500);
@@ -2830,7 +2830,7 @@ fn diff_command_inline_expandable_when_small_and_document_when_large() {
     assert_eq!(out[0].text, "unknown task nope");
     seed_done_task(&shared, "df-none", "", "", "");
     assert!(matches!(
-        task_card::diff_reply(&shared, 42, "df-none"),
+        task_card::diff_reply(&shared.config, &shared.db, 42, "df-none"),
         task_card::DiffReply::Message(_)
     ));
 }
@@ -2851,7 +2851,7 @@ fn diff_output_redacts_shadow_env_and_token_patterns() {
         &format!("done ghp_{}", "c".repeat(36)),
         "",
     );
-    match task_card::diff_reply(&shared, 42, "df-leak") {
+    match task_card::diff_reply(&shared.config, &shared.db, 42, "df-leak") {
         task_card::DiffReply::Inline(h) => {
             assert!(!h.contains("ghp_aaaa"), "{h}");
             assert!(!h.contains("sk-bbbb"), "{h}");
@@ -2897,8 +2897,8 @@ fn telegram_add_reply_delivers_even_when_events_excludes_finished() {
         )
         .unwrap();
     let task = shared.db.get_task("add-1").unwrap().unwrap();
-    let o =
-        task_card::task_reply_outgoing(&shared, &task, "All done").expect("delivered to chat 42");
+    let o = task_card::task_reply_outgoing(&shared.config, &shared.db, &task, "All done")
+        .expect("delivered to chat 42");
     assert_eq!(o.chat_id, 42);
     assert_eq!(o.task_key.as_deref(), Some("add-1"));
     assert!(o.text.contains("All done"), "{}", o.text);
@@ -2917,7 +2917,7 @@ fn telegram_add_reply_delivers_even_when_events_excludes_finished() {
         )
         .unwrap();
     let other = shared.db.get_task("add-2").unwrap().unwrap();
-    assert!(task_card::task_reply_outgoing(&shared, &other, "x").is_none());
+    assert!(task_card::task_reply_outgoing(&shared.config, &shared.db, &other, "x").is_none());
 }
 
 const CODE_REPO_CFG: &str = r#"
@@ -3014,7 +3014,7 @@ fn code_confirm_auto_pr_sets_output_kind_pr_and_notifies_telegram() {
     // The chat is the delivery target, so the PR link goes back to it.
     let mut done_task = shared.db.get_task(&t.key).unwrap().unwrap();
     done_task.result_pr_url = "https://github.com/o/demo/pull/5".into();
-    let o = task_card::task_reply_outgoing(&shared, &done_task, "ok").unwrap();
+    let o = task_card::task_reply_outgoing(&shared.config, &shared.db, &done_task, "ok").unwrap();
     assert_eq!(o.chat_id, 42);
     // Misuse is refused up front.
     let bad = handle_update(&shared, &priv_msg("/add --pr what is 2+2?")).unwrap();
@@ -3247,7 +3247,7 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
     );
 
     // While still unreadable, `/diff` reports unavailable cleanly.
-    match task_card::diff_reply(&shared, 42, "df-retry") {
+    match task_card::diff_reply(&shared.config, &shared.db, 42, "df-retry") {
         task_card::DiffReply::Message(m) => {
             assert!(m.contains(crate::output::GIT_DIFF_UNAVAILABLE), "{m}");
         }
@@ -3256,7 +3256,7 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
 
     // Restore the index: `/diff` retries live and renders the real diff.
     std::fs::write(&index_path, saved_index).unwrap();
-    match task_card::diff_reply(&shared, 42, "df-retry") {
+    match task_card::diff_reply(&shared.config, &shared.db, 42, "df-retry") {
         task_card::DiffReply::Inline(s) => {
             assert!(s.contains("README.md") || s.contains("changed"), "{s}");
         }
@@ -3425,7 +3425,7 @@ fn test_result_card_formats_pass_and_fail_verdicts_with_rerun_button() {
 
     let pass_text =
         "VERDICT: PASS\nSummary: 72 passed, 0 failed\nrunning 72 tests\ntest result: ok";
-    let o = task_card::task_reply_outgoing(&shared, &task, pass_text).unwrap();
+    let o = task_card::task_reply_outgoing(&shared.config, &shared.db, &task, pass_text).unwrap();
     assert!(o.text.contains("🧪 <b>Proof PASS</b>"), "{}", o.text);
     assert!(o.text.contains("<b>Verdict:</b> PASS"), "{}", o.text);
     assert!(o.text.contains("72 passed, 0 failed"), "{}", o.text);
@@ -3436,7 +3436,7 @@ fn test_result_card_formats_pass_and_fail_verdicts_with_rerun_button() {
     assert!(cbs.iter().all(|c| c.len() <= 64));
 
     let fail_text = "VERDICT: FAIL\nSummary: sign-in step failed <badly>";
-    let o = task_card::task_reply_outgoing(&shared, &task, fail_text).unwrap();
+    let o = task_card::task_reply_outgoing(&shared.config, &shared.db, &task, fail_text).unwrap();
     assert!(o.text.contains("❌ <b>Proof FAIL</b>"), "{}", o.text);
     assert!(
         o.text.contains("sign-in step failed &lt;badly&gt;"),
@@ -5163,7 +5163,7 @@ fn the_hour_notice_clears_the_button_and_never_stays_silent() {
     // After an hour: the text changes and the button goes.
     up(NO_ANSWER_SECS + 60);
     let bodies = tg(vec![200]);
-    assert_eq!(expire_hub_interims(&shared, &cfg(), now), 1);
+    assert_eq!(expire_hub_interims(&shared.db, &cfg(), now), 1);
     let b = bodies.lock().unwrap().clone();
     assert!(
         b[0].contains("No answer came") && b[0].contains("\"inline_keyboard\":[]"),
@@ -5172,7 +5172,7 @@ fn the_hour_notice_clears_the_button_and_never_stays_silent() {
     // An edit that fails is tried again; the record stays meanwhile.
     up(NO_ANSWER_SECS + 60);
     tg(vec![400]);
-    assert_eq!(expire_hub_interims(&shared, &cfg(), now), 0);
+    assert_eq!(expire_hub_interims(&shared.db, &cfg(), now), 0);
     assert!(shared
         .db
         .meta_get("telegram_interim:42")
@@ -5181,7 +5181,7 @@ fn the_hour_notice_clears_the_button_and_never_stays_silent() {
     // Still failing an hour later: taken down, and said in a new message.
     up(2 * NO_ANSWER_SECS + 60);
     let bodies = tg(vec![400, 200, 200]);
-    assert_eq!(expire_hub_interims(&shared, &cfg(), now), 1);
+    assert_eq!(expire_hub_interims(&shared.db, &cfg(), now), 1);
     let b = bodies.lock().unwrap().clone();
     assert_eq!(b.len(), 3, "{b:?}");
     assert!(b[1].contains("\"message_id\":77"), "deleted: {b:?}");

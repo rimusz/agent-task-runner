@@ -295,9 +295,10 @@ async fn prepare_task_and_provider(
     }
     if assistant {
         let (s2, k2, p2) = (shared.clone(), key.clone(), provider.name.clone());
-        let _ =
-            tokio::task::spawn_blocking(move || crate::telegram::assistant_started(&s2, &k2, &p2))
-                .await;
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::telegram::assistant_started(&s2.config, &s2.db, &k2, &p2)
+        })
+        .await;
     }
 
     Ok(Some(PreparedTask {
@@ -1952,7 +1953,7 @@ async fn record_usage_and_cache(
             .set_provider_session(&key, Some(&provider.name), Some(sid))?;
         if assistant {
             // #540: this session took the snapshot it was sent.
-            crate::telegram::commit_snapshot_hash(shared, &key, sid);
+            crate::telegram::commit_snapshot_hash(&shared.db, &key, sid);
         }
     } else {
         let own = shared.db.task_session(&key, &provider.name)?;

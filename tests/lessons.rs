@@ -305,9 +305,15 @@ async fn unavailable_or_over_quota_reflect_provider_is_skipped() {
     h.shared.config.write().lessons.provider = "grok".into(); // disabled
     h.submit("demo-421", "fails verify");
     h.wait_status("demo-421", &["needs_attention"], 10000).await;
-    let r = atr::lessons::reflect(&h.shared, "demo-421", "verify_failed", None)
-        .await
-        .unwrap();
+    let r = atr::lessons::reflect(
+        &h.shared.config,
+        &h.shared.db,
+        "demo-421",
+        "verify_failed",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(r.skipped.as_deref(), Some("no reflect provider available"));
 
     // Over quota on the driver: skipped, nothing stored, task untouched.
@@ -327,9 +333,15 @@ async fn unavailable_or_over_quota_reflect_provider_is_skipped() {
             threshold: 0.5,
         }];
     }
-    let r = atr::lessons::reflect(&h.shared, "demo-421", "verify_failed", None)
-        .await
-        .unwrap();
+    let r = atr::lessons::reflect(
+        &h.shared.config,
+        &h.shared.db,
+        "demo-421",
+        "verify_failed",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(r.skipped.as_deref(), Some("reflect provider over quota"));
     assert!(h.shared.db.list_lessons(None).unwrap().is_empty());
     assert_eq!(

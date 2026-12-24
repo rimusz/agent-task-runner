@@ -7,7 +7,7 @@
 //! never into plan / review / reflect runs or the Telegram assistant. Lesson
 //! text is scrubbed for secrets and instruction-like content before storing.
 
-use crate::app::Shared;
+use crate::app::{ConfigHandle, Shared};
 use crate::config::{Config, Provider};
 use crate::db::{Db, Lesson, NewLesson, Task};
 use anyhow::{bail, Context, Result};
@@ -605,7 +605,7 @@ Reply with JSON only: {{\"lessons\":[{{\"text\":\"…\",\"why\":\"…\"}}]}}\n\n
 /// the task; all gating happens inside [`reflect`].
 pub fn spawn_reflect(shared: Arc<Shared>, key: String, signal: &'static str, run_id: Option<i64>) {
     tokio::spawn(async move {
-        match reflect(&shared, &key, signal, run_id).await {
+        match reflect(&shared.config, &shared.db, &key, signal, run_id).await {
             Ok(r) if r.skipped.is_none() => tracing::info!(
                 task = %key,
                 signal,
@@ -624,12 +624,13 @@ pub fn spawn_reflect(shared: Arc<Shared>, key: String, signal: &'static str, run
 /// under the hidden task `<key>-reflect`, parse its JSON and store lessons
 /// whose evidence (task key, run id, signal) comes from atr's own records.
 pub async fn reflect(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     key: &str,
     signal: &str,
     evidence_run: Option<i64>,
 ) -> Result<ReflectReport> {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let mut report = ReflectReport {
         signal: signal.to_string(),
         ..Default::default()
@@ -638,7 +639,7 @@ pub async fn reflect(
         r.skipped = Some(why.to_string());
         Ok(r)
     };
-    let Some(task) = shared.db.get_task(key)? else {
+    let Some(task) = db.get_task(key)? else {
         return skip(report, "unknown task");
     };
     if !cfg.lessons.on.iter().any(|s| s == signal) {
@@ -653,11 +654,11 @@ pub async fn reflect(
     if !git || !cfg.lessons_enabled_for(&task) {
         return skip(report, "lessons off for this repo");
     }
-    let Some(mut provider) = reflect_provider(&cfg, &shared.db) else {
+    let Some(mut provider) = reflect_provider(&cfg, db) else {
         if cfg.lessons.provider.is_empty() {
             if let Some(drv) = cfg.driver_name().and_then(|n| cfg.provider(&n)) {
                 if drv.enabled
-                    && crate::quota::over_quota(&shared.db, drv, &crate::clock::Clock::system())
+                    && crate::quota::over_quota(db, drv, &crate::clock::Clock::system())
                         .unwrap_or(false)
                 {
                     report.provider = drv.name.clone();
@@ -668,17 +669,15 @@ pub async fn reflect(
         return skip(report, "no reflect provider available");
     };
     report.provider = provider.name.clone();
-    if crate::quota::over_quota(&shared.db, &provider, &crate::clock::Clock::system())
-        .unwrap_or(false)
-    {
+    if crate::quota::over_quota(db, &provider, &crate::clock::Clock::system()).unwrap_or(false) {
         return skip(report, "reflect provider over quota");
     }
     let repo = cfg.task_repo_name(&task);
-    if let Err(e) = shared.db.expire_lessons(&cutoff(cfg.lessons.ttl)) {
+    if let Err(e) = db.expire_lessons(&cutoff(cfg.lessons.ttl)) {
         tracing::warn!(key = %key, "lessons reflect could not expire old lessons: {e:#}");
     }
 
-    let runs = shared.db.list_runs(Some(key)).unwrap_or_default();
+    let runs = db.list_runs(Some(key)).unwrap_or_default();
     let last = runs.last();
     let wt = task
         .worktree
@@ -688,7 +687,7 @@ pub async fn reflect(
     let record = crate::util::blocking_here(|| {
         crate::handoff::build_for_switch(
             &cfg,
-            &shared.db,
+            db,
             key,
             &task,
             &wt,
@@ -699,12 +698,12 @@ pub async fn reflect(
         )
     })
     .unwrap_or_default();
-    let existing = shared.db.list_lessons(Some(&repo))?;
+    let existing = db.list_lessons(Some(&repo))?;
     let prompt = reflect_prompt(signal, key, runs.len(), &existing, &record);
 
     // Hidden internal task so the run shows up in usage and quotas.
     let rkey = reflect_key(key);
-    shared.db.upsert_task_spec(
+    db.upsert_task_spec(
         &rkey,
         "",
         None,
@@ -713,8 +712,8 @@ pub async fn reflect(
         None,
         Some("cli"),
     )?;
-    shared.db.set_task_role(&rkey, REFLECT_ROLE)?;
-    shared.db.set_status(&rkey, "running")?;
+    db.set_task_role(&rkey, REFLECT_ROLE)?;
+    db.set_status(&rkey, "running")?;
     let root = cfg
         .state_db
         .parent()
@@ -723,13 +722,11 @@ pub async fn reflect(
     let dir = root.join("reflect").join(&rkey);
     std::fs::create_dir_all(&dir)?;
     apply_reflect_args(&mut provider);
-    let run_id = shared
-        .db
-        .start_run(&rkey, &provider.name, &provider.model)?;
-    let turn_id = shared.db.start_turn(run_id, &rkey)?;
+    let run_id = db.start_run(&rkey, &provider.name, &provider.model)?;
+    let turn_id = db.start_turn(run_id, &rkey)?;
     let files_dir = crate::runner::runtime_files_dir(&cfg.state_db, &rkey, &dir, true);
     let result = crate::runner::run_cli(
-        &shared.db,
+        db,
         &cfg,
         &provider,
         &dir,
@@ -751,32 +748,30 @@ pub async fn reflect(
     let result = match result {
         Ok(r) => r,
         Err(e) => {
-            record_reflect_failure(&shared.db, &rkey, run_id, turn_id);
+            record_reflect_failure(db, &rkey, run_id, turn_id);
             return Err(e);
         }
     };
-    shared
-        .db
-        .finish_run(run_id, &result.outcome, result.exit_code)?;
-    shared.db.finish_turn(turn_id, &result.outcome)?;
+    db.finish_run(run_id, &result.outcome, result.exit_code)?;
+    db.finish_turn(turn_id, &result.outcome)?;
     if result.outcome != "success" {
-        shared.db.set_status(&rkey, "failed")?;
+        db.set_status(&rkey, "failed")?;
         return skip(report, &format!("reflect run {}", result.outcome));
     }
-    let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    let events = db.events_for_run(run_id).unwrap_or_default();
     let reply = crate::handoff::last_assistant_text(&events)
         .filter(|t| t.contains("lessons"))
         .unwrap_or_else(|| result.snippet.clone());
     let texts = match parse_reflection(&reply).or_else(|_| parse_reflection(&result.snippet)) {
         Ok(t) => t,
         Err(e) => {
-            shared.db.set_status(&rkey, "done")?;
+            db.set_status(&rkey, "done")?;
             return skip(report, &format!("{e:#}"));
         }
     };
-    let env = shadow_env_values(&shared.config.path);
+    let env = shadow_env_values(&config.path);
     store_reflected(
-        &shared.db,
+        db,
         &cfg,
         &env,
         &repo,
@@ -787,7 +782,7 @@ pub async fn reflect(
         &texts,
         &mut report,
     )?;
-    if let Err(e) = shared.db.insert_event(
+    if let Err(e) = db.insert_event(
         run_id,
         "reflect",
         &serde_json::to_string(&report).unwrap_or_default(),
@@ -798,7 +793,7 @@ pub async fn reflect(
             "lessons reflect could not record reflect event: {e:#}"
         );
     }
-    shared.db.set_status(&rkey, "done")?;
+    db.set_status(&rkey, "done")?;
     Ok(report)
 }
 

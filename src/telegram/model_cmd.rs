@@ -7,6 +7,8 @@
 //! `/add --model` stays the strict "only this provider/model" pin.
 
 use super::*;
+use crate::app::ConfigHandle;
+use crate::db::Db;
 
 /// Meta key of this chat's chat-turn model (provider pin is
 /// `telegram.assistant.<scope>`, see `/assistant`).
@@ -22,10 +24,8 @@ pub(super) fn task_model_key(chat: i64) -> String {
     format!("telegram.task_model.{}", super::assistant::pref_scope(chat))
 }
 
-fn meta(shared: &Shared, key: &str) -> Option<String> {
-    shared
-        .db
-        .meta_get(key)
+fn meta(db: &Db, key: &str) -> Option<String> {
+    db.meta_get(key)
         .ok()
         .flatten()
         .map(|s| s.trim().to_string())
@@ -33,21 +33,20 @@ fn meta(shared: &Shared, key: &str) -> Option<String> {
 }
 
 /// The chat-turn model for this chat, if one is set.
-pub(super) fn chat_model(shared: &Shared, chat: i64) -> Option<String> {
-    meta(shared, &chat_model_key(chat))
+pub(super) fn chat_model(db: &Db, chat: i64) -> Option<String> {
+    meta(db, &chat_model_key(chat))
 }
 
 /// This chat's default `(provider, model)` for tasks it starts.
-pub(super) fn task_default(shared: &Shared, chat: i64) -> Option<(String, Option<String>)> {
-    let v = meta(shared, &task_model_key(chat))?;
+pub(super) fn task_default(db: &Db, chat: i64) -> Option<(String, Option<String>)> {
+    let v = meta(db, &task_model_key(chat))?;
     let mut it = v.split_whitespace();
     let p = it.next()?.to_string();
     Some((p, it.next().map(str::to_string)))
 }
 
-fn state_word(shared: &Shared, p: &crate::config::Provider) -> &'static str {
-    let enabled = shared
-        .db
+fn state_word(db: &Db, p: &crate::config::Provider) -> &'static str {
+    let enabled = db
         .enabled_override(&p.name)
         .ok()
         .flatten()
@@ -59,19 +58,19 @@ fn state_word(shared: &Shared, p: &crate::config::Provider) -> &'static str {
         return "CLI missing";
     }
     let clock = crate::clock::Clock::system();
-    if crate::quota::limit_reset_active(&shared.db, &p.name, &clock).unwrap_or(false)
-        || crate::quota::over_quota(&shared.db, p, &clock).unwrap_or(false)
+    if crate::quota::limit_reset_active(db, &p.name, &clock).unwrap_or(false)
+        || crate::quota::over_quota(db, p, &clock).unwrap_or(false)
     {
         return "limited";
     }
-    match shared.db.provider_blocked(&p.name) {
+    match db.provider_blocked(&p.name) {
         Ok((true, _)) => "cooling",
         _ => "ok",
     }
 }
 
 /// Every configured provider with its configured model and state.
-fn choices(shared: &Shared, cfg: &Config) -> String {
+fn choices(db: &Db, cfg: &Config) -> String {
     cfg.providers
         .iter()
         .map(|p| {
@@ -80,7 +79,7 @@ fn choices(shared: &Shared, cfg: &Config) -> String {
             } else {
                 p.model.as_str()
             };
-            format!("• {} ({model}) — {}", p.name, state_word(shared, p))
+            format!("• {} ({model}) — {}", p.name, state_word(db, p))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -90,7 +89,7 @@ fn choices(shared: &Shared, cfg: &Config) -> String {
 /// model fits its kind. `Ok(note)` carries a warning for a provider that is
 /// limited or cooling right now (turns fall back meanwhile).
 fn check(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     provider: &str,
     model: Option<&str>,
@@ -102,14 +101,14 @@ fn check(
                 .unwrap_or_default(),
             _ => String::new(),
         };
-        return Err(format!("{e:#}{why}\nchoices:\n{}", choices(shared, cfg)));
+        return Err(format!("{e:#}{why}\nchoices:\n{}", choices(db, cfg)));
     }
     let p = cfg.provider(provider).expect("validated");
-    match state_word(shared, p) {
+    match state_word(db, p) {
         "ok" => Ok(None),
         s @ ("disabled" | "CLI missing") => Err(format!(
             "{provider} is {s}; pick an enabled provider:\n{}",
-            choices(shared, cfg)
+            choices(db, cfg)
         )),
         s => Ok(Some(format!(
             "{provider} is {s} right now: until it is back, turns fall back to the next provider ({}).",
@@ -123,11 +122,9 @@ fn check(
 }
 
 /// Store chat settings; a failed write is said, not hidden.
-fn save(shared: &Shared, pairs: &[(&str, &str)]) -> Result<(), String> {
+fn save(db: &Db, pairs: &[(&str, &str)]) -> Result<(), String> {
     for (k, v) in pairs {
-        shared
-            .db
-            .meta_set(k, v)
+        db.meta_set(k, v)
             .map_err(|e| format!("could not save the setting: {e:#}"))?;
     }
     Ok(())
@@ -146,18 +143,18 @@ fn reply(chat: i64, text: String) -> Outgoing {
 }
 
 /// Both settings for this chat, in words.
-pub(super) fn settings_text(shared: &Shared, chat: i64) -> String {
-    let cfg = shared.config.snapshot();
-    let chat_line = match super::assistant::chat_assistant_provider(shared, chat) {
+pub(super) fn settings_text(config: &ConfigHandle, db: &Db, chat: i64) -> String {
+    let cfg = config.snapshot();
+    let chat_line = match super::assistant::chat_assistant_provider(db, chat) {
         Some(p) => format!(
             "{p}{}",
-            chat_model(shared, chat)
+            chat_model(db, chat)
                 .map(|m| format!(" / {m}"))
                 .unwrap_or_default()
         ),
         None => format!("default ({})", cfg.telegram.assistant.display()),
     };
-    let task_line = match task_default(shared, chat) {
+    let task_line = match task_default(db, chat) {
         Some((p, m)) => format!("{p}{}", m.map(|m| format!(" / {m}")).unwrap_or_default()),
         None => "default (class lists and [[provider]] order)".to_string(),
     };
@@ -165,8 +162,8 @@ pub(super) fn settings_text(shared: &Shared, chat: i64) -> String {
 }
 
 /// `/model`, `/model <provider> [model]`, `/model reset`.
-pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn handle_model(config: &ConfigHandle, db: &Db, chat: i64, args: &[&str]) -> Outgoing {
+    let cfg = config.snapshot();
     // Changing it is owner-only, like `/assistant` (#402); showing it is not.
     if !args.is_empty() && super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(
@@ -180,18 +177,17 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
             chat,
             format!(
                 "{}\nchoices:\n{}\n/model <provider> [model] · /model reset  (new tasks: /task_model)",
-                settings_text(shared, chat),
-                choices(shared, &cfg)
+                settings_text(config, db, chat),
+                choices(db, &cfg)
             ),
         ),
         ["reset"] | ["auto"] => {
             if let Err(e) = save(
-                shared,
+                db,
                 &[
                     (&super::assistant::assistant_pref_key(chat), ""),
                     (&chat_model_key(chat), ""),
-                ],
-            ) {
+                ]) {
                 return reply(chat, e);
             }
             reply(
@@ -199,28 +195,27 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
                 format!(
                     "chat model reset; next turn uses the default ({}).\n{}",
                     cfg.telegram.assistant.display(),
-                    settings_text(shared, chat)
+                    settings_text(config, db, chat)
                 ),
             )
         }
         [provider, rest @ ..] if rest.len() <= 1 => {
             let model = rest.first().copied();
-            match check(shared, &cfg, provider, model) {
+            match check(db, &cfg, provider, model) {
                 Err(e) => reply(chat, e),
                 Ok(note) => {
                     if let Err(e) = save(
-                        shared,
+                        db,
                         &[
                             (&super::assistant::assistant_pref_key(chat), provider),
                             (&chat_model_key(chat), model.unwrap_or("")),
-                        ],
-                    ) {
+                        ]) {
                         return reply(chat, e);
                     }
                     let mut text = format!(
                         "chat now uses {provider}{} from the next turn (switching between two named models starts a fresh session).\n{}",
                         model.map(|m| format!(" / {m}")).unwrap_or_default(),
-                        settings_text(shared, chat)
+                        settings_text(config, db, chat)
                     );
                     if let Some(n) = note {
                         text.push('\n');
@@ -235,8 +230,13 @@ pub(super) fn handle_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoin
 }
 
 /// `/task_model`, `/task_model <provider> [model]`, `/task_model reset`.
-pub(super) fn handle_task_model(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn handle_task_model(
+    config: &ConfigHandle,
+    db: &Db,
+    chat: i64,
+    args: &[&str],
+) -> Outgoing {
+    let cfg = config.snapshot();
     // Changing it is owner-only, like `/assistant` (#402); showing it is not.
     if !args.is_empty() && super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(
@@ -250,38 +250,38 @@ pub(super) fn handle_task_model(shared: &Shared, chat: i64, args: &[&str]) -> Ou
             chat,
             format!(
                 "{}\nchoices:\n{}\n/task_model <provider> [model] · /task_model reset  (this chat: /model)",
-                settings_text(shared, chat),
-                choices(shared, &cfg)
+                settings_text(config, db, chat),
+                choices(db, &cfg)
             ),
         ),
         ["reset"] | ["auto"] => {
-            if let Err(e) = save(shared, &[(&task_model_key(chat), "")]) {
+            if let Err(e) = save(db, &[(&task_model_key(chat), "")]) {
                 return reply(chat, e);
             }
             reply(
                 chat,
                 format!(
                     "task model reset; new tasks use the class lists and [[provider]] order.\n{}",
-                    settings_text(shared, chat)
+                    settings_text(config, db, chat)
                 ),
             )
         }
         [provider, rest @ ..] if rest.len() <= 1 => {
             let model = rest.first().copied();
-            match check(shared, &cfg, provider, model) {
+            match check(db, &cfg, provider, model) {
                 Err(e) => reply(chat, e),
                 Ok(note) => {
                     let value = match model {
                         Some(m) => format!("{provider} {m}"),
                         None => provider.to_string(),
                     };
-                    if let Err(e) = save(shared, &[(&task_model_key(chat), &value)]) {
+                    if let Err(e) = save(db, &[(&task_model_key(chat), &value)]) {
                         return reply(chat, e);
                     }
                     let mut text = format!(
                         "tasks started from this chat now prefer {provider}{} (class lists, limits and fallback still apply; `/add --model` pins one provider).\n{}",
                         model.map(|m| format!(" / {m}")).unwrap_or_default(),
-                        settings_text(shared, chat)
+                        settings_text(config, db, chat)
                     );
                     if let Some(n) = note {
                         text.push('\n');

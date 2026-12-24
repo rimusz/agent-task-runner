@@ -1012,7 +1012,7 @@ impl Shared {
                         p.reported_usage.as_str()
                     },
                     "model": crate::model_fallback::active_label(&self.db, p),
-                    "usage": cli_status_usage(p, self, &cfg.display_timezone, clock.now()),
+                    "usage": cli_status_usage(p, &self.db, &cfg.display_timezone, clock.now()),
                     "reported": crate::reported::reported_json(
                         &self.db,
                         &p.name,
@@ -1022,7 +1022,7 @@ impl Shared {
                 })
             })
             .collect();
-        let cache = crate::usage::report(self, &crate::usage::Period::Days(7))
+        let cache = crate::usage::report(&self.config, &self.db, &crate::usage::Period::Days(7))
             .ok()
             .map(|r| {
                 json!({
@@ -1297,7 +1297,7 @@ impl Shared {
             let progress = open
                 .map(|r| {
                     crate::dashboard::first_line(
-                        &crate::dashboard::progress_for_run(self, r.id, &secrets),
+                        &crate::dashboard::progress_for_run(&self.db, r.id, &secrets),
                         80,
                     )
                 })
@@ -2040,7 +2040,7 @@ pub fn print_tasks(
         let wait = (t.status == "queued")
             .then(|| {
                 let view = view.get_or_insert_with(|| QueuedWaitView::take(shared, &cfg));
-                task_slot_wait_in(shared, &cfg, &t, view)
+                task_slot_wait_in(&shared.db, &cfg, &t, view)
             })
             .flatten();
         if let Some(wait) = wait {
@@ -2112,11 +2112,11 @@ fn task_slot_wait(shared: &Shared, cfg: &Config, t: &crate::db::Task) -> Option<
     if t.status != "queued" {
         return None;
     }
-    task_slot_wait_in(shared, cfg, t, &QueuedWaitView::take(shared, cfg))
+    task_slot_wait_in(&shared.db, cfg, t, &QueuedWaitView::take(shared, cfg))
 }
 
 fn task_slot_wait_in(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     t: &crate::db::Task,
     view: &QueuedWaitView,
@@ -2137,13 +2137,7 @@ fn task_slot_wait_in(
             return Some(why);
         }
     }
-    crate::scheduler::slot_wait_reason(
-        cfg,
-        &shared.db,
-        &view.inflight,
-        t,
-        &crate::clock::Clock::system(),
-    )
+    crate::scheduler::slot_wait_reason(cfg, db, &view.inflight, t, &crate::clock::Clock::system())
 }
 
 pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
@@ -2335,14 +2329,14 @@ fn print_task_detail(shared: &Shared, key: &str, verbose: bool) -> Result<()> {
 /// `usage: not reported`.
 fn cli_status_usage(
     p: &crate::config::Provider,
-    shared: &Shared,
+    db: &Db,
     tz: &crate::tz::DisplayTz,
     now: jiff::Timestamp,
 ) -> String {
     if crate::dashboard::spark_usage_hidden(&p.name, &p.preset, &p.model) {
         return "-".into();
     }
-    let view = crate::reported::provider_usage_view(&shared.db, &p.name);
+    let view = crate::reported::provider_usage_view(db, &p.name);
     let line = crate::dashboard::dashboard_usage_line(&p.name, &view, tz, now);
     if line == "-" {
         "usage: not reported".into()
@@ -2363,14 +2357,19 @@ pub fn format_status_table(shared: &Shared, repo: Option<&str>) -> String {
 
 pub fn format_status_table_opts(shared: &Shared, cli: &StatusCli) -> String {
     let v = snapshot_for_cli(shared, cli);
-    format_status_table_from(shared, cli, &v)
+    format_status_table_from(&shared.config, &shared.intake, cli, &v)
 }
 
-fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> String {
-    let cfg = shared.config.snapshot();
+fn format_status_table_from(
+    config: &ConfigHandle,
+    intake: &IntakeState,
+    cli: &StatusCli,
+    v: &Value,
+) -> String {
+    let cfg = config.snapshot();
     let tz = cfg.display_timezone.label.clone();
     let listen = v.get("listen").and_then(|x| x.as_str()).unwrap_or("-");
-    let paused = shared.intake.paused.load(Ordering::Relaxed);
+    let paused = intake.paused.load(Ordering::Relaxed);
     // `intake=` is the pause switch only; `github=` is the label poller, so
     // GitHub intake that is off is not hidden behind `intake=on` (#245).
     let gh_state = v
@@ -2658,9 +2657,8 @@ fn snapshot_for_cli(shared: &Shared, cli: &StatusCli) -> Value {
     v
 }
 
-fn unknown_repo_message(shared: &Shared, repo: &str) -> String {
-    let names: Vec<String> = shared
-        .config
+fn unknown_repo_message(config: &ConfigHandle, repo: &str) -> String {
+    let names: Vec<String> = config
         .read()
         .effective_repos()
         .into_iter()
@@ -2713,7 +2711,10 @@ fn print_status_once(shared: &Shared, cli: &StatusCli) -> Value {
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     } else {
-        print!("{}", format_status_table_from(shared, cli, &v));
+        print!(
+            "{}",
+            format_status_table_from(&shared.config, &shared.intake, cli, &v)
+        );
         let _ = io::stdout().flush();
     }
     v
@@ -2741,7 +2742,7 @@ fn sleep_or_stdin_eof(dur: Duration, eof: &std::sync::mpsc::Receiver<()>, tty: b
 pub fn run_status(shared: &Shared, cli: &StatusCli) -> ExitCode {
     if let Some(repo) = cli.repo.as_deref() {
         if shared.config.read().resolve_repo_filter(repo).is_none() {
-            eprintln!("{}", unknown_repo_message(shared, repo));
+            eprintln!("{}", unknown_repo_message(&shared.config, repo));
             return ExitCode::from(2);
         }
     }
@@ -2773,7 +2774,7 @@ pub fn run_status(shared: &Shared, cli: &StatusCli) -> ExitCode {
             // and wiping first would leave the terminal blank until it returns.
             let last = if redraw {
                 let v = snapshot_for_command(shared, cli);
-                let body = format_status_table_from(shared, cli, &v);
+                let body = format_status_table_from(&shared.config, &shared.intake, cli, &v);
                 print!("{}", watch_redraw(&body));
                 let _ = io::stdout().flush();
                 v
@@ -2790,19 +2791,20 @@ pub fn run_status(shared: &Shared, cli: &StatusCli) -> ExitCode {
 }
 
 pub fn print_usage(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     period: &crate::usage::Period,
     by: crate::usage::GroupBy,
     repo: Option<&str>,
 ) -> Result<()> {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let tz = &cfg.display_timezone;
-    let report = crate::usage::report_filtered(shared, period, repo)?;
+    let report = crate::usage::report_filtered(config, db, period, repo)?;
     print!("{}", crate::usage::format_table(&report, by));
     let clock = crate::clock::Clock::system();
     let mut header = false;
     for p in &cfg.providers {
-        let windows = crate::quota::snapshots(&shared.db, p, &clock)?;
+        let windows = crate::quota::snapshots(db, p, &clock)?;
         if windows.is_empty() {
             continue;
         }
@@ -2819,9 +2821,7 @@ pub fn print_usage(
                 .reset
                 .map(|t| tz.format(t))
                 .or_else(|| {
-                    shared
-                        .db
-                        .quota_reset_at(&p.name)
+                    db.quota_reset_at(&p.name)
                         .ok()
                         .flatten()
                         .map(|s| tz.format_str(&s))
@@ -3116,26 +3116,26 @@ cli = "/bin/true"
             caps,
             last_start: Some(std::time::Instant::now()),
         };
-        let why = task_slot_wait_in(&shared, &cfg, &t, &view).unwrap();
+        let why = task_slot_wait_in(&shared.db, &cfg, &t, &view).unwrap();
         assert!(
             why.starts_with("waiting: adaptive start above max_total 1: settle"),
             "{why}"
         );
         // Past the settle gap, a device lane fills the heavy cap.
         view.last_start = None;
-        assert_eq!(task_slot_wait_in(&shared, &cfg, &t, &view), None);
+        assert_eq!(task_slot_wait_in(&shared.db, &cfg, &t, &view), None);
         cfg.host.max_heavy = 1;
         view.holders = crate::slots::SlotHolders {
             testing: vec!["app-7-ios".into()],
             device: vec!["app-7-ios".into()],
             ..Default::default()
         };
-        let why = task_slot_wait_in(&shared, &cfg, &t, &view).unwrap();
+        let why = task_slot_wait_in(&shared.db, &cfg, &t, &view).unwrap();
         assert!(why.contains("heavy runs full (1/1"), "{why}");
         // The host gate comes first, as in `atr status`.
         view.host_wait = Some("CPU load high".into());
         assert_eq!(
-            task_slot_wait_in(&shared, &cfg, &t, &view).as_deref(),
+            task_slot_wait_in(&shared.db, &cfg, &t, &view).as_deref(),
             Some("waiting: CPU load high")
         );
     }
@@ -3605,36 +3605,29 @@ cli = "/bin/true"
         std::mem::forget(dir);
     }
 
-    fn seed_status_groups(shared: &Shared) {
-        shared.db.upsert_task("fail-1", "/repo", None).unwrap();
-        shared.db.set_status("fail-1", "failed").unwrap();
-        shared
-            .db
-            .set_task_result("fail-1", "boom\nmore", "", None)
+    fn seed_status_groups(db: &Db) {
+        db.upsert_task("fail-1", "/repo", None).unwrap();
+        db.set_status("fail-1", "failed").unwrap();
+        db.set_task_result("fail-1", "boom\nmore", "", None)
             .unwrap();
-        let run = shared.db.start_run("fail-1", "claude", "").unwrap();
-        shared.db.finish_run(run, "error", Some(1)).unwrap();
+        let run = db.start_run("fail-1", "claude", "").unwrap();
+        db.finish_run(run, "error", Some(1)).unwrap();
 
-        shared.db.upsert_task("run-1", "/repo", None).unwrap();
-        shared.db.set_status("run-1", "running").unwrap();
-        let rid = shared.db.start_run("run-1", "claude", "sonnet").unwrap();
-        shared
-            .db
-            .insert_event(rid, "tool", r#"{"tool":"Read","text":"src/app.rs"}"#)
+        db.upsert_task("run-1", "/repo", None).unwrap();
+        db.set_status("run-1", "running").unwrap();
+        let rid = db.start_run("run-1", "claude", "sonnet").unwrap();
+        db.insert_event(rid, "tool", r#"{"tool":"Read","text":"src/app.rs"}"#)
             .unwrap();
 
-        shared.db.upsert_task("hold-1", "/repo", None).unwrap();
-        shared.db.set_status("hold-1", "held").unwrap();
-        shared
-            .db
-            .set_hold("hold-1", "after x failed", false)
-            .unwrap();
+        db.upsert_task("hold-1", "/repo", None).unwrap();
+        db.set_status("hold-1", "held").unwrap();
+        db.set_hold("hold-1", "after x failed", false).unwrap();
 
-        shared.db.upsert_task("idle-1", "/repo", None).unwrap();
-        shared.db.set_status("idle-1", "waiting").unwrap();
+        db.upsert_task("idle-1", "/repo", None).unwrap();
+        db.set_status("idle-1", "waiting").unwrap();
 
-        shared.db.upsert_task("done-1", "/repo", None).unwrap();
-        shared.db.set_status("done-1", "done").unwrap();
+        db.upsert_task("done-1", "/repo", None).unwrap();
+        db.set_status("done-1", "done").unwrap();
     }
 
     #[test]
@@ -3642,7 +3635,7 @@ cli = "/bin/true"
         let _plan_cache = crate::plan_usage::test_cache_lock();
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
-        seed_status_groups(&shared);
+        seed_status_groups(&shared.db);
         let text = format_status_table(&shared, None);
         let fail = text.find("failing (").expect(&text);
         let run = text.find("running (").expect(&text);
@@ -3816,7 +3809,7 @@ status_url = "http://127.0.0.1:1/status"
             crate::VERSION,
             "the rest is the command's own"
         );
-        let text = format_status_table_from(&shared, &cli, &v);
+        let text = format_status_table_from(&shared.config, &shared.intake, &cli, &v);
         for want in [
             "hub workers: w1 coding_busy · w2 blocked (GitHub intake off)\n",
             "hub versions: 1 host not on 0.1.82: w2 atr 0.1.81 (behind the hub)\n",
@@ -3841,7 +3834,7 @@ status_url = "http://127.0.0.1:1/status"
             why.starts_with(&format!("atr serve does not answer on {addr}: ")),
             "{why}"
         );
-        let text = format_status_table_from(&shared, &cli, &v);
+        let text = format_status_table_from(&shared.config, &shared.intake, &cli, &v);
         assert!(
             text.contains(&format!("hub workers: unknown ({why})\n")),
             "{text}"
@@ -3880,7 +3873,7 @@ status_url = "http://127.0.0.1:1/status"
         let _plan_cache = crate::plan_usage::test_cache_lock();
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
-        seed_status_groups(&shared);
+        seed_status_groups(&shared.db);
         let ok = run_status(
             &shared,
             &StatusCli {

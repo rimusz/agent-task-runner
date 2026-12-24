@@ -16,6 +16,7 @@
 
 use crate::app::Shared;
 use crate::config::Provider;
+use crate::db::Db;
 use crate::tui::slash::ModelChoice;
 use crate::tui::{last_run_model_for, session_model_for, Workspace};
 use anyhow::{bail, Context, Result};
@@ -254,7 +255,7 @@ pub(crate) fn collect_models(
     if let Some(m) = crate::detect::cli_default_model(&kind) {
         push(m, "detect");
     }
-    if let Some(m) = last_run_model_for(shared, key, &pname) {
+    if let Some(m) = last_run_model_for(&shared.config, &shared.db, key, &pname) {
         push(m, "last-run");
     }
     for p in &cfg.providers {
@@ -300,7 +301,7 @@ pub(crate) fn collect_models(
         }
     }
     if models_argv(&kind).is_some() {
-        let cwd = session_cwd(shared, key, ws);
+        let cwd = session_cwd(&shared.db, key, ws);
         for id in cli_catalog_ids(&kind, &cli, &cwd, fetch) {
             push(id, "cli");
         }
@@ -676,7 +677,7 @@ pub(crate) fn begin_session_models_refresh(shared: &Shared, key: &str, ws: &Work
     let Some((kind, cli, _)) = current_kind_cli(shared, key) else {
         return;
     };
-    let cwd = session_cwd(shared, key, ws);
+    let cwd = session_cwd(&shared.db, key, ws);
     begin_cli_models_refresh(&kind, &cli, &cwd);
 }
 
@@ -714,8 +715,8 @@ pub(crate) fn current_kind_cli(shared: &Shared, key: &str) -> Option<(String, Pa
     Some((p.kind.clone(), p.cli.clone(), p.name.clone()))
 }
 
-pub(crate) fn session_cwd(shared: &Shared, key: &str, ws: &Workspace) -> PathBuf {
-    if let Ok(Some(t)) = shared.db.get_task(key) {
+pub(crate) fn session_cwd(db: &Db, key: &str, ws: &Workspace) -> PathBuf {
+    if let Ok(Some(t)) = db.get_task(key) {
         if let Some(wt) = t
             .worktree
             .as_deref()
@@ -798,7 +799,7 @@ pub(crate) fn run_native_cli(shared: &Shared, key: &str, ws: &Workspace) -> Resu
     let Some(p) = cfg.provider(&pname) else {
         bail!("provider {pname:?} is not in config");
     };
-    let cwd = session_cwd(shared, key, ws);
+    let cwd = session_cwd(&shared.db, key, ws);
     let sid = shared
         .db
         .task_session(key, &pname)

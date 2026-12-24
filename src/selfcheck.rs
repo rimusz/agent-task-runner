@@ -262,7 +262,7 @@ pub fn sweep(shared: &Shared, cfg: &Config, io: &dyn Io) -> Sweep {
     if findings.iter().any(Finding::fixed) {
         shared.run.kick.notify_waiters();
     }
-    let alerted = alert(shared, cfg, io, &findings);
+    let alerted = alert(&shared.db, cfg, io, &findings);
     let s = Sweep {
         at: crate::db::now_rfc3339(),
         host: crate::selfheal::hostname(),
@@ -588,11 +588,11 @@ fn alert_line(f: &Finding) -> String {
 
 /// Send one Telegram message (and, in hub mode, one wake per notify agent)
 /// for problems not alerted before. Returns how many were new.
-fn alert(shared: &Shared, cfg: &Config, io: &dyn Io, findings: &[Finding]) -> usize {
-    let prev = load_set(&shared.db, ALERTED_META);
+fn alert(db: &Db, cfg: &Config, io: &dyn Io, findings: &[Finding]) -> usize {
+    let prev = load_set(db, ALERTED_META);
     let open: Vec<&Finding> = findings.iter().filter(|f| !f.fixed()).collect();
     let now: BTreeSet<String> = open.iter().map(|f| f.sig()).collect();
-    save_set(&shared.db, ALERTED_META, &now);
+    save_set(db, ALERTED_META, &now);
     let new: Vec<&Finding> = open
         .into_iter()
         .filter(|f| !prev.contains(&f.sig()))

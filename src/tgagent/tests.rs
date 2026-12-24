@@ -447,7 +447,7 @@ fn terminal_task_logs_once() {
         .set_task_result("k-term", "boom summary", "", None)
         .unwrap();
     memory::note_queued(&cfg, "k-term").unwrap();
-    on_notify_tick(&shared);
+    on_notify_tick(&shared.config, &shared.db);
     let day = Timestamp::now().strftime("%Y-%m-%d").to_string();
     let path = cfg
         .telegram
@@ -459,7 +459,7 @@ fn terminal_task_logs_once() {
     let log = fs::read_to_string(&path).unwrap();
     assert!(log.contains("task k-term failed"), "{log}");
     assert!(log.contains("boom summary"), "{log}");
-    on_notify_tick(&shared);
+    on_notify_tick(&shared.config, &shared.db);
     let again = fs::read_to_string(&path).unwrap();
     assert_eq!(again.matches("task k-term failed").count(), 1, "{again}");
 }

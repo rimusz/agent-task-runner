@@ -1273,7 +1273,7 @@ async fn workspace_chrome_is_honest() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let none = tui::workspace_chrome_for(&shared, "none", None).unwrap();
+    let none = tui::workspace_chrome_for(&shared.config, &shared.db, "none", None).unwrap();
     assert!(none.starts_with("answer-only"), "{none}");
     assert!(
         !none.contains(&cwd),
@@ -1281,13 +1281,24 @@ async fn workspace_chrome_is_honest() {
     );
     let notes = _dir.path().join("notes");
     fs::create_dir_all(&notes).unwrap();
-    let dir_line =
-        tui::workspace_chrome_for(&shared, "dir", Some(&notes.display().to_string())).unwrap();
+    let dir_line = tui::workspace_chrome_for(
+        &shared.config,
+        &shared.db,
+        "dir",
+        Some(&notes.display().to_string()),
+    )
+    .unwrap();
     assert!(dir_line.starts_with("dir "), "{dir_line}");
     assert!(!dir_line.starts_with("answer-only"), "{dir_line}");
 
     let repo = shared.config.read().repo_path.clone();
-    let git = tui::workspace_chrome_for(&shared, "git", Some(&repo.display().to_string())).unwrap();
+    let git = tui::workspace_chrome_for(
+        &shared.config,
+        &shared.db,
+        "git",
+        Some(&repo.display().to_string()),
+    )
+    .unwrap();
     assert!(git.starts_with("git "), "{git}");
     assert!(git.contains("demo") || git.contains("repo"), "{git}");
     assert!(git.contains("(watched)"), "{git}");
@@ -1313,14 +1324,14 @@ async fn workspace_chrome_is_honest() {
 #[tokio::test]
 async fn chrome_shows_serve_from_state_db_or_pidfile() {
     let (_dir, shared, _cfg) = no_serve(&[("claude", true, "success")]).await;
-    let none = tui::workspace_chrome_for(&shared, "none", None).unwrap();
+    let none = tui::workspace_chrome_for(&shared.config, &shared.db, "none", None).unwrap();
     assert!(
         !none.contains("· serve"),
         "no serve owner or pidfile: {none}"
     );
 
     shared.db.register_owner("serve").unwrap();
-    let with_owner = tui::workspace_chrome_for(&shared, "none", None).unwrap();
+    let with_owner = tui::workspace_chrome_for(&shared.config, &shared.db, "none", None).unwrap();
     assert!(
         with_owner.contains("· serve"),
         "live serve owner in state.db: {with_owner}"
@@ -1332,7 +1343,7 @@ async fn chrome_shows_serve_from_pidfile_without_owner_row() {
     let (_dir, shared, _cfg) = no_serve(&[("claude", true, "success")]).await;
     let cfg = shared.config.snapshot();
     atr::util::write_pid(&cfg).unwrap();
-    let line = tui::workspace_chrome_for(&shared, "none", None).unwrap();
+    let line = tui::workspace_chrome_for(&shared.config, &shared.db, "none", None).unwrap();
     assert!(
         line.contains("· serve"),
         "pidfile of a live process: {line}"

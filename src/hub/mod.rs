@@ -3058,7 +3058,7 @@ async fn pass_loop(shared: Arc<crate::app::Shared>) {
                 // #513: [telegram.watch] on the workers' tasks.
                 crate::hub_watch::tick(&s, &c);
                 // #510: hub-only alerts for worker human prompts and CLI login health.
-                crate::prompt_alert::flush_hub_alerts(&s, &c);
+                crate::prompt_alert::flush_hub_alerts(&s.db, &s.serve, &c);
                 ticked
             })
             .await;

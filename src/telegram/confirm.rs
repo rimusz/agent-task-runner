@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::{ConfigHandle, RunState};
+use crate::db::Db;
 use crate::util::ResultLogExt;
 
 pub(super) static PENDING: OnceLock<Mutex<HashMap<u64, Pending>>> = OnceLock::new();
@@ -131,7 +133,8 @@ pub(super) fn next_id() -> u64 {
 }
 
 pub(super) fn handle_providers<'a>(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     parts: &mut impl Iterator<Item = &'a str>,
 ) -> Outgoing {
@@ -139,7 +142,7 @@ pub(super) fn handle_providers<'a>(
     if sub.is_empty() {
         return Outgoing {
             chat_id: chat,
-            text: format_providers(shared),
+            text: format_providers(config, db),
             markup: None,
             edit_message_id: None,
             callback_toast: None,
@@ -147,7 +150,7 @@ pub(super) fn handle_providers<'a>(
             thread_id: None,
         };
     }
-    let path = &shared.config.path;
+    let path = &config.path;
     match sub {
         "add" => {
             let name = parts.next().unwrap_or("").to_string();
@@ -234,7 +237,7 @@ pub(super) fn handle_providers<'a>(
             let Ok(to_n) = to.parse::<usize>() else {
                 return usage(chat, "/providers move <name> <n>");
             };
-            let cfg = shared.config.read();
+            let cfg = config.read();
             let old = cfg
                 .providers
                 .iter()
@@ -320,7 +323,7 @@ pub(super) fn handle_config<'a>(
             sc.serve || sc.follows()
         } =>
         {
-            super::shared_cmds::show(shared, chat)
+            super::shared_cmds::show(&shared.config, &shared.db, chat)
         }
         other => super::shared_cmds::handle(shared, chat, other, parts)
             .unwrap_or_else(|| usage(chat, super::shared_cmds::USAGE)),
@@ -912,16 +915,18 @@ pub(super) fn handle_callback_with_text(
         return super::assistant::handle_assistant_callback(shared, chat, data, message_id);
     }
     if data.starts_with(super::items_cmds::QUICK_REPLY_PREFIX) {
-        return super::items_cmds::quick_reply(shared, chat, data, message_id);
+        return super::items_cmds::quick_reply(&shared.config, &shared.db, chat, data, message_id);
     }
-    if let Some(o) = super::task_card::task_callback(shared, chat, data, message_id) {
+    if let Some(o) =
+        super::task_card::task_callback(&shared.config, &shared.db, chat, data, message_id)
+    {
         return o;
     }
     if let Some(repo) = data.strip_prefix("tp:") {
-        return super::commands::test_pick_callback(shared, chat, repo, message_id);
+        return super::commands::test_pick_callback(&shared.config, chat, repo, message_id);
     }
     if let Some(repo) = data.strip_prefix("cd:") {
-        return super::commands::code_pick_callback(shared, chat, repo, message_id);
+        return super::commands::code_pick_callback(&shared.config, chat, repo, message_id);
     }
     if let Some(n) = data.strip_prefix("mf:") {
         return memory_forget_button(shared, chat, n, message_id);
@@ -932,7 +937,7 @@ pub(super) fn handle_callback_with_text(
     if data == "doctor" {
         return Outgoing {
             chat_id: chat,
-            text: run_doctor_text(shared),
+            text: run_doctor_text(&shared.config, &shared.serve),
             markup: None,
             edit_message_id: None,
             callback_toast: Some("Running doctor".into()),
@@ -996,7 +1001,7 @@ pub(super) fn handle_callback_with_text(
         _ => vec![],
     };
     if let Action::OpenPr { key } = &p.action {
-        return open_pr_settled(shared, chat, key, message_id, card_ctx);
+        return open_pr_settled(&shared.config, &shared.db, chat, key, message_id, card_ctx);
     }
     let mut queued = None;
     let outcome: std::result::Result<String, String> = match p.action {
@@ -1010,7 +1015,7 @@ pub(super) fn handle_callback_with_text(
             Ok(()) => Ok(format!("retried {key}")),
             Err(e) => Err(format!("retry failed: {e:#}")),
         },
-        Action::Approve { key } => match approve_task(shared, &key) {
+        Action::Approve { key } => match approve_task(&shared.db, &shared.run, &key) {
             Ok(()) => Ok(format!(
                 "approved {key} (test edits kept; queued for re-run)"
             )),
@@ -1091,7 +1096,7 @@ pub(super) fn handle_callback_with_text(
         }
         Action::Hub(action) => super::hub_cmds::apply(shared, action),
         Action::Shared(action) => super::shared_cmds::apply(shared, action),
-        Action::Agent(action) => crate::tgagent::apply_confirmed_result(shared, action),
+        Action::Agent(action) => crate::tgagent::apply_confirmed_result(&shared.config, action),
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
     let mut out = match outcome {
@@ -1124,17 +1129,18 @@ pub(super) fn handle_callback_with_text(
 /// Run the confirmed `/pr`: edit the card in place; on success it carries a
 /// URL button to the PR.
 fn open_pr_settled(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     key: &str,
     message_id: Option<i64>,
     card_ctx: Option<&str>,
 ) -> Outgoing {
-    let result = match shared.db.get_task(key).ok().flatten() {
+    let result = match db.get_task(key).ok().flatten() {
         None => Err(anyhow::anyhow!("unknown task {key}")),
         Some(t) => {
             let payload = json!({"text": t.result_text});
-            crate::output::open_pr(&shared.config, &shared.db, &t, &payload)
+            crate::output::open_pr(config, db, &t, &payload)
         }
     };
     match result {
@@ -1237,32 +1243,32 @@ pub(super) fn retry_task(shared: &Shared, key: &str) -> Result<()> {
     shared.retry(key)
 }
 
-pub(super) fn approve_task(shared: &Shared, key: &str) -> Result<()> {
-    let Some(t) = shared.db.get_task(key)? else {
+pub(super) fn approve_task(db: &Db, run_state: &RunState, key: &str) -> Result<()> {
+    let Some(t) = db.get_task(key)? else {
         anyhow::bail!("unknown task {key}");
     };
-    if t.status == "running" || crate::util::lock_or_recover(&shared.run.inflight).contains_key(key)
+    if t.status == "running" || crate::util::lock_or_recover(&run_state.inflight).contains_key(key)
     {
         anyhow::bail!("task {key} is running");
     }
     if t.status != "needs_attention" {
         anyhow::bail!("task {key} is {}, not needs_attention", t.status);
     }
-    shared.db.set_protect_tests_skip(key, true)?;
-    shared.db.restart_task_clock(key)?;
-    shared.db.clear_retry(key)?;
+    db.set_protect_tests_skip(key, true)?;
+    db.restart_task_clock(key)?;
+    db.clear_retry(key)?;
     let source = if is_slack_transport() {
         "slack"
     } else {
         "telegram"
     };
-    shared.db.enqueue_message(
+    db.enqueue_message(
         key,
         "The operator approved your test-file edits (/approve). Keep the test changes, verify all checks pass, and finish the task.",
         source,
     )?;
-    shared.db.set_status(key, "queued")?;
-    crate::deps::release_dependents(&shared.db, key).or_log("deps.release_dependents");
-    shared.run.kick.notify_waiters();
+    db.set_status(key, "queued")?;
+    crate::deps::release_dependents(db, key).or_log("deps.release_dependents");
+    run_state.kick.notify_waiters();
     Ok(())
 }

@@ -1,5 +1,7 @@
 use super::confirm::insert_pending_with_prompt;
 use super::*;
+use crate::app::{ConfigHandle, RunState, ServeState};
+use crate::db::Db;
 use crate::util::ResultLogExt;
 
 /// Handle one Telegram update. Public for tests.
@@ -103,13 +105,13 @@ pub(super) fn slack_word_command(
 /// --cancel` or `undrain <worker>` (command word in any case) is that slash
 /// command, so the assistant does not answer it with a guess. Only when this
 /// process runs the hub or reports to one. Slack has `[slack] word_commands`.
-pub(super) fn plain_drain(shared: &Shared, text: &str) -> Option<String> {
+pub(super) fn plain_drain(config: &ConfigHandle, serve: &ServeState, text: &str) -> Option<String> {
     if is_slack_transport() {
         return None;
     }
     let cmd = plain_drain_text(text)?;
-    (crate::hub_command::hub_here(&shared.config, &shared.serve)
-        || crate::hub_command::forward_target(&shared.config, &shared.serve).is_some())
+    (crate::hub_command::hub_here(config, serve)
+        || crate::hub_command::forward_target(config, serve).is_some())
     .then_some(cmd)
 }
 
@@ -263,7 +265,7 @@ fn dispatch_message(
         }
         // #447 part 3: chat with the assistant and its commands go to the
         // worker that runs the assistant, unless the hub runs it (#549).
-        if goes_to_assistant(shared, text) {
+        if goes_to_assistant(&shared.config, &shared.serve, text) {
             if !crate::hub_chat::assistant::answers_here(&shared.config, &shared.serve, text) {
                 return crate::hub_chat::assistant::route(shared, chat, text);
             }
@@ -272,13 +274,16 @@ fn dispatch_message(
     }
     if !turn_here
         && !shared.role().runs_tasks()
-        && needs_task_runner(text, plain_drain(shared, text).is_some())
+        && needs_task_runner(
+            text,
+            plain_drain(&shared.config, &shared.serve, text).is_some(),
+        )
     {
         return vec![plain_outgoing(chat, HUB_RUNS_NO_TASKS)];
     }
     if let Some(mid) = reply_to_message_id {
         if !text.starts_with('/') {
-            if let Some(key) = lookup_task_message(shared, chat, mid) {
+            if let Some(key) = lookup_task_message(&shared.db, chat, mid) {
                 return vec![queue_task_followup(shared, chat, &key, text)];
             }
         }
@@ -294,7 +299,7 @@ fn dispatch_message(
         } else {
             vec![handle_command(shared, chat, text)]
         }
-    } else if let Some(cmd) = plain_drain(shared, text) {
+    } else if let Some(cmd) = plain_drain(&shared.config, &shared.serve, text) {
         vec![handle_command(shared, chat, &cmd)]
     } else {
         vec![chat_message(shared, chat, text, assistant_on)]
@@ -319,7 +324,7 @@ fn chat_message(shared: &Shared, chat: i64, text: &str, assistant_on: bool) -> O
 /// Hub side (#447 part 3): `text` is for the assistant: plain text that is
 /// not a `drain <worker>` command (chat, `@provider …`), or one of the
 /// assistant's commands ([`crate::hub_chat::assistant_word`]).
-pub(super) fn goes_to_assistant(shared: &Shared, text: &str) -> bool {
+pub(super) fn goes_to_assistant(config: &ConfigHandle, serve: &ServeState, text: &str) -> bool {
     let text = text.trim();
     if text.is_empty() {
         return false;
@@ -328,7 +333,7 @@ pub(super) fn goes_to_assistant(shared: &Shared, text: &str) -> bool {
         let cmd = strip_bot_mention(text);
         return crate::hub_chat::assistant_word(cmd.split_whitespace().next().unwrap_or(""));
     }
-    plain_drain(shared, text).is_none()
+    plain_drain(config, serve, text).is_none()
 }
 
 /// Hub side (#447): a task command or a reply to a worker's task message,
@@ -344,7 +349,7 @@ pub(super) fn route_to_worker(
     let refusal = || owner_refusal(&shared.config.snapshot(), chat);
     if let Some(mid) = reply_to_message_id {
         if !text.starts_with('/') {
-            if let Some((worker, key)) = remote_task_message(shared, chat, mid) {
+            if let Some((worker, key)) = remote_task_message(&shared.db, chat, mid) {
                 if let Some(why) = refusal() {
                     return Some(vec![plain_outgoing(
                         chat,
@@ -408,16 +413,11 @@ pub(super) fn route_to_worker(
 
 /// The worker and task key of a message the hub's bot sent for a worker's
 /// task (bound as `<worker>/<key>`).
-pub(super) fn remote_task_message(
-    shared: &Shared,
-    chat: i64,
-    message_id: i64,
-) -> Option<(String, String)> {
+pub(super) fn remote_task_message(db: &Db, chat: i64, message_id: i64) -> Option<(String, String)> {
     if message_id <= 0 {
         return None;
     }
-    let raw = shared
-        .db
+    let raw = db
         .meta_get(&task_msg_meta(chat, message_id))
         .ok()
         .flatten()?;
@@ -614,37 +614,39 @@ pub(super) fn task_msg_meta(chat: i64, message_id: i64) -> String {
     format!("tg_msg_task:{chat}:{message_id}")
 }
 
-pub(super) fn bind_task_message(shared: &Shared, chat: i64, message_id: i64, key: &str) {
+pub(super) fn bind_task_message(
+    config: &ConfigHandle,
+    db: &Db,
+    chat: i64,
+    message_id: i64,
+    key: &str,
+) {
     // Room for a `<worker>/<key>` binding on a hub.
     if message_id <= 0 || key.is_empty() || key.len() > 320 || key.chars().any(|c| c.is_control()) {
         return;
     }
-    if !allowed_chats(&shared.config.read().telegram).contains(&chat) {
+    if !allowed_chats(&config.read().telegram).contains(&chat) {
         return;
     }
-    shared
-        .db
-        .meta_set(&task_msg_meta(chat, message_id), key)
+    db.meta_set(&task_msg_meta(chat, message_id), key)
         .or_log("db.meta_set");
 }
 
-pub(super) fn lookup_task_message(shared: &Shared, chat: i64, message_id: i64) -> Option<String> {
+pub(super) fn lookup_task_message(db: &Db, chat: i64, message_id: i64) -> Option<String> {
     if message_id <= 0 {
         return None;
     }
-    let key = shared
-        .db
+    let key = db
         .meta_get(&task_msg_meta(chat, message_id))
         .ok()
         .flatten()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())?;
-    shared.db.get_task(&key).ok().flatten().map(|t| t.key)
+    db.get_task(&key).ok().flatten().map(|t| t.key)
 }
 
-fn task_is_running(shared: &Shared, key: &str) -> bool {
-    if shared
-        .run
+fn task_is_running(db: &Db, run_state: &RunState, key: &str) -> bool {
+    if run_state
         .inflight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -652,9 +654,7 @@ fn task_is_running(shared: &Shared, key: &str) -> bool {
     {
         return true;
     }
-    shared
-        .db
-        .get_task(key)
+    db.get_task(key)
         .ok()
         .flatten()
         .is_some_and(|t| t.status == "running")
@@ -684,7 +684,7 @@ pub(super) fn queue_task_followup(shared: &Shared, chat: i64, key: &str, text: &
         };
     }
     let repo = task.repo.clone();
-    let was_running = task_is_running(shared, key);
+    let was_running = task_is_running(&shared.db, &shared.run, key);
     let source = if is_slack_transport() {
         "slack"
     } else {
@@ -787,11 +787,11 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             model_commands_off_outgoing(chat)
         }
         "/model" | "/chat_model" => {
-            super::model_cmd::handle_model(shared, chat, &parts.collect::<Vec<_>>())
+            super::model_cmd::handle_model(&shared.config, &shared.db, chat, &parts.collect::<Vec<_>>())
         }
-        "/watch" => super::watch::handle_watch(shared, chat, &parts.collect::<Vec<_>>()),
+        "/watch" => super::watch::handle_watch(&shared.config, &shared.db, chat, &parts.collect::<Vec<_>>()),
         "/task_model" => {
-            super::model_cmd::handle_task_model(shared, chat, &parts.collect::<Vec<_>>())
+            super::model_cmd::handle_task_model(&shared.config, &shared.db, chat, &parts.collect::<Vec<_>>())
         }
         "/diag" => {
             let rest = parts.collect::<Vec<_>>().join(" ");
@@ -845,11 +845,11 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         }
         "/tasks" => {
             let repo = parts.next();
-            tasks_command_outgoing(shared, chat, repo)
+            tasks_command_outgoing(&shared.config, &shared.db, chat, repo)
         }
         "/repos" => Outgoing {
             chat_id: chat,
-            text: format_repos(shared),
+            text: format_repos(&shared.config),
             markup: None,
             edit_message_id: None,
             callback_toast: None,
@@ -858,7 +858,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         },
         "/doctor" => Outgoing {
             chat_id: chat,
-            text: run_doctor_text(shared),
+            text: run_doctor_text(&shared.config, &shared.serve),
             markup: None,
             edit_message_id: None,
             callback_toast: None,
@@ -867,7 +867,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         },
         "/tokens" => Outgoing {
             chat_id: chat,
-            text: tokens_text(shared),
+            text: tokens_text(&shared.config),
             markup: None,
             edit_message_id: None,
             callback_toast: None,
@@ -888,7 +888,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 };
             }
             let visible = !is_assistant_key(key) || key == assistant_task_key(chat);
-            match super::task_card::task_card(shared, key).filter(|_| visible) {
+            match super::task_card::task_card(&shared.config, &shared.db, key).filter(|_| visible) {
                 Some((text, markup)) => Outgoing {
                     chat_id: chat,
                     text,
@@ -909,7 +909,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 },
             }
         }
-        "/diff" => super::task_card::handle_diff(shared, chat, parts.next().unwrap_or("")),
+        "/diff" => super::task_card::handle_diff(&shared.config, &shared.db, chat, parts.next().unwrap_or("")),
         "/new" | "/assistant" if owner_refusal(&shared.config.snapshot(), chat).is_some() => Outgoing {
             chat_id: chat,
             text: "only an owner ([[telegram.agent.owner]]) can reset this chat or change its provider".into(),
@@ -947,26 +947,26 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             }
             queue_task_followup(shared, chat, &key, msg.trim())
         }
-        "/add" => propose_add(shared, chat, &text),
-        "/code" => propose_code(shared, chat, &text),
-        "/test" => propose_test(shared, chat, &text),
-        "/pr" => propose_pr(shared, chat, parts.next().unwrap_or("")),
-        "/assistant" => handle_assistant_cmd(shared, chat, &mut parts),
+        "/add" => propose_add(&shared.config, &shared.db, chat, &text),
+        "/code" => propose_code(&shared.config, &shared.db, chat, &text),
+        "/test" => propose_test(&shared.config, &shared.db, chat, &text),
+        "/pr" => propose_pr(&shared.config, &shared.db, chat, parts.next().unwrap_or("")),
+        "/assistant" => handle_assistant_cmd(&shared.config, &shared.db, chat, &mut parts),
         "/usage" => {
             let args: Vec<&str> = parts.collect();
             let (spec, repo) = usage_args(&args);
-            usage_outgoing(shared, chat, &spec, repo, None)
+            usage_outgoing(&shared.config, &shared.db, chat, &spec, repo, None)
         }
         "/shadow" => Outgoing {
             chat_id: chat,
-            text: format_shadow(shared),
+            text: format_shadow(&shared.config, &shared.db),
             markup: None,
             edit_message_id: None,
             callback_toast: None,
             task_key: None,
             thread_id: None,
         },
-        "/providers" => handle_providers(shared, chat, &mut parts),
+        "/providers" => handle_providers(&shared.config, &shared.db, chat, &mut parts),
         "/config" => handle_config(shared, chat, &mut parts),
         "/cancel" => {
             let key = parts.next().unwrap_or("").to_string();
@@ -1010,7 +1010,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 &format!("Retry {key}?"),
             )
         }
-        "/approve" => propose_approve(shared, chat, parts.next().unwrap_or("")),
+        "/approve" => propose_approve(&shared.db, chat, parts.next().unwrap_or("")),
         "/pause" => confirm(
             chat,
             Action::Pause,
@@ -1059,7 +1059,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         "/workers" => plain_outgoing(chat, WORKERS_GONE),
         "/drain" => super::hub_cmds::drain_word(shared, chat, true, &mut parts),
         "/undrain" => super::hub_cmds::drain_word(shared, chat, false, &mut parts),
-        "/worker" => super::hub_cmds::handle_worker(shared, chat, &mut parts),
+        "/worker" => super::hub_cmds::handle_worker(&shared.config, chat, &mut parts),
         "/hub" if parts.clone().next().is_some() => {
             super::hub_cmds::handle_hub(shared, chat, &mut parts)
         }
@@ -1072,7 +1072,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 .split_once(char::is_whitespace)
                 .map(|(_, r)| r.trim())
                 .unwrap_or("");
-            super::skills_cmds::handle(shared, chat, name, rest)
+            super::skills_cmds::handle(&shared.config, chat, name, rest)
         }
         "/remind" | "/every" | "/when" | "/automations" | "/automation" => {
             let name = cmd.trim_start_matches('/');
@@ -1081,13 +1081,13 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
                 .split_once(char::is_whitespace)
                 .map(|(_, r)| r.trim())
                 .unwrap_or("");
-            super::automations_cmds::handle(shared, chat, name, rest)
+            super::automations_cmds::handle(&shared.config, &shared.db, chat, name, rest)
         }
         "/items" | "/item" | "/done" | "/needs_you" | "/needs-you" => {
             let name = cmd.trim_start_matches('/').replace('-', "_");
-            super::items_cmds::handle(shared, chat, &name, &parts.collect::<Vec<_>>())
+            super::items_cmds::handle(&shared.config, &shared.db, chat, &name, &parts.collect::<Vec<_>>())
         }
-        other => unknown_command_outgoing(shared, chat, other),
+        other => unknown_command_outgoing(&shared.config, chat, other),
     }
 }
 
@@ -1103,9 +1103,9 @@ fn model_commands_off_outgoing(chat: i64) -> Outgoing {
     }
 }
 
-fn unknown_command_outgoing(shared: &Shared, chat: i64, other: &str) -> Outgoing {
+fn unknown_command_outgoing(config: &ConfigHandle, chat: i64, other: &str) -> Outgoing {
     let name: String = other.chars().take(32).collect();
-    let shown = super::command_table::Shown::of(&shared.config.read().telegram);
+    let shown = super::command_table::Shown::of(&config.read().telegram);
     let msg = match super::command_table::suggest(other, shown) {
         Some(best) => format!("Unknown command {name} — did you mean /{best}? (or /help)"),
         None => format!("Unknown command {name} — try /help"),
@@ -1147,13 +1147,14 @@ pub(super) fn usage_args<'a>(args: &[&'a str]) -> (String, Option<&'a str>) {
 }
 
 pub(super) fn usage_outgoing(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     spec: &str,
     repo: Option<&str>,
     edit: Option<i64>,
 ) -> Outgoing {
-    let (text, markup) = format_usage_card(shared, spec, repo);
+    let (text, markup) = format_usage_card(config, db, spec, repo);
     Outgoing {
         chat_id: chat,
         text,
@@ -1377,13 +1378,13 @@ pub(super) fn parse_add_command(cfg: &Config, raw: &str) -> std::result::Result<
 /// `--provider` / `--prefer`, else (no provider or model on the line) this
 /// chat's `/task_model` default. A `--model` stays the strict pin.
 pub(super) fn add_choice(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     chat: i64,
     spec: &AddSpec,
 ) -> (Option<String>, Option<String>) {
     if spec.provider.is_none() && spec.model.is_none() && cfg.telegram.model_commands {
-        if let Some((p, m)) = super::model_cmd::task_default(shared, chat) {
+        if let Some((p, m)) = super::model_cmd::task_default(db, chat) {
             return (Some(p), m);
         }
     }
@@ -1393,12 +1394,12 @@ pub(super) fn add_choice(
 /// Confirm-card `(provider, model)` lines for a `/add`, `/code` or `/test`
 /// spec: what the task is queued with, a soft model marked as preferred.
 pub(super) fn choice_lines(
-    shared: &Shared,
+    db: &Db,
     cfg: &Config,
     chat: i64,
     spec: &AddSpec,
 ) -> (Option<String>, Option<String>) {
-    let (provider, soft) = add_choice(shared, cfg, chat, spec);
+    let (provider, soft) = add_choice(db, cfg, chat, spec);
     let model = match (spec.model.as_deref(), soft) {
         (Some(m), _) => Some(m.to_string()),
         (None, Some(m)) => Some(format!("{m} (preferred; falls back)")),
@@ -1459,8 +1460,8 @@ pub(super) fn class_label_refusal(cfg: &Config, spec: &AddSpec) -> Option<String
     }
 }
 
-pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn propose_add(config: &ConfigHandle, db: &Db, chat: i64, raw: &str) -> Outgoing {
+    let cfg = config.snapshot();
     match parse_add_command(&cfg, raw) {
         Ok(spec) => {
             if let Some(err) = class_label_refusal(&cfg, &spec) {
@@ -1479,7 +1480,7 @@ pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
                 Action::Add {
                     raw: raw.to_string(),
                 },
-                &add_summary(&cfg, &spec, choice_lines(shared, &cfg, chat, &spec)),
+                &add_summary(&cfg, &spec, choice_lines(db, &cfg, chat, &spec)),
             )
         }
         Err(e) => Outgoing {
@@ -1630,7 +1631,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         AddWorkspace::None => ("none", None, true, "answer-only".into()),
     };
     let model = spec.model.clone();
-    let (provider_hint, soft_model) = add_choice(shared, &cfg, chat, &spec);
+    let (provider_hint, soft_model) = add_choice(&shared.db, &cfg, chat, &spec);
     let on = match (&provider_hint, model.as_ref().or(soft_model.as_ref())) {
         (Some(p), Some(m)) => format!(" on {p}/{m}"),
         (Some(p), None) => format!(" on {p}"),
@@ -1647,7 +1648,8 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     let source_name = source_kind.as_str();
     // Items (#402): one item per task started from chat (off: nothing),
     // made and linked before the task is queued, so its first event finds it.
-    let item_id = super::items_cmds::item_for_new_task(shared, chat, &key, &title);
+    let item_id =
+        super::items_cmds::item_for_new_task(&shared.config, &shared.db, chat, &key, &title);
     let item = item_id
         .map(|id| format!(" · item #{id}"))
         .unwrap_or_default();
@@ -1681,12 +1683,12 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
         claim_guard.keep();
     } else {
         // Not queued: its item is cancelled, never left open.
-        super::items_cmds::cancel_unqueued_item(shared, item_id, &key);
+        super::items_cmds::cancel_unqueued_item(&shared.db, item_id, &key);
     }
     match submitted {
         Ok(SubmitOutcome::Accepted) => {
             // telegram agent: remember the key (no-op unless memory is on).
-            crate::tgagent::note_queued(shared, &key);
+            crate::tgagent::note_queued(&shared.config, &key);
             Outgoing {
                 chat_id: chat,
                 text: if report_back {
@@ -1706,7 +1708,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             }
         }
         Ok(SubmitOutcome::Queued) => {
-            crate::tgagent::note_queued(shared, &key);
+            crate::tgagent::note_queued(&shared.config, &key);
             Outgoing {
                 chat_id: chat,
                 text: format!("queued follow-up on {key} ({kind_label}){on}{item}"),
@@ -1885,12 +1887,12 @@ pub(super) fn code_picker(cfg: &Config, chat: i64, note: Option<&str>) -> Outgoi
 
 /// `cd:<repo>` tap: say how to continue. Repo must be configured and enabled.
 pub(super) fn code_pick_callback(
-    shared: &Shared,
+    config: &ConfigHandle,
     chat: i64,
     repo: &str,
     message_id: Option<i64>,
 ) -> Outgoing {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let ok = cfg.repo_by_name(repo).is_some_and(|r| r.enabled);
     let (text, toast) = if ok {
         (
@@ -1911,8 +1913,8 @@ pub(super) fn code_pick_callback(
     }
 }
 
-pub(super) fn propose_code(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn propose_code(config: &ConfigHandle, db: &Db, chat: i64, raw: &str) -> Outgoing {
+    let cfg = config.snapshot();
     let rest = raw
         .split_once(char::is_whitespace)
         .map(|(_, r)| r.trim())
@@ -1965,7 +1967,7 @@ pub(super) fn propose_code(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             .unwrap_or_else(|| "global order".into());
         text.push_str(&format!("\nClass: {}", html_escape(&list)));
     }
-    let (provider, model) = choice_lines(shared, &cfg, chat, &spec);
+    let (provider, model) = choice_lines(db, &cfg, chat, &spec);
     if let Some(p) = provider.as_deref() {
         text.push_str(&format!("\nProvider: {}", html_escape(p)));
     }
@@ -2005,11 +2007,11 @@ pub(super) fn propose_code(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
 
 /// `/approve <key>`: Confirm-gated approval to keep test-file edits on a
 /// `needs_attention` task and re-run with `protect_tests` skipped.
-pub(super) fn propose_approve(shared: &Shared, chat: i64, key: &str) -> Outgoing {
+pub(super) fn propose_approve(db: &Db, chat: i64, key: &str) -> Outgoing {
     if key.is_empty() {
         return plain(chat, "usage: /approve <key>".into());
     }
-    let Some(t) = shared.db.get_task(key).ok().flatten() else {
+    let Some(t) = db.get_task(key).ok().flatten() else {
         return plain(chat, format!("unknown task {key}"));
     };
     if is_assistant_key(key) && key != assistant_task_key(chat) {
@@ -2021,12 +2023,11 @@ pub(super) fn propose_approve(shared: &Shared, chat: i64, key: &str) -> Outgoing
             format!("task {key} is {}, not needs_attention", t.status),
         );
     }
-    let test_files: Vec<String> = shared
-        .db
+    let test_files: Vec<String> = db
         .list_runs(Some(key))
         .ok()
         .and_then(|rs| rs.into_iter().last())
-        .and_then(|r| shared.db.verify_checks_for_run(r.id).ok())
+        .and_then(|r| db.verify_checks_for_run(r.id).ok())
         .into_iter()
         .flatten()
         .filter(|c| c.command == "(protect_tests)" || c.output.contains("reason=tests_modified"))
@@ -2058,12 +2059,12 @@ pub(super) fn propose_approve(shared: &Shared, chat: i64, key: &str) -> Outgoing
 }
 
 /// `/pr <key>`: Confirm-gated PR for a finished git task.
-pub(super) fn propose_pr(shared: &Shared, chat: i64, key: &str) -> Outgoing {
+pub(super) fn propose_pr(config: &ConfigHandle, db: &Db, chat: i64, key: &str) -> Outgoing {
     if key.is_empty() {
         return plain(chat, "usage: /pr <key>".into());
     }
-    let cfg = shared.config.snapshot();
-    let Some(t) = shared.db.get_task(key).ok().flatten() else {
+    let cfg = config.snapshot();
+    let Some(t) = db.get_task(key).ok().flatten() else {
         return plain(chat, format!("unknown task {key}"));
     };
     if is_assistant_key(key) && key != assistant_task_key(chat) {
@@ -2171,12 +2172,12 @@ pub(super) fn test_picker(cfg: &Config, chat: i64, note: Option<&str>) -> Outgoi
 
 /// `tp:<repo>` tap: say how to continue. Repo must be configured and enabled.
 pub(super) fn test_pick_callback(
-    shared: &Shared,
+    config: &ConfigHandle,
     chat: i64,
     repo: &str,
     message_id: Option<i64>,
 ) -> Outgoing {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let ok = cfg.repo_by_name(repo).is_some_and(|r| r.enabled);
     let (text, toast) = if ok {
         (
@@ -2240,8 +2241,8 @@ fn proof_intake_label(cfg: &Config) -> Option<String> {
         .cloned()
 }
 
-pub(super) fn propose_test(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn propose_test(config: &ConfigHandle, db: &Db, chat: i64, raw: &str) -> Outgoing {
+    let cfg = config.snapshot();
     let rest = raw
         .split_once(char::is_whitespace)
         .map(|(_, r)| r.trim())
@@ -2361,7 +2362,7 @@ pub(super) fn propose_test(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             .unwrap_or_else(|| "global order".into());
         text.push_str(&format!("\nClass: {}", html_escape(&list)));
     }
-    let (provider, model) = choice_lines(shared, &cfg, chat, &spec);
+    let (provider, model) = choice_lines(db, &cfg, chat, &spec);
     if let Some(p) = provider.as_deref() {
         text.push_str(&format!("\nProvider: {}", html_escape(p)));
     }

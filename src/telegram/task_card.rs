@@ -4,7 +4,7 @@
 
 use super::format::{join_dot, nonempty};
 use super::*;
-use crate::app::FleetState;
+use crate::app::{ConfigHandle, FleetState};
 use crate::db::{Db, Task};
 
 /// Inline diffs up to this many bytes (escaped) go in an expandable quote;
@@ -39,7 +39,7 @@ fn short_token(key: &str) -> String {
 
 /// `callback_data` for `prefix` + task `key`, always at most 64 bytes. Keys
 /// that do not fit are stored in `meta` under a short token (`prefix:#<16 hex>`).
-pub(super) fn cb_data(shared: &Shared, prefix: &str, key: &str) -> Option<String> {
+pub(super) fn cb_data(db: &Db, prefix: &str, key: &str) -> Option<String> {
     if key.is_empty() || key.chars().any(|c| c.is_control()) {
         return None;
     }
@@ -52,7 +52,7 @@ pub(super) fn cb_data(shared: &Shared, prefix: &str, key: &str) -> Option<String
     if data.len() > CALLBACK_MAX {
         return None;
     }
-    shared.db.meta_set(&token_meta(&token), key).ok()?;
+    db.meta_set(&token_meta(&token), key).ok()?;
     Some(data)
 }
 
@@ -68,13 +68,12 @@ pub(crate) fn task_button_ok(data: &str, key: &str) -> bool {
 }
 
 /// Inverse of [`cb_data`] for the part after `prefix:`.
-pub(super) fn resolve_cb_key(shared: &Shared, rest: &str) -> Option<String> {
+pub(super) fn resolve_cb_key(db: &Db, rest: &str) -> Option<String> {
     if let Some(token) = rest.strip_prefix('#') {
         if token.len() != 16 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        return shared
-            .db
+        return db
             .meta_get(&token_meta(token))
             .ok()
             .flatten()
@@ -103,13 +102,13 @@ pub(super) fn diffstat(diff: &str) -> (usize, usize, usize, Vec<(String, usize, 
     (files.len(), add, del, files)
 }
 
-fn secrets_for(shared: &Shared) -> Vec<String> {
-    let cfg = shared.config.snapshot();
-    crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path))
+fn secrets_for(config: &ConfigHandle) -> Vec<String> {
+    let cfg = config.snapshot();
+    crate::dashboard::collect_secrets_with_path(&cfg, Some(&config.path))
 }
 
-fn redact_all(shared: &Shared, text: &str) -> String {
-    crate::dashboard::redact_secret_values(text, &secrets_for(shared))
+fn redact_all(config: &ConfigHandle, text: &str) -> String {
+    crate::dashboard::redact_secret_values(text, &secrets_for(config))
 }
 
 fn status_icon(t: &Task) -> &'static str {
@@ -125,9 +124,9 @@ fn is_failed_status(s: &str) -> bool {
     matches!(s, "failed" | "needs_attention" | "stalled")
 }
 
-fn result_text_of(shared: &Shared, t: &Task) -> String {
+fn result_text_of(db: &Db, t: &Task) -> String {
     if t.result_text.trim().is_empty() {
-        crate::output::last_text(&shared.db, &t.key)
+        crate::output::last_text(db, &t.key)
     } else {
         t.result_text.clone()
     }
@@ -162,30 +161,34 @@ fn keyboard(rows: Vec<Vec<Option<Value>>>) -> Option<Value> {
 }
 
 /// The HTML body (with `HTML_MARK`) and contextual buttons for `/task <key>`.
-pub(super) fn task_card(shared: &Shared, key: &str) -> Option<(String, Option<Value>)> {
-    task_card_with(shared, key, "", false)
+pub(super) fn task_card(
+    config: &ConfigHandle,
+    db: &Db,
+    key: &str,
+) -> Option<(String, Option<Value>)> {
+    task_card_with(config, db, key, "", false)
 }
 
 /// [`task_card`], using `fresh` as the result text when the stored row has none
 /// yet (the stored row may predate the capture).
 fn task_card_with(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     key: &str,
     fresh: &str,
     delivered: bool,
 ) -> Option<(String, Option<Value>)> {
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let tz = &cfg.display_timezone;
-    let t = shared.db.get_task(key).ok().flatten()?;
-    let last = shared
-        .db
+    let t = db.get_task(key).ok().flatten()?;
+    let last = db
         .list_runs(Some(key))
         .ok()
         .and_then(|r| r.into_iter().last());
     let status = status::display_status(&t.status).to_string();
-    let stored = result_text_of(shared, &t);
+    let stored = result_text_of(db, &t);
     let result_raw = redact_all(
-        shared,
+        config,
         if stored.trim().is_empty() {
             fresh.trim()
         } else {
@@ -229,7 +232,7 @@ fn task_card_with(
         out.push_str(&format!("{}\n", html_escape(&bits)));
     }
     if let Some(title) = nonempty(&t.title) {
-        out.push_str(&format!("{}\n", html_escape(&redact_all(shared, title))));
+        out.push_str(&format!("{}\n", html_escape(&redact_all(config, title))));
     }
     if let Some(labels) = nonempty(&t.labels) {
         out.push_str(&format!("labels {}\n", html_escape(labels)));
@@ -254,7 +257,7 @@ fn task_card_with(
             ]))
         ));
     }
-    if let Ok(kids) = shared.db.children_of(key) {
+    if let Ok(kids) = db.children_of(key) {
         if !kids.is_empty() {
             out.push_str("\n<b>Children</b>\n");
             for c in kids {
@@ -282,7 +285,7 @@ fn task_card_with(
             .collect();
         out.push_str(&format!(
             "<pre>{}</pre>\n",
-            html_escape(&redact_all(shared, &lines.join("\n")))
+            html_escape(&redact_all(config, &lines.join("\n")))
         ));
         if files > 8 {
             out.push_str(&format!("… {} more files\n", files - 8));
@@ -310,12 +313,12 @@ fn task_card_with(
     }
     let markup = if proof.is_some() {
         keyboard(vec![vec![
-            button("🔁 Re-run", cb_data(shared, "rt", key)),
-            button("📎 Full Log", cb_data(shared, "dl", key)),
-            button("🔍 Task", cb_data(shared, "tk", key)),
+            button("🔁 Re-run", cb_data(db, "rt", key)),
+            button("📎 Full Log", cb_data(db, "dl", key)),
+            button("🔍 Task", cb_data(db, "tk", key)),
         ]])
     } else {
-        card_markup(shared, &t, files > 0, is_http_url(pr).then_some(pr))
+        card_markup(db, &t, files > 0, is_http_url(pr).then_some(pr))
     };
     Some((format!("{HTML_MARK}{}", out.trim_end()), markup))
 }
@@ -378,25 +381,25 @@ pub(super) fn proof_verdict(
     })
 }
 
-fn card_markup(shared: &Shared, t: &Task, has_diff: bool, pr: Option<&str>) -> Option<Value> {
+fn card_markup(db: &Db, t: &Task, has_diff: bool, pr: Option<&str>) -> Option<Value> {
     let key = t.key.as_str();
-    let refresh = button("↻ Refresh", cb_data(shared, "tk", key));
-    let retry = button("🔁 Retry", cb_data(shared, "rt", key));
-    let output = button("📋 Full Output", cb_data(shared, "dl", key));
+    let refresh = button("↻ Refresh", cb_data(db, "tk", key));
+    let retry = button("🔁 Retry", cb_data(db, "rt", key));
+    let output = button("📋 Full Output", cb_data(db, "dl", key));
     let diff = has_diff
-        .then(|| button("📄 View Diff", cb_data(shared, "df", key)))
+        .then(|| button("📄 View Diff", cb_data(db, "df", key)))
         .flatten();
     let pr_btn = match pr {
         Some(u) => Some(json!({"text": "🔗 Open PR ↗", "url": u})),
         // A finished git task with changes can get a PR in one tap (Confirm-gated).
         None if has_diff && t.workspace_kind == "git" && !t.shadow && !t.check_only => {
-            button("🚀 Open PR", cb_data(shared, "pr", key))
+            button("🚀 Open PR", cb_data(db, "pr", key))
         }
         None => None,
     };
     match t.status.as_str() {
         "running" | "queued" | "held" => keyboard(vec![vec![
-            button("🛑 Cancel", cb_data(shared, "cn", key)),
+            button("🛑 Cancel", cb_data(db, "cn", key)),
             refresh,
         ]]),
         s if is_failed_status(s) => keyboard(vec![vec![retry, output], vec![diff, refresh]]),
@@ -421,11 +424,11 @@ pub(super) enum DiffReply {
 
 /// Decide how to show a task's diff: expandable quote when small, `.diff`
 /// document when large. Everything is redacted first.
-pub(super) fn diff_reply(shared: &Shared, chat: i64, key: &str) -> DiffReply {
+pub(super) fn diff_reply(config: &ConfigHandle, db: &Db, chat: i64, key: &str) -> DiffReply {
     if key.is_empty() {
         return DiffReply::Message("usage: /diff <key>".into());
     }
-    let Some(t) = shared.db.get_task(key).ok().flatten() else {
+    let Some(t) = db.get_task(key).ok().flatten() else {
         return DiffReply::Message(format!("unknown task {key}"));
     };
     if !chat_may_see(chat, key) {
@@ -442,7 +445,7 @@ pub(super) fn diff_reply(shared: &Shared, chat: i64, key: &str) -> DiffReply {
     if diff.trim() == crate::output::GIT_DIFF_UNAVAILABLE {
         return DiffReply::Message(format!("{key}: {}", crate::output::GIT_DIFF_UNAVAILABLE));
     }
-    let diff = redact_all(shared, &diff);
+    let diff = redact_all(config, &diff);
     if diff.trim().is_empty() {
         return DiffReply::Message(format!("no diff for {key}"));
     }
@@ -479,14 +482,14 @@ fn sanitize_filename(key: &str) -> String {
 
 /// Run a [`DiffReply`]: a message `Outgoing` for inline/errors, or send the
 /// document directly and return a short note.
-pub(super) fn diff_outgoing(shared: &Shared, chat: i64, key: &str) -> Outgoing {
-    match diff_reply(shared, chat, key) {
+pub(super) fn diff_outgoing(config: &ConfigHandle, db: &Db, chat: i64, key: &str) -> Outgoing {
+    match diff_reply(config, db, chat, key) {
         DiffReply::Inline(html) | DiffReply::Message(html) => outgoing(chat, html, None, None),
         DiffReply::Document {
             name,
             bytes,
             caption,
-        } => send_doc_note(shared, chat, &name, &bytes, &caption),
+        } => send_doc_note(config, chat, &name, &bytes, &caption),
     }
 }
 
@@ -535,7 +538,13 @@ pub(crate) fn capturing_docs<T>(f: impl FnOnce() -> T) -> (T, Vec<crate::hub_cha
     (out, docs)
 }
 
-fn send_doc_note(shared: &Shared, chat: i64, name: &str, bytes: &[u8], caption: &str) -> Outgoing {
+fn send_doc_note(
+    config: &ConfigHandle,
+    chat: i64,
+    name: &str,
+    bytes: &[u8],
+    caption: &str,
+) -> Outgoing {
     let kept = FORWARD_DOCS.with(|d| {
         d.borrow_mut().as_mut().map(|docs| {
             docs.push(crate::hub_chat::Doc::new(name, caption, bytes));
@@ -550,7 +559,7 @@ fn send_doc_note(shared: &Shared, chat: i64, name: &str, bytes: &[u8], caption: 
             None,
         );
     }
-    let cfg = shared.config.read().telegram.clone();
+    let cfg = config.read().telegram.clone();
     let sent = match bot_token(&cfg) {
         Some(token) if allowed_chats(&cfg).contains(&chat) => {
             super::client::send_document(&cfg, &token, chat, name, bytes, caption).is_ok()
@@ -566,18 +575,18 @@ fn send_doc_note(shared: &Shared, chat: i64, name: &str, bytes: &[u8], caption: 
 }
 
 /// `/diff <key>` command.
-pub(super) fn handle_diff(shared: &Shared, chat: i64, key: &str) -> Outgoing {
-    diff_outgoing(shared, chat, key)
+pub(super) fn handle_diff(config: &ConfigHandle, db: &Db, chat: i64, key: &str) -> Outgoing {
+    diff_outgoing(config, db, chat, key)
 }
 
-fn full_output(shared: &Shared, chat: i64, key: &str) -> Outgoing {
-    let Some(t) = shared.db.get_task(key).ok().flatten() else {
+fn full_output(config: &ConfigHandle, db: &Db, chat: i64, key: &str) -> Outgoing {
+    let Some(t) = db.get_task(key).ok().flatten() else {
         return outgoing(chat, format!("unknown task {key}"), None, None);
     };
     if !chat_may_see(chat, key) {
         return outgoing(chat, "that task is not for this chat".into(), None, None);
     }
-    let text = redact_all(shared, result_text_of(shared, &t).trim());
+    let text = redact_all(config, result_text_of(db, &t).trim());
     if text.is_empty() {
         return outgoing(chat, format!("no output for {key}"), None, None);
     }
@@ -585,7 +594,7 @@ fn full_output(shared: &Shared, chat: i64, key: &str) -> Outgoing {
         return outgoing(chat, format!("{key}\n\n{text}"), None, None);
     }
     send_doc_note(
-        shared,
+        config,
         chat,
         &format!("{}.md", sanitize_filename(key)),
         text.as_bytes(),
@@ -595,7 +604,8 @@ fn full_output(shared: &Shared, chat: i64, key: &str) -> Outgoing {
 
 /// Callbacks `tk:` `df:` `dl:` `rt:` `cn:`. Returns None for other data.
 pub(super) fn task_callback(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     data: &str,
     message_id: Option<i64>,
@@ -609,10 +619,10 @@ pub(super) fn task_callback(
         o.callback_toast = Some("Invalid".into());
         o
     };
-    let Some(key) = resolve_cb_key(shared, rest) else {
+    let Some(key) = resolve_cb_key(db, rest) else {
         return Some(invalid());
     };
-    if shared.db.get_task(&key).ok().flatten().is_none() {
+    if db.get_task(&key).ok().flatten().is_none() {
         let mut o = outgoing(chat, format!("unknown task {key}"), None, None);
         o.callback_toast = Some("Unknown".into());
         return Some(o);
@@ -621,7 +631,7 @@ pub(super) fn task_callback(
         return Some(invalid());
     }
     Some(match prefix {
-        "tk" => match task_card(shared, &key) {
+        "tk" => match task_card(config, db, &key) {
             Some((text, markup)) => {
                 let mut o = outgoing(chat, text, markup, message_id);
                 o.task_key = None;
@@ -630,17 +640,17 @@ pub(super) fn task_callback(
             }
             None => invalid(),
         },
-        "df" => diff_outgoing(shared, chat, &key),
-        "dl" => full_output(shared, chat, &key),
-        "pr" => super::commands::propose_pr(shared, chat, &key),
+        "df" => diff_outgoing(config, db, chat, &key),
+        "dl" => full_output(config, db, chat, &key),
+        "pr" => super::commands::propose_pr(config, db, chat, &key),
         "rt" => confirm(
             chat,
             Action::Retry { key: key.clone() },
             &format!("Retry {key}?"),
         ),
         "sp" => {
-            let cfg = shared.config.snapshot();
-            match super::watch::next_provider(shared, &cfg, &key) {
+            let cfg = config.snapshot();
+            match super::watch::next_provider(db, &cfg, &key) {
                 Some(p) => confirm(
                     chat,
                     Action::RetryOn {
@@ -673,14 +683,19 @@ pub(super) fn reply_chat(cfg: &TelegramConfig, task: &Task) -> Option<i64> {
 /// Completion card for a Telegram-started task: summary, diffstat, PR link and
 /// action buttons. Built straight from the task so the caller can send it
 /// without going through the `[telegram] events` filter.
-pub(super) fn task_reply_outgoing(shared: &Shared, task: &Task, text: &str) -> Option<Outgoing> {
-    let cfg = shared.config.read().telegram.clone();
+pub(super) fn task_reply_outgoing(
+    config: &ConfigHandle,
+    db: &Db,
+    task: &Task,
+    text: &str,
+) -> Option<Outgoing> {
+    let cfg = config.read().telegram.clone();
     let chat = reply_chat(&cfg, task)?;
     let mut t = task.clone();
     if t.result_text.trim().is_empty() {
         t.result_text = text.to_string();
     }
-    let (body, markup) = match task_card_with(shared, &t.key, text, true) {
+    let (body, markup) = match task_card_with(config, db, &t.key, text, true) {
         Some(bm) => bm,
         None => (
             format!("{HTML_MARK}<code>{}</code> finished", html_escape(&t.key)),
@@ -695,7 +710,7 @@ pub(super) fn task_reply_outgoing(shared: &Shared, task: &Task, text: &str) -> O
 /// Deliver a Telegram task's result straight to its chat. Returns false when
 /// the task has no valid allowed chat so the caller can fall back.
 pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bool {
-    let Some(o) = task_reply_outgoing(shared, task, text) else {
+    let Some(o) = task_reply_outgoing(&shared.config, &shared.db, task, text) else {
         return false;
     };
     let full = shared.config.snapshot();
@@ -711,7 +726,7 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
     ) {
         return true;
     }
-    send_outgoing(shared, &full.telegram, o);
+    send_outgoing(&shared.config, &shared.db, &full.telegram, o);
     true
 }
 
@@ -722,7 +737,8 @@ pub(crate) fn deliver_task_reply(shared: &Shared, task: &Task, text: &str) -> bo
 /// and a worker for a reply the hub did not take. What became of it (a
 /// Slack post is queued, so it counts as sent).
 pub(crate) fn send_task_reply(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     cfg: &Config,
     to: &str,
     text: &str,
@@ -734,7 +750,7 @@ pub(crate) fn send_task_reply(
         o.task_key = Some(task_ref.to_string()).filter(|k| !k.is_empty());
         // #447 part 3: an answer for a private-chat topic goes into it.
         o.thread_id = thread;
-        send_outgoing(shared, &cfg.telegram, o)
+        send_outgoing(config, db, &cfg.telegram, o)
     } else if let Some(spec) = to.strip_prefix("sl:") {
         match markup {
             // #447 part 3: an assistant's Confirm or a watch card from a
@@ -859,22 +875,15 @@ pub(crate) fn report_back(
 /// (#402): the starting chat or thread still gets its line, unless it is
 /// the watch chat itself, which already has the watch message.
 pub(crate) fn report_back_watched(
-    shared: &Shared,
+    db: &Db,
+    fleet: &FleetState,
     cfg: &Config,
     event: crate::notify::Event,
     card: &AlertCard,
     task: &Task,
     watch: Option<&super::watch::Target>,
 ) {
-    report_back_to(
-        &shared.db,
-        &shared.fleet,
-        cfg,
-        event,
-        card,
-        task,
-        Some(watch),
-    );
+    report_back_to(db, fleet, cfg, event, card, task, Some(watch));
 }
 
 /// `watched`: `None` = atr sent its own alert; `Some(target)` = watch took

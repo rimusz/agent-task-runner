@@ -788,7 +788,12 @@ fn the_tick_reports_an_outcome_once_and_asks_for_the_slot() {
         "health check: no answer",
         now(),
     );
-    let step = tick(&s, &cfg, "2026-12-11T12:00:00Z".parse().unwrap());
+    let step = tick(
+        &s.config,
+        &s.db,
+        &cfg,
+        "2026-12-11T12:00:00Z".parse().unwrap(),
+    );
     assert_eq!(step, Step::Ask("999.0.0".into()));
     let st = load(&s.db);
     assert!(st.reported, "the failure went out");
@@ -801,7 +806,10 @@ fn the_tick_reports_an_outcome_once_and_asks_for_the_slot() {
     let d2 = tempfile::tempdir().unwrap();
     let off = shared(d2.path(), false);
     let cfg = off.config.snapshot();
-    assert!(matches!(tick(&off, &cfg, now()), Step::Off(_)));
+    assert!(matches!(
+        tick(&off.config, &off.db, &cfg, now()),
+        Step::Off(_)
+    ));
     assert_eq!(asking(&off.db), "");
 }
 
@@ -820,8 +828,8 @@ fn the_outcome_runs_the_notify_hook_once() {
     );
     let cfg = s.config.snapshot();
     record(&s.db, "0.1.80", "999.0.0", "done", "ok", now());
-    tick(&s, &cfg, now());
-    tick(&s, &cfg, now());
+    tick(&s.config, &s.db, &cfg, now());
+    tick(&s.config, &s.db, &cfg, now());
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
         "upgrade_done 999.0.0 host-a;"

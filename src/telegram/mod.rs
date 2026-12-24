@@ -1,3 +1,5 @@
+use crate::app::{ConfigHandle, ServeState, Shared, SubmitOutcome};
+use crate::db::Db;
 use crate::util::ResultLogExt;
 pub(crate) mod alert;
 mod assistant;
@@ -28,7 +30,6 @@ pub(crate) mod watch;
 #[cfg(test)]
 mod tests;
 
-use crate::app::{Shared, SubmitOutcome};
 use crate::config::{Config, TelegramConfig};
 use crate::providers::hit_ratio_from_sums;
 use crate::status;
@@ -75,12 +76,12 @@ use client::{
     with_thread,
 };
 pub use commands::handle_update;
-
+/// Send `o` with the live Telegram settings, as the poll loop does.
 /// Send `o` with `shared`'s Telegram settings, as the poll loop does.
 #[cfg(test)]
-pub(crate) fn send_outgoing_for_test(shared: &Shared, o: Outgoing) {
-    let cfg = shared.config.read().telegram.clone();
-    send_outgoing(shared, &cfg, o);
+pub(crate) fn send_outgoing_for_test(config: &ConfigHandle, db: &Db, o: Outgoing) {
+    let cfg = config.read().telegram.clone();
+    send_outgoing(config, db, &cfg, o);
 }
 /// The Confirm owner check for a Telegram chat (#549 tests).
 #[cfg(test)]
@@ -203,14 +204,9 @@ pub(crate) fn ask_owner_about_item(shared: &Shared, cfg: &Config, item: &crate::
 /// #447 part 3, hub side: an assistant answer a worker sent through this
 /// bot takes the place of the "thinking" message the bot sent for it (in
 /// that topic).
-pub(crate) fn end_hub_interim(
-    shared: &Shared,
-    cfg: &TelegramConfig,
-    chat: i64,
-    thread: Option<i64>,
-) {
+pub(crate) fn end_hub_interim(db: &Db, cfg: &TelegramConfig, chat: i64, thread: Option<i64>) {
     with_thread(thread, || {
-        let _ = finish_interim(shared, cfg, chat, None, true);
+        let _ = finish_interim(db, cfg, chat, None, true);
     });
 }
 
@@ -226,15 +222,13 @@ pub(crate) const NO_ANSWER_TEXT: &str =
 /// [`NO_ANSWER_SECS`] (its worker went away, or its answer never reached
 /// the hub) says so instead of "thinking" for good. A late answer is still
 /// sent; it finds no message to end. The number of messages changed.
-pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i64) -> usize {
+pub(crate) fn expire_hub_interims(db: &Db, cfg: &TelegramConfig, now: i64) -> usize {
     let prefix = "telegram_interim:";
     let mut n = 0;
-    for (rest, raw) in shared.db.meta_with_prefix(prefix).unwrap_or_default() {
+    for (rest, raw) in db.meta_with_prefix(prefix).unwrap_or_default() {
         // A record an answer already ended: nothing to keep.
         if raw.is_empty() {
-            shared
-                .db
-                .meta_delete(&format!("{prefix}{rest}"))
+            db.meta_delete(&format!("{prefix}{rest}"))
                 .or_log("db.meta_delete");
             continue;
         }
@@ -251,7 +245,7 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
         // A turn the hub still tends (queued, or a long run) keeps its
         // message: the tending ends it, and a follow-up must still find
         // that turn's worker. Only one no one tends any more is expired.
-        if crate::hub_chat::placement::tends(&shared.db, &rest) {
+        if crate::hub_chat::placement::tends(db, &rest) {
             continue;
         }
         let mut parts = rest.split(':');
@@ -289,9 +283,7 @@ pub(crate) fn expire_hub_interims(shared: &Shared, cfg: &TelegramConfig, now: i6
                 "hub: a \"thinking\" message with no answer could not be changed for a day; let go"
             );
         }
-        shared
-            .db
-            .meta_delete(&format!("{prefix}{rest}"))
+        db.meta_delete(&format!("{prefix}{rest}"))
             .or_log("db.meta_delete");
         disarm_typing(chat);
         if told {
@@ -320,9 +312,9 @@ pub(crate) struct InterimMark {
 }
 
 /// The [`InterimMark`] of `chat` (topic `thread`) now.
-pub(crate) fn interim_mark(shared: &Shared, chat: i64, thread: Option<i64>) -> InterimMark {
+pub(crate) fn interim_mark(db: &Db, chat: i64, thread: Option<i64>) -> InterimMark {
     with_thread(thread, || InterimMark {
-        id: client::interim_get(&shared.db, chat).map(|(id, _, _)| id),
+        id: client::interim_get(db, chat).map(|(id, _, _)| id),
     })
 }
 
@@ -330,14 +322,14 @@ pub(crate) fn interim_mark(shared: &Shared, chat: i64, thread: Option<i64>) -> I
 /// "thinking" message is left alone. With none seen, whatever is up now is
 /// ended, as before.
 pub(crate) fn end_hub_interim_for(
-    shared: &Shared,
+    db: &Db,
     cfg: &TelegramConfig,
     chat: i64,
     thread: Option<i64>,
     mark: &InterimMark,
 ) {
     with_thread(thread, || {
-        let now = client::interim_get(&shared.db, chat).map(|(id, _, _)| id);
+        let now = client::interim_get(db, chat).map(|(id, _, _)| id);
         match mark.id {
             Some(id) if now != Some(id) => {
                 // The record holds a newer message: take down only this one.
@@ -346,7 +338,7 @@ pub(crate) fn end_hub_interim_for(
                 }
             }
             _ => {
-                let _ = finish_interim(shared, cfg, chat, None, true);
+                let _ = finish_interim(db, cfg, chat, None, true);
             }
         }
     });
@@ -356,7 +348,7 @@ pub(crate) fn end_hub_interim_for(
 /// not be delivered: that message says so instead of being removed. A newer
 /// message is left alone.
 pub(crate) fn fail_hub_interim(
-    shared: &Shared,
+    db: &Db,
     cfg: &TelegramConfig,
     chat: i64,
     thread: Option<i64>,
@@ -366,11 +358,9 @@ pub(crate) fn fail_hub_interim(
         let Some(id) = mark.id else {
             return;
         };
-        if client::interim_get(&shared.db, chat).map(|(i, _, _)| i) == Some(id) {
+        if client::interim_get(db, chat).map(|(i, _, _)| i) == Some(id) {
             disarm_typing(chat);
-            shared
-                .db
-                .meta_set(&client::interim_meta_key(chat), "")
+            db.meta_set(&client::interim_meta_key(chat), "")
                 .or_log("db.meta_set");
         }
         if let Some(token) = bot_token(cfg) {
@@ -831,7 +821,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             }
             PollOutcome::Backoff(retry_after) => {
                 err_streak = err_streak.saturating_add(1);
-                backoff_while_on(&shared, poll_backoff_delay(err_streak, retry_after)).await;
+                backoff_while_on(&shared.config, poll_backoff_delay(err_streak, retry_after)).await;
             }
         }
     }
@@ -842,10 +832,10 @@ pub async fn bot_loop(shared: Arc<Shared>) {
 /// 409 backoff ([`CONFLICT_BACKOFF_SECS`]) holds the lock as long as
 /// `atr service move-bot` waits for it, and the move warns for nothing.
 /// True when it stopped early.
-pub(super) async fn backoff_while_on(shared: &Shared, dur: Duration) -> bool {
+pub(super) async fn backoff_while_on(config: &ConfigHandle, dur: Duration) -> bool {
     let end = tokio::time::Instant::now() + dur;
     loop {
-        if !shared.config.read().telegram.enabled {
+        if !config.read().telegram.enabled {
             return true;
         }
         let now = tokio::time::Instant::now();
@@ -1053,8 +1043,8 @@ pub(super) fn pulse_drafts(shared: &Shared) {
     }
 }
 
-pub(super) fn pulse_typing(shared: &Shared) {
-    let cfg = shared.config.read().telegram.clone();
+pub(super) fn pulse_typing(config: &ConfigHandle) {
+    let cfg = config.read().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };
@@ -1080,7 +1070,7 @@ fn ensure_typing_ticker(shared: Arc<Shared>) {
             tokio::time::sleep(TYPING_INTERVAL).await;
             let shared2 = shared.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                pulse_typing(&shared2);
+                pulse_typing(&shared2.config);
                 pulse_drafts(&shared2);
             })
             .await;
@@ -1158,7 +1148,7 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
             || crate::hub_chat::fanout::reach_of(word, rest).is_some();
     }
     // #447 part 3: chat with the assistant goes to the worker that runs it.
-    if commands::goes_to_assistant(shared, text)
+    if commands::goes_to_assistant(&shared.config, &shared.serve, text)
         && !crate::hub_chat::assistant::answers_here(&shared.config, &shared.serve, text)
     {
         return true;
@@ -1167,7 +1157,7 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
     update
         .pointer("/message/reply_to_message/message_id")
         .and_then(|v| v.as_i64())
-        .is_some_and(|mid| commands::remote_task_message(shared, chat, mid).is_some())
+        .is_some_and(|mid| commands::remote_task_message(&shared.db, chat, mid).is_some())
 }
 
 /// Run an update a worker answers (#447), then answer its button tap with
@@ -1202,7 +1192,7 @@ fn run_worker_update(shared: Arc<Shared>, update: Value) {
     // (`finish_interim` stops it then).
     let thinking = outs.iter().any(|o| o.text.starts_with(INTERIM_PREFIX));
     for o in outs {
-        send_outgoing(&shared, &cfg, o);
+        send_outgoing(&shared.config, &shared.db, &cfg, o);
     }
     if let Some(chat) = update_chat_id(&update).filter(|_| !thinking) {
         disarm_typing(chat);
@@ -1335,7 +1325,7 @@ fn run_slow_update(shared: Arc<Shared>, update: Value) {
         }
     }
     for o in outs {
-        send_outgoing(&shared, &cfg, o);
+        send_outgoing(&shared.config, &shared.db, &cfg, o);
     }
     if let Some(chat) = update_chat_id(&update) {
         disarm_typing(chat);
@@ -1421,7 +1411,7 @@ pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bo
             }
         }
         for o in outs {
-            send_outgoing(shared, &cfg, o);
+            send_outgoing(&shared.config, &shared.db, &cfg, o);
         }
     }
     false
@@ -1581,11 +1571,10 @@ pub fn doctor_problems_text(report: &crate::doctor::Report) -> String {
     out
 }
 
-pub(super) fn run_doctor_text(shared: &Shared) -> String {
-    let cfg = shared.config.snapshot();
-    let path = shared.config.path.clone();
-    let listen =
-        crate::doctor::ListenCheck::held_if(shared.serve.http_bound.load(Ordering::Relaxed));
+pub(super) fn run_doctor_text(config: &ConfigHandle, serve: &ServeState) -> String {
+    let cfg = config.snapshot();
+    let path = config.path.clone();
+    let listen = crate::doctor::ListenCheck::held_if(serve.http_bound.load(Ordering::Relaxed));
     let fut = async move { crate::doctor::run_with_listen(&cfg, &path, false, None, listen).await };
     let report = match tokio::runtime::Handle::try_current() {
         Ok(h) => std::thread::scope(|s| s.spawn(|| h.block_on(fut)).join()),
@@ -1603,8 +1592,8 @@ pub(super) fn run_doctor_text(shared: &Shared) -> String {
     }
 }
 
-pub(super) fn tokens_text(shared: &Shared) -> String {
-    match crate::gh_token_cli::list(&shared.config.path) {
+pub(super) fn tokens_text(config: &ConfigHandle) -> String {
+    match crate::gh_token_cli::list(&config.path) {
         Ok(t) => format!("GitHub tokens (values never shown)\n\n{t}"),
         Err(e) => format!("tokens: {e:#}"),
     }

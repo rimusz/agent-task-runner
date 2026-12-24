@@ -278,7 +278,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     let h1 = hub1.clone();
     tokio::task::spawn_blocking(move || {
         let c = h1.config.snapshot();
-        atr::prompt_alert::flush_hub_alerts(&h1, &c);
+        atr::prompt_alert::flush_hub_alerts(&h1.db, &h1.serve, &c);
     })
     .await
     .unwrap();
@@ -319,7 +319,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     let h2 = hub2.clone();
     tokio::task::spawn_blocking(move || {
         let c = h2.config.snapshot();
-        atr::prompt_alert::flush_hub_alerts(&h2, &c);
+        atr::prompt_alert::flush_hub_alerts(&h2.db, &h2.serve, &c);
     })
     .await
     .unwrap();
@@ -369,7 +369,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     let h2 = hub2.clone();
     tokio::task::spawn_blocking(move || {
         let c = h2.config.snapshot();
-        atr::prompt_alert::flush_hub_alerts(&h2, &c);
+        atr::prompt_alert::flush_hub_alerts(&h2.db, &h2.serve, &c);
     })
     .await
     .unwrap();
@@ -447,7 +447,7 @@ async fn hub_events_filter_blocks_human_prompt_and_login_health_when_excluded() 
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
-        atr::prompt_alert::flush_hub_alerts(&h, &c);
+        atr::prompt_alert::flush_hub_alerts(&h.db, &h.serve, &c);
     })
     .await
     .unwrap();
@@ -516,7 +516,7 @@ async fn hub_outbox_survives_telegram_outage_and_delivers_once_recovered() {
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
-        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t0, None);
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h.db, &h.serve, &c, t0, None);
     })
     .await
     .unwrap();
@@ -535,7 +535,7 @@ async fn hub_outbox_survives_telegram_outage_and_delivers_once_recovered() {
     let t1 = t0 + SignedDuration::from_mins(2);
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
-        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h.db, &h.serve, &c, t1, None);
     })
     .await
     .unwrap();
@@ -649,7 +649,9 @@ kind = "claude"
         let h = hub.clone();
         tokio::task::spawn_blocking(move || {
             let c = h.config.snapshot();
-            atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, tick_t, None);
+            atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
+                &h.db, &h.serve, &c, tick_t, None,
+            );
         })
         .await
         .unwrap();
@@ -677,7 +679,7 @@ kind = "claude"
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
-        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h.db, &h.serve, &c, t1, None);
     })
     .await
     .unwrap();
@@ -695,7 +697,7 @@ kind = "claude"
     let t2 = t1 + SignedDuration::from_mins(2);
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
-        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t2, None);
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h.db, &h.serve, &c, t2, None);
     })
     .await
     .unwrap();
@@ -760,7 +762,8 @@ async fn hub_outbox_does_not_retry_ambiguous_send_message_timeout_after_accept()
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
-            &h,
+            &h.db,
+            &h.serve,
             &c,
             t0,
             Some(Duration::from_millis(200)),
@@ -782,7 +785,8 @@ async fn hub_outbox_does_not_retry_ambiguous_send_message_timeout_after_accept()
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
-            &h,
+            &h.db,
+            &h.serve,
             &c,
             t1,
             Some(Duration::from_millis(200)),
@@ -920,7 +924,7 @@ kind = "claude"
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
-        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t0, None);
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h.db, &h.serve, &c, t0, None);
     })
     .await
     .unwrap();
@@ -939,7 +943,7 @@ kind = "claude"
     let t1 = t0 + SignedDuration::from_mins(2);
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
-        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h.db, &h.serve, &c, t1, None);
     })
     .await
     .unwrap();
@@ -967,7 +971,8 @@ kind = "claude"
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
-            &h,
+            &h.db,
+            &h.serve,
             &c,
             t2,
             Some(Duration::from_millis(200)),
@@ -993,7 +998,7 @@ kind = "claude"
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
         let c = h.config.snapshot();
-        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t3, None);
+        atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h.db, &h.serve, &c, t3, None);
     })
     .await
     .unwrap();

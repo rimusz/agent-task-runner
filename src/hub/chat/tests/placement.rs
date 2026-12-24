@@ -88,7 +88,7 @@ fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
     assert!(m2.shared.db.get_task("tg42").unwrap().is_none());
     assert_eq!(turn(&m).unwrap().worker, "m1");
     for o in outs {
-        crate::telegram::send_outgoing_for_test(&m.hub, o);
+        crate::telegram::send_outgoing_for_test(&m.hub.config, &m.hub.db, o);
     }
     // Sent as it is, not rewritten to a plain "thinking".
     assert!(hub_sent(&m, "(worker m1)"));
@@ -154,7 +154,7 @@ fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
     assert!(hub_sent(&m, "is thinking… (worker m2)"));
     assert_eq!(turn(&m).unwrap().worker, "m2");
     let hcfg = m.hub.config.read().telegram.clone();
-    crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
+    crate::telegram::end_hub_interim(&m.hub.db, &hcfg, 42, None);
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(turn(&m).is_none());
 }
@@ -173,7 +173,7 @@ fn a_turn_that_started_stays_and_an_answer_ends_the_tending() {
         "a named worker first, though heavier: {outs:?}"
     );
     for o in outs {
-        crate::telegram::send_outgoing_for_test(&m.hub, o);
+        crate::telegram::send_outgoing_for_test(&m.hub.config, &m.hub.db, o);
     }
     // The worker side refuses to drop a turn that is not queued.
     m.worker.db.set_status("tg42", "running").unwrap();
@@ -216,7 +216,7 @@ fn a_turn_that_started_stays_and_an_answer_ends_the_tending() {
     assert!(hub_sent(&m, "queued on worker m1: CPU load high"));
     // Its answer takes the "thinking" message's place: tending ends.
     let hcfg = m.hub.config.read().telegram.clone();
-    crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
+    crate::telegram::end_hub_interim(&m.hub.db, &hcfg, 42, None);
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(turn(&m).is_none());
 }
@@ -238,7 +238,7 @@ fn without_assistant_hosts_nothing_changes() {
 
 fn send_all(m: &Mesh, outs: Vec<Outgoing>) {
     for o in outs {
-        crate::telegram::send_outgoing_for_test(&m.hub, o);
+        crate::telegram::send_outgoing_for_test(&m.hub.config, &m.hub.db, o);
     }
 }
 
@@ -584,7 +584,7 @@ fn a_message_after_the_answer_starts_a_turn_of_its_own() {
         &mut kept
     ));
     let hcfg = m.hub.config.read().telegram.clone();
-    crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
+    crate::telegram::end_hub_interim(&m.hub.db, &hcfg, 42, None);
     send_all(&m, say(&m.hub, &tg_msg("next")));
     let t = turn(&m).unwrap();
     assert!(t.texts == ["next"] && t.moves == 0 && !t.stay, "{t:?}");
@@ -1443,7 +1443,10 @@ fn the_hour_limit_leaves_a_tended_turn_alone() {
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     let tg = m.hub.config.read().telegram.clone();
     let later = jiff::Timestamp::now().as_second() + crate::telegram::NO_ANSWER_SECS + 1;
-    assert_eq!(crate::telegram::expire_hub_interims(&m.hub, &tg, later), 0);
+    assert_eq!(
+        crate::telegram::expire_hub_interims(&m.hub.db, &tg, later),
+        0
+    );
     assert!(crate::telegram::hub_interim(&m.hub.db, 42, None).is_some());
     assert!(turn(&m).is_some());
     // m1 is busy now, but the follow-up still joins the turn there.
@@ -1463,7 +1466,10 @@ fn the_hour_limit_leaves_a_tended_turn_alone() {
     assert!(bodies(&m2.shared.db).is_empty());
     // No one tends it any more: the message says so.
     m.hub.db.meta_delete("hub_assistant_turn:42").unwrap();
-    assert_eq!(crate::telegram::expire_hub_interims(&m.hub, &tg, later), 1);
+    assert_eq!(
+        crate::telegram::expire_hub_interims(&m.hub.db, &tg, later),
+        1
+    );
     assert!(crate::telegram::hub_interim(&m.hub.db, 42, None).is_none());
 }
 

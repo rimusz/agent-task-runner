@@ -1753,7 +1753,7 @@ slack = "U_OWNER"
     let other = crate::tgagent::speaker_block(&cfg, "slack:U_X", "sl_D9");
     assert!(other.contains("not listed as an owner"), "{other}");
     // The block reaches the turn's variable tail for that chat.
-    crate::tgagent::record_speaker(&shared, "sl_D9", "slack:U_OWNER");
+    crate::tgagent::record_speaker(&shared.db, "sl_D9", "slack:U_OWNER");
     let tail = crate::tgagent::variable_tail(&shared, "sl_D9");
     assert!(
         tail.contains("## Who you are talking to\nthe owner (owner)"),
@@ -2369,7 +2369,7 @@ slack = "U_OWNER"
     };
     let owner_key = crate::slack::assistant_task_key("D_OWNER", None);
     shared.db.upsert_task(&owner_key, "/r", None).unwrap();
-    crate::tgagent::record_speaker(&shared, &owner_key, "slack:U_OWNER");
+    crate::tgagent::record_speaker(&shared.db, &owner_key, "slack:U_OWNER");
     let outs = reply(
         "D_OWNER",
         &owner_key,
@@ -2390,7 +2390,7 @@ slack = "U_OWNER"
     // A guest's DM: the same lines are refused, nothing is listed or made.
     let guest_key = crate::slack::assistant_task_key("D_GUEST", None);
     shared.db.upsert_task(&guest_key, "/r", None).unwrap();
-    crate::tgagent::record_speaker(&shared, &guest_key, "slack:U_GUEST");
+    crate::tgagent::record_speaker(&shared.db, &guest_key, "slack:U_GUEST");
     let outs = reply(
         "D_GUEST",
         &guest_key,
@@ -2410,7 +2410,7 @@ slack = "U_OWNER"
     // may speak between a turn and its reply, so its replies drive no items.
     let thread_key = crate::slack::assistant_task_key("C42", Some("1700000000.000100"));
     shared.db.upsert_task(&thread_key, "/r", None).unwrap();
-    crate::tgagent::record_speaker(&shared, &thread_key, "slack:U_OWNER");
+    crate::tgagent::record_speaker(&shared.db, &thread_key, "slack:U_OWNER");
     let outs = reply("C42", &thread_key, "Sure.\nATR: /items");
     assert!(
         outs.iter().any(|o| o.text.contains("only an owner")),

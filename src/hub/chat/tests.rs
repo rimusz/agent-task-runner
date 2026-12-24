@@ -1013,7 +1013,7 @@ fn a_reply_to_the_edited_confirm_card_is_a_follow_up_on_the_worker() {
     let card = outs.remove(0);
     assert_eq!(card.edit_message_id, Some(77));
     // Sent as the poll loop sends it: the edit binds the card to the task.
-    crate::telegram::send_outgoing_for_test(&m.hub, card);
+    crate::telegram::send_outgoing_for_test(&m.hub.config, &m.hub.db, card);
     assert!(m
         .hub_tg
         .lock()

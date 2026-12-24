@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::{ConfigHandle, RunState, ServeState};
+use crate::db::Db;
 use crate::util::ResultLogExt;
 use anyhow::bail;
 
@@ -115,10 +117,8 @@ pub(super) fn pref_scope(chat: i64) -> String {
     chat.to_string()
 }
 
-pub(super) fn chat_assistant_provider(shared: &Shared, chat: i64) -> Option<String> {
-    shared
-        .db
-        .meta_get(&assistant_pref_key(chat))
+pub(super) fn chat_assistant_provider(db: &Db, chat: i64) -> Option<String> {
+    db.meta_get(&assistant_pref_key(chat))
         .ok()
         .flatten()
         .map(|s| s.trim().to_string())
@@ -172,10 +172,9 @@ pub(super) fn handle_at_provider(shared: &Shared, chat: i64, name: &str, rest: &
     handle_assistant(shared, chat, rest, Some(name))
 }
 
-fn assistant_running(shared: &Shared, chat: i64) -> bool {
+fn assistant_running(db: &Db, run_state: &RunState, chat: i64) -> bool {
     let key = assistant_task_key(chat);
-    if shared
-        .run
+    if run_state
         .inflight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -183,17 +182,15 @@ fn assistant_running(shared: &Shared, chat: i64) -> bool {
     {
         return true;
     }
-    shared
-        .db
-        .get_task(&key)
+    db.get_task(&key)
         .ok()
         .flatten()
         .is_some_and(|t| t.status == "running")
 }
 
-fn fresh_chat_text(shared: &Shared, chat: i64) -> String {
-    let cfg = shared.config.snapshot();
-    let provider = chat_assistant_provider(shared, chat)
+fn fresh_chat_text(config: &ConfigHandle, db: &Db, chat: i64) -> String {
+    let cfg = config.snapshot();
+    let provider = chat_assistant_provider(db, chat)
         .unwrap_or_else(|| format!("config default: {}", cfg.telegram.assistant.display()));
     format!("Fresh chat started.\nPrevious session cleared (memory & provider {provider} kept).")
 }
@@ -202,11 +199,11 @@ fn fresh_chat_text(shared: &Shared, chat: i64) -> String {
 /// and durable agent memory.
 pub(super) fn reset_assistant_session(shared: &Shared, chat: i64, force: bool) -> Result<String> {
     let key = assistant_task_key(chat);
-    if assistant_running(shared, chat) && !force {
+    if assistant_running(&shared.db, &shared.run, chat) && !force {
         bail!("session {key} is running");
     }
     if shared.db.get_task(&key)?.is_some() {
-        if assistant_running(shared, chat) {
+        if assistant_running(&shared.db, &shared.run, chat) {
             shared.cancel(&key, true)?;
         } else if let Err(e) = shared.cancel(&key, false) {
             let msg = format!("{e:#}");
@@ -228,11 +225,11 @@ pub(super) fn reset_assistant_session(shared: &Shared, chat: i64, force: bool) -
             }
         }
     }
-    Ok(fresh_chat_text(shared, chat))
+    Ok(fresh_chat_text(&shared.config, &shared.db, chat))
 }
 
 pub(super) fn handle_new(shared: &Shared, chat: i64) -> Outgoing {
-    if assistant_running(shared, chat) {
+    if assistant_running(&shared.db, &shared.run, chat) {
         return confirm(
             chat,
             Action::ResetAssistant,
@@ -253,10 +250,10 @@ pub(super) fn handle_new(shared: &Shared, chat: i64) -> Outgoing {
     }
 }
 
-fn assistant_picker(shared: &Shared, chat: i64) -> Outgoing {
-    let cfg = shared.config.snapshot();
+fn assistant_picker(config: &ConfigHandle, db: &Db, chat: i64) -> Outgoing {
+    let cfg = config.snapshot();
     let order = cfg.telegram.assistant.display();
-    let pin = chat_assistant_provider(shared, chat);
+    let pin = chat_assistant_provider(db, chat);
     let active = pin
         .clone()
         .unwrap_or_else(|| format!("(config default: {order})"));
@@ -303,8 +300,8 @@ fn callback_name_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgoing {
-    let cfg = shared.config.snapshot();
+pub(super) fn set_assistant_pin(config: &ConfigHandle, db: &Db, chat: i64, name: &str) -> Outgoing {
+    let cfg = config.snapshot();
     if cfg.provider(name).is_none() {
         let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
         return Outgoing {
@@ -319,13 +316,11 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
     }
     // #402: a `/model` id belongs to the provider it was chosen for; a
     // different `/assistant` pin drops it.
-    if chat_assistant_provider(shared, chat).as_deref() != Some(name) {
-        shared
-            .db
-            .meta_set(&super::model_cmd::chat_model_key(chat), "")
+    if chat_assistant_provider(db, chat).as_deref() != Some(name) {
+        db.meta_set(&super::model_cmd::chat_model_key(chat), "")
             .or_log("db.meta_set");
     }
-    if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), name) {
+    if let Err(e) = db.meta_set(&assistant_pref_key(chat), name) {
         return Outgoing {
             chat_id: chat,
             text: format!("{e:#}"),
@@ -336,18 +331,16 @@ pub(super) fn set_assistant_pin(shared: &Shared, chat: i64, name: &str) -> Outgo
             thread_id: None,
         };
     }
-    let mut card = assistant_picker(shared, chat);
+    let mut card = assistant_picker(config, db, chat);
     card.text = format!("assistant provider → {name} (this chat)\n{}", card.text);
     card.callback_toast = Some("Updated".into());
     card
 }
 
-pub(super) fn clear_assistant_pin(shared: &Shared, chat: i64) -> Outgoing {
-    shared
-        .db
-        .meta_set(&super::model_cmd::chat_model_key(chat), "")
+pub(super) fn clear_assistant_pin(config: &ConfigHandle, db: &Db, chat: i64) -> Outgoing {
+    db.meta_set(&super::model_cmd::chat_model_key(chat), "")
         .or_log("db.meta_set");
-    if let Err(e) = shared.db.meta_set(&assistant_pref_key(chat), "") {
+    if let Err(e) = db.meta_set(&assistant_pref_key(chat), "") {
         return Outgoing {
             chat_id: chat,
             text: format!("{e:#}"),
@@ -358,7 +351,7 @@ pub(super) fn clear_assistant_pin(shared: &Shared, chat: i64) -> Outgoing {
             thread_id: None,
         };
     }
-    let mut card = assistant_picker(shared, chat);
+    let mut card = assistant_picker(config, db, chat);
     card.text = format!("assistant provider → auto (config order)\n{}", card.text);
     card.callback_toast = Some("Updated".into());
     card
@@ -383,10 +376,10 @@ pub(super) fn handle_assistant_callback(
     }
     let which = &data[3..];
     let mut out = match which {
-        "auto" => clear_assistant_pin(shared, chat),
+        "auto" => clear_assistant_pin(&shared.config, &shared.db, chat),
         "new" => handle_new(shared, chat),
         name if callback_name_ok(name) && shared.config.read().provider(name).is_some() => {
-            set_assistant_pin(shared, chat, name)
+            set_assistant_pin(&shared.config, &shared.db, chat, name)
         }
         _ => Outgoing {
             chat_id: chat,
@@ -408,14 +401,15 @@ pub(super) fn handle_assistant_callback(
 }
 
 pub(super) fn handle_assistant_cmd<'a>(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     chat: i64,
     parts: &mut impl Iterator<Item = &'a str>,
 ) -> Outgoing {
     match parts.next() {
-        None => assistant_picker(shared, chat),
-        Some("auto" | "reset") => clear_assistant_pin(shared, chat),
-        Some(name) => set_assistant_pin(shared, chat, name),
+        None => assistant_picker(config, db, chat),
+        Some("auto" | "reset") => clear_assistant_pin(config, db, chat),
+        Some(name) => set_assistant_pin(config, db, chat, name),
     }
 }
 
@@ -465,7 +459,7 @@ pub(super) fn handle_assistant(
     };
     let pin = provider_override
         .map(str::to_string)
-        .or_else(|| chat_assistant_provider(shared, chat))
+        .or_else(|| chat_assistant_provider(&shared.db, chat))
         .or_else(|| crate::scheduler::assistant_provider_now(shared))
         .unwrap_or_default();
     let existing_sid = if pin.is_empty() {
@@ -475,7 +469,7 @@ pub(super) fn handle_assistant(
     };
     let hint = provider_override
         .map(str::to_string)
-        .or_else(|| chat_assistant_provider(shared, chat));
+        .or_else(|| chat_assistant_provider(&shared.db, chat));
     let source = if is_slack_transport() {
         "slack"
     } else {
@@ -485,7 +479,7 @@ pub(super) fn handle_assistant(
     // chat's provider (soft; a one-off @provider clears it). Stored with
     // the task before it is queued.
     let soft_model = if provider_override.is_none() && cfg.telegram.model_commands {
-        super::model_cmd::chat_model(shared, chat)
+        super::model_cmd::chat_model(&shared.db, chat)
     } else {
         None
     };
@@ -511,7 +505,7 @@ pub(super) fn handle_assistant(
                 None if is_slack_transport() => String::new(),
                 None => format!("telegram:{chat}"),
             };
-            crate::tgagent::record_speaker(shared, &key, &speaker);
+            crate::tgagent::record_speaker(&shared.db, &key, &speaker);
             if !pin.is_empty() {
                 shared
                     .db
@@ -685,7 +679,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
                 Some(Outgoing {
                     chat_id: chat,
                     text: sanitize(&format!("⚠️ {}", watch_facts(&m.body)), &[]),
-                    markup: super::watch::incident_markup(shared, &task, true),
+                    markup: super::watch::incident_markup(&shared.db, &task, true),
                     edit_message_id: None,
                     callback_toast: None,
                     task_key: None,
@@ -700,7 +694,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             return vec![Outgoing {
                 chat_id: chat,
                 text: sanitize(&format!("⚠️ {}", watch_facts(&m.body)), &[]),
-                markup: super::watch::incident_markup(shared, task, true),
+                markup: super::watch::incident_markup(&shared.db, task, true),
                 edit_message_id: None,
                 callback_toast: None,
                 task_key: None,
@@ -792,7 +786,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         text: sanitize_full(&visible, &[]),
         markup: watch_task
             .as_deref()
-            .and_then(|t| super::watch::incident_markup(shared, t, true)),
+            .and_then(|t| super::watch::incident_markup(&shared.db, t, true)),
         edit_message_id: None,
         callback_toast: None,
         task_key: None,
@@ -811,7 +805,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         } else if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
             outs.extend(pages);
         } else if cmd == "/add" || cmd.starts_with("/add ") {
-            outs.push(propose_add(shared, chat, &cmd));
+            outs.push(propose_add(&shared.config, &shared.db, chat, &cmd));
         } else if let Some(card) = super::hub_cmds::propose_drain(chat, &cmd) {
             // #549: a typed `/drain` applies at once; proposed, it asks first.
             outs.push(card);
@@ -896,8 +890,8 @@ pub(crate) fn hub_html_parts(body: &str, footer: &str) -> Vec<String> {
 
 /// The footer of an answer sent through the hub's bot (#447 part 3): the
 /// provider, how long the run took, and the worker that ran it.
-fn hub_footer_html(shared: &Shared, cfg: &Config, run_id: i64) -> String {
-    let run = shared.db.run_by_id(run_id).ok().flatten();
+fn hub_footer_html(db: &Db, cfg: &Config, run_id: i64) -> String {
+    let run = db.run_by_id(run_id).ok().flatten();
     let provider = run
         .as_ref()
         .map(|r| r.provider.clone())
@@ -953,7 +947,7 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
             let secrets = snapshot_secrets(&full);
             let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
             let body = sanitize_full(&o.text, &refs);
-            let footer = hub_footer_html(shared, &full, run_id);
+            let footer = hub_footer_html(&shared.db, &full, run_id);
             let parts = hub_html_parts(&body, &footer);
             let n = parts.len();
             for (j, html) in parts.into_iter().enumerate() {
@@ -967,7 +961,7 @@ fn deliver_through_hub(shared: &Shared, key: &str, run_id: i64, outcome: &str) -
     }
     // The answer is held: it goes now, before any `/diag` run below.
     drop(batch);
-    crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+    crate::tgagent::on_assistant_turn(&shared.config, &shared.db, key, run_id, outcome);
     // `/diag` (#400): a line for the chat; a queued follow-up answers later.
     let (line, _queued) = run_diag_followup(shared, key, run_id, outcome);
     if let Some(line) = line {
@@ -983,7 +977,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
     let cfg = shared.config.read().telegram.clone();
     // The scheduler drops the in-flight entry before delivering, so the
     // run row names the provider (the footer said "assistant", #400).
-    let provider = inflight_provider(shared, key).or_else(|| {
+    let provider = inflight_provider(&shared.run, key).or_else(|| {
         shared
             .db
             .run_by_id(run_id)
@@ -1024,7 +1018,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
             None if now.is_some() => {}
             _ => {
                 finish_interim(
-                    shared,
+                    &shared.db,
                     &cfg,
                     chat,
                     provider.as_deref(),
@@ -1034,7 +1028,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
         }
     }
     // telegram agent: turn log + terminal task lines (no-op when the agent is off).
-    crate::tgagent::on_assistant_turn(shared, key, run_id, outcome);
+    crate::tgagent::on_assistant_turn(&shared.config, &shared.db, key, run_id, outcome);
     if let Some(chat) = chat_from_assistant_key(key) {
         let (line, queued) = run_diag_followup(shared, key, run_id, outcome);
         if let Some(line) = line {
@@ -1044,7 +1038,8 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
             // Same "thinking" bubble as a typed message; the follow-up turn
             // removes it when it answers.
             send_outgoing(
-                shared,
+                &shared.config,
+                &shared.db,
                 &cfg,
                 Outgoing {
                     chat_id: chat,
@@ -1070,8 +1065,8 @@ pub fn run_diag_followup(
     outcome: &str,
 ) -> (Option<String>, bool) {
     if outcome != "success"
-        || super::watch::run_has_watch(shared, run_id)
-        || super::suggestions::run_only_suggestions(shared, run_id)
+        || super::watch::run_has_watch(&shared.db, run_id)
+        || super::suggestions::run_only_suggestions(&shared.db, run_id)
     {
         return (None, false);
     }
@@ -1236,8 +1231,12 @@ const DOCTOR_STALE_DELAY: Duration = Duration::from_secs(5);
 
 /// Start a doctor run in the background (after `delay`) unless one is
 /// under way. The handle when this call started it.
-fn refresh_doctor(shared: &Shared, delay: Duration) -> Option<tokio::task::JoinHandle<()>> {
-    let path = shared.config.path.clone();
+fn refresh_doctor(
+    config: &ConfigHandle,
+    serve: &ServeState,
+    delay: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let path = config.path.clone();
     if !crate::util::lock_or_recover(doctor_running()).insert(path.clone()) {
         return None;
     }
@@ -1247,9 +1246,8 @@ fn refresh_doctor(shared: &Shared, delay: Duration) -> Option<tokio::task::JoinH
         .lock()
         .unwrap()
         .insert(path.clone(), delay);
-    let cfg = shared.config.snapshot();
-    let listen =
-        crate::doctor::ListenCheck::held_if(shared.serve.http_bound.load(Ordering::Relaxed));
+    let cfg = config.snapshot();
+    let listen = crate::doctor::ListenCheck::held_if(serve.http_bound.load(Ordering::Relaxed));
     Some(tokio::spawn(async move {
         let _guard = guard;
         tokio::time::sleep(delay).await;
@@ -1279,8 +1277,11 @@ fn refresh_doctor(shared: &Shared, delay: Duration) -> Option<tokio::task::JoinH
 /// older than [`DOCTOR_FRESH`] is used with its age while a new one runs in
 /// the background. With no report at all the turn waits at most
 /// [`DOCTOR_FIRST_WAIT`].
-async fn snapshot_doctor(shared: &Shared) -> (String, String, &'static str) {
-    let path = shared.config.path.clone();
+async fn snapshot_doctor(
+    config: &ConfigHandle,
+    serve: &ServeState,
+) -> (String, String, &'static str) {
+    let path = config.path.clone();
     let cached = || {
         crate::util::lock_or_recover(doctor_reports())
             .get(&path)
@@ -1289,7 +1290,7 @@ async fn snapshot_doctor(shared: &Shared) -> (String, String, &'static str) {
     match cached() {
         Some((age, _, text)) if age < DOCTOR_FRESH => (String::new(), text, "cached"),
         Some((age, checked, text)) => {
-            refresh_doctor(shared, DOCTOR_STALE_DELAY);
+            refresh_doctor(config, serve, DOCTOR_STALE_DELAY);
             (
                 format!(
                     "(checked {} ago, at {}; a new check is running. Propose `ATR: /diag doctor` when the answer depends on it.)\n",
@@ -1301,7 +1302,7 @@ async fn snapshot_doctor(shared: &Shared) -> (String, String, &'static str) {
             )
         }
         None => {
-            if let Some(h) = refresh_doctor(shared, Duration::ZERO) {
+            if let Some(h) = refresh_doctor(config, serve, Duration::ZERO) {
                 let _ = tokio::time::timeout(DOCTOR_FIRST_WAIT, h).await;
             }
             match cached() {
@@ -1337,14 +1338,12 @@ fn snapshot_pending_key(key: &str) -> String {
 /// session (#543: not to the chat, which can have one per provider). A turn
 /// whose CLI did not start leaves the last hash, so the next one gets them
 /// all.
-pub fn commit_snapshot_hash(shared: &Shared, key: &str, session: &str) {
+pub fn commit_snapshot_hash(db: &Db, key: &str, session: &str) {
     let pending = snapshot_pending_key(key);
-    if let Some(hash) = shared.db.meta_get(&pending).ok().flatten() {
-        shared
-            .db
-            .meta_set(&snapshot_hash_key(key), &format!("{session}|{hash}"))
+    if let Some(hash) = db.meta_get(&pending).ok().flatten() {
+        db.meta_set(&snapshot_hash_key(key), &format!("{session}|{hash}"))
             .or_log("db.meta_set");
-        shared.db.meta_delete(&pending).or_log("db.meta_delete");
+        db.meta_delete(&pending).or_log("db.meta_delete");
     }
 }
 
@@ -1359,7 +1358,7 @@ pub async fn assistant_snapshot_timed(
 ) -> (String, &'static str) {
     let cfg = shared.config.snapshot();
     let status = format_status(shared, &[]);
-    let (note, doctor, doctor_source) = snapshot_doctor(shared).await;
+    let (note, doctor, doctor_source) = snapshot_doctor(&shared.config, &shared.serve).await;
     let config = redacted_config_view(&cfg, &shared.config.path);
     let hash = crate::util::sha256_hex(format!("{doctor}\n{config}").as_bytes());
     let same = turn.is_some_and(|(key, resumed)| {
