@@ -8,7 +8,6 @@
 use jiff::Timestamp;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -27,7 +26,9 @@ pub enum Phase {
     Session,
     /// Render the prompt.
     Prompt,
-    /// The agent CLI turn itself.
+    /// The agent CLI turn, with its launch (simulator or emulator, proof
+    /// build probes) and what an early end of the turn does (fail over,
+    /// deliver).
     Cli,
     /// Usage, cost and cache bookkeeping.
     Usage,
@@ -81,6 +82,11 @@ struct PhaseStat {
 
 #[derive(Default)]
 struct Detail {
+    /// Runs started, ended without an error, ended with one. Kept under the
+    /// same lock as the rest so `/status` reads one consistent snapshot.
+    started: u64,
+    finished: u64,
+    failed: u64,
     phases: BTreeMap<Phase, PhaseStat>,
     /// Final outcome of each run that reached its post-run checks
     /// (`success`, `verify_failed`, `limit`, ...), by count.
@@ -92,9 +98,6 @@ struct Detail {
 /// The run counters of this process. Lives in [`crate::app::RunState`].
 pub struct RunMetrics {
     since: Timestamp,
-    started: AtomicU64,
-    finished: AtomicU64,
-    failed: AtomicU64,
     detail: Mutex<Detail>,
 }
 
@@ -102,9 +105,6 @@ impl Default for RunMetrics {
     fn default() -> Self {
         Self {
             since: Timestamp::now(),
-            started: AtomicU64::new(0),
-            finished: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
             detail: Mutex::new(Detail::default()),
         }
     }
@@ -117,7 +117,7 @@ fn millis(d: Duration) -> u64 {
 impl RunMetrics {
     /// A run began (`run_claimed` was called for a claimed task).
     pub fn run_started(&self) {
-        self.started.fetch_add(1, Ordering::Relaxed);
+        crate::util::lock_or_recover(&self.detail).started += 1;
     }
 
     /// The lane of a run that started, once the task was read.
@@ -131,10 +131,11 @@ impl RunMetrics {
     /// False when it returned an error or its task was aborted. A stop of
     /// `atr serve` can count a run either way, whichever comes first.
     pub fn run_ended(&self, ok: bool) {
+        let mut d = crate::util::lock_or_recover(&self.detail);
         if ok {
-            self.finished.fetch_add(1, Ordering::Relaxed);
+            d.finished += 1;
         } else {
-            self.failed.fetch_add(1, Ordering::Relaxed);
+            d.failed += 1;
         }
     }
 
@@ -167,10 +168,8 @@ impl RunMetrics {
 
     /// The `run_metrics` field of `/status`.
     pub fn to_json(&self) -> Value {
-        let started = self.started.load(Ordering::Relaxed);
-        let finished = self.finished.load(Ordering::Relaxed);
-        let failed = self.failed.load(Ordering::Relaxed);
         let d = crate::util::lock_or_recover(&self.detail);
+        let (started, finished, failed) = (d.started, d.finished, d.failed);
         // A list in run order (an object would sort by name).
         let mut phases = Vec::new();
         for p in Phase::ALL {
