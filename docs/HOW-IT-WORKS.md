@@ -691,7 +691,9 @@ inside a run (built-in review on the driver provider) logs in a `cli` span
 that adds its own `provider`, last on the line; a CLI turn outside a run (a
 lessons reflect turn) has `task` and `provider` in that span. Both spans are
 ERROR level, so a level filter such as `RUST_LOG=warn` keeps them on and a
-warning still names its task and provider. A filter that names only some
+warning still names its task and provider. The spans write no lines of
+their own and a line shows its event's level, so an ERROR-only view
+(`RUST_LOG=error`) shows the same lines as before. A filter that names only some
 modules (`RUST_LOG=atr::runner=debug`) also turns off the spans of the
 others, as for any tracing span. `/status` has a `run_metrics` object with the counters of this
 `atr serve` process since it started (`since`), kept in memory only:
@@ -713,7 +715,8 @@ others, as for any tracing span. `/status` has a `run_metrics` object with the c
 `atr serve` (`GET /status` on `listen`, hub or not) and prints them as
 `runs since …`, `run lanes:`, `run outcomes:` and `run phases (avg / max):`
 lines, or `runs: unknown (…)` when nothing answers. The dashboard shows them
-in its "Runs since start" card.
+in its "Runs since start" card, and the hub dashboard shows each worker's under
+"Runs" on its machine card (from the `/status` the hub already reads).
 
 ## Shared config (hub-owned class lists and repo list)
 

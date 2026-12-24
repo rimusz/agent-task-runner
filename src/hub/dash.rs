@@ -916,6 +916,16 @@ struct Problem {
     text: String,
 }
 
+/// The run counters of a worker's `atr serve` (`run_metrics` of its last
+/// `/status`, #557) as the `atr status` lines, for its card. Empty for a
+/// worker that has not answered or runs an older atr.
+fn run_lines(st: Option<&Value>, when: &When<'_>) -> Vec<String> {
+    st.and_then(|v| v.get("run_metrics"))
+        .filter(|rm| rm.get("runs").is_some())
+        .map(|rm| crate::scheduler::metrics::status_lines(rm, &|t| when.stamp(t)))
+        .unwrap_or_default()
+}
+
 fn pairs(rows: Vec<(&str, String)>) -> Value {
     json!(rows
         .into_iter()
@@ -976,7 +986,7 @@ pub fn build(i: &Input<'_>) -> Value {
         if let Some(st) = snap.status.as_ref().filter(|_| w.enabled) {
             worker_rows(i, &when, &w.name, st, &mut groups, &mut seen);
         }
-        let card = worker_card(
+        let mut card = worker_card(
             i,
             &when,
             w,
@@ -991,6 +1001,7 @@ pub fn build(i: &Input<'_>) -> Value {
             on_hub_host,
             &mut problems,
         );
+        card["runs"] = json!(run_lines(snap.status.as_ref(), &when));
         match card.get("state").and_then(Value::as_str) {
             Some("off") | Some("resting") => {}
             Some("down") => {

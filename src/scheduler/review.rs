@@ -62,7 +62,7 @@ pub(super) async fn maybe_review(
     let result = match result {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(task = %key, "review: {e:#}");
+            tracing::warn!("review: {e:#}");
             shared
                 .db
                 .finish_run(run_id, "failed", None)
@@ -79,7 +79,7 @@ pub(super) async fn maybe_review(
         .finish_run(run_id, &result.outcome, result.exit_code)?;
     shared.db.finish_turn(turn_id, &result.outcome)?;
     if result.outcome != "success" {
-        tracing::warn!(task = %key, outcome = %result.outcome, "review skipped");
+        tracing::warn!(outcome = %result.outcome, "review skipped");
         return Ok(ReviewAfter::Skip);
     }
     match crate::review::parse_verdict(&result.snippet) {
@@ -106,7 +106,7 @@ pub(super) async fn maybe_review(
             Ok(ReviewAfter::Requeue)
         }
         Err(e) => {
-            tracing::warn!(task = %key, "review parse: {e:#}");
+            tracing::warn!("review parse: {e:#}");
             Ok(ReviewAfter::Skip)
         }
     }

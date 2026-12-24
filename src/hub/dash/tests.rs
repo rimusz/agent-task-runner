@@ -2689,6 +2689,42 @@ fn wide_card_capacity_identity_and_work_fields() {
     assert_eq!(recent[1]["why"], "check-only task modified files");
 }
 
+/// #557: a card shows the worker's run counters from its last `/status`,
+/// as the `atr status` lines; a worker that sends none shows nothing.
+#[test]
+fn card_shows_the_worker_run_counters() {
+    let mut st = status(vec![]);
+    st["run_metrics"] = json!({
+        "since": "2026-12-03T08:00:00Z",
+        "runs": {"started": 4, "finished": 3, "failed": 0, "in_progress": 1},
+        "lanes": {"code": 3, "proof": 1},
+        "outcomes": {"success": 3},
+        "phases": [{"phase": "cli", "count": 3, "total_ms": 6000,
+                    "avg_ms": 2000, "max_ms": 3000, "last_ms": 1000}],
+    });
+    let v = Fix::new("")
+        .snap("mhost", up(st, 15))
+        .snap("m1", up(status(vec![]), 5))
+        .build();
+    let runs = card(&v, "mhost")["runs"].clone();
+    let lines: Vec<&str> = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4, "{runs}");
+    assert!(
+        lines[0].ends_with(": 4 started · 3 finished · 0 failed · 1 in progress"),
+        "{runs}"
+    );
+    assert_eq!(lines[1], "run lanes: code 3 · proof 1");
+    assert_eq!(lines[3], "run phases (avg / max): cli 2.0s / 3.0s");
+    assert_eq!(card(&v, "m1")["runs"], json!([]));
+    let html = include_str!("../../hub_dashboard.html");
+    assert!(html.contains("<dt>Runs</dt>"));
+}
+
 #[test]
 fn version_behind_compares_semver_safely() {
     assert!(version_behind("0.1.77", "0.1.78"));

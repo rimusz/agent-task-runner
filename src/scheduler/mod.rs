@@ -238,11 +238,7 @@ pub(super) fn record_stall(
 ) -> Result<StallFollowup> {
     if assistant {
         shared.db.set_status(key, "failed")?;
-        tracing::warn!(
-            task = %key,
-            provider = %provider.name,
-            "assistant task stalled; not degrading provider"
-        );
+        tracing::warn!("assistant task stalled; not degrading provider");
         return Ok(StallFollowup::Done);
     }
     shared.db.unconsume_run(run_id)?;
@@ -267,7 +263,6 @@ pub(super) fn record_stall(
         shared.db.set_stall_retries(key, retries + 1)?;
         shared.db.set_status(key, "queued")?;
         tracing::info!(
-            task = %key,
             retries = retries + 1,
             max = provider.health.stall_resumes,
             "retrying same session after stall"
@@ -295,11 +290,7 @@ pub(super) fn record_cap_hit(
 ) -> Result<StallFollowup> {
     if assistant {
         shared.db.set_status(key, "failed")?;
-        tracing::warn!(
-            task = %key,
-            provider = %provider.name,
-            "assistant task hit run wall-clock cap; not degrading provider"
-        );
+        tracing::warn!("assistant task hit run wall-clock cap; not degrading provider");
         return Ok(StallFollowup::Done);
     }
     shared.db.unconsume_run(run_id)?;
@@ -323,8 +314,6 @@ pub(super) fn record_cap_hit(
             &task,
         );
         tracing::info!(
-            task = %key,
-            provider = %provider.name,
             retries = n,
             max,
             reason = crate::config::WALL_CLOCK_CAP_REASON,
@@ -341,8 +330,6 @@ pub(super) fn record_cap_hit(
         cap_exhausted_next_action(overflow, pinned, &provider.name)
     };
     tracing::info!(
-        task = %key,
-        provider = %provider.name,
         retries = n,
         max,
         reason = crate::config::WALL_CLOCK_CAP_REASON,
@@ -484,7 +471,7 @@ pub(super) fn finish_waiting(
                     .db
                     .set_task_result(key, &text, &task.result_diff, None)?;
                 shared.db.set_status(key, "needs_attention")?;
-                tracing::warn!(task = %key, provider, "code lane reported VERDICT: FAIL; not pushing");
+                tracing::warn!("code lane reported VERDICT: FAIL; not pushing");
                 notify_run_key(
                     shared,
                     cfg,
@@ -508,7 +495,7 @@ pub(super) fn finish_waiting(
             }
         }
         let delivery_error = crate::output::finalize(shared, key).err().map(|e| {
-            tracing::warn!(task = %key, "output delivery: {e:#}");
+            tracing::warn!("output delivery: {e:#}");
             format!("{e:#}")
         });
         let task = shared.db.get_task(key)?.unwrap_or_default();
@@ -520,7 +507,7 @@ pub(super) fn finish_waiting(
                 .db
                 .set_task_result(key, &report, &task.result_diff, None)?;
             shared.db.set_status(key, "needs_attention")?;
-            tracing::warn!(task = %key, provider, "{report}");
+            tracing::warn!("{report}");
             notify_run_key(
                 shared,
                 cfg,
@@ -594,7 +581,7 @@ pub(super) fn finish_waiting(
             });
             if is_patch {
                 if let Err(e) = crate::output::finalize(shared, key) {
-                    tracing::warn!(task = %key, "output delivery: {e:#}");
+                    tracing::warn!("output delivery: {e:#}");
                     let task = shared.db.get_task(key)?.unwrap_or_default();
                     let text = crate::output::last_text(&shared.db, key);
                     let report = if text.trim().is_empty() {
@@ -626,7 +613,7 @@ pub(super) fn finish_waiting(
             } else {
                 shared.db.set_status(key, "waiting")?;
                 if let Err(e) = crate::output::finalize(shared, key) {
-                    tracing::warn!(task = %key, "output delivery: {e:#}");
+                    tracing::warn!("output delivery: {e:#}");
                 }
             }
         }
@@ -762,7 +749,7 @@ pub(super) fn finish_plan(
             shared.run.kick.notify_waiters();
         }
         Err(e) => {
-            tracing::warn!(task = %key, "planner parse failed: {e:#}; running as one task");
+            tracing::warn!("planner parse failed: {e:#}; running as one task");
             shared.db.unconsume_run(run_id)?;
             shared.db.set_task_role(key, "worker")?;
             shared.db.set_status(key, "queued")?;

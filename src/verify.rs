@@ -303,7 +303,7 @@ pub async fn run_with_pre_run(
         cfg,
         std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
     );
-    let child = admit_verify(cfg, db, key).await;
+    let child = admit_verify(cfg, db).await;
     let (passed, checks, tests_modified, reason) = if changed.is_empty() {
         let (p, c) = run_cmds(
             &cmds,
@@ -390,7 +390,7 @@ pub struct ChildOpts {
 /// Wait (bounded by `[host] verify_wait`) while the host gate would hold a
 /// new start, so heavy verify commands do not pile onto an overloaded host.
 /// Then cap build/test parallelism if the host is still busy.
-async fn admit_verify(cfg: &Config, db: &Db, key: &str) -> ChildOpts {
+async fn admit_verify(cfg: &Config, db: &Db) -> ChildOpts {
     let host = &cfg.host;
     let started = Instant::now();
     let mut snap = crate::host::sample();
@@ -399,11 +399,11 @@ async fn admit_verify(cfg: &Config, db: &Db, key: &str) -> ChildOpts {
         while let Some(wait) = crate::host::decide(host, &snap) {
             let spent = started.elapsed();
             if spent >= host.verify_wait {
-                tracing::warn!(task = %key, reason = %wait.reason, "verify: host still busy after verify_wait; running with capped parallelism");
+                tracing::warn!(reason = %wait.reason, "verify: host still busy after verify_wait; running with capped parallelism");
                 break;
             }
             if !logged {
-                tracing::info!(task = %key, reason = %wait.reason, "verify: waiting for host headroom");
+                tracing::info!(reason = %wait.reason, "verify: waiting for host headroom");
                 logged = true;
             }
             tokio::time::sleep(Duration::from_secs(10).min(host.verify_wait - spent)).await;
