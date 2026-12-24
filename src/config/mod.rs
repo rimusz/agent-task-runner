@@ -3,6 +3,7 @@ mod provider;
 mod raw;
 mod repo;
 pub mod schema;
+pub mod schema_example;
 mod validate;
 
 #[cfg(test)]
@@ -78,7 +79,9 @@ pub use repo::{
 };
 #[cfg(test)]
 use validate::known_field_names;
-pub use validate::{hub_table_fields, load_config, parse_config_toml, unknown_keys};
+pub use validate::{
+    hub_table_fields, load_config, parse_config_toml, serde_tables, unknown_keys, SerdeTable,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TuiTheme {
