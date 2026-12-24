@@ -126,6 +126,21 @@ pub fn blocking_here<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// [`tokio::task::spawn_blocking`] that keeps the caller's tracing span (and
+/// its subscriber), so a line logged on the blocking thread has the same
+/// context as the caller's (a task run's `task`, `provider` and `lane`, #557).
+pub fn spawn_blocking_in_span<F, R>(f: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || span.in_scope(f))
+    })
+}
+
 /// Bounded HTTP client for outbound calls (Telegram, webhooks, notify).
 /// ureq has no default timeout; without one a hung peer blocks the thread forever.
 /// One client per timeout for the whole process, so calls to the same host

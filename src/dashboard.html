@@ -271,6 +271,11 @@ a { color: inherit; }
   <div id="today"></div>
 </section>
 <section class="card">
+  <h2>Runs since start</h2>
+  <p class="meta" id="runMeta"></p>
+  <div id="runPhases"></div>
+</section>
+<section class="card">
   <div class="card-head">
     <h2>Token savings</h2>
     <label class="meta">period
@@ -324,9 +329,10 @@ function kpi(label, value, sub) {
 }
 function sortVal(s) {
   const t = String(s || "").trim();
-  const dur = /^(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?$/.exec(t);
-  if (dur && (dur[1] != null || dur[2] != null || dur[3] != null)) {
-    return (Number(dur[1] || 0) * 3600) + (Number(dur[2] || 0) * 60) + Number(dur[3] || 0);
+  // 1h 2m, 4m 2s, 1.2s, 900ms: seconds, so phase times sort by value.
+  const dur = /^(?:(\d+)h\s*)?(?:(\d+)m(?!s)\s*)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+)ms)?$/.exec(t);
+  if (dur && (dur[1] != null || dur[2] != null || dur[3] != null || dur[4] != null)) {
+    return (Number(dur[1] || 0) * 3600) + (Number(dur[2] || 0) * 60) + Number(dur[3] || 0) + Number(dur[4] || 0) / 1000;
   }
   if (/^[+\-$%]?\s*[\d,]+(?:\.\d+)?\s*%?$/.test(t)) {
     const n = Number(t.replace(/[$,%\s,]/g, ""));
@@ -671,6 +677,7 @@ function paint(d) {
     {t:"cache hit %",tip:"share of input tokens served from the provider's prompt cache in the last 24 hours"}], today, r => [
     esc(r.provider), num(r.runs), num(r.success), num(r.input), num(r.cached), num(r.cache_write), num(r.output), usd(r.cost_usd), esc(r.hit)
   ], tTotal);
+  paintRuns(d.run_metrics || {});
   const sav = d.savings || {};
   let meta = (sav.label || sav.period || "") + " · " + (sav.from || "") + ".." + (sav.to || "");
   let metaHtml = esc(meta);
@@ -717,6 +724,30 @@ function paint(d) {
     const again = document.querySelector('table[data-id="' + back.id + '"] th[data-col="' + back.col + '"]');
     if (again) again.focus({preventScroll: true});
   }
+}
+function msText(ms) {
+  const n = Number(ms) || 0;
+  if (n < 1000) return n + "ms";
+  if (n < 60000) return (n / 1000).toFixed(1) + "s";
+  // As `atr status` writes them (secs_human): no zero second or minute.
+  const s = Math.floor(n / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60);
+  if (m < 60) return s % 60 ? m + "m " + (s % 60) + "s" : m + "m";
+  return m % 60 ? h + "h " + (m % 60) + "m" : h + "h";
+}
+// Run counters and phase times of this atr serve since it started (#557).
+function paintRuns(rm) {
+  const r = rm.runs || {};
+  const counts = o => Object.entries(o || {}).map(([k, n]) => esc(k) + " " + num(n)).join(" · ");
+  let meta = "since " + esc(rm.since_local || rm.since || "-") + " · " + num(r.started || 0) + " started · " +
+    num(r.finished || 0) + " finished · " + num(r.failed || 0) + " failed · " + num(r.in_progress || 0) + " in progress";
+  const lanes = counts(rm.lanes), outcomes = counts(rm.outcomes);
+  if (lanes) meta += " · lanes " + lanes;
+  if (outcomes) meta += " · outcomes " + outcomes;
+  $("runMeta").innerHTML = meta;
+  $("runPhases").innerHTML = rows("runPhases", ["phase", {t:"count",num:true}, {t:"avg",num:true}, {t:"max",num:true},
+    {t:"last",num:true}, {t:"total",num:true}], rm.phases || [], p => [
+    esc(p.phase), num(p.count), msText(p.avg_ms), msText(p.max_ms), msText(p.last_ms), msText(p.total_ms)
+  ]);
 }
 function savingsRuns(list) {
   const items = list.filter(r => Number(r.tokens_saved) > 0 || Number(r.cached) > 0);

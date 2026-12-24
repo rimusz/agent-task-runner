@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{sleep, Instant};
+use tracing::Instrument;
 
 #[derive(Debug, Clone)]
 pub struct RunResult {
@@ -607,6 +608,21 @@ pub(crate) fn agent_command(spec: &crate::providers::CommandSpec) -> Command {
     cmd
 }
 
+/// The span a [`run_cli`] turn logs in, so its lines name the provider of
+/// that turn (#557). With no task run span open (a lessons reflect turn) it
+/// has `task` and `provider`. Inside a run (built-in review) the run span
+/// already has `task`, but this turn can be another provider than the run's
+/// (the review driver), so it names its own `provider`, last on the line.
+/// The run's own CLI turn calls [`run_cli_with_options`] and logs in the run
+/// span only. ERROR level, like the run span, so a level filter keeps it on.
+pub(crate) fn cli_span(task_key: &str, provider: &Provider) -> tracing::Span {
+    if tracing::Span::current().is_none() {
+        tracing::error_span!("cli", task = %task_key, provider = %provider.name)
+    } else {
+        tracing::error_span!("cli", provider = %provider.name)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_cli(
     db: &Db,
@@ -650,6 +666,7 @@ pub async fn run_cli(
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
         None,
     )
+    .instrument(cli_span(task_key, provider))
     .await
 }
 
@@ -698,6 +715,7 @@ async fn run_cli_with_wakeup_grace(
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
         None,
     )
+    .instrument(cli_span(task_key, provider))
     .await
 }
 
@@ -722,7 +740,7 @@ fn wire_claude_hooks(
     let script = match crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command) {
         Ok(dir) => dir.join("hooks").join("claude-hook.sh"),
         Err(e) => {
-            tracing::warn!(task = %task_key, "claude hooks not wired: {e:#}");
+            tracing::warn!("claude hooks not wired: {e:#}");
             return;
         }
     };
@@ -780,9 +798,7 @@ pub(crate) async fn run_cli_with_options(
         let dir = crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command)?;
         let hook = format!("http://{}/hooks", cfg.listen.trim());
         tracing::info!(
-            task = %task_key,
             slot = task_slot(db, cfg, task_key),
-            provider = %provider.name,
             program = %provider.cli.display(),
             worktree = %worktree.display(),
             "starting CLI (grok stdio session)"
@@ -859,9 +875,7 @@ pub(crate) async fn run_cli_with_options(
     // Every line of a run names its task (#251): two runs that start in the
     // same second cannot be told apart by time.
     tracing::info!(
-        task = %task_key,
         slot,
-        provider = %provider.name,
         program = %spec.program.display(),
         args = ?display_args(&spec),
         worktree = %worktree.display(),
@@ -889,14 +903,14 @@ pub(crate) async fn run_cli_with_options(
         cmd.env(name, value);
     }
     if let Some(extra) = path_prepend {
-        apply_shadow_env(&mut cmd, cfg, worktree, task_key, extra)?;
+        apply_shadow_env(&mut cmd, cfg, worktree, extra)?;
     }
     // Busy host: cap cargo build/test parallelism for this agent's builds.
     {
         let heavy = crate::slots::live_heavy(cfg, db);
         let busy = crate::compute::build_env(&cfg.host, &crate::host::sample(), heavy, &spec.env);
         if !busy.is_empty() {
-            tracing::info!(task = %task_key, env = ?busy, "host busy: capping build parallelism");
+            tracing::info!(env = ?busy, "host busy: capping build parallelism");
         }
         for (k, v) in busy {
             cmd.env(k, v);
@@ -940,7 +954,7 @@ pub(crate) async fn run_cli_with_options(
         *inflight_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
         let guard = InflightPidClear(inflight_pid.clone());
         let mut init_seen = HashMap::new();
-        let act = tokio::task::spawn_blocking(move || {
+        let act = crate::util::spawn_blocking_in_span(move || {
             note_descendants(pid, &mut init_seen);
             let act = sample_tree_activity(pid);
             (init_seen, act)
@@ -962,16 +976,19 @@ pub(crate) async fn run_cli_with_options(
     let stderr = child.stderr.take().context("cli stderr")?;
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_clone = err_buf.clone();
-    let stderr_handle = tokio::spawn(async move {
-        let mut lines = BoundedLines::new(BufReader::new(stderr));
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(mut buf) = err_clone.lock() {
-                push_capped_tail(&mut buf, &line, MAX_STDERR_BYTES);
+    let stderr_handle = tokio::spawn(
+        async move {
+            let mut lines = BoundedLines::new(BufReader::new(stderr));
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(mut buf) = err_clone.lock() {
+                    push_capped_tail(&mut buf, &line, MAX_STDERR_BYTES);
+                }
             }
         }
-    });
+        .in_current_span(),
+    );
 
-    let _stdin_writer = spawn_stdin_writer(spec.stdin_text, child.stdin.take(), task_key, run_id);
+    let _stdin_writer = spawn_stdin_writer(spec.stdin_text, child.stdin.take(), run_id);
 
     let mut lines = BoundedLines::new(BufReader::new(stdout));
     let mut usage = UsageNumbers::default();
@@ -1021,8 +1038,6 @@ pub(crate) async fn run_cli_with_options(
             if detected_at.elapsed() >= proof_stop_grace {
                 let (_, hit) = proof_stop_detected.take().expect("checked");
                 tracing::warn!(
-                    provider = %provider.name,
-                    task = %task_key,
                     run_id,
                     flow = %hit.flow,
                     path = %hit.path.display(),
@@ -1040,7 +1055,7 @@ pub(crate) async fn run_cli_with_options(
                     }
                 }
                 let mut desc = std::mem::take(&mut seen_descendants);
-                seen_descendants = tokio::task::spawn_blocking(move || {
+                seen_descendants = crate::util::spawn_blocking_in_span(move || {
                     note_descendants(pid, &mut desc);
                     desc
                 })
@@ -1048,7 +1063,7 @@ pub(crate) async fn run_cli_with_options(
                 .unwrap_or_default();
                 terminate(pid, cfg.kill_grace).await;
                 let _ = child.wait().await;
-                reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
+                reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
                 let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 db.insert_event(
@@ -1073,12 +1088,7 @@ pub(crate) async fn run_cli_with_options(
         let until_beat = next_beat.saturating_duration_since(now);
         let until_cap = run_cap.saturating_sub(started.elapsed());
         if until_cap.is_zero() {
-            tracing::warn!(
-                task = %task_key,
-                provider = %provider.name,
-                run_id,
-                "run wall-clock cap exceeded"
-            );
+            tracing::warn!(run_id, "run wall-clock cap exceeded");
             if let Some(h) = proof_scan.take() {
                 h.abort();
             }
@@ -1090,7 +1100,7 @@ pub(crate) async fn run_cli_with_options(
                 }
             }
             let mut desc = std::mem::take(&mut seen_descendants);
-            seen_descendants = tokio::task::spawn_blocking(move || {
+            seen_descendants = crate::util::spawn_blocking_in_span(move || {
                 note_descendants(pid, &mut desc);
                 desc
             })
@@ -1098,7 +1108,7 @@ pub(crate) async fn run_cli_with_options(
             .unwrap_or_default();
             terminate(pid, cfg.kill_grace).await;
             let _ = child.wait().await;
-            reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
+            reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
             let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
             let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Ok(finish(
@@ -1120,7 +1130,7 @@ pub(crate) async fn run_cli_with_options(
         tokio::select! {
             _ = desc_tick.tick() => {
                 if desc_scan.is_none() && pid > 0 {
-                    desc_scan = Some(tokio::task::spawn_blocking(move || {
+                    desc_scan = Some(crate::util::spawn_blocking_in_span(move || {
                         descendant_pids(pid)
                             .into_iter()
                             .filter_map(|p| {
@@ -1133,7 +1143,7 @@ pub(crate) async fn run_cli_with_options(
             _ = proof_tick.tick(), if proof_watch.is_some() && proof_stop_detected.is_none() => {
                 if proof_scan.is_none() {
                     if let Some(watch) = proof_watch.clone() {
-                        proof_scan = Some(tokio::task::spawn_blocking(move || watch.poll()));
+                        proof_scan = Some(crate::util::spawn_blocking_in_span(move || watch.poll()));
                     }
                 }
             }
@@ -1142,8 +1152,6 @@ pub(crate) async fn run_cli_with_options(
                 if let Ok(Some(hit)) = res {
                     if proof_stop_detected.is_none() {
                         tracing::warn!(
-                            provider = %provider.name,
-                            task = %task_key,
                             run_id,
                             flow = %hit.flow,
                             path = %hit.path.display(),
@@ -1162,8 +1170,6 @@ pub(crate) async fn run_cli_with_options(
                         if !saw_output {
                             // #540: how long the CLI took to say anything.
                             tracing::info!(
-                                task = %task_key,
-                                provider = %provider.name,
                                 run_id,
                                 ms = line_now.saturating_duration_since(started).as_millis() as u64,
                                 "first output from the CLI"
@@ -1179,7 +1185,7 @@ pub(crate) async fn run_cli_with_options(
                             let cfg = cfg.clone();
                             let row = db.get_task(task_key).ok().flatten();
                             let key = task_key.to_string();
-                            tokio::task::spawn_blocking(move || {
+                            crate::util::spawn_blocking_in_span(move || {
                                 crate::live_state::emit_waiting(&cfg, row.as_ref(), &key);
                             });
                         }
@@ -1243,7 +1249,7 @@ pub(crate) async fn run_cli_with_options(
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        tracing::warn!(task = %task_key, run_id, "stdout read: {e}");
+                        tracing::warn!(run_id, "stdout read: {e}");
                         break;
                     }
                 }
@@ -1263,7 +1269,7 @@ pub(crate) async fn run_cli_with_options(
                 let extra_paths = liveness_paths.to_vec();
                 let ws = window_start;
                 let (next_desc, now_act, worktree_files, extra_files) =
-                    tokio::task::spawn_blocking(move || {
+                    crate::util::spawn_blocking_in_span(move || {
                         note_descendants(pid, &mut desc);
                         let now_act = sample_tree_activity(pid);
                         let worktree_files = worktree_touched_since(&wt, ws);
@@ -1292,7 +1298,6 @@ pub(crate) async fn run_cli_with_options(
                 }
                 if silence_is_live(saw_output, grew, files, wakeup_live) {
                     tracing::debug!(
-                        provider = %provider.name,
                         run_id,
                         descendant = grew,
                         worktree = worktree_files,
@@ -1314,16 +1319,12 @@ pub(crate) async fn run_cli_with_options(
                 }
                 let (outcome, class) = if !saw_output {
                     tracing::warn!(
-                        task = %task_key,
-                        provider = %provider.name,
                         run_id,
                         "startup timeout; no first output"
                     );
                     ("unavailable", ErrorClass::Unavailable)
                 } else {
                     tracing::warn!(
-                        task = %task_key,
-                        provider = %provider.name,
                         run_id,
                         "heartbeat timeout; killing process group"
                     );
@@ -1341,7 +1342,7 @@ pub(crate) async fn run_cli_with_options(
                         }
                     }
                 }
-                reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
+                reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
                 let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 return Ok(finish(
@@ -1369,14 +1370,14 @@ pub(crate) async fn run_cli_with_options(
         }
     }
     let mut desc = std::mem::take(&mut seen_descendants);
-    seen_descendants = tokio::task::spawn_blocking(move || {
+    seen_descendants = crate::util::spawn_blocking_in_span(move || {
         note_descendants(pid, &mut desc);
         desc
     })
     .await
     .unwrap_or_default();
     let status = child.wait().await?;
-    reap_leftovers_async(task_key, &seen_descendants, cfg.kill_grace).await;
+    reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
     let mut stderr_handle = stderr_handle;
     if tokio::time::timeout(Duration::from_millis(200), &mut stderr_handle)
         .await
@@ -1457,15 +1458,11 @@ pub(crate) async fn run_cli_with_options(
             // `atr serve` is stopping and killed this CLI itself, after it
             // ended the run and queued the task again (#292). Not a failure.
             tracing::info!(
-                provider = %provider.name,
-                task = %task_key,
                 exit = ?code,
                 "CLI ended by the stop of atr serve"
             );
         } else {
             tracing::warn!(
-                provider = %provider.name,
-                task = %task_key,
                 exit = ?code,
                 outcome,
                 stderr = %truncate(&stderr_text, 2000),
@@ -1483,9 +1480,10 @@ pub(crate) async fn run_cli_with_options(
             // `codex exec --json` never names the model; its rollout does.
             let home = codex_home();
             let sid_owned = sid.clone();
-            if let Ok(Some(model)) =
-                tokio::task::spawn_blocking(move || codex_model_from_rollout(&home?, &sid_owned))
-                    .await
+            if let Ok(Some(model)) = crate::util::spawn_blocking_in_span(move || {
+                codex_model_from_rollout(&home?, &sid_owned)
+            })
+            .await
             {
                 db.set_run_model(run_id, &model).or_log("db.set_run_model");
             }
@@ -1523,13 +1521,7 @@ pub(crate) async fn run_cli_with_options(
 
 /// Shadow mode: put the `gh` shim first on PATH, drop GitHub tokens from the
 /// agent's env and point the shim at the real `gh`.
-fn apply_shadow_env(
-    cmd: &mut Command,
-    cfg: &Config,
-    worktree: &Path,
-    task_key: &str,
-    extra: &Path,
-) -> Result<()> {
+fn apply_shadow_env(cmd: &mut Command, cfg: &Config, worktree: &Path, extra: &Path) -> Result<()> {
     let mut path = extra.display().to_string();
     if let Ok(old) = std::env::var("PATH") {
         path.push(':');
@@ -1552,7 +1544,7 @@ fn apply_shadow_env(
                 cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
             }
             Err(e) => {
-                tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
+                tracing::error!("shadow gh resolve: {e:#}");
                 anyhow::bail!("{e:#}");
             }
         }
@@ -1578,23 +1570,22 @@ impl Drop for AbortOnDrop {
 fn spawn_stdin_writer(
     text: Option<String>,
     stdin: Option<tokio::process::ChildStdin>,
-    task_key: &str,
     run_id: i64,
 ) -> Option<AbortOnDrop> {
     match (text, stdin) {
-        (Some(text), Some(mut stdin)) => {
-            let task = task_key.to_string();
-            Some(AbortOnDrop(tokio::spawn(async move {
+        (Some(text), Some(mut stdin)) => Some(AbortOnDrop(tokio::spawn(
+            async move {
                 let res = async {
                     stdin.write_all(text.as_bytes()).await?;
                     stdin.shutdown().await
                 }
                 .await;
                 if let Err(e) = res {
-                    tracing::debug!(task = %task, run_id, "stdin write: {e}");
+                    tracing::debug!(run_id, "stdin write: {e}");
                 }
-            })))
-        }
+            }
+            .in_current_span(),
+        ))),
         _ => None,
     }
 }
@@ -1717,8 +1708,6 @@ fn apply_event(
             }
             if let Some(ratio) = cache_hit_ratio(kind, usage) {
                 tracing::info!(
-                    task = %task_key,
-                    provider,
                     kind,
                     run_id,
                     hit = format!("{:.1}%", ratio * 100.0),
@@ -1822,9 +1811,9 @@ fn push_capped_tail(buf: &mut String, line: &str, max_bytes: usize) {
     buf.drain(..cut);
 }
 
-async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace: Duration) {
+async fn reap_leftovers_async(pids: &HashMap<u32, String>, grace: Duration) {
     let snapshot: Vec<(u32, String)> = pids.iter().map(|(&p, t)| (p, t.clone())).collect();
-    let alive: Vec<(u32, String)> = tokio::task::spawn_blocking(move || {
+    let alive: Vec<(u32, String)> = crate::util::spawn_blocking_in_span(move || {
         snapshot
             .into_iter()
             .filter(|(p, token)| *p > 0 && crate::owner::owner_alive(i64::from(*p), token))
@@ -1835,11 +1824,7 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
     if alive.is_empty() {
         return;
     }
-    tracing::info!(
-        task = %task_key,
-        n = alive.len(),
-        "reaping leftover descendant processes"
-    );
+    tracing::info!(n = alive.len(), "reaping leftover descendant processes");
     for (p, token) in &alive {
         if *p == 0 || !crate::owner::owner_alive(i64::from(*p), token) {
             continue;
@@ -1852,7 +1837,7 @@ async fn reap_leftovers_async(task_key: &str, pids: &HashMap<u32, String>, grace
     let start = Instant::now();
     while start.elapsed() < grace {
         let check = alive.clone();
-        let all_dead = tokio::task::spawn_blocking(move || {
+        let all_dead = crate::util::spawn_blocking_in_span(move || {
             check
                 .iter()
                 .all(|(p, tok)| *p == 0 || !crate::owner::owner_alive(i64::from(*p), tok))
@@ -3378,13 +3363,13 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         assert_eq!(starts.len(), 2, "{logs}");
         assert!(
             starts[0].contains("INFO")
-                && starts[0].contains(" task=reh-alpha-40-ios ")
+                && starts[0].ends_with(" task=reh-alpha-40-ios provider=claude")
                 && starts[0].contains(" slot=\"testing\" ")
-                && starts[0].contains(" provider=claude "),
+                && !starts[0].contains("task=reh-alpha-40-ios task="),
             "{logs}"
         );
         assert!(
-            starts[1].contains(" task=t-1 ")
+            starts[1].ends_with(" task=t-1 provider=claude")
                 && starts[1].contains(" slot=\"coding\" ")
                 && starts[1].contains(&format!("worktree={}", wt.display())),
             "{logs}"
@@ -3402,8 +3387,8 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         assert!(!hits.is_empty(), "{logs}");
         for hit in &hits {
             assert!(
-                hit.contains(" task=t-1 ")
-                    && hit.contains(" provider=\"claude\" ")
+                hit.ends_with(" task=t-1 provider=claude")
+                    && hit.matches("provider=").count() == 1
                     && hit.contains(&format!(" run_id={run_id} "))
                     && hit.contains("hit=\"75.0%\""),
                 "{logs}"

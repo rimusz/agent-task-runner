@@ -26,20 +26,26 @@ pub(super) async fn run_claimed_with_proof_timings(
     proof_stop_grace: Duration,
     proof_poll_interval: Duration,
 ) -> Result<()> {
-    // Every log line of the run carries its task, provider and lane (#557).
-    // The lane is known once the task is read.
-    let span = tracing::info_span!(
-        "run",
-        task = %key,
-        provider = %provider.name,
-        lane = tracing::field::Empty,
-    );
+    let span = run_span(&key, &provider.name);
     let mut counted = RunCount::start(shared.clone());
     let res = run_phases(shared, key, provider, proof_stop_grace, proof_poll_interval)
         .instrument(span)
         .await;
     counted.end(res.is_ok());
     res
+}
+
+/// The span every log line of a run is in: its task, provider and lane
+/// (#557). The lane is recorded once the task is read. ERROR level, so a
+/// level filter (`RUST_LOG=warn`) keeps it on and the run's warnings and
+/// errors keep their context.
+pub(super) fn run_span(key: &str, provider: &str) -> tracing::Span {
+    tracing::error_span!(
+        "run",
+        task = %key,
+        provider = %provider,
+        lane = tracing::field::Empty,
+    )
 }
 
 /// Counts a run in [`crate::scheduler::metrics::RunMetrics`]: started when
@@ -303,7 +309,7 @@ async fn prepare_task_and_provider(
     // A row queued for planning before #480 (or labelled a proof lane later):
     // a proof or review lane runs as one task, never a planner.
     if task.role == "plan" && crate::slots::never_plans(&cfg, &task) {
-        tracing::info!(task = %key, "proof or review lane: no planning turn; running as one task");
+        tracing::info!("proof or review lane: no planning turn; running as one task");
         // An interrupted planning run left a read-only planner session:
         // the proof turn must not resume it.
         shared.db.clear_task_sessions(&key)?;
@@ -359,12 +365,15 @@ async fn prepare_task_and_provider(
         // One probe per provider at a time.
         if let Some(guard) = BillingProbe::start(&provider.name) {
             let (s, p) = (shared.clone(), provider.clone());
-            tokio::spawn(async move {
-                let _guard = guard;
-                crate::reported::refresh_grok_billing(&s.db, &p, &Clock::system())
-                    .await
-                    .ok();
-            });
+            tokio::spawn(
+                async move {
+                    let _guard = guard;
+                    crate::reported::refresh_grok_billing(&s.db, &p, &Clock::system())
+                        .await
+                        .ok();
+                }
+                .in_current_span(),
+            );
         }
     } else if !assistant {
         crate::reported::refresh_grok_billing(&shared.db, &provider, &Clock::system())
@@ -379,7 +388,7 @@ async fn prepare_task_and_provider(
     }
     if assistant {
         let (s2, k2, p2) = (shared.clone(), key.clone(), provider.name.clone());
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::util::spawn_blocking_in_span(move || {
             crate::telegram::assistant_started(&s2.config, &s2.db, &k2, &p2)
         })
         .await;
@@ -447,7 +456,6 @@ async fn resolve_target_and_preflight(
             Some(Err(why)) => {
                 if key_sha.is_none() {
                     tracing::warn!(
-                        task = %key,
                         "proof lane: cannot ask GitHub for the pull request head, starting at the base branch: {why}"
                     );
                 }
@@ -459,13 +467,12 @@ async fn resolve_target_and_preflight(
                     repo.clone(),
                     key.clone(),
                 );
-                let start = tokio::task::spawn_blocking(move || {
+                let start = crate::util::spawn_blocking_in_span(move || {
                     crate::proof_target::decide(&c2, &p2, &r2, &k2, &slug, number)
                 })
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!(
-                        task = %key,
                         "proof lane: the GitHub lookup did not finish, starting at the base branch: {e}"
                     );
                     crate::proof_target::Start::Base
@@ -500,7 +507,7 @@ async fn resolve_target_and_preflight(
     }) {
         let plan =
             crate::proof_preflight::plan(settings, crate::proof_preflight::lane_for(task), &repo);
-        let checked = tokio::task::spawn_blocking(move || {
+        let checked = crate::util::spawn_blocking_in_span(move || {
             crate::proof_preflight::run(&crate::proof_preflight::HostProbe, &plan)
         })
         .await
@@ -538,7 +545,7 @@ async fn resolve_target_and_preflight(
             t.branch.clone(),
             (!t.expected_head.is_empty()).then(|| t.expected_head.clone()),
         );
-        let tip = tokio::task::spawn_blocking(move || {
+        let tip = crate::util::spawn_blocking_in_span(move || {
             crate::target_branch::fetch_expected(&r2, &b2, exp.as_deref())
         })
         .await
@@ -594,7 +601,7 @@ async fn resolve_existing_pr_target(
             // instead of starting the agent or fast-forwarding a leftover
             // head branch.
             let (c2, p2, s2) = (cfg.clone(), shared.config.path.clone(), slug.clone());
-            let looked = tokio::task::spawn_blocking(move || {
+            let looked = crate::util::spawn_blocking_in_span(move || {
                 crate::target_branch::lookup_pr(&c2, &p2, &s2, pr_num)
             })
             .await
@@ -645,7 +652,6 @@ async fn resolve_existing_pr_target(
                 }
                 Err(e) => {
                     tracing::warn!(
-                        task = %key,
                         pr = pr_num,
                         branch = %resolved.branch,
                         "could not confirm pull request state before starting; continuing with recorded target: {e:#}"
@@ -777,11 +783,7 @@ fn acquire_task_worktree(
                     // The dispatcher checks slots before the claim (#212), so
                     // this is a slot taken in between, or a shadow task. Same
                     // short pause before the next look.
-                    tracing::info!(
-                        task = %key,
-                        provider = %provider.name,
-                        "worktree slots full; waiting"
-                    );
+                    tracing::info!("worktree slots full; waiting");
                     crate::util::lock_or_recover(&run_state.slot_wait).insert(
                         key.clone(),
                         crate::app::SlotWait {
@@ -849,7 +851,7 @@ fn acquire_task_worktree(
         // or be behind what was pushed since: back on the branch at the tip.
         if let Some(tip) = branch_tip.as_deref() {
             if !fresh_tree && worktree::align_named_branch(&wt, &t.branch, tip)? {
-                tracing::info!(task = %key, branch = %t.branch, head = %tip, "kept tree moved to the tip of its branch on origin");
+                tracing::info!(branch = %t.branch, head = %tip, "kept tree moved to the tip of its branch on origin");
             }
             // Every run starts at the tip it fetched: what earlier turns
             // pushed is on origin and not this run's work (no-op, delivery,
@@ -869,7 +871,7 @@ fn acquire_task_worktree(
             worktree::reset_read_only_tree(&wt, head)
                 .map_err(|e| e.context("reset the review tree to the pull request head"))?;
             fresh_tree = true;
-            tracing::info!(task = %key, head = %head, "review lane: kept tree reset to the new pull request head");
+            tracing::info!(head = %head, "review lane: kept tree reset to the new pull request head");
         }
     }
     // A proof lane on a kept tree (its pool slot or own tree from an earlier
@@ -881,11 +883,11 @@ fn acquire_task_worktree(
     if let (Some(head), None, false) = (pr_head.as_deref(), branch_tip.as_deref(), fresh_tree) {
         match worktree::proof_start_on_kept_tree(repo, &wt, &key, head, base_branch) {
             worktree::KeptStart::OffPr(why) => {
-                tracing::warn!(task = %key, head = %head, "proof lane: kept tree is not on the pull request, resetting it to the head: {why}");
+                tracing::warn!(head = %head, "proof lane: kept tree is not on the pull request, resetting it to the head: {why}");
                 let saved = worktree::reset_kept_tree(repo, &wt, &key, &branch, head, base_branch)
                     .map_err(|e| e.context("reset the kept tree to the pull request head"))?;
                 if let Some(r) = saved {
-                    tracing::warn!(task = %key, leftover_ref = %r, "saved the kept tree's commits before the reset (git log {r})");
+                    tracing::warn!(leftover_ref = %r, "saved the kept tree's commits before the reset (git log {r})");
                 }
                 fresh_tree = true;
             }
@@ -937,12 +939,12 @@ fn finalize_workspace_setup(
             match branch_tip.as_deref().or(pr_head.as_deref()) {
                 Some(head) => {
                     if let Err(e) = worktree::record_proof_start(repo, &key, head) {
-                        tracing::warn!(task = %key, "could not record the start commit: {e:#}");
+                        tracing::warn!("could not record the start commit: {e:#}");
                     }
                     if branch_tip.is_some() {
-                        tracing::info!(task = %key, branch = %branch, head = %head, "task starts at the tip of its branch on origin");
+                        tracing::info!(branch = %branch, head = %head, "task starts at the tip of its branch on origin");
                     } else {
-                        tracing::info!(task = %key, head = %head, "proof lane starts at the pull request head");
+                        tracing::info!(head = %head, "proof lane starts at the pull request head");
                     }
                 }
                 None => worktree::clear_proof_start(repo, &key),
@@ -957,26 +959,25 @@ fn finalize_workspace_setup(
                 match start {
                     worktree::KeptStart::Noted(_) => {}
                     worktree::KeptStart::Recorded { sha, at_head: true } => {
-                        tracing::info!(task = %key, head = %sha, "proof lane starts at the pull request head (kept tree)");
+                        tracing::info!(head = %sha, "proof lane starts at the pull request head (kept tree)");
                     }
                     worktree::KeptStart::Recorded {
                         sha,
                         at_head: false,
                     } => {
-                        tracing::info!(task = %key, start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
+                        tracing::info!(start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
                     }
                     // Reset to the head above.
                     worktree::KeptStart::OffPr(_) => {}
                     // The tree holds the pull request; only the note failed.
                     // It is not reset: that could drop its commits.
                     worktree::KeptStart::Base(why) => {
-                        tracing::warn!(task = %key, head = %head, "proof lane: kept tree has no start commit, protect_tests compares with the base branch: {why}");
+                        tracing::warn!(head = %head, "proof lane: kept tree has no start commit, protect_tests compares with the base branch: {why}");
                     }
                 }
             }
             if worktree::refresh_stale_index(&wt) {
                 tracing::info!(
-                task = %key,
                 worktree = %wt.display(),
                 "index only held stale blobs of files equal to HEAD; refreshed it"
                 );
@@ -1018,11 +1019,11 @@ fn finalize_workspace_setup(
     if assistant {
         // #400: atr docs and skills the chat reads with its file tools.
         if let Err(e) = crate::telegram::knowledge::sync(&wt) {
-            tracing::warn!(task = %key, "assistant knowledge pack: {e:#}");
+            tracing::warn!("assistant knowledge pack: {e:#}");
         }
         // #402: the operator's local skills (off: only an old copy is removed).
         if let Err(e) = crate::assistant_skills::sync(cfg, &wt) {
-            tracing::warn!(task = %key, "assistant local skills: {e:#}");
+            tracing::warn!("assistant local skills: {e:#}");
         }
     }
 
@@ -1105,8 +1106,6 @@ fn start_run_session(
                 model_changed.then(|| format!("model changed ({prev_model} -> {})", provider.model))
             }) {
                 tracing::info!(
-                    task = %key,
-                    provider = %provider.name,
                     session = %sid,
                     reason = %why,
                     "assistant session is stale; starting a fresh one with a short chat summary"
@@ -1126,11 +1125,7 @@ fn start_run_session(
     )? {
         Some(id) => id,
         None => {
-            tracing::info!(
-                task = %key,
-                provider = %provider.name,
-                "provider at limit; waiting"
-            );
+            tracing::info!("provider at limit; waiting");
             db.release_pool_slots(&key).or_log("db.release_pool_slots");
             db.set_status(&key, "queued").or_log("db.set_status");
             return Ok(None);
@@ -1143,7 +1138,7 @@ fn start_run_session(
         let new_id = new_session_uuid();
         session = Some(new_id.clone());
         db.set_provider_session(&key, Some(&provider.name), Some(&new_id))?;
-        tracing::info!(task = %key, from = %old, to = %new_id, "forked grok session");
+        tracing::info!(from = %old, to = %new_id, "forked grok session");
     }
     if let Some(sid) = &session {
         db.set_run_session(run_id, sid)?;
@@ -1158,8 +1153,6 @@ fn start_run_session(
         if let Ok(Some(prev)) = db.last_prefix_hash(sid, &provider.name, run_id) {
             if prev != prefix_hash {
                 tracing::warn!(
-                    task = %key,
-                    provider = %provider.name,
                     session = %sid,
                     old = %prev,
                     new = %prefix_hash,
@@ -1529,7 +1522,7 @@ async fn begin_run_proof_credit(
         (Some(b), _) => Some(b.to_string()),
         (None, Some(id)) => {
             let id = id.to_string();
-            tokio::task::spawn_blocking(move || {
+            crate::util::spawn_blocking_in_span(move || {
                 crate::proof_preflight::build(&crate::proof_preflight::HostProbe, lane, &id)
             })
             .await
@@ -1732,7 +1725,6 @@ async fn launch_and_run_cli(
     stages.mark("launch");
     if assistant {
         tracing::info!(
-            task = %key,
             run_id,
             fresh_session = !resume_delta,
             doctor = doctor_source,
@@ -1771,7 +1763,6 @@ async fn launch_and_run_cli(
     .await;
     if assistant {
         tracing::info!(
-            task = %key,
             run_id,
             cli_ms = cli_started.elapsed().as_millis() as u64,
             since_claim_ms = (stages.total() + cli_started.elapsed()).as_millis() as u64,
@@ -1789,7 +1780,7 @@ async fn launch_and_run_cli(
             .unwrap_or_default()
             .to_string();
         let (s2, k2) = (shared.clone(), key.clone());
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::util::spawn_blocking_in_span(move || {
             let build_now =
                 crate::proof_preflight::build(&crate::proof_preflight::HostProbe, lane, &id);
             let passed = crate::lane_verdict::parse(&crate::output::last_text(&s2.db, &k2))
@@ -1846,7 +1837,6 @@ async fn handle_early_run_end(
             .finish_turn(turn_id, "interrupted")
             .or_log("db.finish_turn");
         tracing::info!(
-            task = %key,
             run = run_id,
             "run ended by the stop of atr serve; the task is queued and resumes at the next start"
         );
@@ -1882,7 +1872,7 @@ async fn handle_early_run_end(
             "queued"
         };
         shared.db.set_status(&key, next)?;
-        tracing::info!(task = %key, resumable, next, "run interrupted; no provider cooldown");
+        tracing::info!(resumable, next, "run interrupted; no provider cooldown");
         shared.run.kick.notify_waiters();
         return Ok(None);
     }
@@ -1900,13 +1890,13 @@ async fn handle_early_run_end(
                     .or_log("db.set_provider_session");
             }
         }
-        tracing::info!(task = %key, "run was force-cancelled; no provider cooldown");
+        tracing::info!("run was force-cancelled; no provider cooldown");
         if assistant {
             shared.release_inflight(&key, pid_slot);
             shared.run.kick.notify_waiters();
             let sh = Arc::clone(shared);
             let k = key.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::util::spawn_blocking_in_span(move || {
                 crate::telegram::deliver_assistant_result(&sh, &k, run_id, "cancelled");
             })
             .await;
@@ -1917,7 +1907,7 @@ async fn handle_early_run_end(
     let result = match result {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(task = %key, "cli: {e:#}");
+            tracing::error!("cli: {e:#}");
             shared.db.finish_run(run_id, "unavailable", None)?;
             shared.db.finish_turn(turn_id, "unavailable")?;
             shared.db.unconsume_run(run_id)?;
@@ -1972,7 +1962,7 @@ async fn handle_early_run_end(
                 let sh = Arc::clone(shared);
                 let k = key.clone();
                 let pname = provider.name.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::util::spawn_blocking_in_span(move || {
                     if requeued {
                         crate::telegram::assistant_retrying(&sh, &k, &pname, "unavailable");
                     } else {
@@ -2022,8 +2012,6 @@ async fn record_usage_and_cache(
         )
     {
         tracing::warn!(
-            task = %key,
-            provider = %provider.name,
             run = run_id,
             resumed = resume_delta,
             "assistant run ended without an answer; not reporting it as success"
@@ -2087,8 +2075,6 @@ async fn record_usage_and_cache(
         .or_log("db.set_run_cache_classification");
     if classification.class == crate::cache_miss::CacheClass::Avoidable {
         tracing::warn!(
-            provider = %provider.name,
-            task = %key,
             run = run_id,
             reason = %classification.reason,
             "avoidable prompt-cache miss"
@@ -2120,8 +2106,6 @@ async fn record_usage_and_cache(
             cfg.cache_hit_warn_threshold,
         ) {
             tracing::warn!(
-                provider = %provider.name,
-                task = %key,
                 hit = format!("{:.1}%", ratio * 100.0),
                 threshold = format!("{:.0}%", cfg.cache_hit_warn_threshold * 100.0),
                 "cache-hit ratio below threshold"
@@ -2192,7 +2176,6 @@ async fn evaluate_post_run_checks(
         });
         if !c.dropped.is_empty() {
             tracing::info!(
-                task = %key,
                 run = run_id,
                 "dropped {} scratch file(s) the task did not ask for: {}",
                 c.dropped.len(),
@@ -2201,7 +2184,6 @@ async fn evaluate_post_run_checks(
         }
         if !c.reverted.is_empty() {
             tracing::info!(
-                task = %key,
                 run = run_id,
                 "reverted {} tracked docs file(s) the task did not ask for: {}",
                 c.reverted.len(),
@@ -2239,7 +2221,6 @@ async fn evaluate_post_run_checks(
             // tool may be editing the main checkout at the same time, so
             // only warn instead of withholding the result.
             tracing::warn!(
-                task = %key,
                 run = run_id,
                 "main checkout {} changed during the run (not blocking: provider {} has a shell): {}",
                 repo.display(),
@@ -2308,7 +2289,7 @@ async fn evaluate_post_run_checks(
             )
             .await
             .unwrap_or_else(|e| {
-                tracing::warn!(task = %key, "verify: {e:#}");
+                tracing::warn!("verify: {e:#}");
                 crate::verify::VerifyRun {
                     skipped: false,
                     passed: false,
@@ -2459,7 +2440,6 @@ async fn dispatch_outcome(
             shared.db.set_task_result(&key, &report, &diff, None)?;
             shared.db.set_status(&key, "needs_attention")?;
             tracing::warn!(
-                task = %key,
                 paths = ?check_only_changes.paths,
                 commits_ahead = check_only_changes.commits_ahead,
                 start_rev = %check_only_changes.start_rev,
@@ -2480,7 +2460,7 @@ async fn dispatch_outcome(
                 .unwrap_or_default();
             shared.db.set_task_result(&key, &report, &diff, None)?;
             shared.db.set_status(&key, "needs_attention")?;
-            tracing::warn!(task = %key, "{report}");
+            tracing::warn!("{report}");
             notify_run(shared, cfg, notify::Event::NeedsAttention, &report, task);
             crate::output::maybe_post_code_pr_comment(
                 &shared.config,
@@ -2525,9 +2505,7 @@ async fn dispatch_outcome(
                 == StallFollowup::Failover
             {
                 tracing::info!(
-                    provider = %provider.name,
                     reason = crate::config::WALL_CLOCK_CAP_REASON,
-                    task = %key,
                     "skipping provider"
                 );
                 handle_failover(shared, cfg, &key, provider, result, run_id, wt).await?;
@@ -2577,9 +2555,7 @@ async fn dispatch_outcome(
                 .set_provider_session(&key, Some(&provider.name), None)?;
             shared.db.set_status(&key, "queued")?;
             tracing::info!(
-                provider = %provider.name,
                 model = %soft,
-                task = %key,
                 "soft model limited; retrying on the provider's own model"
             );
             notify_run(
@@ -2645,10 +2621,10 @@ async fn dispatch_outcome(
                 // session of the same provider, with the chat summary.
                 shared.db.unconsume_run(run_id)?;
                 shared.db.set_status(&key, "queued")?;
-                tracing::info!(task = %key, provider = %provider.name, "assistant: retrying on a fresh session");
+                tracing::info!("assistant: retrying on a fresh session");
             } else if failover_has_next(&shared.db, &shared.run, cfg, &task_now, provider)? {
                 shared.db.unconsume_run(run_id)?;
-                tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer on a fresh session; failing over");
+                tracing::info!("assistant: empty answer on a fresh session; failing over");
                 handle_failover(shared, cfg, &key, provider, result, run_id, wt).await?;
             } else if assistant_other_provider_later(&shared.db, cfg, &task_now, provider) {
                 // #400 review: the next provider is only busy, cooling or
@@ -2664,7 +2640,7 @@ async fn dispatch_outcome(
                 }
                 shared.db.set_tried(&key, Some(&tried))?;
                 shared.db.set_status(&key, "queued")?;
-                tracing::info!(task = %key, provider = %provider.name, "assistant: empty answer; waiting for the next provider");
+                tracing::info!("assistant: empty answer; waiting for the next provider");
             } else {
                 shared.db.set_tried(&key, None)?;
                 shared.db.set_status(&key, "failed")?;
@@ -2720,7 +2696,7 @@ fn settle_proof_hard_fail_outcome(
     crate::util::blocking_here(|| {
         if deliver_report {
             if let Err(e) = crate::output::finalize_with_text(shared, key, Some(&report)) {
-                tracing::warn!(task = %key, "proof hard fail output delivery: {e:#}");
+                tracing::warn!("proof hard fail output delivery: {e:#}");
                 crate::output::capture_with(&shared.config, &shared.db, key, Some(&report))
                     .or_log("output.capture_with");
             }
@@ -3007,10 +2983,8 @@ async fn settle_limit_or_auth_outcome(
                 .set_provider_session(&key, Some(&provider.name), None)?;
             shared.db.set_status(&key, "queued")?;
             tracing::info!(
-                provider = %provider.name,
                 from = %provider.model,
                 next = %next,
-                task = %key,
                 "agy model quota; retrying on the next model"
             );
             notify_run(
@@ -3060,8 +3034,6 @@ async fn settle_limit_or_auth_outcome(
             cooldown_rfc3339(provider.cooldown_after_limit)
         };
         tracing::info!(
-            provider = %provider.name,
-            task = %key,
             outcome = %result.outcome,
             until = %until,
             "provider cooling; failing the task over"
@@ -3135,7 +3107,7 @@ async fn finalize_after_outcome(
         let k = key.clone();
         let out = final_outcome.clone();
         let pname = provider.name.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::util::spawn_blocking_in_span(move || {
             if requeued {
                 crate::telegram::assistant_retrying(&sh, &k, &pname, &out);
             } else {
@@ -3249,7 +3221,7 @@ fn refuse_pr_code_target(
     why: &str,
     push_refused: bool,
 ) -> Result<()> {
-    tracing::warn!(task = %key, "code lane PR refused: {why}");
+    tracing::warn!("code lane PR refused: {why}");
     let result = format!("VERDICT: NOT PROVEN — {why}");
     shared.db.set_task_result(key, &result, "", None)?;
     shared.db.set_status(key, "needs_attention")?;
@@ -3285,7 +3257,7 @@ fn preflight_failed(
     task: &crate::db::Task,
     why: &str,
 ) -> Result<()> {
-    tracing::warn!(task = %key, "{why}");
+    tracing::warn!("{why}");
     shared.db.set_task_result(key, why, "", None)?;
     shared.db.set_status(key, "needs_attention")?;
     shared
@@ -3304,7 +3276,7 @@ fn refuse_finished_proof(
     task: &crate::db::Task,
     why: &str,
 ) -> Result<()> {
-    tracing::info!(task = %key, "proof lane refused: {why}");
+    tracing::info!("proof lane refused: {why}");
     shared.db.set_task_result(key, why, "", None)?;
     shared.db.set_status(key, "cancelled")?;
     shared
@@ -3327,7 +3299,7 @@ pub(super) async fn shadow_source_repo(
         }
     }
     let cfg = cfg.clone();
-    tokio::task::spawn_blocking(move || crate::shadow::ensure_shadow_repo(&cfg))
+    crate::util::spawn_blocking_in_span(move || crate::shadow::ensure_shadow_repo(&cfg))
         .await
         .map_err(|e| anyhow::anyhow!("ensure shadow repo task: {e}"))?
 }
@@ -3447,7 +3419,7 @@ pub(super) fn resume_branch(
         // tree from the base branch is the same or newer.
         return None;
     }
-    tracing::info!(task = %key, branch = %branch, "worktree is gone; continuing on the task branch");
+    tracing::info!(branch = %branch, "worktree is gone; continuing on the task branch");
     Some(branch)
 }
 
@@ -3527,7 +3499,6 @@ pub(super) fn prepare_pool_slot(
         .unwrap_or_else(|| worktree::pool_slot_path(root, repo, provider, slot));
     if let Some(other) = db.worktree_blocked_by(&dest, key, inflight)? {
         tracing::error!(
-            task = %key,
             other = %other,
             slot,
             worktree = %dest.display(),
@@ -3561,7 +3532,6 @@ pub(super) fn record_run_usage(
         else {
             tracing::info!(
                 run_id,
-                provider = %provider.name,
                 "agy run has no step usage and its result total may hold earlier turns; usage unknown"
             );
             return Ok(None);

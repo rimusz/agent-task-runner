@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::Instant;
+use tracing::Instrument;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -91,10 +92,13 @@ pub async fn run(
     let stdout = child.stdout.take().context("grok stdio stdout")?;
     // Nothing reads stderr's text here, but a full stderr pipe blocks the CLI.
     let _stderr_drain = child.stderr.take().map(|stderr| {
-        AbortOnDrop(tokio::spawn(async move {
-            let mut stderr = stderr;
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        }))
+        AbortOnDrop(tokio::spawn(
+            async move {
+                let mut stderr = stderr;
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            }
+            .in_current_span(),
+        ))
     });
     let requests = format!(
         "{}\n{}\n{}\n",
@@ -109,18 +113,20 @@ pub async fn run(
     // error is a CLI that exited or closed stdin early; its exit status says
     // why, so the error is only logged.
     let mut writer = {
-        let task = task_key.to_string();
-        AbortOnDrop(tokio::spawn(async move {
-            let res = async {
-                stdin.write_all(requests.as_bytes()).await?;
-                stdin.flush().await
+        AbortOnDrop(tokio::spawn(
+            async move {
+                let res = async {
+                    stdin.write_all(requests.as_bytes()).await?;
+                    stdin.flush().await
+                }
+                .await;
+                if let Err(e) = res {
+                    tracing::debug!(run_id, "grok stdio stdin write: {e}");
+                }
+                std::future::pending::<()>().await;
             }
-            .await;
-            if let Err(e) = res {
-                tracing::debug!(task = %task, run_id, "grok stdio stdin write: {e}");
-            }
-            std::future::pending::<()>().await;
-        }))
+            .in_current_span(),
+        ))
     };
 
     let mut lines = crate::bounded_lines::BoundedLines::new(BufReader::new(stdout));
@@ -153,8 +159,6 @@ pub async fn run(
                     // #540/#543: the same timing line as a CLI the runner
                     // reads itself.
                     tracing::info!(
-                        task = %task_key,
-                        provider = %provider.name,
                         run_id,
                         ms = spawned.elapsed().as_millis() as u64,
                         "first output from the CLI"

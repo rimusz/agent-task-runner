@@ -13,19 +13,17 @@
 //! takes those parts from the answer. It reads nothing else from it: the rest
 //! of the snapshot is the command's own, as before. When nothing answers, the
 //! status text says so instead of leaving the lines out.
+//!
+//! Every `atr serve`, hub or not, also keeps its run counters in memory
+//! (`run_metrics`, #557), so the command asks on every host for that one
+//! field ([`overlay_runs`]).
 
 use serde_json::{json, Value};
 use std::time::Duration;
 
-/// The `/status` fields that exist only in the memory of `atr serve`.
-/// `run_metrics` counts the runs of the serving process; the command's own
-/// copy is always zero.
-pub const KEYS: [&str; 4] = [
-    "hub_placement",
-    "hub_routing",
-    "hub_versions",
-    "run_metrics",
-];
+/// The `/status` fields that exist only in the memory of a hub's `atr serve`.
+/// The run counters, which every `atr serve` keeps, are [`RUN_KEY`].
+pub const KEYS: [&str; 3] = ["hub_placement", "hub_routing", "hub_versions"];
 
 /// Long enough for a busy hub to build its `/status`; a hub that is not
 /// running refuses the connection at once.
@@ -62,6 +60,27 @@ pub fn fetch(listen: &str, timeout: Duration) -> Result<Value, String> {
             }
         })?;
     crate::util::read_json::<Value>(resp).map_err(|e| format!("its /status is not JSON ({e})"))
+}
+
+/// The `/status` field every `atr serve` keeps in memory: its run counters
+/// and phase times (#557).
+pub const RUN_KEY: &str = "run_metrics";
+
+/// Put the served [`RUN_KEY`] into the command's own snapshot `v`, whose own
+/// copy counts this short process (all zero). When the serving process did
+/// not answer, or runs an older atr without it, it is marked `unread` with why.
+pub fn overlay_runs(v: &mut Value, served: &Result<Value, String>, listen: &str) {
+    v[RUN_KEY] = match served {
+        Ok(live) => match live.get(RUN_KEY).filter(|x| !x.is_null()) {
+            Some(x) => x.clone(),
+            None => {
+                json!({"unread": "the running atr serve does not send them; it runs an older atr"})
+            }
+        },
+        Err(e) => json!({
+            "unread": format!("atr serve does not answer on {}: {e}", local_addr(listen)),
+        }),
+    };
 }
 
 /// Put the served [`KEYS`] into the command's own snapshot `v`. `served` is
@@ -215,14 +234,25 @@ mod tests {
             ]
         );
 
-        // The serving process's run counters replace the command's zeros.
+        // The serving process's run counters replace the command's zeros,
+        // hub or not (`overlay_runs`); an older serve without them, or none
+        // answering, is marked unread.
         let mut mine = json!({"run_metrics": {"runs": {"started": 0}}});
-        overlay(
+        overlay_runs(
             &mut mine,
-            Ok(json!({"run_metrics": {"runs": {"started": 3}}})),
+            &Ok(json!({"run_metrics": {"runs": {"started": 3}}})),
             "127.0.0.1:7421",
         );
         assert_eq!(mine["run_metrics"]["runs"]["started"], 3);
+        overlay_runs(&mut mine, &Ok(json!({})), "127.0.0.1:7421");
+        assert!(mine["run_metrics"]["unread"]
+            .as_str()
+            .is_some_and(|w| w.contains("older atr")));
+        overlay_runs(&mut mine, &Err("refused".into()), "0.0.0.0:7421");
+        assert_eq!(
+            mine["run_metrics"]["unread"],
+            "atr serve does not answer on 127.0.0.1:7421: refused"
+        );
 
         // A serving process that is not a hub (older config still loaded)
         // sends null: the command's own, empty view stays.

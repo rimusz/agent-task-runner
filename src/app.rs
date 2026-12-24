@@ -2613,6 +2613,13 @@ fn format_status_table_from(
         out.push_str(&line);
         out.push('\n');
     }
+    if let Some(rm) = v.get(crate::served::RUN_KEY) {
+        let tz = &cfg.display_timezone;
+        for line in crate::scheduler::metrics::status_lines(rm, &|t| tz.format(t)) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
     if let Some(hp) = v.get("hub_placement") {
         for line in crate::served::hub_lines(hp) {
             out.push_str(&line);
@@ -2698,8 +2705,10 @@ fn snapshot_for_command(shared: &Shared, cli: &StatusCli) -> Value {
         let cfg = shared.config.read();
         (cfg.hub.enabled, cfg.listen.clone())
     };
+    // Hub or not, the run counters are only in the serving process (#557).
+    let served = crate::served::fetch(&listen, crate::served::TIMEOUT);
+    crate::served::overlay_runs(&mut v, &served, &listen);
     if hub {
-        let served = crate::served::fetch(&listen, crate::served::TIMEOUT);
         crate::served::overlay(&mut v, served, &listen);
     }
     v
@@ -3793,6 +3802,9 @@ status_url = "http://127.0.0.1:1/status"
                 }],
             },
             "hub_routing": {"waiting": [{"issue": "acme/app#8", "tier": "normal"}]},
+            // #557: every serve's run counters, read on a hub as anywhere.
+            "run_metrics": {"since": "2026-01-01T00:00:00Z",
+                            "runs": {"started": 2, "finished": 2, "failed": 0, "in_progress": 0}},
             // #418: the hub's release summary, one rule for every front end.
             "hub_versions": crate::versions::summary(
                 "0.1.82",
@@ -3809,6 +3821,7 @@ status_url = "http://127.0.0.1:1/status"
         assert_eq!(v["hub_placement"], served["hub_placement"]);
         assert_eq!(v["hub_routing"], served["hub_routing"]);
         assert_eq!(v["hub_versions"], served["hub_versions"]);
+        assert_eq!(v["run_metrics"], served["run_metrics"]);
         assert_eq!(
             v["version"],
             crate::VERSION,
@@ -3852,24 +3865,68 @@ status_url = "http://127.0.0.1:1/status"
         );
         assert_eq!(text.matches("hub versions:").count(), 1, "{text}");
         assert!(!text.contains("hub waiting:"), "{text}");
+        assert_eq!(v["run_metrics"]["unread"], why);
         // The rest of the status is printed as before.
         assert!(text.contains("running: (none)"), "{text}");
         std::mem::forget(dir);
     }
 
-    // Not a hub: the command asks nobody. `listen` here is a port that would
-    // hang the test if it did (it accepts and never answers).
+    // Not a hub: the command asks the serving process only for its run
+    // counters (#557). The hub fields stay the command's own (none).
     #[test]
-    fn status_command_without_a_hub_reads_no_served_status() {
+    fn status_command_without_a_hub_reads_only_the_served_run_counters() {
         let _plan_cache = crate::plan_usage::test_cache_lock();
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        silent.set_nonblocking(true).unwrap();
+        let served = json!({
+            "hub_placement": {"workers": [{"name": "w1", "state": "free"}], "waiting": []},
+            "run_metrics": {
+                "since": "2026-01-01T00:00:00Z",
+                "runs": {"started": 5, "finished": 3, "failed": 1, "in_progress": 1},
+                "lanes": {"code": 5},
+                "outcomes": {"success": 3},
+                "phases": [{"phase": "cli", "count": 4, "total_ms": 8000,
+                            "avg_ms": 2000, "max_ms": 5000, "last_ms": 1000}],
+            },
+        });
+        let (addr, server) = crate::served::testing::serve_once(served.to_string());
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
-        shared.config.write().listen = silent.local_addr().unwrap().to_string();
-        let v = snapshot_for_command(&shared, &StatusCli::default());
+        shared.config.write().listen = addr;
+        let cli = StatusCli::default();
+        let v = snapshot_for_command(&shared, &cli);
+        assert_eq!(server.join().unwrap(), "GET /status HTTP/1.1");
         assert!(v["hub_placement"].is_null(), "{}", v["hub_placement"]);
-        assert!(silent.accept().is_err(), "nothing connected");
+        assert_eq!(v["run_metrics"], served["run_metrics"]);
+        let text = format_status_table_from(&shared.config, &shared.intake, &cli, &v);
+        for want in [
+            ": 5 started · 3 finished · 1 failed · 1 in progress\n",
+            "run lanes: code 5\n",
+            "run outcomes: success 3\n",
+            "run phases (avg / max): cli 2.0s / 5.0s\n",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
+        assert!(!text.contains("hub workers:"), "{text}");
+        std::mem::forget(dir);
+    }
+
+    #[test]
+    fn status_command_says_when_no_serving_process_has_the_run_counters() {
+        let _plan_cache = crate::plan_usage::test_cache_lock();
+        let addr = crate::served::testing::closed_port();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = test_shared(&dir);
+        shared.config.write().listen = addr.clone();
+        let cli = StatusCli::default();
+        let v = snapshot_for_command(&shared, &cli);
+        let why = v["run_metrics"]["unread"].as_str().unwrap();
+        assert!(
+            why.starts_with(&format!("atr serve does not answer on {addr}: ")),
+            "{why}"
+        );
+        let text = format_status_table_from(&shared.config, &shared.intake, &cli, &v);
+        assert!(text.contains(&format!("runs: unknown ({why})\n")), "{text}");
+        assert!(!text.contains("runs since"), "{text}");
+        assert!(v["hub_placement"].is_null(), "{}", v["hub_placement"]);
         std::mem::forget(dir);
     }
 

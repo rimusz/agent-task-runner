@@ -684,7 +684,16 @@ and [HUB.md](HUB.md#compute-aware-placement).
 Each task run logs inside a `run` span, so every line it writes ends with
 `task=<key> provider=<name> lane=<lane>` (`lane` is `code`, `plan`, `proof`,
 `review`, `assistant` or `tui`; lines written before the task is read have no
-`lane`). `/status` has a `run_metrics` object with the counters of this
+`lane`). The run's own lines do not repeat `task=` or `provider=`, and the
+work a run hands to another task or a blocking thread (CLI stdin and stderr
+readers, git and disk steps) logs inside the same span. A second CLI turn
+inside a run (built-in review on the driver provider) logs in a `cli` span
+that adds its own `provider`, last on the line; a CLI turn outside a run (a
+lessons reflect turn) has `task` and `provider` in that span. Both spans are
+ERROR level, so a level filter such as `RUST_LOG=warn` keeps them on and a
+warning still names its task and provider. A filter that names only some
+modules (`RUST_LOG=atr::runner=debug`) also turns off the spans of the
+others, as for any tracing span. `/status` has a `run_metrics` object with the counters of this
 `atr serve` process since it started (`since`), kept in memory only:
 
 - `runs`: `started`, `finished`, `failed` and `in_progress`. `finished` is a
@@ -699,6 +708,12 @@ Each task run logs inside a `run` span, so every line it writes ends with
   `workspace`, `session`, `prompt`, `cli`, `usage`, `checks`, `outcome`,
   `finalize`) with `count`, `total_ms`, `avg_ms`, `max_ms` and `last_ms` for
   each phase a run went through.
+
+`atr status` is its own process, so it reads `run_metrics` from the running
+`atr serve` (`GET /status` on `listen`, hub or not) and prints them as
+`runs since …`, `run lanes:`, `run outcomes:` and `run phases (avg / max):`
+lines, or `runs: unknown (…)` when nothing answers. The dashboard shows them
+in its "Runs since start" card.
 
 ## Shared config (hub-owned class lists and repo list)
 

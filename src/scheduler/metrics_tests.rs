@@ -116,6 +116,13 @@ async fn a_run_is_counted_timed_and_logged_with_its_context() {
 
     // A line logged inside the run carries the run's context.
     let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    // The run's own lines do not repeat the span's fields.
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.matches("task=metrics-1").count() > 1),
+        "{text}"
+    );
     assert!(
         text.lines().any(
             |l| l.contains(" run: ") && l.ends_with("task=metrics-1 provider=claude lane=code")
@@ -203,4 +210,171 @@ async fn futures_poll_once<F: std::future::Future>(f: std::pin::Pin<&mut F>) {
         std::task::Poll::Ready(())
     })
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_work_spawned_from_a_run_logs_inside_its_span() {
+    use tracing::Instrument;
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .compact()
+        .finish();
+    let guard = crate::test_trace::set_default(subscriber);
+    let span = tracing::info_span!("run", task = "metrics-spawn", provider = "claude");
+    async {
+        crate::util::spawn_blocking_in_span(|| tracing::info!("from the blocking pool"))
+            .await
+            .unwrap();
+    }
+    .instrument(span)
+    .await;
+    drop(guard);
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l.contains(" run: from the blocking pool")
+                && l.ends_with("task=\"metrics-spawn\" provider=\"claude\"")),
+        "{text}"
+    );
+}
+
+/// Built-in review runs a second CLI turn inside the run, on the driver
+/// provider. Its lines name the driver, not the run's provider.
+#[tokio::test(flavor = "current_thread")]
+async fn a_review_turn_inside_a_run_names_its_own_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let coder = root.join("fake-claude");
+    crate::test_exec::write_exec(
+        &coder,
+        r#"#!/bin/sh
+cat > /dev/null
+echo '{"type":"system","subtype":"init","session_id":"sess-c-1"}'
+echo '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+    );
+    let reviewer = root.join("fake-reviewer");
+    crate::test_exec::write_exec(
+        &reviewer,
+        r#"#!/bin/sh
+cat > /dev/null
+echo '{"type":"system","subtype":"init","session_id":"sess-r-1"}'
+echo '{"type":"result","subtype":"success","result":"{\"verdict\":\"approve\"}","usage":{"input_tokens":10,"output_tokens":5}}'
+"#,
+    );
+    std::fs::write(root.join("p.md"), "p\n").unwrap();
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}/wt"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+display_timezone = "UTC"
+driver = "reviewer"
+[host]
+enabled = false
+[verify]
+enabled = false
+[review]
+enabled = true
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{coder}"
+[[provider]]
+name = "reviewer"
+kind = "claude"
+cli = "{reviewer}"
+"#,
+        db = root.join("s.db").display(),
+        root = root.display(),
+        coder = coder.display(),
+        reviewer = reviewer.display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = Shared::from_config(root.join("c.toml"), cfg).unwrap();
+    let provider = shared.config.read().provider("claude").unwrap().clone();
+    queue_text_task(&shared, "metrics-review");
+
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .compact()
+        .finish();
+    let guard = crate::test_trace::set_default(subscriber);
+    run_claimed(shared.clone(), "metrics-review".into(), provider)
+        .await
+        .unwrap();
+    drop(guard);
+
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let starts: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("starting CLI"))
+        .collect();
+    assert_eq!(
+        starts.len(),
+        2,
+        "the run's turn and the review turn: {text}"
+    );
+    assert!(
+        starts[0].ends_with("task=metrics-review provider=claude lane=code"),
+        "{text}"
+    );
+    assert!(
+        starts[1].contains("fake-reviewer")
+            && starts[1]
+                .ends_with("task=metrics-review provider=claude lane=code provider=reviewer"),
+        "the review turn names its own provider last: {text}"
+    );
+}
+
+/// With a level filter above INFO (`RUST_LOG=warn`), the run and CLI spans
+/// stay on, so a warning keeps its task and provider.
+#[test]
+fn a_warning_keeps_its_context_under_a_warn_filter() {
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .compact()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+        .finish();
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_fake_claude(dir.path());
+    let mut provider = shared.config.read().provider("claude").unwrap().clone();
+    provider.name = "reviewer".into();
+    crate::test_trace::with_default(subscriber, || {
+        execute::run_span("metrics-warn", "claude").in_scope(|| {
+            tracing::info!("left out by the filter");
+            tracing::warn!("run warning");
+            crate::runner::cli_span("metrics-warn", &provider)
+                .in_scope(|| tracing::warn!("review warning"));
+        });
+        crate::runner::cli_span("metrics-reflect", &provider)
+            .in_scope(|| tracing::error!("reflect error"));
+    });
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let line = |m: &str| text.lines().find(|l| l.contains(m)).unwrap_or("");
+    assert!(!text.contains("left out by the filter"), "{text}");
+    assert!(
+        line("run warning").ends_with("task=metrics-warn provider=claude"),
+        "{text}"
+    );
+    assert!(
+        line("review warning").ends_with("task=metrics-warn provider=claude provider=reviewer"),
+        "{text}"
+    );
+    assert!(
+        line("reflect error").ends_with("task=metrics-reflect provider=reviewer"),
+        "{text}"
+    );
 }

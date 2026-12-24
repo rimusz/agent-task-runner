@@ -200,6 +200,78 @@ impl RunMetrics {
     }
 }
 
+/// A phase time for the status text: `40ms`, `1.2s`, `4m 2s`.
+pub(crate) fn ms_human(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        crate::dashboard::secs_human(ms / 1000)
+    }
+}
+
+/// `name n · name n` for a `{name: count}` object, or `None` when empty.
+fn counts_text(v: &Value) -> Option<String> {
+    let parts: Vec<String> = v
+        .as_object()?
+        .iter()
+        .map(|(k, n)| format!("{k} {}", n.as_u64().unwrap_or(0)))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// `atr status` lines for a `run_metrics` object: the run counters, lanes,
+/// outcomes and phase times of the serving process, or one line saying they
+/// could not be read. `fmt_time` shows `since` in the display time zone.
+pub fn status_lines(v: &Value, fmt_time: &dyn Fn(Timestamp) -> String) -> Vec<String> {
+    if let Some(why) = v.get("unread").and_then(Value::as_str) {
+        return vec![format!("runs: unknown ({why})")];
+    }
+    let Some(runs) = v.get("runs") else {
+        return Vec::new();
+    };
+    let n = |k: &str| runs.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let since = v
+        .get("since")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Timestamp>().ok())
+        .map(fmt_time)
+        .unwrap_or_else(|| "-".into());
+    let mut out = vec![format!(
+        "runs since {since}: {} started · {} finished · {} failed · {} in progress",
+        n("started"),
+        n("finished"),
+        n("failed"),
+        n("in_progress"),
+    )];
+    if let Some(t) = v.get("lanes").and_then(counts_text) {
+        out.push(format!("run lanes: {t}"));
+    }
+    if let Some(t) = v.get("outcomes").and_then(counts_text) {
+        out.push(format!("run outcomes: {t}"));
+    }
+    let phases: Vec<String> = v
+        .get("phases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let ms = |k: &str| ms_human(p.get(k).and_then(Value::as_u64).unwrap_or(0));
+            format!(
+                "{} {} / {}",
+                p.get("phase").and_then(Value::as_str).unwrap_or("?"),
+                ms("avg_ms"),
+                ms("max_ms"),
+            )
+        })
+        .collect();
+    if !phases.is_empty() {
+        out.push(format!("run phases (avg / max): {}", phases.join(" · ")));
+    }
+    out
+}
+
 /// Records the time since it was made as one pass of its phase when it
 /// drops. Made by [`RunMetrics::phase`].
 pub struct PhaseTimer<'a> {
@@ -313,5 +385,54 @@ mod tests {
         let v = m.to_json();
         assert_eq!(v["outcomes"], json!({"success": 2, "verify_failed": 1}));
         assert_eq!(v["lanes"], json!({"code": 2, "proof": 1}));
+    }
+
+    #[test]
+    fn status_lines_show_counts_lanes_outcomes_and_phase_times() {
+        let m = RunMetrics::default();
+        for _ in 0..3 {
+            m.run_started();
+        }
+        m.run_ended(true);
+        m.run_ended(false);
+        m.run_lane("code");
+        m.run_lane("proof");
+        m.outcome("success");
+        m.record_phase(Phase::Worktree, Duration::from_millis(40));
+        m.record_phase(Phase::Cli, Duration::from_millis(1_200));
+        m.record_phase(Phase::Cli, Duration::from_millis(242_000));
+        let lines = status_lines(&m.to_json(), &|_| "T".into());
+        assert_eq!(
+            lines,
+            [
+                "runs since T: 3 started · 1 finished · 1 failed · 1 in progress",
+                "run lanes: code 1 · proof 1",
+                "run outcomes: success 1",
+                "run phases (avg / max): worktree 40ms / 40ms · cli 2m 1s / 4m 2s",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_lines_of_a_fresh_process_and_of_an_unread_one() {
+        let m = RunMetrics::default();
+        let lines = status_lines(&m.to_json(), &|_| "T".into());
+        assert_eq!(
+            lines,
+            ["runs since T: 0 started · 0 finished · 0 failed · 0 in progress"]
+        );
+        let unread = json!({"unread": "atr serve does not answer on 127.0.0.1:1: refused"});
+        assert_eq!(
+            status_lines(&unread, &|_| "T".into()),
+            ["runs: unknown (atr serve does not answer on 127.0.0.1:1: refused)"]
+        );
+        assert!(status_lines(&Value::Null, &|_| "T".into()).is_empty());
+    }
+
+    #[test]
+    fn ms_human_reads_like_the_rest_of_the_status() {
+        assert_eq!(ms_human(40), "40ms");
+        assert_eq!(ms_human(1_240), "1.2s");
+        assert_eq!(ms_human(242_000), "4m 2s");
     }
 }
