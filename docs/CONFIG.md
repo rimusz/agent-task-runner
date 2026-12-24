@@ -792,9 +792,14 @@ and tokens per request). atr pins `user`, the pre-0.180 behaviour, so its
 headless runs do not change when a host upgrades Codex. It is a `-c` override
 rather than the 0.180 `--approvals-reviewer` flag because older CLIs know the
 key but not the flag (checked on codex-cli 0.179, which validates the value).
-To opt into automatic review, choose it yourself: `--override
-'approvals_reviewer="auto_review"'`, or `--approvals-reviewer auto_review` /
-`--approve-for-me` in `args` or `extra_args`; atr then adds no pin.
+To opt into automatic review, set it as a provider override (`atr providers
+add codex --kind codex --override 'approvals_reviewer="auto_review"'`); atr
+then adds no pin. atr also adds no pin when `args` or `extra_args` already
+pick the reviewer (`-c`/`--config approvals_reviewer=…`,
+`--approvals-reviewer`, `--approve-for-me`,
+`--dangerously-bypass-approvals-and-sandbox`). Prefer the override:
+`--approve-for-me` conflicts with the `-s` sandbox flag atr passes on new
+runs, so Codex rejects that command line.
 
 **Grok rules.** For `kind = "grok"` providers atr passes that same stable
 prefix as the `--rules` value. Grok Build 1.0.89 `--help` defines

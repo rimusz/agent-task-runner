@@ -1747,39 +1747,71 @@ fn codex_pins_user_approvals_reviewer() {
 
 #[test]
 fn codex_operator_reviewer_choice_wins() {
-    let cases: [fn(&mut Provider); 6] = [
-        |p| {
-            p.config_overrides
-                .push("approvals_reviewer=\"auto_review\"".into())
-        },
-        |p| p.config_overrides.push(" approvals_reviewer = user".into()),
-        |p| {
-            p.extra_args
-                .extend(["--approvals-reviewer".into(), "auto_review".into()])
-        },
-        |p| p.extra_args.push("--approvals-reviewer=auto_review".into()),
-        |p| p.args.push("--approve-for-me".into()),
-        |p| {
-            p.extra_args
-                .extend(["-c".into(), "approvals_reviewer=auto_review".into()])
-        },
+    // Each case sets the reviewer one way; atr must add no pin and keep the
+    // operator's own tokens on the argv (new and resumed runs).
+    let cases: &[(&str, &[&str])] = &[
+        ("override", &[]),
+        ("override-spaced", &[]),
+        ("args", &["--approvals-reviewer", "auto_review"]),
+        ("extra_args", &["--approvals-reviewer", "auto_review"]),
+        ("extra_args", &["--approvals-reviewer=auto_review"]),
+        ("args", &["--approve-for-me"]),
+        (
+            "extra_args",
+            &["--dangerously-bypass-approvals-and-sandbox"],
+        ),
+        ("args", &["-c", "approvals_reviewer=auto_review"]),
+        ("extra_args", &["-c", "approvals_reviewer=auto_review"]),
+        ("args", &["--config", "approvals_reviewer=\"auto_review\""]),
+        (
+            "extra_args",
+            &["--config", "approvals_reviewer=\"auto_review\""],
+        ),
+        ("args", &["--config=approvals_reviewer=auto_review"]),
+        ("extra_args", &["-c=approvals_reviewer=auto_review"]),
     ];
-    for (i, set) in cases.iter().enumerate() {
+    for (i, (slot, tokens)) in cases.iter().enumerate() {
         let mut p = stub("codex");
-        set(&mut p);
-        let spec = build_command(
-            &p,
-            Path::new("/wt"),
-            Path::new("/wt/.atr/prompt.md"),
-            "hi",
-            None,
-            false,
-        );
-        assert!(
-            !spec.args.iter().any(|a| a == "approvals_reviewer=\"user\""),
-            "case {i}: {:?}",
-            spec.args
-        );
+        let tokens: Vec<String> = tokens.iter().map(|t| t.to_string()).collect();
+        let want: Vec<String> = match *slot {
+            "override" => {
+                p.config_overrides
+                    .push("approvals_reviewer=\"auto_review\"".into());
+                vec!["-c".into(), "approvals_reviewer=\"auto_review\"".into()]
+            }
+            "override-spaced" => {
+                p.config_overrides.push(" approvals_reviewer = user".into());
+                vec!["-c".into(), " approvals_reviewer = user".into()]
+            }
+            "args" => {
+                p.args.extend(tokens.clone());
+                tokens
+            }
+            _ => {
+                p.extra_args.extend(tokens.clone());
+                tokens
+            }
+        };
+        for session in [None, Some("thr-1")] {
+            let spec = build_command(
+                &p,
+                Path::new("/wt"),
+                Path::new("/wt/.atr/prompt.md"),
+                "hi",
+                session,
+                false,
+            );
+            assert!(
+                !spec.args.iter().any(|a| a == "approvals_reviewer=\"user\""),
+                "case {i} session={session:?}: {:?}",
+                spec.args
+            );
+            assert!(
+                spec.args.windows(want.len()).any(|w| w == want.as_slice()),
+                "case {i} session={session:?}: operator choice missing: {:?}",
+                spec.args
+            );
+        }
     }
 }
 

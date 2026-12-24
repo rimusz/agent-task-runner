@@ -237,18 +237,29 @@ pub const CODEX_APPROVALS_REVIEWER_PIN: &str = "approvals_reviewer=\"user\"";
 /// `-c approvals_reviewer=...` override or a reviewer flag in `args` /
 /// `extra_args`. atr then leaves the choice alone.
 fn codex_reviewer_chosen(p: &Provider) -> bool {
-    let cli: Vec<&String> = p.args.iter().chain(&p.extra_args).collect();
+    let key = CODEX_APPROVALS_REVIEWER_KEY;
+    let sets = |ov: &str| codex_override_sets(&[ov.to_string()], key);
+    let cli: Vec<&str> = p
+        .args
+        .iter()
+        .chain(&p.extra_args)
+        .map(String::as_str)
+        .collect();
     let flag = cli.iter().any(|a| {
-        a.as_str() == "--approvals-reviewer"
+        *a == "--approvals-reviewer"
             || a.starts_with("--approvals-reviewer=")
-            || a.as_str() == "--approve-for-me"
-            || a.as_str() == "--dangerously-bypass-approvals-and-sandbox"
+            || *a == "--approve-for-me"
+            || *a == "--dangerously-bypass-approvals-and-sandbox"
+            // `-c=k=v` / `--config=k=v`, one token.
+            || a.strip_prefix("--config=")
+                .or_else(|| a.strip_prefix("-c="))
+                .is_some_and(sets)
     });
-    let cli_override = cli.windows(2).any(|w| {
-        w[0].as_str() == "-c"
-            && codex_override_sets(std::slice::from_ref(w[1]), CODEX_APPROVALS_REVIEWER_KEY)
-    });
-    flag || cli_override || codex_override_sets(&p.config_overrides, CODEX_APPROVALS_REVIEWER_KEY)
+    // `-c k=v` / `--config k=v`, two tokens.
+    let cli_override = cli
+        .windows(2)
+        .any(|w| (w[0] == "-c" || w[0] == "--config") && sets(w[1]));
+    flag || cli_override || codex_override_sets(&p.config_overrides, key)
 }
 
 pub(super) fn build_codex(
