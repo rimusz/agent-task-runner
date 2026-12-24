@@ -629,7 +629,7 @@ pub async fn reflect(
     signal: &str,
     evidence_run: Option<i64>,
 ) -> Result<ReflectReport> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let mut report = ReflectReport {
         signal: signal.to_string(),
         ..Default::default()
@@ -774,7 +774,7 @@ pub async fn reflect(
             return skip(report, &format!("{e:#}"));
         }
     };
-    let env = shadow_env_values(&shared.config_path);
+    let env = shadow_env_values(&shared.config.path);
     store_reflected(
         &shared.db,
         &cfg,

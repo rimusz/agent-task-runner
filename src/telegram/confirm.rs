@@ -147,7 +147,7 @@ pub(super) fn handle_providers<'a>(
             thread_id: None,
         };
     }
-    let path = &shared.config_path;
+    let path = &shared.config.path;
     match sub {
         "add" => {
             let name = parts.next().unwrap_or("").to_string();
@@ -234,7 +234,7 @@ pub(super) fn handle_providers<'a>(
             let Ok(to_n) = to.parse::<usize>() else {
                 return usage(chat, "/providers move <name> <n>");
             };
-            let cfg = crate::util::read_or_recover(&shared.config);
+            let cfg = shared.config.read();
             let old = cfg
                 .providers
                 .iter()
@@ -278,7 +278,7 @@ pub(super) fn handle_config<'a>(
     parts: &mut impl Iterator<Item = &'a str>,
 ) -> Outgoing {
     let sub = parts.next().unwrap_or("");
-    let path = &shared.config_path;
+    let path = &shared.config.path;
     match sub {
         "get" => {
             let key = parts.next().unwrap_or("");
@@ -316,7 +316,7 @@ pub(super) fn handle_config<'a>(
         // Bare `/config` on a host that serves or follows the shared config
         // shows it; elsewhere it stays the usage line.
         "" if {
-            let sc = &crate::util::read_or_recover(&shared.config).shared_config;
+            let sc = &shared.config.read().shared_config;
             sc.serve || sc.follows()
         } =>
         {
@@ -895,7 +895,7 @@ pub(super) fn handle_callback_with_text(
         .iter()
         .any(|p| data.starts_with(p))
     {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if let Some(why) = super::commands::owner_refusal(&cfg, chat) {
             return Outgoing {
                 chat_id: chat,
@@ -1033,7 +1033,7 @@ pub(super) fn handle_callback_with_text(
             Err(e) => Err(format!("disable failed: {e:#}")),
         },
         Action::ConfigSet { key, value } => apply_edit(shared, || {
-            crate::config_edit::apply_set(&shared.config_path, &key, &value)
+            crate::config_edit::apply_set(&shared.config.path, &key, &value)
                 .map(|c| format!("set {} {} → {}", c.key, c.old, c.new))
         }),
         Action::ProviderAdd {
@@ -1044,7 +1044,7 @@ pub(super) fn handle_callback_with_text(
             url,
         } => apply_edit(shared, || {
             crate::providers_edit::add(
-                &shared.config_path,
+                &shared.config.path,
                 &name,
                 crate::providers_edit::AddOpts {
                     kind: kind.as_deref(),
@@ -1059,19 +1059,19 @@ pub(super) fn handle_callback_with_text(
             .map(|()| format!("added {name}"))
         }),
         Action::ProviderEnable(name) => apply_edit(shared, || {
-            crate::providers_edit::set_enabled(&shared.config_path, &name, true)
+            crate::providers_edit::set_enabled(&shared.config.path, &name, true)
                 .map(|()| format!("enabled {name} in config"))
         }),
         Action::ProviderDisable(name) => apply_edit(shared, || {
-            crate::providers_edit::set_enabled(&shared.config_path, &name, false)
+            crate::providers_edit::set_enabled(&shared.config.path, &name, false)
                 .map(|()| format!("disabled {name} in config"))
         }),
         Action::ProviderMove { name, to } => apply_edit(shared, || {
-            crate::providers_edit::move_to(&shared.config_path, &name, to)
+            crate::providers_edit::move_to(&shared.config.path, &name, to)
                 .map(|()| format!("moved {name} to #{to}"))
         }),
         Action::ProviderModel { name, model } => apply_edit(shared, || {
-            crate::providers_edit::set_model(&shared.config_path, &name, &model)
+            crate::providers_edit::set_model(&shared.config.path, &name, &model)
                 .map(|()| format!("set provider.{name}.model → {model}"))
         }),
         Action::Add { raw } => {

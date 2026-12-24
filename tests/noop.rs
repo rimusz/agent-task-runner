@@ -353,7 +353,7 @@ async fn check_only_committed_changes_report_ahead_count() {
 async fn check_only_with_attachment_and_artifacts_is_checked_and_frees_pool_slot() {
     let h = Harness::with_providers(&[("grok", true, "check_only_artifacts")], "127.0.0.1:0").await;
     h.install_gh_stub();
-    let state_db = h.shared.config.read().unwrap().state_db.clone();
+    let state_db = h.shared.config.read().state_db.clone();
     atr::intake::store_attachments(
         &state_db,
         "demo-c5",

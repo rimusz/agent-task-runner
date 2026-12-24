@@ -56,7 +56,7 @@ fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
     {
-        let mut cfg = m.hub.config.write().unwrap();
+        let mut cfg = m.hub.config.write();
         cfg.hub.assistant_hosts = vec!["least_loaded".into()];
         cfg.hub.assistant_move_after = std::time::Duration::ZERO;
     }
@@ -112,7 +112,7 @@ fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
 
     // With a move limit, a turn queued longer than it moves to idle m2: m1
     // drops it (not started), m2 gets the same message.
-    m.hub.config.write().unwrap().hub.assistant_move_after = std::time::Duration::from_secs(60);
+    m.hub.config.write().hub.assistant_move_after = std::time::Duration::from_secs(60);
     seen(&m, "m1", queued_on_m1());
     seen(&m, "m2", report(0.2, None, json!([]), json!({})));
     crate::hub_chat::placement::tend_turns(&m.hub);
@@ -151,7 +151,7 @@ fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(hub_sent(&m, "is thinking… (worker m2)"));
     assert_eq!(turn(&m).unwrap().worker, "m2");
-    let hcfg = m.hub.config.read().unwrap().telegram.clone();
+    let hcfg = m.hub.config.read().telegram.clone();
     crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(turn(&m).is_none());
@@ -161,7 +161,7 @@ fn a_turn_is_placed_by_load_shown_queued_then_moved_and_running() {
 fn a_turn_that_started_stays_and_an_answer_ends_the_tending() {
     let m = mesh_with(ASSISTANT);
     let _m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["m1".into(), "least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["m1".into(), "least_loaded".into()];
     seen(&m, "m1", report(3.0, None, json!([]), json!({})));
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
     let outs = say(&m.hub, &tg_msg("first"));
@@ -206,7 +206,7 @@ fn a_turn_that_started_stays_and_an_answer_ends_the_tending() {
     assert!(t.stay, "{t:?}");
     assert!(hub_sent(&m, "queued on worker m1: CPU load high"));
     // Its answer takes the "thinking" message's place: tending ends.
-    let hcfg = m.hub.config.read().unwrap().telegram.clone();
+    let hcfg = m.hub.config.read().telegram.clone();
     crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(turn(&m).is_none());
@@ -258,7 +258,7 @@ fn running_on(s: &Shared) {
 fn a_follow_up_joins_the_queued_turn_and_a_move_carries_both() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(
         &m,
@@ -302,7 +302,7 @@ fn a_follow_up_joins_the_queued_turn_and_a_move_carries_both() {
 fn a_follow_up_behind_a_running_reply_stays_behind_then_moves() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first")));
@@ -364,7 +364,7 @@ fn a_follow_up_behind_a_running_reply_stays_behind_then_moves() {
 fn a_follow_up_during_a_running_reply_stays_on_that_busy_worker() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first")));
@@ -403,7 +403,7 @@ fn a_follow_up_during_a_running_reply_stays_on_that_busy_worker() {
 fn a_move_the_new_worker_refuses_goes_back_whole() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -413,7 +413,6 @@ fn a_move_the_new_worker_refuses_goes_back_whole() {
         .shared
         .config
         .read()
-        .unwrap()
         .hub_report
         .command_token_file
         .clone()
@@ -467,7 +466,7 @@ fn busy_queued() -> Value {
 fn a_lost_drop_answer_is_asked_again_and_moves_what_the_worker_handed_over() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -499,7 +498,7 @@ fn a_lost_drop_answer_is_asked_again_and_moves_what_the_worker_handed_over() {
 fn a_lost_drop_answer_for_a_turn_that_ran_moves_nothing() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -536,7 +535,7 @@ fn a_lost_drop_answer_for_a_turn_that_ran_moves_nothing() {
 #[test]
 fn a_slack_turn_is_placed_but_not_tended() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     let outs =
         crate::telegram::handle_slack_message(&m.hub, "D123", None, "U1", "hi from slack").unwrap();
@@ -553,7 +552,7 @@ fn a_slack_turn_is_placed_but_not_tended() {
 #[test]
 fn a_message_after_the_answer_starts_a_turn_of_its_own() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first")));
     set_turn(&m, |t| {
@@ -566,7 +565,7 @@ fn a_message_after_the_answer_starts_a_turn_of_its_own() {
     assert!(crate::hub_chat::placement::answer_ends_interim(
         &m.hub, 42, None, &mut kept
     ));
-    let hcfg = m.hub.config.read().unwrap().telegram.clone();
+    let hcfg = m.hub.config.read().telegram.clone();
     crate::telegram::end_hub_interim(&m.hub, &hcfg, 42, None);
     send_all(&m, say(&m.hub, &tg_msg("next")));
     let t = turn(&m).unwrap();
@@ -577,7 +576,7 @@ fn a_message_after_the_answer_starts_a_turn_of_its_own() {
 fn a_follow_up_waits_for_a_move_and_goes_where_the_turn_went() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -632,7 +631,7 @@ fn at(secs: i64) -> String {
 fn a_follow_up_behind_a_reply_shows_thinking_when_its_own_run_starts() {
     let m = mesh_with(ASSISTANT);
     let _m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first")));
@@ -663,7 +662,7 @@ fn a_follow_up_behind_a_reply_shows_thinking_when_its_own_run_starts() {
 fn a_follow_up_whose_own_run_is_the_first_read_shows_thinking() {
     let m = mesh_with(ASSISTANT);
     let _m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first")));
@@ -691,7 +690,7 @@ fn a_follow_up_whose_own_run_is_the_first_read_shows_thinking() {
 fn a_follow_up_after_the_run_ended_still_waits_for_its_answer() {
     let m = mesh_with(ASSISTANT);
     let _m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first")));
@@ -738,7 +737,7 @@ fn a_follow_up_after_the_run_ended_still_waits_for_its_answer() {
 fn the_first_answer_keeps_the_message_for_a_follow_up_that_then_moves() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     report_once(&m);
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
@@ -779,7 +778,7 @@ fn the_first_answer_keeps_the_message_for_a_follow_up_that_then_moves() {
     m.worker.db.set_status("tg42", "queued").unwrap();
     crate::telegram::deliver_assistant_result(&m.worker, "tg42", run, "success");
     report_once(&m);
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     assert!(hub_sent(&m, "FIRST-ANSWER"));
     // The message stays up for the follow-up, whose own wait starts now.
@@ -802,7 +801,7 @@ fn the_first_answer_keeps_the_message_for_a_follow_up_that_then_moves() {
 fn a_follow_up_after_a_lost_drop_answer_moves_with_the_turn() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -840,7 +839,7 @@ fn a_follow_up_after_a_lost_drop_answer_moves_with_the_turn() {
 fn a_follow_up_before_the_first_thinking_message_is_sent_joins_the_turn() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["hub".into(), "least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["hub".into(), "least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     // The first message is routed; its "thinking" message is not sent yet.
@@ -875,7 +874,7 @@ fn a_follow_up_before_the_first_thinking_message_is_sent_joins_the_turn() {
 fn the_earlier_answer_flushed_after_the_follow_up_started_keeps_its_turn() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first")));
@@ -940,7 +939,7 @@ fn lost_answers() -> String {
 fn a_follow_up_while_a_drop_is_not_settled_waits_on_the_hub_and_moves_with_the_turn() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -948,8 +947,8 @@ fn a_follow_up_while_a_drop_is_not_settled_waits_on_the_hub_and_moves_with_the_t
     // the retry the follow-up sets off.
     crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
     set_turn(&m, |t| t.dropping = true);
-    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
-    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
+    let m1_url = m.hub.config.read().workers[0].status_url.clone();
+    m.hub.config.write().workers[0].status_url = format!("{}/status", lost_answers());
     seen(&m, "m1", busy_queued());
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
     let outs = say(&m.hub, &tg_msg("follow-up"));
@@ -966,7 +965,7 @@ fn a_follow_up_while_a_drop_is_not_settled_waits_on_the_hub_and_moves_with_the_t
         &m.hub, 42, None, &mut kept
     ));
     // m1 answers again: the drop is settled and the turn moves whole.
-    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    m.hub.config.write().workers[0].status_url = m1_url;
     crate::hub_chat::placement::tend_turns(&m.hub);
     let t = turn(&m).unwrap();
     assert!(
@@ -981,14 +980,14 @@ fn a_follow_up_while_a_drop_is_not_settled_waits_on_the_hub_and_moves_with_the_t
 fn a_follow_up_kept_while_a_drop_was_not_settled_goes_where_the_turn_ran() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     // The drop's answer was lost and it never landed; the retry is lost too.
     set_turn(&m, |t| t.dropping = true);
-    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
-    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
+    let m1_url = m.hub.config.read().workers[0].status_url.clone();
+    m.hub.config.write().workers[0].status_url = format!("{}/status", lost_answers());
     seen(&m, "m1", busy_queued());
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
     assert!(say(&m.hub, &tg_msg("follow-up")).is_empty());
@@ -1007,7 +1006,7 @@ fn a_follow_up_kept_while_a_drop_was_not_settled_goes_where_the_turn_ran() {
     m.worker.db.finish_run(run, "success", Some(0)).unwrap();
     m.worker.db.set_status("tg42", "waiting").unwrap();
     // Settled: it stays on m1, and the kept follow-up goes there.
-    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    m.hub.config.write().workers[0].status_url = m1_url;
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     crate::hub_chat::placement::tend_turns(&m.hub);
     let t = turn(&m).unwrap();
@@ -1062,7 +1061,7 @@ fn a_retried_drop_gives_its_messages_even_after_a_later_run() {
 #[test]
 fn a_hand_back_that_does_not_reach_the_old_worker_is_tried_again() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     set_turn(&m, |t| t.dropping = true);
@@ -1085,14 +1084,14 @@ fn a_hand_back_that_does_not_reach_the_old_worker_is_tried_again() {
             }
         }),
     ));
-    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
-    m.hub.config.write().unwrap().workers[0].status_url = format!("{flaky}/status");
+    let m1_url = m.hub.config.read().workers[0].status_url.clone();
+    m.hub.config.write().workers[0].status_url = format!("{flaky}/status");
     seen(&m, "m1", busy_queued());
     crate::hub_chat::placement::tend_turns(&m.hub);
     let t = turn(&m).unwrap();
     assert!(t.dropping && !t.stay, "{t:?}");
     // Asked again where it is: the turn goes back there whole.
-    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    m.hub.config.write().workers[0].status_url = m1_url;
     crate::hub_chat::placement::tend_turns(&m.hub);
     let t = turn(&m).unwrap();
     assert!(!t.dropping && t.stay && t.worker == "m1", "{t:?}");
@@ -1152,7 +1151,7 @@ fn lost_undo_answers(real: String) -> String {
 fn a_hand_back_whose_answer_is_lost_is_asked_again_and_sends_nothing_twice() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -1162,16 +1161,14 @@ fn a_hand_back_whose_answer_is_lost_is_asked_again_and_sends_nothing_twice() {
         .shared
         .config
         .read()
-        .unwrap()
         .hub_report
         .command_token_file
         .clone()
         .unwrap();
     std::fs::write(&key, "another-key-0123456789\n").unwrap();
-    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    let m1_url = m.hub.config.read().workers[0].status_url.clone();
     let m1_base = m1_url.trim_end_matches("/status").to_string();
-    m.hub.config.write().unwrap().workers[0].status_url =
-        format!("{}/status", lost_undo_answers(m1_base));
+    m.hub.config.write().workers[0].status_url = format!("{}/status", lost_undo_answers(m1_base));
     seen(&m, "m1", busy_queued());
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
     age_turn(&m, 90);
@@ -1180,7 +1177,7 @@ fn a_hand_back_whose_answer_is_lost_is_asked_again_and_sends_nothing_twice() {
     assert!(t.dropping && !t.stay && t.worker == "m1", "{t:?}");
     assert_eq!(bodies(&m.worker), ["first message"], "taken back once");
     // Asked again: the drop takes it again and it goes back once more.
-    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    m.hub.config.write().workers[0].status_url = m1_url;
     seen(&m, "m1", busy_queued());
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
     crate::hub_chat::placement::tend_turns(&m.hub);
@@ -1197,7 +1194,7 @@ fn a_hand_back_whose_answer_is_lost_is_asked_again_and_sends_nothing_twice() {
 fn a_turn_never_moves_to_a_worker_where_the_chat_has_a_live_turn() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -1227,7 +1224,7 @@ fn a_turn_never_moves_to_a_worker_where_the_chat_has_a_live_turn() {
 fn a_running_row_while_a_drop_is_not_settled_does_not_start_the_turn() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -1256,7 +1253,7 @@ fn a_running_row_while_a_drop_is_not_settled_does_not_start_the_turn() {
 fn a_failed_status_read_is_not_acted_on() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -1340,15 +1337,15 @@ fn status_reads_reuse_one_connection() {
 fn an_unsettled_drop_is_asked_again_when_the_status_read_fails() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
     set_turn(&m, |t| t.dropping = true);
     // m1 stops answering for a while: the turn is kept past 30 minutes.
-    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
-    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
+    let m1_url = m.hub.config.read().workers[0].status_url.clone();
+    m.hub.config.write().workers[0].status_url = format!("{}/status", lost_answers());
     m.hub
         .fleet
         .hub_view
@@ -1362,7 +1359,7 @@ fn an_unsettled_drop_is_asked_again_when_the_status_read_fails() {
     );
     // m1 answers its route again, its `/status` read still failing: the
     // drop is asked again and the turn moves whole.
-    m.hub.config.write().unwrap().workers[0].status_url = m1_url;
+    m.hub.config.write().workers[0].status_url = m1_url;
     m.hub
         .fleet
         .hub_view
@@ -1380,11 +1377,11 @@ fn an_unsettled_drop_is_asked_again_when_the_status_read_fails() {
 fn the_hour_limit_leaves_a_tended_turn_alone() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
-    let tg = m.hub.config.read().unwrap().telegram.clone();
+    let tg = m.hub.config.read().telegram.clone();
     let later = jiff::Timestamp::now().as_second() + crate::telegram::NO_ANSWER_SECS + 1;
     assert_eq!(crate::telegram::expire_hub_interims(&m.hub, &tg, later), 0);
     assert!(crate::telegram::hub_interim(&m.hub, 42, None).is_some());
@@ -1521,7 +1518,7 @@ fn proxy(real: String, p: Proxy) -> String {
 #[test]
 fn a_kept_message_whose_send_failed_after_the_hand_back_is_sent_later() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
@@ -1529,10 +1526,9 @@ fn a_kept_message_whose_send_failed_after_the_hand_back_is_sent_later() {
         t.dropping = true;
         t.held = vec!["follow-up".into()];
     });
-    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    let m1_url = m.hub.config.read().workers[0].status_url.clone();
     let m1_base = m1_url.trim_end_matches("/status").to_string();
-    m.hub.config.write().unwrap().workers[0].status_url =
-        format!("{}/status", refuses_first_chat(m1_base));
+    m.hub.config.write().workers[0].status_url = format!("{}/status", refuses_first_chat(m1_base));
     seen(&m, "m1", busy_queued());
     // m1 alone: the turn goes back there (undo), and the kept message is
     // refused once.
@@ -1562,15 +1558,14 @@ fn a_kept_message_whose_send_failed_after_the_hand_back_is_sent_later() {
 #[test]
 fn an_older_worker_gets_the_turn_back_as_a_message() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     crate::hub_chat::placement::release_queued(&m.worker, "tg42", 1, false).unwrap();
     set_turn(&m, |t| t.dropping = true);
-    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    let m1_url = m.hub.config.read().workers[0].status_url.clone();
     let m1_base = m1_url.trim_end_matches("/status").to_string();
-    m.hub.config.write().unwrap().workers[0].status_url =
-        format!("{}/status", older_worker(m1_base));
+    m.hub.config.write().workers[0].status_url = format!("{}/status", older_worker(m1_base));
     seen(&m, "m1", busy_queued());
     crate::hub_chat::placement::tend_turns(&m.hub);
     let t = turn(&m).unwrap();
@@ -1588,9 +1583,9 @@ fn behind_proxy(m: &Mesh, p: Proxy, held: &[&str]) -> String {
         t.dropping = true;
         t.held = held.iter().map(|h| h.to_string()).collect();
     });
-    let m1_url = m.hub.config.read().unwrap().workers[0].status_url.clone();
+    let m1_url = m.hub.config.read().workers[0].status_url.clone();
     let m1_base = m1_url.trim_end_matches("/status").to_string();
-    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", proxy(m1_base, p));
+    m.hub.config.write().workers[0].status_url = format!("{}/status", proxy(m1_base, p));
     seen(m, "m1", busy_queued());
     m1_url
 }
@@ -1600,7 +1595,7 @@ fn behind_proxy(m: &Mesh, p: Proxy, held: &[&str]) -> String {
 #[test]
 fn a_kept_message_whose_answer_was_lost_is_sent_again_and_taken_once() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     behind_proxy(
@@ -1635,7 +1630,7 @@ fn a_kept_message_whose_answer_was_lost_is_sent_again_and_taken_once() {
 fn a_drop_unsettled_for_a_day_gives_the_messages_back() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -1660,7 +1655,7 @@ fn a_drop_unsettled_for_a_day_gives_the_messages_back() {
 #[test]
 fn an_older_worker_gets_the_parts_it_refused_on_the_next_pass() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     let a = format!("part-a {}", "a".repeat(2500));
     let b = format!("part-b {}", "b".repeat(2500));
@@ -1692,7 +1687,7 @@ fn an_older_worker_gets_the_parts_it_refused_on_the_next_pass() {
 #[test]
 fn an_older_worker_refusing_the_hand_back_keeps_the_held_messages() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     behind_proxy(
@@ -1719,7 +1714,7 @@ fn an_older_worker_refusing_the_hand_back_keeps_the_held_messages() {
 #[test]
 fn two_kept_messages_with_the_same_text_are_both_sent() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     let same = format!("again {}", "x".repeat(3000));
@@ -1736,7 +1731,7 @@ fn two_kept_messages_with_the_same_text_are_both_sent() {
 #[test]
 fn a_lost_answer_in_the_middle_of_the_kept_messages_takes_each_once() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     behind_proxy(
@@ -1763,7 +1758,7 @@ fn a_lost_answer_in_the_middle_of_the_kept_messages_takes_each_once() {
 fn a_failed_read_of_the_target_during_an_unsettled_drop_hands_nothing_back() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
@@ -1771,8 +1766,8 @@ fn a_failed_read_of_the_target_during_an_unsettled_drop_hands_nothing_back() {
     set_turn(&m, |t| t.dropping = true);
     // m2 was read 10 s ago (fresh enough to place on, old enough to read
     // again before the move), and its next read fails.
-    let m2_url = m.hub.config.read().unwrap().workers[1].status_url.clone();
-    m.hub.config.write().unwrap().workers[1].status_url = format!("{}/status", lost_answers());
+    let m2_url = m.hub.config.read().workers[1].status_url.clone();
+    m.hub.config.write().workers[1].status_url = format!("{}/status", lost_answers());
     let ten_ago = jiff::Timestamp::now()
         .checked_sub(jiff::SignedDuration::from_secs(10))
         .unwrap();
@@ -1786,7 +1781,7 @@ fn a_failed_read_of_the_target_during_an_unsettled_drop_hands_nothing_back() {
     assert!(t.dropping && !t.stay && t.worker == "m1", "{t:?}");
     assert!(bodies(&m.worker).is_empty(), "not handed back");
     // m2 reads fine again: the turn moves there.
-    m.hub.config.write().unwrap().workers[1].status_url = m2_url;
+    m.hub.config.write().workers[1].status_url = m2_url;
     seen(&m, "m1", busy_queued());
     seen(&m, "m2", report(0.1, None, json!([]), json!({})));
     crate::hub_chat::placement::tend_turns(&m.hub);
@@ -1802,7 +1797,7 @@ fn a_live_turn_on_the_target_during_an_unsettled_drop_tries_the_next_worker() {
     let m = mesh_with(ASSISTANT);
     let m2 = remote(&m, "m2", "other", ASSISTANT);
     let m3 = remote(&m, "m3", "third", ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     seen(&m, "m2", report(2.0, None, json!([]), json!({})));
     seen(&m, "m3", report(3.0, None, json!([]), json!({})));
@@ -1834,7 +1829,7 @@ fn a_live_turn_on_the_target_during_an_unsettled_drop_tries_the_next_worker() {
 #[test]
 fn a_new_message_waits_behind_the_kept_ones() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     set_turn(&m, |t| t.held = vec!["kept".into()]);
@@ -1848,7 +1843,7 @@ fn a_new_message_waits_behind_the_kept_ones() {
 #[test]
 fn a_kept_message_outlives_the_answer_that_ends_its_turn() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     behind_proxy(
@@ -1884,14 +1879,14 @@ fn a_kept_message_outlives_the_answer_that_ends_its_turn() {
 #[test]
 fn kept_messages_given_up_after_a_day_tell_the_chat() {
     let m = mesh_with(ASSISTANT);
-    m.hub.config.write().unwrap().hub.assistant_hosts = vec!["least_loaded".into()];
+    m.hub.config.write().hub.assistant_hosts = vec!["least_loaded".into()];
     seen(&m, "m1", report(0.5, None, json!([]), json!({})));
     send_all(&m, say(&m.hub, &tg_msg("first message")));
     set_turn(&m, |t| {
         t.held = vec!["follow-up".into()];
         t.first -= 25 * 3600;
     });
-    m.hub.config.write().unwrap().workers[0].status_url = format!("{}/status", lost_answers());
+    m.hub.config.write().workers[0].status_url = format!("{}/status", lost_answers());
     crate::hub_chat::placement::tend_turns(&m.hub);
     assert!(turn(&m).is_none());
     assert!(hub_sent(&m, "could not reach the assistant on worker m1"));

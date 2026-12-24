@@ -35,7 +35,7 @@ pub(crate) fn counts_as_auto_requeue(run: &crate::db::RunRow) -> bool {
 /// A task that `atr serve` stopped itself was queued again by that stop
 /// ([`stop_runs`](super::stop_runs)) and is not seen here.
 pub fn recover_restart_orphans(shared: &Shared) -> Result<usize> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.restart.resume {
         return Ok(0);
     }
@@ -309,7 +309,7 @@ pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile: {e:#}"),
         }
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         // The hub service (#549: it may run its own assistant's turns) never
         // judges a runner lock (#231).
         crate::runnerlock::maintain_for(&shared, &cfg);
@@ -367,7 +367,7 @@ pub fn reclaim_dead_open_run(shared: &Shared, key: &str) -> Result<bool> {
         return Ok(false);
     }
     unpark_unverified_run(shared, key)?;
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     // A reflect run left by a dead process is failed below, never re-queued.
     if cfg.selfheal.enabled && cfg.selfheal.reap && serve_dispatches(key) && !reflect {
         return crate::selfheal::reap_dead_run(shared, key, &r);
@@ -531,7 +531,7 @@ pub fn reconcile(shared: &Shared) -> Result<usize> {
         if alive {
             continue;
         }
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if cfg.selfheal.enabled
             && cfg.selfheal.reap
             && serve_dispatches(&t.key)

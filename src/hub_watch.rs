@@ -986,7 +986,7 @@ fn ready_check(
             {
                 continue;
             }
-            let Some(ready) = watch::pr_ready(cfg, &shared.config_path, url) else {
+            let Some(ready) = watch::pr_ready(cfg, &shared.config.path, url) else {
                 continue;
             };
             if meta(shared, &format!("{READY}{url}")).as_deref() == Some(ready.sha.as_str()) {

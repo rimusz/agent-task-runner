@@ -120,7 +120,7 @@ kind = "claude"
     );
     let cfg = atr::config::parse_config_toml(&toml).unwrap();
     let shared = Shared::from_config(cfg_path, cfg).unwrap();
-    let _ = shared.role.set(atr::app::Role::Hub);
+    let _ = shared.serve.role.set(atr::app::Role::Hub);
     shared
 }
 
@@ -170,7 +170,7 @@ kind = "opencode"
     );
     let cfg = atr::config::parse_config_toml(&toml).unwrap();
     let shared = Shared::from_config(cfg_path, cfg).unwrap();
-    let _ = shared.role.set(atr::app::Role::Worker);
+    let _ = shared.serve.role.set(atr::app::Role::Worker);
     shared
 }
 
@@ -218,7 +218,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     let (hub_url, hub1_http) = start_hub_http(hub1.clone()).await;
 
     let worker = build_worker(&worker_dir, &hub_url, &tg.base_url);
-    let wcfg = worker.config.read().unwrap().clone();
+    let wcfg = worker.config.snapshot();
     let target = atr::hub_report::target(&wcfg).unwrap();
 
     let mut ctrl = WorkerController::new(true);
@@ -277,7 +277,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     // Flush alerts on hub1 (runs on blocking thread because notify sends via ureq).
     let h1 = hub1.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h1.config.read().unwrap().clone();
+        let c = h1.config.snapshot();
         atr::prompt_alert::flush_hub_alerts(&h1, &c);
     })
     .await
@@ -318,7 +318,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     assert!(reply.is_ok(), "{reply:?}");
     let h2 = hub2.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h2.config.read().unwrap().clone();
+        let c = h2.config.snapshot();
         atr::prompt_alert::flush_hub_alerts(&h2, &c);
     })
     .await
@@ -368,7 +368,7 @@ async fn worker_reports_prompts_and_logins_over_http_hub_notifies_and_dedupes_ac
     assert!(reply.is_ok());
     let h2 = hub2.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h2.config.read().unwrap().clone();
+        let c = h2.config.snapshot();
         atr::prompt_alert::flush_hub_alerts(&h2, &c);
     })
     .await
@@ -446,7 +446,7 @@ async fn hub_events_filter_blocks_human_prompt_and_login_health_when_excluded() 
     assert_eq!(reply.code, 200);
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::flush_hub_alerts(&h, &c);
     })
     .await
@@ -515,7 +515,7 @@ async fn hub_outbox_survives_telegram_outage_and_delivers_once_recovered() {
     // Flush 1 during outage: 0 delivered, outbox row kept for retry.
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t0, None);
     })
     .await
@@ -534,7 +534,7 @@ async fn hub_outbox_survives_telegram_outage_and_delivers_once_recovered() {
     let h = hub.clone();
     let t1 = t0 + SignedDuration::from_mins(2);
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
     })
     .await
@@ -632,7 +632,7 @@ kind = "claude"
     );
     let cfg = atr::config::parse_config_toml(&toml).unwrap();
     let hub = Shared::from_config(cfg_path, cfg).unwrap();
-    let _ = hub.role.set(atr::app::Role::Hub);
+    let _ = hub.serve.role.set(atr::app::Role::Hub);
 
     // Case A: permanent 403 on second chat -> first chat gets 1 post, second gets 1 attempt,
     // outbox is cleared (no retry, no duplicate to chat 111).
@@ -648,7 +648,7 @@ kind = "claude"
     for tick_t in [t0, t0 + SignedDuration::from_mins(5)] {
         let h = hub.clone();
         tokio::task::spawn_blocking(move || {
-            let c = h.config.read().unwrap().clone();
+            let c = h.config.snapshot();
             atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, tick_t, None);
         })
         .await
@@ -676,7 +676,7 @@ kind = "claude"
     );
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
     })
     .await
@@ -694,7 +694,7 @@ kind = "claude"
     let h = hub.clone();
     let t2 = t1 + SignedDuration::from_mins(2);
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t2, None);
     })
     .await
@@ -758,7 +758,7 @@ async fn hub_outbox_does_not_retry_ambiguous_send_message_timeout_after_accept()
     // Flush 1 hits the 200ms read timeout after server accepted the POST.
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
             &h,
             &c,
@@ -780,7 +780,7 @@ async fn hub_outbox_does_not_retry_ambiguous_send_message_timeout_after_accept()
     let h = hub.clone();
     let t1 = t0 + SignedDuration::from_mins(5);
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
             &h,
             &c,
@@ -905,7 +905,7 @@ kind = "claude"
     );
     let cfg = atr::config::parse_config_toml(&toml).unwrap();
     let hub = Shared::from_config(cfg_path, cfg).unwrap();
-    let _ = hub.role.set(atr::app::Role::Hub);
+    let _ = hub.serve.role.set(atr::app::Role::Hub);
 
     // 1. Telegram succeeds, Slack returns 503 -> tg_done persisted, retry only retries Slack.
     let t0 = atr::rfc3339::parse("2026-12-15T14:21:00Z").unwrap();
@@ -919,7 +919,7 @@ kind = "claude"
     );
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t0, None);
     })
     .await
@@ -938,7 +938,7 @@ kind = "claude"
     let h = hub.clone();
     let t1 = t0 + SignedDuration::from_mins(2);
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t1, None);
     })
     .await
@@ -965,7 +965,7 @@ kind = "claude"
     );
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(
             &h,
             &c,
@@ -992,7 +992,7 @@ kind = "claude"
     );
     let h = hub.clone();
     tokio::task::spawn_blocking(move || {
-        let c = h.config.read().unwrap().clone();
+        let c = h.config.snapshot();
         atr::prompt_alert::hub::flush_hub_alerts_with_timeout(&h, &c, t3, None);
     })
     .await

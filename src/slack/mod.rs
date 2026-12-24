@@ -681,7 +681,7 @@ pub fn wrong_surface_hint_with_shown(
 /// Public for unit tests.
 pub fn handle_envelope(shared: &Shared, envelope: &Value) -> Vec<SlackOutgoing> {
     let (cfg, shown) = {
-        let full = crate::util::read_or_recover(&shared.config);
+        let full = shared.config.read();
         (
             full.slack.clone(),
             crate::telegram::command_table::Shown::of(&full.telegram),
@@ -773,14 +773,14 @@ pub fn deliver_assistant_result(
     run_id: i64,
     outcome: &str,
 ) {
-    let cfg = crate::util::read_or_recover(&shared.config).slack.clone();
+    let cfg = shared.config.read().slack.clone();
     let secrets = secrets_for(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let outs = crate::telegram::assistant_reply_for_slack(shared, channel, key, run_id, outcome);
     let thread = thread_from_assistant_key(key);
     // #447 part 3: the bot runs in the hub service: the answer (and its
     // Confirm buttons) rides on this worker's reports to the hub.
-    let full = crate::util::read_or_recover(&shared.config).clone();
+    let full = shared.config.snapshot();
     let to = format!("sl:{}", output_spec(channel, thread.as_deref()));
     if crate::hub_report::hub_sends_replies(&full, &shared.db, &to) {
         let worker = full.hub_report.worker.trim().to_string();
@@ -859,7 +859,7 @@ pub(crate) fn run_socket_session(
     shared: &Arc<Shared>,
     ws_url: &str,
 ) -> std::result::Result<(), String> {
-    let cfg = crate::util::read_or_recover(&shared.config).slack.clone();
+    let cfg = shared.config.read().slack.clone();
     let secrets = secrets_for(&cfg);
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
@@ -872,7 +872,7 @@ pub(crate) fn run_socket_session(
         })?;
 
     loop {
-        if !crate::util::read_or_recover(&shared.config).slack.enabled {
+        if !shared.config.read().slack.enabled {
             let _ = client.send_close();
             return Ok(());
         }
@@ -906,7 +906,7 @@ pub(crate) fn run_socket_session(
                 }
                 match env.get("type").and_then(|v| v.as_str()) {
                     Some("hello") => {
-                        health::observe_socket(&shared.config_path, None);
+                        health::observe_socket(&shared.config.path, None);
                     }
                     Some("disconnect") => {
                         tracing::info!("slack socket disconnect requested; reconnecting");
@@ -915,8 +915,7 @@ pub(crate) fn run_socket_session(
                     Some("events_api" | "interactive" | "slash_commands") => {
                         let shared2 = Arc::clone(shared);
                         spawn_off_socket(move || {
-                            let slack_cfg =
-                                crate::util::read_or_recover(&shared2.config).slack.clone();
+                            let slack_cfg = shared2.config.read().slack.clone();
                             let outs = handle_envelope(&shared2, &env);
                             if let Some(token) = bot_token(&slack_cfg) {
                                 for o in outs {
@@ -953,7 +952,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
     // would take events the first never sees. See `bot_lock`.
     let mut lock = crate::bot_lock::Holder::new(crate::bot_lock::Kind::Slack);
     loop {
-        let cfg = crate::util::read_or_recover(&shared.config).slack.clone();
+        let cfg = shared.config.read().slack.clone();
         if !cfg.enabled {
             err_streak = 0;
             lock.release();
@@ -967,10 +966,10 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             // all: `atr doctor` reads shadow.env, the service only has the
             // environment it was started with.
             if bot_token(&cfg).is_some() {
-                health::observe_socket(&shared.config_path, None);
+                health::observe_socket(&shared.config.path, None);
             } else if !cfg.alerts.channel.trim().is_empty() {
                 health::observe_socket(
-                    &shared.config_path,
+                    &shared.config.path,
                     Some(&health::missing_env_error(&cfg.bot_token_env)),
                 );
             }
@@ -985,7 +984,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
                 "slack enabled with allowed_user_ids but app token env var is unset"
             );
             health::observe_socket(
-                &shared.config_path,
+                &shared.config.path,
                 Some(&health::missing_env_error(&cfg.app_token_env)),
             );
             let s2 = Arc::clone(&shared);
@@ -999,13 +998,13 @@ pub async fn bot_loop(shared: Arc<Shared>) {
                 "slack enabled but bot token env var is unset"
             );
             health::observe_socket(
-                &shared.config_path,
+                &shared.config.path,
                 Some(&health::missing_env_error(&cfg.bot_token_env)),
             );
             tokio::time::sleep(Duration::from_secs(10)).await;
             continue;
         }
-        if !lock.may_receive(&shared.config_path, &api_base(&cfg), &atoken) {
+        if !lock.may_receive(&shared.config.path, &api_base(&cfg), &atoken) {
             // Another process receives for this app token: post, never receive.
             err_streak = 0;
             let s2 = Arc::clone(&shared);
@@ -1029,7 +1028,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             Err(err) => {
-                health::observe_socket(&shared.config_path, Some(&err));
+                health::observe_socket(&shared.config.path, Some(&err));
                 err_streak = err_streak.saturating_add(1);
                 tokio::time::sleep(backoff_delay(err_streak)).await;
             }

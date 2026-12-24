@@ -241,7 +241,7 @@ pub struct Opts<'a> {
 }
 
 pub fn run_opts(shared: &Shared, opts: &Opts) -> Result<GcReport> {
-    let mut cfg = crate::util::read_or_recover(&shared.config).clone();
+    let mut cfg = shared.config.snapshot();
     let worktree_how = retention_how(
         "--older-than",
         opts.older_than,
@@ -814,7 +814,7 @@ fn walk_files(dir: &Path, depth: u8) -> Vec<PathBuf> {
 pub async fn daily_loop(shared: Arc<Shared>) {
     loop {
         {
-            let cfg = crate::util::read_or_recover(&shared.config).clone();
+            let cfg = shared.config.snapshot();
             crate::runnerlock::maintain_for(&shared, &cfg);
         }
         // git and the filesystem: off the async threads.
@@ -831,7 +831,7 @@ fn tick(shared: &Shared) {
     if shared.role().runs_tasks() {
         task_end::sweep_recent(shared, task_end::RECENT);
         crate::poolslots::auto_release(shared, Timestamp::now());
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if maybe_low_disk(shared, disk::free_mb(&cfg), Timestamp::now()) {
             return;
         }
@@ -843,7 +843,7 @@ fn tick(shared: &Shared) {
 /// without `daily`. At most one such run per [`disk::PRESSURE_EVERY`].
 /// Returns true when gc ran.
 fn maybe_low_disk(shared: &Shared, free_mb: Option<u64>, now: Timestamp) -> bool {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !disk::pressure_due(&cfg, &shared.db, free_mb, now) {
         return false;
     }
@@ -875,7 +875,7 @@ fn maybe_low_disk(shared: &Shared, free_mb: Option<u64>, now: Timestamp) -> bool
 }
 
 fn maybe_daily(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let Some((h, m)) = cfg.gc.daily_time() else {
         return;
     };
@@ -1095,8 +1095,7 @@ cli = "/bin/true"
         shared.db.finish_run(run, "success", Some(0)).unwrap();
         shared.db.set_run_times(run, &old(10), &old(10)).unwrap();
 
-        let n =
-            prune_session_files(&shared.config.read().unwrap(), &shared.db, &home, false).unwrap();
+        let n = prune_session_files(&shared.config.read(), &shared.db, &home, false).unwrap();
         assert!(n >= 1);
         assert!(!file.exists(), "known session file must be removed");
         assert!(unknown.exists(), "must not touch unknown paths");
@@ -1125,7 +1124,7 @@ cli = "/bin/true"
     fn older_than_overrides_retention_for_one_run() {
         let (dir, shared) = harness();
         {
-            let mut cfg = shared.config.write().unwrap();
+            let mut cfg = shared.config.write();
             cfg.gc.worktree_retention = Duration::from_secs(30 * 86400);
             cfg.gc.event_retention = Duration::from_secs(30 * 86400);
             cfg.gc.run_retention = Duration::from_secs(30 * 86400);
@@ -1772,7 +1771,7 @@ cli = "/bin/true"
 
     /// The retention pass acting on `seen`, a row read earlier.
     fn prune_seen(shared: &Shared, seen: &crate::db::Task, force: bool) -> GcReport {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let mut report = GcReport::default();
         prune_worktree(
             &cfg,
@@ -2071,7 +2070,7 @@ cli = "/bin/true"
         shared.db.set_worktree("reappeared", &wt).unwrap();
         shared.db.set_status("reappeared", "waiting").unwrap();
 
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         heal_missing_worktree(&cfg, &shared.db, "reappeared", &wt, &existing);
         assert_eq!(
             shared

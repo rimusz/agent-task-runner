@@ -562,7 +562,7 @@ pub fn report_filtered(
     period: &Period,
     repo: Option<&str>,
 ) -> Result<SavingsReport> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = &cfg.display_timezone;
     let now = Timestamp::now();
     let (from, to) = period.range(tz, now)?;

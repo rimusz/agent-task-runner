@@ -268,9 +268,7 @@ pub fn refresh_in_background(shared: std::sync::Arc<crate::app::Shared>) {
         return;
     }
     rt.spawn(async move {
-        let providers = crate::util::read_or_recover(&shared.config)
-            .providers
-            .clone();
+        let providers = shared.config.read().providers.clone();
         let _ = refresh(&providers, &shared.db).await;
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
     });

@@ -37,7 +37,7 @@ async fn scratch_files_are_dropped_before_verify_and_commit() {
     {
         // Verify fails if a stray root test file is still there (pytest would
         // collect it), so a pass proves the drop happened before verify.
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.verify.enabled = true;
         cfg.verify.max_retries = 0;
         cfg.verify.only_listed_repos = false;
@@ -94,7 +94,7 @@ async fn scratch_files_are_dropped_before_verify_and_commit() {
 async fn scratch_drop_can_be_turned_off() {
     let h = Harness::with_providers(&[("opencode", true, "edit_scratch")], "127.0.0.1:0").await;
     h.install_gh_stub();
-    h.shared.config.write().unwrap().scratch.drop = false;
+    h.shared.config.write().scratch.drop = false;
     let repo = h.repo.display().to_string();
     h.shared
         .submit_with(
@@ -159,7 +159,7 @@ async fn unrequested_docs_edits_are_reverted_and_listed() {
     {
         // Verify fails while README.md is rewritten, so a pass proves the
         // revert ran before verify.
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.verify.enabled = true;
         cfg.verify.max_retries = 0;
         cfg.verify.only_listed_repos = false;
@@ -228,7 +228,7 @@ async fn docs_edits_are_kept_when_revert_is_off() {
             "slug",
         ],
     );
-    h.shared.config.write().unwrap().scratch.revert_docs = false;
+    h.shared.config.write().scratch.revert_docs = false;
     let repo = h.repo.display().to_string();
     h.shared
         .submit_with(

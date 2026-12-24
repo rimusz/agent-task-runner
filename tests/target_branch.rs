@@ -53,7 +53,7 @@ fn push_feature_branch(repo: &Path) -> String {
 async fn harness(pool: bool) -> (Harness, PathBuf, String) {
     let h = Harness::with_providers(&[("claude", true, "edit_success")], "127.0.0.1:0").await;
     h.patient(common::Stall::Never);
-    let path = h.shared.config_path.clone();
+    let path = h.shared.config.path.clone();
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str(&format!("\n[cache]\nworktree_pool = {pool}\n"));
     std::fs::write(&path, text).unwrap();
@@ -756,7 +756,7 @@ async fn a_follow_up_after_another_task_on_the_branch_moves_origin_forward_per_t
 #[tokio::test]
 async fn a_second_task_while_the_first_runs_on_the_branch_fails_and_leaves_it_attached() {
     let (h, _, _) = harness(true).await;
-    for p in &mut h.shared.config.write().unwrap().providers {
+    for p in &mut h.shared.config.write().providers {
         p.max_parallel = 2;
     }
     std::fs::write(h.fake_dir.join("claude.behavior"), "hold").unwrap();
@@ -833,7 +833,7 @@ async fn a_second_task_while_the_first_runs_on_the_branch_fails_and_leaves_it_at
 /// its agent runs.
 async fn two_tasks_claim_the_branch_at_once(pool: bool) {
     let (h, _, _) = harness(pool).await;
-    for p in &mut h.shared.config.write().unwrap().providers {
+    for p in &mut h.shared.config.write().providers {
         p.max_parallel = 2;
     }
     std::fs::write(h.fake_dir.join("claude.behavior"), "hold").unwrap();
@@ -919,7 +919,7 @@ async fn two_tasks_claiming_the_branch_at_once_per_task_one_wins() {
 #[tokio::test]
 async fn follow_ups_on_a_tree_at_the_tip_count_only_their_own_commits() {
     let (h, remote, _) = harness(false).await;
-    let path = h.shared.config_path.clone();
+    let path = h.shared.config.path.clone();
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str("\n[gc]\non_task_end = \"off\"\n");
     std::fs::write(&path, text).unwrap();
@@ -939,7 +939,7 @@ async fn follow_ups_on_a_tree_at_the_tip_count_only_their_own_commits() {
     git(&h.repo, &["checkout", "-q", "main"]);
     git(&h.repo, &["branch", "-q", "-D", BRANCH]);
     let verify = |protect: bool| {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.verify.enabled = true;
         cfg.verify.protect_tests = protect;
         cfg.verify.only_listed_repos = false;

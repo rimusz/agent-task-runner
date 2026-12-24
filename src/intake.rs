@@ -355,7 +355,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
     if body.is_empty() {
         return Err(CreateError::BadRequest("missing body".into()));
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     task::check_prompt_bytes(body, cfg.max_prompt_bytes)
         .map_err(|e| CreateError::BadRequest(e.to_string()))?;
     let title = spec
@@ -460,7 +460,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             .filter(|g| !g.is_empty());
         crate::target_branch::check_on_origin(
             &cfg,
-            &shared.config_path,
+            &shared.config.path,
             &repo,
             gh_repo.as_deref(),
             &t.branch,
@@ -1249,7 +1249,7 @@ cli = "/bin/true"
             bytes: b"pay attention".to_vec(),
         }];
         let out = create(&s, req).unwrap();
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let wt = crate::worktree::ensure_none_workspace(&cfg.worktree_root, &out.key).unwrap();
         materialize_attachments(&cfg.state_db, &out.key, &wt).unwrap();
         assert_eq!(
@@ -1374,7 +1374,7 @@ cli = "/bin/true"
         let dir = tempfile::tempdir().unwrap();
         let s = override_shared(dir.path());
         {
-            let mut cfg = s.config.write().unwrap();
+            let mut cfg = s.config.write();
             let policy = |name: &str| {
                 (
                     name.to_string(),
@@ -1502,7 +1502,7 @@ cli = "/bin/true"
     fn logs_warning_when_complete_idempotency_fails() {
         let dir = tempfile::tempdir().unwrap();
         let s = override_shared(dir.path());
-        let db_path = crate::util::read_or_recover(&s.config).state_db.clone();
+        let db_path = s.config.read().state_db.clone();
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER fail_complete_idem
@@ -1536,7 +1536,7 @@ cli = "/bin/true"
     fn logs_warning_when_delete_idempotency_fails_on_error_paths() {
         let dir = tempfile::tempdir().unwrap();
         let s = override_shared(dir.path());
-        let db_path = crate::util::read_or_recover(&s.config).state_db.clone();
+        let db_path = s.config.read().state_db.clone();
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER fail_delete_idem

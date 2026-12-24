@@ -24,7 +24,7 @@ struct Hub {
 
 impl Hub {
     fn cfg(&self) -> Config {
-        self.shared.config.read().unwrap().clone()
+        self.shared.config.snapshot()
     }
     fn tick(&self) {
         tick(&self.shared, &self.cfg());
@@ -109,7 +109,7 @@ command_token_file = "{d}/key"
     ))
     .unwrap();
     let worker = Shared::from_config(dir.path().join("config.toml"), cfg).unwrap();
-    worker.role.set(Role::Worker).unwrap();
+    worker.serve.role.set(Role::Worker).unwrap();
     let url = serve(crate::http::router(worker.clone()));
     (worker, dir, url)
 }
@@ -172,7 +172,7 @@ status_url = "{worker_url}/status"
     ))
     .unwrap();
     let shared = Shared::from_config(dir.path().join("config.toml"), cfg).unwrap();
-    shared.role.set(Role::Hub).unwrap();
+    shared.serve.role.set(Role::Hub).unwrap();
     crate::telegram::watch::take_sent_for_test();
     Hub {
         dir,
@@ -674,7 +674,7 @@ fn a_report_without_the_key_never_sets_off_the_retry_of_a_keyed_failure() {
     ]));
     // Keyed code failure, held through quiet hours; a forged flake report
     // for the same task arrives meanwhile.
-    h.shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_around_now(&h);
+    h.shared.config.write().telegram.watch.quiet_hours = quiet_around_now(&h);
     h.report(report(
         vec![fail("app-30", "assertion failed: 1 == 2")],
         vec![],
@@ -684,7 +684,7 @@ fn a_report_without_the_key_never_sets_off_the_retry_of_a_keyed_failure() {
     h.report_keyed(report(vec![forged_fail("app-30")], vec![], false), false);
     h.tick();
     assert!(sent().is_empty(), "held for quiet hours");
-    h.shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+    h.shared.config.write().telegram.watch.quiet_hours = String::new();
     h.tick();
     assert_eq!(worker_status(&h.worker, "app-30"), "failed", "not retried");
     let got = sent();

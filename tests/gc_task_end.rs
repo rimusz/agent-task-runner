@@ -30,7 +30,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 /// One claude provider and per-task worktrees (no pool).
 async fn harness(behaviour: &str) -> Harness {
     let h = Harness::with_providers(&[("claude", true, behaviour)], "127.0.0.1:0").await;
-    let path = h.shared.config_path.clone();
+    let path = h.shared.config.path.clone();
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str("\n[cache]\nworktree_pool = false\n");
     std::fs::write(&path, text).unwrap();

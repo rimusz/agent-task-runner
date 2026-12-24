@@ -195,7 +195,7 @@ async fn prepare_task_and_provider(
     mut provider: Provider,
 ) -> Result<Option<PreparedTask>> {
     let key = key.to_string();
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let assistant = crate::telegram::is_assistant_key(&key);
     // #540: where an assistant turn's time goes before its CLI starts.
     let stages = crate::telegram::turn::Stages::start();
@@ -368,7 +368,7 @@ async fn resolve_target_and_preflight(
             Some(Ok((slug, number))) => {
                 let (c2, p2, r2, k2) = (
                     cfg.clone(),
-                    shared.config_path.clone(),
+                    shared.config.path.clone(),
                     repo.clone(),
                     key.clone(),
                 );
@@ -506,7 +506,7 @@ async fn resolve_existing_pr_target(
             // a PR that merged or closed while queued must be refused
             // instead of starting the agent or fast-forwarding a leftover
             // head branch.
-            let (c2, p2, s2) = (cfg.clone(), shared.config_path.clone(), slug.clone());
+            let (c2, p2, s2) = (cfg.clone(), shared.config.path.clone(), slug.clone());
             let looked = tokio::task::spawn_blocking(move || {
                 crate::target_branch::lookup_pr(&c2, &p2, &s2, pr_num)
             })

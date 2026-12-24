@@ -394,7 +394,7 @@ pub fn candidate(shared: &Shared, task: &Task, provider: &Provider) -> Result<Ca
 
 /// One pass: ping every due session (sequentially; pings are rare).
 pub async fn tick(shared: &Arc<Shared>) -> Result<u32> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let providers: Vec<Provider> = cfg
         .providers
         .iter()

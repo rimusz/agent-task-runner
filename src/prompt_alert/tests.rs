@@ -1040,7 +1040,7 @@ events = ["human_prompt"]
     let cfg = crate::config::parse_config_toml(&toml).unwrap();
     assert!(cfg.unknown_keys.is_empty(), "{:?}", cfg.unknown_keys);
     let shared = crate::app::Shared::from_config(cfg_path, cfg.clone()).unwrap();
-    let _ = shared.role.set(crate::app::Role::Hub);
+    let _ = shared.serve.role.set(crate::app::Role::Hub);
 
     let t0 = ts("2026-12-15T14:21:00Z");
     let p_auth = vec![PromptState {
@@ -1262,7 +1262,7 @@ events = ["human_prompt", "login_health"]
     let cfg = crate::config::parse_config_toml(&toml).unwrap();
     assert!(cfg.unknown_keys.is_empty(), "{:?}", cfg.unknown_keys);
     let shared = crate::app::Shared::from_config(cfg_path, cfg.clone()).unwrap();
-    let _ = shared.role.set(crate::app::Role::Hub);
+    let _ = shared.serve.role.set(crate::app::Role::Hub);
 
     let report = crate::hub_report::Report {
         worker: "host-a".into(),

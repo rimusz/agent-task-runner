@@ -59,7 +59,7 @@ async fn pr_harness(agent_mode: &str) -> (Harness, PathBuf, String) {
     let remote = h.add_remote();
     let tip = push_pr_branch(&h.repo, BRANCH);
 
-    let cfg_path = h.shared.config_path.clone();
+    let cfg_path = h.shared.config.path.clone();
     let cfg = std::fs::read_to_string(&cfg_path).unwrap();
     let mut cfg = cfg.replace(
         "[github]\nenabled = false",
@@ -633,7 +633,7 @@ async fn atr_code_on_pr_per_task_wall_clock_cap_posts_code_verdict_comment() {
     // `task_timeout` to 0s so `task_over_cap` fires on dispatch.
     let run = h.shared.db.start_run(key, "claude", "").unwrap();
     h.shared.db.finish_run(run, "error", Some(1)).unwrap();
-    h.shared.config.write().unwrap().task_timeout = std::time::Duration::from_secs(0);
+    h.shared.config.write().task_timeout = std::time::Duration::from_secs(0);
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     h.shared
         .db

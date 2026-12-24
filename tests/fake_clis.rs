@@ -223,7 +223,7 @@ async fn a_worker_does_not_start_a_proof_lane_fake_gh_hub_reports_merged_or_clos
     gh.run(&["seed", APP_REPO, "32", "atr:m1:android", "", "closed"]);
     gh.run(&["seed", APP_REPO, "33", "atr:m1:android"]);
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.github.cli = gh.0.display().to_string();
         cfg.github.repo = APP_REPO.into();
     }

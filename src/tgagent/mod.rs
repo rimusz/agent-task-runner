@@ -229,7 +229,7 @@ pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
 /// `VARIABLE_MARKER`; stable memory and the shared brain are in
 /// [`stable_context`].
 pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
@@ -257,7 +257,7 @@ pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
 }
 
 pub fn on_assistant_turn(shared: &Shared, key: &str, run_id: i64, outcome: &str) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return;
     }
@@ -296,7 +296,7 @@ pub fn on_assistant_turn(shared: &Shared, key: &str, run_id: i64, outcome: &str)
 }
 
 pub fn on_notify_tick(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if cfg.telegram.agent.enabled && cfg.telegram.agent.memory.enabled {
         memory::settle(&cfg, &shared.db).or_log("memory.settle");
     }
@@ -310,7 +310,7 @@ pub fn on_session_start(cfg: &Config) {
 }
 
 pub fn note_queued(shared: &Shared, key: &str) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let _ = memory::note_queued(&cfg, key);
 }
 
@@ -398,7 +398,7 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
 /// Typed commands and `ATR:` lines. `None` when the agent is off or the
 /// command is not an agent command (caller keeps today's path).
 pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.telegram.agent.enabled {
         return None;
     }
@@ -656,12 +656,12 @@ pub fn apply_confirmed_result(
     shared: &Shared,
     action: AgentAction,
 ) -> std::result::Result<String, String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let res = match action {
         AgentAction::Remember { text } => memory::remember(&cfg, &text),
         AgentAction::Forget { n } => memory::forget(&cfg, n),
         AgentAction::Label { repo, issue, label } => {
-            label::apply(&cfg, &shared.config_path, &repo, issue, &label)
+            label::apply(&cfg, &shared.config.path, &repo, issue, &label)
         }
         AgentAction::Note { topic, text } => memory::note(&cfg, &topic, &text),
         AgentAction::Soul { text, replace } => memory::edit_soul(&cfg, &text, replace),

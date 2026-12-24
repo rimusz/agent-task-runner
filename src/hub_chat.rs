@@ -350,7 +350,7 @@ pub(crate) const WARM_SECS: i64 = 30;
 /// [`WARM_SECS`] (in parallel), so placing a chat turn uses what the hub
 /// already read instead of reading inside the turn. Blocking.
 pub fn warm_views(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let t = now();
     let seen = shared.fleet.hub_view.snapshot();
     let stale: Vec<&WorkerEntry> = cfg
@@ -375,7 +375,7 @@ pub fn warm_views(shared: &Shared) {
 /// Every enabled remote worker, read again when its last read is older than
 /// [`FRESH_SECS`] (in parallel, [`PLACE_TIMEOUT`] at most). Blocking.
 pub fn views(shared: &Shared) -> Vec<View> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let workers: Vec<WorkerEntry> = cfg
         .workers
         .iter()
@@ -644,7 +644,7 @@ pub fn resolve_key(
     shared: &Shared,
     tok: &str,
 ) -> std::result::Result<(WorkerEntry, String), String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let remote: Vec<&WorkerEntry> = cfg
         .workers
         .iter()
@@ -871,7 +871,7 @@ pub fn route_command(shared: &Shared, chat: i64, cmd: &str) -> Option<Vec<Outgoi
 /// with a repo named by its `owner/repo` written as the hub's own name.
 pub fn test_on_hub(shared: &Shared, rest: &str) -> Option<String> {
     let toks: Vec<&str> = rest.split_whitespace().collect();
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let is_ref = |t: &str| t.starts_with('#') || t.contains("github.com/");
     let by_slug = |slug: &str| {
         cfg.effective_repos()
@@ -932,7 +932,7 @@ pub fn forward_reply(
     text: &str,
 ) -> Vec<Outgoing> {
     let w = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         crate::hub_config::find_worker(&cfg.workers, worker)
             .ok()
             .cloned()
@@ -967,7 +967,7 @@ pub fn forward_callback(
         return toast("that button has expired; send the command again", "Expired");
     };
     let w = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         crate::hub_config::find_worker(&cfg.workers, &worker)
             .ok()
             .cloned()
@@ -1020,7 +1020,7 @@ pub fn command(
     let (chat, slack) = match to {
         crate::telegram::watch::Target::Telegram(c) => (*c, None),
         crate::telegram::watch::Target::Slack { channel, thread } => {
-            let cfg = crate::util::read_or_recover(&shared.config);
+            let cfg = shared.config.read();
             let user = cfg
                 .telegram
                 .agent
@@ -1114,7 +1114,7 @@ fn send_doc(shared: &Shared, req: &Request, worker: &str, d: &Doc) -> String {
             d.text.len().div_ceil(1024)
         );
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if crate::telegram::send_document_to(
         &cfg.telegram,
         req.chat,
@@ -1145,7 +1145,7 @@ fn what(req: &Request) -> &'static str {
 }
 
 fn send(shared: &Shared, w: &WorkerEntry, req: &Request) -> std::result::Result<Vec<Out>, String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let name = &w.name;
     let unchanged = what(req);
     let Some(path) = cfg.hub.command_token_file.as_deref() else {
@@ -1379,10 +1379,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     if !shared.role().runs_tasks() {
         return err(409, "this atr runs no tasks");
     }
-    let path = crate::util::read_or_recover(&shared.config)
-        .hub_report
-        .command_token_file
-        .clone();
+    let path = shared.config.read().hub_report.command_token_file.clone();
     let Some(path) = path else {
         return err(
             503,

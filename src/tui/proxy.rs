@@ -220,7 +220,7 @@ pub(crate) fn collect_models(
     let Some((kind, cli, pname)) = current_kind_cli(shared, key) else {
         return Vec::new();
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let current =
         session_model_for(&shared.db, key, &pname).filter(|n| accept_model_name(&kind, n));
     let mut out: Vec<ModelChoice> = Vec::new();
@@ -708,7 +708,7 @@ pub(crate) fn run_models_list(cli: &Path, kind: &str, cwd: &Path) -> Result<Stri
 }
 
 pub(crate) fn current_kind_cli(shared: &Shared, key: &str) -> Option<(String, PathBuf, String)> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let name = crate::tui::session_provider_now(shared, key)?;
     let p = cfg.provider(&name)?;
     Some((p.kind.clone(), p.cli.clone(), p.name.clone()))
@@ -791,7 +791,7 @@ pub(crate) fn native_argv(p: &Provider, session: Option<&str>, cwd: &Path) -> Ve
 }
 
 pub(crate) fn run_native_cli(shared: &Shared, key: &str, ws: &Workspace) -> Result<String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let Some((kind, cli, pname)) = current_kind_cli(shared, key) else {
         bail!("no provider to open. /provider first");
     };

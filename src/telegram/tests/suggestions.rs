@@ -157,7 +157,7 @@ fn the_budget_and_the_assistant_switch_hold_a_pass() {
     let no_assistant = harness_shared_with("[telegram.suggestions]\nenabled = true\n");
     let o = say(&no_assistant, "/suggestions now");
     assert!(o.text.contains("the assistant is off"), "{}", o.text);
-    let cfg = no_assistant.config.read().unwrap().clone();
+    let cfg = no_assistant.config.snapshot();
     let c = features::doctor_check(&cfg);
     assert_eq!(c.status, crate::doctor::Status::Warn);
     assert!(c.hint.unwrap().contains("[telegram.assistant] is off"));
@@ -225,7 +225,7 @@ fn an_owner_message_sharing_the_run_keeps_its_commands_and_diag() {
 fn the_budget_is_taken_once_even_by_two_callers() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ON);
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let now = jiff::Timestamp::now();
     let day = now.strftime("%Y-%m-%d").to_string();
     shared
@@ -267,7 +267,7 @@ fn a_bot_in_the_hub_service_queues_no_pass() {
     assert!(!commands::needs_task_runner("/suggestions", false));
     assert!(!commands::needs_task_runner("/suggestions off", false));
     let shared = harness_shared_with(ON);
-    shared.role.set(crate::app::Role::Hub).unwrap();
+    shared.serve.role.set(crate::app::Role::Hub).unwrap();
     let o = say(&shared, "/suggestions now");
     assert!(o.text.contains("runs no tasks"), "{}", o.text);
     make_due(&shared);
@@ -337,7 +337,7 @@ fn turns(shared: &Shared) -> Option<String> {
 fn a_pass_skipped_while_the_assistant_is_off_runs_once_it_is_on() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ON);
-    shared.config.write().unwrap().telegram.assistant.enabled = false;
+    shared.config.write().telegram.assistant.enabled = false;
     make_due(&shared);
     crate::telegram::suggestions::on_tick(&shared);
     assert!(shared
@@ -350,7 +350,7 @@ fn a_pass_skipped_while_the_assistant_is_off_runs_once_it_is_on() {
         "still due"
     );
     assert_eq!(turns(&shared), None, "no budget spent");
-    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    shared.config.write().telegram.assistant.enabled = true;
     crate::telegram::suggestions::on_tick(&shared);
     assert_eq!(
         shared
@@ -371,7 +371,7 @@ fn a_pass_skipped_while_the_assistant_is_off_runs_once_it_is_on() {
 fn a_pass_now_that_loses_the_claim_queues_nothing() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ON);
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     make_due(&shared);
     let seen = shared.db.meta_get("suggestions.next_at").unwrap();
     // A due tick (here or in another process) takes the pass first.
@@ -397,7 +397,7 @@ fn a_pass_now_that_loses_the_claim_queues_nothing() {
 fn doctor_shows_a_suggestions_pause() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ON);
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let line = |c: &Config| crate::telegram::suggestions::doctor_detail(c).unwrap();
     assert!(!line(&cfg).unwrap().contains("paused"));
     say(&shared, "/suggestions off");
@@ -466,13 +466,7 @@ fn a_refused_pass_now_before_the_first_tick_leaves_the_plan_free() {
 fn a_pass_with_no_chat_stays_due() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ON);
-    shared
-        .config
-        .write()
-        .unwrap()
-        .telegram
-        .allowed_chat_ids
-        .clear();
+    shared.config.write().telegram.allowed_chat_ids.clear();
     make_due(&shared);
     crate::telegram::suggestions::on_tick(&shared);
     assert!(

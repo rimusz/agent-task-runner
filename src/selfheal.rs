@@ -56,7 +56,7 @@ pub struct TickReport {
 
 /// Serve / tests: reap, settle, cleanup once. Health is [`check_and_write`].
 pub fn tick(shared: &Shared) -> Result<TickReport> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.selfheal.enabled {
         return Ok(TickReport::default());
     }
@@ -80,7 +80,7 @@ pub fn tick(shared: &Shared) -> Result<TickReport> {
 pub async fn selfheal_loop(shared: Arc<Shared>) {
     let mut last_check = Timestamp::now() - SignedDuration::from_mins(60);
     loop {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let interval = if cfg.selfheal.enabled {
             cfg.selfheal.interval.max(Duration::from_secs(1))
         } else {
@@ -132,7 +132,7 @@ pub fn reap_dead_run(shared: &Shared, key: &str, run: &RunRow) -> Result<bool> {
         crate::db::RunPidState::Live | crate::db::RunPidState::Unknown => return Ok(false),
         crate::db::RunPidState::Gone | crate::db::RunPidState::None => {}
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if run.pid.filter(|p| *p > 0).is_none()
         && !age_exceeds(run.started.as_str(), cfg.selfheal.stuck_timeout)
     {
@@ -227,7 +227,7 @@ fn exhaust(shared: &Shared, key: &str, run: &RunRow, reason: &str) -> Result<boo
 
 fn exhaust_task(shared: &Shared, key: &str, reason: &str) -> Result<bool> {
     {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         crate::runnerlock::release_for_task(&cfg, key);
     }
     shared
@@ -684,10 +684,10 @@ pub fn load_health_file(cfg: &SelfhealConfig) -> Option<Value> {
 /// Doctor checks plus queue/disk checks; write health.json and health.txt.
 /// Notify `[notify] command` on a new FAIL or recovery, de-duplicated.
 pub async fn check_and_write(shared: &Shared) -> Result<Value> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let mut report = doctor::run_with_listen(
         &cfg,
-        &shared.config_path,
+        &shared.config.path,
         false,
         None,
         doctor::ListenCheck::Held,
@@ -701,7 +701,7 @@ pub async fn check_and_write(shared: &Shared) -> Result<Value> {
         .count();
     // The chat assistant's snapshot reads this report instead of running
     // doctor again before its CLI starts (#540).
-    crate::telegram::note_doctor_report(&shared.config_path, report.format());
+    crate::telegram::note_doctor_report(&shared.config.path, report.format());
     let snap = snapshot(&cfg, shared, &report);
     write_health(&cfg.selfheal, &snap)?;
     maybe_alert(shared, &cfg, &snap);
@@ -1066,7 +1066,7 @@ fn maybe_alert(shared: &Shared, cfg: &Config, snap: &Value) {
 }
 
 pub fn status_json(shared: &Shared) -> Value {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let file = load_health_file(&cfg.selfheal).unwrap_or(json!(null));
     json!({
         "enabled": cfg.selfheal.enabled,
@@ -1344,7 +1344,7 @@ cli = "/bin/true"
     #[test]
     fn lock_holding_a_live_pid_is_kept() {
         let (dir, shared) = harness();
-        shared.config.write().unwrap().selfheal.stuck_timeout = Duration::from_millis(1);
+        shared.config.write().selfheal.stuck_timeout = Duration::from_millis(1);
         let lock = dir.path().join("locks").join("m1-runner.lock");
         let child = std::process::Command::new("sleep")
             .arg("30")
@@ -1362,7 +1362,7 @@ cli = "/bin/true"
     #[test]
     fn dead_lock_older_than_stuck_timeout_is_removed() {
         let (dir, shared) = harness();
-        shared.config.write().unwrap().selfheal.stuck_timeout = Duration::from_millis(1);
+        shared.config.write().selfheal.stuck_timeout = Duration::from_millis(1);
         let lock = dir.path().join("locks").join("m1-runner.lock");
         fs::write(&lock, "1999999991\n").unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -1373,7 +1373,7 @@ cli = "/bin/true"
     #[test]
     fn dead_but_fresh_lock_is_kept() {
         let (dir, shared) = harness();
-        shared.config.write().unwrap().selfheal.stuck_timeout = Duration::from_secs(10 * 60);
+        shared.config.write().selfheal.stuck_timeout = Duration::from_secs(10 * 60);
         let lock = dir.path().join("locks").join("m1-runner.lock");
         fs::write(&lock, "1999999991\n").unwrap();
         tick(&shared).unwrap();
@@ -1401,17 +1401,17 @@ cli = "/bin/true"
         let (dir, shared) = harness();
         let out = dir.path().join("hook.log");
         {
-            let mut cfg = shared.config.write().unwrap();
+            let mut cfg = shared.config.write();
             cfg.notify.command = format!("printf '%s\\n' \"$ATR_ALERT_KIND\" >> {}", out.display());
             cfg.notify.timeout = Duration::from_secs(2);
         }
         shared.db.meta_set(ALERT_META, "ok").unwrap();
         let fail = json!({"status":"fail","host":"t","checked_at":"x","checks":[{"name":"disk","status":"fail"}]});
-        maybe_alert(&shared, &shared.config.read().unwrap(), &fail);
-        maybe_alert(&shared, &shared.config.read().unwrap(), &fail);
+        maybe_alert(&shared, &shared.config.read(), &fail);
+        maybe_alert(&shared, &shared.config.read(), &fail);
         let ok = json!({"status":"ok","host":"t","checked_at":"x","checks":[]});
-        maybe_alert(&shared, &shared.config.read().unwrap(), &ok);
-        maybe_alert(&shared, &shared.config.read().unwrap(), &ok);
+        maybe_alert(&shared, &shared.config.read(), &ok);
+        maybe_alert(&shared, &shared.config.read(), &ok);
         std::thread::sleep(Duration::from_millis(200));
         let log = fs::read_to_string(&out).unwrap_or_default();
         let fails = log.lines().filter(|l| *l == "selfheal_failed").count();
@@ -1440,7 +1440,7 @@ cli = "/bin/true"
     #[test]
     fn health_log_rotates_near_the_size_cap() {
         let (_dir, shared) = harness();
-        let cfg = shared.config.read().unwrap().selfheal.clone();
+        let cfg = shared.config.read().selfheal.clone();
         let path = cfg.health_dir.join("health.log");
         fs::create_dir_all(&cfg.health_dir).unwrap();
         fs::write(&path, "x".repeat(80)).unwrap();
@@ -1472,7 +1472,7 @@ cli = "/bin/true"
     #[test]
     fn health_files_are_written_atomically() {
         let (_dir, shared) = harness();
-        let cfg = shared.config.read().unwrap().selfheal.clone();
+        let cfg = shared.config.read().selfheal.clone();
         let snap = json!({
             "status": "ok",
             "host": "t",
@@ -1492,7 +1492,7 @@ cli = "/bin/true"
     #[test]
     fn old_prune_dir_is_removed_running_key_kept() {
         let (dir, shared) = harness();
-        shared.config.write().unwrap().selfheal.artifact_age = Duration::from_millis(1);
+        shared.config.write().selfheal.artifact_age = Duration::from_millis(1);
         let evidence = dir.path().join("evidence");
         let old = evidence.join("old-task");
         let live = evidence.join("task-run");

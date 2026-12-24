@@ -291,7 +291,7 @@ status_url = "http://{m1_addr}/status"
     let reporter = tokio::spawn(atr::hub_report::report_loop(m1.shared.clone(), false));
     wait_until("the first heartbeat", || heartbeat(&hub.shared).is_some()).await;
     let hub_view = |shared: &Shared| {
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = shared.config.snapshot();
         let rows = atr::worker_cmd::list_with_heartbeats(
             &cfg,
             Some(&shared.db),
@@ -345,7 +345,7 @@ status_url = "http://{m1_addr}/status"
     // The task finishes while the hub is down. The worker keeps the report.
     m1.shared.db.finish_run(run, "success", Some(0)).unwrap();
     m1.shared.db.set_status("app-repo-5", "done").unwrap();
-    let m1_conf = m1.shared.config.read().unwrap().clone();
+    let m1_conf = m1.shared.config.snapshot();
     let delivery = || atr::hub_report::delivery(&m1_conf, &m1.shared.db).unwrap();
     wait_until("the worker notices the hub is down", || {
         let l = delivery();

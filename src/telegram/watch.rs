@@ -911,7 +911,7 @@ fn sent_for_test(_target: &Target, _o: &Outgoing) {
 
 /// The cheap tick: stuck tasks, held incidents after quiet hours, ready PRs.
 pub fn on_tick(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     drain_pending_retries(shared, &cfg);
     if !enabled(shared, &cfg) {
         release_held_to_atr(shared, &cfg);
@@ -1004,7 +1004,7 @@ fn ready_to_merge_tick(shared: &Shared, cfg: &Config) {
         if !watched(&t) || url.is_empty() || matches!(t.status.as_str(), "cancelled" | "done") {
             continue;
         }
-        let Some(ready) = pr_ready(cfg, &shared.config_path, url) else {
+        let Some(ready) = pr_ready(cfg, &shared.config.path, url) else {
             continue;
         };
         if meta(shared, &ready_key(url)).as_deref() == Some(ready.sha.as_str()) {
@@ -1128,7 +1128,7 @@ pub fn ready_from_json(v: &Value, review_context: &str) -> Option<Ready> {
 
 /// `/watch`, `/watch on`, `/watch off`.
 pub(super) fn handle_watch(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let reply = |text: String| Outgoing {
         chat_id: chat,
         text,
@@ -1258,7 +1258,7 @@ cli = "/bin/sh"
     }
 
     fn cfg(shared: &Shared) -> Config {
-        shared.config.read().unwrap().clone()
+        shared.config.snapshot()
     }
 
     fn buttons(markup: &Option<Value>) -> Vec<String> {
@@ -1423,14 +1423,14 @@ cli = "/bin/sh"
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("quiet_hours = \"00:00-00:00\"", false);
         // 00:00-00:00 is empty: use a range that covers now instead.
-        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
         let t = failed_task(&shared, "demo-8", "boom");
         assert_eq!(
             incident(&shared, &cfg(&shared), &t, Kind::Failed),
             Outcome::Held
         );
         assert!(take_sent_for_test().is_empty());
-        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        shared.config.write().telegram.watch.quiet_hours = String::new();
         on_tick(&shared);
         let sent = take_sent_for_test();
         assert_eq!(sent.len(), 1, "{sent:?}");
@@ -1445,7 +1445,7 @@ cli = "/bin/sh"
         // what is sent afterwards, and the hold did not spend the hour.
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
         shared.db.upsert_task("demo-q", "/repo", None).unwrap();
         shared.db.set_status("demo-q", "needs_attention").unwrap();
         let t = shared.db.get_task("demo-q").unwrap().unwrap();
@@ -1460,7 +1460,7 @@ cli = "/bin/sh"
             "not Quiet: the held one is replaced"
         );
         assert!(take_sent_for_test().is_empty());
-        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        shared.config.write().telegram.watch.quiet_hours = String::new();
         on_tick(&shared);
         let sent = take_sent_for_test();
         assert_eq!(sent.len(), 1, "{sent:?}");
@@ -1502,7 +1502,7 @@ cli = "/bin/sh"
     fn incidents_held_for_two_tasks_are_both_replayed() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
         for key in ["demo-h1", "demo-h2"] {
             let t = failed_task(&shared, key, "boom");
             assert_eq!(
@@ -1510,7 +1510,7 @@ cli = "/bin/sh"
                 Outcome::Held
             );
         }
-        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        shared.config.write().telegram.watch.quiet_hours = String::new();
         on_tick(&shared);
         let sent = take_sent_for_test();
         assert_eq!(sent.len(), 2, "{sent:?}");
@@ -1546,7 +1546,7 @@ cli = "/bin/sh"
     fn a_held_limit_is_dropped_once_the_task_finished() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
         shared.db.upsert_task("demo-w", "/repo", None).unwrap();
         shared.db.set_status("demo-w", "running").unwrap();
         let t = shared.db.get_task("demo-w").unwrap().unwrap();
@@ -1556,7 +1556,7 @@ cli = "/bin/sh"
         );
         // The next provider finished it during quiet hours.
         shared.db.set_status("demo-w", "waiting").unwrap();
-        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        shared.config.write().telegram.watch.quiet_hours = String::new();
         on_tick(&shared);
         assert!(take_sent_for_test().is_empty(), "no stale limit card");
     }
@@ -1679,7 +1679,7 @@ cli = "/bin/sh"
     fn a_held_failure_goes_out_as_atrs_alert_when_watch_is_switched_off() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
         let t = failed_task(&shared, "demo-off", "boom");
         assert_eq!(
             incident(&shared, &cfg(&shared), &t, Kind::Failed),
@@ -1730,7 +1730,7 @@ cli = "/bin/sh"
     fn quiet_hours_replay_a_stuck_or_ready_incident_as_itself() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", false);
-        shared.config.write().unwrap().telegram.watch.quiet_hours = quiet_now_range(&shared);
+        shared.config.write().telegram.watch.quiet_hours = quiet_now_range(&shared);
         // A stuck task that finished during quiet hours is not replayed.
         shared.db.upsert_task("demo-s", "/repo", None).unwrap();
         shared.db.set_status("demo-s", "running").unwrap();
@@ -1756,7 +1756,7 @@ cli = "/bin/sh"
         assert!(meta(&shared, &ready_key(url)).is_none(), "held is not told");
         assert!(take_sent_for_test().is_empty());
         shared.db.set_status("demo-s", "done").unwrap();
-        shared.config.write().unwrap().telegram.watch.quiet_hours = String::new();
+        shared.config.write().telegram.watch.quiet_hours = String::new();
         on_tick(&shared);
         let sent = take_sent_for_test();
         assert_eq!(sent.len(), 1, "only the ready line: {sent:?}");
@@ -2049,7 +2049,7 @@ cli = "/bin/sh"
     fn a_watch_turn_drives_no_command_diag_or_agent_extra() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
-        shared.config.write().unwrap().telegram.agent.enabled = true;
+        shared.config.write().telegram.agent.enabled = true;
         let t = failed_task(&shared, "demo-x", "boom");
         incident(&shared, &cfg(&shared), &t, Kind::Failed);
         let run = shared.db.start_run("tg42", "grok", "").unwrap();
@@ -2088,14 +2088,14 @@ cli = "/bin/sh"
     fn watch_command_turns_it_on_here_and_off() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared_with("", true);
-        shared.config.write().unwrap().telegram.watch.enabled = false;
+        shared.config.write().telegram.watch.enabled = false;
         let st = handle_watch(&shared, 42, &[]).text;
         assert!(st.contains("watch: off"), "{st}");
         // Off in the config: /watch on cannot turn it on, nothing is read.
         let refused = handle_watch(&shared, 42, &["on"]).text;
         assert!(refused.contains("enabled = true"), "{refused}");
         assert!(!enabled(&shared, &cfg(&shared)));
-        shared.config.write().unwrap().telegram.watch.enabled = true;
+        shared.config.write().telegram.watch.enabled = true;
         let on = handle_watch(&shared, 42, &["on"]).text;
         assert!(
             on.contains("watch: on") && on.contains("Telegram chat 42"),

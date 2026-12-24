@@ -33,7 +33,7 @@ async fn run_one(h: &Harness, key: &str) -> (Duration, String, Vec<String>) {
 }
 
 fn items_tables(h: &Harness) -> i64 {
-    let path = h.shared.config.read().unwrap().state_db.clone();
+    let path = h.shared.config.read().state_db.clone();
     let conn =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
@@ -61,7 +61,7 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
     // All off: the default config.
     let off = Harness::with_providers(&[("claude", true, "success")], "127.0.0.1:0").await;
     {
-        let cfg = off.shared.config.read().unwrap();
+        let cfg = off.shared.config.read();
         let features = atr::telegram::features::list(&cfg);
         assert!(features.iter().all(|(_, on, _)| !on), "{features:?}");
     }
@@ -72,7 +72,7 @@ async fn core_task_is_the_same_with_bot_features_off_and_on_but_broken() {
     // All on, every outside service broken.
     let on = Harness::with_providers(&[("claude", true, "success")], "127.0.0.1:0").await;
     {
-        let mut cfg = on.shared.config.write().unwrap();
+        let mut cfg = on.shared.config.write();
         cfg.telegram.enabled = true;
         cfg.telegram.api_base = "http://127.0.0.1:9".into();
         cfg.telegram.allowed_chat_ids = vec![42];

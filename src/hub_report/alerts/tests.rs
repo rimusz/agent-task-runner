@@ -94,7 +94,7 @@ fn mesh() -> Mesh {
             telegram(true, "http://127.0.0.1:1")
         ),
     );
-    hub.role.set(Role::Hub).unwrap();
+    hub.serve.role.set(Role::Hub).unwrap();
     let url = serve(crate::http::router(hub.clone()));
     let (tg, sent_here) = fake_telegram();
     let (slack, slack_here) = fake_telegram();
@@ -107,8 +107,8 @@ fn mesh() -> Mesh {
             telegram(false, &tg)
         ),
     );
-    worker.role.set(Role::Worker).unwrap();
-    let cfg = worker.config.read().unwrap().clone();
+    worker.serve.role.set(Role::Worker).unwrap();
+    let cfg = worker.config.snapshot();
     let target = target(&cfg).unwrap();
     assert!(matches!(target, Target::Http { .. }));
     Mesh {
@@ -124,7 +124,7 @@ fn mesh() -> Mesh {
 /// One report now, as the worker's loop sends it.
 fn report_once(m: &Mesh, rep: &mut Reporter) -> (Report, Value) {
     rep.last_attempt = None;
-    let cfg = m.worker.config.read().unwrap().clone();
+    let cfg = m.worker.config.snapshot();
     let report = rep
         .step(&m.worker, &cfg, &m.target)
         .expect("a report is due");
@@ -160,7 +160,7 @@ fn hub_lines(mark: &str) -> usize {
 
 /// One hub loop pass's worth: hand the outbox to the hub's bot.
 fn flush(m: &Mesh) {
-    let cfg = m.hub.config.read().unwrap().clone();
+    let cfg = m.hub.config.snapshot();
     flush_chat_alerts(&m.hub, &cfg);
 }
 
@@ -180,14 +180,14 @@ fn the_hubs_bot_sends_a_workers_card_once_and_the_worker_sends_nothing() {
     // Before the hub said it sends chat alerts, the worker keeps its card.
     assert!(!leave_alert_to_hub(
         &m.worker,
-        &m.worker.config.read().unwrap(),
+        &m.worker.config.read(),
         ev,
         &card("hubalert-0", "MARK-HA0"),
         &task("hubalert-0")
     ));
     let (_, reply) = report_once(&m, &mut rep);
     assert_eq!(reply["chat_alerts"], json!(true), "{reply}");
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     assert!(hub_sends_alerts(&wcfg, &m.worker.db));
     let status = worker_status_json(&wcfg, &m.worker.db).unwrap();
     assert_eq!(status["chat_alerts_by_hub"], json!(true));
@@ -221,10 +221,7 @@ fn the_hubs_bot_sends_a_workers_card_once_and_the_worker_sends_nothing() {
 
     // The same report again (its answer was lost): stored, not sent twice.
     let again = post(
-        &format!(
-            "{}{ROUTE}",
-            m.worker.config.read().unwrap().hub_report.hub_url
-        ),
+        &format!("{}{ROUTE}", m.worker.config.read().hub_report.hub_url),
         &report,
     )
     .unwrap();
@@ -250,7 +247,7 @@ fn a_hub_without_a_bot_refuses_and_the_worker_sends_the_card_itself() {
     let mut rep = Reporter::default();
     let ev = crate::notify::Event::Failed;
     report_once(&m, &mut rep);
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     assert!(leave_alert_to_hub(
         &m.worker,
         &wcfg,
@@ -259,7 +256,7 @@ fn a_hub_without_a_bot_refuses_and_the_worker_sends_the_card_itself() {
         &task("hubalert-2")
     ));
     // The bot moves off the hub before the card goes.
-    m.hub.config.write().unwrap().telegram.enabled = false;
+    m.hub.config.write().telegram.enabled = false;
     let (report, reply) = report_once(&m, &mut rep);
     assert_eq!(reply["chat_alerts"], json!(false), "{reply}");
     assert_eq!(
@@ -288,7 +285,7 @@ fn a_hub_without_a_bot_refuses_and_the_worker_sends_the_card_itself() {
 fn an_older_hub_a_late_hub_and_a_worker_with_its_own_bot() {
     let m = mesh();
     let ev = crate::notify::Event::Failed;
-    let mut wcfg = m.worker.config.read().unwrap().clone();
+    let mut wcfg = m.worker.config.snapshot();
     // A hub that never says `chat_alerts` (older than this) gets nothing.
     settle_alerts(&m.worker, &[], &json!({"ok": true}));
     assert!(!hub_sends_alerts(&wcfg, &m.worker.db));
@@ -325,7 +322,7 @@ fn an_older_hub_a_late_hub_and_a_worker_with_its_own_bot() {
 #[test]
 fn the_hub_refuses_cards_it_cannot_send_and_cleans_what_it_stores() {
     let m = mesh();
-    let w = m.hub.config.read().unwrap().workers[0].clone();
+    let w = m.hub.config.read().workers[0].clone();
     let a = |id: &str, event: &str, text: &str| ChatAlert {
         id: id.into(),
         task: "app-9".into(),
@@ -340,7 +337,7 @@ fn the_hub_refuses_cards_it_cannot_send_and_cleans_what_it_stores() {
     ];
     let (stored, refused) = take_alerts(
         true,
-        &m.hub.config.read().unwrap().clone(),
+        &m.hub.config.snapshot(),
         &m.hub.db,
         &w,
         &alerts,
@@ -360,7 +357,7 @@ fn the_hub_refuses_cards_it_cannot_send_and_cleans_what_it_stores() {
     // Off: everything is refused, nothing stored.
     let (stored, refused) = take_alerts(
         false,
-        &m.hub.config.read().unwrap().clone(),
+        &m.hub.config.snapshot(),
         &m.hub.db,
         &w,
         &alerts[..1],
@@ -382,7 +379,7 @@ fn a_failed_task_on_the_worker_leaves_its_card_to_the_hub() {
     let m = mesh();
     let mut rep = Reporter::default();
     report_once(&m, &mut rep);
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     crate::scheduler::notify_run(
         &m.worker,
         &wcfg,
@@ -415,7 +412,7 @@ fn a_slack_started_task_still_answers_its_thread_from_the_worker() {
     let m = mesh();
     let mut rep = Reporter::default();
     report_once(&m, &mut rep);
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     assert!(!wcfg.slack.enabled && wcfg.telegram.report_back);
     let mut t = task("hubalert-6");
     t.source_kind = "slack".into();

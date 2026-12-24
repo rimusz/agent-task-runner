@@ -133,9 +133,7 @@ pub fn flush_due(shared: &Shared) {
     crate::automations::on_tick(shared);
     // #402 suggestions: a periodic read-only pass (off: returns at once).
     super::suggestions::on_tick(shared);
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     if !cfg.enabled && bot_token(&cfg).is_none() {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
         b.items.clear();
@@ -231,9 +229,7 @@ pub(super) fn format_batch_chunks(
 }
 
 pub(super) fn flush_now(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let (items, dropped) = {
         let mut b = batch().lock().unwrap_or_else(|e| e.into_inner());
         if b.items.is_empty() {
@@ -252,7 +248,7 @@ pub(super) fn flush_now(shared: &Shared) {
 }
 
 pub(super) fn maybe_daily(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let spec = cfg.telegram.daily_summary.trim();
     if spec.is_empty() || !cfg.telegram.enabled {
         return;

@@ -13,7 +13,7 @@ const ASSISTANT: &str = "[telegram.assistant]\nenabled = true\nprovider = \"clau
 fn local_mesh() -> Mesh {
     let m = mesh_with(ASSISTANT);
     {
-        let mut cfg = m.hub.config.write().unwrap();
+        let mut cfg = m.hub.config.write();
         cfg.hub.assistant_worker = "local".into();
         cfg.telegram.assistant.enabled = true;
         cfg.telegram.assistant.provider = "claude".into();
@@ -30,22 +30,22 @@ fn on_worker(outs: &[Outgoing]) -> bool {
 fn the_setting_and_its_other_name() {
     let m = local_mesh();
     assert!(crate::hub_chat::assistant::runs_here(&m.hub));
-    m.hub.config.write().unwrap().hub.assistant_worker = " Hub ".into();
+    m.hub.config.write().hub.assistant_worker = " Hub ".into();
     assert!(crate::hub_chat::assistant::runs_here(&m.hub));
     // Not on a worker, and not on the hub without the setting.
     assert!(!crate::hub_chat::assistant::runs_here(&m.worker));
     for other in ["", "m1", "hub-host"] {
-        m.hub.config.write().unwrap().hub.assistant_worker = other.into();
+        m.hub.config.write().hub.assistant_worker = other.into();
         assert!(!crate::hub_chat::assistant::runs_here(&m.hub), "{other:?}");
     }
     // A [[worker]] with that name keeps the older meaning.
-    let mut cfg = m.hub.config.read().unwrap().clone();
+    let mut cfg = m.hub.config.snapshot();
     cfg.hub.assistant_worker = "local".into();
     assert!(crate::hub_chat::assistant::local_mode(&cfg));
     cfg.workers[0].name = "local".into();
     assert!(!crate::hub_chat::assistant::local_mode(&cfg));
     // `/watch` still goes to the workers.
-    m.hub.config.write().unwrap().hub.assistant_worker = "local".into();
+    m.hub.config.write().hub.assistant_worker = "local".into();
     assert!(crate::hub_chat::assistant::answers_here(&m.hub, "hello"));
     assert!(crate::hub_chat::assistant::answers_here(&m.hub, "/new"));
     assert!(!crate::hub_chat::assistant::answers_here(
@@ -70,7 +70,7 @@ fn telegram_chat_runs_on_the_hub_and_never_on_a_worker() {
         .get_task("tg42")
         .unwrap()
         .expect("queued on the hub");
-    let ws = m.hub.config.read().unwrap().worktree_root.join("_src");
+    let ws = m.hub.config.read().worktree_root.join("_src");
     assert!(
         std::path::Path::new(t.repo.as_deref().unwrap_or("")).starts_with(&ws),
         "{:?} not under {}",
@@ -87,7 +87,7 @@ fn telegram_chat_runs_on_the_hub_and_never_on_a_worker() {
 #[test]
 fn slack_chat_runs_on_the_hub_and_never_on_a_worker() {
     let m = local_mesh();
-    m.hub.config.write().unwrap().slack.enabled = true;
+    m.hub.config.write().slack.enabled = true;
     let outs =
         crate::telegram::handle_slack_message(&m.hub, "D123", None, "U1", "hi from slack").unwrap();
     assert!(!outs.is_empty());
@@ -158,8 +158,8 @@ fn a_task_command_the_assistant_proposes_goes_to_the_worker() {
 #[test]
 fn providers_on_a_local_hub_says_the_hubs_own_chat_order() {
     let m = local_mesh();
-    m.hub.config.write().unwrap().telegram.assistant.provider = String::new();
-    m.hub.config.write().unwrap().telegram.assistant.providers = vec!["claude".into()];
+    m.hub.config.write().telegram.assistant.provider = String::new();
+    m.hub.config.write().telegram.assistant.providers = vec!["claude".into()];
     let outs = say(&m.hub, &tg_msg("/providers"));
     assert_eq!(outs[0].text, "Chat (hub service): claude", "{outs:#?}");
     // The hub's own list comes first, then each worker's.
@@ -175,13 +175,13 @@ fn providers_on_a_local_hub_says_the_hubs_own_chat_order() {
         "{outs:#?}"
     );
     // No worker to ask: the hub's own answer, with no "no [[worker]]" line.
-    m.hub.config.write().unwrap().workers[0].enabled = false;
+    m.hub.config.write().workers[0].enabled = false;
     let outs = say(&m.hub, &tg_msg("/providers"));
     assert_eq!(outs[0].text, "Chat (hub service): claude", "{outs:#?}");
     assert!(!texts(&outs).contains("has no [[worker]]"), "{outs:#?}");
-    m.hub.config.write().unwrap().workers[0].enabled = true;
+    m.hub.config.write().workers[0].enabled = true;
     // Forwarded again: the order of the worker that runs it.
-    m.hub.config.write().unwrap().hub.assistant_worker = "m1".into();
+    m.hub.config.write().hub.assistant_worker = "m1".into();
     let outs = say(&m.hub, &tg_msg("/providers"));
     assert!(outs[0].text.starts_with("Chat (worker m1): "), "{outs:#?}");
     assert!(!texts(&outs).contains("hub service</b>"), "{outs:#?}");
@@ -193,7 +193,7 @@ fn the_hub_dispatches_its_assistant_turns_and_nothing_else() {
     // A CLI that is there (the mesh's `/bin/true` is not on every host).
     let cli = m._dirs.0.path().join("claude.sh");
     crate::test_exec::write_exec(&cli, "#!/bin/sh\nexit 0\n");
-    m.hub.config.write().unwrap().providers[0].cli = cli;
+    m.hub.config.write().providers[0].cli = cli;
     say(&m.hub, &tg_msg("hello"));
     m.hub.db.upsert_task("app-1", "/repo", None).unwrap();
     m.hub.db.enqueue_message("app-1", "do it", "test").unwrap();
@@ -205,13 +205,13 @@ fn the_hub_dispatches_its_assistant_turns_and_nothing_else() {
         .build()
         .unwrap();
     // Forwarded mode: the hub service starts nothing.
-    m.hub.config.write().unwrap().hub.assistant_worker = "m1".into();
+    m.hub.config.write().hub.assistant_worker = "m1".into();
     rt.block_on(crate::scheduler::dispatch_available(&m.hub))
         .unwrap();
     assert_eq!(status("tg42"), "queued");
     assert_eq!(status("app-1"), "queued");
     // Local: the assistant's turn starts; the task stays where it is.
-    m.hub.config.write().unwrap().hub.assistant_worker = "local".into();
+    m.hub.config.write().hub.assistant_worker = "local".into();
     rt.block_on(crate::scheduler::dispatch_available(&m.hub))
         .unwrap();
     assert_ne!(status("tg42"), "queued");
@@ -299,7 +299,7 @@ fn dropping_worker(resets: usize, rst: bool) -> (String, Arc<std::sync::atomic::
 fn a_forwarded_request_is_sent_once_more_after_a_connection_reset() {
     let m = mesh();
     let (url, seen) = resetting_worker(1);
-    let mut w = m.hub.config.read().unwrap().workers[0].clone();
+    let mut w = m.hub.config.read().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello");
     let outs = send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
@@ -311,7 +311,7 @@ fn a_forwarded_request_is_sent_once_more_after_a_connection_reset() {
 fn a_connection_closed_without_an_answer_is_tried_once_more() {
     let m = mesh();
     let (url, seen) = dropping_worker(1, false);
-    let mut w = m.hub.config.read().unwrap().workers[0].clone();
+    let mut w = m.hub.config.read().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello");
     let outs = send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));
@@ -323,7 +323,7 @@ fn a_connection_closed_without_an_answer_is_tried_once_more() {
 fn a_reset_on_the_retry_too_is_reported_and_not_tried_a_third_time() {
     let m = mesh();
     let (url, seen) = resetting_worker(usize::MAX);
-    let mut w = m.hub.config.read().unwrap().workers[0].clone();
+    let mut w = m.hub.config.read().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello");
     let why = send(&m.hub, &w, &req).unwrap_err();
@@ -426,7 +426,7 @@ fn applying_then_resetting(worker: Arc<Shared>) -> (String, Arc<Mutex<Vec<String
 fn a_retry_after_the_worker_took_the_turn_queues_nothing_twice() {
     let m = mesh_with(ASSISTANT);
     let (url, ids) = applying_then_resetting(m.worker.clone());
-    let mut w = m.hub.config.read().unwrap().workers[0].clone();
+    let mut w = m.hub.config.read().workers[0].clone();
     w.status_url = format!("{url}/status");
     let req = request(Kind::Chat, 42, "hello once");
     let outs = send(&m.hub, &w, &req).unwrap_or_else(|e| panic!("{e}"));

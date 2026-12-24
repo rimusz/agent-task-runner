@@ -1232,7 +1232,7 @@ async fn open_after_init(path: PathBuf, starting: &str) -> Result<std::sync::Arc
 async fn open_session(path: PathBuf, starting: &str) -> Result<std::sync::Arc<Shared>> {
     let shared = open_after_init(path, starting).await?;
     {
-        let log = atr::util::read_or_recover(&shared.config).log.clone();
+        let log = shared.config.read().log.clone();
         atr::logrotate::init_session_tracing(&log);
     }
     Ok(shared)
@@ -1458,12 +1458,12 @@ async fn run_serve(path: PathBuf, role: app::Role, import_history: bool) -> Resu
     atr::bootlog::trim_at_start();
     let shared = Shared::open(path)?;
     {
-        let log = atr::util::read_or_recover(&shared.config).log.clone();
+        let log = shared.config.read().log.clone();
         atr::logrotate::init_tracing(Some(&log));
     }
     atr::bootlog::spawn_watch();
     if import_history {
-        let cfg = atr::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if cfg.hub.enabled && role != app::Role::Worker {
             let dropped = atr::hub::import_history(&shared.db, &cfg)?;
             tracing::warn!(
@@ -1606,7 +1606,7 @@ async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
         read_body(body, body_file)?
     };
     let shared = open_after_init(path, "atr add").await?;
-    let cfg = atr::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     atr::task::check_prompt_bytes(&text, cfg.max_prompt_bytes)?;
     // Before http_create: any error from it falls back to a local submit.
     cfg.ensure_one_class_label(&labels.join(","))?;
@@ -1891,7 +1891,7 @@ fn add_target_branch(
     let repo_dir = PathBuf::from(repo_path.unwrap_or_default());
     let (target, open) = atr::target_branch::check_for_add(
         cfg,
-        &shared.config_path,
+        &shared.config.path,
         &repo_dir,
         gh_repo,
         b,
@@ -2242,7 +2242,7 @@ async fn run_usage(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
     let shared = Shared::open(path)?;
     usage_json_applies(plan, json)?;
     if plan {
-        let cfg = atr::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let rows = atr::plan_usage::refresh(&cfg.providers, &shared.db).await;
         if json {
             println!(
@@ -2302,7 +2302,7 @@ async fn run_doctor(
     let cfg = load_config(&path)?;
     let mut report = atr::doctor::run_with_probe(&cfg, &path, cache, probe_opts.as_ref()).await;
     if let Ok(shared) = Shared::open(path.clone()) {
-        let cfg = atr::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         atr::selfheal::push_queue_checks(&mut report.checks, &cfg, &shared);
         report.problems = report
             .checks
@@ -2382,7 +2382,7 @@ fn run_gc(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
 /// `atr compare`.
 fn run_compare_cmd(path: PathBuf, cmd: CompareCmd) -> Result<ExitCode> {
     let shared = Shared::open(path.clone())?;
-    let cfg = atr::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     match cmd {
         CompareCmd::Show { key, json } => {
             if json {
@@ -2410,7 +2410,7 @@ fn run_shadow_cmd(path: PathBuf, cmd: ShadowCmd) -> Result<ExitCode> {
                 None => None,
             };
             let as_json = json || output.is_some();
-            let cfg = atr::util::read_or_recover(&shared.config).clone();
+            let cfg = shared.config.snapshot();
             let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
             let tz = &cfg.display_timezone;
             let text = if as_json {
@@ -2438,12 +2438,7 @@ fn run_slots_cmd(path: PathBuf, json: bool, cmd: Option<SlotsCmd>) -> Result<Exi
             if json {
                 println!("{}", atr::poolslots::list_json(&views));
             } else {
-                let tz = shared
-                    .config
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .display_timezone
-                    .clone();
+                let tz = shared.config.read().display_timezone.clone();
                 print!("{}", atr::poolslots::list_text(&views, &tz));
             }
             Ok(ExitCode::SUCCESS)
@@ -2715,7 +2710,7 @@ Examples:
 
 fn run_lessons_cmd(path: PathBuf, cmd: LessonsCmd) -> Result<ExitCode> {
     let shared = Shared::open(path.clone())?;
-    let cfg = atr::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let repo_name = |r: &str| -> String {
         cfg.resolve_repo_filter(r)
             .map(|e| e.name)
@@ -2866,7 +2861,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
             provider,
         } => {
             let shared = open_after_init(path, "atr triage run").await?;
-            let cfg = atr::util::read_or_recover(&shared.config).clone();
+            let cfg = shared.config.snapshot();
             atr::task::validate_overrides(&cfg, provider.as_deref(), None, &[] as &[String])?;
             let entry = cfg
                 .resolve_repo_filter(&repo)

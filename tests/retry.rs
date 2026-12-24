@@ -24,7 +24,7 @@ const PROVIDERS: &[(&str, bool, &str)] = &[
 /// the existing run is far past it.
 fn age_out(h: &Harness) {
     std::thread::sleep(Duration::from_millis(50));
-    h.shared.config.write().unwrap().task_timeout = Duration::from_millis(20);
+    h.shared.config.write().task_timeout = Duration::from_millis(20);
 }
 
 fn outcomes(h: &Harness, key: &str) -> Vec<String> {
@@ -97,7 +97,7 @@ async fn internal_requeue_still_hits_the_wall_clock() {
 async fn retried_assistant_task_follows_the_reloaded_provider() {
     let h = Harness::with_providers(PROVIDERS, "127.0.0.1:0").await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.telegram.enabled = true;
         cfg.telegram.allowed_chat_ids = vec![42];
         cfg.telegram.assistant.enabled = true;
@@ -111,7 +111,7 @@ async fn retried_assistant_task_follows_the_reloaded_provider() {
     assert_eq!(t.provider.as_deref(), Some("claude"));
     // The user switches the assistant to grok (config reload), and the task
     // is retried after failing.
-    h.shared.config.write().unwrap().telegram.assistant.provider = "grok".into();
+    h.shared.config.write().telegram.assistant.provider = "grok".into();
     h.shared.db.set_status("tg42", "failed").unwrap();
     h.shared
         .db

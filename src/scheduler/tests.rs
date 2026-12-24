@@ -1768,9 +1768,7 @@ fn reused_pid_mentioning_claude_is_not_killed_and_task_is_not_wedged() {
     // task in `running` forever.
     let dir = tempfile::tempdir().unwrap();
     let shared = shared_with_cli(dir.path(), "/usr/local/bin/claude");
-    crate::util::write_or_recover(&shared.config)
-        .selfheal
-        .enabled = false;
+    shared.config.write().selfheal.enabled = false;
     let mut unrelated = spawn_unrelated_mentioning_claude();
     shared.db.upsert_task("task-reused", "/etc", None).unwrap();
     shared.db.set_status("task-reused", "running").unwrap();
@@ -1985,11 +1983,7 @@ fn reap_orphans_at_start_spares_live_tui_owner() {
     tui.db.set_run_pid(run, child.id()).unwrap();
     assert!(tui.db.list_runs(Some("cli-default")).unwrap()[0].owner_alive());
 
-    let serve = Shared::from_config(
-        dir.path().join("c.toml"),
-        crate::util::read_or_recover(&tui.config).clone(),
-    )
-    .unwrap();
+    let serve = Shared::from_config(dir.path().join("c.toml"), tui.config.snapshot()).unwrap();
     assert!(
         crate::util::lock_or_recover(&serve.run.inflight).is_empty(),
         "new serve process has empty inflight"
@@ -2055,11 +2049,7 @@ fn reconcile_spares_live_tui_run_without_cli_pid() {
         .unwrap();
     assert!(tui.db.list_runs(Some("cli-default")).unwrap()[0].owner_alive());
 
-    let serve = Shared::from_config(
-        dir.path().join("c.toml"),
-        crate::util::read_or_recover(&tui.config).clone(),
-    )
-    .unwrap();
+    let serve = Shared::from_config(dir.path().join("c.toml"), tui.config.snapshot()).unwrap();
     assert!(!reclaim_dead_open_run(&serve, "cli-default").unwrap());
     assert_eq!(reconcile(&serve).unwrap(), 0);
     assert_eq!(
@@ -2085,11 +2075,7 @@ fn reconcile_spares_running_tui_task_with_live_owner_no_run() {
     assert!(tui.db.task_owner_alive("cli-work").unwrap());
     assert!(tui.db.open_run_for_task("cli-work").unwrap().is_none());
 
-    let serve = Shared::from_config(
-        dir.path().join("c.toml"),
-        crate::util::read_or_recover(&tui.config).clone(),
-    )
-    .unwrap();
+    let serve = Shared::from_config(dir.path().join("c.toml"), tui.config.snapshot()).unwrap();
     assert_eq!(reconcile(&serve).unwrap(), 0);
     assert_eq!(
         serve.db.get_task("cli-work").unwrap().unwrap().status,
@@ -2121,11 +2107,7 @@ fn reconcile_leaves_held_and_retry_for_live_owner() {
     tui.db.enqueue_message("retry-1", "go", "cli").unwrap();
     tui.db.set_task_owner("retry-1", Some(&tui_owner)).unwrap();
 
-    let serve = Shared::from_config(
-        dir.path().join("c.toml"),
-        crate::util::read_or_recover(&tui.config).clone(),
-    )
-    .unwrap();
+    let serve = Shared::from_config(dir.path().join("c.toml"), tui.config.snapshot()).unwrap();
     assert_eq!(reap_orphans_at_start(&serve).unwrap(), 0);
     assert_eq!(reconcile(&serve).unwrap(), 0);
     let held = serve.db.get_task("held-1").unwrap().unwrap();
@@ -2185,12 +2167,8 @@ fn unavailable_counts_live_foreign_owner_runs() {
     let tui = shared_with_cli(dir.path(), existing_true_cli());
     tui.db.upsert_task("cli-default", "/etc", None).unwrap();
     tui.db.start_run("cli-default", "claude", "").unwrap();
-    let serve = Shared::from_config(
-        dir.path().join("c.toml"),
-        crate::util::read_or_recover(&tui.config).clone(),
-    )
-    .unwrap();
-    let cfg = crate::util::read_or_recover(&serve.config).clone();
+    let serve = Shared::from_config(dir.path().join("c.toml"), tui.config.snapshot()).unwrap();
+    let cfg = serve.config.snapshot();
     let p = cfg.provider("claude").unwrap();
     let clock = crate::clock::Clock::system();
     let inflight = HashMap::new();
@@ -2220,7 +2198,7 @@ fn chat_runs_never_take_a_provider_slot_from_real_work() {
         .find(|p| p["name"] == "claude")
         .unwrap();
     assert_eq!(claude["inflight"], 0, "{claude}");
-    let cfg = crate::util::read_or_recover(&serve.config).clone();
+    let cfg = serve.config.snapshot();
     let p = cfg.provider("claude").unwrap();
     let clock = crate::clock::Clock::system();
     let mut inflight = HashMap::new();
@@ -2608,7 +2586,7 @@ fn recover_restart_orphans_second_restart_or_missing_worktree_or_prepare_fails()
 fn recover_restart_orphans_respects_config_off_and_held() {
     let dir = tempfile::tempdir().unwrap();
     let shared = shared_for_reconcile(dir.path());
-    crate::util::write_or_recover(&shared.config).restart.resume = false;
+    shared.config.write().restart.resume = false;
     let wt = dir.path().join("wt");
     orphaned_running_with_worktree(&shared, "task-off", &wt);
     assert_eq!(recover_restart_orphans(&shared).unwrap(), 0);
@@ -2638,7 +2616,7 @@ fn recover_restart_orphans_respects_config_off_and_held() {
 fn selfheal_reap_off_still_fails_dead_open_run() {
     let dir = tempfile::tempdir().unwrap();
     let shared = shared_for_reconcile(dir.path());
-    crate::util::write_or_recover(&shared.config).selfheal.reap = false;
+    shared.config.write().selfheal.reap = false;
     let wt = dir.path().join("wt");
     orphaned_running_with_worktree(&shared, "task-off-heal", &wt);
     assert!(reconcile(&shared).unwrap() >= 1);
@@ -3946,7 +3924,7 @@ fn held_slot_fixture(
 }
 
 fn slot_pick(shared: &Shared, key: &str) -> pick::SlotPick {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let task = shared.db.get_task(key).unwrap().unwrap();
     pick_with_slots(
         &cfg,
@@ -4020,7 +3998,7 @@ async fn held_slot_wait_is_visible_and_the_task_is_not_claimed() {
         .unwrap();
     assert_eq!(row["reason"], HELD_BY_GH1);
 
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let mut checks = Vec::new();
     crate::doctor::held_slots_check_with_db(&mut checks, &cfg, &shared.db);
     assert_eq!(checks.len(), 1);
@@ -4042,7 +4020,7 @@ fn held_slots_fall_back_to_the_next_provider() {
     assert_eq!(sp.pick.provider.map(|p| p.name).as_deref(), Some("grok"));
     assert_eq!(sp.passed, vec!["claude".to_string()]);
     assert!(sp.blocked.is_none());
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let task = shared.db.get_task("gh-2").unwrap().unwrap();
     assert_eq!(
         slot_wait_reason(
@@ -4129,7 +4107,7 @@ fn slots_release_saves_the_work_and_frees_the_slot() {
     assert_eq!(views[0].holder.task, "gh-1");
     assert!(views[0].holder.parked);
     assert_eq!(views[0].why, "needs_attention, 1 uncommitted file");
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let text = crate::poolslots::list_text(&views, &cfg.display_timezone);
     assert!(
         text.contains("claude-0\tapp\theld by gh-1 (needs_attention, 1 uncommitted file) since "),
@@ -4267,7 +4245,7 @@ fn held_slot_past_the_threshold_is_released_with_its_work_saved() {
     let dir = tempfile::tempdir().unwrap();
     let extra = "[worktree]\nheld_slot_release_after = \"24h\"\n";
     let (shared, repo, wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     assert_eq!(
         cfg.worktree.held_slot_release_after,
         Some(std::time::Duration::from_secs(24 * 3600))
@@ -4464,7 +4442,7 @@ fn auto_release_never_touches_a_live_holder_or_runs_when_off() {
     let dir = tempfile::tempdir().unwrap();
     let extra = "[worktree]\nheld_slot_release_after = \"off\"\n";
     let (shared, _repo, _wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     assert_eq!(cfg.worktree.held_slot_release_after, None);
     assert!(crate::poolslots::auto_release(&shared, hours_from_now(1000)).is_empty());
     let mut checks = Vec::new();
@@ -4810,7 +4788,7 @@ fn finish_waiting_stores_the_final_message_before_the_task_shows_waiting() {
         )
         .unwrap();
     shared.db.finish_run(run, "success", Some(0)).unwrap();
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     finish_waiting(&shared, &cfg, key, "claude", false).unwrap();
 
     let conn = rusqlite::Connection::open(dir.path().join("s.db")).unwrap();
@@ -5059,7 +5037,7 @@ fn assistant_keys_and_the_doctor_grace_for_a_due_slot() {
     let dir = tempfile::tempdir().unwrap();
     let extra = "[worktree]\nheld_slot_release_after = \"24h\"\n";
     let (shared, _repo, _wt) = held_slot_fixture(dir.path(), extra, "needs_attention");
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let mut checks = Vec::new();
     // Due for 5 minutes: serve releases it within a minute; no warning yet.
     let just_due = jiff::Timestamp::now() + SignedDuration::from_mins(24 * 60 + 5);
@@ -5133,7 +5111,7 @@ fn idle_session_past_the_window_is_released_and_an_active_one_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let extra = "[worktree]\nheld_slot_idle_release = \"24h\"\n";
     let (shared, repo) = idle_session_fixture(dir.path(), extra);
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     assert_eq!(
         cfg.worktree.held_slot_idle_release,
         Some(std::time::Duration::from_secs(24 * 3600))
@@ -5194,7 +5172,7 @@ fn idle_session_release_is_off_by_default() {
     );
     let dir = tempfile::tempdir().unwrap();
     let (shared, _repo) = idle_session_fixture(dir.path(), "");
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     assert_eq!(cfg.worktree.held_slot_idle_release, None);
     let held = crate::poolslots::held(&cfg, &shared.db, jiff::Timestamp::now()).unwrap();
     assert_eq!(held[0].release, crate::poolslots::AutoRelease::Never);
@@ -5325,7 +5303,7 @@ fn doctor_held_slot_age_follows_the_session_key_and_the_warned_rows() {
     let dir = tempfile::tempdir().unwrap();
     let extra = "[worktree]\nheld_slot_release_after = \"off\"\nheld_slot_idle_release = \"6h\"\n";
     let (shared, _repo) = idle_session_fixture(dir.path(), extra);
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let mut checks = Vec::new();
     // Due for 5 minutes: inside the grace, no warning.
     let inside = jiff::Timestamp::now() + SignedDuration::from_mins(6 * 60 + 5);
@@ -5342,7 +5320,7 @@ fn doctor_held_slot_age_follows_the_session_key_and_the_warned_rows() {
     let off = "[worktree]\nheld_slot_release_after = \"off\"\n";
     let dir2 = tempfile::tempdir().unwrap();
     let (shared2, _r) = idle_session_fixture(dir2.path(), off);
-    let cfg2 = crate::util::read_or_recover(&shared2.config).clone();
+    let cfg2 = shared2.config.snapshot();
     let mut none = Vec::new();
     crate::doctor::held_slot_age_check_with_db(&mut none, &cfg2, &shared2.db, hours_from_now(99));
     assert!(none.is_empty());
@@ -5387,7 +5365,7 @@ fn doctor_hint_for_a_task_is_not_replaced_by_a_session_inside_the_grace() {
         std::fs::write(wt.join("README.md"), "undelivered edit\n").unwrap();
         shared.db.set_status(key, "waiting").unwrap();
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let mut checks = Vec::new();
     // The session is 5 minutes past its 24h (inside the grace); the task
     // (release off) is older than 24h and warned.

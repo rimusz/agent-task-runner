@@ -8,7 +8,7 @@ fn say(shared: &Shared, text: &str) -> Outgoing {
 }
 
 fn table_exists(shared: &Shared) -> bool {
-    let path = shared.config.read().unwrap().state_db.clone();
+    let path = shared.config.read().state_db.clone();
     let conn =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
@@ -150,7 +150,7 @@ fn the_tick_sends_a_due_reminder_once_to_the_chat_that_asked() {
 fn a_broken_store_never_stops_the_tick() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ON);
-    let path = shared.config.read().unwrap().state_db.clone();
+    let path = shared.config.read().state_db.clone();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch("CREATE TABLE automations (x TEXT)")
@@ -266,7 +266,7 @@ fn slack_reminder_words_need_automations_on_and_a_time() {
 #[test]
 fn the_prompt_prefix_says_how_to_remind_only_while_on() {
     let shared = harness_shared();
-    let off_cfg = shared.config.read().unwrap().clone();
+    let off_cfg = shared.config.snapshot();
     let mut off = String::new();
     extend_assistant_prefix(&off_cfg, &mut off);
     assert!(!off.contains("## Reminders"));
@@ -301,7 +301,7 @@ fn a_task_wait_tells_the_chat_once_when_the_task_ends() {
     assert!(say(&shared, "/automations")
         .text
         .contains("#1 🔔 when task wait-k1 ends · waiting · then open the PR"));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let mut task = shared.db.get_task("wait-k1").unwrap().unwrap();
     // A start does not end it.
     crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Start, "start", &task);
@@ -335,7 +335,7 @@ fn a_pull_request_wait_checks_until_green_and_then_tells_once() {
     crate::test_exec::write_exec(&gh, format!("#!/bin/sh\ncat '{}'\n", answer.display()));
     let shared = harness_shared_with(ON);
     {
-        let mut cfg = shared.config.write().unwrap();
+        let mut cfg = shared.config.write();
         cfg.github.cli = gh.display().to_string();
         cfg.github.repo = "example/app-repo".into();
     }

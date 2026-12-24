@@ -87,7 +87,9 @@ pub fn session_provider_now(shared: &Shared, key: &str) -> Option<String> {
             return Some(p);
         }
     }
-    crate::util::read_or_recover(&shared.config)
+    shared
+        .config
+        .read()
         .providers
         .iter()
         .find(|p| p.enabled)
@@ -116,10 +118,7 @@ pub fn tui_provider_now(shared: &Shared, key: &str) -> Option<String> {
             return Some(pin.to_string());
         }
     }
-    let names = crate::util::read_or_recover(&shared.config)
-        .tui
-        .providers
-        .clone();
+    let names = shared.config.read().tui.providers.clone();
     if names.is_empty() {
         return None;
     }
@@ -159,7 +158,6 @@ pub(crate) fn last_run_model_for(shared: &Shared, key: &str, provider: &str) -> 
     let kind = shared
         .config
         .read()
-        .ok()?
         .provider(provider)
         .map(|p| p.kind.clone())
         .unwrap_or_default();
@@ -245,7 +243,9 @@ pub(super) fn store_session_model(shared: &Shared, key: &str, model: &str) -> Re
         bail!("no provider for session {key}");
     };
     let model = model.trim();
-    let kind = crate::util::read_or_recover(&shared.config)
+    let kind = shared
+        .config
+        .read()
         .provider(&provider)
         .map(|p| p.kind.clone());
     if let Some(kind) = kind {
@@ -309,7 +309,7 @@ pub(super) fn resolve_repo_spec(shared: &Shared, spec: &str) -> Result<Workspace
             repo: Some(root.display().to_string()),
         });
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if let Some(entry) = cfg.resolve_repo_filter(spec) {
         if crate::worktree::is_git_repo(&entry.path) {
             return Ok(Workspace {
@@ -411,7 +411,7 @@ pub(super) fn workspace_matches_task(t: &crate::db::Task, ws: &Workspace) -> boo
 }
 
 pub(super) fn forget_task_sessions(shared: &Shared, key: &str) -> Result<()> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     for p in &cfg.providers {
         shared
             .db
@@ -515,7 +515,7 @@ pub fn provider_at_limit(shared: &Shared, key: &str) -> bool {
 }
 
 pub(super) fn provider_block_reason(shared: &Shared, key: &str) -> Option<&'static str> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     shared.db.get_task(key).ok().flatten()?;
     let name = session_provider_now(shared, key)?;
@@ -554,7 +554,7 @@ pub(super) fn reset_session(shared: &Shared, key: &str) -> Result<()> {
         .db
         .meta_set(&model_meta_legacy_key(key), "")
         .or_log("db.meta_set");
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     for p in &cfg.providers {
         shared
             .db
@@ -578,7 +578,7 @@ pub(super) fn pin_session_provider(shared: &Shared, key: &str, name: &str) -> Re
 }
 
 pub(super) fn set_session_provider(shared: &Shared, key: &str, name: &str) -> Result<()> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if cfg.provider(name).is_none() {
         bail!("provider {name:?} is not in config");
     }
@@ -608,7 +608,7 @@ pub(crate) fn enqueue_turn(
     text: &str,
     launch_pin: Option<&str>,
 ) -> Result<()> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     task::check_prompt_bytes(text, cfg.max_prompt_bytes)?;
     let none = ws.kind == WorkspaceKind::None;
     reconcile_task_workspace(shared, key, ws)?;
@@ -695,7 +695,7 @@ pub fn check_provider_available(shared: &Shared, key: &str) -> Result<()> {
     if inflight || status != "queued" {
         return Ok(());
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let empty = std::collections::HashMap::new();
     if let Some(t) = &task {
         if scheduler::pick_provider(&cfg, &shared.db, &empty, t, &crate::clock::Clock::system())?

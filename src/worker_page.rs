@@ -527,9 +527,9 @@ fn hostname() -> &'static str {
 
 /// The page for this process, as HTML.
 pub fn html(shared: &Shared, full_page: bool) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     // The same blanking `/status` gets, before anything is laid out.
-    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
     let raw = crate::dashboard::redact_secret_values(&shared.status_json().to_string(), &secrets);
     let status: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let link = crate::hub_report::delivery(&cfg, &shared.db);

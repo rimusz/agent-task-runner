@@ -292,9 +292,7 @@ fn release_holder(shared: &Shared, holder: &SlotHolder, name: &str) -> Result<Re
     let path = Path::new(&holder.path);
     // Not at the same time as the scheduler preparing a pool tree (git in
     // the same tree).
-    let state_db = crate::util::read_or_recover(&shared.config)
-        .state_db
-        .clone();
+    let state_db = shared.config.read().state_db.clone();
     let _gate = crate::worktree::tree_gate_exclusive(&state_db);
     // Save a copy of the work, then give up the slot in the state db. The
     // tree itself is never touched here (#364): a follow-up that claims the
@@ -563,9 +561,7 @@ impl HeldCache {
 /// most one read runs at a time; nothing without the worktree pool.
 pub fn refresh_held_in_background(shared: std::sync::Arc<Shared>) {
     use std::sync::atomic::Ordering;
-    let pool = crate::util::read_or_recover(&shared.config)
-        .cache
-        .worktree_pool;
+    let pool = shared.config.read().cache.worktree_pool;
     if !pool || shared.caches.held_slots.is_fresh(HELD_FRESH) {
         return;
     }
@@ -662,7 +658,7 @@ pub struct AutoReleased {
 /// status). Nothing when the setting is off. A slot whose release fails
 /// stays held and is tried again on the next tick.
 pub fn auto_release(shared: &Shared, now: Timestamp) -> Vec<AutoReleased> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if cfg.worktree.held_slot_release_after.is_none()
         && cfg.worktree.held_slot_idle_release.is_none()
     {

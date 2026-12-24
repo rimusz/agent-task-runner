@@ -1,12 +1,77 @@
-//! The parts [`Shared`](super::Shared) is made of (#557). `Shared` keeps the
-//! config and the state db; the in-process state lives in these groups, so a
+//! The parts [`Shared`](super::Shared) is made of (#557). The config, the
+//! state db and the in-process state each live in their own group, so a
 //! function that needs one of them can take it alone.
 
-use super::{InFlight, SlotWait};
+use super::{InFlight, Role, SlotWait};
+use crate::config::{load_config, Config};
+use anyhow::Result;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::Notify;
+
+/// The config this process runs with, and the file it was loaded from.
+///
+/// The lock is private: [`ConfigHandle::read`] and [`ConfigHandle::write`]
+/// recover a poisoned lock the same way `util::read_or_recover` does, so no
+/// caller unwraps it.
+pub struct ConfigHandle {
+    /// The `config.toml` this config was loaded from; [`ConfigHandle::load`]
+    /// reads it again.
+    pub path: PathBuf,
+    current: RwLock<Config>,
+}
+
+impl ConfigHandle {
+    pub fn new(path: PathBuf, config: Config) -> Self {
+        Self {
+            path,
+            current: RwLock::new(config),
+        }
+    }
+
+    /// The live config. Hold the guard briefly: a reload waits for it.
+    pub fn read(&self) -> RwLockReadGuard<'_, Config> {
+        crate::util::read_or_recover(&self.current)
+    }
+
+    /// The live config, to change in place (tests, `atr config set` paths).
+    pub fn write(&self) -> RwLockWriteGuard<'_, Config> {
+        crate::util::write_or_recover(&self.current)
+    }
+
+    /// A copy of the live config, for work that outlives a guard.
+    pub fn snapshot(&self) -> Config {
+        self.read().clone()
+    }
+
+    /// Read [`ConfigHandle::path`] again and make it the live config.
+    /// Returns the new config; on an error the old one stays.
+    pub fn load(&self) -> Result<Config> {
+        let cfg = load_config(&self.path)?;
+        crate::worktree::set_slot_ignore_untracked(&cfg.cache.slot_ignore_untracked);
+        *self.write() = cfg.clone();
+        Ok(cfg)
+    }
+}
+
+/// What `atr serve` sets about this process once it starts.
+#[derive(Default)]
+pub struct ServeState {
+    /// Set after this process binds `cfg.listen` (`serve` / `serve_background`).
+    pub http_bound: AtomicBool,
+    /// `atr serve --role`, set once by [`super::serve`]. Unset (tests, CLI,
+    /// TUI) reads as `Both`.
+    pub role: OnceLock<Role>,
+}
+
+impl ServeState {
+    /// The role this process serves with (`Both` outside `atr serve`).
+    pub fn role(&self) -> Role {
+        self.role.get().copied().unwrap_or_default()
+    }
+}
 
 /// What the dispatcher and self-heal keep about the runs of this process.
 #[derive(Default)]

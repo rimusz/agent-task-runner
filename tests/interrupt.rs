@@ -164,7 +164,7 @@ async fn interrupt_without_message_leaves_task_waiting() {
 async fn interrupt_refuses_provider_that_cannot_resume() {
     let h = live_harness("hold_session").await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         let p = cfg
             .providers
             .iter_mut()

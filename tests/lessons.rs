@@ -26,7 +26,7 @@ fn requeue_internal(h: &Harness, key: &str) {
 }
 
 fn add_lesson(h: &Harness, text: &str) -> i64 {
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     atr::lessons::add(
         &h.shared.db,
         &cfg,
@@ -53,7 +53,7 @@ fn prompt_of(h: &Harness, key: &str) -> (String, String) {
 #[tokio::test]
 async fn lessons_go_in_the_variable_tail_and_keep_the_prefix_hash() {
     let h = Harness::with_providers(CLAUDE_ONLY, "127.0.0.1:0").await;
-    h.shared.config.write().unwrap().lessons.enabled = true;
+    h.shared.config.write().lessons.enabled = true;
     let first = add_lesson(
         &h,
         "Run npm ci before npm test; a fresh checkout has no node_modules.",
@@ -124,7 +124,7 @@ async fn lessons_off_by_default_and_per_repo_opt_in() {
 
     // The per-repo switch wins over the global default.
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         let mut repo = cfg.shorthand_repo();
         repo.lessons = Some(true);
         repo.shorthand = false;
@@ -144,7 +144,7 @@ async fn wall_clock_hit_records_task_timeout_run_and_event() {
     let h = Harness::with_providers(CLAUDE_ONLY, "127.0.0.1:0").await;
     h.submit("demo-321", "long task");
     h.wait_status("demo-321", &["waiting"], 10000).await;
-    h.shared.config.write().unwrap().task_timeout = std::time::Duration::from_millis(1);
+    h.shared.config.write().task_timeout = std::time::Duration::from_millis(1);
     // An internal requeue (here: a verify follow-up) within the same
     // attempt; a new user turn or retry would restart the clock.
     requeue_internal(&h, "demo-321");
@@ -164,7 +164,7 @@ async fn wall_clock_hit_records_task_timeout_run_and_event() {
 }
 
 fn failing_verify(h: &Harness) {
-    let mut cfg = h.shared.config.write().unwrap();
+    let mut cfg = h.shared.config.write();
     cfg.lessons.enabled = true;
     cfg.verify.enabled = true;
     cfg.verify.max_retries = 0;
@@ -279,12 +279,12 @@ async fn clean_success_and_lessons_off_do_not_reflect() {
         &h,
         r#"{"lessons":[{"text":"should never be stored","why":"x"}]}"#,
     );
-    h.shared.config.write().unwrap().lessons.enabled = true;
+    h.shared.config.write().lessons.enabled = true;
     h.submit("demo-411", "clean task");
     h.wait_status("demo-411", &["waiting"], 10000).await;
     // lessons off: a failure does not reflect either
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.lessons.enabled = false;
         cfg.verify.enabled = true;
         cfg.verify.max_retries = 0;
@@ -302,7 +302,7 @@ async fn unavailable_or_over_quota_reflect_provider_is_skipped() {
     let h = Harness::with_providers(CLAUDE_ONLY, "127.0.0.1:0").await;
     failing_verify(&h);
     reflect_reply(&h, r#"{"lessons":[{"text":"never stored","why":"x"}]}"#);
-    h.shared.config.write().unwrap().lessons.provider = "grok".into(); // disabled
+    h.shared.config.write().lessons.provider = "grok".into(); // disabled
     h.submit("demo-421", "fails verify");
     h.wait_status("demo-421", &["needs_attention"], 10000).await;
     let r = atr::lessons::reflect(&h.shared, "demo-421", "verify_failed", None)
@@ -312,7 +312,7 @@ async fn unavailable_or_over_quota_reflect_provider_is_skipped() {
 
     // Over quota on the driver: skipped, nothing stored, task untouched.
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.lessons.provider = String::new();
         let claude = cfg
             .providers
@@ -341,14 +341,14 @@ async fn unavailable_or_over_quota_reflect_provider_is_skipped() {
 #[tokio::test]
 async fn wall_clock_hit_queues_a_task_timeout_reflection() {
     let h = Harness::with_providers(CLAUDE_ONLY, "127.0.0.1:0").await;
-    h.shared.config.write().unwrap().lessons.enabled = true;
+    h.shared.config.write().lessons.enabled = true;
     reflect_reply(
         &h,
         r#"{"lessons":[{"text":"Simulator matrix checks need the hub host's iOS simulators; report BLOCKED early.","why":"4h wall clock"}]}"#,
     );
     h.submit("demo-431", "long task");
     h.wait_status("demo-431", &["waiting"], 10000).await;
-    h.shared.config.write().unwrap().task_timeout = std::time::Duration::from_millis(1);
+    h.shared.config.write().task_timeout = std::time::Duration::from_millis(1);
     // An internal requeue (here: a verify follow-up) within the same
     // attempt; a new user turn or retry would restart the clock.
     requeue_internal(&h, "demo-431");

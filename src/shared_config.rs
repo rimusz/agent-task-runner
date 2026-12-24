@@ -1341,14 +1341,11 @@ pub fn ensure_editable(path: &Path) -> Result<()> {
 pub async fn pull_loop(shared: Arc<crate::app::Shared>) {
     loop {
         // Cheap idle check, so turning `hub_url` on with a SIGHUP is picked up soon.
-        if !crate::util::read_or_recover(&shared.config)
-            .shared_config
-            .follows()
-        {
+        if !shared.config.read().shared_config.follows() {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let wait = cfg.shared_config.poll_interval;
         let result = tokio::task::spawn_blocking(move || pull(&cfg))
             .await

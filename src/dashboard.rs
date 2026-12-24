@@ -155,7 +155,7 @@ fn machine_page() -> Response {
 }
 
 fn surface_of(shared: &Shared) -> Surface {
-    surface(&crate::util::read_or_recover(&shared.config), shared.role())
+    surface(&shared.config.read(), shared.role())
 }
 
 const OFF: &str = "dashboard disabled";
@@ -202,7 +202,7 @@ pub async fn json(shared: std::sync::Arc<Shared>, query: Option<&str>, local: bo
     if !allowed {
         return (StatusCode::NOT_FOUND, Json(json!({"ok": false}))).into_response();
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let _ = crate::plan_usage::refresh(&cfg.providers, &shared.db).await;
     let period = crate::usage::period_from_query(query);
     let repo = crate::usage::repo_from_query(query);
@@ -230,12 +230,12 @@ pub fn snapshot_period(
     period: &crate::usage::Period,
     repo: Option<&str>,
 ) -> Value {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = &cfg.display_timezone;
     let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     let tasks = shared.db.list_tasks().unwrap_or_default();
     let runs = shared.db.list_runs(None).unwrap_or_default();
-    let secrets = collect_secrets_with_path(&cfg, Some(&shared.config_path));
+    let secrets = collect_secrets_with_path(&cfg, Some(&shared.config.path));
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let now = crate::clock::Clock::system().now();
     let host_tripped = *crate::util::lock_or_recover(&shared.run.host_gate_tripped_at);
@@ -467,7 +467,7 @@ pub fn snapshot_period(
                 "usage_segments": [],
                 "plan_line": "",
                 "model": crate::model_fallback::active_label(&shared.db, p),
-                "version": crate::providers::recorded_version(&shared.config_path, &p.name).map(|(v, _)| v),
+                "version": crate::providers::recorded_version(&shared.config.path, &p.name).map(|(v, _)| v),
                 "last_success": last_ok.get(&p.name).map(|e| tz.format_str(e)),
                 "runs_5h": stat(&stats_5h, &p.name).runs,
                 "tokens_5h": stat(&stats_5h, &p.name).tokens,
@@ -562,7 +562,7 @@ pub fn snapshot_period(
     let savings = crate::usage::report_filtered(shared, period, repo)
         .map(|r| r.to_json())
         .unwrap_or_else(|_| json!({"period": period.label(), "by_provider": [], "by_day": []}));
-    let repos = repo_rows(&cfg, &shared.config_path);
+    let repos = repo_rows(&cfg, &shared.config.path);
     let mut v = json!({
         "ok": true,
         "version": crate::VERSION,
@@ -579,11 +579,11 @@ pub fn snapshot_period(
         "driver": cfg.driver_name(),
         "class_lists": cfg.class_lists_value(),
         "stats_today": stats_today,
-        "health": health(&cfg, &shared.config_path, now),
+        "health": health(&cfg, &shared.config.path, now),
         "selfheal": crate::selfheal::status_json(shared),
-        "github_auth": crate::gh_token::status_json(&cfg, &shared.config_path, Timestamp::now()),
-        "telegram_health": crate::telegram_health::status_json(&cfg, &shared.config_path, Timestamp::now()),
-        "slack_health": crate::slack::health_status_json(&cfg, &shared.config_path, Timestamp::now()),
+        "github_auth": crate::gh_token::status_json(&cfg, &shared.config.path, Timestamp::now()),
+        "telegram_health": crate::telegram_health::status_json(&cfg, &shared.config.path, Timestamp::now()),
+        "slack_health": crate::slack::health_status_json(&cfg, &shared.config.path, Timestamp::now()),
         "repos": repos,
         "telegram_assistant": telegram_assistant_from(&cfg, &tasks, &runs),
         "running": running,
@@ -595,7 +595,7 @@ pub fn snapshot_period(
             &cfg,
             &shared.db,
             &shared.fleet.shared_cfg,
-            shared.http_bound.load(std::sync::atomic::Ordering::Relaxed),
+            shared.serve.http_bound.load(std::sync::atomic::Ordering::Relaxed),
         ),
         "finished": finished,
         "providers": providers,
@@ -1290,7 +1290,7 @@ cli = "/bin/true"
         shared.db.item_create("Ship it", "", "tg:1").unwrap();
         let snap = snapshot(&shared);
         assert!(snap.get("items").is_none(), "items off: no key");
-        shared.config.write().unwrap().telegram.items.enabled = true;
+        shared.config.write().telegram.items.enabled = true;
         let snap = snapshot(&shared);
         assert_eq!(snap["items"]["open"], 1, "{}", snap["items"]);
         assert_eq!(snap["items"]["rows"][0]["title"], "Ship it");
@@ -1431,7 +1431,7 @@ kind = "claude"
             PAGE.contains(r#"d.github_intake.state === "off") ? " · GitHub intake off""#),
             "the header line of the page names GitHub intake that is off"
         );
-        shared.config.write().unwrap().github.enabled = true;
+        shared.config.write().github.enabled = true;
         assert_eq!(snapshot(&shared)["github_intake"]["state"], "on");
         shared.set_intake_paused(true);
         assert_eq!(snapshot(&shared)["github_intake"]["state"], "paused");
@@ -1440,7 +1440,7 @@ kind = "claude"
     #[test]
     fn snapshot_github_fail_when_configured() {
         let (shared, dir) = harness();
-        shared.config.write().unwrap().github.enabled = true;
+        shared.config.write().github.enabled = true;
         std::fs::write(
             dir.path().join("github-auth.json"),
             r#"{"state":"failing","failing_since":"x","last_error":"401"}"#,
@@ -1462,7 +1462,7 @@ kind = "claude"
     #[test]
     fn snapshot_github_unknown_when_configured_but_not_connected() {
         let (shared, _dir) = harness();
-        shared.config.write().unwrap().github.enabled = true;
+        shared.config.write().github.enabled = true;
         let snap = snapshot(&shared);
         assert_eq!(snap["github_auth"]["level"], "unknown");
         assert_eq!(snap["github_auth"]["configured"], true);
@@ -1965,9 +1965,9 @@ setTimeout(async () => {
         // In every role, the worker's own small page included.
         for role in [None, Some(crate::app::Role::Worker)] {
             let (shared, _dir) = harness();
-            shared.config.write().unwrap().dashboard.enabled = false;
+            shared.config.write().dashboard.enabled = false;
             if let Some(role) = role {
-                shared.role.set(role).unwrap();
+                shared.serve.role.set(role).unwrap();
             }
             let resp = page(shared.clone(), true).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{role:?}");
@@ -1984,7 +1984,7 @@ setTimeout(async () => {
     fn surface_follows_role_hub_and_config() {
         use crate::app::Role;
         let (shared, _dir) = harness();
-        let mut cfg = shared.config.read().unwrap().clone();
+        let mut cfg = shared.config.snapshot();
         assert!(!cfg.hub.enabled && !cfg.dashboard.worker_page);
         // Plain atr: unchanged.
         assert_eq!(surface(&cfg, Role::Both), Surface::Machine);
@@ -2243,7 +2243,7 @@ setTimeout(async () => {
     #[test]
     fn telegram_assistant_block_and_line() {
         let (shared, _dir) = harness();
-        let mut cfg = shared.config.read().unwrap().clone();
+        let mut cfg = shared.config.snapshot();
         assert!(telegram_assistant(&cfg, &shared.db).is_null());
         assert_eq!(telegram_assistant_line(&Value::Null), None);
         cfg.telegram.enabled = true;
@@ -2305,7 +2305,7 @@ setTimeout(async () => {
         content.push_str(&"recent-line\n".repeat(LOG_LINES));
         content.push_str("secret-token=tok123\n");
         std::fs::write(&log_path, &content).unwrap();
-        let mut cfg = shared.config.read().unwrap().clone();
+        let mut cfg = shared.config.snapshot();
         cfg.log.path = log_path;
         let lines = tail_logs(&cfg, &["tok123".into()]);
         assert!(lines.len() <= LOG_LINES);

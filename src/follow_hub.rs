@@ -557,7 +557,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
         return Step::Wait("the state db could not be read".into());
     };
     if let Step::Go(version) = &step {
-        if let Err(e) = spawn_upgrade(&shared.config_path, cfg, version) {
+        if let Err(e) = spawn_upgrade(&shared.config.path, cfg, version) {
             tracing::warn!("follow hub: could not start the upgrade: {e:#}");
             record(
                 &shared.db,
@@ -576,7 +576,7 @@ pub fn tick(shared: &Shared, cfg: &Config, now: Timestamp) -> Step {
 /// `[upgrade] follow_hub` off (and leaves no state behind).
 pub async fn follow_loop(shared: Arc<Shared>) {
     loop {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let off_and_clean =
             !cfg.upgrade.follow_hub && shared.db.meta_get(META).ok().flatten().is_none();
         if !off_and_clean {

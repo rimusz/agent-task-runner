@@ -855,7 +855,7 @@ fn daily_run_is_on_by_default_and_logs_a_line_when_nothing_is_removed() {
 fn daily_defaults_to_three_and_an_empty_value_turns_it_off() {
     let parse = |gc: &str| {
         let r = rig(gc, true);
-        let cfg = r.shared.config.read().unwrap().clone();
+        let cfg = r.shared.config.snapshot();
         cfg.gc
     };
     let default = parse("");
@@ -911,7 +911,7 @@ cli = "/bin/true"
         "pool_clean = [\"target/\", \"../up\", \"/abs\", \"build/out\"]",
         true,
     );
-    let cfg = r.shared.config.read().unwrap().clone();
+    let cfg = r.shared.config.snapshot();
     assert_eq!(cfg.gc.pool_clean, vec!["target", "build/out"]);
 }
 
@@ -920,7 +920,7 @@ cli = "/bin/true"
 fn hub_only_process_leaves_worktrees_alone() {
     let r = rig("", false);
     let wt = r.task_tree("demo-1", "waiting");
-    r.shared.role.set(crate::app::Role::Hub).unwrap();
+    r.shared.serve.role.set(crate::app::Role::Hub).unwrap();
     assert_eq!(on_task_end(&r.shared, "demo-1"), Outcome::Nothing);
     let report = r.gc(false);
     assert!(report.ended_how.is_empty() && report.pool_how.is_empty());
@@ -946,7 +946,7 @@ fn usage_counts_slots_task_trees_and_leftovers() {
         Outcome::Saved { .. }
     ));
 
-    let cfg = r.shared.config.read().unwrap().clone();
+    let cfg = r.shared.config.snapshot();
     let u = disk::measure(&cfg, &r.shared.db, disk::MEASURE_BUDGET);
     assert_eq!((u.pool_slots, u.task_trees), (1, 2), "{u:?}");
     assert_eq!(u.leftover_trees, 1, "done-1 is finished: {u:?}");
@@ -1030,7 +1030,7 @@ fn gc_expires_old_broken_quarantines_and_doctor_reports_remaining() {
     std::fs::write(none_tricky.join("note.txt"), "scratch\n").unwrap();
 
     // Disk measure counts `.atr/broken/` in total_bytes without inflating pool_slots/pool_bytes.
-    let cfg = r.shared.config.read().unwrap().clone();
+    let cfg = r.shared.config.snapshot();
     let usage = disk::measure(&cfg, &r.shared.db, disk::MEASURE_BUDGET);
     assert_eq!(
         usage.pool_slots, 0,
@@ -1087,7 +1087,7 @@ fn gc_expires_old_broken_quarantines_and_doctor_reports_remaining() {
     assert!(after[0].detail.contains("1 quarantined broken worktree "));
 
     // `worktree_retention = 0` treats quarantines as already expired (matching task-tree gc).
-    r.shared.config.write().unwrap().gc.worktree_retention = std::time::Duration::ZERO;
+    r.shared.config.write().gc.worktree_retention = std::time::Duration::ZERO;
     let zero = r.gc(false);
     assert!(
         zero.worktrees.contains(&recent.display().to_string()),

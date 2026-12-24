@@ -23,7 +23,7 @@ fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
 }
 
 pub(super) fn handle(shared: &Shared, chat: i64, name: &str, rest: &str) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !crate::assistant_skills::enabled(&cfg) {
         return reply(chat, SKILLS_OFF);
     }

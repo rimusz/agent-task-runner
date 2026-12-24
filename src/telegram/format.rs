@@ -351,7 +351,7 @@ pub(super) fn format_other_hosts(
 }
 
 pub(super) fn format_status_query(shared: &Shared, q: &TgStatusQuery, html: bool) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let opts = crate::app::StatusJsonOpts {
         repo: q.repo.as_deref(),
         since_ts: match q.scope {
@@ -852,7 +852,7 @@ fn tasks_card(
     repo: Option<&str>,
     page: usize,
 ) -> (String, Value) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let utc = utc_tz();
     let now = Timestamp::now();
     let mut rows: Vec<crate::db::Task> = Vec::new();
@@ -1055,7 +1055,7 @@ fn task_key_at(shared: &Shared, scope: TaskListScope, page: usize, idx: usize) -
 }
 
 fn listed_tasks(shared: &Shared, scope: TaskListScope, repo: Option<&str>) -> Vec<crate::db::Task> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let now = Timestamp::now();
     let mut rows = Vec::new();
     for t in shared.db.list_tasks().unwrap_or_default() {
@@ -1238,7 +1238,7 @@ pub(super) fn format_usage_card(
 }
 
 fn plan_quotas_html(shared: &Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = &cfg.display_timezone;
     let now = crate::clock::Clock::system().now();
     let mut out = String::from("<b>Plan quotas</b>\n");
@@ -1329,7 +1329,7 @@ pub(super) fn fmt_saved(v: Option<f64>) -> String {
 }
 
 pub(super) fn format_repos(shared: &Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let repos = cfg.effective_repos();
     let mut out = String::from("Repos\n");
     if repos.is_empty() {
@@ -1348,7 +1348,7 @@ pub(super) fn format_repos(shared: &Shared) -> String {
 }
 
 pub(super) fn format_shadow(shared: &Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = &cfg.display_timezone;
     let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
     let rows = match shared.db.list_shadow_results(None) {
@@ -1439,7 +1439,7 @@ pub(super) fn format_shadow(shared: &Shared) -> String {
 }
 
 pub(super) fn format_providers(shared: &Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let mut out = String::from("Providers\n");
     // Config load refuses an empty `[[provider]]` list, so the `Chat:`
     // line below is always there in practice.
@@ -1518,7 +1518,7 @@ fn append_digest_list(out: &mut String, heading: &str, items: Vec<String>) {
 }
 
 pub fn daily_summary_text(shared: &Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz =
         super::notify_batch::parse_daily_spec(&cfg.telegram.daily_summary, &cfg.display_timezone)
             .map(|(_, _, z)| z)
@@ -1527,7 +1527,7 @@ pub fn daily_summary_text(shared: &Shared) -> String {
 }
 
 pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let day = tz.today();
     let tasks = shared.db.list_tasks().unwrap_or_default();
     // The shared default window (#403): the last 24 hours, not the calendar day.
@@ -1709,7 +1709,7 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
             p.name, cost
         ));
     }
-    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
     let redacted = crate::dashboard::redact_secret_values(&out, &secrets);
     sanitize_full(&redacted, &[])
 }

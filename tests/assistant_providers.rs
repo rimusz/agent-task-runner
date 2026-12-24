@@ -23,7 +23,7 @@ async fn harness(grok: &str, claude_on: bool, list: &[&str]) -> Harness {
     )
     .await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.telegram.enabled = true;
         cfg.telegram.allowed_chat_ids = vec![42];
         cfg.telegram.assistant.enabled = true;
@@ -86,7 +86,7 @@ async fn cooling_first_choice_falls_back_to_the_next() {
     h.wait_status("tg42", &["waiting"], 60_000).await;
     assert_eq!(run_providers(&h), vec!["claude"]);
     // The status/dashboard line names the provider actually used.
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     let v = atr::dashboard::telegram_assistant(&cfg, &h.shared.db);
     assert_eq!(v["last_provider"], "claude");
     let line = atr::dashboard::telegram_assistant_line(&v).unwrap();
@@ -133,7 +133,7 @@ async fn unusable_list_keeps_todays_first_available_behaviour() {
 #[tokio::test]
 async fn empty_list_keeps_the_single_provider_pin() {
     let h = harness("success", true, &[]).await;
-    h.shared.config.write().unwrap().telegram.assistant.provider = "grok".into();
+    h.shared.config.write().telegram.assistant.provider = "grok".into();
     let text = ask(&h);
     assert!(text.contains("is thinking"), "{text}");
     assert!(!text.to_lowercase().contains("grok"), "{text}");

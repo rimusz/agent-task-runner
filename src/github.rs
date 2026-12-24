@@ -136,7 +136,7 @@ pub fn poller_change_line(prev: Option<&Poller>, now: &Poller) -> Option<String>
 const MIN_POLL: Duration = Duration::from_secs(5);
 
 fn poller_now(shared: &Shared) -> Poller {
-    let cfg = crate::util::read_or_recover(&shared.config);
+    let cfg = shared.config.read();
     poller_state(&cfg, shared.intake.paused.load(Ordering::Relaxed))
 }
 
@@ -158,18 +158,18 @@ pub async fn poll_loop(shared: Arc<Shared>) {
     loop {
         note_poller(&shared, &mut seen);
         let (enabled, interval) = {
-            let cfg = crate::util::read_or_recover(&shared.config);
+            let cfg = shared.config.read();
             (
                 cfg.intake_allows(crate::task::SourceKind::Github),
                 cfg.github_poll_interval,
             )
         };
         let (probe, cfg) = {
-            let cfg = crate::util::read_or_recover(&shared.config).clone();
+            let cfg = shared.config.snapshot();
             (enabled || cfg.shadow.enabled, cfg)
         };
         if probe {
-            crate::gh_token::maybe_probe(&cfg, &shared.config_path).await;
+            crate::gh_token::maybe_probe(&cfg, &shared.config.path).await;
         }
         if enabled {
             if let Err(e) = poll_once(&shared).await {
@@ -198,7 +198,7 @@ pub async fn poll_once(shared: &Shared) -> Result<()> {
         tracing::debug!("intake paused; skip github poll");
         return Ok(());
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.intake_allows(crate::task::SourceKind::Github) {
         return Ok(());
     }
@@ -615,14 +615,14 @@ async fn list_kind(
     label: &str,
 ) -> Result<Vec<Issue>> {
     let mut cmd = Command::new(gh);
-    crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config_path), Some(github));
+    crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config.path), Some(github));
     cmd.args(gh_labelled_list_args(kind, github, label));
     let out = crate::util::output_retry_busy_timeout(&mut cmd, std::time::Duration::from_secs(60))
         .await?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     crate::gh_token::observe_gh(
         cfg,
-        Some(&shared.config_path),
+        Some(&shared.config.path),
         Some(github),
         out.status.success(),
         &stderr,
@@ -744,14 +744,14 @@ async fn ingest_comments(
 ) -> Result<()> {
     let path = format!("repos/{repo}/issues/{number}/comments");
     let mut cmd = Command::new(gh);
-    crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config_path), Some(repo));
+    crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config.path), Some(repo));
     cmd.args(["api", &path, "--paginate", "--slurp"]);
     let out = crate::util::output_retry_busy_timeout(&mut cmd, std::time::Duration::from_secs(60))
         .await?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     crate::gh_token::observe_gh(
         cfg,
-        Some(&shared.config_path),
+        Some(&shared.config.path),
         Some(repo),
         out.status.success(),
         &stderr,
@@ -1080,7 +1080,7 @@ label = "atr:m1,atr:m1:ios,atr:m1:android"
             // The proof's class label and a provider pin are not the reviewer's.
             assert!(!labels.contains(&"atr:test"), "{labels:?}");
             assert!(!labels.contains(&"provider:claude"), "{labels:?}");
-            let cfg = s.config.read().unwrap().clone();
+            let cfg = s.config.snapshot();
             assert!(cfg.class_labels_of(&t.labels).len() <= 1, "{labels:?}");
             assert!(crate::slots::is_review_lane(&t), "{key}");
             assert!(!crate::slots::is_proof_lane(&cfg, &t), "{key}");
@@ -1338,7 +1338,7 @@ cli = "/bin/true"
         let dir = tempfile::tempdir().unwrap();
         label_answer(dir.path(), "for:agnt", &issue_json(7, &["for:agnt"]));
         let s = shared(dir.path(), "");
-        s.config.write().unwrap().github.label = "for:atr, for:agnt".into();
+        s.config.write().github.label = "for:atr, for:agnt".into();
         poll_once(&s).await.unwrap();
         assert_eq!(task_keys(&s), vec!["task-7"]);
     }
@@ -1352,7 +1352,7 @@ cli = "/bin/true"
             dir.path(),
             &repo_block("demo", "owner/demo", "for:atr,for:agnt"),
         );
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let gh = cfg.github.cli.clone();
         let repo = cfg.enabled_watch_repos().remove(0);
         let err = poll_repo(&s, &cfg, &gh, &repo).await.unwrap_err();
@@ -1873,7 +1873,7 @@ echo '[]'
             dir.path(),
             &repo_block("demo", "owner/demo", "for:atr,for:agnt"),
         );
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let gh = cfg.github.cli.clone();
         let repo = cfg.enabled_watch_repos().remove(0);
         let err = poll_repo(&s, &cfg, &gh, &repo).await.unwrap_err();
@@ -1922,7 +1922,7 @@ echo '[]'
     fn poller_state_names_the_setting_that_decides() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "");
-        let mut cfg = s.config.read().unwrap().clone();
+        let mut cfg = s.config.snapshot();
         let on = poller_state(&cfg, false);
         assert_eq!(on.state, "on");
         assert_eq!(
@@ -1956,7 +1956,7 @@ echo '[]'
             dir2.path(),
             "[[source]]\nkind = \"github\"\nenabled = false\n",
         );
-        let cfg2 = s2.config.read().unwrap().clone();
+        let cfg2 = s2.config.snapshot();
         assert!(cfg2.github.enabled);
         assert_eq!(
             poller_state(&cfg2, false).reason,
@@ -1966,7 +1966,7 @@ echo '[]'
         // On with nothing to poll says so.
         let dir3 = tempfile::tempdir().unwrap();
         let s3 = shared(dir3.path(), "");
-        let mut cfg3 = s3.config.read().unwrap().clone();
+        let mut cfg3 = s3.config.snapshot();
         cfg3.github.label.clear();
         assert_eq!(
             poller_state(&cfg3, false).reason,

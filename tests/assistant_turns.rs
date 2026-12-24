@@ -17,7 +17,7 @@ const KEY: &str = "tg42";
 async fn harness(providers: &[(&str, bool, &str)], list: &[&str]) -> Harness {
     let h = Harness::with_providers(providers, "127.0.0.1:0").await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.telegram.enabled = true;
         cfg.telegram.allowed_chat_ids = vec![42];
         cfg.telegram.assistant.enabled = true;
@@ -229,13 +229,7 @@ async fn idle_session_starts_fresh_and_a_recent_one_resumes() {
     let args = grok_args(&h);
     assert!(resumes(&args[1]), "{:?}", args[1]);
     assert!(runs(&h)[1].handoff.is_none());
-    h.shared
-        .config
-        .write()
-        .unwrap()
-        .telegram
-        .assistant
-        .session_max_idle = Duration::from_millis(1);
+    h.shared.config.write().telegram.assistant.session_max_idle = Duration::from_millis(1);
     ask(&h, "three");
     settle(&h, &["waiting"]).await;
     let args = grok_args(&h);
@@ -253,7 +247,7 @@ async fn no_assistant_provider_set_means_grok_first() {
     )
     .await;
     assert_eq!(
-        h.shared.config.read().unwrap().assistant_order(),
+        h.shared.config.read().assistant_order(),
         vec!["grok".to_string(), "claude".to_string()]
     );
     ask(&h, "hi");
@@ -374,7 +368,7 @@ async fn after_a_failed_turn_the_next_question_starts_with_grok_again() {
 }
 
 fn agent_on(h: &Harness) {
-    let mut cfg = h.shared.config.write().unwrap();
+    let mut cfg = h.shared.config.write();
     cfg.telegram.agent.enabled = true;
     cfg.telegram.agent.memory.enabled = true;
     cfg.telegram.agent.memory.dir = cfg
@@ -437,7 +431,7 @@ async fn a_session_older_than_the_provider_cache_window_starts_fresh() {
     ask(&h, "one");
     settle(&h, &["waiting"]).await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         assert_eq!(
             cfg.telegram.assistant.session_max_idle,
             Duration::from_secs(3600)

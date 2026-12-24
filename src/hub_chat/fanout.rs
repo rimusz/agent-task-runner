@@ -78,7 +78,9 @@ pub fn worker_label(name: &str) -> String {
 pub const HUB_LABEL: &str = "hub service";
 
 fn remote_workers(shared: &Shared) -> Vec<WorkerEntry> {
-    crate::util::read_or_recover(&shared.config)
+    shared
+        .config
+        .read()
         .workers
         .iter()
         .filter(|w| w.enabled && !w.local)
@@ -194,7 +196,7 @@ fn chat_line(
     use super::assistant::Choice;
     let prefix = crate::telegram::CHAT_PROVIDERS_PREFIX;
     if super::assistant::runs_here(shared) {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         return format!("Chat ({HUB_LABEL}): {}", cfg.telegram.assistant.display());
     }
     let choice = match super::assistant::choose(shared, &[]) {
@@ -234,7 +236,7 @@ fn to_one(shared: &Shared, chat: i64, word: &str, rest: &str) -> Vec<Outgoing> {
     let mut toks: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
     // The provider name: `/enable <name>`, `/providers <sub> <name> …`.
     let at = usize::from(word == "/providers");
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let remote = remote_workers(shared);
     let named = toks.get(at).and_then(|t| {
         let (w, p) = t.split_once('/')?;

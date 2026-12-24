@@ -178,7 +178,7 @@ async fn queue_does_not_supersede_live_run() {
     )
     .await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         for p in &mut cfg.providers {
             p.heartbeat_timeout = Duration::from_secs(8);
             p.health.heartbeat_timeout = Duration::from_secs(8);
@@ -429,7 +429,7 @@ async fn grok_stall_retry_resumes_generated_session_id() {
 async fn grok_plugin_new_session_sends_the_full_prompt() {
     let h = Harness::with_providers(&[("grok", true, "success")], "127.0.0.1:0").await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         let grok = cfg.providers.iter_mut().find(|p| p.kind == "grok").unwrap();
         grok.plugin = true;
     }
@@ -729,7 +729,7 @@ async fn config_reload_changes_provider_order() {
         Some("grok")
     );
 
-    let cfg_path = h.shared.config_path.clone();
+    let cfg_path = h.shared.config.path.clone();
     let text = std::fs::read_to_string(&cfg_path).unwrap();
     let text = text.replace(
         "name = \"claude\"\nkind = \"claude\"\nenabled = false",
@@ -749,7 +749,6 @@ async fn config_reload_changes_provider_order() {
         .shared
         .config
         .read()
-        .unwrap()
         .providers
         .iter()
         .map(|p| (p.name.clone(), p.enabled))
@@ -1082,7 +1081,7 @@ async fn disabled_provider_does_not_resume_foreign_session() {
     assert_eq!(task.provider.as_deref(), Some("claude"));
     let claude_sid = task.session_id.clone().expect("claude session");
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         for p in &mut cfg.providers {
             if p.name == "claude" {
                 p.enabled = false;
@@ -1298,7 +1297,7 @@ async fn shadow_respects_max_parallel() {
     )
     .await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.shadow.max_parallel = 1;
         for p in &mut cfg.providers {
             p.heartbeat_timeout = Duration::from_secs(8);
@@ -1525,7 +1524,7 @@ async fn shadow_repo_path_is_cloned_when_missing() {
     let dest = h.dir.path().join("auto-clone");
     assert!(!dest.exists());
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.shadow.enabled = true;
         cfg.shadow.repo = "example/demo-1".into();
         cfg.shadow.labels = vec!["for:atr".into()];
@@ -1574,7 +1573,7 @@ async fn verify_fails_then_passes_on_same_session() {
     test_exec::copy_exec(&script, &dest);
     let count = h.fake_dir.join("verify.count");
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.verify.enabled = true;
         cfg.verify.max_retries = 1;
         cfg.verify.timeout = Duration::from_secs(5);
@@ -1627,7 +1626,7 @@ async fn verify_exhausted_retries_needs_attention() {
     )
     .await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.verify.enabled = true;
         cfg.verify.max_retries = 1;
         cfg.verify.timeout = Duration::from_secs(5);
@@ -1658,7 +1657,7 @@ async fn shadow_verify_record_does_not_follow_up() {
     )
     .await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.verify.enabled = true;
         cfg.verify.max_retries = 1;
         cfg.verify.timeout = Duration::from_secs(5);
@@ -1700,7 +1699,7 @@ fn commit_failing_test(repo: &std::path::Path) {
 }
 
 fn enable_protect_verify(h: &Harness) {
-    let mut cfg = h.shared.config.write().unwrap();
+    let mut cfg = h.shared.config.write();
     cfg.verify.enabled = true;
     cfg.verify.protect_tests = true;
     cfg.verify.only_listed_repos = false;
@@ -1930,7 +1929,7 @@ cli = "/bin/true"
     let parsed = atr::config::Config::from_raw(raw).unwrap();
     let shared = atr::Shared::from_config(dir.path().join("c.toml"), parsed).unwrap();
     {
-        let tg = shared.config.read().unwrap().telegram.clone();
+        let tg = shared.config.read().telegram.clone();
         assert!(tg.enabled);
         assert_eq!(tg.api_base, format!("http://{addr}"));
         assert_eq!(atr::telegram::bot_token(&tg).as_deref(), Some(token));
@@ -2043,7 +2042,7 @@ async fn telegram_assistant_uses_fake_cli_and_counts_usage() {
     )
     .await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.telegram.enabled = true;
         cfg.telegram.allowed_chat_ids = vec![42];
         cfg.telegram.assistant.enabled = true;

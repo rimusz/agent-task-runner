@@ -133,10 +133,10 @@ async fn hub_tick(hub: &Node, memos: &Arc<Memos>, gh: &Gh, intake: bool) {
     let memos = memos.clone();
     let gh = gh.0.display().to_string();
     tokio::task::spawn_blocking(move || {
-        let c = s.config.read().unwrap().clone();
+        let c = s.config.snapshot();
         let real_gh = RealGh {
             cfg: &c,
-            config_path: &s.config_path,
+            config_path: &s.config.path,
             gh,
         };
         let status = RealStatus { shared: s.clone() };

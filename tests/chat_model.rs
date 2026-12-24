@@ -21,7 +21,7 @@ async fn harness() -> Harness {
     )
     .await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.telegram.enabled = true;
         cfg.telegram.allowed_chat_ids = vec![42];
         cfg.telegram.assistant.enabled = true;
@@ -348,7 +348,7 @@ async fn task_model_is_the_soft_default_for_tasks_started_from_chat() {
 #[tokio::test]
 async fn model_commands_are_off_by_default() {
     let h = harness().await;
-    h.shared.config.write().unwrap().telegram.model_commands = false;
+    h.shared.config.write().telegram.model_commands = false;
     for cmd in [
         "/model",
         "/model claude claude-opus-5-5",
@@ -470,7 +470,7 @@ async fn only_an_owner_changes_the_chat_or_task_model() {
     // owners are listed; showing the settings is not.
     let h = harness().await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.telegram.allowed_chat_ids = vec![42, 43];
         cfg.telegram.agent.enabled = true;
         cfg.telegram.agent.owners = vec![atr::config::Owner {

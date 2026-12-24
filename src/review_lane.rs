@@ -180,7 +180,7 @@ pub fn deliver(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
         tracing::warn!(task = %task.key, "review lane has no issue number; no comment");
         return Ok(());
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let Some(repo) = cfg
         .repo_for_task(task)
         .map(|e| e.github)
@@ -213,7 +213,7 @@ pub fn deliver(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
     if let Err(e) = post_or_edit(
         &gh,
         &cfg,
-        &shared.config_path,
+        &shared.config.path,
         &repo,
         issue,
         lane,

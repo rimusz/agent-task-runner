@@ -37,7 +37,7 @@ async fn harness_on(slug: &str, labels: &str, label: &str) -> Harness {
     )
     .unwrap();
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.github.enabled = true;
         cfg.github.repo = slug.into();
         cfg.github.label = labels.into();

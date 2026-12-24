@@ -10,7 +10,7 @@ fn say(shared: &Shared, text: &str) -> Outgoing {
 /// The items tables of the state db, read with a separate read-only
 /// connection (a read never creates them).
 fn items_tables(shared: &Shared) -> i64 {
-    let path = shared.config.read().unwrap().state_db.clone();
+    let path = shared.config.read().state_db.clone();
     let conn =
         rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
@@ -204,7 +204,7 @@ fn items_commands_run_where_the_bot_runs_even_in_the_hub_service() {
     assert!(!commands::needs_task_runner("/done 3", false));
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ITEMS_ON);
-    shared.role.set(crate::app::Role::Hub).unwrap();
+    shared.serve.role.set(crate::app::Role::Hub).unwrap();
     let o = say(&shared, "/item new On the hub");
     assert!(o.text.contains("#1 On the hub"), "{}", o.text);
 }
@@ -267,7 +267,7 @@ fn a_task_started_from_chat_gets_an_item_and_its_events_update_it() {
     );
 
     // The task's events, as the scheduler sends them.
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let mut task = shared.db.get_task(&key).unwrap().unwrap();
     crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Start, "start", &task);
     assert_eq!(
@@ -340,7 +340,7 @@ fn items_off_a_chat_task_gets_no_item_and_events_read_nothing() {
     let shared = harness_shared();
     let body = add_and_confirm(&shared, "/add what is 2+2?");
     assert!(!body.contains("item #"), "{body}");
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let mut task = shared.db.list_tasks().unwrap().remove(0);
     task.status = "waiting".into();
     crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "x", &task);
@@ -355,7 +355,7 @@ fn items_off_a_chat_task_gets_no_item_and_events_read_nothing() {
 fn a_broken_items_store_never_stops_a_chat_task_or_an_event() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ITEMS_ON);
-    let path = shared.config.read().unwrap().state_db.clone();
+    let path = shared.config.read().state_db.clone();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch("CREATE TABLE items (x TEXT); CREATE TABLE item_links (y TEXT); CREATE TABLE item_comments (z TEXT)")
@@ -366,7 +366,7 @@ fn a_broken_items_store_never_stops_a_chat_task_or_an_event() {
         "{body}"
     );
     assert_eq!(shared.db.list_tasks().unwrap().len(), 1);
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let task = shared.db.list_tasks().unwrap().remove(0);
     crate::items::on_task_event(&shared, &cfg, crate::notify::Event::Start, "start", &task);
     let last = shared
@@ -395,7 +395,7 @@ fn the_assistant_drives_items_commands_only_while_items_are_on() {
 #[test]
 fn the_prompt_prefix_is_unchanged_with_items_off_and_says_how_with_items_on() {
     let shared = harness_shared();
-    let off_cfg = shared.config.read().unwrap().clone();
+    let off_cfg = shared.config.snapshot();
     let mut off = String::new();
     extend_assistant_prefix(&off_cfg, &mut off);
     assert!(!off.contains("## Items"));

@@ -48,7 +48,7 @@ pub fn local_mode(cfg: &crate::config::Config) -> bool {
 /// #549: this process is the hub service and runs the assistant's turns
 /// itself ([`local_mode`]).
 pub fn runs_here(shared: &Shared) -> bool {
-    routes_here(shared) && local_mode(&crate::util::read_or_recover(&shared.config))
+    routes_here(shared) && local_mode(&shared.config.read())
 }
 
 /// #549: this process runs assistant turns: a task runner, or a hub service
@@ -127,7 +127,7 @@ fn choose_for(
     chat: Option<i64>,
     skip: &[String],
 ) -> std::result::Result<Choice, String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let remote: Vec<&WorkerEntry> = cfg
         .workers
         .iter()
@@ -263,10 +263,7 @@ fn pick_turn(
     ),
     String,
 > {
-    let placing = !crate::util::read_or_recover(&shared.config)
-        .hub
-        .assistant_hosts
-        .is_empty();
+    let placing = !shared.config.read().hub.assistant_hosts.is_empty();
     if let Some(w) = chat
         .filter(|_| placing)
         .and_then(|c| super::placement::holder(shared, c, skip))
@@ -297,8 +294,7 @@ fn pick_turn(
     let note = match last {
         Some(l) if l == name => None,
         Some(l) => {
-            let known = crate::util::read_or_recover(&shared
-                .config)
+            let known = shared.config.read()
                 .workers
                 .iter()
                 .any(|w| w.enabled && !w.local && w.name == l);
@@ -331,15 +327,12 @@ pub fn route(shared: &Shared, chat: i64, text: &str) -> Vec<Outgoing> {
         return watch_everywhere(shared, chat, &line);
     }
     let auto = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         cfg.hub.assistant_worker.trim().is_empty() || !cfg.hub.assistant_hosts.is_empty()
     };
     // #525: a Telegram turn the hub places is routed under its chat's lock,
     // so it never overlaps the tending (or a move) of that chat's turn.
-    let placing = !crate::util::read_or_recover(&shared.config)
-        .hub
-        .assistant_hosts
-        .is_empty();
+    let placing = !shared.config.read().hub.assistant_hosts.is_empty();
     let lock = super::placement::telegram_topic()
         .filter(|_| placing)
         .map(|topic| super::placement::chat_lock(chat, topic));
@@ -427,7 +420,9 @@ fn say_where(outs: &mut Vec<Outgoing>, chat: i64, worker: &str, note: Option<Str
 /// tasks and posts to this chat through the hub. One message: what each
 /// worker said, or why it was not sent there.
 fn watch_everywhere(shared: &Shared, chat: i64, line: &str) -> Vec<Outgoing> {
-    let workers: Vec<WorkerEntry> = crate::util::read_or_recover(&shared.config)
+    let workers: Vec<WorkerEntry> = shared
+        .config
+        .read()
         .workers
         .iter()
         .filter(|w| w.enabled && !w.local)

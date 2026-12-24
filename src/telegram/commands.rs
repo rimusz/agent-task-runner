@@ -144,7 +144,7 @@ pub(crate) fn handle_slack_message(
     // A command word in a DM or mention ("dashboard", "drain macbook") runs
     // that command, like `/dashboard` (one command table).
     let (words_on, items_on, automations_on) = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         (
             cfg.slack.word_commands,
             cfg.telegram.items.enabled,
@@ -212,7 +212,7 @@ fn dispatch_callback(
                 .iter()
                 .any(|p| d.starts_with(p))
         });
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if let Some(why) = owner_refusal(&cfg, chat).filter(|_| changes) {
             return vec![Outgoing {
                 callback_toast: Some(super::OWNER_ONLY_TOAST.into()),
@@ -242,9 +242,7 @@ fn dispatch_message(
     text: &str,
     reply_to_message_id: Option<i64>,
 ) -> Vec<Outgoing> {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let assistant_on = cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
     // #447: a bot in the hub service hands task commands, and replies to a
     // worker's task message, to the worker that runs them.
@@ -297,10 +295,7 @@ fn dispatch_message(
 /// chat's own provider; the "off" tip when the assistant is off.
 fn chat_message(shared: &Shared, chat: i64, text: &str, assistant_on: bool) -> Outgoing {
     if let Some((name, rest)) = parse_at_provider(text) {
-        if crate::util::read_or_recover(&shared.config)
-            .provider(name)
-            .is_some()
-        {
+        if shared.config.read().provider(name).is_some() {
             return handle_at_provider(shared, chat, name, rest);
         }
     }
@@ -336,7 +331,7 @@ pub(super) fn route_to_worker(
 ) -> Option<Vec<Outgoing>> {
     // The hub's owner list ([[telegram.agent.owner]]) is checked here: the
     // worker may not have one.
-    let refusal = || owner_refusal(&crate::util::read_or_recover(&shared.config).clone(), chat);
+    let refusal = || owner_refusal(&shared.config.snapshot(), chat);
     if let Some(mid) = reply_to_message_id {
         if !text.starts_with('/') {
             if let Some((worker, key)) = remote_task_message(shared, chat, mid) {
@@ -425,10 +420,7 @@ pub(crate) fn run_forwarded(
     let transport = match &req.slack {
         Some(s) => {
             // The hub checked its own allow-list; one set here holds too.
-            let allowed = crate::util::read_or_recover(&shared.config)
-                .slack
-                .allowed_user_ids
-                .clone();
+            let allowed = shared.config.read().slack.allowed_user_ids.clone();
             if !allowed.is_empty() && !allowed.iter().any(|u| u == &s.user) {
                 return Err((
                     403,
@@ -442,9 +434,7 @@ pub(crate) fn run_forwarded(
             }
         }
         None => {
-            let cfg = crate::util::read_or_recover(&shared.config)
-                .telegram
-                .clone();
+            let cfg = shared.config.read().telegram.clone();
             if !allowed_chats(&cfg).contains(&req.chat) {
                 return Err((
                     403,
@@ -488,9 +478,7 @@ pub(crate) fn run_forwarded(
                     let mut outs = if text.starts_with('/') {
                         dispatch_message(shared, req.chat, text, None)
                     } else {
-                        let cfg = crate::util::read_or_recover(&shared.config)
-                            .telegram
-                            .clone();
+                        let cfg = shared.config.read().telegram.clone();
                         let on =
                             cfg.assistant.enabled || (is_slack_transport() && cfg.agent.enabled);
                         vec![chat_message(shared, req.chat, text, on)]
@@ -565,9 +553,7 @@ fn plain_outgoing(chat: i64, text: &str) -> Outgoing {
 }
 
 fn handle_update_inner(shared: &Shared, update: &Value) -> Result<Vec<Outgoing>> {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     if !update_allowed(&cfg, update) {
         return Ok(Vec::new());
     }
@@ -618,7 +604,7 @@ pub(super) fn bind_task_message(shared: &Shared, chat: i64, message_id: i64, key
     if message_id <= 0 || key.is_empty() || key.len() > 320 || key.chars().any(|c| c.is_control()) {
         return;
     }
-    if !allowed_chats(&crate::util::read_or_recover(&shared.config).telegram).contains(&chat) {
+    if !allowed_chats(&shared.config.read().telegram).contains(&chat) {
         return;
     }
     shared
@@ -779,7 +765,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
     match cmd {
         "/help" | "/start" => help_outgoing(shared, chat),
         "/model" | "/chat_model" | "/task_model"
-            if !crate::util::read_or_recover(&shared.config)
+            if !shared.config.read()
                 .telegram
                 .model_commands =>
         {
@@ -796,9 +782,9 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             let rest = parts.collect::<Vec<_>>().join(" ");
             let text = match super::diag::parse(&rest) {
                 Ok(cmd) => {
-                    let cfg = crate::util::read_or_recover(&shared.config).clone();
+                    let cfg = shared.config.snapshot();
                     let secrets = super::assistant::snapshot_secrets(&cfg);
-                    let out = super::diag::run(&cmd, &shared.config_path, &secrets);
+                    let out = super::diag::run(&cmd, &shared.config.path, &secrets);
                     let tail = cmd.argv.first().map(String::as_str) == Some("logs");
                     diag_html(&cmd.display(), &out, tail)
                 }
@@ -909,7 +895,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
             }
         }
         "/diff" => super::task_card::handle_diff(shared, chat, parts.next().unwrap_or("")),
-        "/new" | "/assistant" if owner_refusal(&crate::util::read_or_recover(&shared.config).clone(), chat).is_some() => Outgoing {
+        "/new" | "/assistant" if owner_refusal(&shared.config.snapshot(), chat).is_some() => Outgoing {
             chat_id: chat,
             text: "only an owner ([[telegram.agent.owner]]) can reset this chat or change its provider".into(),
             markup: None,
@@ -920,7 +906,7 @@ pub(super) fn handle_command(shared: &Shared, chat: i64, raw: &str) -> Outgoing 
         },
         "/new" => handle_new(shared, chat),
         "/steer" => {
-            if let Some(why) = owner_refusal(&crate::util::read_or_recover(&shared.config).clone(), chat) {
+            if let Some(why) = owner_refusal(&shared.config.snapshot(), chat) {
                 return Outgoing {
                     chat_id: chat,
                     text: why.replace("start tasks", "steer tasks"),
@@ -1104,8 +1090,7 @@ fn model_commands_off_outgoing(chat: i64) -> Outgoing {
 
 fn unknown_command_outgoing(shared: &Shared, chat: i64, other: &str) -> Outgoing {
     let name: String = other.chars().take(32).collect();
-    let shown =
-        super::command_table::Shown::of(&crate::util::read_or_recover(&shared.config).telegram);
+    let shown = super::command_table::Shown::of(&shared.config.read().telegram);
     let msg = match super::command_table::suggest(other, shown) {
         Some(best) => format!("Unknown command {name} — did you mean /{best}? (or /help)"),
         None => format!("Unknown command {name} — try /help"),
@@ -1460,7 +1445,7 @@ pub(super) fn class_label_refusal(cfg: &Config, spec: &AddSpec) -> Option<String
 }
 
 pub(super) fn propose_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     match parse_add_command(&cfg, raw) {
         Ok(spec) => {
             if let Some(err) = class_label_refusal(&cfg, &spec) {
@@ -1511,7 +1496,7 @@ pub(super) fn owner_refusal(cfg: &Config, chat: i64) -> Option<String> {
 }
 
 pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let slack_channel = current_slack_channel();
     let source_kind = if slack_channel.is_some() {
         crate::task::SourceKind::Slack
@@ -1767,7 +1752,7 @@ fn help_keyboard(public_url: &str, admin: bool) -> Value {
 
 /// `/help` card (`admin = false`) or the full admin reference (`hp:admin`).
 pub(super) fn help_card(shared: &Shared, chat: i64, admin: bool, edit: Option<i64>) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let mut body = if admin {
         // Generated from the command table (agent commands included when on).
         html_escape(&commands_text(super::command_table::Shown::of(
@@ -1890,7 +1875,7 @@ pub(super) fn code_pick_callback(
     repo: &str,
     message_id: Option<i64>,
 ) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let ok = cfg.repo_by_name(repo).is_some_and(|r| r.enabled);
     let (text, toast) = if ok {
         (
@@ -1912,7 +1897,7 @@ pub(super) fn code_pick_callback(
 }
 
 pub(super) fn propose_code(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let rest = raw
         .split_once(char::is_whitespace)
         .map(|(_, r)| r.trim())
@@ -2062,7 +2047,7 @@ pub(super) fn propose_pr(shared: &Shared, chat: i64, key: &str) -> Outgoing {
     if key.is_empty() {
         return plain(chat, "usage: /pr <key>".into());
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let Some(t) = shared.db.get_task(key).ok().flatten() else {
         return plain(chat, format!("unknown task {key}"));
     };
@@ -2176,7 +2161,7 @@ pub(super) fn test_pick_callback(
     repo: &str,
     message_id: Option<i64>,
 ) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let ok = cfg.repo_by_name(repo).is_some_and(|r| r.enabled);
     let (text, toast) = if ok {
         (
@@ -2241,7 +2226,7 @@ fn proof_intake_label(cfg: &Config) -> Option<String> {
 }
 
 pub(super) fn propose_test(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let rest = raw
         .split_once(char::is_whitespace)
         .map(|(_, r)| r.trim())

@@ -320,7 +320,7 @@ pub fn after_turn(shared: &Shared, key: &str, run_id: i64, answer: &str) -> Foll
         tracing::info!(task = %key, "assistant diagnosis round limit reached");
         return Followup::Limit;
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let secrets = super::assistant::snapshot_secrets(&cfg);
     let mut results = Vec::new();
     let mut refused = Vec::new();
@@ -328,7 +328,7 @@ pub fn after_turn(shared: &Shared, key: &str, run_id: i64, answer: &str) -> Foll
         match parse(raw) {
             Ok(c) => {
                 tracing::info!(task = %key, command = %c.display(), "assistant diagnosis");
-                results.push((c.display(), run(&c, &shared.config_path, &secrets)));
+                results.push((c.display(), run(&c, &shared.config.path, &secrets)));
             }
             Err(why) => refused.push(why),
         }

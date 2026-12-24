@@ -61,6 +61,7 @@ fn node(root: &Path, name: &str, listener: tokio::net::TcpListener, url: &str, b
     let shared = Shared::open(cfg_path.clone()).unwrap();
     // Like `atr serve` once its listener is bound.
     shared
+        .serve
         .http_bound
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let http = shared.clone();
@@ -121,7 +122,7 @@ label = "atr:stale"
 }
 
 fn cfg(n: &Node) -> atr::Config {
-    n.shared.config.read().unwrap().clone()
+    n.shared.config.snapshot()
 }
 
 fn applied(n: &Node) -> Option<String> {
@@ -489,14 +490,14 @@ async fn tasks_on_a_following_worker_run_on_the_providers_the_hub_lists() {
         "127.0.0.1:0",
     )
     .await;
-    let mut text = std::fs::read_to_string(&h.shared.config_path).unwrap();
+    let mut text = std::fs::read_to_string(&h.shared.config.path).unwrap();
     text.push_str(&format!(
         "\n[shared_config]\nhub_url = \"{hub_url}\"\npoll_interval = \"1s\"\n[labels.\"atr:code\"]\nproviders = [\"claude\"]\nstrict = true\n"
     ));
-    std::fs::write(&h.shared.config_path, text).unwrap();
+    std::fs::write(&h.shared.config.path, text).unwrap();
     h.shared.reload().unwrap();
     assert_eq!(
-        h.shared.config.read().unwrap().class_lists()[0].line(),
+        h.shared.config.read().class_lists()[0].line(),
         "class atr:code (strict): claude"
     );
 
@@ -505,7 +506,6 @@ async fn tasks_on_a_following_worker_run_on_the_providers_the_hub_lists() {
         h.shared
             .config
             .read()
-            .unwrap()
             .shared_applied
             .as_ref()
             .map(|a| a.version.clone())

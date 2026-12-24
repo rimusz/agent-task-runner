@@ -285,7 +285,7 @@ pub fn deliver_task_reply(cfg: &Config, channel: &str, body: &str) {
 /// Post daily summary to `[slack.alerts] channel` once per day when `[slack] daily_summary` is set.
 /// Unfiltered by `[slack] events`, matching Telegram.
 pub fn maybe_daily(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let spec = cfg.slack.daily_summary.trim();
     if spec.is_empty() || !cfg.slack.enabled || cfg.slack.alerts.channel.trim().is_empty() {
         return;

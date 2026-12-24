@@ -568,7 +568,7 @@ pub async fn idle_loop<B: Backend>(tracker: &'static Tracker, shared: Arc<Shared
         every.tick().await;
         let s = shared.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let cfg = crate::util::read_or_recover(&s.config).clone();
+            let cfg = s.config.snapshot();
             if cfg.dry_run || (tracker.kind.minutes)(&cfg) == 0 {
                 return;
             }

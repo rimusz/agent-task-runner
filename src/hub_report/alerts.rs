@@ -480,7 +480,7 @@ pub(super) fn settle_alerts(shared: &Shared, sent: &[String], reply: &Value) {
             .unwrap_or_default()
     };
     let (stored, refused) = (ids("alerts_stored"), ids("alerts_refused"));
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     for id in sent {
         let meta = format!("{HELD}{id}");
         if stored.contains(id) {

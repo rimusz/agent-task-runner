@@ -14,13 +14,13 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 
 mod state;
-pub use state::{Caches, FleetState, IntakeState, RunState};
+pub use state::{Caches, ConfigHandle, FleetState, IntakeState, RunState, ServeState};
 
 struct LiveRun {
     run_id: i64,
@@ -93,8 +93,9 @@ pub struct InFlight {
 /// Process-wide state of one atr: the config, the state db, and the
 /// in-process parts in [`state`] (#557).
 pub struct Shared {
-    pub config_path: PathBuf,
-    pub config: RwLock<Config>,
+    /// The live config and the file it came from.
+    pub config: ConfigHandle,
+    /// The state db (its own handle; functions that only need it take `&Db`).
     pub db: Db,
     /// Runs of this process: in-flight map, stop flag, dispatcher wakes and
     /// waits.
@@ -107,10 +108,8 @@ pub struct Shared {
     /// State `/status` and the checks read: swarm tracker, held slots,
     /// prompt alerts.
     pub caches: Caches,
-    /// Set after this process binds `cfg.listen` (`serve` / `serve_background`).
-    pub http_bound: AtomicBool,
-    /// `atr serve --role`, set once by [`serve`]. Unset (tests, CLI, TUI) reads as `Both`.
-    pub role: std::sync::OnceLock<Role>,
+    /// What `atr serve` set: the role, and whether `cfg.listen` is bound.
+    pub serve: ServeState,
 }
 
 /// One queued task waiting for a worktree pool slot.
@@ -275,15 +274,13 @@ impl Shared {
         let db = Db::open(&config.state_db)?;
         let paused = db.meta_get("intake_paused").ok().flatten().as_deref() == Some("1");
         Ok(Arc::new(Shared {
-            config_path,
-            config: RwLock::new(config),
+            config: ConfigHandle::new(config_path, config),
             db,
             run: RunState::default(),
             intake: IntakeState::new(paused),
             fleet: FleetState::default(),
             caches: Caches::default(),
-            http_bound: AtomicBool::new(false),
-            role: std::sync::OnceLock::new(),
+            serve: ServeState::default(),
         }))
     }
 
@@ -294,16 +291,14 @@ impl Shared {
 
     /// The role this process serves with (`Both` outside `atr serve`).
     pub fn role(&self) -> Role {
-        self.role.get().copied().unwrap_or_default()
+        self.serve.role()
     }
 
     pub fn reload(&self) -> Result<Config> {
-        let cfg = load_config(&self.config_path)?;
-        crate::worktree::set_slot_ignore_untracked(&cfg.cache.slot_ignore_untracked);
-        *crate::util::write_or_recover(&self.config) = cfg.clone();
+        let cfg = self.config.load()?;
         self.run.kick.notify_waiters();
         self.intake.wake.notify_one();
-        tracing::info!("config reloaded from {}", self.config_path.display());
+        tracing::info!("config reloaded from {}", self.config.path.display());
         Ok(cfg)
     }
 
@@ -362,7 +357,7 @@ impl Shared {
         model: Option<&str>,
     ) -> Result<SubmitOutcome> {
         let model = model.map(str::trim).filter(|s| !s.is_empty());
-        let cfg = crate::util::read_or_recover(&self.config).clone();
+        let cfg = self.config.snapshot();
         let existing = self.db.get_task(key)?;
         let source_kind = opts
             .source_kind
@@ -439,7 +434,7 @@ impl Shared {
                 pr: opts.pr,
                 changed_files: opts.changed_files.clone(),
                 cfg: &cfg,
-                config_path: &self.config_path,
+                config_path: &self.config.path,
             }) {
                 Ok(d) => Some(d),
                 Err(e) => bail!("{e}"),
@@ -621,7 +616,9 @@ impl Shared {
         // session tends to say "already done" and stop. Providers with a shell
         // resume their session as in v0.1.34, except a planning run: its session
         // is read-only and the next run must not inherit it. The worktree is kept.
-        let no_shell = crate::util::read_or_recover(&self.config)
+        let no_shell = self
+            .config
+            .read()
             .provider(t.provider.as_deref().unwrap_or_default())
             .is_some_and(|p| !p.has_shell());
         if (no_shell || t.role == "plan") && !crate::telegram::is_assistant_key(key) {
@@ -692,7 +689,7 @@ impl Shared {
             return Ok(InterruptOutcome::NotRunning);
         };
         let resumable = {
-            let cfg = crate::util::read_or_recover(&self.config);
+            let cfg = self.config.read();
             cfg.providers
                 .iter()
                 .find(|p| p.name == live.provider)
@@ -859,7 +856,7 @@ impl Shared {
             self.caches.swarm.prune_if_settled(&self.db, key);
             crate::deps::hold_dependents(&self.db, key).or_log("deps.hold_dependents");
             {
-                let cfg = crate::util::read_or_recover(&self.config).clone();
+                let cfg = self.config.snapshot();
                 crate::runnerlock::release_for_task(&cfg, key);
             }
             return Ok(());
@@ -893,7 +890,7 @@ impl Shared {
                 .or_log("db.release_pool_slots");
             crate::deps::hold_dependents(&self.db, key).or_log("deps.hold_dependents");
             {
-                let cfg = crate::util::read_or_recover(&self.config).clone();
+                let cfg = self.config.snapshot();
                 crate::runnerlock::release_for_task(&cfg, key);
             }
             // The task is over: its own worktree goes when nothing in it is
@@ -918,7 +915,7 @@ impl Shared {
     }
 
     pub fn status_json_opts(&self, opts: &StatusJsonOpts<'_>) -> Value {
-        let cfg = crate::util::read_or_recover(&self.config).clone();
+        let cfg = self.config.snapshot();
         let inflight = crate::util::lock_or_recover(&self.run.inflight).clone();
         let tasks = if opts.include_reflect {
             self.db.list_all_tasks().unwrap_or_default()
@@ -1379,9 +1376,9 @@ impl Shared {
             "quota_reset": top_reset.map(|t| cfg.display_timezone.format(t)),
             "intake_paused": self.intake.paused.load(Ordering::Relaxed),
             "github_intake": crate::github::poller_state(&cfg, self.intake.paused.load(Ordering::Relaxed)).json(),
-            "github_auth": crate::gh_token::status_json(&cfg, &self.config_path, Timestamp::now()),
-            "telegram_health": crate::telegram_health::status_json(&cfg, &self.config_path, Timestamp::now()),
-            "slack_health": crate::slack::health_status_json(&cfg, &self.config_path, Timestamp::now()),
+            "github_auth": crate::gh_token::status_json(&cfg, &self.config.path, Timestamp::now()),
+            "telegram_health": crate::telegram_health::status_json(&cfg, &self.config.path, Timestamp::now()),
+            "slack_health": crate::slack::health_status_json(&cfg, &self.config.path, Timestamp::now()),
             "running": running,
             "providers": providers,
             "shadow": {
@@ -1389,7 +1386,7 @@ impl Shared {
                 "inflight": shadow_running.len(),
                 "max_parallel": cfg.shadow.max_parallel,
             },
-            "repos": crate::dashboard::repo_rows(&cfg, &self.config_path),
+            "repos": crate::dashboard::repo_rows(&cfg, &self.config.path),
             "telegram_assistant": crate::dashboard::telegram_assistant(&cfg, &self.db),
             "tasks": task_vals,
             "groups": groups,
@@ -1401,7 +1398,7 @@ impl Shared {
                 &cfg,
                 &self.db,
                 &self.fleet.shared_cfg,
-                self.http_bound.load(Ordering::Relaxed),
+                self.serve.http_bound.load(Ordering::Relaxed),
             ),
             "plan_usage": crate::plan_usage::cached_rows(),
             "runner_lock": crate::runnerlock::status_for(self, &cfg).to_json(),
@@ -1451,7 +1448,7 @@ async fn prepare_serve(
     if n > 0 {
         tracing::warn!(n, "reconciled orphan runs");
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     cfg.validate_for_serve()?;
     if foreground {
         match crate::mcp::ensure_token(&cfg.mcp) {
@@ -1464,7 +1461,7 @@ async fn prepare_serve(
         }
     }
     crate::opencode_cfg::apply_ollama_keep_alive(&cfg);
-    crate::util::write_pid_for(&cfg, &shared.config_path)?;
+    crate::util::write_pid_for(&cfg, &shared.config.path)?;
     shared
         .db
         .register_owner(crate::owner::KIND_SERVE)
@@ -1475,7 +1472,7 @@ async fn prepare_serve(
     if foreground && !cfg.listen_is_loopback() {
         tracing::warn!(listen = %cfg.listen, "HTTP listen is not loopback");
     }
-    crate::providers::warn_versions_recorded(&cfg.providers, Some(&shared.config_path)).await;
+    crate::providers::warn_versions_recorded(&cfg.providers, Some(&shared.config.path)).await;
     crate::reported::refresh_grok_billing_at_start(
         &shared.db,
         &cfg.providers,
@@ -1484,7 +1481,7 @@ async fn prepare_serve(
     .await;
     let listener = TcpListener::bind(&cfg.listen).await?;
     let addr = listener.local_addr()?;
-    shared.http_bound.store(true, Ordering::Relaxed);
+    shared.serve.http_bound.store(true, Ordering::Relaxed);
     // The first `/status` then finds held pool slots already read.
     crate::poolslots::refresh_held_in_background(shared.clone());
     Ok((cfg, listener, addr))
@@ -1532,7 +1529,7 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     }
     let (cfg, listener, addr) = prepare_serve(&shared, true).await?;
     tracing::info!(%addr, "atr listening");
-    let _ = shared.role.set(role);
+    let _ = shared.serve.role.set(role);
     // A previous serve may have been SIGKILLed after the lock dir was removed.
     crate::runnerlock::maintain_for(&shared, &cfg);
     let port = addr.port();
@@ -1804,7 +1801,7 @@ async fn sighup_loop(shared: Arc<Shared>) {
             None
         }
     };
-    let mut seen = config_stamp(&shared.config_path);
+    let mut seen = config_stamp(&shared.config.path);
     let mut tick = tokio::time::interval(CONFIG_WATCH_EVERY);
     loop {
         let signalled = tokio::select! {
@@ -1816,7 +1813,7 @@ async fn sighup_loop(shared: Arc<Shared>) {
             } => r.is_some(),
             _ = tick.tick() => false,
         };
-        let now = config_stamp(&shared.config_path);
+        let now = config_stamp(&shared.config.path);
         if !signalled && (now == seen || now.is_none()) {
             continue;
         }
@@ -1996,9 +1993,7 @@ pub fn remove_tasks(shared: &Shared, keys: &[String], dry_run: bool) -> Result<(
             continue;
         }
         shared.db.delete_task(key)?;
-        let state_db = crate::util::read_or_recover(&shared.config)
-            .state_db
-            .clone();
+        let state_db = shared.config.read().state_db.clone();
         crate::intake::remove_attachments(&state_db, key);
         println!("removed\t{key}");
     }
@@ -2018,7 +2013,7 @@ pub fn print_tasks(
         print_task_detail(shared, key, verbose)?;
         return Ok(());
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = &cfg.display_timezone;
     println!("key\trepo\tstatus\tprovider\tsession\tworktree\tshadow\tupdated");
     // Sampled once for the whole list, on the first queued task.
@@ -2154,7 +2149,7 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
     let Some(t) = shared.db.get_task(key)? else {
         bail!("{}", unknown_task_line(&shared.db, key)?);
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = &cfg.display_timezone;
     buf.push_str(&format!(
         "key\t{}\nrepo\t{}\nstatus\t{}\nprovider\t{}\nsession\t{}\nworktree\t{}\nshadow\t{}\ncreated\t{}\nupdated\t{}\ntimezone\t{}\n",
@@ -2189,9 +2184,7 @@ pub fn task_verbose_text(shared: &Shared, key: &str) -> Result<String> {
         }
     }
     if let Some(wt) = t.worktree.as_deref() {
-        let max = crate::util::read_or_recover(&shared.config)
-            .checklist
-            .max_bytes;
+        let max = shared.config.read().checklist.max_bytes;
         if let Some(c) = crate::checklist::load(std::path::Path::new(wt), max) {
             buf.push_str("\n--- checklist ---\n");
             buf.push_str(&c);
@@ -2261,7 +2254,7 @@ pub fn task_detail_text(shared: &Shared, key: &str, verbose: bool) -> Result<Str
     let Some(t) = shared.db.get_task(key)? else {
         bail!("{}", unknown_task_line(&shared.db, key)?);
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = &cfg.display_timezone;
     let mut out = format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -2372,7 +2365,7 @@ pub fn format_status_table_opts(shared: &Shared, cli: &StatusCli) -> String {
 }
 
 fn format_status_table_from(shared: &Shared, cli: &StatusCli, v: &Value) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = cfg.display_timezone.label.clone();
     let listen = v.get("listen").and_then(|x| x.as_str()).unwrap_or("-");
     let paused = shared.intake.paused.load(Ordering::Relaxed);
@@ -2664,7 +2657,9 @@ fn snapshot_for_cli(shared: &Shared, cli: &StatusCli) -> Value {
 }
 
 fn unknown_repo_message(shared: &Shared, repo: &str) -> String {
-    let names: Vec<String> = crate::util::read_or_recover(&shared.config)
+    let names: Vec<String> = shared
+        .config
+        .read()
         .effective_repos()
         .into_iter()
         .map(|r| r.name)
@@ -2695,7 +2690,7 @@ fn check_exit(cli: &StatusCli, v: &Value) -> ExitCode {
 fn snapshot_for_command(shared: &Shared, cli: &StatusCli) -> Value {
     let mut v = snapshot_for_cli(shared, cli);
     let (hub, listen) = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         (cfg.hub.enabled, cfg.listen.clone())
     };
     if hub {
@@ -2743,10 +2738,7 @@ fn sleep_or_stdin_eof(dur: Duration, eof: &std::sync::mpsc::Receiver<()>, tty: b
 /// shown failing section is non-empty.
 pub fn run_status(shared: &Shared, cli: &StatusCli) -> ExitCode {
     if let Some(repo) = cli.repo.as_deref() {
-        if crate::util::read_or_recover(&shared.config)
-            .resolve_repo_filter(repo)
-            .is_none()
-        {
+        if shared.config.read().resolve_repo_filter(repo).is_none() {
             eprintln!("{}", unknown_repo_message(shared, repo));
             return ExitCode::from(2);
         }
@@ -2801,7 +2793,7 @@ pub fn print_usage(
     by: crate::usage::GroupBy,
     repo: Option<&str>,
 ) -> Result<()> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let tz = &cfg.display_timezone;
     let report = crate::usage::report_filtered(shared, period, repo)?;
     print!("{}", crate::usage::format_table(&report, by));
@@ -2875,7 +2867,7 @@ mod tests {
     fn exit_after_runs_the_exit_once_the_deadline_passed() {
         // launchd applies 60 seconds at the most: the deadline is inside it.
         assert!(STOP_DEADLINE <= Duration::from_secs(45));
-        let hit = Arc::new(AtomicBool::new(false));
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = hit.clone();
         let began = std::time::Instant::now();
         exit_after(Duration::from_millis(150), move || {
@@ -2980,7 +2972,7 @@ cli = "/bin/true"
         let mut buf = Vec::new();
         {
             use std::io::Write;
-            let tz = &crate::util::read_or_recover(&shared.config).display_timezone;
+            let tz = &shared.config.read().display_timezone;
             let t = shared.db.get_task("acme-1").unwrap().unwrap();
             writeln!(
                 &mut buf,
@@ -3100,7 +3092,7 @@ cli = "/bin/true"
     fn task_wait_names_the_settle_gap_and_the_heavy_cap() {
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
-        let mut cfg = crate::util::read_or_recover(&shared.config).clone();
+        let mut cfg = shared.config.snapshot();
         cfg.host.max_total = 1;
         cfg.host.adaptive = true;
         cfg.host.max_total_adaptive = 4;
@@ -3874,7 +3866,7 @@ status_url = "http://127.0.0.1:1/status"
         silent.set_nonblocking(true).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
-        shared.config.write().unwrap().listen = silent.local_addr().unwrap().to_string();
+        shared.config.write().listen = silent.local_addr().unwrap().to_string();
         let v = snapshot_for_command(&shared, &StatusCli::default());
         assert!(v["hub_placement"].is_null(), "{}", v["hub_placement"]);
         assert!(silent.accept().is_err(), "nothing connected");
@@ -4185,8 +4177,7 @@ owner = "app-bot"
         assert!(!row4.contains("sent back"), "{row4}");
         let t1 = shared.db.get_task("app-1").unwrap().unwrap();
         assert_eq!(
-            crate::notify::task_sent_back_to(&shared.config.read().unwrap(), &shared.db, &t1)
-                .as_deref(),
+            crate::notify::task_sent_back_to(&shared.config.read(), &shared.db, &t1).as_deref(),
             Some("app-bot")
         );
 
@@ -4507,8 +4498,7 @@ owner = "app-bot"
     fn model_override_skips_the_planner() {
         let dir = tempfile::tempdir().unwrap();
         let shared = test_shared(&dir);
-        crate::util::write_or_recover(&shared.config).planner.mode =
-            crate::config::PlannerMode::Always;
+        shared.config.write().planner.mode = crate::config::PlannerMode::Always;
         let submit = |key: &str, model: Option<&str>| {
             shared
                 .submit_with_model(

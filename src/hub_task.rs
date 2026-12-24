@@ -162,10 +162,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     if !shared.role().runs_tasks() {
         return err(409, "this atr runs no tasks");
     }
-    let path = crate::util::read_or_recover(&shared.config)
-        .hub_report
-        .command_token_file
-        .clone();
+    let path = shared.config.read().hub_report.command_token_file.clone();
     let Some(path) = path else {
         return err(
             503,
@@ -354,10 +351,10 @@ github = "example/app-repo"
         assert_eq!(r.code, 400, "{r:?}");
 
         // Hub-only role refuses tasks -> 409.
-        let mut hub_cfg = s.config.read().unwrap().clone();
+        let mut hub_cfg = s.config.snapshot();
         hub_cfg.hub.enabled = true;
-        let s_hub = Shared::from_config(s.config_path.clone(), hub_cfg).unwrap();
-        s_hub.role.set(crate::app::Role::Hub).unwrap();
+        let s_hub = Shared::from_config(s.config.path.clone(), hub_cfg).unwrap();
+        s_hub.serve.role.set(crate::app::Role::Hub).unwrap();
         let r = receive(&s_hub, Some("Bearer correct-horse-battery-staple"), &body);
         assert_eq!(r.code, 409, "{r:?}");
     }

@@ -40,7 +40,7 @@ fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
 
 /// Run one items command (`name` from the command table, without the slash).
 pub(super) fn handle(shared: &Shared, chat: i64, name: &str, args: &[&str]) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !items::enabled(&cfg) {
         return reply(chat, ITEMS_OFF);
     }
@@ -63,7 +63,7 @@ pub(super) fn handle_for_session(
     session_key: &str,
     cmd: &str,
 ) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !items::enabled(&cfg) {
         return reply(chat, ITEMS_OFF);
     }
@@ -439,7 +439,7 @@ pub(super) fn quick_reply(
     data: &str,
     message_id: Option<i64>,
 ) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let settle = |text: String, toast: &str| Outgoing {
         chat_id: chat,
         text,
@@ -518,7 +518,7 @@ pub(super) fn quick_reply(
 /// linked to the task. None while items are off, or when it could not be
 /// made: the task is queued either way, and an error is only logged.
 pub(super) fn item_for_new_task(shared: &Shared, chat: i64, key: &str, title: &str) -> Option<i64> {
-    if !items::enabled(&crate::util::read_or_recover(&shared.config)) {
+    if !items::enabled(&shared.config.read()) {
         return None;
     }
     let origin = super::watch::Target::here(chat).encode();

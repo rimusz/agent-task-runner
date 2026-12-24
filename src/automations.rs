@@ -261,7 +261,7 @@ pub fn until(now: Timestamp, at: Timestamp) -> String {
 /// for `atr doctor`. A reminder is marked sent before it is sent, so it
 /// goes at most once: a send that Telegram or Slack drops is not retried.
 pub fn on_tick(shared: &crate::app::Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !enabled(&cfg) {
         return;
     }
@@ -747,7 +747,7 @@ fn check_prs(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
                 pr_short(&a.spec)
             ))
         } else {
-            pr_outcome(cfg, &shared.config_path, &a.spec).and_then(|o| pr_message(&a, &o))
+            pr_outcome(cfg, &shared.config.path, &a.spec).and_then(|o| pr_message(&a, &o))
         };
         match msg {
             Some(text) => {
