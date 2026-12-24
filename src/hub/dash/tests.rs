@@ -5097,7 +5097,7 @@ global.document = {{
   querySelectorAll() {{ return []; }},
 }};
 global.localStorage = {{ getItem() {{ return null; }}, setItem() {{}} }};
-global.window = {{ matchMedia() {{ return {{ matches: false }}; }} }};
+global.window = {{ matchMedia() {{ return {{ matches: false }}; }}, addEventListener() {{}} }};
 global.setTimeout = () => 0;
 global.clearTimeout = () => {{}};
 const payload = {json_text};

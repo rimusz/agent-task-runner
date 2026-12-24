@@ -1337,11 +1337,10 @@ $("usage").addEventListener("click", e => {
 });
 $("tasks").addEventListener("click", e => {
   const th = e.target.closest("th.sortable");
-  if (th) { clearTimeout(composeTimer); composeTimer = null; toggleSort(th.dataset.sort); return; }
+  if (th) { cancelFlush(); toggleSort(th.dataset.sort); return; }
   const b = e.target.closest("button");
   if (!b) return;
-  clearTimeout(composeTimer);
-  composeTimer = null;
+  cancelFlush();
   const view = captureView();
   if (b.dataset.tab) Object.assign(work, {tab: b.dataset.tab, picked: true});
   paintWork();
@@ -1356,6 +1355,14 @@ $("tasks").addEventListener("keydown", e => {
 });
 let composing = false;
 let composeTimer = null;
+// A search redraw saved for when the current press is released.
+let flushOnRelease = null;
+// A control that paints itself drops any search redraw still pending.
+function cancelFlush() {
+  clearTimeout(composeTimer);
+  composeTimer = null;
+  flushOnRelease = null;
+}
 function flushSearch(at) {
   composeTimer = null;
   if (composing) return;
@@ -1373,16 +1380,13 @@ function flushSearch(at) {
   }
 }
 function applySearch(input) {
-  clearTimeout(composeTimer);
-  composeTimer = null;
+  cancelFlush();
   work.q = input.value;
   flushSearch(input.selectionStart);
 }
 $("tasks").addEventListener("compositionstart", e => {
   if (!e.target || e.target.id !== "q") return;
-  clearTimeout(composeTimer);
-  composeTimer = null;
-  flushOnRelease = null;
+  cancelFlush();
   composing = true;
 });
 $("tasks").addEventListener("input", e => {
@@ -1391,12 +1395,15 @@ $("tasks").addEventListener("input", e => {
 });
 // A press ends the IME session on pointerdown, but its click comes only on
 // release. Redrawing in between would replace the pressed button, and the
-// click would land on its parent, so a press holds the redraw until release.
-let pointerHeld = false;
-let flushOnRelease = null;
-document.addEventListener("pointerdown", () => { pointerHeld = true; }, true);
-function pointerReleased() {
-  pointerHeld = false;
+// click would land on its parent, so a press holds the redraw until the last
+// held pointer is released. Leaving the window drops the holds, since a
+// release outside it may never arrive.
+const heldPointers = new Set();
+document.addEventListener("pointerdown", e => { heldPointers.add(e.pointerId); }, true);
+function pointerReleased(e) {
+  if (e) heldPointers.delete(e.pointerId);
+  else heldPointers.clear();
+  if (heldPointers.size) return;
   const f = flushOnRelease;
   flushOnRelease = null;
   if (!f) return;
@@ -1406,6 +1413,7 @@ function pointerReleased() {
 }
 document.addEventListener("pointerup", pointerReleased, true);
 document.addEventListener("pointercancel", pointerReleased, true);
+window.addEventListener("blur", () => pointerReleased(null));
 function endComposition(input) {
   composing = false;
   work.q = input.value;
@@ -1415,7 +1423,7 @@ function endComposition(input) {
   // Defer the redraw so an activating click or Tab that ended the IME session
   // runs on the live DOM first and keeps focus on the activated control.
   const flush = () => flushSearch(at);
-  if (pointerHeld) flushOnRelease = flush;
+  if (heldPointers.size) flushOnRelease = flush;
   else composeTimer = setTimeout(flush, 0);
 }
 $("tasks").addEventListener("compositionend", e => {
@@ -1435,8 +1443,7 @@ function toTop() {
 $("tasks").addEventListener("change", e => {
   const f = e.target.dataset && e.target.dataset.filter;
   if (!f) return;
-  clearTimeout(composeTimer);
-  composeTimer = null;
+  cancelFlush();
   const view = captureView();
   work[f] = e.target.value;
   paintWork();
@@ -1473,8 +1480,7 @@ $("usage").addEventListener("click", e => {
 $("hero").addEventListener("click", e => {
   const b = e.target.closest("button[data-goto]");
   if (!b) return;
-  clearTimeout(composeTimer);
-  composeTimer = null;
+  cancelFlush();
   Object.assign(work, goTo(work, b.dataset.goto));
   paintWork();
   toTop();
