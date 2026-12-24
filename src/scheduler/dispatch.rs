@@ -496,7 +496,6 @@ pub(super) async fn dispatch_matching(
                 },
             );
         }
-        // Conditional on the pin the pick used: a changed label refuses it.
         match shared.db.claim_task_for(&task) {
             Ok(true) => {
                 pauses.clear(&key);

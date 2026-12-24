@@ -850,6 +850,7 @@ impl Db {
         Ok(n == 1)
     }
 
+    /// Claim conditional on the pin the pick used: a changed label refuses it.
     pub fn claim_task_for(&self, t: &Task) -> Result<bool> {
         self.claim_task_pinned(&t.key, &t.provider_hint, &t.model_override)
     }
