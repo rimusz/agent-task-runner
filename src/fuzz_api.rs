@@ -14,7 +14,12 @@ pub fn verdict(text: &str) {
         assert!(line.chars().count() <= 200, "verdict line too long");
     }
     let (_, findings) = crate::review_lane::parse(text);
-    assert!(!findings.is_empty() || text.to_ascii_uppercase().contains("VERDICT"));
+    // The review lane drops these marks before it looks for `VERDICT:`.
+    let bare: String = text
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>'))
+        .collect();
+    assert!(!findings.is_empty() || bare.to_ascii_uppercase().contains("VERDICT"));
     if let Some((_, Some(n), Some(m))) = crate::lane_result::parse_proof(text) {
         assert!(m > 0 && n <= m, "loop count {n}/{m}");
     }

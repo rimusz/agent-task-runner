@@ -213,7 +213,13 @@ proptest! {
     #[test]
     fn review_lane_never_panics_and_a_missing_line_is_changes(text in answer_text()) {
         let (v, findings) = review_lane::parse(&text);
-        if !text.to_ascii_uppercase().contains("VERDICT") {
+        // The review lane drops these marks before it looks for `VERDICT:`,
+        // so `V**ERDICT: PASS` is a verdict line.
+        let bare: String = text
+            .chars()
+            .filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>'))
+            .collect();
+        if !bare.to_ascii_uppercase().contains("VERDICT") {
             prop_assert_eq!(v, LaneVerdict::Changes);
             prop_assert!(findings.starts_with("No `VERDICT: PASS`"));
         }
@@ -230,7 +236,13 @@ proptest! {
         // Prose before the verdict line never names a verdict.
         let prose: String = prose
             .lines()
-            .filter(|l| !l.to_ascii_uppercase().contains("VERDICT"))
+            .filter(|l| {
+            let bare: String = l
+                .chars()
+                .filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>'))
+                .collect();
+            !bare.to_ascii_uppercase().contains("VERDICT")
+        })
             .collect::<Vec<_>>()
             .join("\n");
         let word = if pass { "pass" } else { "Changes" };
@@ -363,14 +375,35 @@ fn credit_line(suite: &'static [&'static str]) -> impl Strategy<Value = String> 
     ]
 }
 
-/// What `parse_progress` must find: the last word per flow run.
-fn credit_model(lines: &[String], suite: &[String]) -> (Vec<String>, Vec<String>) {
+/// What `parse_progress` must find: the last word per flow run, and the
+/// count (and minutes) of the last `LOOPS <n>` line with `n > 0`.
+type CreditModel = (Vec<String>, Vec<String>, Option<u32>, Option<f64>);
+
+fn credit_model(lines: &[String], suite: &[String]) -> CreditModel {
     let mut last: std::collections::BTreeMap<String, bool> = Default::default();
+    let (mut loops, mut minutes) = (None, None);
     for line in lines {
         let words: Vec<&str> = line
             .split(|c: char| c.is_whitespace() || c == ':')
             .filter(|w| !w.is_empty())
             .collect();
+        if words
+            .first()
+            .is_some_and(|w| w.eq_ignore_ascii_case("loops"))
+        {
+            if let Some(n) = words
+                .get(1)
+                .and_then(|w| w.parse::<u32>().ok())
+                .filter(|n| *n > 0)
+            {
+                loops = Some(n);
+                minutes = words
+                    .get(2)
+                    .and_then(|w| w.trim_end_matches("min").parse::<f64>().ok())
+                    .filter(|m| m.is_finite() && *m >= 0.0);
+            }
+            continue;
+        }
         let pass = match words.first().map(|w| w.to_ascii_lowercase()).as_deref() {
             Some("pass" | "passed") => true,
             Some("fail" | "failed") => false,
@@ -398,7 +431,7 @@ fn credit_model(lines: &[String], suite: &[String]) -> (Vec<String>, Vec<String>
             .map(|(k, _)| k.clone())
             .collect()
     };
-    (pick(true), pick(false))
+    (pick(true), pick(false), loops, minutes)
 }
 
 const SUITE: &[&str] = &["login", "checkout", "Search"];
@@ -410,12 +443,11 @@ proptest! {
     ) {
         let suite: Vec<String> = SUITE.iter().map(|s| s.to_string()).collect();
         let p = crate::proof_credit::parse_progress(&lines.join("\n"), &suite);
-        let (passed, failed) = credit_model(&lines, &suite);
+        let (passed, failed, loops, minutes) = credit_model(&lines, &suite);
         prop_assert_eq!(p.passed.iter().cloned().collect::<Vec<_>>(), passed);
         prop_assert_eq!(p.failed.iter().cloned().collect::<Vec<_>>(), failed);
-        prop_assert!(p.loops.is_none_or(|n| n > 0));
-        prop_assert!(p.loop_minutes.is_none_or(|m| m.is_finite() && m >= 0.0));
-        prop_assert!(p.loop_minutes.is_none() || p.loops.is_some());
+        prop_assert_eq!(p.loops, loops);
+        prop_assert_eq!(p.loop_minutes, minutes);
     }
 
     #[test]
