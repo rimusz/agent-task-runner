@@ -1769,6 +1769,7 @@ fn codex_operator_reviewer_choice_wins() {
         ),
         ("args", &["--config=approvals_reviewer=auto_review"]),
         ("extra_args", &["-c=approvals_reviewer=auto_review"]),
+        ("args", &["-capprovals_reviewer=auto_review"]),
     ];
     for (i, (slot, tokens)) in cases.iter().enumerate() {
         let mut p = stub("codex");

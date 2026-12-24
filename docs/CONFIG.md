@@ -784,7 +784,8 @@ them. To use your own file instead, set it as a provider override
 atr v0.1.35 and earlier sent `instructions_file`, which codex-cli ignores, so
 Codex ran on its own base prompt without atr's instructions.
 
-**Codex approvals reviewer.** Every Codex run (new and resumed) also gets
+**Codex approvals reviewer.** Every headless Codex run atr starts (new and
+resumed) also gets
 `-c approvals_reviewer="user"`. codex-cli 0.180 made eligible
 `workspace-write` sessions default to automatic approval review (`auto_review`,
 a reviewer model that judges sandbox escalation requests, which adds latency
@@ -799,7 +800,11 @@ pick the reviewer (`-c`/`--config approvals_reviewer=…`,
 `--approvals-reviewer`, `--approve-for-me`,
 `--dangerously-bypass-approvals-and-sandbox`). Prefer the override:
 `--approve-for-me` conflicts with the `-s` sandbox flag atr passes on new
-runs, so Codex rejects that command line.
+runs, so Codex rejects that command line. Only these provider-level choices
+count: a reviewer set in your global Codex `config.toml` or a Codex profile
+is overridden by atr's `-c` pin, so atr runs behave the same on every host.
+The pin covers atr's headless runs only. A native `/cli` handoff starts Codex
+without it, so Codex's own default applies there.
 
 **Grok rules.** For `kind = "grok"` providers atr passes that same stable
 prefix as the `--rules` value. Grok Build 1.0.89 `--help` defines

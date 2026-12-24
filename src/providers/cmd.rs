@@ -226,7 +226,7 @@ fn codex_override_sets(overrides: &[String], key: &str) -> bool {
 /// (`user`, `auto_review`; `guardian_subagent` is the old alias).
 pub const CODEX_APPROVALS_REVIEWER_KEY: &str = "approvals_reviewer";
 
-/// The `-c` override atr pins on every Codex run. Codex 0.180 made eligible
+/// The `-c` override atr pins on every headless Codex run. Codex 0.180 made eligible
 /// `workspace-write` sessions default to automatic approval review; pinning
 /// `user` keeps headless runs the same across Codex versions. A `-c`
 /// override (not the 0.180 `--approvals-reviewer` flag) so older CLIs that
@@ -250,9 +250,9 @@ fn codex_reviewer_chosen(p: &Provider) -> bool {
             || a.starts_with("--approvals-reviewer=")
             || *a == "--approve-for-me"
             || *a == "--dangerously-bypass-approvals-and-sandbox"
-            // `-c=k=v` / `--config=k=v`, one token.
+            // `--config=k=v`, `-c=k=v` or `-ck=v`, one token.
             || a.strip_prefix("--config=")
-                .or_else(|| a.strip_prefix("-c="))
+                .or_else(|| a.strip_prefix("-c").map(|r| r.strip_prefix('=').unwrap_or(r)))
                 .is_some_and(sets)
     });
     // `-c k=v` / `--config k=v`, two tokens.
