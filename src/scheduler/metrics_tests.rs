@@ -116,6 +116,13 @@ async fn a_run_is_counted_timed_and_logged_with_its_context() {
 
     // A line logged inside the run carries the run's context.
     let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    // The run's own lines do not repeat the span's fields.
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.matches("task=metrics-1").count() > 1),
+        "{text}"
+    );
     assert!(
         text.lines().any(
             |l| l.contains(" run: ") && l.ends_with("task=metrics-1 provider=claude lane=code")
@@ -203,4 +210,33 @@ async fn futures_poll_once<F: std::future::Future>(f: std::pin::Pin<&mut F>) {
         std::task::Poll::Ready(())
     })
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_work_spawned_from_a_run_logs_inside_its_span() {
+    use tracing::Instrument;
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .compact()
+        .finish();
+    let guard = crate::test_trace::set_default(subscriber);
+    let span = tracing::info_span!("run", task = "metrics-spawn", provider = "claude");
+    async {
+        crate::util::spawn_blocking_in_span(|| tracing::info!("from the blocking pool"))
+            .await
+            .unwrap();
+    }
+    .instrument(span)
+    .await;
+    drop(guard);
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l.contains(" run: from the blocking pool")
+                && l.ends_with("task=\"metrics-spawn\" provider=\"claude\"")),
+        "{text}"
+    );
 }

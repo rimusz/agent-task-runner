@@ -271,6 +271,11 @@ a { color: inherit; }
   <div id="today"></div>
 </section>
 <section class="card">
+  <h2>Runs since start</h2>
+  <p class="meta" id="runMeta"></p>
+  <div id="runPhases"></div>
+</section>
+<section class="card">
   <div class="card-head">
     <h2>Token savings</h2>
     <label class="meta">period
@@ -671,6 +676,7 @@ function paint(d) {
     {t:"cache hit %",tip:"share of input tokens served from the provider's prompt cache in the last 24 hours"}], today, r => [
     esc(r.provider), num(r.runs), num(r.success), num(r.input), num(r.cached), num(r.cache_write), num(r.output), usd(r.cost_usd), esc(r.hit)
   ], tTotal);
+  paintRuns(d.run_metrics || {});
   const sav = d.savings || {};
   let meta = (sav.label || sav.period || "") + " · " + (sav.from || "") + ".." + (sav.to || "");
   let metaHtml = esc(meta);
@@ -717,6 +723,28 @@ function paint(d) {
     const again = document.querySelector('table[data-id="' + back.id + '"] th[data-col="' + back.col + '"]');
     if (again) again.focus({preventScroll: true});
   }
+}
+function msText(ms) {
+  const n = Number(ms) || 0;
+  if (n < 1000) return n + "ms";
+  if (n < 60000) return (n / 1000).toFixed(1) + "s";
+  const s = Math.floor(n / 1000), m = Math.floor(s / 60);
+  return m < 60 ? m + "m " + (s % 60) + "s" : Math.floor(m / 60) + "h " + (m % 60) + "m";
+}
+// Run counters and phase times of this atr serve since it started (#557).
+function paintRuns(rm) {
+  const r = rm.runs || {};
+  const counts = o => Object.entries(o || {}).map(([k, n]) => esc(k) + " " + num(n)).join(" · ");
+  let meta = "since " + esc(rm.since_local || rm.since || "-") + " · " + num(r.started || 0) + " started · " +
+    num(r.finished || 0) + " finished · " + num(r.failed || 0) + " failed · " + num(r.in_progress || 0) + " in progress";
+  const lanes = counts(rm.lanes), outcomes = counts(rm.outcomes);
+  if (lanes) meta += " · lanes " + lanes;
+  if (outcomes) meta += " · outcomes " + outcomes;
+  $("runMeta").innerHTML = meta;
+  $("runPhases").innerHTML = rows("runPhases", ["phase", {t:"count",num:true}, {t:"avg",num:true}, {t:"max",num:true},
+    {t:"last",num:true}, {t:"total",num:true}], rm.phases || [], p => [
+    esc(p.phase), num(p.count), msText(p.avg_ms), msText(p.max_ms), msText(p.last_ms), msText(p.total_ms)
+  ]);
 }
 function savingsRuns(list) {
   const items = list.filter(r => Number(r.tokens_saved) > 0 || Number(r.cached) > 0);

@@ -605,19 +605,35 @@ pub fn snapshot_period(
         "savings": savings,
         "logs": tail_logs(&cfg, &secrets),
     });
+    add_process_fields(shared, &cfg, &mut v);
+    v
+}
+
+/// The dashboard fields that are on only some hosts or kept in this
+/// process's memory.
+fn add_process_fields(shared: &Shared, cfg: &Config, v: &mut Value) {
+    let tz = &cfg.display_timezone;
     // telegram agent: counts only, omitted entirely while the agent is off.
-    if let Some(extra) = crate::tgagent::dashboard_field(&cfg) {
+    if let Some(extra) = crate::tgagent::dashboard_field(cfg) {
         v["telegram_agent"] = extra;
     }
     // Items (#402): this process's (its bot's) items, only while on.
-    if crate::items::enabled(&cfg) {
-        let tz = &cfg.display_timezone;
+    if crate::items::enabled(cfg) {
         v["items"] = crate::items::dashboard_view(&shared.db, Timestamp::now(), &|t| tz.format(t));
     }
     // Hub: each worker's last pushed heartbeat. Worker: where it reports.
-    v["hub_heartbeats"] = json!(crate::hub_report::hub_status_json(&cfg, &shared.db));
-    v["hub_report"] = json!(crate::hub_report::worker_status_json(&cfg, &shared.db));
-    v
+    v["hub_heartbeats"] = json!(crate::hub_report::hub_status_json(cfg, &shared.db));
+    v["hub_report"] = json!(crate::hub_report::worker_status_json(cfg, &shared.db));
+    // Run counters and phase times of this `atr serve` (#557), with `since`
+    // also in the display time zone.
+    let mut runs = shared.run.metrics.to_json();
+    if let Some(t) = runs["since"]
+        .as_str()
+        .and_then(|s| s.parse::<Timestamp>().ok())
+    {
+        runs["since_local"] = json!(tz.format(t));
+    }
+    v["run_metrics"] = runs;
 }
 
 fn task_json(

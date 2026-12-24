@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{sleep, Instant};
+use tracing::Instrument;
 
 #[derive(Debug, Clone)]
 pub struct RunResult {
@@ -607,6 +608,17 @@ pub(crate) fn agent_command(spec: &crate::providers::CommandSpec) -> Command {
     cmd
 }
 
+/// The span a CLI turn logs in when no task run span is open (a lessons
+/// reflect turn): `task` and `provider`, as a run's lines have them (#557).
+/// Inside a run the run span already carries both, so this is no span.
+fn cli_span(task_key: &str, provider: &Provider) -> tracing::Span {
+    if tracing::Span::current().is_none() {
+        tracing::info_span!("cli", task = %task_key, provider = %provider.name)
+    } else {
+        tracing::Span::none()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_cli(
     db: &Db,
@@ -650,6 +662,7 @@ pub async fn run_cli(
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
         None,
     )
+    .instrument(cli_span(task_key, provider))
     .await
 }
 
@@ -698,6 +711,7 @@ async fn run_cli_with_wakeup_grace(
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
         None,
     )
+    .instrument(cli_span(task_key, provider))
     .await
 }
 
@@ -722,7 +736,7 @@ fn wire_claude_hooks(
     let script = match crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command) {
         Ok(dir) => dir.join("hooks").join("claude-hook.sh"),
         Err(e) => {
-            tracing::warn!(task = %task_key, "claude hooks not wired: {e:#}");
+            tracing::warn!("claude hooks not wired: {e:#}");
             return;
         }
     };
@@ -780,9 +794,7 @@ pub(crate) async fn run_cli_with_options(
         let dir = crate::plugin::ensure_plugin(&cfg.state_db, &cfg.plugin.test_command)?;
         let hook = format!("http://{}/hooks", cfg.listen.trim());
         tracing::info!(
-            task = %task_key,
             slot = task_slot(db, cfg, task_key),
-            provider = %provider.name,
             program = %provider.cli.display(),
             worktree = %worktree.display(),
             "starting CLI (grok stdio session)"
@@ -859,9 +871,7 @@ pub(crate) async fn run_cli_with_options(
     // Every line of a run names its task (#251): two runs that start in the
     // same second cannot be told apart by time.
     tracing::info!(
-        task = %task_key,
         slot,
-        provider = %provider.name,
         program = %spec.program.display(),
         args = ?display_args(&spec),
         worktree = %worktree.display(),
@@ -889,14 +899,14 @@ pub(crate) async fn run_cli_with_options(
         cmd.env(name, value);
     }
     if let Some(extra) = path_prepend {
-        apply_shadow_env(&mut cmd, cfg, worktree, task_key, extra)?;
+        apply_shadow_env(&mut cmd, cfg, worktree, extra)?;
     }
     // Busy host: cap cargo build/test parallelism for this agent's builds.
     {
         let heavy = crate::slots::live_heavy(cfg, db);
         let busy = crate::compute::build_env(&cfg.host, &crate::host::sample(), heavy, &spec.env);
         if !busy.is_empty() {
-            tracing::info!(task = %task_key, env = ?busy, "host busy: capping build parallelism");
+            tracing::info!(env = ?busy, "host busy: capping build parallelism");
         }
         for (k, v) in busy {
             cmd.env(k, v);
@@ -962,16 +972,19 @@ pub(crate) async fn run_cli_with_options(
     let stderr = child.stderr.take().context("cli stderr")?;
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_clone = err_buf.clone();
-    let stderr_handle = tokio::spawn(async move {
-        let mut lines = BoundedLines::new(BufReader::new(stderr));
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(mut buf) = err_clone.lock() {
-                push_capped_tail(&mut buf, &line, MAX_STDERR_BYTES);
+    let stderr_handle = tokio::spawn(
+        async move {
+            let mut lines = BoundedLines::new(BufReader::new(stderr));
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(mut buf) = err_clone.lock() {
+                    push_capped_tail(&mut buf, &line, MAX_STDERR_BYTES);
+                }
             }
         }
-    });
+        .in_current_span(),
+    );
 
-    let _stdin_writer = spawn_stdin_writer(spec.stdin_text, child.stdin.take(), task_key, run_id);
+    let _stdin_writer = spawn_stdin_writer(spec.stdin_text, child.stdin.take(), run_id);
 
     let mut lines = BoundedLines::new(BufReader::new(stdout));
     let mut usage = UsageNumbers::default();
@@ -1021,8 +1034,6 @@ pub(crate) async fn run_cli_with_options(
             if detected_at.elapsed() >= proof_stop_grace {
                 let (_, hit) = proof_stop_detected.take().expect("checked");
                 tracing::warn!(
-                    provider = %provider.name,
-                    task = %task_key,
                     run_id,
                     flow = %hit.flow,
                     path = %hit.path.display(),
@@ -1073,12 +1084,7 @@ pub(crate) async fn run_cli_with_options(
         let until_beat = next_beat.saturating_duration_since(now);
         let until_cap = run_cap.saturating_sub(started.elapsed());
         if until_cap.is_zero() {
-            tracing::warn!(
-                task = %task_key,
-                provider = %provider.name,
-                run_id,
-                "run wall-clock cap exceeded"
-            );
+            tracing::warn!(run_id, "run wall-clock cap exceeded");
             if let Some(h) = proof_scan.take() {
                 h.abort();
             }
@@ -1142,8 +1148,6 @@ pub(crate) async fn run_cli_with_options(
                 if let Ok(Some(hit)) = res {
                     if proof_stop_detected.is_none() {
                         tracing::warn!(
-                            provider = %provider.name,
-                            task = %task_key,
                             run_id,
                             flow = %hit.flow,
                             path = %hit.path.display(),
@@ -1162,8 +1166,6 @@ pub(crate) async fn run_cli_with_options(
                         if !saw_output {
                             // #540: how long the CLI took to say anything.
                             tracing::info!(
-                                task = %task_key,
-                                provider = %provider.name,
                                 run_id,
                                 ms = line_now.saturating_duration_since(started).as_millis() as u64,
                                 "first output from the CLI"
@@ -1243,7 +1245,7 @@ pub(crate) async fn run_cli_with_options(
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        tracing::warn!(task = %task_key, run_id, "stdout read: {e}");
+                        tracing::warn!(run_id, "stdout read: {e}");
                         break;
                     }
                 }
@@ -1292,7 +1294,6 @@ pub(crate) async fn run_cli_with_options(
                 }
                 if silence_is_live(saw_output, grew, files, wakeup_live) {
                     tracing::debug!(
-                        provider = %provider.name,
                         run_id,
                         descendant = grew,
                         worktree = worktree_files,
@@ -1314,16 +1315,12 @@ pub(crate) async fn run_cli_with_options(
                 }
                 let (outcome, class) = if !saw_output {
                     tracing::warn!(
-                        task = %task_key,
-                        provider = %provider.name,
                         run_id,
                         "startup timeout; no first output"
                     );
                     ("unavailable", ErrorClass::Unavailable)
                 } else {
                     tracing::warn!(
-                        task = %task_key,
-                        provider = %provider.name,
                         run_id,
                         "heartbeat timeout; killing process group"
                     );
@@ -1457,15 +1454,11 @@ pub(crate) async fn run_cli_with_options(
             // `atr serve` is stopping and killed this CLI itself, after it
             // ended the run and queued the task again (#292). Not a failure.
             tracing::info!(
-                provider = %provider.name,
-                task = %task_key,
                 exit = ?code,
                 "CLI ended by the stop of atr serve"
             );
         } else {
             tracing::warn!(
-                provider = %provider.name,
-                task = %task_key,
                 exit = ?code,
                 outcome,
                 stderr = %truncate(&stderr_text, 2000),
@@ -1523,13 +1516,7 @@ pub(crate) async fn run_cli_with_options(
 
 /// Shadow mode: put the `gh` shim first on PATH, drop GitHub tokens from the
 /// agent's env and point the shim at the real `gh`.
-fn apply_shadow_env(
-    cmd: &mut Command,
-    cfg: &Config,
-    worktree: &Path,
-    task_key: &str,
-    extra: &Path,
-) -> Result<()> {
+fn apply_shadow_env(cmd: &mut Command, cfg: &Config, worktree: &Path, extra: &Path) -> Result<()> {
     let mut path = extra.display().to_string();
     if let Ok(old) = std::env::var("PATH") {
         path.push(':');
@@ -1552,7 +1539,7 @@ fn apply_shadow_env(
                 cmd.env("ATR_SHADOW_GH_REAL", real.display().to_string());
             }
             Err(e) => {
-                tracing::error!(task = %task_key, "shadow gh resolve: {e:#}");
+                tracing::error!("shadow gh resolve: {e:#}");
                 anyhow::bail!("{e:#}");
             }
         }
@@ -1578,23 +1565,22 @@ impl Drop for AbortOnDrop {
 fn spawn_stdin_writer(
     text: Option<String>,
     stdin: Option<tokio::process::ChildStdin>,
-    task_key: &str,
     run_id: i64,
 ) -> Option<AbortOnDrop> {
     match (text, stdin) {
-        (Some(text), Some(mut stdin)) => {
-            let task = task_key.to_string();
-            Some(AbortOnDrop(tokio::spawn(async move {
+        (Some(text), Some(mut stdin)) => Some(AbortOnDrop(tokio::spawn(
+            async move {
                 let res = async {
                     stdin.write_all(text.as_bytes()).await?;
                     stdin.shutdown().await
                 }
                 .await;
                 if let Err(e) = res {
-                    tracing::debug!(task = %task, run_id, "stdin write: {e}");
+                    tracing::debug!(run_id, "stdin write: {e}");
                 }
-            })))
-        }
+            }
+            .in_current_span(),
+        ))),
         _ => None,
     }
 }
@@ -1717,8 +1703,6 @@ fn apply_event(
             }
             if let Some(ratio) = cache_hit_ratio(kind, usage) {
                 tracing::info!(
-                    task = %task_key,
-                    provider,
                     kind,
                     run_id,
                     hit = format!("{:.1}%", ratio * 100.0),
@@ -3378,13 +3362,13 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         assert_eq!(starts.len(), 2, "{logs}");
         assert!(
             starts[0].contains("INFO")
-                && starts[0].contains(" task=reh-alpha-40-ios ")
+                && starts[0].ends_with(" task=reh-alpha-40-ios provider=claude")
                 && starts[0].contains(" slot=\"testing\" ")
-                && starts[0].contains(" provider=claude "),
+                && !starts[0].contains("task=reh-alpha-40-ios task="),
             "{logs}"
         );
         assert!(
-            starts[1].contains(" task=t-1 ")
+            starts[1].ends_with(" task=t-1 provider=claude")
                 && starts[1].contains(" slot=\"coding\" ")
                 && starts[1].contains(&format!("worktree={}", wt.display())),
             "{logs}"
@@ -3402,8 +3386,8 @@ echo '{"type":"result","subtype":"success","result":"done","usage":{"input_token
         assert!(!hits.is_empty(), "{logs}");
         for hit in &hits {
             assert!(
-                hit.contains(" task=t-1 ")
-                    && hit.contains(" provider=\"claude\" ")
+                hit.ends_with(" task=t-1 provider=claude")
+                    && hit.matches("provider=").count() == 1
                     && hit.contains(&format!(" run_id={run_id} "))
                     && hit.contains("hit=\"75.0%\""),
                 "{logs}"
