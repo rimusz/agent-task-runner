@@ -522,7 +522,8 @@ async fn resolve_existing_pr_target(
                     // verdict, a finished PR too (the task is
                     // cancelled, so no needs-attention notify).
                     crate::output::maybe_post_code_pr_comment(
-                        shared,
+                        &shared.config,
+                        &shared.db,
                         cfg,
                         &key,
                         &crate::output::CodeEnding::NotDelivered {
@@ -1290,7 +1291,7 @@ async fn build_run_prompt(
     // Credit carry-over (#504): what earlier runs on this head and Dev
     // Client build already passed, and the file this run reports to.
     let run_credit = begin_run_proof_credit(
-        shared,
+        &shared.db,
         &key,
         cfg,
         assistant,
@@ -1462,7 +1463,7 @@ async fn build_run_prompt(
 
 #[allow(clippy::too_many_arguments)]
 async fn begin_run_proof_credit(
-    shared: &Arc<Shared>,
+    db: &Db,
     key: &str,
     cfg: &Config,
     assistant: bool,
@@ -1508,7 +1509,7 @@ async fn begin_run_proof_credit(
     let scope =
         crate::proof_scope::load_scope(task.repo.as_deref(), cfg.proof.scope_file.as_deref());
     crate::proof_credit::begin(
-        &shared.db,
+        db,
         crate::proof_credit::BeginIn {
             task_key: key,
             repo_id: &repo_id,
@@ -1750,7 +1751,7 @@ async fn launch_and_run_cli(
         let _ = tokio::task::spawn_blocking(move || {
             let build_now =
                 crate::proof_preflight::build(&crate::proof_preflight::HostProbe, lane, &id);
-            let passed = crate::lane_verdict::parse(&crate::output::last_text(&s2, &k2))
+            let passed = crate::lane_verdict::parse(&crate::output::last_text(&s2.db, &k2))
                 .is_some_and(|(v, _)| v == crate::lane_verdict::Verdict::Pass);
             crate::proof_credit::finish(&s2.db, &rc, &k2, run_id, build_now.as_deref(), passed);
         })
@@ -2181,7 +2182,7 @@ async fn evaluate_post_run_checks(
         && task.role != crate::compare::ARM_ROLE
     {
         let task_now = shared.db.get_task(&key)?.unwrap_or_else(|| task.clone());
-        let text = crate::output::last_text(shared, &key);
+        let text = crate::output::last_text(&shared.db, &key);
         crate::util::blocking_here(|| crate::output::noop_reason(cfg, &task_now, &text))
             .map(|why| crate::output::noop_report(&task_now, &why, &text))
     } else {
@@ -2394,7 +2395,7 @@ async fn dispatch_outcome(
                 .db
                 .set_degraded_until(&provider.name, None)
                 .or_log("db.set_degraded_until");
-            let text = crate::output::last_text(shared, &key);
+            let text = crate::output::last_text(&shared.db, &key);
             let diff = shared
                 .db
                 .get_task(&key)?
@@ -2411,7 +2412,7 @@ async fn dispatch_outcome(
             shared.db.set_stall_retries(&key, 0)?;
             shared.db.clear_retry(&key)?;
             shared.db.set_tried(&key, None)?;
-            let text = crate::output::last_text(shared, &key);
+            let text = crate::output::last_text(&shared.db, &key);
             let report = crate::output::check_only_modified_report(check_only_changes, &text);
             let diff = shared
                 .db
@@ -2431,7 +2432,7 @@ async fn dispatch_outcome(
         }
         "no_op" => {
             let report = noop.clone().unwrap_or_default();
-            let model_text = crate::output::last_text(shared, &key);
+            let model_text = crate::output::last_text(&shared.db, &key);
             shared.db.set_stall_retries(&key, 0)?;
             shared.db.clear_retry(&key)?;
             shared.db.set_tried(&key, None)?;
@@ -2445,7 +2446,8 @@ async fn dispatch_outcome(
             tracing::warn!(task = %key, "{report}");
             notify_run(shared, cfg, notify::Event::NeedsAttention, &report, task);
             crate::output::maybe_post_code_pr_comment(
-                shared,
+                &shared.config,
+                &shared.db,
                 cfg,
                 &key,
                 &crate::output::CodeEnding::NotDelivered {
@@ -2570,7 +2572,8 @@ async fn dispatch_outcome(
             );
             notify_held_dependents(shared, cfg, &key, task.shadow);
             crate::output::maybe_post_code_pr_comment(
-                shared,
+                &shared.config,
+                &shared.db,
                 cfg,
                 &key,
                 &crate::output::CodeEnding::NotDelivered {
@@ -2579,7 +2582,7 @@ async fn dispatch_outcome(
                         .map(|t| t.branch.clone())
                         .unwrap_or_default(),
                     reason: "run was cancelled".into(),
-                    model_text: crate::output::last_text(shared, &key),
+                    model_text: crate::output::last_text(&shared.db, &key),
                 },
             );
         }
@@ -2681,11 +2684,12 @@ fn settle_proof_hard_fail_outcome(
         if deliver_report {
             if let Err(e) = crate::output::finalize_with_text(shared, key, Some(&report)) {
                 tracing::warn!(task = %key, "proof hard fail output delivery: {e:#}");
-                crate::output::capture_with(shared, key, Some(&report))
+                crate::output::capture_with(&shared.config, &shared.db, key, Some(&report))
                     .or_log("output.capture_with");
             }
         } else {
-            crate::output::capture_with(shared, key, Some(&report)).or_log("output.capture_with");
+            crate::output::capture_with(&shared.config, &shared.db, key, Some(&report))
+                .or_log("output.capture_with");
         }
     });
     shared.db.set_status(key, "failed")?;
@@ -2747,7 +2751,8 @@ async fn settle_other_outcome(
             result.snippet.clone()
         };
         crate::output::maybe_post_code_pr_comment(
-            shared,
+            &shared.config,
+            &shared.db,
             cfg,
             key,
             &crate::output::CodeEnding::NotDelivered {
@@ -2756,7 +2761,7 @@ async fn settle_other_outcome(
                     .map(|t| t.branch.clone())
                     .unwrap_or_default(),
                 reason: why,
-                model_text: crate::output::last_text(shared, key),
+                model_text: crate::output::last_text(&shared.db, key),
             },
         );
     }
@@ -2787,7 +2792,7 @@ async fn settle_success_outcome(
         .or_log("db.set_degraded_until");
     let v = verify.unwrap_or_default();
     if v.reason.as_deref() == Some("tests_modified") {
-        let model_text = crate::output::last_text(shared, &key);
+        let model_text = crate::output::last_text(&shared.db, &key);
         shared.db.set_status(&key, "needs_attention")?;
         notify_run(
             shared,
@@ -2797,7 +2802,8 @@ async fn settle_success_outcome(
             task,
         );
         crate::output::maybe_post_code_pr_comment(
-            shared,
+            &shared.config,
+            &shared.db,
             cfg,
             &key,
             &crate::output::CodeEnding::NotDelivered {
@@ -2830,7 +2836,7 @@ async fn settle_success_outcome(
             );
             shared.run.kick.notify_waiters();
         } else if retry {
-            let model_text = crate::output::last_text(shared, &key);
+            let model_text = crate::output::last_text(&shared.db, &key);
             shared.db.set_status(&key, "needs_attention")?;
             notify_run(
                 shared,
@@ -2840,7 +2846,8 @@ async fn settle_success_outcome(
                 task,
             );
             crate::output::maybe_post_code_pr_comment(
-                shared,
+                &shared.config,
+                &shared.db,
                 cfg,
                 &key,
                 &crate::output::CodeEnding::NotDelivered {
@@ -2883,7 +2890,7 @@ async fn settle_success_outcome(
                 shared.run.kick.notify_waiters();
             }
             ReviewAfter::Attention => {
-                let model_text = crate::output::last_text(shared, &key);
+                let model_text = crate::output::last_text(&shared.db, &key);
                 shared.db.set_status(&key, "needs_attention")?;
                 notify_run(
                     shared,
@@ -2893,7 +2900,8 @@ async fn settle_success_outcome(
                     task,
                 );
                 crate::output::maybe_post_code_pr_comment(
-                    shared,
+                    &shared.config,
+                    &shared.db,
                     cfg,
                     &key,
                     &crate::output::CodeEnding::NotDelivered {
@@ -3057,7 +3065,7 @@ async fn finalize_after_outcome(
         && noop.is_none()
         && !task.check_only
     {
-        crate::util::blocking_here(|| crate::output::capture(shared, &key))
+        crate::util::blocking_here(|| crate::output::capture(&shared.config, &shared.db, &key))
             .or_log("output.capture");
     }
     if assistant {
@@ -3227,7 +3235,7 @@ fn refuse_pr_code_target(
             model_text: String::new(),
         }
     };
-    crate::output::maybe_post_code_pr_comment(shared, cfg, key, &ending);
+    crate::output::maybe_post_code_pr_comment(&shared.config, &shared.db, cfg, key, &ending);
     Ok(())
 }
 

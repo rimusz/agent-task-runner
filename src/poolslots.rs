@@ -7,7 +7,7 @@
 //! longer than `[worktree] held_slot_release_after` is released the same way
 //! by itself (#364, [`auto_release`], from the once-a-minute gc tick).
 
-use crate::app::Shared;
+use crate::app::{Caches, Shared};
 use crate::config::{Config, Provider};
 use crate::db::{Db, SlotHolder, Task};
 use anyhow::{bail, Result};
@@ -497,16 +497,21 @@ pub fn held_note(h: &HeldSlot, now: Timestamp) -> String {
 /// rest or started, or a slot was released: [`Db::pool_hold_fingerprint`])
 /// or the list is older than [`HELD_MAX_STALE`];
 /// [`refresh_held_in_background`] keeps it fresh between reads.
-pub fn held_json_cached(shared: &Shared, cfg: &Config, now: Timestamp) -> serde_json::Value {
-    let print = shared.db.pool_hold_fingerprint().ok();
-    let cached = print.and_then(|p| shared.caches.held_slots.get(HELD_MAX_STALE, p));
+pub fn held_json_cached(
+    db: &Db,
+    caches: &Caches,
+    cfg: &Config,
+    now: Timestamp,
+) -> serde_json::Value {
+    let print = db.pool_hold_fingerprint().ok();
+    let cached = print.and_then(|p| caches.held_slots.get(HELD_MAX_STALE, p));
     let holders = match cached {
         Some(h) => h,
-        None => read_holders(shared, print).unwrap_or_default(),
+        None => read_holders(db, caches, print).unwrap_or_default(),
     };
     held_rows(
         cfg,
-        &held_from(cfg, &shared.db, holders, now).unwrap_or_default(),
+        &held_from(cfg, db, holders, now).unwrap_or_default(),
         now,
     )
 }
@@ -581,16 +586,16 @@ pub fn refresh_held_in_background(shared: std::sync::Arc<Shared>) {
         }
         let _done = Done(&shared.caches.held_slots.busy);
         let print = shared.db.pool_hold_fingerprint().ok();
-        let _ = read_holders(&shared, print);
+        let _ = read_holders(&shared.db, &shared.caches, print);
     });
 }
 
 /// Read the holders (`git` per parked tree) and keep them under `print`,
 /// the db fingerprint taken before the read.
-fn read_holders(shared: &Shared, print: Option<u64>) -> Result<Vec<SlotHolder>> {
-    let h = shared.db.held_pool_slots()?;
+fn read_holders(db: &Db, caches: &Caches, print: Option<u64>) -> Result<Vec<SlotHolder>> {
+    let h = db.held_pool_slots()?;
     if let Some(p) = print {
-        shared.caches.held_slots.put(p, h.clone());
+        caches.held_slots.put(p, h.clone());
     }
     Ok(h)
 }

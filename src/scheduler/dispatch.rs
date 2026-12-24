@@ -209,7 +209,8 @@ fn fail_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db::Task)
         .map(|t| t.branch)
         .unwrap_or_default();
     crate::output::maybe_post_code_pr_comment(
-        shared,
+        &shared.config,
+        &shared.db,
         cfg,
         key,
         &crate::output::CodeEnding::NotDelivered {
@@ -218,7 +219,7 @@ fn fail_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db::Task)
                 "per-task wall-clock cap exceeded ({}s)",
                 cfg.task_timeout.as_secs()
             ),
-            model_text: crate::output::last_text(shared, key),
+            model_text: crate::output::last_text(&shared.db, key),
         },
     );
     notify_run(
@@ -668,7 +669,7 @@ pub fn record_task_timeout(shared: &Arc<Shared>, cfg: &Config, task: &crate::db:
         .db
         .finish_run(run_id, "task_timeout", None)
         .or_log("db.finish_run");
-    crate::output::capture(shared, key).or_log("output.capture");
+    crate::output::capture(&shared.config, &shared.db, key).or_log("output.capture");
     if cfg.lessons_enabled_for(task) {
         crate::lessons::spawn_reflect(
             shared.clone(),
@@ -741,13 +742,14 @@ pub(super) fn fail_strict(
         .map(|t| t.branch)
         .unwrap_or_default();
     crate::output::maybe_post_code_pr_comment(
-        shared,
+        &shared.config,
+        &shared.db,
         cfg,
         &task.key,
         &crate::output::CodeEnding::NotDelivered {
             branch,
             reason: reason.to_string(),
-            model_text: crate::output::last_text(shared, &task.key),
+            model_text: crate::output::last_text(&shared.db, &task.key),
         },
     );
 }
@@ -792,7 +794,8 @@ pub(super) fn fail_model_pin(
         }
     }
     shared.db.set_status(key, "failed").or_log("db.set_status");
-    crate::output::capture_with(shared, key, Some(&text)).or_log("output.capture_with");
+    crate::output::capture_with(&shared.config, &shared.db, key, Some(&text))
+        .or_log("output.capture_with");
     notify_run(
         shared,
         cfg,
@@ -839,7 +842,7 @@ pub fn fail_strict_arm(
         }
     }
     shared.db.set_status(key, "failed").or_log("db.set_status");
-    crate::output::capture(shared, key).or_log("output.capture");
+    crate::output::capture(&shared.config, &shared.db, key).or_log("output.capture");
     notify_run(
         shared,
         cfg,

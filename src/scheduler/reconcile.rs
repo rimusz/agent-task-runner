@@ -312,7 +312,7 @@ pub async fn reconcile_loop(shared: std::sync::Arc<Shared>) {
         let cfg = shared.config.snapshot();
         // The hub service (#549: it may run its own assistant's turns) never
         // judges a runner lock (#231).
-        crate::runnerlock::maintain_for(&shared, &cfg);
+        crate::runnerlock::maintain_for(&shared.db, &shared.serve, &cfg);
     }
 }
 

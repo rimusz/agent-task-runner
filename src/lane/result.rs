@@ -7,8 +7,8 @@
 //! (no git, no prompt text), and the hub turns it into `atr/review-cli`,
 //! `atr/review-agy`, `atr/ios` and `atr/android` on that commit.
 
-use crate::app::Shared;
-use crate::db::Task;
+use crate::app::ConfigHandle;
+use crate::db::{Db, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -34,11 +34,11 @@ pub struct LaneVerdict {
 }
 
 /// Store `v` as `key`'s verdict (replacing an earlier run's).
-pub fn record(shared: &Shared, key: &str, v: &LaneVerdict) {
+pub fn record(db: &Db, key: &str, v: &LaneVerdict) {
     let Ok(json) = serde_json::to_string(v) else {
         return;
     };
-    if let Err(e) = shared.db.meta_set(&format!("{META}{key}"), &json) {
+    if let Err(e) = db.meta_set(&format!("{META}{key}"), &json) {
         tracing::warn!(task = %key, "lane verdict: {e:#}");
     }
 }
@@ -109,8 +109,8 @@ fn proof_line(line: &str) -> Option<(String, Option<u32>, Option<u32>)> {
 /// Record the verdict of a finished proof lane task that ran on a known
 /// commit (a pull request head). Other tasks, and an answer that names no
 /// verdict, record nothing.
-pub fn note_proof(shared: &Shared, task: &Task, text: &str) {
-    let cfg = shared.config.snapshot();
+pub fn note_proof(config: &ConfigHandle, db: &Db, task: &Task, text: &str) {
+    let cfg = config.snapshot();
     if !crate::slots::is_proof_lane(&cfg, task) {
         return;
     }
@@ -131,7 +131,7 @@ pub fn note_proof(shared: &Shared, task: &Task, text: &str) {
         return;
     };
     record(
-        shared,
+        db,
         &task.key,
         &LaneVerdict {
             lane: lane.to_string(),

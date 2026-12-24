@@ -1,7 +1,7 @@
 //! Per-task result capture and delivery.
 
-use crate::app::Shared;
-use crate::db::Task;
+use crate::app::{ConfigHandle, Shared};
+use crate::db::{Db, Task};
 use crate::task::{OutputKind, SourceKind, WorkspaceKind};
 use crate::util::GitRun;
 use crate::util::ResultLogExt;
@@ -9,7 +9,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-pub fn result_payload(shared: &Shared, task: &Task) -> Value {
+pub fn result_payload(config: &ConfigHandle, db: &Db, task: &Task) -> Value {
     let raw_diff = if !has_stored_diff(&task.result_diff) {
         task.worktree
             .as_deref()
@@ -18,10 +18,10 @@ pub fn result_payload(shared: &Shared, task: &Task) -> Value {
     } else {
         task.result_diff.clone()
     };
-    build_result_payload(shared, task, raw_diff)
+    build_result_payload(config, db, task, raw_diff)
 }
 
-pub async fn result_payload_async(shared: &Shared, task: &Task) -> Value {
+pub async fn result_payload_async(config: &ConfigHandle, db: &Db, task: &Task) -> Value {
     let raw_diff = if !has_stored_diff(&task.result_diff) {
         if let Some(wt) = task.worktree.clone() {
             tokio::task::spawn_blocking(move || git_diff(Path::new(&wt)))
@@ -33,14 +33,14 @@ pub async fn result_payload_async(shared: &Shared, task: &Task) -> Value {
     } else {
         task.result_diff.clone()
     };
-    build_result_payload(shared, task, raw_diff)
+    build_result_payload(config, db, task, raw_diff)
 }
 
-fn build_result_payload(shared: &Shared, task: &Task, raw_diff: String) -> Value {
-    let cfg = shared.config.snapshot();
-    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
+fn build_result_payload(config: &ConfigHandle, db: &Db, task: &Task, raw_diff: String) -> Value {
+    let cfg = config.snapshot();
+    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&config.path));
     let raw_text = if task.result_text.trim().is_empty() {
-        last_text(shared, &task.key)
+        last_text(db, &task.key)
     } else {
         task.result_text.clone()
     };
@@ -78,12 +78,12 @@ pub fn with_task_model(mut view: Value, task: &Task) -> Value {
     view
 }
 
-pub fn last_text(shared: &Shared, key: &str) -> String {
-    let runs = shared.db.list_runs(Some(key)).unwrap_or_default();
+pub fn last_text(db: &Db, key: &str) -> String {
+    let runs = db.list_runs(Some(key)).unwrap_or_default();
     let Some(last) = runs.last() else {
         return String::new();
     };
-    let events = shared.db.events_for_run(last.id).unwrap_or_default();
+    let events = db.events_for_run(last.id).unwrap_or_default();
     crate::handoff::last_assistant_text(&events).unwrap_or_default()
 }
 
@@ -118,19 +118,24 @@ pub fn git_diff(wt: &Path) -> String {
     }
 }
 
-pub fn capture(shared: &Shared, key: &str) -> Result<Value> {
-    capture_with(shared, key, None)
+pub fn capture(config: &ConfigHandle, db: &Db, key: &str) -> Result<Value> {
+    capture_with(config, db, key, None)
 }
 
 /// Like [`capture`], with the result text given instead of read from the
 /// task's own last run (a compare parent has no runs of its own).
-pub(crate) fn capture_with(shared: &Shared, key: &str, text: Option<&str>) -> Result<Value> {
-    let Some(task) = shared.db.get_task(key)? else {
+pub(crate) fn capture_with(
+    config: &ConfigHandle,
+    db: &Db,
+    key: &str,
+    text: Option<&str>,
+) -> Result<Value> {
+    let Some(task) = db.get_task(key)? else {
         anyhow::bail!("unknown task {key}");
     };
     let text = match text {
         Some(t) => t.to_string(),
-        None => last_text(shared, key),
+        None => last_text(db, key),
     };
     let diff = task
         .worktree
@@ -142,11 +147,11 @@ pub(crate) fn capture_with(shared: &Shared, key: &str, text: Option<&str>) -> Re
     } else {
         ""
     };
-    shared.db.set_task_result(key, &text, stored_diff, None)?;
+    db.set_task_result(key, &text, stored_diff, None)?;
     let mut task = task;
     task.result_text = text;
     task.result_diff = stored_diff.to_string();
-    Ok(build_result_payload(shared, &task, diff))
+    Ok(build_result_payload(config, db, &task, diff))
 }
 
 pub fn finalize(shared: &Shared, key: &str) -> Result<()> {
@@ -155,7 +160,7 @@ pub fn finalize(shared: &Shared, key: &str) -> Result<()> {
 
 /// Deliver `key`'s output, using `text` as the result text when given.
 pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Result<()> {
-    let payload = capture_with(shared, key, text)?;
+    let payload = capture_with(&shared.config, &shared.db, key, text)?;
     let Some(task) = shared.db.get_task(key)? else {
         return Ok(());
     };
@@ -165,7 +170,7 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
     // A proof lane's PASS / FLAKY / FAIL for the hub's `atr/ios` and
     // `atr/android` statuses (#356), check-only or not.
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    crate::lane_result::note_proof(shared, &task, text);
+    crate::lane_result::note_proof(&shared.config, &shared.db, &task, text);
     if task.check_only {
         // A check-only task started from chat (`/test <repo> <prompt>`,
         // `/add --check-only`) still answers that chat or Slack thread (#400).
@@ -186,12 +191,14 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
         OutputKind::Reply => deliver_reply(shared, &task, source, &payload),
         // A hub review lane (#356) posts its verdict comment; any other
         // `text` task keeps its result in atr only.
-        OutputKind::Text => crate::review_lane::deliver(shared, &task, &payload),
+        OutputKind::Text => {
+            crate::review_lane::deliver(&shared.config, &shared.db, &task, &payload)
+        }
         OutputKind::Webhook => post_webhook(&task.output_spec, &payload),
         OutputKind::Patch => write_patch(&task, workspace, &payload),
-        OutputKind::Branch => push_branch(shared, &task),
+        OutputKind::Branch => push_branch(&shared.config, &shared.db, &task),
         OutputKind::PullRequest => {
-            match open_pr(shared, &task, &payload) {
+            match open_pr(&shared.config, &shared.db, &task, &payload) {
                 Ok(Some(_)) if source == SourceKind::Telegram && !task.shadow => {
                     // Send the PR link back to the chat that asked for it.
                     if let Ok(Some(fresh)) = shared.db.get_task(&task.key) {
@@ -212,8 +219,8 @@ pub fn finalize_with_text(shared: &Shared, key: &str, text: Option<&str>) -> Res
             }
             Ok(())
         }
-        OutputKind::IssueComment => issue_comment(shared, &task, &payload),
-        OutputKind::Triage => record_triage(shared, &task, &payload),
+        OutputKind::IssueComment => issue_comment(&shared.config, &task, &payload),
+        OutputKind::Triage => record_triage(&shared.config, &task, &payload),
     }
 }
 
@@ -1009,9 +1016,8 @@ const UNDELIVERED_META: &str = "undelivered:";
 /// `reply` task keeps its edits in the worktree by design and still rests as
 /// `waiting`. A worker says so in `/status` (`tasks[].undelivered`), and a
 /// hub does not call a coding lane passed on it.
-pub fn note_undelivered(shared: &Shared, key: &str) {
-    let left = shared
-        .db
+pub fn note_undelivered(db: &Db, key: &str) {
+    let left = db
         .get_task(key)
         .ok()
         .flatten()
@@ -1024,9 +1030,9 @@ pub fn note_undelivered(shared: &Shared, key: &str) {
         .unwrap_or_default();
     let name = format!("{UNDELIVERED_META}{key}");
     // Nothing on record and nothing to say: no row.
-    let known = shared.db.meta_get(&name).ok().flatten().unwrap_or_default();
+    let known = db.meta_get(&name).ok().flatten().unwrap_or_default();
     if known != left {
-        if let Err(e) = shared.db.meta_set(&name, &left) {
+        if let Err(e) = db.meta_set(&name, &left) {
             tracing::warn!(task = %key, "undelivered note: {e:#}");
         }
     }
@@ -1194,9 +1200,8 @@ pub fn commit_pending(wt: &Path, task: &Task) -> Result<bool> {
 }
 
 /// The task's brief: its first message without atr's `# title` line.
-fn task_brief(shared: &Shared, task: &Task) -> String {
-    let first = shared
-        .db
+fn task_brief(db: &Db, task: &Task) -> String {
+    let first = db
         .all_messages(&task.key)
         .ok()
         .and_then(|m| m.into_iter().next())
@@ -1424,13 +1429,13 @@ fn patch_path(task: &Task) -> PathBuf {
 
 /// Scratch cleanup (same scope as a PR) then `commit_pending`. A clean tree
 /// makes no commit. Commit errors are logged; delivery still tries to push.
-fn commit_for_delivery(shared: &Shared, task: &Task, wt: &Path) {
-    let cfg = shared.config.snapshot();
+fn commit_for_delivery(config: &ConfigHandle, db: &Db, task: &Task, wt: &Path) {
+    let cfg = config.snapshot();
     if cfg
         .scratch
         .applies_to(task.provider.as_deref().and_then(|p| cfg.provider(p)))
     {
-        let c = crate::scratch::clean_for_task(&cfg, &shared.db, &task.key, &task.title, wt);
+        let c = crate::scratch::clean_for_task(&cfg, db, &task.key, &task.title, wt);
         if !c.dropped.is_empty() {
             tracing::info!(task = %task.key, "dropped scratch before commit: {}", c.dropped.join(", "));
         }
@@ -1452,15 +1457,15 @@ fn nothing_to_push(wt: &Path) -> bool {
     git_out(wt, &["rev-list", "--count", "@{upstream}..HEAD"]).is_some_and(|n| n.trim() == "0")
 }
 
-fn push_branch(shared: &Shared, task: &Task) -> Result<()> {
+fn push_branch(config: &ConfigHandle, db: &Db, task: &Task) -> Result<()> {
     let Some(wt) = task.worktree.as_deref().map(Path::new) else {
         anyhow::bail!("no worktree to push");
     };
     if !crate::worktree::is_git_repo(wt) {
         anyhow::bail!("branch output needs a git worktree");
     }
-    commit_for_delivery(shared, task, wt);
-    if let Some(target) = crate::target_branch::get(&shared.db, &task.key) {
+    commit_for_delivery(config, db, task, wt);
+    if let Some(target) = crate::target_branch::get(db, &task.key) {
         if !target.expected_head.is_empty() {
             push_head(task, wt, Some(&target))
         } else {
@@ -1803,17 +1808,22 @@ pub(crate) fn push_target_branch(
 /// (`atr:code` on a PR, #512) updates the open pull request of that branch:
 /// the push is the update, and its address is recorded. A new one is opened
 /// only against the task's `--base`, and never for an existing PR task.
-pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<Option<String>> {
-    let cfg = shared.config.snapshot();
+pub(crate) fn open_pr(
+    config: &ConfigHandle,
+    db: &Db,
+    task: &Task,
+    payload: &Value,
+) -> Result<Option<String>> {
+    let cfg = config.snapshot();
     let Some(wt) = task.worktree.as_deref().map(Path::new) else {
         return Ok(None);
     };
-    commit_for_delivery(shared, task, wt);
+    commit_for_delivery(config, db, task, wt);
     let gh_repo = cfg
         .repo_for_task(task)
         .map(|e| e.github)
         .filter(|g| !g.is_empty());
-    let target = crate::target_branch::get(&shared.db, &task.key);
+    let target = crate::target_branch::get(db, &task.key);
     let mut base = base_branch(&cfg, task);
     if let Some(t) = target.as_ref() {
         // The push is the update of the pull request: without it nothing is
@@ -1823,13 +1833,8 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
         } else {
             push_target_branch(task, wt, t)?;
         }
-        let pr = crate::target_branch::open_pr(
-            &cfg,
-            &shared.config.path,
-            wt,
-            gh_repo.as_deref(),
-            &t.branch,
-        );
+        let pr =
+            crate::target_branch::open_pr(&cfg, &config.path, wt, gh_repo.as_deref(), &t.branch);
         let resolved_url = match pr {
             Ok(Some(pr)) => Some(pr.url),
             Ok(None) if t.is_existing_pr() => {
@@ -1850,9 +1855,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
         };
         if let Some(url) = resolved_url {
             tracing::info!(task = %task.key, branch = %t.branch, pr = %url, "pushed to the branch of an open pull request");
-            shared
-                .db
-                .set_task_result(&task.key, &task.result_text, &task.result_diff, Some(&url))
+            db.set_task_result(&task.key, &task.result_text, &task.result_diff, Some(&url))
                 .or_log("db.set_task_result");
             return Ok(Some(url));
         }
@@ -1871,7 +1874,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
     let title = pr_title(task);
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let diffstat = git_out(wt, &["diff", "--stat", &format!("{base}...HEAD")]).unwrap_or_default();
-    let mut body = pr_body(task, &task_brief(shared, task), &diffstat, text);
+    let mut body = pr_body(task, &task_brief(db, task), &diffstat, text);
     body = with_dropped_note(body, &crate::scratch::recorded(wt));
     body = with_reverted_note(body, &crate::scratch::recorded_reverts(wt));
     let body = crate::public_text::scrub(&body);
@@ -1896,12 +1899,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
         args.push(g.clone());
     }
     let mut cmd = std::process::Command::new(&gh);
-    crate::gh_token::apply_std(
-        &mut cmd,
-        &cfg,
-        Some(&shared.config.path),
-        gh_repo.as_deref(),
-    );
+    crate::gh_token::apply_std(&mut cmd, &cfg, Some(&config.path), gh_repo.as_deref());
     let out = cmd
         .args(&args)
         .current_dir(wt)
@@ -1927,9 +1925,7 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
             if url.is_empty() {
                 return Ok(None);
             }
-            shared
-                .db
-                .set_task_result(&task.key, &task.result_text, &task.result_diff, Some(&url))
+            db.set_task_result(&task.key, &task.result_text, &task.result_diff, Some(&url))
                 .or_log("db.set_task_result");
             Ok(Some(url))
         }
@@ -1950,8 +1946,8 @@ pub(crate) fn open_pr(shared: &Shared, task: &Task, payload: &Value) -> Result<O
 }
 
 /// Suggest-only triage: write the suggestion to the local review list.
-fn record_triage(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
-    let cfg = shared.config.snapshot();
+fn record_triage(config: &ConfigHandle, task: &Task, payload: &Value) -> Result<()> {
+    let cfg = config.snapshot();
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let provider = task.provider.clone().unwrap_or_default();
     match crate::triage::record(&cfg, &task.key, &task.output_spec, text, &provider) {
@@ -1965,12 +1961,12 @@ fn record_triage(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
     Ok(())
 }
 
-fn issue_comment(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
+fn issue_comment(config: &ConfigHandle, task: &Task, payload: &Value) -> Result<()> {
     let Some(issue) = task.issue else {
         tracing::warn!(task = %task.key, "issue_comment output needs an issue number");
         return Ok(());
     };
-    let cfg = shared.config.snapshot();
+    let cfg = config.snapshot();
     let gh = crate::shadow::resolve_github_cli(&cfg.github.cli)
         .unwrap_or_else(|_| PathBuf::from(&cfg.github.cli));
     let body = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -1984,7 +1980,7 @@ fn issue_comment(shared: &Shared, task: &Task, payload: &Value) -> Result<()> {
     if let Err(e) = crate::triage::post_comment_max_for(
         &gh,
         &cfg,
-        Some(&shared.config.path),
+        Some(&config.path),
         repo.as_deref(),
         issue,
         "issue",
@@ -2149,7 +2145,8 @@ pub fn code_pr_comment_body(task_key: &str, ending: &CodeEnding) -> String {
 /// targets one (#512). No-op for plain issues, CLI tasks, shadow runs, or dry
 /// runs. A posting error is logged and never fails the scheduler.
 pub fn maybe_post_code_pr_comment(
-    shared: &Shared,
+    config: &ConfigHandle,
+    db: &Db,
     cfg: &crate::config::Config,
     key: &str,
     ending: &CodeEnding,
@@ -2157,14 +2154,13 @@ pub fn maybe_post_code_pr_comment(
     if cfg.dry_run {
         return;
     }
-    let Some(target) = crate::target_branch::get(&shared.db, key).filter(|t| t.is_existing_pr())
-    else {
+    let Some(target) = crate::target_branch::get(db, key).filter(|t| t.is_existing_pr()) else {
         return;
     };
     let Some(pr_number) = target.pr_number else {
         return;
     };
-    let Some(task) = shared.db.get_task(key).ok().flatten() else {
+    let Some(task) = db.get_task(key).ok().flatten() else {
         return;
     };
     if task.shadow {
@@ -2180,7 +2176,7 @@ pub fn maybe_post_code_pr_comment(
     if let Err(e) = crate::triage::post_comment_max_for(
         &gh,
         cfg,
-        Some(&shared.config.path),
+        Some(&config.path),
         repo.as_deref(),
         pr_number,
         "issue",
@@ -2407,13 +2403,13 @@ cli = "/bin/true"
     fn capture_stores_text_and_diff() {
         let e = env();
         task(&e, "o-cap", "text", "", "cli", "ALL DONE");
-        let v = capture(&e.shared, "o-cap").unwrap();
+        let v = capture(&e.shared.config, &e.shared.db, "o-cap").unwrap();
         assert_eq!(v["key"], "o-cap");
         assert!(v["text"].as_str().unwrap().contains("ALL DONE"), "{v}");
         assert!(v["diff"].as_str().unwrap().contains("+edited"), "{v}");
         let t = e.shared.db.get_task("o-cap").unwrap().unwrap();
         assert!(t.result_diff.contains("+edited"));
-        assert!(capture(&e.shared, "missing").is_err());
+        assert!(capture(&e.shared.config, &e.shared.db, "missing").is_err());
         // Text output delivers nothing anywhere.
         finalize(&e.shared, "o-cap").unwrap();
         assert!(gh_calls(&e).is_empty());
@@ -2859,7 +2855,7 @@ cli = "/bin/true"
         );
         task(&e, "o-ic-long", "issue_comment", "", "cli", "x");
         let t = e.shared.db.get_task("o-ic-long").unwrap().unwrap();
-        issue_comment(&e.shared, &t, &json!({ "text": long })).unwrap();
+        issue_comment(&e.shared.config, &t, &json!({ "text": long })).unwrap();
         let calls = gh_calls(&e);
         assert!(
             calls.contains("END-OF-LONG-ANSWER"),
@@ -3058,7 +3054,7 @@ cli = "/bin/true"
             key: "o-noissue".into(),
             ..Task::default()
         };
-        issue_comment(&e.shared, &t, &json!({"text": "x"})).unwrap();
+        issue_comment(&e.shared.config, &t, &json!({"text": "x"})).unwrap();
         assert!(gh_calls(&e).is_empty());
     }
 
@@ -3118,7 +3114,7 @@ cli = "/bin/true"
         let n = String::from_utf8_lossy(&n.stdout).trim().to_string();
         // Already committed and pushed: a second delivery must not add an empty commit.
         let t = e.shared.db.get_task("o-br").unwrap().unwrap();
-        push_branch(&e.shared, &t).unwrap();
+        push_branch(&e.shared.config, &e.shared.db, &t).unwrap();
         let n2 = Command::new("git")
             .args(["rev-list", "--count", "HEAD"])
             .current_dir(&e.repo)
@@ -3127,7 +3123,7 @@ cli = "/bin/true"
         assert_eq!(n, String::from_utf8_lossy(&n2.stdout).trim());
         // No worktree: error, not a panic.
         let t = Task::default();
-        assert!(push_branch(&e.shared, &t).is_err());
+        assert!(push_branch(&e.shared.config, &e.shared.db, &t).is_err());
     }
 
     #[test]
@@ -3179,7 +3175,9 @@ cli = "/bin/true"
         )
         .unwrap();
         let t = e.shared.db.get_task("o-exp").unwrap().unwrap();
-        let err = push_branch(&e.shared, &t).unwrap_err().to_string();
+        let err = push_branch(&e.shared.config, &e.shared.db, &t)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("expected"), "{err}");
         // Verify remote main was NOT updated.
         let remote_tip = crate::target_branch::remote_tip(&e.repo, "main").unwrap();
@@ -3197,7 +3195,7 @@ cli = "/bin/true"
             },
         )
         .unwrap();
-        push_branch(&e.shared, &t).unwrap();
+        push_branch(&e.shared.config, &e.shared.db, &t).unwrap();
         let new_tip = crate::target_branch::remote_tip(&e.repo, "main").unwrap();
         assert_ne!(new_tip, orig_tip);
     }
@@ -3277,7 +3275,9 @@ cli = "/bin/true"
         )
         .unwrap();
         let t = e.shared.db.get_task("o-fp").unwrap().unwrap();
-        let err = push_branch(&e.shared, &t).unwrap_err().to_string();
+        let err = push_branch(&e.shared.config, &e.shared.db, &t)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not a fast-forward descendant"), "{err}");
 
         // Case 2: local HEAD stays at expected_tip (nothing_to_push is true),
@@ -3299,7 +3299,9 @@ cli = "/bin/true"
             .unwrap()
             .success());
         assert!(nothing_to_push(&e.repo));
-        let err = push_branch(&e.shared, &t).unwrap_err().to_string();
+        let err = push_branch(&e.shared.config, &e.shared.db, &t)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not a fast-forward descendant"), "{err}");
     }
 
@@ -3478,7 +3480,7 @@ cli = "/bin/true"
             .success());
 
         crate::util::with_git_timeout(SHORT, || {
-            let payload = capture(&e.shared, "o-patch").unwrap();
+            let payload = capture(&e.shared.config, &e.shared.db, "o-patch").unwrap();
             assert_eq!(payload["diff"], GIT_DIFF_UNAVAILABLE);
             // The placeholder is never persisted in `tasks.result_diff`.
             let stored = e.shared.db.get_task("o-patch").unwrap().unwrap();
@@ -3507,7 +3509,7 @@ cli = "/bin/true"
             .unwrap()
             .success());
         let stored = e.shared.db.get_task("o-patch").unwrap().unwrap();
-        let recovered = result_payload(&e.shared, &stored);
+        let recovered = result_payload(&e.shared.config, &e.shared.db, &stored);
         assert!(
             recovered["diff"]
                 .as_str()

@@ -580,7 +580,7 @@ pub fn snapshot_period(
         "class_lists": cfg.class_lists_value(),
         "stats_today": stats_today,
         "health": health(&cfg, &shared.config.path, now),
-        "selfheal": crate::selfheal::status_json(shared),
+        "selfheal": crate::selfheal::status_json(&shared.config, &shared.db),
         "github_auth": crate::gh_token::status_json(&cfg, &shared.config.path, Timestamp::now()),
         "telegram_health": crate::telegram_health::status_json(&cfg, &shared.config.path, Timestamp::now()),
         "slack_health": crate::slack::health_status_json(&cfg, &shared.config.path, Timestamp::now()),

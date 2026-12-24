@@ -1,4 +1,4 @@
-use crate::app::Shared;
+use crate::app::{ConfigHandle, IntakeState, Shared};
 use crate::util::ResultLogExt;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -135,15 +135,15 @@ pub fn poller_change_line(prev: Option<&Poller>, now: &Poller) -> Option<String>
 /// The shortest gap between two polls, whatever `poll_interval` says.
 const MIN_POLL: Duration = Duration::from_secs(5);
 
-fn poller_now(shared: &Shared) -> Poller {
-    let cfg = shared.config.read();
-    poller_state(&cfg, shared.intake.paused.load(Ordering::Relaxed))
+fn poller_now(config: &ConfigHandle, intake: &IntakeState) -> Poller {
+    let cfg = config.read();
+    poller_state(&cfg, intake.paused.load(Ordering::Relaxed))
 }
 
 /// Log the poller's state when it differs from the one logged last.
 /// Returns true when it just turned on.
-fn note_poller(shared: &Shared, seen: &mut Option<Poller>) -> bool {
-    let now = poller_now(shared);
+fn note_poller(config: &ConfigHandle, intake: &IntakeState, seen: &mut Option<Poller>) -> bool {
+    let now = poller_now(config, intake);
     let Some(line) = poller_change_line(seen.as_ref(), &now) else {
         return false;
     };
@@ -156,7 +156,7 @@ fn note_poller(shared: &Shared, seen: &mut Option<Poller>) -> bool {
 pub async fn poll_loop(shared: Arc<Shared>) {
     let mut seen: Option<Poller> = None;
     loop {
-        note_poller(&shared, &mut seen);
+        note_poller(&shared.config, &shared.intake, &mut seen);
         let (enabled, interval) = {
             let cfg = shared.config.read();
             (
@@ -184,7 +184,7 @@ pub async fn poll_loop(shared: Arc<Shared>) {
             tokio::select! {
                 _ = tokio::time::sleep_until(wake) => break,
                 _ = shared.intake.wake.notified() => {
-                    if note_poller(&shared, &mut seen) {
+                    if note_poller(&shared.config, &shared.intake, &mut seen) {
                         break;
                     }
                 }
@@ -250,7 +250,7 @@ async fn poll_repo(
         );
     }
     for label in &watched {
-        match list_issues(shared, cfg, gh, github, label).await {
+        match list_issues(&shared.config, cfg, gh, github, label).await {
             Ok(found) => issues = merge_issues(issues, found),
             Err(e) => failed = Some(e),
         }
@@ -695,7 +695,7 @@ fn merge_issues(issues: Vec<Issue>, prs: Vec<Issue>) -> Vec<Issue> {
 }
 
 async fn list_kind(
-    shared: &Shared,
+    config: &ConfigHandle,
     cfg: &crate::config::Config,
     gh: &str,
     github: &str,
@@ -703,14 +703,14 @@ async fn list_kind(
     label: &str,
 ) -> Result<Vec<Issue>> {
     let mut cmd = Command::new(gh);
-    crate::gh_token::apply(&mut cmd, cfg, Some(&shared.config.path), Some(github));
+    crate::gh_token::apply(&mut cmd, cfg, Some(&config.path), Some(github));
     cmd.args(gh_labelled_list_args(kind, github, label));
     let out = crate::util::output_retry_busy_timeout(&mut cmd, std::time::Duration::from_secs(60))
         .await?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     crate::gh_token::observe_gh(
         cfg,
-        Some(&shared.config.path),
+        Some(&config.path),
         Some(github),
         out.status.success(),
         &stderr,
@@ -733,14 +733,14 @@ async fn list_kind(
 }
 
 async fn list_issues(
-    shared: &Shared,
+    config: &ConfigHandle,
     cfg: &crate::config::Config,
     gh: &str,
     github: &str,
     label: &str,
 ) -> Result<Vec<Issue>> {
-    let issues = list_kind(shared, cfg, gh, github, "issue", label).await?;
-    let prs = list_kind(shared, cfg, gh, github, "pr", label).await?;
+    let issues = list_kind(config, cfg, gh, github, "issue", label).await?;
+    let prs = list_kind(config, cfg, gh, github, "pr", label).await?;
     Ok(merge_issues(issues, prs))
 }
 
@@ -871,6 +871,7 @@ async fn ingest_comments(
 mod tests {
     use super::*;
     use crate::config::load_config;
+    use crate::db::Db;
     use std::sync::Arc;
 
     fn shared(dir: &std::path::Path, extra: &str) -> Arc<Shared> {
@@ -1504,8 +1505,8 @@ cli = "/bin/true"
         )
     }
 
-    fn task_keys(s: &Shared) -> Vec<String> {
-        s.db.list_tasks()
+    fn task_keys(db: &Db) -> Vec<String> {
+        db.list_tasks()
             .unwrap()
             .into_iter()
             .map(|t| t.key)
@@ -1527,7 +1528,7 @@ cli = "/bin/true"
             &repo_block("demo", "owner/demo", "for:atr, for:agnt"),
         );
         poll_once(&s).await.unwrap();
-        assert_eq!(task_keys(&s), vec!["demo-12"]);
+        assert_eq!(task_keys(&s.db), vec!["demo-12"]);
         let msgs = s.db.pending_messages("demo-12").unwrap();
         assert_eq!(msgs.iter().filter(|m| m.source == "github").count(), 1);
         // One list per label: gh would AND them on one call.
@@ -1546,7 +1547,7 @@ cli = "/bin/true"
             &repo_block("demo", "owner/demo", "for:atr,for:agnt"),
         );
         poll_once(&s).await.unwrap();
-        assert_eq!(task_keys(&s), vec!["demo-7"]);
+        assert_eq!(task_keys(&s.db), vec!["demo-7"]);
     }
 
     #[tokio::test]
@@ -1555,7 +1556,7 @@ cli = "/bin/true"
         label_answer(dir.path(), "for:agnt", &issue_json(7, &["for:agnt"]));
         let s = shared(dir.path(), &repo_block("demo", "owner/demo", "for:atr"));
         poll_once(&s).await.unwrap();
-        assert!(task_keys(&s).is_empty());
+        assert!(task_keys(&s.db).is_empty());
         let log = gh_log(dir.path());
         assert_eq!(log.matches("issue list").count(), 1, "{log}");
     }
@@ -1567,7 +1568,7 @@ cli = "/bin/true"
         let s = shared(dir.path(), "");
         s.config.write().github.label = "for:atr, for:agnt".into();
         poll_once(&s).await.unwrap();
-        assert_eq!(task_keys(&s), vec!["task-7"]);
+        assert_eq!(task_keys(&s.db), vec!["task-7"]);
     }
 
     #[tokio::test]
@@ -1584,7 +1585,7 @@ cli = "/bin/true"
         let repo = cfg.enabled_watch_repos().remove(0);
         let err = poll_repo(&s, &cfg, &gh, &repo).await.unwrap_err();
         assert!(err.to_string().contains("gh issue list failed"), "{err}");
-        assert_eq!(task_keys(&s), vec!["demo-7"]);
+        assert_eq!(task_keys(&s.db), vec!["demo-7"]);
     }
 
     fn shadow_block(enabled: bool, repo: &str) -> String {
@@ -1613,7 +1614,7 @@ cli = "/bin/true"
         );
         let s = shared(dir.path(), &extra);
         poll_once(&s).await.unwrap();
-        assert_eq!(task_keys(&s), vec!["other-12"]);
+        assert_eq!(task_keys(&s.db), vec!["other-12"]);
         let log = gh_log(dir.path());
         assert!(!log.to_ascii_lowercase().contains("owner/demo"), "{log}");
     }
@@ -1629,7 +1630,7 @@ cli = "/bin/true"
         );
         let s = shared(dir.path(), &extra);
         poll_once(&s).await.unwrap();
-        assert_eq!(task_keys(&s), vec!["demo-12"]);
+        assert_eq!(task_keys(&s.db), vec!["demo-12"]);
     }
 
     #[tokio::test]
@@ -1643,7 +1644,7 @@ cli = "/bin/true"
         );
         let s = shared(dir.path(), &extra);
         poll_once(&s).await.unwrap();
-        assert!(task_keys(&s).is_empty());
+        assert!(task_keys(&s.db).is_empty());
     }
 
     #[tokio::test]
@@ -1652,7 +1653,7 @@ cli = "/bin/true"
         write_issue(dir.path(), 12);
         let s = shared(dir.path(), &shadow_block(true, "owner/acme"));
         poll_once(&s).await.unwrap();
-        assert_eq!(task_keys(&s), vec!["task-12"]);
+        assert_eq!(task_keys(&s.db), vec!["task-12"]);
     }
 
     #[test]
@@ -2067,7 +2068,7 @@ echo '[]'
         let s = shared_with_pr_gh(dir.path(), LANE_EXTRA);
         poll_once(&s).await.unwrap();
 
-        let mut keys = task_keys(&s);
+        let mut keys = task_keys(&s.db);
         keys.sort();
         assert_eq!(
             keys,
@@ -2107,7 +2108,7 @@ echo '[]'
         let msg = err.to_string();
         assert!(msg.contains("gh pr list failed"), "{msg}");
         assert!(!msg.contains(&fake_token), "{msg}");
-        assert_eq!(task_keys(&s), vec!["demo-7"]);
+        assert_eq!(task_keys(&s.db), vec!["demo-7"]);
     }
 
     fn capture_info(f: impl FnOnce()) -> String {
@@ -2267,22 +2268,25 @@ echo '[]'
         let log = capture_info(|| {
             let mut seen = None;
             // Start, then two looks with nothing changed.
-            assert!(!note_poller(&s, &mut seen), "a start at boot polls anyway");
-            assert!(!note_poller(&s, &mut seen));
+            assert!(
+                !note_poller(&s.config, &s.intake, &mut seen),
+                "a start at boot polls anyway"
+            );
+            assert!(!note_poller(&s.config, &s.intake, &mut seen));
             // SIGHUP after `[github] enabled = false`.
             flip(false);
             s.reload().unwrap();
-            assert!(!note_poller(&s, &mut seen));
-            assert!(!note_poller(&s, &mut seen));
+            assert!(!note_poller(&s.config, &s.intake, &mut seen));
+            assert!(!note_poller(&s.config, &s.intake, &mut seen));
             // And back on: the loop is told to poll at once.
             flip(true);
             s.reload().unwrap();
-            assert!(note_poller(&s, &mut seen));
+            assert!(note_poller(&s.config, &s.intake, &mut seen));
             // Pause and resume.
             s.set_intake_paused(true);
-            assert!(!note_poller(&s, &mut seen));
+            assert!(!note_poller(&s.config, &s.intake, &mut seen));
             s.set_intake_paused(false);
-            assert!(note_poller(&s, &mut seen));
+            assert!(note_poller(&s.config, &s.intake, &mut seen));
         });
         let lines: Vec<&str> = log
             .lines()

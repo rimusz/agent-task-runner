@@ -787,7 +787,7 @@ async fn get_result(shared: &Shared, args: &Value) -> Result<Value, String> {
         .get_task(&key)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("unknown task {key}"))?;
-    let mut payload = crate::output::result_payload_async(shared, &t).await;
+    let mut payload = crate::output::result_payload_async(&shared.config, &shared.db, &t).await;
     payload["ok"] = json!(true);
     payload["timed_out"] = json!(false);
     Ok(payload)

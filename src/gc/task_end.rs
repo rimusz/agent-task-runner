@@ -10,7 +10,7 @@
 //! looks at the idle ones.
 
 use super::{under_root, GcReport};
-use crate::app::Shared;
+use crate::app::{ConfigHandle, Shared};
 use crate::config::{Config, TaskEndGc};
 use crate::db::{Db, Task};
 use crate::util::GitRun;
@@ -291,14 +291,14 @@ pub fn settle_ended(cfg: &Config, db: &Db, key: &str) -> Outcome {
 
 /// Tasks that came to rest in the last `window` without a run ending (a
 /// cancel from another process, the task timeout, a reconcile).
-pub(super) fn sweep_recent(shared: &Shared, window: Duration) {
-    let cfg = shared.config.snapshot();
+pub(super) fn sweep_recent(config: &ConfigHandle, db: &Db, window: Duration) {
+    let cfg = config.snapshot();
     if cfg.gc.on_task_end == TaskEndGc::Off {
         return;
     }
     let since = Timestamp::now()
         - SignedDuration::try_from(window).unwrap_or(SignedDuration::from_mins(15));
-    let Ok(tasks) = shared.db.list_tasks() else {
+    let Ok(tasks) = db.list_tasks() else {
         return;
     };
     for t in tasks {
@@ -312,7 +312,7 @@ pub(super) fn sweep_recent(shared: &Shared, window: Duration) {
         if !recent {
             continue;
         }
-        let outcome = settle(&cfg, &shared.db, &t.key, false);
+        let outcome = settle(&cfg, db, &t.key, false);
         log_outcome(&t.key, &outcome, true);
     }
 }

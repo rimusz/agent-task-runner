@@ -18,6 +18,7 @@
 //! hub sends one Telegram message for that `/status` state, to
 //! `[notify.tincan] default_agent` when that is set, not to a task owner.
 
+use crate::app::ServeState;
 use crate::config::Config;
 use crate::db::Db;
 use crate::hostcaps::RunnerLock;
@@ -276,17 +277,17 @@ pub fn status_snapshot(db: &Db, cfg: &Config) -> RunnerLock {
 /// judge anyone else's: its state db has none of the worker's tasks, so every
 /// reap file of a worker that keeps its state db in the same folder would look
 /// abandoned and the worker's live task processes would be stopped (#231).
-pub fn maintain_for(shared: &crate::app::Shared, cfg: &Config) {
-    if shared.role().runs_tasks() {
-        maintain(cfg, &shared.db);
+pub fn maintain_for(db: &Db, serve: &ServeState, cfg: &Config) {
+    if serve.role().runs_tasks() {
+        maintain(cfg, db);
     }
 }
 
 /// [`status_snapshot`] for a serve process: a hub-only process reports no
 /// runner lock and never clears one (see [`maintain_for`]).
-pub fn status_for(shared: &crate::app::Shared, cfg: &Config) -> RunnerLock {
-    if shared.role().runs_tasks() {
-        status_snapshot(&shared.db, cfg)
+pub fn status_for(db: &Db, serve: &ServeState, cfg: &Config) -> RunnerLock {
+    if serve.role().runs_tasks() {
+        status_snapshot(db, cfg)
     } else {
         crate::hostcaps::runner_lock(Path::new(""))
     }
@@ -323,7 +324,7 @@ pub fn shutdown_serve(shared: &crate::app::Shared) {
         }
         release_for_task(&cfg, key);
     }
-    maintain_for(shared, &cfg);
+    maintain_for(&shared.db, &shared.serve, &cfg);
 }
 
 fn reap_abandoned_locked(cfg: &Config, db: &Db) {
@@ -2346,8 +2347,8 @@ except Exception:
         let hub_cfg = hub.config.snapshot();
         assert_eq!(reap_dir(&hub_cfg), reap_dir(&w.cfg));
 
-        maintain_for(&hub, &hub_cfg);
-        let snap = status_for(&hub, &hub_cfg);
+        maintain_for(&hub.db, &hub.serve, &hub_cfg);
+        let snap = status_for(&hub.db, &hub.serve, &hub_cfg);
         assert!(!snap.configured && !snap.stale, "{snap:?}");
         assert_eq!(hub.status_json()["runner_lock"]["configured"], false);
         shutdown_serve(&hub);
@@ -2360,7 +2361,7 @@ except Exception:
 
         // The same calls in a process that runs tasks still reap (role both).
         let both = crate::app::Shared::open(hub_path.clone()).unwrap();
-        maintain_for(&both, &hub_cfg);
+        maintain_for(&both.db, &both.serve, &hub_cfg);
         wait_dead(pid);
     }
 
