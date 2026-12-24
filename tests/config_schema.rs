@@ -205,6 +205,27 @@ fn every_row_default_is_what_serde_gives() {
             }
             continue;
         }
+        if k.default == Dflt::Unset && !matches!(k.place, Place::Placeholder) {
+            // Not set is an `Option` that is `None`: any value changes it.
+            let some = match k.ty {
+                "string" => "\"\"",
+                "array" => "[]",
+                "bool" => "false",
+                "integer" => "0",
+                "float" => "0.0",
+                _ => continue,
+            };
+            let base = (t.parse)(t.seed).unwrap();
+            if (t.parse)(&format!("{}{} = {some}\n", t.seed, k.key)).as_deref()
+                == Some(base.as_str())
+            {
+                problems.push(format!(
+                    "[{}] {} is marked unset but has a default",
+                    k.table, k.key
+                ));
+            }
+            continue;
+        }
         let Dflt::Value(v) = k.default else { continue };
         let base = (t.parse)(t.seed).unwrap_or_else(|| panic!("[{}] does not read", k.table));
         let with = (t.parse)(&format!("{}{} = {v}\n", t.seed, k.key));
