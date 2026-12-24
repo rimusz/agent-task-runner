@@ -60,7 +60,7 @@ curl -fsSL "https://github.com/rimusz/agent-task-runner/releases/download/v$ver/
 mkdir -p ~/.local/bin && install -m 755 /tmp/atr ~/.local/bin/atr
 ```
 
-No Intel Mac build: use `cargo install --git https://github.com/rimusz/agent-task-runner`.
+No Intel Mac build: use `cargo install --git https://github.com/rimusz/agent-task-runner` (needs Rust 1.95 or newer).
 Arch, Omarchy and Asahi notes: [docs/INSTALL.md](docs/INSTALL.md).
 </details>
 

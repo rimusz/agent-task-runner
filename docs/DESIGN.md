@@ -208,7 +208,7 @@ config points at a local custom-model gateway.
 | Claude Code | `claude -p --output-format stream-json --verbose --permission-mode <mode>` | `--resume <sid>` | `permission_mode` is TOML (example: `bypassPermissions`). Without it, headless Claude cannot edit files. |
 | Grok Build | `grok --prompt-file=… --output-format streaming-json --always-approve --cwd <wt>` | `-r <sid>` | New sessions use `--session-id <uuid>` so a stall can resume. |
 | Cursor CLI | `cursor-agent -p --force --output-format stream-json` | `--resume <chatId>` | Needs the desktop session (login keychain). |
-| Codex CLI | `codex exec --json -C <wt> -s workspace-write -m <model>` | `codex exec resume <uuid>` | ChatGPT sign-in. Example override: `-c model_provider="openai"`. |
+| Codex CLI | `codex exec --json -C <wt> -s workspace-write -m <model> -c approvals_reviewer="user"` | `codex exec resume <uuid>` | ChatGPT sign-in. Example override: `-c model_provider="openai"`. The reviewer pin keeps the automatic approval review default of codex-cli 0.180 off (#637); an operator `approvals_reviewer` choice wins. |
 | OpenCode | file prompt + `opencode` | session id | Preset keys stay in `shadow.env`. |
 | Antigravity CLI | `agy --output-format stream-json --input-format stream-json --dangerously-skip-permissions` (stdin `user` event) | `--conversation <id>` | Personal Google accounts. https://antigravity.google/docs/cli/headless |
 | Gemini CLI (legacy) | `gemini --output-format stream-json --skip-trust --approval-mode yolo` (prompt on stdin) | `--resume <sid>` | `--prompt`/`-p` is a string flag, not Claude's boolean print mode. `--yolo` is deprecated. |
