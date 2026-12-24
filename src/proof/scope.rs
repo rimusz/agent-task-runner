@@ -453,12 +453,13 @@ fn parse_positive(raw: &str) -> Option<u64> {
     (n > 0).then_some(n)
 }
 
+/// `text` after `prefix`, ignoring ASCII case. `get`, not slicing: a label
+/// such as `🐛` has no char boundary at the prefix length and is simply not
+/// a match.
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&text[prefix.len()..])
-    } else {
-        None
-    }
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
 }
 
 pub fn repo_basename(repo: &str) -> String {
@@ -1565,6 +1566,10 @@ mod tests {
     fn pr_identity_precedence_helpers() {
         assert_eq!(pr_from_labels("for:atr, pr-347, proof"), Some(347));
         assert_eq!(pr_from_labels("PR:12"), Some(12));
+        // A label with no char boundary at the prefix length is not a match
+        // (it panicked before).
+        assert_eq!(pr_from_labels("🐛, aaé, pr-9"), Some(9));
+        assert_eq!(pr_from_labels("🐛"), None);
         assert_eq!(pr_from_body("pr: 88\n"), Some(88));
         assert_eq!(
             pr_from_body("see https://github.com/acme/app-repo/pull/15/files"),

@@ -1,0 +1,47 @@
+# cargo-fuzz targets for the atr parsers (#557). Not part of the main build
+# and not run in CI; see README.md.
+[package]
+name = "atr-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+atr = { path = ".." }
+
+# Its own workspace, so `cargo build` / `cargo test --all` at the repo root
+# never build it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "verdict"
+path = "fuzz_targets/verdict.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "provider_stream"
+path = "fuzz_targets/provider_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "labels"
+path = "fuzz_targets/labels.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
