@@ -1540,19 +1540,23 @@ fn append_digest_list(out: &mut String, heading: &str, items: Vec<String>) {
     }
 }
 
-pub fn daily_summary_text(shared: &Shared) -> String {
-    let cfg = shared.config.snapshot();
+pub fn daily_summary_text(config: &ConfigHandle, db: &Db) -> String {
+    let cfg = config.snapshot();
     let tz =
         super::notify_batch::parse_daily_spec(&cfg.telegram.daily_summary, &cfg.display_timezone)
             .map(|(_, _, z)| z)
             .unwrap_or_else(|| cfg.display_timezone.clone());
-    daily_summary_text_for(shared, &tz)
+    daily_summary_text_for(config, db, &tz)
 }
 
-pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz) -> String {
-    let cfg = shared.config.snapshot();
+pub(crate) fn daily_summary_text_for(
+    config: &ConfigHandle,
+    db: &Db,
+    tz: &crate::tz::DisplayTz,
+) -> String {
+    let cfg = config.snapshot();
     let day = tz.today();
-    let tasks = shared.db.list_tasks().unwrap_or_default();
+    let tasks = db.list_tasks().unwrap_or_default();
     // The shared default window (#403): the last 24 hours, not the calendar day.
     let window = crate::period::DEFAULT;
     let since = window
@@ -1595,7 +1599,7 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
         .filter(|t| matches!(t.status.as_str(), "needs_attention" | "failed") && is_today(t))
     {
         let reason = digest_task_reason(t);
-        let owner = crate::notify::task_sent_back_to(&cfg, &shared.db, t);
+        let owner = crate::notify::task_sent_back_to(&cfg, db, t);
         let state = match (&owner, t.status.as_str()) {
             (Some(o), _) => format!("sent back to {o}"),
             (None, "needs_attention") => "needs you".to_string(),
@@ -1640,8 +1644,7 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
         .iter()
         .filter(|t| matches!(t.status.as_str(), "done" | "waiting") && is_today(t))
         .map(|t| {
-            let last_outcome = shared
-                .db
+            let last_outcome = db
                 .list_runs(Some(&t.key))
                 .ok()
                 .and_then(|rs| rs.into_iter().last())
@@ -1679,16 +1682,12 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
 
     // The provider lines cover the same window as the task line above: the
     // rows recorded (and runs started) since `since`, not the calendar day.
-    let usage = shared
-        .db
+    let usage = db
         .usage_by_day_range_since(&tz.day(since), &day, tz, None, Some(since))
         .unwrap_or_default();
-    let mut runs = shared
-        .db
-        .runs_on_day(tz, &tz.day(since))
-        .unwrap_or_default();
+    let mut runs = db.runs_on_day(tz, &tz.day(since)).unwrap_or_default();
     if tz.day(since) != day {
-        runs.extend(shared.db.runs_on_day(tz, &day).unwrap_or_default());
+        runs.extend(db.runs_on_day(tz, &day).unwrap_or_default());
     }
     runs.retain(|r| crate::tz::DisplayTz::parse_utc(&r.started).is_some_and(|t| t >= since));
     let now = crate::clock::Clock::system().now();
@@ -1722,7 +1721,7 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
                     )
             })
             .count();
-        let view = crate::reported::provider_usage_view(&shared.db, &p.name);
+        let view = crate::reported::provider_usage_view(db, &p.name);
         let raw_plan = crate::dashboard::dashboard_usage_line(&p.name, &view, tz, now);
         let plan_suffix = human_usage_line(&raw_plan)
             .map(|l| format!(" · {l}"))
@@ -1732,7 +1731,7 @@ pub(crate) fn daily_summary_text_for(shared: &Shared, tz: &crate::tz::DisplayTz)
             p.name, cost
         ));
     }
-    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
+    let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&config.path));
     let redacted = crate::dashboard::redact_secret_values(&out, &secrets);
     sanitize_full(&redacted, &[])
 }

@@ -19,9 +19,9 @@
 //! system prompt on resume (`--system-prompt-snapshot`, on by default), which
 //! is why atr's resume does not re-pass `--append-system-prompt-file`.
 
-use crate::app::Shared;
+use crate::app::{RunState, Shared};
 use crate::config::{Config, Provider};
-use crate::db::Task;
+use crate::db::{Db, Task};
 use crate::duration::parse_duration;
 use crate::providers::{CommandSpec, ParsedEvent, UsageNumbers};
 use anyhow::{bail, Context, Result};
@@ -363,9 +363,13 @@ fn parse_ts(s: &str) -> Option<Timestamp> {
 }
 
 /// Everything [`decide`] needs for one task, read from the DB.
-pub fn candidate(shared: &Shared, task: &Task, provider: &Provider) -> Result<Candidate> {
-    let db = &shared.db;
-    let busy = crate::util::lock_or_recover(&shared.run.inflight).contains_key(&task.key)
+pub fn candidate(
+    db: &Db,
+    run_state: &RunState,
+    task: &Task,
+    provider: &Provider,
+) -> Result<Candidate> {
+    let busy = crate::util::lock_or_recover(&run_state.inflight).contains_key(&task.key)
         || db.open_run_for_task(&task.key)?.is_some()
         || !db.pending_messages(&task.key)?.is_empty();
     let session = db.task_session(&task.key, &provider.name)?;
@@ -411,7 +415,7 @@ pub async fn tick(shared: &Arc<Shared>) -> Result<u32> {
         }
         for p in &providers {
             let kw = p.keepwarm.as_ref().expect("filtered");
-            let c = candidate(shared, &task, p)?;
+            let c = candidate(&shared.db, &shared.run, &task, p)?;
             if decide(kw, &p.name, &c, Timestamp::now()) != Decision::Ping {
                 continue;
             }
