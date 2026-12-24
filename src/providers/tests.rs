@@ -1683,6 +1683,107 @@ fn codex_always_skips_git_repo_check() {
 }
 
 #[test]
+fn codex_pins_user_approvals_reviewer() {
+    // #637: Codex 0.180 defaults eligible workspace-write sessions to
+    // automatic approval review. atr pins the reviewer with a `-c` override
+    // (accepted by CLIs older than the 0.180 `--approvals-reviewer` flag) so
+    // headless runs do not change across Codex versions.
+    let p = stub("codex");
+    for session in [None, Some("thr-1")] {
+        let spec = build_command(
+            &p,
+            Path::new("/wt"),
+            Path::new("/wt/.atr/prompt.md"),
+            "hi",
+            session,
+            false,
+        );
+        let pins: Vec<_> = spec
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "-c" && w[1].starts_with("approvals_reviewer="))
+            .collect();
+        assert_eq!(
+            pins,
+            vec![["-c".to_string(), "approvals_reviewer=\"user\"".to_string()]],
+            "session={session:?} args={:?}",
+            spec.args
+        );
+        assert!(!spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("--approvals-reviewer")));
+    }
+    let new = build_command(
+        &p,
+        Path::new("/wt"),
+        Path::new("/wt/.atr/prompt.md"),
+        "hi",
+        None,
+        false,
+    );
+    let mut want: Vec<String> = [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        "/wt",
+        "-s",
+        "workspace-write",
+        "-m",
+        "m",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for ov in &p.config_overrides {
+        want.push("-c".into());
+        want.push(ov.clone());
+    }
+    want.push("-c".into());
+    want.push("approvals_reviewer=\"user\"".into());
+    assert_eq!(new.args, want);
+}
+
+#[test]
+fn codex_operator_reviewer_choice_wins() {
+    let cases: [fn(&mut Provider); 6] = [
+        |p| {
+            p.config_overrides
+                .push("approvals_reviewer=\"auto_review\"".into())
+        },
+        |p| p.config_overrides.push(" approvals_reviewer = user".into()),
+        |p| {
+            p.extra_args
+                .extend(["--approvals-reviewer".into(), "auto_review".into()])
+        },
+        |p| p.extra_args.push("--approvals-reviewer=auto_review".into()),
+        |p| p.args.push("--approve-for-me".into()),
+        |p| {
+            p.extra_args
+                .extend(["-c".into(), "approvals_reviewer=auto_review".into()])
+        },
+    ];
+    for (i, set) in cases.iter().enumerate() {
+        let mut p = stub("codex");
+        set(&mut p);
+        let spec = build_command(
+            &p,
+            Path::new("/wt"),
+            Path::new("/wt/.atr/prompt.md"),
+            "hi",
+            None,
+            false,
+        );
+        assert!(
+            !spec.args.iter().any(|a| a == "approvals_reviewer=\"user\""),
+            "case {i}: {:?}",
+            spec.args
+        );
+    }
+}
+
+#[test]
 fn grok_usage_cost_is_ticks_not_dollars() {
     // Regression: costUsdTicks is 1e-10 USD; reading it as dollars made
     // ~19k tokens show as $126.

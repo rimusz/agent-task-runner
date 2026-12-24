@@ -212,10 +212,43 @@ pub const CODEX_INSTRUCTIONS_KEY: &str = "model_instructions_file";
 
 /// True when a `-c` override already sets Codex's base instructions.
 pub(super) fn codex_overrides_instructions(overrides: &[String]) -> bool {
-    overrides.iter().any(|ov| {
-        ov.split_once('=')
-            .is_some_and(|(k, _)| k.trim() == CODEX_INSTRUCTIONS_KEY)
-    })
+    codex_override_sets(overrides, CODEX_INSTRUCTIONS_KEY)
+}
+
+/// True when a `-c key=value` override sets `key`.
+fn codex_override_sets(overrides: &[String], key: &str) -> bool {
+    overrides
+        .iter()
+        .any(|ov| ov.split_once('=').is_some_and(|(k, _)| k.trim() == key))
+}
+
+/// codex-cli config key that picks who reviews approval requests
+/// (`user`, `auto_review`; `guardian_subagent` is the old alias).
+pub const CODEX_APPROVALS_REVIEWER_KEY: &str = "approvals_reviewer";
+
+/// The `-c` override atr pins on every Codex run. Codex 0.180 made eligible
+/// `workspace-write` sessions default to automatic approval review; pinning
+/// `user` keeps headless runs the same across Codex versions. A `-c`
+/// override (not the 0.180 `--approvals-reviewer` flag) so older CLIs that
+/// know the key accept it too.
+pub const CODEX_APPROVALS_REVIEWER_PIN: &str = "approvals_reviewer=\"user\"";
+
+/// True when the operator already chose the approvals reviewer, through a
+/// `-c approvals_reviewer=...` override or a reviewer flag in `args` /
+/// `extra_args`. atr then leaves the choice alone.
+fn codex_reviewer_chosen(p: &Provider) -> bool {
+    let cli: Vec<&String> = p.args.iter().chain(&p.extra_args).collect();
+    let flag = cli.iter().any(|a| {
+        a.as_str() == "--approvals-reviewer"
+            || a.starts_with("--approvals-reviewer=")
+            || a.as_str() == "--approve-for-me"
+            || a.as_str() == "--dangerously-bypass-approvals-and-sandbox"
+    });
+    let cli_override = cli.windows(2).any(|w| {
+        w[0].as_str() == "-c"
+            && codex_override_sets(std::slice::from_ref(w[1]), CODEX_APPROVALS_REVIEWER_KEY)
+    });
+    flag || cli_override || codex_override_sets(&p.config_overrides, CODEX_APPROVALS_REVIEWER_KEY)
 }
 
 pub(super) fn build_codex(
@@ -264,6 +297,10 @@ pub(super) fn build_codex(
     for ov in &p.config_overrides {
         args.push("-c".into());
         args.push(ov.clone());
+    }
+    if !codex_reviewer_chosen(p) {
+        args.push("-c".into());
+        args.push(CODEX_APPROVALS_REVIEWER_PIN.into());
     }
     // `model_instructions_file` replaces Codex's built-in base prompt with
     // atr's stable prefix (codex-cli renamed `experimental_instructions_file`
