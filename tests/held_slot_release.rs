@@ -25,12 +25,7 @@ async fn harness(claude: &str) -> Harness {
     )
     .await;
     h.patient(Stall::Never);
-    h.shared
-        .config
-        .write()
-        .unwrap()
-        .worktree
-        .held_slot_release_after = Some(Duration::from_secs(3600));
+    h.shared.config.write().worktree.held_slot_release_after = Some(Duration::from_secs(3600));
     h
 }
 
@@ -57,7 +52,7 @@ async fn a_slot_held_past_the_threshold_is_released_and_its_work_saved() {
     let wt = task.worktree.clone().expect("the task is on a pool slot");
     assert!(wt.contains("/.atr/wt/claude-"), "{wt}");
 
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     let held = atr::poolslots::held(&cfg, &h.shared.db, Timestamp::now()).unwrap();
     assert_eq!(held.len(), 1, "the undelivered edit holds the slot");
     assert_eq!(held[0].holder.task, "demo-364");

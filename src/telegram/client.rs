@@ -2,9 +2,7 @@ use super::*;
 use crate::util::ResultLogExt;
 
 pub(super) fn send_all(shared: &Shared, text: &str, markup: Option<Value>) {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };
@@ -462,7 +460,7 @@ pub fn interim_working_text(agent_name: Option<&str>) -> String {
 }
 
 pub fn configured_agent_name(shared: &Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config);
+    let cfg = shared.config.read();
     let name = cfg.telegram.agent.name.trim();
     if name.is_empty() {
         THINKING_NAME_FALLBACK.to_string()
@@ -646,9 +644,7 @@ pub fn edit_hub_interim(
         let Some((id, t, _)) = interim_get(shared, chat) else {
             return false;
         };
-        let cfg = crate::util::read_or_recover(&shared.config)
-            .telegram
-            .clone();
+        let cfg = shared.config.read().telegram.clone();
         let Some(token) = bot_token(&cfg) else {
             return false;
         };
@@ -666,9 +662,7 @@ pub fn edit_hub_interim(
 
 /// #525, hub side: send a message a worker answered outside a chat update.
 pub fn send_from_hub(shared: &Shared, o: Outgoing) {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     send_outgoing(shared, &cfg, o);
 }
 
@@ -691,9 +685,7 @@ fn assistant_started_inner(shared: &Shared, key: &str, provider: &str) {
     let Some(chat) = chat_from_assistant_key(key) else {
         return;
     };
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };

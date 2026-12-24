@@ -2883,7 +2883,7 @@ impl Hub<'_> {
 /// to the chat at once, not after that pass's GitHub and worker reads (#540).
 /// Both stop together when this future is dropped.
 pub async fn run_loop(shared: Arc<crate::app::Shared>) {
-    warn_plain_http_workers(&crate::util::read_or_recover(&shared.config).clone());
+    warn_plain_http_workers(&shared.config.snapshot());
     tokio::join!(pass_loop(shared.clone()), chat_reply_loop(shared));
 }
 
@@ -2921,7 +2921,7 @@ pub(crate) async fn chat_reply_loop(shared: Arc<crate::app::Shared>) {
         } else {
             shared.fleet.hub_link.chat_pushed().await;
         }
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if !cfg.hub.enabled {
             retry = false;
             continue;
@@ -2950,7 +2950,7 @@ async fn pass_loop(shared: Arc<crate::app::Shared>) {
     let mut last_pr_watch: Option<Instant> = None;
     let mut announced = false;
     loop {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if !cfg.hub.enabled {
             last_intake = None;
             last_outcome = None;
@@ -3001,7 +3001,7 @@ async fn pass_loop(shared: Arc<crate::app::Shared>) {
                     .unwrap_or_else(|_| c.github.cli.clone());
                 let real_gh = RealGh {
                     cfg: &c,
-                    config_path: &s.config_path,
+                    config_path: &s.config.path,
                     gh,
                 };
                 let status = RealStatus { shared: s.clone() };

@@ -85,7 +85,7 @@ pub fn stop_runs_begin(shared: &Shared) -> Vec<StoppedRun> {
         .iter()
         .map(|(k, i)| (k.clone(), i.clone()))
         .collect();
-    let resume = crate::util::read_or_recover(&shared.config).restart.resume;
+    let resume = shared.config.read().restart.resume;
     let mut runs = Vec::new();
     for (key, info) in &inflight {
         let queued = resume
@@ -121,7 +121,7 @@ pub fn stop_runs_begin(shared: &Shared) -> Vec<StoppedRun> {
 /// the ones that had no open run when the stop began. Returns the number of
 /// tasks this stop queued again, with the ones of step 2.
 pub fn stop_runs_finish(shared: &Shared, runs: &[StoppedRun]) -> usize {
-    let resume = crate::util::read_or_recover(&shared.config).restart.resume;
+    let resume = shared.config.read().restart.resume;
     let mut queued = runs.iter().filter(|r| r.queued).count();
     if !resume {
         return queued;

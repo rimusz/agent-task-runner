@@ -525,7 +525,9 @@ pub fn holder(shared: &Shared, chat: i64, skip: &[String]) -> Option<WorkerEntry
     if skip.contains(&turn.worker) {
         return None;
     }
-    crate::util::read_or_recover(&shared.config)
+    shared
+        .config
+        .read()
         .workers
         .iter()
         .find(|w| w.enabled && !w.local && w.name == turn.worker)
@@ -698,7 +700,7 @@ pub fn settle_before_routing(shared: &Shared, chat: i64, thread: Option<i64>, te
     else {
         return false;
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let Some(w) = cfg
         .workers
         .iter()
@@ -797,7 +799,7 @@ fn fresh_view_within(
 /// Hub side: look at every turn the hub tends once. Shows its state on its
 /// "thinking" message and moves one queued too long. Blocking.
 pub fn tend_turns(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let turns = shared.db.meta_with_prefix(META_TURN).unwrap_or_default();
     for (id, raw) in turns {
         let meta = format!("{META_TURN}{id}");
@@ -1446,7 +1448,7 @@ pub async fn tend_loop(shared: std::sync::Arc<Shared>) {
         tokio::time::sleep(TEND_EVERY).await;
         // #549: a hub that runs the assistant itself places no turn.
         let on = routes_here(&shared) && {
-            let cfg = crate::util::read_or_recover(&shared.config);
+            let cfg = shared.config.read();
             !cfg.hub.assistant_hosts.is_empty() && !super::assistant::local_mode(&cfg)
         };
         if !on {

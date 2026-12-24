@@ -11,7 +11,7 @@ fn skills_off_answer_off_and_read_no_folder() {
     let shared = harness_shared();
     assert_eq!(say(&shared, "/skills").text, skills_cmds::SKILLS_OFF);
     assert_eq!(say(&shared, "/skill release").text, skills_cmds::SKILLS_OFF);
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let mut prefix = String::new();
     extend_assistant_prefix(&cfg, &mut prefix);
     assert!(!prefix.contains("## Local skills"));
@@ -42,7 +42,7 @@ fn skills_on_list_show_and_reach_the_prompt() {
         .text
         .starts_with("no skill nope"));
     assert_eq!(say(&shared, "/skill").text, "usage: /skill <name>");
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let mut prefix = String::new();
     extend_assistant_prefix(&cfg, &mut prefix);
     assert!(

@@ -17,7 +17,7 @@ async fn harness(answer: &str) -> Harness {
     let h = Harness::with_providers(&[("claude", true, "assistant")], "127.0.0.1:0").await;
     fs::write(h.fake_dir.join("assistant.txt"), answer).unwrap();
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         cfg.telegram.enabled = true;
         cfg.telegram.allowed_chat_ids = vec![42];
         cfg.telegram.assistant.enabled = true;

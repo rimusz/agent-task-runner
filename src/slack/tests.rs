@@ -185,7 +185,7 @@ fn start_mock_slack_http(
 #[test]
 fn config_default_off_and_rejects_raw_tokens() {
     let (shared, _dir) = shared_with("");
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     assert!(!cfg.slack.enabled);
     assert!(cfg.slack.allowed_user_ids.is_empty());
     assert!(cfg.slack.events.is_empty());
@@ -529,7 +529,7 @@ enabled = true
     assert!(shared.intake.paused.load(Ordering::Relaxed));
 
     // 3. /remember in Slack creates pending Confirm and writes nothing until confirmed.
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let rem_out = handle_envelope(
         &shared,
         &slack_dm_envelope("U_OWNER", "D_MAIN", "/remember deploys on Tuesday"),
@@ -676,7 +676,7 @@ context_files = ["{root}/brain.md"]
     assert_eq!(task.source_kind, "slack");
 
     // Same persona + shared notes context_files are injected for the assistant.
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let mut prefix = String::new();
     crate::telegram::extend_assistant_prefix(&cfg, &mut prefix);
     assert!(prefix.contains("Name: AtrBot"), "{prefix}");
@@ -780,7 +780,7 @@ api_base = "{base}"
 channel = "C_ALERTS"
 "#
     ));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     // Filtered out event (Start) -> does NOT post.
     notify::emit(&cfg, Event::Start, "started t1", false, None);
     // Allowed event (Failed) -> posts once.
@@ -877,10 +877,10 @@ api_base = "{ok_base}"
 channel = "C_ALERTS"
 "#
     ));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     // The running service has connected (see `doctor_reports_what_the_running_service_sees`).
-    write_health(&shared.config_path, 0, None);
-    let check_ok = doctor_check(&cfg, &shared.config_path);
+    write_health(&shared.config.path, 0, None);
+    let check_ok = doctor_check(&cfg, &shared.config.path);
     let _ = h_ok.join();
     assert_eq!(check_ok.status, crate::doctor::Status::Ok, "{check_ok:?}");
     assert!(check_ok.detail.contains("socket ok"), "{}", check_ok.detail);
@@ -907,7 +907,7 @@ channel = "C_ALERTS"
     );
     let mut fail_cfg = cfg.clone();
     fail_cfg.slack.api_base = fail_base;
-    let check_fail = doctor_check(&fail_cfg, &shared.config_path);
+    let check_fail = doctor_check(&fail_cfg, &shared.config.path);
     let _ = h_fail.join();
     assert_eq!(check_fail.status, crate::doctor::Status::Fail);
     assert!(
@@ -926,12 +926,12 @@ channel = "C_ALERTS"
     }
 
     // 4. Health log file, status_json(), and dashboard::snapshot() never leak tokens!
-    let _ = std::fs::remove_file(health::state_path(&shared.config_path));
+    let _ = std::fs::remove_file(health::state_path(&shared.config.path));
     health::observe_socket(
-        &shared.config_path,
+        &shared.config.path,
         Some(&format!("auth failed with {bot_tok} and {app_tok}")),
     );
-    let health_file = std::fs::read_to_string(health::state_path(&shared.config_path)).unwrap();
+    let health_file = std::fs::read_to_string(health::state_path(&shared.config.path)).unwrap();
     assert!(!health_file.contains(&bot_tok), "{health_file}");
     assert!(!health_file.contains(&app_tok), "{health_file}");
 
@@ -1085,11 +1085,7 @@ api_base = "{http_base}"
     );
     assert!(msgs[0].1.contains("D_WS"), "{}", msgs[0].1);
 
-    let health = health_status_json(
-        &shared.config.read().unwrap(),
-        &shared.config_path,
-        Timestamp::now(),
-    );
+    let health = health_status_json(&shared.config.read(), &shared.config.path, Timestamp::now());
     assert_eq!(health["level"], "ok", "{health}");
 }
 
@@ -1159,14 +1155,14 @@ api_base = "{base}"
 channel = "C_ALERTS"
 "#
     ));
-    let path = shared.config_path.clone();
+    let path = shared.config.path.clone();
     let (bot, app) = write_shadow_tokens(
         &path,
         "ATR_TEST_SVC_SLACK_BOT",
         "ATR_TEST_SVC_SLACK_APP",
         "svc",
     );
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let no_secret = |c: &crate::doctor::Check| {
         let all = format!("{} {}", c.detail, c.hint.clone().unwrap_or_default());
         assert!(!all.contains(&bot) && !all.contains(&app), "{all}");
@@ -1285,7 +1281,7 @@ allowed_user_ids = ["U_OWNER"]
 api_base = "{base}"
 "#
     ));
-    let path = shared.config_path.clone();
+    let path = shared.config.path.clone();
     let bot = fake_bot_token("swapbot");
     let app = fake_app_token("swapapp");
     // Each token is in the other one's variable.
@@ -1294,7 +1290,7 @@ api_base = "{base}"
         format!("ATR_TEST_SWAP_SLACK_BOT={app}\nATR_TEST_SWAP_SLACK_APP={bot}\n"),
     )
     .unwrap();
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let c = doctor_check(&cfg, &path);
     assert_eq!(c.status, crate::doctor::Status::Fail, "{c:?}");
     let hint = c.hint.clone().unwrap_or_default();
@@ -1344,15 +1340,15 @@ async fn bot_loop_records_a_token_missing_from_its_environment() {
         let (shared, _dir) = shared_with(&format!(
             "[slack]\nenabled = true\nbot_token_env = \"ATR_TEST_LOOP_NO_BOT\"\napp_token_env = \"ATR_TEST_LOOP_NO_APP\"\n{extra}"
         ));
-        let path = health::state_path(&shared.config_path);
+        let path = health::state_path(&shared.config.path);
         let task = tokio::spawn(bot_loop(Arc::clone(&shared)));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !path.exists() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         task.abort();
-        let cfg = shared.config.read().unwrap().clone();
-        let st = health::status_json(&cfg, &shared.config_path, Timestamp::now());
+        let cfg = shared.config.snapshot();
+        let st = health::status_json(&cfg, &shared.config.path, Timestamp::now());
         assert_eq!(st["level"], "fail", "{var}: {st}");
         assert!(
             st["message"]
@@ -1386,7 +1382,7 @@ api_base = "{base}"
 channel = "C_ALERTS"
 "#
     ));
-    let path = shared.config_path.clone();
+    let path = shared.config.path.clone();
     let (bot, app) = write_shadow_tokens(
         &path,
         "ATR_TEST_CMD_SLACK_BOT",
@@ -1448,7 +1444,7 @@ api_base = "{base}"
 channel = "C_ALERTS"
 "#
     ));
-    let path = shared.config_path.clone();
+    let path = shared.config.path.clone();
     let (bot, _app) = write_shadow_tokens(
         &path,
         "ATR_TEST_CMDF_SLACK_BOT",
@@ -1477,12 +1473,12 @@ channel = "C_ALERTS"
 
     // Nothing configured to test, or no token: a plain error, no request.
     let (empty, _d2) = shared_with("[slack]\nenabled = true\n");
-    let err = check::test(&empty.config_path).unwrap_err().to_string();
+    let err = check::test(&empty.config.path).unwrap_err().to_string();
     assert!(err.contains("nothing to test"), "{err}");
     let (no_tok, _d3) = shared_with(
         "[slack]\nenabled = true\nbot_token_env = \"ATR_TEST_CMDN_SLACK_BOT\"\n[slack.alerts]\nchannel = \"C_ALERTS\"\n",
     );
-    let err = check::test(&no_tok.config_path).unwrap_err().to_string();
+    let err = check::test(&no_tok.config.path).unwrap_err().to_string();
     assert!(
         err.contains("no bot token: put ATR_TEST_CMDN_SLACK_BOT"),
         "{err}"
@@ -1658,7 +1654,7 @@ slack = "U_OWNER"
     );
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].thread_ts.as_deref(), Some(thread));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let token = bot_token(&cfg.slack).unwrap();
     client::send_outgoing(&cfg.slack, &token, &outs[0]);
     let y = find_button_value(&outs[0], "y:").expect("confirm button");
@@ -1743,7 +1739,7 @@ telegram = 12345
 slack = "U_OWNER"
 "#,
     );
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     assert_eq!(cfg.telegram.agent.owners.len(), 1);
     let tg = crate::tgagent::speaker_block(&cfg, "telegram:12345", "tg12345");
     assert!(tg.contains("the owner (owner), on Telegram."), "{tg}");
@@ -2151,7 +2147,7 @@ fn report_back_is_off_by_default() {
     // chat-started task behaves exactly as before: no report-back post, no
     // check-only delivery, no "report back" wording.
     let (shared, _dir) = shared_with("[slack]\nenabled = true\nallowed_user_ids = [\"U_OWNER\"]\n");
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     assert!(!cfg.telegram.report_back);
     let task = crate::db::Task {
         key: "t-1".into(),
@@ -2270,7 +2266,7 @@ fn plain_command_words_are_off_by_default() {
     let (shared, _dir) = shared_with(
         "[slack]\nenabled = true\nallowed_user_ids = [\"U_OWNER\"]\n[dashboard]\npublic_url = \"https://dash.example.com/\"\n",
     );
-    assert!(!shared.config.read().unwrap().slack.word_commands);
+    assert!(!shared.config.read().slack.word_commands);
     let outs = handle_envelope(&shared, &slack_dm_envelope("U_OWNER", "D1", "dashboard"));
     assert!(
         outs.iter()
@@ -2599,7 +2595,7 @@ mention_channels = ["C_ALLOWED"]
             "disabled optional command {cmd} must not trigger a hint"
         );
     }
-    shared.config.write().unwrap().telegram.automations.enabled = true;
+    shared.config.write().telegram.automations.enabled = true;
     let enabled_remind = json!({
         "envelope_id": "e3c",
         "type": "events_api",

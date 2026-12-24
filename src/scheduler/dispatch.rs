@@ -292,7 +292,7 @@ pub(super) async fn dispatch_matching(
         {
             continue;
         }
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let classes = cfg.class_labels_of(&task.labels);
         if classes.len() > 1 {
             crate::util::blocking_here(|| park_multi_class(shared, &cfg, &task, &classes));
@@ -897,7 +897,7 @@ pub(super) fn order_runnable(
     // backoff. One key asked for: only that key is read, so another key's bad
     // row cannot fail it, and its own error goes back to the caller.
     let isolate = only.is_none();
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let keys = shared.db.runnable_keys()?;
     let last_provider = shared.db.latest_finished_provider().ok().flatten();
     let clock = Clock::system();

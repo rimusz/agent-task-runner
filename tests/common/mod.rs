@@ -162,7 +162,7 @@ impl Harness {
             return;
         }
         let long = Duration::from_millis(PATIENT_MS);
-        let mut cfg = self.shared.config.write().unwrap();
+        let mut cfg = self.shared.config.write();
         for p in &mut cfg.providers {
             p.heartbeat_timeout = long;
             p.health.heartbeat_timeout = long;
@@ -253,7 +253,7 @@ impl Harness {
             self.repo.display().to_string(),
         )
         .unwrap();
-        let mut cfg = self.shared.config.write().unwrap();
+        let mut cfg = self.shared.config.write();
         cfg.shadow.enabled = true;
         cfg.shadow.repo = "example/demo-1".into();
         cfg.shadow.labels = vec!["for:atr".into()];

@@ -49,7 +49,7 @@ pub fn output(shared: &Shared, key: &str, output: Option<&str>) -> Result<Repair
     let Some(task) = shared.db.get_task(key)? else {
         bail!("unknown task {key}");
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let want = match output.map(str::trim).filter(|s| !s.is_empty()) {
         Some(o) => OutputKind::parse(o)?,
         None => crate::github::labelled_output(&cfg, &task)
@@ -145,7 +145,7 @@ cli = "/bin/true"
     }
 
     fn github_task(s: &Shared, key: &str, labels: &str, status: &str) {
-        let repo = s.config.read().unwrap().repo_path.display().to_string();
+        let repo = s.config.read().repo_path.display().to_string();
         s.db.upsert_task_spec(
             key,
             &repo,
@@ -228,7 +228,7 @@ cli = "/bin/true"
         assert_eq!(t.output_kind, "reply", "the output is rolled back");
         assert_eq!(t.status, "waiting");
         assert!(s.db.pending_messages("stage-381").unwrap().is_empty());
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let tasks = s.db.list_tasks().unwrap();
         assert_eq!(
             crate::github::coding_tasks_stored_as_reply(&cfg, &tasks),

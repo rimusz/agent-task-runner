@@ -57,7 +57,7 @@ name = "mini"
 status_url = "http://127.0.0.1:9/status"
 "#
     ));
-    shared.role.set(Role::Hub).unwrap();
+    shared.serve.role.set(Role::Hub).unwrap();
     let url = serve(crate::http::router(shared.clone()));
     (shared, url)
 }
@@ -77,14 +77,13 @@ worker = "mini"
 {token}
 "#
     ));
-    shared.role.set(Role::Worker).unwrap();
+    shared.serve.role.set(Role::Worker).unwrap();
     shared
 }
 
 fn m1_held(hub: &Shared) -> bool {
     hub.config
         .read()
-        .unwrap()
         .workers
         .iter()
         .any(|w| w.name == "m1" && w.hold && w.drain)
@@ -103,10 +102,10 @@ fn drain_and_undrain_are_sent_to_the_hub_and_applied_there() {
     assert!(out.contains("draining m1"), "{out}");
     assert!(out.contains("in flight: none"), "{out}");
     assert!(m1_held(&hub), "the hub's config holds m1");
-    let on_disk = std::fs::read_to_string(&hub.config_path).unwrap();
+    let on_disk = std::fs::read_to_string(&hub.config.path).unwrap();
     assert!(on_disk.contains("hold = true"), "{on_disk}");
     // The bot's own config is not touched.
-    assert!(!bot.config.read().unwrap().workers.iter().any(|w| w.hold));
+    assert!(!bot.config.read().workers.iter().any(|w| w.hold));
 
     let out = say(&bot, "/undrain m1");
     assert!(out.contains("takes new lanes"), "{out}");
@@ -188,7 +187,6 @@ fn a_missing_key_on_either_side_changes_nothing_and_says_which() {
     let path = gone
         .config
         .read()
-        .unwrap()
         .hub_report
         .command_token_file
         .clone()
@@ -295,7 +293,7 @@ fn plain_drain_text_stays_chat_where_no_hub_is_reachable() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     // A worker with no hub_url: "drain m1" is not turned into a command.
     let shared = harness_shared_with("");
-    shared.role.set(Role::Worker).unwrap();
+    shared.serve.role.set(Role::Worker).unwrap();
     assert!(super::super::commands::plain_drain(&shared, "drain m1").is_none());
 }
 
@@ -549,7 +547,7 @@ fn single_process_and_hubless_hosts_are_unchanged() {
 
     // A worker with no hub at all.
     let alone = harness_shared_with("");
-    alone.role.set(Role::Worker).unwrap();
+    alone.serve.role.set(Role::Worker).unwrap();
     let out = say(&alone, "/hosts");
     assert!(out.contains("Hub: off (this host is not a hub)"), "{out}");
     assert!(!out.contains("not available"), "{out}");
@@ -572,9 +570,7 @@ fn a_hub_configured_elsewhere_is_named_not_denied() {
         "[hub_report]\nhub_url = \"https://hub-a.example.net\"\nworker = \"mini\"\n",
     )
     .config
-    .read()
-    .unwrap()
-    .clone();
+    .snapshot();
     let s = crate::hub_command::not_hub_here(&cfg);
     assert!(s.contains("https://hub-a.example.net"), "{s}");
     assert!(!s.contains("not a hub"), "{s}");

@@ -54,7 +54,7 @@ fn text(chat: i64, t: String) -> Outgoing {
 pub(super) fn cycles(shared: &Shared, chat: i64) -> Outgoing {
     use crate::hub_command::{cycles_text, send, Command, Request};
     if let Some(url) = crate::hub_command::forward_target(shared) {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         return text(
             chat,
             match send(&cfg, &url, &Request::bare(Command::Cycles)) {
@@ -77,7 +77,7 @@ pub(super) fn hosts_html(shared: &Shared) -> String {
     let Some(url) = crate::hub_command::forward_target(shared) else {
         return crate::tgagent::hosts_html(shared);
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let esc = super::markdown::html_escape;
     match send(&cfg, &url, &Request::bare(Command::Hosts)) {
         Ok(card) => after_title(&card, &format!("<i>from the hub at {}</i>", esc(&url))),
@@ -100,7 +100,7 @@ fn after_title(card: &str, line: &str) -> String {
 }
 
 fn known_worker(shared: &Shared, name: &str) -> Option<String> {
-    let cfg = crate::util::read_or_recover(&shared.config);
+    let cfg = shared.config.read();
     crate::hub_config::find_worker(&cfg.workers, name)
         .ok()
         .map(|w| w.name.clone())
@@ -270,7 +270,7 @@ pub(super) fn drain_now_result(
         return Err(format!("bad worker name {name:?}"));
     }
     let name = name.to_string();
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let req = crate::hub_command::Request {
         command: if drain {
             crate::hub_command::Command::Drain
@@ -324,7 +324,7 @@ pub(super) fn propose_drain(chat: i64, cmd: &str) -> Option<Outgoing> {
 
 /// Run a confirmed action. Returns `Ok(reply)` on success or `Err(reply)` on failure.
 pub(super) fn apply(shared: &Shared, action: HubAction) -> std::result::Result<String, String> {
-    let path = &shared.config_path;
+    let path = &shared.config.path;
     match action {
         HubAction::Add { name, status_url } => apply_edit(shared, || {
             crate::worker_cmd::add(
@@ -371,7 +371,7 @@ pub(super) fn apply_undrain_with(
     name: &str,
     reload: impl FnOnce(&Shared) -> Result<Config>,
 ) -> std::result::Result<String, String> {
-    let msg = match crate::worker_cmd::set_drain(&shared.config_path, name, false) {
+    let msg = match crate::worker_cmd::set_drain(&shared.config.path, name, false) {
         Ok(m) => m,
         Err(e) => return Err(format!("failed: {e:#}")),
     };
@@ -379,7 +379,7 @@ pub(super) fn apply_undrain_with(
         Ok(_) => (false, msg),
         Err(e) => (true, format!("{msg} (reload: {e:#})")),
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let cleanup = crate::worker_cmd::undrain_cleanup(&cfg, &shared.db, name);
     if !cleanup.is_empty() {
         if !out.ends_with('\n') {
@@ -403,7 +403,7 @@ fn hub_change(
     issue: i64,
 ) -> Option<std::result::Result<String, String>> {
     let url = crate::hub_command::forward_target(shared)?;
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let req = crate::hub_command::Request {
         repo: repo.to_string(),
         issue,

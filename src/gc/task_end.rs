@@ -274,7 +274,7 @@ pub fn on_task_end(shared: &Shared, key: &str) -> Outcome {
     if !shared.role().runs_tasks() {
         return Outcome::Nothing;
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let outcome = settle(&cfg, &shared.db, key, false);
     log_outcome(key, &outcome, false);
     outcome
@@ -292,7 +292,7 @@ pub fn settle_ended(cfg: &Config, db: &Db, key: &str) -> Outcome {
 /// Tasks that came to rest in the last `window` without a run ending (a
 /// cancel from another process, the task timeout, a reconcile).
 pub(super) fn sweep_recent(shared: &Shared, window: Duration) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if cfg.gc.on_task_end == TaskEndGc::Off {
         return;
     }

@@ -20,7 +20,7 @@ status_url = "http://127.0.0.1:9/status"
 fn shared_as(role: Role, extra: &str) -> Arc<Shared> {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(extra);
-    shared.role.set(role).unwrap();
+    shared.serve.role.set(role).unwrap();
     shared
 }
 
@@ -114,7 +114,6 @@ fn a_hub_bot_runs_hub_commands_in_its_own_process() {
     assert!(hub
         .config
         .read()
-        .unwrap()
         .workers
         .iter()
         .any(|w| w.name == "m1" && w.hold));
@@ -162,7 +161,7 @@ fn telegram_409_is_a_second_poller_and_waits_longer() {
             });
     });
     let s = shared_as(Role::Hub, "");
-    s.config.write().unwrap().telegram.api_base = format!("http://{addr}");
+    s.config.write().telegram.api_base = format!("http://{addr}");
     match poll_once(&s) {
         PollOutcome::Backoff(Some(secs)) => assert_eq!(secs, CONFLICT_BACKOFF_SECS),
         _ => panic!("409 must back off for CONFLICT_BACKOFF_SECS"),
@@ -187,7 +186,7 @@ fn a_backoff_ends_when_the_bot_is_turned_off() {
     let s2 = s.clone();
     let off = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
-        s2.config.write().unwrap().telegram.enabled = false;
+        s2.config.write().telegram.enabled = false;
     });
     let t0 = std::time::Instant::now();
     let early = rt.block_on(backoff_while_on(

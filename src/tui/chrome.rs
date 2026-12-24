@@ -11,7 +11,7 @@ pub(super) fn native_cli_hint(shared: &Shared, key: &str) -> String {
 }
 
 pub(super) fn warn_if_no_provider(shared: &Shared, oneshot: bool) -> Result<()> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let Some(msg) = crate::init::no_provider_next_steps(&cfg) else {
         return Ok(());
     };
@@ -133,7 +133,7 @@ pub(super) fn workspace_kind_text(shared: &Shared, ws: &Workspace) -> String {
         WorkspaceKind::Git => {
             let path = ws.repo.as_deref().unwrap_or("");
             let p = Path::new(path);
-            let cfg = crate::util::read_or_recover(&shared.config).clone();
+            let cfg = shared.config.snapshot();
             let label = cfg
                 .repo_for_path(p)
                 .map(|r| r.name)
@@ -164,11 +164,11 @@ pub(super) fn tui_serve_loaded(shared: &Shared) -> bool {
     {
         return true;
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if crate::util::pidfile_owner_alive(&cfg) {
         return true;
     }
-    let label = crate::service::launchd_label_for(&shared.config_path);
+    let label = crate::service::launchd_label_for(&shared.config.path);
     crate::service::service_loaded(&label)
         || crate::service::service_loaded(crate::service::LAUNCHD_LABEL)
 }
@@ -208,7 +208,7 @@ impl SessionChrome {
 }
 
 pub(super) fn session_chrome(shared: &Shared, key: &str) -> SessionChrome {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let runs = shared.db.list_runs(Some(key)).unwrap_or_default();
     let last = runs.last();
     let provider = session_provider_now(shared, key).unwrap_or_else(|| "—".into());

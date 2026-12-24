@@ -779,7 +779,7 @@ fn task_is_active_for_overlap(shared: &Shared, key: &str) -> bool {
 /// Synchronous overlap check across active tracked tasks (all repos, or one).
 /// Returns the number of overlap notes queued.
 pub fn check_overlaps_sync(shared: &Shared, only_repo: Option<&Path>) -> usize {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.swarm_awareness.enabled {
         return 0;
     }
@@ -920,7 +920,7 @@ pub async fn check_overlaps_for_repo(shared: &Arc<Shared>, repo: &Path) -> usize
 pub async fn awareness_loop(shared: Arc<Shared>) {
     loop {
         let (enabled, interval) = {
-            let cfg = crate::util::read_or_recover(&shared.config);
+            let cfg = shared.config.read();
             (
                 cfg.swarm_awareness.enabled,
                 cfg.swarm_awareness.check_interval,
@@ -997,7 +997,7 @@ fn latest_run_id_for(db: &Db, key: &str) -> Option<i64> {
 /// running peers on the same repo. Uses the existing `messages` queue (same as
 /// `steer_task`), never interrupts a live turn, and logs on both tasks.
 pub fn send_task_message(shared: &Shared, req: TaskMessageRequest) -> Result<TaskMessageReceipt> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.swarm_awareness.enabled {
         bail!("swarm awareness is disabled (set [swarm_awareness] enabled = true)");
     }

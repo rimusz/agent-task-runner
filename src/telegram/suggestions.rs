@@ -276,7 +276,7 @@ fn every(cfg: &Config) -> jiff::SignedDuration {
 /// on does not wait a full `every`); a used-up budget waits a full `every`.
 /// Errors go to the log and `atr doctor`, never to a task.
 pub fn on_tick(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.telegram.suggestions.enabled {
         return;
     }
@@ -389,7 +389,7 @@ fn status_text(shared: &Shared, cfg: &Config) -> String {
 
 /// `/suggestions [status|on|off|now]`.
 pub(super) fn handle(shared: &Shared, chat: i64, args: &[&str]) -> Outgoing {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.telegram.suggestions.enabled {
         return reply(
             chat,

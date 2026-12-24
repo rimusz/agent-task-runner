@@ -700,7 +700,7 @@ fn settle_held(shared: &Shared, sent: &[(String, String)], reply: &Value) {
             .unwrap_or_default()
     };
     let (stored, refused) = (ids("sent_back_stored"), ids("sent_back_refused"));
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     for (task, at) in sent {
         let id = format!("{task}|{at}");
         let meta = format!("{HELD}{task}");
@@ -1030,9 +1030,7 @@ fn settle_tincan_pings(shared: &Shared, takes: bool) {
         .db
         .meta_set(META_TINCAN_PINGS, if takes { "1" } else { "0" })
         .or_log("db.meta_set");
-    let state_db = crate::util::read_or_recover(&shared.config)
-        .state_db
-        .clone();
+    let state_db = shared.config.read().state_db.clone();
     set_hub_tincan_pings(&state_db, takes);
 }
 
@@ -1980,7 +1978,7 @@ pub fn report_keyed(cfg: &Config, authorization: Option<&str>) -> bool {
 fn deliver(shared: &Shared, target: &Target, report: Report) -> Result<Value> {
     match target {
         Target::Http { url, .. } => {
-            let key = report_key(&crate::util::read_or_recover(&shared.config));
+            let key = report_key(&shared.config.read());
             post_keyed(url, &report, key.as_deref())
         }
         Target::Local { .. } => {
@@ -2010,7 +2008,7 @@ fn deliver(shared: &Shared, target: &Target, report: Report) -> Result<Value> {
 pub async fn report_loop(shared: Arc<Shared>, hub_here: bool) {
     let mut rep = Reporter::default();
     loop {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let tgt = target(&cfg).filter(|t| hub_here || matches!(t, Target::Http { .. }));
         let Some(tgt) = tgt else {
             if rep.target.is_some() {
@@ -2516,7 +2514,7 @@ fn send_report_ping_once(
 /// ([`report_keyed`]), so the buttons of its chat messages are kept.
 pub fn receive_keyed(shared: &Shared, mut report: Report, keyed: bool) -> Reply {
     bound(&mut report);
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.hub.enabled {
         return refuse(404, "this atr is not a hub ([hub] enabled is off)");
     }

@@ -78,7 +78,7 @@ fn ignores_unknown_chat() {
 fn repos_lists_watch_targets() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    let repo = shared.config.read().unwrap().effective_repos()[0].clone();
+    let repo = shared.config.read().effective_repos()[0].clone();
     let expected = repo_bullet(
         &repo.name,
         nonempty(&repo.github),
@@ -141,11 +141,11 @@ fn providers_list_is_readable_on_phone() {
 #[test]
 fn providers_list_shows_the_chat_assistant_order() {
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.assistant.providers =
+    shared.config.write().telegram.assistant.providers =
         vec!["grok".into(), "agy".into(), "spark".into()];
     let text = format::format_providers(&shared);
     assert!(text.ends_with("Chat: grok > agy > spark\n"), "{text}");
-    let mut cfg = shared.config.read().unwrap().clone();
+    let mut cfg = shared.config.snapshot();
     cfg.telegram.assistant.providers.clear();
     cfg.telegram.assistant.provider = "claude".into();
     assert_eq!(chat_providers_line(&cfg), "Chat: claude");
@@ -891,13 +891,13 @@ fn config_get_set_and_secrets() {
     assert!(body.contains("127.0.0.1:0"), "{body}");
     assert!(body.contains("127.0.0.1:9"), "{body}");
     assert!(body.contains("set listen"), "{body}");
-    assert_eq!(shared.config.read().unwrap().listen, "127.0.0.1:9");
-    assert!(shared.config_path.with_file_name("c.toml.bak").exists());
+    assert_eq!(shared.config.read().listen, "127.0.0.1:9");
+    assert!(shared.config.path.with_file_name("c.toml.bak").exists());
 
     let body = confirm_and_apply(&shared, "/config set github.label for:atr");
     assert!(body.contains("github.label"), "{body}");
     assert!(body.contains("for:atr"), "{body}");
-    assert_eq!(shared.config.read().unwrap().github.label, "for:atr");
+    assert_eq!(shared.config.read().github.label, "for:atr");
 }
 
 #[test]
@@ -905,7 +905,7 @@ fn providers_add_enable_model_via_config() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
     crate::opencode_cfg::set_test_path(Some(
-        shared.config_path.parent().unwrap().join("opencode.json"),
+        shared.config.path.parent().unwrap().join("opencode.json"),
     ));
 
     let missing = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/providers add kimi"}});
@@ -922,11 +922,11 @@ fn providers_add_enable_model_via_config() {
         !body.contains("sk-moon-test"),
         "confirm must not echo the key: {body}"
     );
-    assert!(shared.config.read().unwrap().provider("kimi").is_some());
-    let cfg_text = std::fs::read_to_string(&shared.config_path).unwrap();
+    assert!(shared.config.read().provider("kimi").is_some());
+    let cfg_text = std::fs::read_to_string(&shared.config.path).unwrap();
     assert!(!cfg_text.contains("sk-moon-test"), "{cfg_text}");
     let shadow =
-        std::fs::read_to_string(shared.config_path.parent().unwrap().join("shadow.env")).unwrap();
+        std::fs::read_to_string(shared.config.path.parent().unwrap().join("shadow.env")).unwrap();
     assert!(shadow.contains("MOONSHOT_API_KEY=sk-moon-test"), "{shadow}");
     crate::opencode_cfg::set_test_path(None);
 
@@ -937,35 +937,21 @@ fn providers_add_enable_model_via_config() {
     );
     assert!(body.contains("sonnet"), "{body}");
     assert_eq!(
-        shared
-            .config
-            .read()
-            .unwrap()
-            .provider("claude")
-            .unwrap()
-            .model,
+        shared.config.read().provider("claude").unwrap().model,
         "sonnet"
     );
 
     let body = confirm_and_apply(&shared, "/providers disable claude");
     assert!(body.contains("true") || body.contains("false"), "{body}");
     assert!(body.contains("disabled claude"), "{body}");
-    assert!(
-        !shared
-            .config
-            .read()
-            .unwrap()
-            .provider("claude")
-            .unwrap()
-            .enabled
-    );
+    assert!(!shared.config.read().provider("claude").unwrap().enabled);
 }
 
 #[test]
 fn ui_sends_public_url_as_html_link() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().dashboard.public_url = "https://ai.t.ts.net/".into();
+    shared.config.write().dashboard.public_url = "https://ai.t.ts.net/".into();
     let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/ui"}});
     let out = handle_update(&shared, &upd).unwrap();
     let t = &out[0].text;
@@ -981,7 +967,7 @@ fn ui_sends_public_url_as_html_link() {
 fn dashboard_and_ui_both_answer_with_the_url_and_a_button() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().dashboard.public_url = "https://dash.example.com/".into();
+    shared.config.write().dashboard.public_url = "https://dash.example.com/".into();
     for cmd in ["/dashboard", "/ui"] {
         let upd =
             json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":cmd}});
@@ -999,7 +985,7 @@ fn dashboard_and_ui_both_answer_with_the_url_and_a_button() {
 
 /// A `hub.toml` beside the harness config: the host runs a hub service.
 fn write_hub_config(shared: &Shared, dashboard: &str) -> std::path::PathBuf {
-    let path = shared.config_path.with_file_name("hub.toml");
+    let path = shared.config.path.with_file_name("hub.toml");
     let dir = path.parent().unwrap().display().to_string();
     std::fs::write(
         &path,
@@ -1030,7 +1016,7 @@ cli = "/bin/true"
 fn ui_sends_the_hub_public_url_on_a_host_with_a_hub_service() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().dashboard.public_url = "https://worker.t.ts.net/".into();
+    shared.config.write().dashboard.public_url = "https://worker.t.ts.net/".into();
     // No hub.toml yet: this process's own key, as before.
     let out = handle_update(&shared, &tg_msg("/ui")).unwrap();
     assert!(out[0].text.contains("https://worker.t.ts.net/"));
@@ -1177,13 +1163,7 @@ github = "o/off"
 enabled = false
 "#,
     );
-    let root = shared
-        .config
-        .read()
-        .unwrap()
-        .repo_by_name("demo")
-        .unwrap()
-        .path;
+    let root = shared.config.read().repo_by_name("demo").unwrap().path;
     let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add demo fix the login"}});
     let out = handle_update(&shared, &upd).unwrap();
     assert!(out[0].text.contains("Queue this task?"), "{}", out[0].text);
@@ -1259,7 +1239,7 @@ kind = "grok"
 cli = "/bin/true"
 "#,
     );
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let spec = parse_add_command(
         &cfg,
         "/add host --provider claude --model claude-sonnet-5-5 --agent ops fix login",
@@ -1312,7 +1292,7 @@ kind = "opencode"
 cli = "/bin/true"
 "#,
     );
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     for raw in [
         "/add host --provider spark say ok",
         "/add host \u{2014}provider spark say ok",
@@ -1343,7 +1323,7 @@ github = "o/mhost"
 enabled = true
 "#,
     );
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let spec = parse_add_command(&cfg, "/add mhost ship it").unwrap();
     assert_eq!(spec.workspace, AddWorkspace::Repo("mhost".into()));
     assert_eq!(spec.prompt, "ship it");
@@ -1357,7 +1337,7 @@ fn add_host_and_provider_pin_queue_after_confirm() {
 host_dir = "{root}/ops"
 "#,
     );
-    shared.config.write().unwrap().task_key_prefix = "scratch".into();
+    shared.config.write().task_key_prefix = "scratch".into();
     let body = add_and_confirm(
         &shared,
         "/add host --provider claude --model claude-sonnet-5-5 --agent ops do the thing",
@@ -1378,13 +1358,7 @@ host_dir = "{root}/ops"
         tasks[0].key
     );
     assert!(!tasks[0].key.starts_with("scratch-"), "{}", tasks[0].key);
-    assert!(shared
-        .config
-        .read()
-        .unwrap()
-        .telegram
-        .host_dir
-        .contains("ops"));
+    assert!(shared.config.read().telegram.host_dir.contains("ops"));
     assert!(std::path::Path::new(tasks[0].repo.as_deref().unwrap()).is_dir());
 }
 
@@ -1400,7 +1374,7 @@ kind = "opencode"
 cli = "/bin/true"
 "#,
     );
-    shared.config.write().unwrap().task_key_prefix = "scratch".into();
+    shared.config.write().task_key_prefix = "scratch".into();
     let confirm = handle_update(
         &shared,
         &json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/add host \u{2014}provider spark say ok"}}),
@@ -1590,7 +1564,7 @@ fn free_text_without_assistant_tips_enable() {
 fn free_text_assistant_submits_and_resumes() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    shared.config.write().telegram.assistant.enabled = true;
     let upd = json!({"message":{"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"how do I add kimi?"}});
     let out = handle_update(&shared, &upd).unwrap();
     assert_eq!(out[0].text, "⏳ atr is thinking…");
@@ -1611,7 +1585,7 @@ fn free_text_assistant_submits_and_resumes() {
 fn unknown_chat_free_text_ignored() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    shared.config.write().telegram.assistant.enabled = true;
     let upd = json!({"message":{"chat":{"id":99,"type":"private"},"from":{"id":99},"text":"how do I add kimi?"}});
     assert!(handle_update(&shared, &upd).unwrap().is_empty());
 }
@@ -2380,7 +2354,7 @@ fn slow_commands_are_doctor_label_and_diag() {
 fn doctor_handler_does_not_block_other_updates() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.api_base = "http://127.0.0.1:1".into();
+    shared.config.write().telegram.api_base = "http://127.0.0.1:1".into();
     let barrier = Arc::new(std::sync::Barrier::new(2));
     hold_slow_update(9001, barrier.clone());
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2456,7 +2430,7 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
     let shared = harness_shared();
     // A doctor run that takes 30 s, like one that reads GitHub and the
     // workers on a busy host.
-    super::assistant::set_doctor_test_delay(&shared.config_path, Duration::from_secs(30));
+    super::assistant::set_doctor_test_delay(&shared.config.path, Duration::from_secs(30));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2469,7 +2443,7 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
     assert!(snap.contains("not checked yet"), "{snap}");
     assert!(cold < Duration::from_secs(20), "waited {cold:?}");
     // A report is there (the background run or self-heal left it).
-    note_doctor_report(&shared.config_path, "ok    config   MARK-DOCTOR\n".into());
+    note_doctor_report(&shared.config.path, "ok    config   MARK-DOCTOR\n".into());
     let t = Instant::now();
     let (snap, source) = rt.block_on(assistant_snapshot_timed(&shared, Some(("tg77", None))));
     let warm = t.elapsed();
@@ -2503,7 +2477,7 @@ fn assistant_snapshot_does_not_wait_for_a_slow_doctor() {
     commit_snapshot_hash(&shared, "tg77", "s1");
     // A changed report goes again in full, and again after a turn whose
     // CLI failed to start.
-    note_doctor_report(&shared.config_path, "warn  config   MARK-CHANGED\n".into());
+    note_doctor_report(&shared.config.path, "warn  config   MARK-CHANGED\n".into());
     let (snap, _) = rt.block_on(assistant_snapshot_timed(
         &shared,
         Some(("tg77", Some("s1"))),
@@ -2532,7 +2506,7 @@ fn priv_msg(text: &str) -> Value {
 fn new_command_clears_assistant_session_and_keeps_provider_pref() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    shared.config.write().telegram.assistant.enabled = true;
     shared
         .db
         .meta_set("telegram.assistant.42", "claude")
@@ -2566,7 +2540,7 @@ fn new_command_clears_assistant_session_and_keeps_provider_pref() {
 fn new_command_offers_stop_confirm_when_assistant_running() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    shared.config.write().telegram.assistant.enabled = true;
     shared
         .db
         .meta_set("telegram.assistant.42", "claude")
@@ -2648,7 +2622,7 @@ fn assistant_picker_shows_buttons_and_auto_clears_pin() {
 fn at_unknown_handle_falls_through_to_assistant_instead_of_error() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    shared.config.write().telegram.assistant.enabled = true;
     let out = handle_update(&shared, &priv_msg("@someone check this")).unwrap();
     assert!(out[0].text.contains("is thinking"), "{}", out[0].text);
     assert!(!out[0].text.contains("unknown provider"), "{}", out[0].text);
@@ -3230,7 +3204,7 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
 
     // Alert card must not offer `/pr` when diff was unavailable
     // (neither when empty nor if a caller stored the sentinel directly).
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let card = alert::build_task_alert(
         &shared,
         &cfg,
@@ -3297,7 +3271,7 @@ fn open_pr_callback_edits_card_with_url_button() {
     let gh_dir = tempfile::tempdir().unwrap().keep();
     let gh = gh_dir.join("gh");
     crate::test_exec::write_exec(&gh, "#!/bin/sh\ncat >/dev/null\nif [ \"$1\" = pr ]; then echo 'https://github.com/o/r/pull/77'; fi\nexit 0\n");
-    shared.config.write().unwrap().github.cli = gh.display().to_string();
+    shared.config.write().github.cli = gh.display().to_string();
     let dir = seed_git_task(&shared, "pr-go");
     let o = handle_update(&shared, &priv_msg("/pr pr-go"))
         .unwrap()
@@ -3348,7 +3322,7 @@ fn open_pr_failure_is_reported_on_the_card() {
         &gh,
         "#!/bin/sh\ncat >/dev/null\necho 'gh auth login required' >&2\nexit 1\n",
     );
-    shared.config.write().unwrap().github.cli = gh.display().to_string();
+    shared.config.write().github.cli = gh.display().to_string();
     seed_git_task(&shared, "pr-bad");
     let o = handle_update(&shared, &priv_msg("/pr pr-bad"))
         .unwrap()
@@ -3474,7 +3448,7 @@ fn test_result_card_formats_pass_and_fail_verdicts_with_rerun_button() {
     shared.db.set_task_result(&key, "boom", "", None).unwrap();
     let mut failed = shared.db.get_task(&key).unwrap().unwrap();
     failed.status = "failed".into();
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let v = task_card::proof_verdict(&cfg, &failed, "boom", false).unwrap();
     assert!(!v.pass && v.verdict == "FAIL");
     // A normal (non-check-only) task keeps the ordinary card.
@@ -3587,7 +3561,7 @@ fn usage_plan_quotas_include_cached_agy_meters() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
     {
-        let mut cfg = shared.config.write().unwrap();
+        let mut cfg = shared.config.write();
         let mut agy = crate::config::Provider::test_stub("agy");
         agy.kind = "agy".into();
         cfg.providers.push(agy);
@@ -3654,7 +3628,7 @@ fn usage_callbacks_stay_under_64_bytes_and_reject_junk() {
 fn hosts_command_works_with_agent_off_and_hub_aliases_match() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    assert!(!shared.config.read().unwrap().telegram.agent.enabled);
+    assert!(!shared.config.read().telegram.agent.enabled);
     let hosts = handle_update(&shared, &tg_msg("/hosts")).unwrap();
     let t = &hosts[0].text;
     assert!(t.starts_with(HTML_MARK), "{t}");
@@ -3733,7 +3707,7 @@ fn ui_gets_url_button_only_for_shareable_url() {
     let shared = harness_shared();
     let local = handle_update(&shared, &tg_msg("/ui")).unwrap();
     assert!(local[0].markup.is_none());
-    shared.config.write().unwrap().dashboard.public_url = "https://ai.t.ts.net/".into();
+    shared.config.write().dashboard.public_url = "https://ai.t.ts.net/".into();
     let out = handle_update(&shared, &tg_msg("/ui")).unwrap();
     let kb = out[0].markup.as_ref().unwrap().to_string();
     assert!(
@@ -3746,7 +3720,7 @@ fn ui_gets_url_button_only_for_shareable_url() {
 fn help_card_adds_dashboard_button_and_admin_back() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().dashboard.public_url = "https://ai.t.ts.net/".into();
+    shared.config.write().dashboard.public_url = "https://ai.t.ts.net/".into();
     let out = handle_update(&shared, &tg_msg("/help")).unwrap();
     assert!(out[0]
         .markup
@@ -3839,7 +3813,7 @@ fn assistant_key_roundtrips_topic_thread() {
 fn private_topic_message_thread_id_isolates_assistant_session_and_echoes_thread_id() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    shared.config.write().telegram.assistant.enabled = true;
 
     let main = handle_update(&shared, &priv_msg("hello main")).unwrap();
     assert_eq!(main[0].thread_id, None);
@@ -3865,7 +3839,7 @@ fn private_topic_message_thread_id_isolates_assistant_session_and_echoes_thread_
 fn topic_thread_is_ignored_outside_private_allowlisted_chats() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.assistant.enabled = true;
+    shared.config.write().telegram.assistant.enabled = true;
     let group = json!({"message":{"chat":{"id":42,"type":"supergroup"},"from":{"id":42},
         "message_thread_id":7,"text":"hi"}});
     assert!(handle_update(&shared, &group).unwrap().is_empty());
@@ -3959,7 +3933,7 @@ fn draft_stream_throttles_and_falls_back_cleanly() {
 fn stream_drafts_defaults_off() {
     assert!(!TelegramConfig::default().stream_drafts);
     let shared = harness_shared_with("stream_drafts = true");
-    assert!(shared.config.read().unwrap().telegram.stream_drafts);
+    assert!(shared.config.read().telegram.stream_drafts);
 }
 
 const HUB_EXTRA: &str = r#"
@@ -3989,20 +3963,19 @@ fn worker_drain_needs_confirm_then_edits_config_and_undrain_reverts() {
         .remove(0);
     assert!(o.text.contains("Drain m1"), "{}", o.text);
     assert!(
-        !std::fs::read_to_string(&shared.config_path)
+        !std::fs::read_to_string(&shared.config.path)
             .unwrap()
             .contains("drain"),
         "nothing changes before Confirm"
     );
     let out = tap(&shared, &confirm_id(&o)).text;
     assert!(out.contains("draining m1"), "{out}");
-    assert!(std::fs::read_to_string(&shared.config_path)
+    assert!(std::fs::read_to_string(&shared.config.path)
         .unwrap()
         .contains("drain = true"));
     assert!(shared
         .config
         .read()
-        .unwrap()
         .workers
         .iter()
         .any(|w| w.name == "m1" && w.drain));
@@ -4011,13 +3984,7 @@ fn worker_drain_needs_confirm_then_edits_config_and_undrain_reverts() {
         .unwrap()
         .remove(0);
     tap(&shared, &confirm_id(&o));
-    assert!(!shared
-        .config
-        .read()
-        .unwrap()
-        .workers
-        .iter()
-        .any(|w| w.drain));
+    assert!(!shared.config.read().workers.iter().any(|w| w.drain));
 
     let o = handle_update(&shared, &tg_msg("/worker drain ghost"))
         .unwrap()
@@ -4073,7 +4040,6 @@ local = true
     let w = shared
         .config
         .read()
-        .unwrap()
         .workers
         .iter()
         .find(|w| w.name == "m1")
@@ -4087,11 +4053,10 @@ local = true
     assert!(!shared
         .config
         .read()
-        .unwrap()
         .workers
         .iter()
         .any(|w| w.hold || w.drain));
-    shared.role.set(crate::app::Role::Worker).unwrap();
+    shared.serve.role.set(crate::app::Role::Worker).unwrap();
     let o = handle_update(&shared, &tg_msg("/drain m1"))
         .unwrap()
         .remove(0);
@@ -4162,9 +4127,9 @@ fn worker_remove_and_hub_reset_are_confirm_gated_and_hub_cycles_lists_lanes() {
         .unwrap()
         .remove(0);
     assert!(o.text.contains("Remove worker m1"), "{}", o.text);
-    assert_eq!(shared.config.read().unwrap().workers.len(), 2);
+    assert_eq!(shared.config.read().workers.len(), 2);
     tap(&shared, &confirm_id(&o));
-    assert_eq!(shared.config.read().unwrap().workers.len(), 1);
+    assert_eq!(shared.config.read().workers.len(), 1);
 
     let lane = crate::db::HubLane {
         repo: "acme/app".into(),
@@ -4560,9 +4525,8 @@ cli = "/bin/true"
 fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(SHARED_HUB_EXTRA);
-    let version = |s: &Shared| {
-        crate::shared_config::Published::from_config(&s.config.read().unwrap()).version
-    };
+    let version =
+        |s: &Shared| crate::shared_config::Published::from_config(&s.config.read()).version;
     let v1 = version(&shared);
     for cmd in ["/config shared", "/config"] {
         let o = handle_update(&shared, &tg_msg(cmd)).unwrap().remove(0);
@@ -4596,7 +4560,7 @@ fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
     assert_ne!(v1, v2);
     assert!(out.contains(&format!("shared config is now {v2}")), "{out}");
     assert_eq!(
-        shared.config.read().unwrap().class_lists()[0].line(),
+        shared.config.read().class_lists()[0].line(),
         "class atr:code (strict): grok > claude"
     );
 
@@ -4615,10 +4579,7 @@ fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
         .remove(0);
     assert!(o.text.contains("Set repo.app.notify_agent?"), "{}", o.text);
     tap(&shared, &confirm_id(&o));
-    assert_eq!(
-        shared.config.read().unwrap().repos[0].notify_agent,
-        "operator"
-    );
+    assert_eq!(shared.config.read().repos[0].notify_agent, "operator");
     assert_ne!(version(&shared), v2, "the repo list is versioned too");
 
     let o = handle_update(&shared, &tg_msg("/config class remove atr:code"))
@@ -4626,7 +4587,7 @@ fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
         .remove(0);
     assert!(o.text.contains("Remove class atr:code?"), "{}", o.text);
     tap(&shared, &confirm_id(&o));
-    assert!(shared.config.read().unwrap().class_lists().is_empty());
+    assert!(shared.config.read().class_lists().is_empty());
 
     let o = handle_update(&shared, &tg_msg("/config repo remove ghost"))
         .unwrap()
@@ -4636,7 +4597,7 @@ fn config_shared_shows_the_lists_and_class_edits_are_confirm_gated() {
         .unwrap()
         .remove(0);
     tap(&shared, &confirm_id(&o));
-    assert!(shared.config.read().unwrap().repos.is_empty());
+    assert!(shared.config.read().repos.is_empty());
 
     let o = handle_update(&shared, &tg_msg("/config class"))
         .unwrap()
@@ -5121,7 +5082,7 @@ fn own_bot_sends_the_answer_before_the_thinking_message_goes() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
     let (base, bodies) = stub_api(vec![200; 6]);
-    shared.config.write().unwrap().telegram.api_base = base;
+    shared.config.write().telegram.api_base = base;
     shared.db.upsert_task("tg42", "", None).unwrap();
     let now = jiff::Timestamp::now().as_second();
     shared
@@ -5159,9 +5120,9 @@ fn own_bot_sends_the_answer_before_the_thinking_message_goes() {
 fn a_stale_doctor_report_is_refreshed_after_a_delay() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    super::assistant::set_doctor_test_delay(&shared.config_path, Duration::from_secs(30));
-    note_doctor_report(&shared.config_path, "ok    config   MARK-STALE\n".into());
-    super::assistant::age_doctor_report(&shared.config_path, 6 * 60);
+    super::assistant::set_doctor_test_delay(&shared.config.path, Duration::from_secs(30));
+    note_doctor_report(&shared.config.path, "ok    config   MARK-STALE\n".into());
+    super::assistant::age_doctor_report(&shared.config.path, 6 * 60);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -5170,7 +5131,7 @@ fn a_stale_doctor_report_is_refreshed_after_a_delay() {
     assert_eq!(source, "stale", "{snap}");
     assert!(snap.contains("MARK-STALE"), "{snap}");
     assert_eq!(
-        super::assistant::doctor_delay_asked(&shared.config_path),
+        super::assistant::doctor_delay_asked(&shared.config.path),
         Some(Duration::from_secs(5))
     );
     rt.shutdown_background();
@@ -5195,10 +5156,10 @@ fn the_hour_notice_clears_the_button_and_never_stays_silent() {
     };
     let tg = |statuses: Vec<u16>| {
         let (base, bodies) = stub_api(statuses);
-        shared.config.write().unwrap().telegram.api_base = base;
+        shared.config.write().telegram.api_base = base;
         bodies
     };
-    let cfg = || shared.config.read().unwrap().telegram.clone();
+    let cfg = || shared.config.read().telegram.clone();
     // After an hour: the text changes and the button goes.
     up(NO_ANSWER_SECS + 60);
     let bodies = tg(vec![200]);
@@ -5270,7 +5231,7 @@ aliases = ["macbook"]
 status_url = "https://m1.example.ts.net/status"
 "#,
     );
-    shared.role.set(crate::app::Role::Hub).unwrap();
+    shared.serve.role.set(crate::app::Role::Hub).unwrap();
     let outs = handle_update(&shared, &tg_msg("ignore macbook checks till tomorrow")).unwrap();
     assert!(
         !outs.iter().any(|o| o.text.contains("runs no tasks")),
@@ -5293,7 +5254,6 @@ status_url = "https://m1.example.ts.net/status"
         shared
             .config
             .read()
-            .unwrap()
             .workers
             .iter()
             .any(|w| w.name == "m1" && w.drain)
@@ -5377,13 +5337,13 @@ worker = "m2"
 command_token_file = "{{root}}/hub-command.token"
 "#
     ));
-    let root = shared.config.read().unwrap().worktree_root.clone();
+    let root = shared.config.read().worktree_root.clone();
     std::fs::write(
         root.join("hub-command.token"),
         "drain-test-key-0123456789\n",
     )
     .unwrap();
-    shared.role.set(crate::app::Role::Worker).unwrap();
+    shared.serve.role.set(crate::app::Role::Worker).unwrap();
     let outs = assistant_answer(&shared, "tg42", "ATR: /drain m1");
     let card = outs
         .iter()
@@ -5553,7 +5513,7 @@ fn failed_confirm_action_shows_failure_never_confirmed_check() {
 fn unknown_command_suggests_closest_and_chat_model_alias_works() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared();
-    shared.config.write().unwrap().telegram.model_commands = true;
+    shared.config.write().telegram.model_commands = true;
 
     let close = handle_update(&shared, &tg_msg("/statu")).unwrap();
     assert!(
@@ -5590,13 +5550,13 @@ label = "atr:m1"
 status_url = "http://127.0.0.1:9/status"
 "#,
     );
-    let hub_root = hub.config.read().unwrap().worktree_root.clone();
+    let hub_root = hub.config.read().worktree_root.clone();
     std::fs::write(
         hub_root.join("hub-command.token"),
         "shared-key-0123456789abcdef\n",
     )
     .unwrap();
-    hub.role.set(crate::app::Role::Hub).unwrap();
+    hub.serve.role.set(crate::app::Role::Hub).unwrap();
 
     // Serve real `hub_command::receive` over loopback.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5662,13 +5622,13 @@ worker = "m1"
 command_token_file = "{{root}}/hub-command.token"
 "#
     ));
-    let w_root = worker.config.read().unwrap().worktree_root.clone();
+    let w_root = worker.config.read().worktree_root.clone();
     std::fs::write(
         w_root.join("hub-command.token"),
         "shared-key-0123456789abcdef\n",
     )
     .unwrap();
-    worker.role.set(crate::app::Role::Worker).unwrap();
+    worker.serve.role.set(crate::app::Role::Worker).unwrap();
 
     // Unknown worker fails on the hub inside receive -> HTTP 200 {"ok": false, "text": "failed: ..."}.
     let outs = assistant_answer(&worker, "tg42", "ATR: /drain unknown-host");
@@ -5834,7 +5794,7 @@ label = "atr:worker-a"
 status_url = "http://127.0.0.1:9/status"
 "#,
     );
-    hub.role.set(crate::app::Role::Hub).unwrap();
+    hub.serve.role.set(crate::app::Role::Hub).unwrap();
     hub.db
         .hub_replace_issue(
             "example/app-repo",
@@ -5854,7 +5814,7 @@ status_url = "http://127.0.0.1:9/status"
         .unwrap();
 
     // Inject a failure specifically on `hub_notes` inserts so `queue_worker_cancels` fails.
-    let db_path = hub.config.read().unwrap().state_db.clone();
+    let db_path = hub.config.read().state_db.clone();
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER fail_hub_notes BEFORE INSERT ON hub_notes \
@@ -5958,7 +5918,7 @@ drain = true
         lane.detail, "",
         "reassign mark must be cleared even when reload fails"
     );
-    let on_disk = std::fs::read_to_string(&hub.config_path).unwrap();
+    let on_disk = std::fs::read_to_string(&hub.config.path).unwrap();
     assert!(
         !on_disk.contains("drain = true"),
         "config edit should have been written to disk"

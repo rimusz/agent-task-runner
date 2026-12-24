@@ -146,13 +146,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
     std::fs::create_dir_all(&out).unwrap();
     let cli = write_fake_cli(dir.path(), &out);
     let shared = swarm_shared(dir.path(), &repo, &cli, true);
-    let provider = shared
-        .config
-        .read()
-        .unwrap()
-        .provider("claude")
-        .unwrap()
-        .clone();
+    let provider = shared.config.read().provider("claude").unwrap().clone();
 
     let (t1, t2) = ("t1-swarm", "t2-swarm");
     for (k, body) in [(t1, "task one"), (t2, "task two")] {
@@ -219,7 +213,7 @@ async fn two_runs_one_repo_overlap_note_is_deduped_rate_limited_and_waits_for_ne
     // window is closed by shrinking it in the live config, not by sleeping
     // past it: starting T2 again takes longer than a short window on a slow
     // host, which let the held-back note through before the checks above.
-    shared.config.write().unwrap().swarm_awareness.rate_limit = Duration::ZERO;
+    shared.config.write().swarm_awareness.rate_limit = Duration::ZERO;
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 1);
     assert_eq!(crate::swarm::check_overlaps_sync(&shared, None), 0);
     let notes = overlap_notes(&shared, t1);
@@ -286,13 +280,7 @@ async fn default_off_runs_record_nothing_and_queue_nothing() {
     std::fs::create_dir_all(&out).unwrap();
     let cli = write_fake_cli(dir.path(), &out);
     let shared = swarm_shared(dir.path(), &repo, &cli, false);
-    let provider = shared
-        .config
-        .read()
-        .unwrap()
-        .provider("claude")
-        .unwrap()
-        .clone();
+    let provider = shared.config.read().provider("claude").unwrap().clone();
     let (t1, t2) = ("t1-off", "t2-off");
     for k in [t1, t2] {
         shared
@@ -443,7 +431,7 @@ fn task_message_reaches_one_or_all_and_refuses_outsiders() {
     .to_string();
     assert!(err.contains("unknown task"), "{err}");
 
-    shared.config.write().unwrap().swarm_awareness.enabled = false;
+    shared.config.write().swarm_awareness.enabled = false;
     let err = crate::swarm::send_task_message(
         &shared,
         crate::swarm::TaskMessageRequest {
@@ -472,12 +460,12 @@ async fn provider_without_read_paths_reports_unsupported_and_queues_nothing() {
     let cli = write_fake_cli(dir.path(), &out);
     let shared = swarm_shared(dir.path(), &repo, &cli, true);
     {
-        let mut cfg = shared.config.write().unwrap();
+        let mut cfg = shared.config.write();
         let p = cfg.providers.first_mut().unwrap();
         p.kind = "codex".into();
         p.name = "codex".into();
     }
-    let provider = shared.config.read().unwrap().providers[0].clone();
+    let provider = shared.config.read().providers[0].clone();
     assert!(!crate::swarm::read_path_support(&provider).is_supported());
 
     let (t1, t2) = ("t1-codex", "t2-codex");

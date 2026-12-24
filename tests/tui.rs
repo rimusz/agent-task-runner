@@ -237,13 +237,7 @@ async fn zombie_run_stale_result_text_is_not_the_next_assistant() {
         .db
         .meta_set(&tui::model_meta_key("cli-default", "grok"), "Available")
         .unwrap();
-    let mut grok_p = shared
-        .config
-        .read()
-        .unwrap()
-        .provider("grok")
-        .unwrap()
-        .clone();
+    let mut grok_p = shared.config.read().provider("grok").unwrap().clone();
     tui::apply_session_model(&mut grok_p, &shared.db, "cli-default");
     assert!(
         !grok_p.model.eq_ignore_ascii_case("available"),
@@ -736,7 +730,7 @@ async fn grok_strip_never_shows_available() {
     let switch = tui::preview_line(&shared, "cli-default", "/provider grok").unwrap();
     assert!(switch.starts_with("note"), "{switch}");
     {
-        let mut cfg = shared.config.write().unwrap();
+        let mut cfg = shared.config.write();
         for p in &mut cfg.providers {
             if p.name == "grok" {
                 p.model = "Available".into();
@@ -896,7 +890,7 @@ async fn tui_providers_list_beats_global_order() {
     ])
     .await;
     {
-        let mut cfg = shared.config.write().unwrap();
+        let mut cfg = shared.config.write();
         cfg.tui.providers = vec!["grok".into(), "claude".into()];
     }
     let code = tui::run(shared.clone(), opts("list please", None, None))
@@ -1292,7 +1286,7 @@ async fn workspace_chrome_is_honest() {
     assert!(dir_line.starts_with("dir "), "{dir_line}");
     assert!(!dir_line.starts_with("answer-only"), "{dir_line}");
 
-    let repo = shared.config.read().unwrap().repo_path.clone();
+    let repo = shared.config.read().repo_path.clone();
     let git = tui::workspace_chrome_for(&shared, "git", Some(&repo.display().to_string())).unwrap();
     assert!(git.starts_with("git "), "{git}");
     assert!(git.contains("demo") || git.contains("repo"), "{git}");
@@ -1336,7 +1330,7 @@ async fn chrome_shows_serve_from_state_db_or_pidfile() {
 #[tokio::test]
 async fn chrome_shows_serve_from_pidfile_without_owner_row() {
     let (_dir, shared, _cfg) = no_serve(&[("claude", true, "success")]).await;
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     atr::util::write_pid(&cfg).unwrap();
     let line = tui::workspace_chrome_for(&shared, "none", None).unwrap();
     assert!(
@@ -1383,7 +1377,7 @@ async fn repo_slash_resolves_and_clears_bound_session() {
         ("codex", false, "success"),
     ])
     .await;
-    let repo = shared.config.read().unwrap().repo_path.clone();
+    let repo = shared.config.read().repo_path.clone();
     assert_eq!(tui::classify_line("/repo"), "repo");
     assert_eq!(tui::classify_line("/repo none"), "repo");
 
@@ -1556,7 +1550,7 @@ async fn repo_pick_binds_next_turn_spawn_cwd() {
         "answer-only first turn uses _none: {before:?}"
     );
 
-    let repo = shared.config.read().unwrap().repo_path.clone();
+    let repo = shared.config.read().repo_path.clone();
     let picked =
         tui::preview_line(&shared, "cli-default", &format!("/repo {}", repo.display())).unwrap();
     assert!(picked.contains("git "), "{picked}");
@@ -1616,13 +1610,7 @@ async fn effort_and_context_are_atr_local_and_wire_argv() {
     let grok_ctx = tui::preview_line(&shared, "cli-default", "/context").unwrap();
     assert!(grok_ctx.contains("not supported for grok"), "{grok_ctx}");
 
-    let mut grok_p = shared
-        .config
-        .read()
-        .unwrap()
-        .provider("grok")
-        .unwrap()
-        .clone();
+    let mut grok_p = shared.config.read().provider("grok").unwrap().clone();
     tui::apply_session_model(&mut grok_p, &shared.db, "cli-default");
     tui::apply_session_knobs(&mut grok_p, &shared.db, "cli-default");
     let spec = atr::providers::build_command(
@@ -1651,13 +1639,7 @@ async fn effort_and_context_are_atr_local_and_wire_argv() {
         strip.contains("effort max") && strip.contains("ctx 200k"),
         "{strip}"
     );
-    let mut claude_p = shared
-        .config
-        .read()
-        .unwrap()
-        .provider("claude")
-        .unwrap()
-        .clone();
+    let mut claude_p = shared.config.read().provider("claude").unwrap().clone();
     tui::apply_session_model(&mut claude_p, &shared.db, "cli-default");
     tui::apply_session_knobs(&mut claude_p, &shared.db, "cli-default");
     let spec = atr::providers::build_command(

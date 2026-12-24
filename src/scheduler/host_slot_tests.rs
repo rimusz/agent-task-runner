@@ -236,7 +236,7 @@ async fn a_claimed_holder_without_a_run_yet_is_named_by_another_process() {
     assert_eq!(why(&s, ANDROID), "");
 
     // The dispatcher's own count is unchanged: in-flight map plus live runs.
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     assert_eq!(
         crate::slots::live_holders(&cfg, &s.db, []),
         crate::slots::SlotHolders::default()
@@ -250,14 +250,14 @@ async fn a_full_slot_is_the_reason_before_a_busy_strict_list() {
     let dir = tempfile::tempdir().unwrap();
     let extra = "[labels.\"atr:test\"]\nproviders = [\"claude\"]\nstrict = true\n";
     let s = shared(dir.path(), "max_testing = 1\n", extra);
-    s.config.write().unwrap().providers[0].max_parallel = 1;
+    s.config.write().providers[0].max_parallel = 1;
     let run = running(&s, IOS);
     queued(&s, ANDROID);
     s.db.set_task_labels(ANDROID, "atr:test").unwrap();
     assert_eq!(why(&s, ANDROID), BEHIND_IOS);
 
     // Without the cap the strict list is the reason, as before.
-    s.config.write().unwrap().host.max_testing = 0;
+    s.config.write().host.max_testing = 0;
     let strict = why(&s, ANDROID);
     assert!(
         !strict.is_empty() && !strict.contains("slot"),

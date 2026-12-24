@@ -340,7 +340,7 @@ async fn a_hub_on_an_empty_state_db_does_not_wake_for_what_its_worker_already_ho
     let old_cfg = hub_config(root.path(), "hub-import", &gh_bin, &tincan, &m1_addr);
     let old_shared = open(&old_cfg);
     {
-        let cfg = old_shared.config.read().unwrap().clone();
+        let cfg = old_shared.config.snapshot();
         assert_eq!(atr::hub::import_history(&old_shared.db, &cfg).unwrap(), 0);
     }
     let old_l = TcpListener::bind("127.0.0.1:0").await.unwrap();

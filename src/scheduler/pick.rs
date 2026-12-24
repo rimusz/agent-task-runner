@@ -610,7 +610,7 @@ pub fn listed_provider_now(shared: &Shared, names: &[String]) -> Option<String> 
     if names.is_empty() {
         return None;
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let inflight = crate::util::lock_or_recover(&shared.run.inflight).clone();
     match list_pick(
         &cfg,
@@ -643,7 +643,7 @@ pub fn listed_provider_now(shared: &Shared, names: &[String]) -> Option<String> 
 /// "working…" message): `providers` list, else the single `provider` pin,
 /// else the default order (Grok Build first, #400).
 pub fn assistant_provider_now(shared: &Shared) -> Option<String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let ast = &cfg.telegram.assistant;
     let order = cfg.assistant_order();
     if !order.is_empty() {

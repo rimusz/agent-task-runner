@@ -19,10 +19,9 @@ pub(crate) mod deny;
 pub(crate) mod deps;
 pub(crate) mod desktop;
 pub mod detect;
-pub(crate) mod devidle;
+pub(crate) mod devices;
 pub mod doctor;
 pub mod duration;
-pub(crate) mod emuidle;
 pub mod follow_hub;
 pub mod gc;
 pub(crate) mod gh_token;
@@ -68,11 +67,7 @@ pub(crate) mod presets;
 pub mod probe;
 pub mod prompt;
 pub mod prompt_alert;
-pub(crate) mod proof_credit;
-pub(crate) mod proof_evidence;
-pub(crate) mod proof_preflight;
-pub(crate) mod proof_scope;
-pub mod proof_target;
+pub mod proof;
 pub mod providers;
 pub mod providers_edit;
 pub(crate) mod public_text;
@@ -95,7 +90,6 @@ pub(crate) mod served;
 pub mod service;
 pub mod shadow;
 pub mod shared_config;
-pub(crate) mod simidle;
 pub mod skill;
 pub mod slack;
 pub(crate) mod slots;
@@ -129,6 +123,15 @@ pub(crate) mod versions;
 pub mod worker_cmd;
 pub(crate) mod worker_page;
 pub mod worktree;
+
+// Family re-exports (#557): the modules moved into a family directory keep
+// their old crate-root paths.
+pub(crate) use devices::{emu as emuidle, idle as devidle, sim as simidle};
+pub use proof::target as proof_target;
+pub(crate) use proof::{
+    credit as proof_credit, evidence as proof_evidence, preflight as proof_preflight,
+    scope as proof_scope,
+};
 
 pub use app::{
     serve, serve_background, InterruptOutcome, Shared, StatusCli, SubmitOpts, SubmitOutcome,

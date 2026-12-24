@@ -32,7 +32,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 async fn harness() -> Harness {
     let h = Harness::with_providers(&[("claude", true, "edit_success")], "127.0.0.1:0").await;
     h.install_gh_stub();
-    let path = h.shared.config_path.clone();
+    let path = h.shared.config.path.clone();
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str("\n[cache]\nworktree_pool = false\n");
     std::fs::write(&path, text).unwrap();
@@ -381,7 +381,7 @@ async fn a_coding_task_stored_as_reply_is_found_and_repaired() {
         .unwrap();
     settled(&h, "repo-11", "waiting").await;
     assert!(tree(&h, "repo-11").join("ATR_A.md").exists());
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     let found = |h: &Harness| {
         atr::github::coding_tasks_stored_as_reply(&cfg, &h.shared.db.list_tasks().unwrap())
     };

@@ -91,7 +91,7 @@ struct RawRule {
 pub fn embedded_scope() -> Scope {
     static CELL: OnceLock<Scope> = OnceLock::new();
     CELL.get_or_init(|| {
-        parse_scope(include_str!("../config/proof-scope.toml"))
+        parse_scope(include_str!("../../config/proof-scope.toml"))
             .expect("built-in config/proof-scope.toml")
     })
     .clone()

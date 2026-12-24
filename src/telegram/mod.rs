@@ -77,7 +77,7 @@ pub use commands::handle_update;
 /// Send `o` with `shared`'s Telegram settings, as the poll loop does.
 #[cfg(test)]
 pub(crate) fn send_outgoing_for_test(shared: &Shared, o: Outgoing) {
-    let cfg = shared.config.read().unwrap().telegram.clone();
+    let cfg = shared.config.read().telegram.clone();
     send_outgoing(shared, &cfg, o);
 }
 /// The Confirm owner check for a Telegram chat (#549 tests).
@@ -474,8 +474,8 @@ pub(crate) fn current_slack_user() -> Option<String> {
 /// Whose dashboard `/ui` and the `/help` button link to: the hub's on a host
 /// that runs a hub service beside this process (#258), else this process's.
 pub(super) fn dashboard_link_source(shared: &Shared) -> crate::ui::LinkSource {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
-    crate::ui::link_source(&cfg, &shared.config_path, shared.role())
+    let cfg = shared.config.snapshot();
+    crate::ui::link_source(&cfg, &shared.config.path, shared.role())
 }
 
 /// `/ui` text for a link from [`crate::ui::shareable_url`]. `local`: nothing
@@ -780,9 +780,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
     // One poller per bot token on this host (#447): see `bot_lock`.
     let mut lock = crate::bot_lock::Holder::new(crate::bot_lock::Kind::Telegram);
     loop {
-        let cfg = crate::util::read_or_recover(&shared.config)
-            .telegram
-            .clone();
+        let cfg = shared.config.read().telegram.clone();
         if !cfg.enabled {
             err_streak = 0;
             lock.release();
@@ -801,7 +799,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             continue;
         }
         let token = bot_token(&cfg).unwrap_or_default();
-        if !lock.may_receive(&shared.config_path, &api_base(&cfg), &token) {
+        if !lock.may_receive(&shared.config.path, &api_base(&cfg), &token) {
             // Another process polls this token: send, never poll.
             err_streak = 0;
             let shared2 = shared.clone();
@@ -815,11 +813,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
         }
         let shared2 = shared.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            register_commands_once(
-                &crate::util::read_or_recover(&shared2.config)
-                    .telegram
-                    .clone(),
-            );
+            register_commands_once(&shared2.config.read().telegram.clone());
             let out = poll_once(&shared2);
             maybe_daily(&shared2);
             flush_due(&shared2);
@@ -849,10 +843,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
 pub(super) async fn backoff_while_on(shared: &Shared, dur: Duration) -> bool {
     let end = tokio::time::Instant::now() + dur;
     loop {
-        if !crate::util::read_or_recover(&shared.config)
-            .telegram
-            .enabled
-        {
+        if !shared.config.read().telegram.enabled {
             return true;
         }
         let now = tokio::time::Instant::now();
@@ -1000,9 +991,7 @@ pub(super) fn draft_id_for(run_id: i64) -> i64 {
 /// No-op unless `[telegram] stream_drafts`; stops quietly when Telegram does
 /// not know `sendMessageDraft` (the interim message keeps working).
 pub(super) fn pulse_drafts(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     if !cfg.stream_drafts || !drafts_supported() {
         return;
     }
@@ -1063,9 +1052,7 @@ pub(super) fn pulse_drafts(shared: &Shared) {
 }
 
 pub(super) fn pulse_typing(shared: &Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
         return;
     };
@@ -1184,9 +1171,7 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
 /// Run an update a worker answers (#447), then answer its button tap with
 /// the worker's toast and send what the worker said.
 fn run_worker_update(shared: Arc<Shared>, update: Value) {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let outs = handle_update(&shared, &update).unwrap_or_default();
     #[cfg(test)]
     if let Some(id) = update.get("update_id").and_then(|n| n.as_i64()) {
@@ -1331,9 +1316,7 @@ fn run_slow_update(shared: Arc<Shared>, update: Value) {
             barrier.wait();
         }
     }
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let outs = handle_update(&shared, &update).unwrap_or_default();
     #[cfg(test)]
     if let Some(id) = update_id {
@@ -1360,9 +1343,7 @@ fn run_slow_update(shared: Arc<Shared>, update: Value) {
 /// Handle one polled update. Slow commands return immediately after arming
 /// typing; the result is sent from a blocking task.
 pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bool {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let allowed = update_allowed(&cfg, update);
     if allowed && update_goes_to_worker(shared, update) {
         // #540: when the update reached this bot, and how old Telegram says
@@ -1445,9 +1426,7 @@ pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bo
 }
 
 pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
-    let cfg = crate::util::read_or_recover(&shared.config)
-        .telegram
-        .clone();
+    let cfg = shared.config.read().telegram.clone();
     let Some(token) = bot_token(&cfg) else {
         return PollOutcome::Ok;
     };
@@ -1466,7 +1445,7 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
         offset
     );
     let agent = crate::util::ureq_agent(poll_http_timeout());
-    let full_cfg = crate::util::read_or_recover(&shared.config).clone();
+    let full_cfg = shared.config.snapshot();
     let resp = match agent.get(&url).call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => {
@@ -1484,7 +1463,7 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
                 .and_then(|v| v.get("description").and_then(|d| d.as_str()))
                 .unwrap_or("http error");
             let msg = redact(&format!("getUpdates status {code}: {desc}"), &token);
-            crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, Some(&msg));
+            crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, Some(&msg));
             if code == 409 {
                 say_conflict(&msg);
                 return PollOutcome::Backoff(Some(CONFLICT_BACKOFF_SECS));
@@ -1493,11 +1472,11 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
         }
         Err(e) => {
             let msg = redact(&e.to_string(), &token);
-            crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, Some(&msg));
+            crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, Some(&msg));
             return PollOutcome::Backoff(None);
         }
     };
-    crate::telegram_health::observe_poll(&full_cfg, &shared.config_path, None);
+    crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, None);
     let v: Value = match crate::util::read_json(resp) {
         Ok(v) => v,
         Err(_) => return PollOutcome::Backoff(None),
@@ -1601,9 +1580,10 @@ pub fn doctor_problems_text(report: &crate::doctor::Report) -> String {
 }
 
 pub(super) fn run_doctor_text(shared: &Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
-    let path = shared.config_path.clone();
-    let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
+    let cfg = shared.config.snapshot();
+    let path = shared.config.path.clone();
+    let listen =
+        crate::doctor::ListenCheck::held_if(shared.serve.http_bound.load(Ordering::Relaxed));
     let fut = async move { crate::doctor::run_with_listen(&cfg, &path, false, None, listen).await };
     let report = match tokio::runtime::Handle::try_current() {
         Ok(h) => std::thread::scope(|s| s.spawn(|| h.block_on(fut)).join()),
@@ -1622,7 +1602,7 @@ pub(super) fn run_doctor_text(shared: &Shared) -> String {
 }
 
 pub(super) fn tokens_text(shared: &Shared) -> String {
-    match crate::gh_token_cli::list(&shared.config_path) {
+    match crate::gh_token_cli::list(&shared.config.path) {
         Ok(t) => format!("GitHub tokens (values never shown)\n\n{t}"),
         Err(e) => format!("tokens: {e:#}"),
     }

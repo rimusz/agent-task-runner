@@ -24,7 +24,6 @@ async fn harness(grok: &str) -> Harness {
     h.shared
         .config
         .write()
-        .unwrap()
         .providers
         .iter_mut()
         .find(|p| p.name == "claude")
@@ -118,7 +117,6 @@ fn set_provider(h: &Harness, name: &str, change: impl Fn(&mut atr::config::Provi
         h.shared
             .config
             .write()
-            .unwrap()
             .providers
             .iter_mut()
             .find(|p| p.name == name)
@@ -147,7 +145,7 @@ async fn pin_fails_with_a_clear_reason_when_the_provider_cannot_run() {
         ("demo-ov5", "provider grok CLI is missing"),
     ];
     for (key, reason) in cases {
-        let original = h.shared.config.read().unwrap().clone();
+        let original = h.shared.config.snapshot();
         if key == "demo-ov4" {
             set_provider(&h, "grok", |p| p.enabled = false);
         } else {
@@ -165,7 +163,7 @@ async fn pin_fails_with_a_clear_reason_when_the_provider_cannot_run() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].outcome.as_deref(), Some("model_pin_unavailable"));
         no_compare_side_effects(&h, key);
-        *h.shared.config.write().unwrap() = original;
+        *h.shared.config.write() = original;
     }
     assert!(h.invocations().is_empty(), "{:?}", h.invocations());
 }
@@ -200,7 +198,6 @@ async fn pin_fails_when_the_provider_is_gone_or_lacks_a_capability() {
     h.shared
         .config
         .write()
-        .unwrap()
         .providers
         .retain(|p| p.name != "grok");
     submit(&h, "demo-ov7", Some("grok"), Some("grok-override-9"));
@@ -250,7 +247,7 @@ async fn pin_transient_failure_retries_on_the_same_provider_only() {
 #[tokio::test]
 async fn pin_with_retries_off_fails_instead_of_moving() {
     let h = harness("rate_limit").await;
-    h.shared.config.write().unwrap().retry.enabled = false;
+    h.shared.config.write().retry.enabled = false;
     submit(&h, "demo-ov10", Some("grok"), Some("grok-override-9"));
     h.wait_status("demo-ov10", &["failed"], 15000).await;
     assert_eq!(run_providers(&h, "demo-ov10"), vec!["grok".to_string()]);

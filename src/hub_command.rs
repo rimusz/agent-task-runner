@@ -85,7 +85,7 @@ pub fn read_key(path: &Path) -> Option<String> {
 
 /// This process runs the hub (and so applies a chat command itself).
 pub fn hub_here(shared: &Shared) -> bool {
-    shared.role().runs_hub() && crate::util::read_or_recover(&shared.config).hub.enabled
+    shared.role().runs_hub() && shared.config.read().hub.enabled
 }
 
 /// The hub to forward a chat command to: this process does not run the hub
@@ -94,10 +94,7 @@ pub fn forward_target(shared: &Shared) -> Option<String> {
     if hub_here(shared) {
         return None;
     }
-    let url = crate::util::read_or_recover(&shared.config)
-        .hub_report
-        .hub_url
-        .clone();
+    let url = shared.config.read().hub_report.hub_url.clone();
     (!url.is_empty()).then_some(url)
 }
 
@@ -292,10 +289,7 @@ pub fn receive(shared: &Shared, authorization: Option<&str>, body: &[u8]) -> Rep
     if !hub_here(shared) {
         return err(409, "this atr does not run the hub");
     }
-    let path = crate::util::read_or_recover(&shared.config)
-        .hub
-        .command_token_file
-        .clone();
+    let path = shared.config.read().hub.command_token_file.clone();
     let Some(path) = path else {
         return err(503, "[hub] command_token_file is not set on the hub");
     };
@@ -406,9 +400,7 @@ pub fn cycles_text(shared: &Shared) -> String {
         }
     }
     if !watch.is_empty() {
-        let max_tries = crate::util::read_or_recover(&shared.config)
-            .hub
-            .pr_watch_max_tries;
+        let max_tries = shared.config.read().hub.pr_watch_max_tries;
         if !out.is_empty() {
             out.push('\n');
         }
@@ -515,7 +507,7 @@ pub fn apply_drain_result(
     drain: bool,
     cancel: bool,
 ) -> std::result::Result<String, String> {
-    let msg = match crate::worker_cmd::set_drain(&shared.config_path, name, drain) {
+    let msg = match crate::worker_cmd::set_drain(&shared.config.path, name, drain) {
         Ok(m) if cancel => m.replace(
             "in-flight lanes finish",
             "in-flight lanes are cancelled and moved",
@@ -532,7 +524,7 @@ pub fn apply_drain_result(
         }
     };
     let wname = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         match crate::hub_config::find_worker(&cfg.workers, name) {
             Ok(w) => w.name.clone(),
             Err(_) => return if failed { Err(msg) } else { Ok(msg) },
@@ -567,7 +559,7 @@ pub fn apply_drain_result(
     if !drain {
         // Back in service: lanes a `--cancel` left waiting for a free worker
         // stay here and follow the usual retry.
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         out.push_str(&crate::worker_cmd::undrain_cleanup(
             &cfg, &shared.db, &wname,
         ));
@@ -582,7 +574,9 @@ pub fn apply_drain_result(
         .filter(|l| !l.task_key.is_empty())
         .map(|l| l.task_key.clone())
         .collect();
-    let local = crate::util::read_or_recover(&shared.config)
+    let local = shared
+        .config
+        .read()
         .workers
         .iter()
         .find(|w| w.name == wname)

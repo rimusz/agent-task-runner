@@ -208,7 +208,7 @@ fn a_provider_switch_from_a_hub_bot_goes_to_the_worker_it_names() {
     let outs = say(&m.hub, &tg_msg("/providers disable m2/claude"));
     from_worker("/providers disable m2/claude", &outs);
     assert!(has_label(&outs[0], "worker m2"), "{outs:#?}");
-    let m2_config = m2.shared.config_path.display().to_string();
+    let m2_config = m2.shared.config.path.display().to_string();
     assert!(outs[0].text.contains(&m2_config), "{outs:#?}");
     // An unknown worker name is not a worker: the hub asks which.
     let out = texts(&say(&m.hub, &tg_msg("/enable m9/claude")));
@@ -216,7 +216,7 @@ fn a_provider_switch_from_a_hub_bot_goes_to_the_worker_it_names() {
 
     // The hub's owner list holds for a switch too.
     {
-        let mut cfg = m.hub.config.write().unwrap();
+        let mut cfg = m.hub.config.write();
         cfg.telegram.agent.enabled = true;
         cfg.telegram.agent.owners = vec![crate::config::Owner {
             name: "the owner".into(),
@@ -236,7 +236,7 @@ fn a_provider_switch_from_a_hub_bot_goes_to_the_worker_it_names() {
 fn a_down_or_older_worker_leaves_only_its_part_out() {
     let m = mesh();
     let _m2 = remote(&m, "m2", "web", "");
-    m.hub.config.write().unwrap().workers[1].status_url = "http://127.0.0.1:1/status".into();
+    m.hub.config.write().workers[1].status_url = "http://127.0.0.1:1/status".into();
     let outs = say(&m.hub, &tg_msg("/repos"));
     assert_eq!(labels(&outs), ["hub service", "worker m1"], "{outs:#?}");
     let last = &outs.last().unwrap().text;
@@ -260,7 +260,7 @@ fn a_down_or_older_worker_leaves_only_its_part_out() {
         }),
     );
     let old = serve(older);
-    m.hub.config.write().unwrap().workers[1].status_url = format!("{old}/status");
+    m.hub.config.write().workers[1].status_url = format!("{old}/status");
     let outs = say(&m.hub, &tg_msg("/tasks"));
     assert_eq!(labels(&outs), ["worker m1"], "{outs:#?}");
     let last = &outs.last().unwrap().text;
@@ -288,7 +288,7 @@ fn a_hub_bot_providers_starts_with_the_chat_order() {
         "[telegram.assistant]\nproviders = [\"claude\"]\n",
     );
     // The hub's own list is not what a turn uses.
-    m.hub.config.write().unwrap().telegram.assistant.providers = vec!["grok".into(), "agy".into()];
+    m.hub.config.write().telegram.assistant.providers = vec!["grok".into(), "agy".into()];
 
     // Empty setting: the worker the hub would pick (on its host first, so
     // m1), and asking does not save a pick.
@@ -310,21 +310,21 @@ fn a_hub_bot_providers_starts_with_the_chat_order() {
     let outs = say(&m.hub, &tg_msg("/providers"));
     assert_eq!(outs[0].text, "Chat (worker m2): claude", "{outs:#?}");
 
-    m.hub.config.write().unwrap().hub.assistant_worker = "m2".into();
+    m.hub.config.write().hub.assistant_worker = "m2".into();
     m.hub.db.meta_set("hub_assistant_worker", "m1").unwrap();
     let outs = say(&m.hub, &tg_msg("/providers"));
     assert_eq!(outs[0].text, "Chat (worker m2): claude", "{outs:#?}");
 
     // `hub-host`: the worker on the hub's own host (both are on loopback
     // here; the first is m1).
-    m.hub.config.write().unwrap().hub.assistant_worker = "hub-host".into();
+    m.hub.config.write().hub.assistant_worker = "hub-host".into();
     let outs = say(&m.hub, &tg_msg("/providers"));
     assert_eq!(
         outs[0].text, "Chat (worker m1): first available (grok first)",
         "{outs:#?}"
     );
 
-    m.hub.config.write().unwrap().hub.assistant_worker = "nope".into();
+    m.hub.config.write().hub.assistant_worker = "nope".into();
     let outs = say(&m.hub, &tg_msg("/providers"));
     assert!(
         outs[0]
@@ -333,8 +333,8 @@ fn a_hub_bot_providers_starts_with_the_chat_order() {
         "{outs:#?}"
     );
 
-    m.hub.config.write().unwrap().hub.assistant_worker = "m2".into();
-    m.hub.config.write().unwrap().workers[1].status_url = "http://127.0.0.1:1/status".into();
+    m.hub.config.write().hub.assistant_worker = "m2".into();
+    m.hub.config.write().workers[1].status_url = "http://127.0.0.1:1/status".into();
     let outs = say(&m.hub, &tg_msg("/providers"));
     assert_eq!(
         outs[0].text, "Chat: runs on worker m2 ([hub] assistant_worker), which did not answer.",
@@ -351,7 +351,7 @@ fn a_hub_bot_providers_starts_with_the_chat_order() {
 fn hub_host_with_no_worker_on_the_hub_host_says_so() {
     let m = mesh();
     {
-        let mut cfg = m.hub.config.write().unwrap();
+        let mut cfg = m.hub.config.write();
         cfg.hub.assistant_worker = "hub-host".into();
         cfg.workers[0].status_url = "https://host-a.example/status".into();
     }

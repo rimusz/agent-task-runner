@@ -43,7 +43,7 @@ fn chat_from_a_hub_bot_runs_on_the_assistant_worker_and_says_where() {
     assert_eq!(kept_callback(&m.hub.db, &cancel[0]).unwrap().0, "m1");
     // The turn is queued on the worker, in its own workspace; none on the hub.
     let t = m.worker.db.get_task("tg42").unwrap().expect("queued on m1");
-    let ws = m.worker.config.read().unwrap().worktree_root.join("_src");
+    let ws = m.worker.config.read().worktree_root.join("_src");
     assert!(
         std::path::Path::new(t.repo.as_deref().unwrap_or("")).starts_with(&ws),
         "{} not under {}",
@@ -89,7 +89,7 @@ fn an_assistant_answer_comes_back_through_the_hubs_bot_with_its_confirm() {
         .is_some_and(|v| !v.is_empty()));
     // m1 runs the turn: an answer with a proposal (a Confirm card).
     std::fs::write(
-        &m.worker.config_path,
+        &m.worker.config.path,
         "listen = \"127.0.0.1:0\"\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
     )
     .unwrap();
@@ -117,7 +117,7 @@ fn an_assistant_answer_comes_back_through_the_hubs_bot_with_its_confirm() {
         reply["alerts_stored"].as_array().unwrap().len() >= 2,
         "{reply}"
     );
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     let answer = sent_by_hub(&m, "MARK-ANSWER").expect("the hub's bot sent the answer");
     assert!(answer.contains("<b>sure</b>"), "Markdown as HTML: {answer}");
@@ -208,7 +208,7 @@ fn an_answer_goes_out_at_once_and_before_the_thinking_message_goes() {
         .expect("the hub's chat-reply loop is woken");
     });
     let before = m.hub_tg.lock().unwrap().len();
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     let sent: Vec<String> = m.hub_tg.lock().unwrap()[before..].to_vec();
     let answer = sent
@@ -240,7 +240,7 @@ fn a_held_answer_reaches_telegram_without_waiting_for_a_tick() {
         .unwrap();
     rt.spawn(crate::hub_report::report_loop(m.worker.clone(), false));
     rt.spawn(crate::hub::chat_reply_loop(m.hub.clone()));
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     let reported =
         || crate::hub_report::delivery(&wcfg, &m.worker.db).is_some_and(|l| !l.last_ok.is_empty());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -272,16 +272,16 @@ fn an_answer_telegram_refuses_is_tried_again_then_dropped() {
     thinking_up(&m, "are you there?");
     answer_on_worker(&m, "MARK-RETRY yes");
     report_once(&m);
-    let good = m.hub.config.read().unwrap().telegram.api_base.clone();
-    m.hub.config.write().unwrap().telegram.api_base = "http://127.0.0.1:1".into();
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let good = m.hub.config.read().telegram.api_base.clone();
+    m.hub.config.write().telegram.api_base = "http://127.0.0.1:1".into();
+    let hcfg = m.hub.config.snapshot();
     let outbox = |m: &Mesh| m.hub.db.meta_with_prefix("chat_outbox:").unwrap().len();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     assert!(outbox(&m) > 0, "kept for another try");
     assert!(interim_up(&m), "the thinking message stays meanwhile");
     // Telegram is back: the next pass sends it and removes the message.
-    m.hub.config.write().unwrap().telegram.api_base = good;
-    let hcfg = m.hub.config.read().unwrap().clone();
+    m.hub.config.write().telegram.api_base = good;
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     assert!(sent_by_hub(&m, "MARK-RETRY").is_some());
     assert_eq!(outbox(&m), 0);
@@ -292,8 +292,8 @@ fn an_answer_telegram_refuses_is_tried_again_then_dropped() {
     answer_on_worker(&m, "MARK-NEVER no");
     report_once(&m);
     let (api, got) = telegram_answering(axum::http::StatusCode::SERVICE_UNAVAILABLE);
-    m.hub.config.write().unwrap().telegram.api_base = api;
-    let hcfg = m.hub.config.read().unwrap().clone();
+    m.hub.config.write().telegram.api_base = api;
+    let hcfg = m.hub.config.snapshot();
     assert!(crate::hub_report::flush_chat_alerts(&m.hub, &hcfg), "kept");
     assert!(crate::hub_report::flush_chat_alerts(&m.hub, &hcfg), "kept");
     assert!(
@@ -361,8 +361,8 @@ fn an_answer_telegram_refuses_for_good_is_not_sent_again() {
     answer_on_worker(&m, "MARK-REFUSED nope");
     report_once(&m);
     let (api, got) = telegram_answering(axum::http::StatusCode::BAD_REQUEST);
-    m.hub.config.write().unwrap().telegram.api_base = api;
-    let hcfg = m.hub.config.read().unwrap().clone();
+    m.hub.config.write().telegram.api_base = api;
+    let hcfg = m.hub.config.snapshot();
     assert!(!crate::hub_report::flush_chat_alerts(&m.hub, &hcfg));
     assert!(m
         .hub
@@ -447,7 +447,7 @@ fn a_later_row_of_an_answer_leaves_the_next_turns_thinking_message() {
             )
         }
     });
-    m.hub.config.write().unwrap().telegram.api_base = serve(app);
+    m.hub.config.write().telegram.api_base = serve(app);
     thinking_up(&m, "a long one please");
     let old = interim_id(&m).expect("the old turn's message");
     let long = format!(
@@ -458,7 +458,7 @@ fn a_later_row_of_an_answer_leaves_the_next_turns_thinking_message() {
     report_once(&m);
     let outbox = |m: &Mesh| m.hub.db.meta_with_prefix("chat_outbox:").unwrap().len();
     assert!(outbox(&m) >= 2, "two rows");
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     assert!(
         crate::hub_report::flush_chat_alerts(&m.hub, &hcfg),
         "row 2 kept"
@@ -545,14 +545,14 @@ fn a_thinking_message_recorded_during_the_answer_send_is_taken_down() {
             axum::Json(json!({"ok": true, "result": {"message_id": id}}))
         }
     });
-    m.hub.config.write().unwrap().telegram.api_base = serve(app);
+    m.hub.config.write().telegram.api_base = serve(app);
     let hub = m.hub.clone();
     let thinking = std::thread::spawn(move || {
         for o in outs {
             crate::telegram::send_outgoing_for_test(&hub, o);
         }
     });
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     thinking.join().unwrap();
     assert!(!interim_up(&m), "not left up");
@@ -579,11 +579,11 @@ fn watch_cards_reminders_and_item_questions_come_through_the_hub() {
     );
     assert!(m.hub.db.meta_get("watch.target").unwrap().is_none());
     // A reminder that m1 sends is held for the hub and sent by its bot.
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     crate::telegram::send_to_origin(&m.worker, &wcfg, "tg:42", "MARK-REMIND at noon");
     assert_eq!(held_replies(&m), 1);
     report_once(&m);
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     assert!(sent_by_hub(&m, "MARK-REMIND").is_some());
     assert!(
@@ -596,18 +596,18 @@ fn watch_cards_reminders_and_item_questions_come_through_the_hub() {
 fn a_down_assistant_worker_sends_nothing_and_says_so() {
     let m = assistant_mesh();
     // Named in [hub] assistant_worker and gone: nothing is sent.
-    m.hub.config.write().unwrap().hub.assistant_worker = "m1".into();
-    m.hub.config.write().unwrap().workers[0].status_url = "http://127.0.0.1:1/status".into();
+    m.hub.config.write().hub.assistant_worker = "m1".into();
+    m.hub.config.write().workers[0].status_url = "http://127.0.0.1:1/status".into();
     let out = say(&m.hub, &tg_msg("hello")).remove(0).text;
     assert!(out.contains("assistant runs on worker m1"), "{out}");
     assert!(out.contains("not reachable"), "{out}");
     assert!(out.contains("not sent"), "{out}");
     // A name that is no worker.
-    m.hub.config.write().unwrap().hub.assistant_worker = "nosuch".into();
+    m.hub.config.write().hub.assistant_worker = "nosuch".into();
     let out = say(&m.hub, &tg_msg("hello")).remove(0).text;
     assert!(out.contains("assistant_worker = \"nosuch\""), "{out}");
     // `hub-host`: m1's status_url is on loopback.
-    m.hub.config.write().unwrap().hub.assistant_worker = "hub-host".into();
+    m.hub.config.write().hub.assistant_worker = "hub-host".into();
     assert_eq!(
         crate::hub_chat::assistant::pick(&m.hub, &[])
             .unwrap()
@@ -616,7 +616,7 @@ fn a_down_assistant_worker_sends_nothing_and_says_so() {
         "m1"
     );
     // Picked by the hub, with no worker up: nothing is sent.
-    m.hub.config.write().unwrap().hub.assistant_worker.clear();
+    m.hub.config.write().hub.assistant_worker.clear();
     let out = say(&m.hub, &tg_msg("hello")).remove(0).text;
     assert!(out.contains("not sent"), "{out}");
     assert!(m.worker.db.list_tasks().unwrap().is_empty());
@@ -628,7 +628,7 @@ fn the_hub_moves_the_assistant_off_a_worker_that_went_away_and_says_so() {
     let m = assistant_mesh();
     // The hub had picked worker `old`, which answered once and is gone now.
     {
-        let mut c = m.hub.config.write().unwrap();
+        let mut c = m.hub.config.write();
         let mut old = c.workers[0].clone();
         old.name = "old".into();
         old.label = "atr:old".into();
@@ -666,7 +666,7 @@ fn the_hub_moves_the_assistant_off_a_worker_that_went_away_and_says_so() {
 fn an_assistant_answer_waits_for_the_hub_and_the_worker_sends_it_when_the_hub_is_down() {
     let m = assistant_mesh();
     report_once(&m);
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     assert!(crate::hub_report::leave_chat_to_hub(
         &m.worker,
         &wcfg,
@@ -676,8 +676,8 @@ fn an_assistant_answer_waits_for_the_hub_and_the_worker_sends_it_when_the_hub_is
         None,
     ));
     crate::hub_report::age_held_for_test(&m.worker, 3600);
-    m.worker.config.write().unwrap().hub_report.hub_url = "http://127.0.0.1:1".into();
-    let cfg = m.worker.config.read().unwrap().clone();
+    m.worker.config.write().hub_report.hub_url = "http://127.0.0.1:1".into();
+    let cfg = m.worker.config.snapshot();
     assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());
     assert!(
         m.worker_tg
@@ -703,8 +703,8 @@ fn an_older_worker_and_the_routes_checks() {
             )
         }),
     ));
-    m.hub.config.write().unwrap().workers[0].status_url = format!("{old}/status");
-    m.hub.config.write().unwrap().hub.assistant_worker = "m1".into();
+    m.hub.config.write().workers[0].status_url = format!("{old}/status");
+    m.hub.config.write().hub.assistant_worker = "m1".into();
     let out = say(&m.hub, &tg_msg("hello")).remove(0).text;
     assert!(out.contains("older atr"), "{out}");
     // The worker's route takes only chat and the assistant's commands.
@@ -731,10 +731,7 @@ fn an_older_worker_and_the_routes_checks() {
         m.worker.db.get_task("tg42").unwrap().is_some(),
         "an assistant turn"
     );
-    assert!(
-        !m.hub.config.read().unwrap().workers[0].hold,
-        "nothing drained"
-    );
+    assert!(!m.hub.config.read().workers[0].hold, "nothing drained");
     assert_eq!(
         post(json!({"kind": "chat", "chat": 7, "text": "hi"})),
         403,
@@ -747,8 +744,8 @@ fn single_host_keeps_its_own_assistant() {
     // A worker with its own bot on sends its own answers: nothing is held.
     let m = assistant_mesh();
     report_once(&m);
-    m.worker.config.write().unwrap().telegram.enabled = true;
-    let wcfg = m.worker.config.read().unwrap().clone();
+    m.worker.config.write().telegram.enabled = true;
+    let wcfg = m.worker.config.snapshot();
     assert!(!crate::hub_report::leave_chat_to_hub(
         &m.worker, &wcfg, "tg42", "tg:42", "x", None
     ));
@@ -796,7 +793,7 @@ fn assistant_routing_pieces() {
     ));
     // A report's key: only the hub's own.
     let m = assistant_mesh();
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     assert!(crate::hub_report::report_keyed(
         &hcfg,
         Some(&format!("Bearer {KEY}"))
@@ -804,7 +801,7 @@ fn assistant_routing_pieces() {
     assert!(!crate::hub_report::report_keyed(&hcfg, Some("Bearer nope")));
     assert!(!crate::hub_report::report_keyed(&hcfg, None));
     // The worker sends it only to an https or loopback hub.
-    let mut wcfg = m.worker.config.read().unwrap().clone();
+    let mut wcfg = m.worker.config.snapshot();
     assert_eq!(crate::hub_report::report_key(&wcfg).as_deref(), Some(KEY));
     wcfg.hub_report.hub_url = "http://hub.example.com:7421".into();
     assert!(crate::hub_report::report_key(&wcfg).is_none());
@@ -814,7 +811,7 @@ fn assistant_routing_pieces() {
 fn a_report_without_the_key_posts_none_of_the_assistants_messages() {
     let m = assistant_mesh();
     report_once(&m);
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     let markup = json!({"inline_keyboard": [
         [{"text": "Confirm", "callback_data": "y:3"}],
         [{"text": "Docs", "url": "https://example.com/docs"}],
@@ -830,9 +827,9 @@ fn a_report_without_the_key_posts_none_of_the_assistants_messages() {
     // The hub's key changed: the worker's report comes without a good key.
     let other = m._dirs.0.path().join("other.token");
     std::fs::write(&other, "another-key").unwrap();
-    m.hub.config.write().unwrap().hub.command_token_file = Some(other);
+    m.hub.config.write().hub.command_token_file = Some(other);
     report_once(&m);
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     // A report without the hub's key is a doorbell: the hub sends nothing
     // of it (the worker sends the message itself).
@@ -867,7 +864,7 @@ fn a_private_chat_topic_keeps_its_own_session_and_gets_its_answer() {
     m.worker.db.finish_run(run, "success", Some(0)).unwrap();
     crate::telegram::deliver_assistant_result(&m.worker, "tg42_t7", run, "success");
     report_once(&m);
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     let sent = sent_by_hub(&m, "MARK-TOPIC").expect("the hub's bot sent it");
     assert!(
@@ -875,7 +872,7 @@ fn a_private_chat_topic_keeps_its_own_session_and_gets_its_answer() {
         "into the topic: {sent}"
     );
     // The worker sends it into the topic too when the hub is down.
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     assert!(crate::hub_report::leave_chat_to_hub(
         &m.worker,
         &wcfg,
@@ -885,8 +882,8 @@ fn a_private_chat_topic_keeps_its_own_session_and_gets_its_answer() {
         None,
     ));
     crate::hub_report::age_held_for_test(&m.worker, 3600);
-    m.worker.config.write().unwrap().hub_report.hub_url = "http://127.0.0.1:1".into();
-    let cfg = m.worker.config.read().unwrap().clone();
+    m.worker.config.write().hub_report.hub_url = "http://127.0.0.1:1".into();
+    let cfg = m.worker.config.snapshot();
     assert!(crate::hub_report::report_now_for_test(&m.worker, &cfg).is_err());
     let late = m
         .worker_tg
@@ -912,7 +909,7 @@ fn a_private_chat_topic_keeps_its_own_session_and_gets_its_answer() {
 fn a_watch_card_rides_to_the_hub_with_its_incident() {
     let m = assistant_mesh();
     report_once(&m);
-    let wcfg = m.worker.config.read().unwrap().clone();
+    let wcfg = m.worker.config.snapshot();
     assert!(crate::hub_report::leave_watch_to_hub(
         &m.worker,
         &wcfg,
@@ -957,7 +954,7 @@ fn a_thinking_message_with_no_answer_for_an_hour_says_so() {
     let m = assistant_mesh();
     report_once(&m);
     thinking_up(&m, "anyone there?");
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     let now = jiff::Timestamp::now().as_second();
     assert_eq!(
         crate::telegram::expire_hub_interims(&m.hub, &hcfg.telegram, now),
@@ -998,7 +995,7 @@ fn a_long_answer_is_split_on_its_html_not_cut_inside_it() {
     let text = format!("MARK-HEAD\n{}MARK-TAIL", line.repeat(120));
     answer_on_worker(&m, &text);
     report_once(&m);
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     let before = m.hub_tg.lock().unwrap().len();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     let parts: Vec<Value> = m.hub_tg.lock().unwrap()[before..]

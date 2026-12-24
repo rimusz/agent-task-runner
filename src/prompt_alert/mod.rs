@@ -411,7 +411,7 @@ pub async fn worker_loop(shared: Arc<Shared>) {
     let desktop_src = Arc::new(detect::MacosDesktopSource);
     let login_src = Arc::new(login::RealLoginStatusSource::system());
     loop {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let settings = cfg.prompt_alert.clone();
         let providers = cfg.providers.clone();
         let s = shared.clone();

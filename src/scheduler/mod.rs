@@ -757,7 +757,7 @@ pub(super) fn finish_plan(
 pub(crate) fn fail_claimed(shared: &Shared, key: &str, err: &anyhow::Error) {
     let reason = format!("{err:#}");
     tracing::error!(task = %key, "run failed: {reason}");
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     crate::runnerlock::release_for_task(&cfg, key);
     shared
         .db

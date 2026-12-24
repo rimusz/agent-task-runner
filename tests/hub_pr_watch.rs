@@ -167,10 +167,10 @@ async fn run_pr_watch_tick(
     // Build fresh memos inside blocking closure since they aren't needed across ticks here.
     let _ = memos;
     tokio::task::spawn_blocking(move || {
-        let c = s.config.read().unwrap().clone();
+        let c = s.config.snapshot();
         let real_gh = RealGh {
             cfg: &c,
-            config_path: &s.config_path,
+            config_path: &s.config.path,
             gh: gh_bin,
         };
         let status = RealStatus { shared: s.clone() };
@@ -614,7 +614,7 @@ status_url = "http://{addr}/status"
         .is_none());
 
     // Rate-limit on -> tick backs off (per owner/token), and the following tick makes zero gh calls.
-    let bucket = pr_watch::backoff_bucket(&hub_off.config.read().unwrap(), REPO);
+    let bucket = pr_watch::backoff_bucket(&hub_off.config.read(), REPO);
     gh.run(&["rate-limit", "on"]);
     run_pr_watch_tick(&hub_off, &memos, &gh).await;
     assert!(pr_watch::load_backoff_for(&hub_off.db, &bucket).is_some());
@@ -676,7 +676,7 @@ status_url = "http://{addr}/status"
         "{cycles_text}"
     );
 
-    let cfg_now = hub_off.config.read().unwrap().clone();
+    let cfg_now = hub_off.config.snapshot();
     let dash = pr_watch::dashboard_view(&hub_off.db, &cfg_now, jiff::Timestamp::now(), &|_| {
         "12:00 UTC".into()
     })

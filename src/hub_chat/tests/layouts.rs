@@ -23,7 +23,7 @@ pub(super) fn remote(m: &Mesh, name: &str, repo: &str, extra: &str) -> Remote {
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("hub-command.token");
     std::fs::write(&key, format!("{KEY}\n")).unwrap();
-    let hub_url = m.worker.config.read().unwrap().hub_report.hub_url.clone();
+    let hub_url = m.worker.config.read().hub_report.hub_url.clone();
     let (api, _) = fake_telegram();
     let shared = shared_with(
         dir.path(),
@@ -36,9 +36,9 @@ pub(super) fn remote(m: &Mesh, name: &str, repo: &str, extra: &str) -> Remote {
             d = dir.path().display()
         ),
     );
-    shared.role.set(Role::Worker).unwrap();
+    shared.serve.role.set(Role::Worker).unwrap();
     let url = serve(crate::http::router(shared.clone()));
-    let mut cfg = m.hub.config.write().unwrap();
+    let mut cfg = m.hub.config.write();
     let mut w = cfg.workers[0].clone();
     w.name = name.into();
     w.label = format!("atr:{name}");
@@ -145,7 +145,7 @@ fn a_hub_with_a_remote_worker_hands_each_command_to_its_worker() {
     }
 
     // The assistant runs where `assistant_worker` says, nowhere else.
-    m.hub.config.write().unwrap().hub.assistant_worker = "m2".into();
+    m.hub.config.write().hub.assistant_worker = "m2".into();
     let outs = say(&m.hub, &tg_msg("hello"));
     let cancel = button(&m.hub, &outs[0], "");
     assert_eq!(kept_callback(&m.hub.db, &cancel).unwrap().0, "m2");
@@ -167,7 +167,7 @@ fn a_hub_with_a_remote_worker_hands_each_command_to_its_worker() {
 
     // m2's alert card: held there, carried by its report, sent by the
     // hub's bot with m2's name on its keys; m2 sends nothing itself.
-    let cfg2 = m2.shared.config.read().unwrap().clone();
+    let cfg2 = m2.shared.config.snapshot();
     let reply = crate::hub_report::report_now_for_test(&m2.shared, &cfg2).unwrap();
     assert_eq!(reply["chat_alerts"], json!(true), "{reply}");
     let card = crate::telegram::AlertCard {
@@ -197,7 +197,7 @@ fn a_hub_with_a_remote_worker_hands_each_command_to_its_worker() {
             .is_empty(),
         "the hub stored it"
     );
-    let hcfg = m.hub.config.read().unwrap().clone();
+    let hcfg = m.hub.config.snapshot();
     crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
     let sent = m.hub.db.meta_with_prefix("chat_sent:").unwrap();
     assert!(
@@ -216,7 +216,7 @@ fn a_down_or_older_worker_stops_only_its_own_commands() {
     let m2 = remote(&m, "m2", "web", WATCH);
     // The hub has read both (it knows m2 has web), then m2 goes away.
     let _ = views(&m.hub);
-    m.hub.config.write().unwrap().workers[1].status_url = "http://127.0.0.1:1/status".into();
+    m.hub.config.write().workers[1].status_url = "http://127.0.0.1:1/status".into();
     m.hub
         .fleet
         .hub_view
@@ -253,7 +253,7 @@ fn a_down_or_older_worker_stops_only_its_own_commands() {
         axum::Router::new()
             .fallback(|_body: axum::body::Bytes| async { axum::http::StatusCode::NOT_FOUND }),
     );
-    m.hub.config.write().unwrap().workers[1].status_url = format!("{old}/status");
+    m.hub.config.write().workers[1].status_url = format!("{old}/status");
     let out = say(&m.hub, &tg_msg("/watch off")).remove(0).text;
     assert!(
         out.contains("worker m2") && out.contains("older atr"),
@@ -261,7 +261,7 @@ fn a_down_or_older_worker_stops_only_its_own_commands() {
     );
     let out = texts(&say(&m.hub, &tg_msg("/retry m2/web-1")));
     assert!(out.contains("older atr"), "{out}");
-    m.hub.config.write().unwrap().hub.assistant_worker = "m2".into();
+    m.hub.config.write().hub.assistant_worker = "m2".into();
     let out = texts(&say(&m.hub, &tg_msg("hello")));
     assert!(out.contains("older atr"), "{out}");
     assert!(m2.shared.db.list_tasks().unwrap().is_empty());

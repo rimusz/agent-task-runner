@@ -540,10 +540,7 @@ async fn the_run_task_does_not_fail_a_task_whose_cli_the_stop_killed() {
         },
     );
     assert!(shared.db.claim_task(key).unwrap());
-    let provider = crate::util::read_or_recover(&shared.config)
-        .provider("claude")
-        .unwrap()
-        .clone();
+    let provider = shared.config.read().provider("claude").unwrap().clone();
     let run_task = tokio::spawn(run_claimed(shared.clone(), key.into(), provider));
     let d = dir.clone();
     until("the CLI to run", move || starts(&d) == 1).await;

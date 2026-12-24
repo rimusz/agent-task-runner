@@ -269,7 +269,7 @@ fn a_hold_marker_in_the_release_notes_blocks_that_version() {
     // is behind it.
     let d = tempfile::tempdir().unwrap();
     let s = shared(d.path(), true);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let store_link = |hub: &str| {
         let l = Link {
             target: "http://127.0.0.1:1/hub/report".into(),
@@ -769,7 +769,7 @@ cli = "/bin/true"
 fn the_tick_reports_an_outcome_once_and_asks_for_the_slot() {
     let d = tempfile::tempdir().unwrap();
     let s = shared(d.path(), true);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let l = Link {
         target: "http://127.0.0.1:1/hub/report".into(),
         worker: "host-a".into(),
@@ -800,7 +800,7 @@ fn the_tick_reports_an_outcome_once_and_asks_for_the_slot() {
     // Off with a record left: the tick still runs, asks for nothing.
     let d2 = tempfile::tempdir().unwrap();
     let off = shared(d2.path(), false);
-    let cfg = off.config.read().unwrap().clone();
+    let cfg = off.config.snapshot();
     assert!(matches!(tick(&off, &cfg, now()), Step::Off(_)));
     assert_eq!(asking(&off.db), "");
 }
@@ -818,7 +818,7 @@ fn the_outcome_runs_the_notify_hook_once() {
             out.display()
         ),
     );
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     record(&s.db, "0.1.80", "999.0.0", "done", "ok", now());
     tick(&s, &cfg, now());
     tick(&s, &cfg, now());

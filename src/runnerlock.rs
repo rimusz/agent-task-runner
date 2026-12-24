@@ -302,7 +302,7 @@ pub fn maintain(cfg: &Config, db: &Db) {
 
 /// Serve shutdown: stop in-flight CLI trees, then the same release as a task end.
 pub fn shutdown_serve(shared: &crate::app::Shared) {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let inflight: Vec<(String, u32)> = crate::util::lock_or_recover(&shared.run.inflight)
         .iter()
         .map(|(key, info)| {
@@ -2336,14 +2336,14 @@ except Exception:
         write_lock(&w.lock, &w.key, pid, &[pid]);
 
         // The hub: same config, its own state db in the same folder.
-        let hub_toml = fs::read_to_string(&w.shared.config_path)
+        let hub_toml = fs::read_to_string(&w.shared.config.path)
             .unwrap()
             .replace("state.db", "hub-state.db");
-        let hub_path = w.shared.config_path.with_file_name("hub.toml");
+        let hub_path = w.shared.config.path.with_file_name("hub.toml");
         fs::write(&hub_path, hub_toml).unwrap();
         let hub = crate::app::Shared::open(hub_path.clone()).unwrap();
-        hub.role.set(crate::app::Role::Hub).unwrap();
-        let hub_cfg = hub.config.read().unwrap().clone();
+        hub.serve.role.set(crate::app::Role::Hub).unwrap();
+        let hub_cfg = hub.config.snapshot();
         assert_eq!(reap_dir(&hub_cfg), reap_dir(&w.cfg));
 
         maintain_for(&hub, &hub_cfg);

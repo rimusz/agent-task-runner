@@ -132,10 +132,10 @@ async fn hub_tick(hub: &Node, memos: &Arc<Memos>, gh: &Gh, intake: bool) {
     let memos = memos.clone();
     let gh = gh.0.display().to_string();
     tokio::task::spawn_blocking(move || {
-        let c = s.config.read().unwrap().clone();
+        let c = s.config.snapshot();
         let real_gh = RealGh {
             cfg: &c,
-            config_path: &s.config_path,
+            config_path: &s.config.path,
             gh,
         };
         let status = RealStatus { shared: s.clone() };
@@ -713,13 +713,7 @@ status_url = "{m1}"
     let then = "2026-12-03T10:00:00.000Z";
     db.set_timestamps(key, then, then).unwrap();
     let row = done_row(&m1, key);
-    let shown = m1
-        .shared
-        .config
-        .read()
-        .unwrap()
-        .display_timezone
-        .format_str(then);
+    let shown = m1.shared.config.read().display_timezone.format_str(then);
     assert!(row.ends_with(&shown), "{row} / {shown}");
     for _ in 0..3 {
         atr::github::poll_once(&m1.shared).await.unwrap();

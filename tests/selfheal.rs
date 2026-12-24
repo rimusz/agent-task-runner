@@ -15,7 +15,7 @@ async fn fake_provider_that_dies_mid_run_is_not_left_running() {
     // the heartbeat is lifted here too.
     let long = Duration::from_secs(120);
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         for p in &mut cfg.providers {
             p.heartbeat_timeout = long;
             p.run_timeout = long;

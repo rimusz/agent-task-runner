@@ -81,7 +81,7 @@ async fn require_valid_host(
     next: axum::middleware::Next,
 ) -> Response {
     let (listen, allowed) = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         (cfg.listen.clone(), cfg.allowed_hosts.clone())
     };
     if is_loopback_host(host_only(&listen)) {
@@ -226,7 +226,7 @@ async fn require_write_auth(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if let Some(deny) = auth_failure(&cfg, req.headers()) {
         log_refused(req.uri().path(), &refusal_reason(&deny));
         drain_body(req).await;
@@ -360,8 +360,8 @@ async fn status(State(shared): State<Arc<Shared>>) -> Response {
     // Blocking DB/host work runs on the blocking pool, not the async workers.
     let built = tokio::task::spawn_blocking(move || {
         let raw = shared.status_json();
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
-        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+        let cfg = shared.config.snapshot();
+        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
         crate::dashboard::redact_secret_values(&raw.to_string(), &secrets)
     })
     .await;
@@ -403,13 +403,13 @@ async fn usage_daily(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) ->
         }
     };
     let built = tokio::task::spawn_blocking(move || {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let now = jiff::Timestamp::now();
         let raw = match hours {
             Some(h) => crate::usage::hourly_json(&shared.db, &cfg, h, now)?,
             None => crate::usage::daily_json(&shared.db, &cfg, days, now)?,
         };
-        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
         Ok::<String, anyhow::Error>(crate::dashboard::redact_secret_values(
             &raw.to_string(),
             &secrets,
@@ -443,7 +443,7 @@ async fn usage_daily(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) ->
 /// workers follow. Read-only; holds no paths, tokens or other secrets.
 async fn shared_config(State(shared): State<Arc<Shared>>) -> Response {
     let built = tokio::task::spawn_blocking(move || {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         cfg.shared_config.serve.then(|| {
             let mut doc = crate::shared_config::Published::from_config(&cfg);
             crate::shared_config::stamp(&shared.db, &mut doc, true);
@@ -479,7 +479,7 @@ async fn hub_report(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let listen = crate::util::read_or_recover(&shared.config).listen.clone();
+    let listen = shared.config.read().listen.clone();
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
     if !crate::mcp::origin_allowed(origin, &listen) {
         log_refused(crate::hub_report::ROUTE, "origin denied");
@@ -515,7 +515,7 @@ async fn hub_report(
         .map(str::to_string);
     match tokio::task::spawn_blocking(move || {
         let keyed = {
-            let cfg = crate::util::read_or_recover(&shared.config);
+            let cfg = shared.config.read();
             crate::hub_report::report_keyed(&cfg, auth.as_deref())
         };
         crate::hub_report::receive_keyed(&shared, report, keyed)
@@ -559,7 +559,7 @@ async fn keyed_body(
     route: &'static str,
 ) -> std::result::Result<(Option<String>, Bytes), Box<Response>> {
     let (listen, path) = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         (cfg.listen.clone(), key_file(&cfg))
     };
     let refuse = |code: StatusCode, why: &str| {
@@ -837,7 +837,7 @@ async fn create_task(
             Json(json!({"ok": false, "error": "missing body"})),
         );
     };
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let files = match crate::intake::parse_files(payload.files, cfg.max_prompt_bytes) {
         Ok(f) => f,
         Err(e) => {
@@ -922,7 +922,7 @@ async fn create_task(
 async fn get_task(State(shared): State<Arc<Shared>>, Path(key): Path<String>) -> impl IntoResponse {
     match shared.db.get_task(&key) {
         Ok(Some(t)) => {
-            let cfg = crate::util::read_or_recover(&shared.config).clone();
+            let cfg = shared.config.snapshot();
             let files = crate::intake::list_attachment_names(&cfg.state_db, &t.key);
             let mut body = json!({
                 "ok": true,
@@ -963,7 +963,7 @@ async fn get_result(
     headers: HeaderMap,
 ) -> Response {
     if !is_local(&headers, peer) {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if let Some(deny) = auth_failure(&cfg, &headers) {
             log_refused("/tasks/:key/result", &refusal_reason(&deny));
             return deny;
@@ -1147,7 +1147,7 @@ async fn plugin_hook(
     if crate::live_state::hook_means_waiting(kind) {
         // Only a live run can wait; an unknown task or run is accepted and ignored.
         if let (Some(id), false) = (run_id, task.is_empty()) {
-            let cfg = crate::util::read_or_recover(&shared.config).clone();
+            let cfg = shared.config.snapshot();
             let shared = shared.clone();
             let task = task.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1162,7 +1162,7 @@ async fn plugin_hook(
         && !task.is_empty()
         && !crate::telegram::is_assistant_key(&task)
     {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let row = shared.db.get_task(&task).ok().flatten();
         let shadow = row.as_ref().is_some_and(|t| t.shadow);
         let msg = format!("hook {kind} {task}");
@@ -1183,7 +1183,7 @@ async fn mcp_get() -> impl IntoResponse {
 }
 
 async fn mcp_post(State(shared): State<Arc<Shared>>, req: axum::extract::Request) -> Response {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.mcp.enabled {
         drain_body(req).await;
         return (
@@ -1259,7 +1259,7 @@ async fn require_dashboard_host(
     next: axum::middleware::Next,
 ) -> Response {
     let (bind, allowed) = {
-        let cfg = crate::util::read_or_recover(&shared.config);
+        let cfg = shared.config.read();
         (cfg.dashboard.bind.clone(), cfg.allowed_hosts.clone())
     };
     if let Some(raw_host) = req.headers().get("host").and_then(|v| v.to_str().ok()) {
@@ -1737,7 +1737,7 @@ token_file = "{token}"
         let extra =
             format!("[hub]\nenabled = true\n[[worker]]\nname = \"slow\"\nstatus_url = \"{url}\"\n");
         let s = shared(dir.path(), &extra);
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let short = std::time::Duration::from_millis(200);
         let snap = tokio::task::spawn_blocking({
             let (s, cfg) = (s.clone(), cfg.clone());
@@ -1789,7 +1789,7 @@ token_file = "{token}"
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), HUB);
         let range = crate::hub::history::Range::from_query(None, jiff::Timestamp::now()).unwrap();
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let v = crate::hub::dash::snapshot(&s, &cfg, &range);
         assert!(v.get("items").is_none(), "items off: no key");
         let dir2 = tempfile::tempdir().unwrap();
@@ -1799,7 +1799,7 @@ token_file = "{token}"
         );
         s.db.item_create("Cut the release", "tag pushed", "tg:1")
             .unwrap();
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let v = crate::hub::dash::snapshot(&s, &cfg, &range);
         assert_eq!(v["items"]["open"], 1, "{}", v["items"]);
         let row = &v["items"]["rows"][0];
@@ -1877,9 +1877,8 @@ token_file = "{token}"
             dir.path(),
             "[host]\nenabled = false\n[github]\nenabled = true\n",
         );
-        s.role.set(crate::app::Role::Worker).unwrap();
-        s.config.write().unwrap().display_timezone =
-            crate::tz::DisplayTz::parse("Asia/Dubai").unwrap();
+        s.serve.role.set(crate::app::Role::Worker).unwrap();
+        s.config.write().display_timezone = crate::tz::DisplayTz::parse("Asia/Dubai").unwrap();
         s.db.upsert_task("app-8", "app", Some(8)).unwrap();
         crate::dashboard::mark_started();
         let base = listen(s.clone()).await;
@@ -1971,7 +1970,7 @@ token_file = "{token}"
 
         // Opt in: the full page comes back at /machine, on the machine itself
         // only. `/` stays the small page, now with a way to the full one.
-        s.config.write().unwrap().dashboard.worker_page = true;
+        s.config.write().dashboard.worker_page = true;
         for path in ["", "machine", "dashboard.json"] {
             let r = ureq::get(&format!("{base}/{path}")).call().unwrap();
             assert_eq!(r.status(), 200, "{path}");
@@ -1993,7 +1992,7 @@ token_file = "{token}"
         assert_eq!(status(err), 404);
 
         // `[dashboard] enabled = false` turns the small page off as well.
-        s.config.write().unwrap().dashboard.enabled = false;
+        s.config.write().dashboard.enabled = false;
         for path in ["", "machine", "dashboard.json"] {
             let err = ureq::get(&format!("{base}/{path}")).call().unwrap_err();
             assert_eq!(status(err), 404, "{path}");
@@ -2393,7 +2392,7 @@ providers = ["claude"]
         assert_eq!(resp.status(), 200);
         let v: serde_json::Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
         let key = v["key"].as_str().unwrap();
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let got = ureq::get(&format!("{base}/tasks/{key}"))
             .call()
             .unwrap()
@@ -2966,7 +2965,7 @@ token_file = "{token}"
             "allowed_hosts = [\"host-c.tail0000.ts.net\", \"*.ts.net\"]\n",
         );
         assert_eq!(
-            s.config.read().unwrap().allowed_hosts,
+            s.config.read().allowed_hosts,
             vec!["host-c.tail0000.ts.net".to_string()]
         );
         let base = listen(s.clone()).await;
@@ -3173,10 +3172,10 @@ token_file = "{token}"
             "{table}"
         );
         // Research does not count against the coding or total cap.
-        let counts = crate::slots::live_counts(&s.config.read().unwrap(), &s.db, []);
+        let counts = crate::slots::live_counts(&s.config.read(), &s.db, []);
         assert_eq!(
             crate::slots::wait_reason(
-                &s.config.read().unwrap().host,
+                &s.config.read().host,
                 crate::slots::TaskSlot::Research,
                 &counts
             ),
@@ -3230,7 +3229,7 @@ token_file = "{token}"
     async fn usage_daily_returns_per_provider_day_rows_caps_days_and_redacts_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path(), "[dashboard]\nenabled = false\n");
-        s.role.set(crate::app::Role::Worker).unwrap();
+        s.serve.role.set(crate::app::Role::Worker).unwrap();
         let base = listen(s.clone()).await;
 
         // Default query (no ?days) uses 30 days and returns empty rows.

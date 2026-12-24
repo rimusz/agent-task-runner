@@ -25,7 +25,7 @@ async fn harness(grok: &str) -> Harness {
 }
 
 fn class_list(h: &Harness, name: &str, providers: &[&str], strict: bool, priority: i32) {
-    let mut cfg = h.shared.config.write().unwrap();
+    let mut cfg = h.shared.config.write();
     cfg.labels.insert(
         name.to_string(),
         LabelPolicy {
@@ -162,7 +162,7 @@ async fn rate_limit_moves_down_the_class_list() {
 async fn needs_browser_skips_an_incapable_class_provider() {
     let h = harness("success").await;
     {
-        let mut cfg = h.shared.config.write().unwrap();
+        let mut cfg = h.shared.config.write();
         for p in &mut cfg.providers {
             if p.name == "claude" {
                 p.capabilities.push("browser".into());

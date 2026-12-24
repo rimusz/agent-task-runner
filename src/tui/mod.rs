@@ -143,7 +143,7 @@ pub async fn run(shared: Arc<Shared>, opts: TuiOpts) -> Result<ExitCode> {
     let key = tui_task_key(session_name)?;
     let pin = launch_provider(opts.provider.as_deref());
     if let Some(p) = pin.as_deref() {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if cfg.provider(p).is_none() {
             bail!("provider {p:?} is not in config");
         }
@@ -497,7 +497,7 @@ pub(super) fn repo_picker_text(shared: &Shared, ws: &Workspace) -> String {
 }
 
 pub(crate) fn repo_choices(shared: &Shared, ws: &Workspace) -> Vec<slash::RepoChoice> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let current = ws
         .repo
         .as_deref()

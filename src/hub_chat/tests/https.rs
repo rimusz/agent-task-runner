@@ -169,15 +169,15 @@ fn a_remote_worker_over_https_takes_commands_and_listings_from_the_hub() {
     let m2 = remote(&m, "m2", "web", "");
     // A TLS terminator passes the name it was reached by: the worker
     // allows it, as for a Tailscale Serve name.
-    m2.shared.config.write().unwrap().allowed_hosts = vec!["worker-b.test".into()];
-    let plain = m.hub.config.read().unwrap().workers[1].status_url.clone();
+    m2.shared.config.write().allowed_hosts = vec!["worker-b.test".into()];
+    let plain = m.hub.config.read().workers[1].status_url.clone();
     let backend = plain
         .trim_start_matches("http://")
         .trim_end_matches("/status")
         .to_string();
     let (port, hits) = tls_front(pki.trusted.clone(), backend.clone());
     let url = format!("https://worker-b.test:{port}/status");
-    m.hub.config.write().unwrap().workers[1].status_url = url.clone();
+    m.hub.config.write().workers[1].status_url = url.clone();
     // Not this host: the key goes there only because it is https.
     assert!(!crate::hub_chat::assistant::on_hub_host(&url));
     assert!(crate::hub_command::safe_url(&worker_base(&url)));
@@ -218,8 +218,7 @@ fn a_remote_worker_over_https_takes_commands_and_listings_from_the_hub() {
     // A worker whose certificate the hub does not trust gets nothing: no
     // request passes the handshake, and the reply says it was not sent.
     let (bad, bad_hits) = tls_front(pki.untrusted.clone(), backend);
-    m.hub.config.write().unwrap().workers[1].status_url =
-        format!("https://worker-c.test:{bad}/status");
+    m.hub.config.write().workers[1].status_url = format!("https://worker-c.test:{bad}/status");
     let said = format!(
         "worker m2 at https://worker-c.test:{bad} did not show a certificate this hub trusts ("
     );

@@ -109,7 +109,7 @@ providers = ["grok"]
 fn agent_off_matches_today() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with("");
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     assert!(!cfg.telegram.agent.enabled);
     let provider = Provider::test_stub("grok");
     let mut bare = prompt::assemble_stable_with(&cfg, &provider, &cfg.repo_path, None);
@@ -138,7 +138,7 @@ fn agent_off_matches_today() {
 fn name_and_persona_stay_in_the_stable_prefix() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let prefix = prefix_of(&cfg);
     assert!(prefix.contains("Name: the operator"), "{prefix}");
     assert!(prefix.contains("short and direct"), "{prefix}");
@@ -181,7 +181,7 @@ fn name_and_persona_stay_in_the_stable_prefix() {
     assert!(!head.contains("## atr status (live)"));
 
     let bare = shared_with("");
-    let off = bare.config.read().unwrap().clone();
+    let off = bare.config.snapshot();
     assert!(stable_instructions(&off).contains("friendly operator for the owner"));
 }
 
@@ -200,7 +200,7 @@ max_inject_chars = 90
 log_days = 7
 "#,
     );
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let dir = memory::ensure(&cfg).unwrap();
     let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "memory dir mode {mode:o}");
@@ -242,7 +242,7 @@ log_days = 7
 fn remember_forget_and_secret_refusal() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let out = handle_update(&shared, &msg("/remember likes tea")).unwrap();
     assert!(out[0].text.contains("remembered"), "{}", out[0].text);
     assert!(out[0].markup.is_none());
@@ -280,7 +280,7 @@ fn remember_forget_and_secret_refusal() {
 fn turn_log_redacts_secrets() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
     memory::log_turn(
         &cfg,
@@ -403,7 +403,7 @@ enabled = true
 providers = ["claude"]
 "#,
     );
-    shared.config.write().unwrap().github.cli = script.display().to_string();
+    shared.config.write().github.cli = script.display().to_string();
     let bad_label = handle_update(&shared, &msg("/label app-repo 350 bug")).unwrap();
     assert!(
         bad_label[0].text.contains("not a hub intake label"),
@@ -436,7 +436,7 @@ providers = ["claude"]
 fn terminal_task_logs_once() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     shared
         .db
         .upsert_task("k-term", &cfg.repo_path.display().to_string(), None)
@@ -534,7 +534,7 @@ local = true
 fn memory_show_numbers_facts_with_short_dates() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     memory::ensure(&cfg).unwrap();
     let path = cfg.telegram.agent.memory.dir.join("MEMORY.md");
     fs::write(
@@ -572,7 +572,7 @@ fn memory_show_numbers_facts_with_short_dates() {
 fn status_and_doctor_lines_when_enabled() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     memory::remember(&cfg, "one fact").unwrap();
     let line = status_line(&cfg).unwrap();
     assert!(
@@ -606,7 +606,7 @@ fn soul_md_is_seeded_editable_after_confirm_and_in_the_prefix() {
     // #400: SOUL.md in the memory dir is the persona from the first turn on.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let ws = telegram::ensure_assistant_repo(&cfg).unwrap();
     let soul = cfg.telegram.agent.memory.dir.join("SOUL.md");
     let seeded = fs::read_to_string(&soul).unwrap();
@@ -666,7 +666,7 @@ fn soul_md_is_seeded_editable_after_confirm_and_in_the_prefix() {
 fn topic_notes_are_dated_and_injected() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let out = handle_update(&shared, &msg("/note hub drain a worker before its upgrade")).unwrap();
     assert!(out[0].text.contains("noted in hub.md"), "{}", out[0].text);
     let file = fs::read_to_string(cfg.telegram.agent.memory.dir.join("hub.md")).unwrap();
@@ -741,7 +741,7 @@ fn shared_brain_pulls_injects_and_writes_back_only_after_confirm() {
         "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
         bare.display()
     )));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let b = &cfg.telegram.agent.shared_brain;
     assert_eq!(b.branch, "main");
     // Nothing cloned yet: no block, no error, the turn is not blocked.
@@ -807,7 +807,7 @@ fn shared_brain_failure_keeps_the_last_copy_and_is_reported() {
         "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
         bare.display()
     )));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
     // The remote goes away (offline): the pull fails, the copy stays.
     fs::rename(&bare, up.path().join("gone.git")).unwrap();
@@ -823,7 +823,7 @@ fn shared_brain_failure_keeps_the_last_copy_and_is_reported() {
 fn shared_brain_plain_folder_is_read_in_place_and_off_by_default() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let off = shared_with(&agent_toml(""));
-    let cfg = off.config.read().unwrap().clone();
+    let cfg = off.config.snapshot();
     assert!(!cfg.telegram.agent.shared_brain.enabled());
     assert!(brain::context_block(&cfg).is_empty());
     assert!(!prefix_of(&cfg).contains("Propose a lasting ruling"));
@@ -839,7 +839,7 @@ fn shared_brain_plain_folder_is_read_in_place_and_off_by_default() {
         "[telegram.agent.shared_brain]\nsource = \"{}\"\n",
         folder.path().display()
     )));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let block = brain::context_block(&cfg);
     assert!(block.contains("Times in UTC."), "{block}");
     assert!(!block.contains("ghp_"), "{block}");
@@ -852,7 +852,7 @@ fn memory_writes_never_follow_a_symlink() {
     // #400 review: a link planted in the memory dir is refused, not followed.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     memory::ensure(&cfg).unwrap();
     let outside = tempfile::tempdir().unwrap();
     let victim = outside.path().join("victim.md");
@@ -887,7 +887,7 @@ fn shared_brain_never_follows_a_symlink() {
         "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
         bare.display()
     )));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
     let block = brain::context_block(&cfg);
     assert!(block.contains("Merge only on green CI."), "{block}");
@@ -906,7 +906,7 @@ fn topic_notes_survive_a_full_memory_block() {
         let shared = shared_with(
             &agent_toml(extra).replace("max_inject_chars = 12000", "max_inject_chars = 3000"),
         );
-        let cfg = shared.config.read().unwrap().clone();
+        let cfg = shared.config.snapshot();
         for i in 0..60 {
             memory::remember(&cfg, &format!("fact {i} {}", "f".repeat(80))).unwrap();
             memory::append_log(&cfg, &format!("- turn {i} {}", "l".repeat(200))).unwrap();
@@ -934,7 +934,7 @@ fn shared_brain_subdir_that_is_a_link_is_not_read() {
         "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"linked\"\n",
         bare.display()
     )));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
     assert!(brain::context_block(&cfg).is_empty());
     assert!(handle_update(&shared, &msg("/brain")).unwrap()[0]
@@ -945,7 +945,7 @@ fn shared_brain_subdir_that_is_a_link_is_not_read() {
         "[telegram.agent.shared_brain]\nsource = \"{}\"\n",
         bare.display()
     )));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     brain::sync(&cfg.telegram.agent.shared_brain).unwrap();
     let block = brain::context_block(&cfg);
     assert!(block.contains("Merge only on green CI."), "{block}");
@@ -962,7 +962,7 @@ fn swapped_brain_clone_or_memory_dir_is_never_used() {
         "[telegram.agent.shared_brain]\nsource = \"{}\"\nsubdir = \"rulings\"\n",
         bare.display()
     )));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let b = &cfg.telegram.agent.shared_brain;
     // Another checkout with the same origin, holding uncommitted work.
     fs::write(work.join("rulings/local.md"), "UNCOMMITTED WORK\n").unwrap();
@@ -998,7 +998,7 @@ fn brain_note_errors_never_show_url_credentials() {
     let shared = shared_with(&agent_toml(
         "[telegram.agent.shared_brain]\nsource = \"https://someone:hunter2pass@127.0.0.1:9/brain.git\"\n",
     ));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let e = brain::note(&cfg, "team.md", "x").unwrap_err();
     assert!(!e.contains("hunter2pass"), "{e}");
     assert!(!e.contains("someone:"), "{e}");
@@ -1013,7 +1013,7 @@ fn swapped_memory_dir_is_not_touched_by_a_turn() {
     // #400 review: no mkdir, chmod or git in a memory dir that is a link.
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(&agent_toml(""));
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let target = tempfile::tempdir().unwrap();
     fs::write(target.path().join("queued.json"), "[]\n").unwrap();
     fs::set_permissions(target.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -1061,7 +1061,7 @@ fn swapped_src_dir_or_git_dir_stops_brain_and_memory() {
             "dir = \"{root}/_src/assistant/memory\"",
         ),
     );
-    let cfg = shared.config.read().unwrap().clone();
+    let cfg = shared.config.snapshot();
     let b = &cfg.telegram.agent.shared_brain;
     let src = b.dir.parent().unwrap().to_path_buf();
     // A real clone first, then `.git` replaced by a gitdir file.
@@ -1121,7 +1121,7 @@ fn confirming_a_brain_note_runs_off_the_poll_thread() {
 #[test]
 fn the_speaker_block_states_the_owner_rule_as_confirm_applies_it() {
     let no_owner = shared_with("[telegram.agent]\nenabled = true\n");
-    let cfg = no_owner.config.read().unwrap().clone();
+    let cfg = no_owner.config.snapshot();
     assert!(cfg.telegram.agent.owners.is_empty());
     let b = speaker_block(&cfg, "telegram:42", "tg42");
     assert!(b.contains("the allow-list decides"), "{b}");
@@ -1134,7 +1134,7 @@ fn the_speaker_block_states_the_owner_rule_as_confirm_applies_it() {
     let owned = shared_with(
         "[telegram.agent]\nenabled = true\n[[telegram.agent.owner]]\nname = \"the owner\"\ntelegram = 7\n",
     );
-    let cfg = owned.config.read().unwrap().clone();
+    let cfg = owned.config.snapshot();
     let b = speaker_block(&cfg, "telegram:42", "tg42");
     assert!(b.contains("not listed as an owner"), "{b}");
     assert!(b.contains("refused"), "{b}");

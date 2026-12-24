@@ -218,7 +218,7 @@ fn resolve_theme(
 }
 
 fn current_theme_resolution(shared: &Shared) -> (TuiTheme, Option<String>) {
-    let configured = crate::util::read_or_recover(&shared.config).tui.theme;
+    let configured = shared.config.read().tui.theme;
     let no_color = std::env::var("NO_COLOR").ok();
     let env_theme = std::env::var("ATR_TUI_THEME").ok();
     resolve_theme(configured, no_color.as_deref(), env_theme.as_deref())
@@ -1586,9 +1586,7 @@ fn draw(f: &mut Frame, app: &mut App, shared: &Shared, key: &str, chrome: &Chrom
 
     let width = chunks[1].width.max(1);
     let height = chunks[1].height.max(1);
-    let tz = crate::util::read_or_recover(&shared.config)
-        .display_timezone
-        .clone();
+    let tz = shared.config.read().display_timezone.clone();
     let body = transcript_lines(app, width, &tz, &pal);
     let scroll = scroll_pair_for_len(app, height, body.len());
     // Lines are already wrapped to `width`; wrap stays on as a safety net.

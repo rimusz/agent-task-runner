@@ -257,7 +257,7 @@ fn skip_key(key: &str) -> bool {
 
 /// Full `## atr status (live)` block, capped.
 pub fn live_block(shared: &crate::app::Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
@@ -276,7 +276,7 @@ fn esc(s: &str) -> String {
 /// workers and providers. The robotic `enabled=true inflight 1/2 ok` text
 /// stays in [`live_block`] for the LLM only.
 pub fn hosts_html(shared: &crate::app::Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let now = Timestamp::now();
     let since = crate::period::DEFAULT.since(now).unwrap_or(now);
     let mut out = format!("<b>🖥 Hosts &amp; Hub · {}</b>\n", esc(&fmt_utc_dubai(now)));
@@ -436,7 +436,7 @@ fn header(cfg: &Config) -> String {
 }
 
 fn format_full(shared: &crate::app::Shared) -> String {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     format!(
         "## atr status (live)\n{}\n{}\n{}",
         header(&cfg),

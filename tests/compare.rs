@@ -241,7 +241,7 @@ async fn normal_tasks_still_fail_over() {
 #[tokio::test]
 async fn parse_arms_validates() {
     let h = harness("success", true).await;
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     assert_eq!(
         atr::compare::parse_arms(&cfg, "claude, grok").unwrap(),
         vec!["claude", "grok"]
@@ -289,7 +289,7 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 fn set_verify(h: &Harness, cmd: &str) {
-    let mut cfg = h.shared.config.write().unwrap();
+    let mut cfg = h.shared.config.write();
     cfg.verify.enabled = true;
     cfg.verify.max_retries = 0;
     // `true`, `false` and one `test`: the timeout is not what these tests
@@ -303,7 +303,7 @@ fn lines(h: &Harness, kind: &str, n: u32) {
 }
 
 fn add_compare(h: &Harness, key: &str) -> Vec<String> {
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     atr::compare::add(
         &h.shared,
         &cfg,
@@ -401,7 +401,7 @@ async fn smaller_passing_diff_wins_and_becomes_the_pr() {
         "gc must not own the winner's tree via the arm"
     );
 
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     let show = atr::compare::show_text(&cfg, &h.shared.db, "demo-w1").unwrap();
     assert!(show.contains("decision: demo-w1-b"), "{show}");
     assert!(show.contains("pr: https://"), "{show}");
@@ -468,7 +468,7 @@ async fn no_winner_parks_parent_in_needs_attention() {
 #[tokio::test]
 async fn add_refuses_without_verify_or_with_unusable_provider() {
     let h = harness2("success", "success").await;
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     let spec = atr::compare::CompareSpec {
         key: "demo-w5".into(),
         repo: h.repo.display().to_string(),
@@ -480,7 +480,7 @@ async fn add_refuses_without_verify_or_with_unusable_provider() {
     assert!(err.to_string().contains("verify"), "{err}");
     set_verify(&h, "true");
     h.shared.db.set_enabled_override("grok", false).unwrap();
-    let cfg = h.shared.config.read().unwrap().clone();
+    let cfg = h.shared.config.snapshot();
     let err = atr::compare::add(&h.shared, &cfg, &spec).unwrap_err();
     assert!(err.to_string().contains("disabled"), "{err}");
     assert!(h.shared.db.get_task("demo-w5").unwrap().is_none());

@@ -679,7 +679,7 @@ fn arg_issue(args: &Value) -> Result<Option<i64>, String> {
 
 fn add_task(shared: &Shared, args: &Value) -> Result<Value, String> {
     let body = arg_str(args, &["body", "prompt", "text", "message"]).ok_or("missing body")?;
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let files = crate::intake::files_from_args(args, cfg.max_prompt_bytes)?;
     let out = crate::intake::create(
         shared,
@@ -794,7 +794,7 @@ async fn get_result(shared: &Shared, args: &Value) -> Result<Value, String> {
 }
 
 fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let repo = arg_str(args, &["repo"]);
     let status = arg_str(args, &["status"]);
     let role = arg_str(args, &["role"]);
@@ -848,7 +848,7 @@ fn list_tasks(shared: &Shared, args: &Value) -> Result<Value, String> {
 
 fn task_status(shared: &Shared, args: &Value) -> Result<Value, String> {
     let key = arg_str(args, &["key"]).ok_or("missing key")?;
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let t = shared
         .db
         .get_task(&key)
@@ -989,7 +989,7 @@ fn cancel_task(shared: &Shared, args: &Value) -> Result<Value, String> {
 }
 
 fn list_repos(shared: &Shared) -> Result<Value, String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let repos: Vec<Value> = cfg
         .effective_repos()
         .iter()
@@ -1017,7 +1017,7 @@ fn list_providers(shared: &Shared) -> Result<Value, String> {
 }
 
 async fn plan_usage(shared: &Shared) -> Result<Value, String> {
-    let cfg = shared.config.read().map_err(|e| e.to_string())?.clone();
+    let cfg = shared.config.snapshot();
     let rows = crate::plan_usage::refresh(&cfg.providers, &shared.db).await;
     let text = serde_json::to_string(&rows).unwrap_or_default();
     if text.contains("\"accessToken\":")
@@ -1042,20 +1042,21 @@ fn usage_summary(shared: &Shared, args: &Value) -> Result<Value, String> {
 }
 
 async fn doctor(shared: &Shared, args: &Value) -> Result<Value, String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let cache = args.get("cache").and_then(|v| v.as_bool()).unwrap_or(false);
-    let listen = crate::doctor::ListenCheck::held_if(shared.http_bound.load(Ordering::Relaxed));
+    let listen =
+        crate::doctor::ListenCheck::held_if(shared.serve.http_bound.load(Ordering::Relaxed));
     let report =
-        crate::doctor::run_with_listen(&cfg, &shared.config_path, cache, None, listen).await;
+        crate::doctor::run_with_listen(&cfg, &shared.config.path, cache, None, listen).await;
     let parsed: Value = serde_json::from_str(&report.to_json()).unwrap_or(json!({}));
     Ok(parsed)
 }
 
 fn config_get(shared: &Shared) -> Result<Value, String> {
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     let token_configured = read_token(&cfg.mcp).is_some();
     Ok(json!({
-        "file": shared.config_path.display().to_string(),
+        "file": shared.config.path.display().to_string(),
         "listen": cfg.listen,
         "driver": cfg.driver_name(),
         "planner": cfg.planner.mode.as_str(),
@@ -1388,7 +1389,7 @@ cli = "/bin/true"
         let dir = tempfile::tempdir().unwrap();
         let s = shared(dir.path());
         {
-            let mut cfg = s.config.write().unwrap();
+            let mut cfg = s.config.write();
             for name in ["atr:code", "atr:test"] {
                 cfg.labels.insert(
                     name.into(),
@@ -1501,7 +1502,7 @@ cli = "/bin/true"
         let v: serde_json::Value =
             serde_json::from_str(add[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         let key = v["key"].as_str().unwrap();
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         let wt = crate::worktree::ensure_none_workspace(&cfg.worktree_root, key).unwrap();
         crate::intake::materialize_attachments(&cfg.state_db, key, &wt).unwrap();
         assert_eq!(

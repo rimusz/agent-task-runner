@@ -411,7 +411,7 @@ pub fn fetch_worker(
         Some(started.elapsed()),
     );
     if let Ok(st) = &res {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         super::quota_trend::record(&shared.db, &cfg, &w.name, st, jiff::Timestamp::now());
     }
     res

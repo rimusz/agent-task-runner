@@ -47,7 +47,7 @@ struct InboxFile {
 pub async fn poll_loop(shared: Arc<Shared>) {
     loop {
         let interval = {
-            let cfg = crate::util::read_or_recover(&shared.config);
+            let cfg = shared.config.read();
             cfg.inbox_sources()
                 .iter()
                 .map(|s| s.poll_interval)
@@ -67,7 +67,7 @@ pub fn poll_once(shared: &Shared) -> Result<()> {
         tracing::debug!("intake paused; skip inbox poll");
         return Ok(());
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.intake_allows(SourceKind::Inbox) {
         return Ok(());
     }
@@ -160,7 +160,7 @@ fn ingest_file(shared: &Shared, inbox: &Path, path: &Path, max_bytes: u64) -> Re
     if prompt.is_empty() {
         bail!("missing prompt");
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     task::check_prompt_bytes(&prompt, cfg.max_prompt_bytes.min(max_bytes))?;
     let title = if spec.title.trim().is_empty() {
         task::title_from_prompt(&prompt)

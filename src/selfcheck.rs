@@ -117,6 +117,7 @@ impl Io for RealIo {
     fn listener_up(&self, cfg: &Config) -> Option<bool> {
         if !self
             .shared
+            .serve
             .http_bound
             .load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -632,7 +633,7 @@ fn alert(shared: &Shared, cfg: &Config, io: &dyn Io, findings: &[Finding]) -> us
 pub async fn run_loop(shared: Arc<Shared>) {
     let mut first = true;
     loop {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         let wait = if !cfg.selfcheck.enabled {
             Duration::from_secs(60)
         } else if first {
@@ -641,7 +642,7 @@ pub async fn run_loop(shared: Arc<Shared>) {
             cfg.selfcheck.interval
         };
         tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         if !cfg.selfcheck.enabled {
             continue;
         }

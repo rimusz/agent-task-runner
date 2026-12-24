@@ -429,7 +429,7 @@ exec "$real" "$@"
 pub async fn poll_loop(shared: Arc<Shared>) {
     loop {
         let (enabled, interval) = {
-            let cfg = crate::util::read_or_recover(&shared.config);
+            let cfg = shared.config.read();
             (cfg.shadow.enabled, cfg.shadow.poll_interval)
         };
         if enabled {
@@ -446,7 +446,7 @@ pub async fn poll_once(shared: &Shared) -> Result<()> {
         tracing::debug!("intake paused; skip shadow poll");
         return Ok(());
     }
-    let cfg = crate::util::read_or_recover(&shared.config).clone();
+    let cfg = shared.config.snapshot();
     if !cfg.shadow.enabled {
         return Ok(());
     }
@@ -491,7 +491,7 @@ pub async fn poll_once(shared: &Shared) -> Result<()> {
                 .await?;
         crate::gh_token::observe_gh(
             &cfg,
-            Some(&shared.config_path),
+            Some(&shared.config.path),
             Some(&repo),
             out.status.success(),
             &String::from_utf8_lossy(&out.stderr),
@@ -568,7 +568,7 @@ async fn ingest_comments(
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     crate::gh_token::observe_gh(
         cfg,
-        Some(&shared.config_path),
+        Some(&shared.config.path),
         Some(repo),
         out.status.success(),
         &stderr,

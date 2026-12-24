@@ -291,7 +291,7 @@ pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Respon
     crate::plan_usage::refresh_in_background(shared.clone());
     crate::poolslots::refresh_held_in_background(shared.clone());
     let built = tokio::task::spawn_blocking(move || {
-        let cfg = crate::util::read_or_recover(&shared.config).clone();
+        let cfg = shared.config.snapshot();
         refresh(&shared, &cfg, REFRESH);
         let now = Timestamp::now();
         let (range, range_error) = match super::history::Range::from_query(query.as_deref(), now) {
@@ -309,7 +309,7 @@ pub async fn json_response(shared: Arc<Shared>, query: Option<String>) -> Respon
             v["history"]["error"] = json!(e);
         }
         // Remote workers redact their own `/status`; the local worker's is raw.
-        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config_path));
+        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
         crate::dashboard::redact_secret_values(&v.to_string(), &secrets)
     })
     .await;
@@ -396,7 +396,7 @@ pub fn snapshot(shared: &Shared, cfg: &Config, range: &super::history::Range) ->
     v["version"] = json!(crate::VERSION);
     v["history"] =
         super::history::build_range(&shared.db, cfg, &shared.fleet.hub_view.history, now, range);
-    let secrets = crate::dashboard::collect_secrets_with_path(cfg, Some(&shared.config_path));
+    let secrets = crate::dashboard::collect_secrets_with_path(cfg, Some(&shared.config.path));
     let mut logs = crate::dashboard::tail_logs(cfg, &secrets);
     if logs.len() > LOG_LINES {
         logs.drain(..logs.len() - LOG_LINES);

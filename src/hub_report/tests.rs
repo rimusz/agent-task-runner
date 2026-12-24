@@ -105,17 +105,14 @@ fn settings_are_off_by_default_and_validate_the_url_and_worker() {
 fn config_key_parses_and_picks_the_target() {
     let d = tempfile::tempdir().unwrap();
     // Off: no [hub_report], no hub.
-    assert_eq!(
-        target(&shared_with(d.path(), "").config.read().unwrap()),
-        None
-    );
+    assert_eq!(target(&shared_with(d.path(), "").config.read()), None);
     // A worker that reports to a hub over HTTP.
     let w = shared_with(
         d.path(),
         "[hub_report]\nhub_url = \"http://127.0.0.1:7421/\"\nworker = \"m1\"\n",
     );
     assert_eq!(
-        target(&w.config.read().unwrap()),
+        target(&w.config.read()),
         Some(Target::Http {
             url: "http://127.0.0.1:7421/hub/report".into(),
             worker: "m1".into()
@@ -124,7 +121,7 @@ fn config_key_parses_and_picks_the_target() {
     // One process that is hub and local worker: in process, no URL needed.
     let both = shared_with(d.path(), HUB);
     assert_eq!(
-        target(&both.config.read().unwrap()),
+        target(&both.config.read()),
         Some(Target::Local {
             worker: "mhost".into()
         })
@@ -134,7 +131,7 @@ fn config_key_parses_and_picks_the_target() {
         d.path(),
         "[hub]\nenabled = true\n[[worker]]\nname = \"m1\"\nstatus_url = \"http://127.0.0.1:1/status\"\n",
     );
-    assert_eq!(target(&hub_only.config.read().unwrap()), None);
+    assert_eq!(target(&hub_only.config.read()), None);
 }
 
 #[test]
@@ -493,7 +490,7 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
         "{lines}"
     );
 
-    let cfg = hub.config.read().unwrap().clone();
+    let cfg = hub.config.snapshot();
     let rows = crate::worker_cmd::list_with_heartbeats(
         &cfg,
         Some(&hub.db),
@@ -527,7 +524,7 @@ fn status_and_worker_list_carry_the_heartbeat_only_on_a_hub() {
 fn a_held_chat_reply_makes_the_next_report_due_at_once() {
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     rep.step(&s, &cfg, &tgt).expect("first report is due");
@@ -571,7 +568,7 @@ fn a_held_chat_reply_makes_the_next_report_due_at_once() {
 fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure() {
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
 
@@ -625,7 +622,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
     assert!(link().last_error.is_empty());
     // The delivery state is in the state db, so `atr status` and `atr doctor`
     // (other processes) see what the serve process sees.
-    let other = Shared::from_config(s.config_path.clone(), cfg.clone()).unwrap();
+    let other = Shared::from_config(s.config.path.clone(), cfg.clone()).unwrap();
     let st = other.status_json();
     assert_eq!(st["hub_report"]["worker"], "mhost");
     assert_eq!(st["hub_report"]["failures"], 0);
@@ -651,7 +648,7 @@ fn reporter_sends_boot_then_events_then_heartbeats_and_keeps_events_on_failure()
 fn local_delivery_stores_the_heartbeat_and_wakes_the_hub_loop() {
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     let report = rep.step(&s, &cfg, &tgt).unwrap();
@@ -668,7 +665,7 @@ fn doctor_reports_delivery_on_a_worker_and_late_heartbeats_on_a_hub() {
     let now = Timestamp::now();
     // Neither side configured: silent.
     let plain = shared_with(d.path(), "");
-    assert!(doctor_findings(&plain.config.read().unwrap(), &plain.db, now).is_empty());
+    assert!(doctor_findings(&plain.config.read(), &plain.db, now).is_empty());
 
     // Worker: nothing sent yet, then failing, then ok.
     // A port nothing listens on: bound once, then released.
@@ -682,7 +679,7 @@ fn doctor_reports_delivery_on_a_worker_and_late_heartbeats_on_a_hub() {
         wd.path(),
         &format!("[hub_report]\nhub_url = \"http://127.0.0.1:{port}\"\nworker = \"m1\"\n"),
     );
-    let cfg = w.config.read().unwrap().clone();
+    let cfg = w.config.snapshot();
     let f = doctor_findings(&cfg, &w.db, now);
     assert_eq!(f.len(), 1);
     assert!(!f[0].1 && f[0].2.contains("nothing sent yet"), "{f:?}");
@@ -708,7 +705,7 @@ fn doctor_reports_delivery_on_a_worker_and_late_heartbeats_on_a_hub() {
     // old one is flagged.
     let hd = tempfile::tempdir().unwrap();
     let hub = shared_with(hd.path(), HUB);
-    let cfg = hub.config.read().unwrap().clone();
+    let cfg = hub.config.snapshot();
     assert!(doctor_findings(&cfg, &hub.db, now).is_empty());
     receive(
         &hub,
@@ -774,7 +771,7 @@ fn the_hub_answer_tells_a_worker_it_is_draining_and_the_worker_keeps_it() {
     assert_eq!(receive(&hub, report("mhost")).body["drain"], true);
     assert_eq!(receive(&hub, report("m1")).body["drain"], false);
 
-    let cfg = hub.config.read().unwrap().clone();
+    let cfg = hub.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let link = || delivery(&cfg, &hub.db).unwrap();
     let mut rep = Reporter::default();
@@ -803,7 +800,7 @@ fn the_worker_keeps_the_hub_version_and_flags_a_mismatch() {
         d.path(),
         "[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
     );
-    let cfg = w.config.read().unwrap().clone();
+    let cfg = w.config.snapshot();
     let link = || delivery(&cfg, &w.db).unwrap();
     let doctor = || {
         doctor_findings(&cfg, &w.db, Timestamp::now())
@@ -966,7 +963,7 @@ fn lines_with<'a>(logs: &'a str, needle: &str) -> Vec<&'a str> {
 fn an_outage_logs_no_stale_count_and_the_recovery_says_how_many_kept_events_went_out() {
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     let down = || Err(anyhow::anyhow!("connection refused"));
@@ -1053,7 +1050,7 @@ fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropp
 
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     let boot = rep.step(&s, &cfg, &tgt).expect("boot report");
@@ -1114,7 +1111,7 @@ fn a_recovery_with_nothing_kept_says_zero_and_one_past_the_limit_names_the_dropp
 fn a_proof_lane_finish_carries_its_verdict() {
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     for k in ["app-repo-7-ios", "app-repo-7-android", "app-repo-8"] {
@@ -1198,7 +1195,7 @@ github = "example/other-repo"
         &wd,
         &format!("{repos}\n[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n"),
     );
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     assert!(matches!(tgt, Target::Http { .. }));
     let repo = app.display().to_string();
@@ -1346,7 +1343,7 @@ github = "example/other-repo"
     let log = std::path::PathBuf::from(format!("{}.log", bin.display()));
     let sent = || std::fs::read_to_string(&log).unwrap_or_default();
     let asks = || sent().matches("ask\nhub-app-bot\n").count();
-    let hcfg = hub.config.read().unwrap().clone();
+    let hcfg = hub.config.snapshot();
     let flush = || flush_sent_back(&hcfg, &hub.db);
     let outbox = || hub.db.meta_with_prefix(OUTBOX).unwrap();
     let forged = TaskEvent {
@@ -1513,8 +1510,8 @@ fn the_hub_repeats_a_cancel_until_the_worker_acks_it_or_the_task_ends() {
     };
     assert_eq!(receive(&hub, other).body["cancel"], json!([]));
     // The hub restarts: the request is still there.
-    let cfg = hub.config.read().unwrap().clone();
-    let restarted = Shared::from_config(hub.config_path.clone(), cfg).unwrap();
+    let cfg = hub.config.snapshot();
+    let restarted = Shared::from_config(hub.config.path.clone(), cfg).unwrap();
     assert_eq!(
         pending_worker_cancels(&restarted.db, "m1"),
         vec!["app-1", "app-2"]
@@ -1559,7 +1556,7 @@ fn the_worker_applies_a_hub_cancel_and_acks_it_on_the_next_report() {
     );
     assert!(apply_hub_cancel(&s, &json!({"ok": true}), &mut backlog).is_empty());
 
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     let first = rep.step(&s, &cfg, &tgt).unwrap();
@@ -1606,7 +1603,7 @@ fn a_plain_http_hub_on_another_host_is_not_obeyed_unless_trusted() {
             &format!("[hub_report]\nhub_url = \"http://hub-a.example:7421\"\nworker = \"m1\"\ntrust_plain_http = {trust}\n"),
         );
         s.db.upsert_task("app-q", "app-repo", Some(7)).unwrap();
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         assert_eq!(hub_trusted(&cfg), obeyed);
         let finding = transport_finding(&cfg).expect("doctor names plain http");
         assert_eq!(finding.0.contains("ignores"), !obeyed, "{}", finding.0);
@@ -1650,7 +1647,7 @@ fn a_plain_http_hub_on_another_host_is_not_obeyed_unless_trusted() {
             d.path(),
             &format!("[hub_report]\nhub_url = \"{url}\"\nworker = \"m1\"\n"),
         );
-        let cfg = s.config.read().unwrap().clone();
+        let cfg = s.config.snapshot();
         assert!(hub_trusted(&cfg), "{url}");
         assert!(transport_finding(&cfg).is_none(), "{url}");
     }
@@ -1665,7 +1662,7 @@ fn a_late_heartbeat_follows_the_workers_weekend_and_timezone() {
         d.path(),
         "[hub]\nenabled = true\n[[worker]]\nname = \"laptop\"\nstatus_url = \"http://127.0.0.1:1/status\"\ndaytime_only = true\nwindow = \"11:00-19:00\"\ntimezone = \"Europe/Vilnius\"\nweekends = false\n",
     );
-    let cfg = hub.config.read().unwrap().clone();
+    let cfg = hub.config.snapshot();
     let at = |at: &str| {
         hub.db
             .hub_record_heartbeat(&HubHeartbeat {
@@ -1819,7 +1816,7 @@ fn the_reporter_carries_the_ask_and_keeps_the_slot_for_it() {
         d.path(),
         "[hub_report]\nhub_url = \"http://127.0.0.1:1\"\nworker = \"m1\"\n",
     );
-    let cfg = w.config.read().unwrap().clone();
+    let cfg = w.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let link = || delivery(&cfg, &w.db).unwrap();
     let mut rep = Reporter::default();
@@ -1886,7 +1883,7 @@ fn a_hub_that_cannot_send_refuses_and_the_worker_sends_it() {
             bin.display()
         ),
     );
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let body = "NO-OP app-1: no file changes in the worktree";
     worker
@@ -1952,7 +1949,7 @@ fn a_hub_that_cannot_send_refuses_and_the_worker_sends_it() {
 fn a_fail_report_carries_the_error_and_the_heartbeat_says_whether_watch_runs_here() {
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     s.db.upsert_task("app-repo-8", "app-repo", None).unwrap();
@@ -2054,7 +2051,7 @@ fn an_unkeyed_report_changes_no_hub_state_when_a_command_key_is_set() {
         ),
     );
     let hub = shared_with(d.path(), &cfg);
-    assert!(hub.config.read().unwrap().hub.command_token_file.is_some());
+    assert!(hub.config.read().hub.command_token_file.is_some());
     let report = |ask: &str, cancelled: &[&str]| Report {
         worker: "m1".into(),
         version: "0.1.80".into(),
@@ -2226,7 +2223,7 @@ fn the_in_process_worker_report_is_keyed_but_a_forged_one_for_it_is_not() {
 fn a_doorbell_answer_keeps_the_workers_events_for_a_keyed_report() {
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     s.db.upsert_task("app-repo-7", "app-repo", Some(7)).unwrap();
@@ -2293,7 +2290,7 @@ fn a_doorbell_answer_drops_a_stale_upgrade_grant() {
     use crate::follow_hub::{decide, Input, State, Step};
     let d = tempfile::tempdir().unwrap();
     let s = shared_with(d.path(), HUB);
-    let cfg = s.config.read().unwrap().clone();
+    let cfg = s.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let mut rep = Reporter::default();
     rep.step(&s, &cfg, &tgt).expect("boot report");
@@ -2379,7 +2376,7 @@ fn worker_with_hub_url_skips_tincan_on_finish_and_standalone_still_sends() {
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     set_hub_tincan_pings(&w_cfg.state_db, true);
     worker
         .db
@@ -2416,7 +2413,7 @@ fn worker_with_hub_url_skips_tincan_on_finish_and_standalone_still_sends() {
             s_bin.display()
         ),
     );
-    let s_cfg = standalone.config.read().unwrap().clone();
+    let s_cfg = standalone.config.snapshot();
     standalone
         .db
         .upsert_task("app-2", "example/app-repo", Some(8))
@@ -2705,7 +2702,7 @@ fn worker_with_hub_url_still_sends_non_hub_events_and_child_tasks() {
             bin.display()
         ),
     );
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     set_hub_tincan_pings(&cfg.state_db, true);
 
     // Reportable worker task.
@@ -2912,7 +2909,7 @@ fn cancelled_run_worker_skips_and_hub_pings_cancelled_from_outcome() {
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     let tgt = target(&w_cfg).unwrap();
     let hub = shared_with(
         &hd,
@@ -3003,7 +3000,7 @@ fn cap_park_and_compare_win_ping_locally_once_and_hub_skips_duplicate() {
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     let tgt = target(&w_cfg).unwrap();
     let hub = shared_with(
         &hd,
@@ -3131,7 +3128,7 @@ fn interrupt_and_empty_inbox_to_waiting_send_no_tincan_while_real_events_do() {
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     let tgt = target(&w_cfg).unwrap();
     let hub = shared_with(
         &hd,
@@ -3283,7 +3280,7 @@ fn finish_waiting_finalize_overlap_and_queued_followup_ping_once_without_mislabe
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     let tgt = target(&w_cfg).unwrap();
     let hub = shared_with(
         &hd,
@@ -3450,7 +3447,7 @@ fn older_hub_without_tincan_pings_flag_keeps_local_worker_pings() {
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     let tgt = target(&w_cfg).unwrap();
 
     worker
@@ -3506,7 +3503,7 @@ fn untrusted_plain_http_reply_with_tincan_pings_keeps_local_worker_ping() {
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     assert!(!hub_trusted(&w_cfg));
     let tgt = target(&w_cfg).unwrap();
 
@@ -3575,7 +3572,7 @@ fn hub_with_tincan_disabled_leaves_finished_ping_on_worker() {
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     assert!(hub_trusted(&w_cfg));
     let tgt = target(&w_cfg).unwrap();
     let hub = shared_with(
@@ -3662,7 +3659,7 @@ fn deferred_finished_with_same_tick_interrupt_or_queue_keeps_diff_unlabeled_and_
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     let tgt = target(&w_cfg).unwrap();
     const TG_ENV: &str = "ATR_TEST_HUB_TINCAN_TG_TOKEN";
     std::env::set_var(TG_ENV, "tok");
@@ -3675,7 +3672,7 @@ fn deferred_finished_with_same_tick_interrupt_or_queue_keeps_diff_unlabeled_and_
             h_bin.display()
         ),
     );
-    let _ = hub.role.set(crate::app::Role::Hub);
+    let _ = hub.serve.role.set(crate::app::Role::Hub);
 
     worker
         .db
@@ -3810,7 +3807,7 @@ fn hub_tincan_routes_by_task_label_and_leaves_no_marker_when_no_agent() {
             w_bin.display()
         ),
     );
-    let w_cfg = worker.config.read().unwrap().clone();
+    let w_cfg = worker.config.snapshot();
     let tgt = target(&w_cfg).unwrap();
 
     // Hub 1: default_agent = "ops-bot", label "team-a" overrides to "label-bot".
@@ -3946,7 +3943,7 @@ fn deferring_worker(dir: &std::path::Path, keys: &[&str]) -> (Arc<Shared>, std::
             bin.display()
         ),
     );
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     set_hub_tincan_pings(&cfg.state_db, true);
     for (i, key) in keys.iter().enumerate() {
         worker
@@ -3983,7 +3980,7 @@ fn defer_finished(worker: &Shared, cfg: &Config, key: &str) {
 fn worker_restart_reports_undelivered_deferred_tincan_ping_once() {
     let d = tempfile::tempdir().unwrap();
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-90", "app-91"]);
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let deferred = |s: &Shared| s.db.meta_with_prefix(DEFERRED).unwrap();
     let ok = taken_all;
@@ -4025,7 +4022,7 @@ fn worker_restart_reports_undelivered_deferred_tincan_ping_once() {
 fn worker_restart_sends_deferred_ping_itself_when_hub_stopped_taking_them() {
     let d = tempfile::tempdir().unwrap();
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-94"]);
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     defer_finished(&worker, &cfg, "app-94");
     drop(drain_suppressed_tincan(&cfg.state_db));
@@ -4087,7 +4084,7 @@ fn worker_restart_sends_deferred_ping_itself_when_hub_stopped_taking_them() {
 fn report_queue_overflow_keeps_deferred_tincan_ping() {
     let d = tempfile::tempdir().unwrap();
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-93"]);
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     defer_finished(&worker, &cfg, "app-93");
     let mut rep = Reporter::default();
@@ -4209,7 +4206,7 @@ fn hub_full_queue_keeps_worker_row_and_later_report_sends_ping_once() {
     let d = tempfile::tempdir().unwrap();
     let (worker, w_log) = deferring_worker(&d.path().join("worker"), &["app-95"]);
     let (hub, h_log) = pinging_hub(&d.path().join("hub"));
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     let deferred = |s: &Shared| s.db.meta_with_prefix(DEFERRED).unwrap();
     defer_finished(&worker, &cfg, "app-95");
@@ -4269,7 +4266,7 @@ fn hub_full_queue_keeps_worker_row_and_later_report_sends_ping_once() {
 fn old_hub_reply_without_tincan_taken_keeps_deferred_row() {
     let d = tempfile::tempdir().unwrap();
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-96"]);
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     defer_finished(&worker, &cfg, "app-96");
     let mut rep = Reporter::default();
@@ -4296,7 +4293,7 @@ fn old_hub_reply_without_tincan_taken_keeps_deferred_row() {
 fn kept_ping_is_sent_here_once_the_hub_stops_taking_pings() {
     let d = tempfile::tempdir().unwrap();
     let (worker, log) = deferring_worker(&d.path().join("worker"), &["app-97"]);
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     defer_finished(&worker, &cfg, "app-97");
     let mut rep = Reporter::default();
@@ -4321,7 +4318,7 @@ fn deferred_ping_on_a_diff_row_resends_with_that_rows_at() {
     let d = tempfile::tempdir().unwrap();
     let (worker, _) = deferring_worker(&d.path().join("worker"), &["app-98"]);
     let (hub, h_log) = pinging_hub(&d.path().join("hub"));
-    let cfg = worker.config.read().unwrap().clone();
+    let cfg = worker.config.snapshot();
     let tgt = target(&cfg).unwrap();
     worker.db.set_status("app-98", "running").unwrap();
     let mut rep = Reporter::default();
