@@ -1,3 +1,6 @@
+use super::raw::{
+    RawAutomations, RawItems, RawOwner, RawSharedBrain, RawSkills, RawSuggestions, RawWatch,
+};
 use super::*;
 
 pub fn load_config(path: &Path) -> Result<Config> {
@@ -141,68 +144,135 @@ pub fn hub_table_fields() -> Vec<(&'static str, &'static [&'static str])> {
     ]
 }
 
-/// Every field name any config table accepts (for "did you mean" hints).
-pub(super) fn known_field_names() -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for fields in [
-        introspect::fields::<RawConfig>(),
-        introspect::fields::<RawCache>(),
-        introspect::fields::<RawWorktree>(),
-        introspect::fields::<RawTui>(),
-        introspect::fields::<RawUi>(),
-        introspect::fields::<RawMcp>(),
-        introspect::fields::<RawPlanner>(),
-        introspect::fields::<RawReview>(),
-        introspect::fields::<RawPlugin>(),
-        introspect::fields::<RawSource>(),
-        introspect::fields::<RawRepo>(),
-        introspect::fields::<RawPreset>(),
-        introspect::fields::<RawUpdate>(),
-        introspect::fields::<RawUpgrade>(),
-        introspect::fields::<RawNotify>(),
-        introspect::fields::<RawTincan>(),
-        introspect::fields::<RawRetry>(),
-        introspect::fields::<RawRestart>(),
-        introspect::fields::<RawSelfheal>(),
-        introspect::fields::<RawHost>(),
-        introspect::fields::<crate::hub_config::RawHub>(),
-        introspect::fields::<crate::hub_report::RawHubReport>(),
-        introspect::fields::<crate::prompt_alert::RawPromptAlert>(),
-        introspect::fields::<crate::hub_config::RawWorker>(),
-        introspect::fields::<crate::hub_config::RawCost>(),
-        introspect::fields::<RawLabelPolicy>(),
-        introspect::fields::<RawHandoff>(),
-        introspect::fields::<RawShadow>(),
-        introspect::fields::<GithubConfig>(),
-        introspect::fields::<RawTelegram>(),
-        introspect::fields::<RawSlack>(),
-        introspect::fields::<RawSlackAlerts>(),
-        introspect::fields::<RawTelegramAssistant>(),
-        introspect::fields::<RawTelegramDeny>(),
-        introspect::fields::<RawTelegramAgent>(),
-        introspect::fields::<RawTelegramAgentMemory>(),
-        introspect::fields::<RawProvider>(),
-        introspect::fields::<RawHealth>(),
-        introspect::fields::<RawQuota>(),
-        introspect::fields::<RawDashboard>(),
-        introspect::fields::<RawLog>(),
-        introspect::fields::<RawGc>(),
-        introspect::fields::<RawVerify>(),
-        introspect::fields::<RawVerifyRepo>(),
-        introspect::fields::<RawChecklist>(),
-        introspect::fields::<RawProof>(),
-        introspect::fields::<RawProofRepo>(),
-        introspect::fields::<RawLessons>(),
-        introspect::fields::<RawSwarmAwareness>(),
-        introspect::fields::<crate::shared_config::RawSharedConfig>(),
-    ] {
-        for f in fields {
-            if !out.iter().any(|o| o == f) {
-                out.push((*f).to_string());
-            }
-        }
+/// One config table as serde sees it.
+#[doc(hidden)]
+pub struct SerdeTable {
+    /// `""` = top level; `<name>` stands for a user-chosen name.
+    pub table: &'static str,
+    /// An array of tables (`[[repo]]`).
+    pub array: bool,
+    /// The fields serde accepts (a field that is itself a table is included).
+    pub fields: &'static [&'static str],
+    /// Keys the table cannot be read without (`name`, `kind`), as TOML text;
+    /// put before any text given to `parse`.
+    pub seed: &'static str,
+    /// Parses TOML text as this table and returns its `{:#?}` text, `None`
+    /// when it does not parse. `""` gives the table with every default.
+    pub parse: fn(&str) -> Option<String>,
+}
+
+fn dbg_of<T: serde::de::DeserializeOwned + std::fmt::Debug>(text: &str) -> Option<String> {
+    toml::from_str::<T>(text).ok().map(|v| format!("{v:#?}"))
+}
+
+fn st<T: serde::de::DeserializeOwned + std::fmt::Debug>(
+    table: &'static str,
+    array: bool,
+) -> SerdeTable {
+    SerdeTable {
+        table,
+        array,
+        fields: introspect::fields::<T>(),
+        seed: "",
+        parse: dbg_of::<T>,
     }
-    out
+}
+
+fn st_seed<T: serde::de::DeserializeOwned + std::fmt::Debug>(
+    table: &'static str,
+    array: bool,
+    seed: &'static str,
+) -> SerdeTable {
+    SerdeTable {
+        seed,
+        ..st::<T>(table, array)
+    }
+}
+
+/// Every config table the schema reads, with the fields serde accepts. The
+/// schema table (`config::schema::KEYS`) is checked against this list.
+#[doc(hidden)]
+pub fn serde_tables() -> Vec<SerdeTable> {
+    use crate::hub_config::{RawCost, RawHub, RawHubRouter, RawTierTable, RawWorker};
+    vec![
+        st::<RawConfig>("", false),
+        st::<RawCache>("cache", false),
+        st::<RawWorktree>("worktree", false),
+        st::<RawTui>("tui", false),
+        st::<RawUi>("ui", false),
+        st::<RawMcp>("mcp", false),
+        st::<RawPlanner>("planner", false),
+        st::<RawReview>("review", false),
+        st::<RawPlugin>("plugin", false),
+        st_seed::<RawSource>("source", true, "kind = \"inbox\"\n"),
+        st_seed::<RawRepo>(
+            "repo",
+            true,
+            "name = \"x\"\npath = \"x\"\ngithub = \"o/r\"\n",
+        ),
+        st_seed::<RawPreset>("preset", true, "name = \"x\"\nkind = \"claude\"\n"),
+        st::<RawUpdate>("update", false),
+        st::<RawUpgrade>("upgrade", false),
+        st::<RawNotify>("notify", false),
+        st::<RawTincan>("notify.tincan", false),
+        st::<RawRetry>("retry", false),
+        st::<RawRestart>("restart", false),
+        st::<RawSelfheal>("selfheal", false),
+        st::<RawSelfcheck>("selfcheck", false),
+        st::<RawHost>("host", false),
+        st::<RawHub>("hub", false),
+        st::<RawHubRouter>("hub.router", false),
+        st::<RawTierTable>("hub.router.tiers", false),
+        st::<RawCost>("hub.cost.coding", false),
+        st::<RawCost>("hub.cost.proof", false),
+        st::<RawCost>("hub.cost.research", false),
+        st_seed::<RawWorker>("worker", true, "name = \"x\"\n"),
+        st::<crate::hub_report::RawHubReport>("hub_report", false),
+        st::<crate::prompt_alert::RawPromptAlert>("prompt_alert", false),
+        st::<crate::shared_config::RawSharedConfig>("shared_config", false),
+        st::<RawLabelPolicy>("labels.<name>", false),
+        st::<RawHandoff>("handoff", false),
+        st::<RawShadow>("shadow", false),
+        st::<GithubConfig>("github", false),
+        st::<RawTelegram>("telegram", false),
+        st::<RawTelegramAssistant>("telegram.assistant", false),
+        st::<RawTelegramDeny>("telegram.deny", false),
+        st::<RawWatch>("telegram.watch", false),
+        st::<RawItems>("telegram.items", false),
+        st::<RawAutomations>("telegram.automations", false),
+        st::<RawSkills>("telegram.skills", false),
+        st::<RawSuggestions>("telegram.suggestions", false),
+        st::<RawTelegramAgent>("telegram.agent", false),
+        st::<RawTelegramAgentMemory>("telegram.agent.memory", false),
+        st::<RawSharedBrain>("telegram.agent.shared_brain", false),
+        st::<RawOwner>("telegram.agent.owners", true),
+        st::<RawSlack>("slack", false),
+        st::<RawSlackAlerts>("slack.alerts", false),
+        st_seed::<RawProvider>("provider", true, "name = \"x\"\nkind = \"claude\"\n"),
+        st::<RawHealth>("provider.health", false),
+        st_seed::<RawQuota>(
+            "provider.quota",
+            true,
+            "window = \"5h\"\nbudget = 1\nunit = \"tokens\"\nthreshold = 0.5\n",
+        ),
+        st::<RawDashboard>("dashboard", false),
+        st::<RawLog>("log", false),
+        st::<RawGc>("gc", false),
+        st::<RawScratch>("scratch", false),
+        st::<RawVerify>("verify", false),
+        st::<RawVerifyRepo>("verify.repo", true),
+        st::<RawChecklist>("checklist", false),
+        st::<RawProof>("proof", false),
+        st::<RawProofRepo>("proof.repo.<name>", false),
+        st::<RawLessons>("lessons", false),
+        st::<RawSwarmAwareness>("swarm_awareness", false),
+    ]
+}
+
+/// Every field name any config table accepts (for "did you mean" hints):
+/// the names of the schema table.
+pub(super) fn known_field_names() -> Vec<String> {
+    super::schema::known_names()
 }
 
 /// Reads the field list serde derives for a struct, without any input.

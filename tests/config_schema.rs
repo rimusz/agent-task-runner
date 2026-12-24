@@ -1,22 +1,32 @@
-//! #557: `src/config/schema.rs` is the one table of documented config keys.
-//! `docs/CONFIG.md` (the key index) is generated from it and
-//! `config/example.toml` must agree with it, so the three cannot drift.
-//! After editing the table, `ATR_UPDATE_SCHEMA_DOCS=1 cargo test --test
-//! config_schema` rewrites the generated part of the docs.
-use atr::config::schema::{render_key_index, with_key_index, Key, Place, KEYS};
+//! #557: `src/config/schema.rs` is the one table of config keys. The key
+//! index of `docs/CONFIG.md` and `config/example.toml` are generated from it
+//! (with `src/config/schema_example.rs`), the "did you mean" vocabulary of the
+//! unknown-key check is read from it, and it is checked against what serde
+//! accepts and the defaults serde gives. After editing the table,
+//! `ATR_UPDATE_SCHEMA_DOCS=1 cargo test --test config_schema` rewrites the
+//! generated files.
+use atr::config::schema::{render_key_index, with_key_index, Dflt, Place, KEYS};
+use atr::config::schema_example;
 use std::collections::BTreeSet;
 
+fn path(p: &str) -> String {
+    format!("{}/{p}", env!("CARGO_MANIFEST_DIR"))
+}
+
 fn repo_file(p: &str) -> String {
-    std::fs::read_to_string(format!("{}/{p}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read_to_string(path(p)).unwrap()
+}
+
+fn updating() -> bool {
+    std::env::var_os("ATR_UPDATE_SCHEMA_DOCS").is_some()
 }
 
 #[test]
 fn config_md_key_index_is_generated_from_the_schema_table() {
-    let path = format!("{}/docs/CONFIG.md", env!("CARGO_MANIFEST_DIR"));
     let text = repo_file("docs/CONFIG.md");
     let want = with_key_index(&text).expect("docs/CONFIG.md has the schema:key-index markers");
-    if std::env::var_os("ATR_UPDATE_SCHEMA_DOCS").is_some() {
-        std::fs::write(&path, &want).unwrap();
+    if updating() {
+        std::fs::write(path("docs/CONFIG.md"), &want).unwrap();
         return;
     }
     assert!(
@@ -27,133 +37,18 @@ fn config_md_key_index_is_generated_from_the_schema_table() {
     assert!(render_key_index().contains("**Also documented here**"));
 }
 
-/// What the example shows for one `(table, key)`: whether it is commented,
-/// the value text and the comment lines directly above it.
-struct Seen {
-    commented: bool,
-    value: toml::Value,
-    doc: String,
-}
-
-/// The table a `[t]`, `[[t]]` or commented `# [t]` line opens.
-fn table_name(line: &str) -> Option<String> {
-    let head = line
-        .trim()
-        .trim_start_matches('#')
-        .trim_start()
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .trim();
-    if head.starts_with('[') && head.ends_with(']') && !head.contains(' ') {
-        let name = head.trim_matches(|c| c == '[' || c == ']');
-        return (!name.is_empty()).then(|| name.to_string());
+#[test]
+fn the_example_config_is_generated_from_the_schema_table() {
+    let want = schema_example::render();
+    if updating() {
+        std::fs::write(path("config/example.toml"), &want).unwrap();
+        return;
     }
-    None
-}
-
-/// A (possibly commented) `key = value` line of any key shape, quoted
-/// placeholder keys included; prose that holds an `=` is not.
-fn is_toml_line(line: &str) -> bool {
-    let body = line.trim().trim_start_matches('#').trim_start();
-    body.contains('=') && toml::from_str::<toml::Table>(body).is_ok()
-}
-
-fn assignment(line: &str) -> Option<(bool, String, String)> {
-    let t = line.trim();
-    let (commented, body) = match t.strip_prefix('#') {
-        Some(b) => (true, b.trim_start()),
-        None => (false, t),
-    };
-    let (k, v) = body.split_once('=')?;
-    let k = k.trim();
-    let plain = !k.is_empty()
-        && k.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if !plain || v.starts_with('=') || v.trim().is_empty() {
-        return None;
-    }
-    toml::from_str::<toml::Table>(body).ok()?;
-    Some((commented, k.to_string(), body.to_string()))
-}
-
-/// Every plain assignment of the example, by the table it sits under: a
-/// commented key whose table does not take it but the top level does is a
-/// top-level example (the same rule `tests/readme.rs` uses).
-fn example_assignments(text: &str) -> Vec<(String, String, Seen)> {
-    let norm = |t: &str| {
-        if t.starts_with("labels.") {
-            "labels.<name>".to_string()
-        } else if t.starts_with("proof.repo.") {
-            "proof.repo.<name>".to_string()
-        } else {
-            t.to_string()
-        }
-    };
-    let (mut live, mut any) = (String::new(), String::new());
-    let mut out = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(name) = table_name(line) {
-            if !line.trim_start().starts_with('#') {
-                live = name.clone();
-            }
-            any = name;
-            continue;
-        }
-        let Some((commented, key, body)) = assignment(line) else {
-            continue;
-        };
-        let mut table = norm(if commented { &any } else { &live });
-        if commented && is_unknown(&table, &key) && !is_unknown("", &key) {
-            table = String::new();
-        }
-        let mut doc = Vec::new();
-        let mut j = i;
-        while j > 0 {
-            let above = lines[j - 1].trim();
-            if !above.starts_with('#') || is_toml_line(above) || table_name(above).is_some() {
-                break;
-            }
-            let t = above.trim_start_matches('#');
-            doc.push(t.strip_prefix(' ').unwrap_or(t));
-            j -= 1;
-        }
-        doc.reverse();
-        let (_, v) = body.split_once('=').unwrap();
-        // A trailing `# comment` is not part of the value.
-        let value = v
-            .match_indices(" #")
-            .map(|(p, _)| &v[..p])
-            .chain(std::iter::once(v))
-            .find_map(|c| toml::from_str::<toml::Table>(&format!("x = {c}")).ok())
-            .map(|mut t| t.remove("x").unwrap())
-            .unwrap();
-        out.push((
-            table,
-            key,
-            Seen {
-                commented,
-                value,
-                doc: doc.join("\n"),
-            },
-        ));
-    }
-    out
-}
-
-fn is_unknown(table: &str, key: &str) -> bool {
-    let table = table.replace("<name>", "x");
-    let docs = if table.is_empty() {
-        vec![format!("{key} = 1\n")]
-    } else {
-        vec![
-            format!("[{table}]\n{key} = 1\n"),
-            format!("[[{table}]]\n{key} = 1\n"),
-        ]
-    };
-    docs.iter()
-        .any(|d| !atr::config::unknown_keys(d).is_empty())
+    assert!(
+        repo_file("config/example.toml") == want,
+        "config/example.toml is out of date with src/config/schema.rs and \
+         src/config/schema_example.rs; run `ATR_UPDATE_SCHEMA_DOCS=1 cargo test --test config_schema`"
+    );
 }
 
 fn type_name(v: &toml::Value) -> &'static str {
@@ -170,101 +65,159 @@ fn type_name(v: &toml::Value) -> &'static str {
 
 fn parse_value(text: &str) -> toml::Value {
     toml::from_str::<toml::Table>(&format!("x = {text}"))
-        .unwrap_or_else(|e| panic!("schema example `{text}` is not TOML: {e}"))
+        .unwrap_or_else(|e| panic!("`{text}` is not TOML: {e}"))
         .remove("x")
         .unwrap()
 }
 
+/// Every row has its place in the example, and every example line a row.
 #[test]
-fn the_example_config_agrees_with_the_schema_table() {
-    let seen = example_assignments(&repo_file("config/example.toml"));
+fn rows_and_example_lines_match() {
     let mut problems = Vec::new();
-    let mut rows: BTreeSet<(&str, &str)> = BTreeSet::new();
-    for k in KEYS.iter().filter(|k| k.place != Place::DocsOnly) {
-        if !rows.insert((k.table, k.key)) {
-            problems.push(format!("schema lists [{}] {} twice", k.table, k.key));
+    let mut seen = BTreeSet::new();
+    for p in schema_example::LAYOUT {
+        let schema_example::Part::Line {
+            table,
+            key,
+            commented,
+            value,
+            ..
+        } = p
+        else {
+            continue;
+        };
+        let Some(row) = KEYS.iter().find(|k| k.table == *table && k.key == *key) else {
+            problems.push(format!("example line [{table}] {key} has no row"));
+            continue;
+        };
+        // A key that repeats (each `[[provider]]`) is checked on its first line.
+        if !seen.insert((*table, *key)) {
+            continue;
         }
-    }
-    let found: BTreeSet<(&str, &str)> = seen
-        .iter()
-        .map(|(t, k, _)| (t.as_str(), k.as_str()))
-        .collect();
-    for (t, k) in &found {
-        if !rows.contains(&(*t, *k)) {
+        let want = if *commented {
+            Place::Commented
+        } else {
+            Place::Live
+        };
+        if row.place != want {
             problems.push(format!(
-                "example has [{t}] {k}, the schema table has no row"
+                "[{table}] {key}: row says {:?}, example has {want:?}",
+                row.place
+            ));
+        }
+        let ty = type_name(&parse_value(value));
+        let ok = ty == row.ty || (row.ty == "float" && ty == "integer");
+        if !ok {
+            problems.push(format!(
+                "[{table}] {key}: example value is {ty}, row type is {}",
+                row.ty
             ));
         }
     }
+    let mut rows = BTreeSet::new();
     for k in KEYS {
-        let hit = seen.iter().find(|(t, key, _)| t == k.table && key == k.key);
-        match (k.place, hit) {
-            (Place::Live | Place::Commented, None) => problems.push(format!(
-                "schema row [{}] {} is not in the example",
+        if !rows.insert((k.table, k.key)) {
+            problems.push(format!("schema lists [{}] {} twice", k.table, k.key));
+        }
+        if matches!(k.place, Place::Live | Place::Commented) && !seen.contains(&(k.table, k.key)) {
+            problems.push(format!(
+                "row [{}] {} has no line in the example",
                 k.table, k.key
-            )),
-            (Place::Live | Place::Commented, Some((_, _, s))) => {
-                let live = k.place == Place::Live;
-                if live == s.commented {
-                    problems.push(format!(
-                        "[{}] {}: schema says {:?}, the example has it {}",
-                        k.table,
-                        k.key,
-                        k.place,
-                        if s.commented { "commented" } else { "live" }
-                    ));
-                }
-                let want = parse_value(k.example.expect("a row in the example has a value"));
-                if want != s.value {
-                    problems.push(format!(
-                        "[{}] {}: example value differs from the schema",
-                        k.table, k.key
-                    ));
-                }
-                if k.ty != type_name(&s.value) {
-                    problems.push(format!(
-                        "[{}] {}: type is {}, the schema says {}",
-                        k.table,
-                        k.key,
-                        type_name(&s.value),
-                        k.ty
-                    ));
-                }
-                if k.doc != s.doc {
-                    problems.push(format!(
-                        "[{}] {}: the comment above it differs from the schema doc",
-                        k.table, k.key
-                    ));
-                }
-            }
-            (Place::DocsOnly, Some(_)) => problems.push(format!(
-                "[{}] {} is in the example but marked DocsOnly",
-                k.table, k.key
-            )),
-            _ => {}
+            ));
         }
     }
-    assert!(
-        problems.is_empty(),
-        "config/example.toml vs src/config/schema.rs:\n{}",
-        problems.join("\n")
-    );
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// Validation: every key of the table is a field its config table accepts
-/// (the unknown-key check `atr doctor` runs), and the table is not empty of
-/// the tables the check can see into.
+/// Validation: serde and the table accept the same keys. A field with no row,
+/// or a row that is not a field (`Placeholder` and `DocsOnly` rows excepted:
+/// they name a user-chosen key or a key documented only in prose), fails.
 #[test]
-fn every_schema_key_is_a_field_of_its_table() {
-    let probe = |t: &str| is_unknown(t, "zz_not_a_key");
-    let wrong: Vec<String> = KEYS
+fn the_table_has_a_row_for_every_serde_field_and_no_other() {
+    let tables = atr::config::serde_tables();
+    let is_sub = |table: &str, f: &str| {
+        let full = if table.is_empty() {
+            f.to_string()
+        } else {
+            format!("{table}.{f}")
+        };
+        tables
+            .iter()
+            .any(|t| t.table == full || t.table.starts_with(&format!("{full}.")))
+    };
+    let mut problems = Vec::new();
+    let mut fields = BTreeSet::new();
+    for t in &tables {
+        for f in t.fields {
+            if is_sub(t.table, f) {
+                continue;
+            }
+            fields.insert((t.table, *f));
+            if !KEYS.iter().any(|k| k.table == t.table && k.key == *f) {
+                problems.push(format!(
+                    "serde field [{}] {f} has no row in the schema table",
+                    t.table
+                ));
+            }
+        }
+    }
+    for k in KEYS {
+        if matches!(k.place, Place::Placeholder) || k.key.starts_with('"') {
+            continue;
+        }
+        // `coding = [...]` under `[hub.allowed_workers]` is a class name.
+        if k.table == "hub.allowed_workers" {
+            continue;
+        }
+        if !fields.contains(&(k.table, k.key)) {
+            problems.push(format!(
+                "schema row [{}] {} is not a serde field",
+                k.table, k.key
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A row's default is what serde gives when the key is absent: reading the
+/// table with the key set to the default is the same as reading it without.
+#[test]
+fn every_row_default_is_what_serde_gives() {
+    let tables = atr::config::serde_tables();
+    let mut problems = Vec::new();
+    let mut checked = 0;
+    for k in KEYS {
+        let Dflt::Value(v) = k.default else { continue };
+        let Some(t) = tables.iter().find(|t| t.table == k.table) else {
+            continue;
+        };
+        let base = (t.parse)(t.seed).unwrap_or_else(|| panic!("[{}] does not read", k.table));
+        let with = (t.parse)(&format!("{}{} = {v}\n", t.seed, k.key));
+        checked += 1;
+        if with.as_deref() != Some(base.as_str()) {
+            problems.push(format!("[{}] {} = {v} is not the default", k.table, k.key));
+        }
+        if !k.ty.is_empty() {
+            let ty = type_name(&parse_value(v));
+            if ty != k.ty && !(k.ty == "float" && ty == "integer") {
+                problems.push(format!(
+                    "[{}] {}: default is {ty}, row type is {}",
+                    k.table, k.key, k.ty
+                ));
+            }
+        }
+    }
+    assert!(checked > 300, "only {checked} defaults checked");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The vocabulary of the "did you mean" hint is the table's.
+#[test]
+fn the_unknown_key_hint_reads_the_table() {
+    let u = atr::config::unknown_keys("listn = \"x\"\n");
+    assert_eq!(u.len(), 1);
+    assert_eq!(u[0].nearest.as_deref(), Some("listen"));
+    assert!(atr::config::schema::known_names()
         .iter()
-        .filter(|k: &&Key| !k.key.starts_with('"') && probe(k.table) && is_unknown(k.table, k.key))
-        .map(|k| format!("[{}] {}", k.table, k.key))
-        .collect();
-    assert!(
-        wrong.is_empty(),
-        "schema keys that are not config fields: {wrong:?}"
-    );
-    assert!(KEYS.len() > 250);
+        .any(|n| n == "listen"));
 }
