@@ -158,7 +158,40 @@ async fn an_aborted_run_does_not_stay_in_progress() {
     }
     let m = shared.status_json()["run_metrics"].clone();
     assert_eq!(m["runs"]["started"], 1, "{m}");
+    assert_eq!(m["runs"]["finished"], 0, "{m}");
+    assert_eq!(m["runs"]["failed"], 1, "{m}");
     assert_eq!(m["runs"]["in_progress"], 0, "{m}");
+}
+
+#[test]
+fn every_kind_of_task_has_its_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_with_fake_claude(dir.path());
+    let cfg = shared.config.snapshot();
+    let review = crate::hub_config::review_lane_task_label("review-cli");
+    for (key, role, labels, lane) in [
+        ("demo-1", "", "", "code"),
+        ("demo-2", "plan", "", "plan"),
+        ("demo-3", "", "atr:test", "proof"),
+        ("demo-4-ios", "", "", "proof"),
+        // A proof lane never plans (#480), whatever its role says.
+        ("demo-5-android", "plan", "", "proof"),
+        // A reflect run is no proof lane, whatever its key ends with.
+        ("demo-6-ios", "reflect", "", "code"),
+        ("demo-7-review-cli", "", review.as_str(), "review"),
+        ("tg42", "", "", "assistant"),
+        ("cli-work", "", "", "tui"),
+    ] {
+        shared.db.upsert_task(key, "", None).unwrap();
+        shared.db.set_task_role(key, role).unwrap();
+        shared.db.set_task_labels(key, labels).unwrap();
+        let task = shared.db.get_task(key).unwrap().unwrap();
+        assert_eq!(
+            crate::scheduler::metrics::lane_of(&cfg, &task),
+            lane,
+            "{key}"
+        );
+    }
 }
 
 async fn futures_poll_once<F: std::future::Future>(f: std::pin::Pin<&mut F>) {

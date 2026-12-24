@@ -82,7 +82,7 @@ struct PhaseStat {
 #[derive(Default)]
 struct Detail {
     phases: BTreeMap<Phase, PhaseStat>,
-    /// Final outcome of each run that got past its CLI turn
+    /// Final outcome of each run that reached its post-run checks
     /// (`success`, `verify_failed`, `limit`, ...), by count.
     outcomes: BTreeMap<String, u64>,
     /// Runs started, by lane (`code`, `proof`, `review`, ...).
@@ -126,8 +126,10 @@ impl RunMetrics {
         *d.lanes.entry(lane).or_default() += 1;
     }
 
-    /// A run returned. `ok` is false when it returned an error, which fails
-    /// the task (or, during a stop of `atr serve`, queues it again).
+    /// A run ended. `ok` is true when it returned without an error: also a
+    /// run that had nothing to do, or whose CLI was interrupted or cancelled.
+    /// False when it returned an error or its task was aborted. A stop of
+    /// `atr serve` can count a run either way, whichever comes first.
     pub fn run_ended(&self, ok: bool) {
         if ok {
             self.finished.fetch_add(1, Ordering::Relaxed);
@@ -136,7 +138,7 @@ impl RunMetrics {
         }
     }
 
-    /// The final outcome of a run that got past its CLI turn.
+    /// The final outcome of a run that reached its post-run checks.
     pub fn outcome(&self, outcome: &str) {
         let mut d = crate::util::lock_or_recover(&self.detail);
         *d.outcomes.entry(outcome.to_string()).or_default() += 1;
@@ -221,7 +223,7 @@ pub(crate) fn lane_of(cfg: &crate::config::Config, task: &crate::db::Task) -> &'
         "tui"
     } else if crate::slots::is_review_lane(task) {
         "review"
-    } else if crate::slots::is_proof_lane(cfg, task) || crate::hub::is_proof_key(&task.key) {
+    } else if crate::slots::is_proof_lane(cfg, task) {
         "proof"
     } else if task.role == "plan" {
         "plan"
