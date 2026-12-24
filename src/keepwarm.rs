@@ -794,6 +794,48 @@ mod tests {
     }
 
     #[test]
+    fn candidate_reads_busy_and_session_from_the_db_and_run_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
+        let run_state = RunState::default();
+        let p = claude();
+        let task = db.upsert_task("kw-1", "/repo", None).unwrap();
+        db.set_provider_session("kw-1", Some("claude"), Some("s1"))
+            .unwrap();
+
+        let c = candidate(&db, &run_state, &task, &p).unwrap();
+        assert!(!c.busy);
+        assert_eq!(c.session.as_deref(), Some("s1"));
+
+        // A live run of this process makes it busy.
+        crate::util::lock_or_recover(&run_state.inflight).insert(
+            "kw-1".into(),
+            crate::app::InFlight {
+                provider: "claude".into(),
+                pid: 1,
+                run_id: 0,
+                kill: Default::default(),
+                shadow: false,
+            },
+        );
+        assert!(candidate(&db, &run_state, &task, &p).unwrap().busy);
+        crate::util::lock_or_recover(&run_state.inflight).clear();
+
+        // So does an open run in the db.
+        let run = db.start_run("kw-1", "claude", "opus").unwrap();
+        assert!(candidate(&db, &run_state, &task, &p).unwrap().busy);
+        db.finish_run(run, "success", Some(0)).unwrap();
+        let c = candidate(&db, &run_state, &task, &p).unwrap();
+        assert!(!c.busy);
+        assert_eq!(c.last_provider.as_deref(), Some("claude"));
+
+        // And a message waiting for the task.
+        db.enqueue_message("kw-1", "one more thing", "test")
+            .unwrap();
+        assert!(candidate(&db, &run_state, &task, &p).unwrap().busy);
+    }
+
+    #[test]
     fn ping_uses_the_task_model_override() {
         // The real turn spawned with the override; any other argv is a
         // different cache.
