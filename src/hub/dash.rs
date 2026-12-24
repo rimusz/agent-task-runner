@@ -935,11 +935,12 @@ fn add_run_details(card: &mut Value, st: Option<&Value>, when: &When<'_>) {
     for line in lines {
         // `run lanes: code 3` -> ["Run lanes", "code 3"]
         let (k, v) = line.split_once(": ").unwrap_or(("Runs", line.as_str()));
-        let mut k = k.to_string();
-        if let Some(first) = k.get(..1) {
-            k = first.to_uppercase() + &k[1..];
-        }
-        details.push(json!([k, v]));
+        let mut chars = k.chars();
+        let label = match chars.next() {
+            Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        };
+        details.push(json!([label, v]));
     }
 }
 
