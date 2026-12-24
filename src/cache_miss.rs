@@ -644,7 +644,7 @@ pub fn summarize_runs(rows: &[CacheRunRow]) -> CacheMissSummary {
 
     for (provider, mut a) in by_prov {
         let classified = a.hit + a.expected_cold + a.avoidable;
-        let avoidable_rate = (classified > 0).then(|| a.avoidable as f64 / classified as f64);
+        let avoidable_rate = (classified > 0).then_some(a.avoidable as f64 / classified as f64);
         a.idle_gaps.sort_unstable();
         let (min_idle, med_idle, max_idle) = if a.idle_gaps.is_empty() {
             (None, None, None)
