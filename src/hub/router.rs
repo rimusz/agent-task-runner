@@ -538,7 +538,8 @@ impl HostSummary {
     pub fn from_local(cfg: &Config) -> Self {
         let snap = crate::host::sample();
         let cores = snap.cores.max(1) as f64;
-        let load_per_core = (snap.load.is_finite() && snap.load >= 0.0).then(|| snap.load / cores);
+        let load_per_core =
+            (snap.load.is_finite() && snap.load >= 0.0).then_some(snap.load / cores);
         let max_load = if cfg.host.enabled && cfg.host.max_load > 0.0 {
             Some(cfg.host.max_load)
         } else if cfg.hub.placement_max_load > 0.0 {
