@@ -917,13 +917,30 @@ struct Problem {
 }
 
 /// The run counters of a worker's `atr serve` (`run_metrics` of its last
-/// `/status`, #557) as the `atr status` lines, for its card. Empty for a
-/// worker that has not answered or runs an older atr.
-fn run_lines(st: Option<&Value>, when: &When<'_>) -> Vec<String> {
-    st.and_then(|v| v.get("run_metrics"))
+/// `/status`, #557), as the `atr status` lines, put in the card's Details:
+/// they name lanes, outcomes and phases as atr does (`verify_failed`), and
+/// the card's face keeps plain words. Nothing for a worker that has not
+/// answered or runs an older atr.
+fn add_run_details(card: &mut Value, st: Option<&Value>, when: &When<'_>) {
+    let Some(rm) = st
+        .and_then(|v| v.get("run_metrics"))
         .filter(|rm| rm.get("runs").is_some())
-        .map(|rm| crate::scheduler::metrics::status_lines(rm, &|t| when.stamp(t)))
-        .unwrap_or_default()
+    else {
+        return;
+    };
+    let lines = crate::scheduler::metrics::status_lines(rm, &|t| when.stamp(t));
+    let Some(details) = card.get_mut("details").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for line in lines {
+        // `run lanes: code 3` -> ["Run lanes", "code 3"]
+        let (k, v) = line.split_once(": ").unwrap_or(("Runs", line.as_str()));
+        let mut k = k.to_string();
+        if let Some(first) = k.get(..1) {
+            k = first.to_uppercase() + &k[1..];
+        }
+        details.push(json!([k, v]));
+    }
 }
 
 fn pairs(rows: Vec<(&str, String)>) -> Value {
@@ -1001,7 +1018,7 @@ pub fn build(i: &Input<'_>) -> Value {
             on_hub_host,
             &mut problems,
         );
-        card["runs"] = json!(run_lines(snap.status.as_ref(), &when));
+        add_run_details(&mut card, snap.status.as_ref(), &when);
         match card.get("state").and_then(Value::as_str) {
             Some("off") | Some("resting") => {}
             Some("down") => {

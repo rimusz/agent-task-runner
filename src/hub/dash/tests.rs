@@ -2689,16 +2689,18 @@ fn wide_card_capacity_identity_and_work_fields() {
     assert_eq!(recent[1]["why"], "check-only task modified files");
 }
 
-/// #557: a card shows the worker's run counters from its last `/status`,
-/// as the `atr status` lines; a worker that sends none shows nothing.
+/// #557: a card's Details have the worker's run counters from its last
+/// `/status`, as the `atr status` lines; the card's face does not (they use
+/// atr's own names, like `verify_failed`). A worker that sends none adds
+/// nothing.
 #[test]
-fn card_shows_the_worker_run_counters() {
+fn card_details_show_the_worker_run_counters() {
     let mut st = status(vec![]);
     st["run_metrics"] = json!({
         "since": "2026-12-03T08:00:00Z",
         "runs": {"started": 4, "finished": 3, "failed": 0, "in_progress": 1},
         "lanes": {"code": 3, "proof": 1},
-        "outcomes": {"success": 3},
+        "outcomes": {"success": 2, "verify_failed": 1},
         "phases": [{"phase": "cli", "count": 3, "total_ms": 6000,
                     "avg_ms": 2000, "max_ms": 3000, "last_ms": 1000}],
     });
@@ -2706,23 +2708,35 @@ fn card_shows_the_worker_run_counters() {
         .snap("mhost", up(st, 15))
         .snap("m1", up(status(vec![]), 5))
         .build();
-    let runs = card(&v, "mhost")["runs"].clone();
-    let lines: Vec<&str> = runs
+    let mhost = card(&v, "mhost");
+    let details = mhost["details"].as_array().unwrap();
+    let get = |k: &str| {
+        details
+            .iter()
+            .find(|p| p[0].as_str().is_some_and(|x| x.starts_with(k)))
+            .map(|p| p[1].as_str().unwrap().to_string())
+    };
+    assert_eq!(
+        get("Runs since").as_deref(),
+        Some("4 started · 3 finished · 0 failed · 1 in progress"),
+        "{details:?}"
+    );
+    assert_eq!(get("Run lanes").as_deref(), Some("code 3 · proof 1"));
+    assert_eq!(
+        get("Run outcomes").as_deref(),
+        Some("success 2 · verify_failed 1")
+    );
+    assert_eq!(
+        get("Run phases (avg / max)").as_deref(),
+        Some("cli 2.0s / 3.0s")
+    );
+    assert!(mhost.get("runs").is_none(), "nothing on the card's face");
+    let m1 = card(&v, "m1");
+    assert!(!m1["details"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|l| l.as_str().unwrap())
-        .collect();
-    assert_eq!(lines.len(), 4, "{runs}");
-    assert!(
-        lines[0].ends_with(": 4 started · 3 finished · 0 failed · 1 in progress"),
-        "{runs}"
-    );
-    assert_eq!(lines[1], "run lanes: code 3 · proof 1");
-    assert_eq!(lines[3], "run phases (avg / max): cli 2.0s / 3.0s");
-    assert_eq!(card(&v, "m1")["runs"], json!([]));
-    let html = include_str!("../../hub_dashboard.html");
-    assert!(html.contains("<dt>Runs</dt>"));
+        .any(|p| p[0].as_str().is_some_and(|x| x.starts_with("Run"))));
 }
 
 #[test]

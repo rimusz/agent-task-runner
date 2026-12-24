@@ -679,8 +679,6 @@ function machineBody(w) {
     (w.capabilities ? "<dt>Can test</dt><dd>" + esc(w.capabilities) + "</dd>" : "") +
     (w.disk ? "<dt>Disk</dt><dd>" + esc(w.disk) + "</dd>" : "") +
     (w.lists ? "<dt>Shared lists</dt><dd>" + esc(w.lists.text) + "</dd>" : "") +
-    // #557: the worker's run counters and phase times since its atr serve started.
-    ((w.runs || []).length ? "<dt>Runs</dt><dd>" + w.runs.map(esc).join("<br>") + "</dd>" : "") +
     "</dl>" + spark(w.history) +
     (w.error && w.state === "down" ? '<div class="down-err">' + mark("fail") + "<span>" + esc(w.error) + "</span></div>" : "") +
     details("machine/" + w.name, "Details",

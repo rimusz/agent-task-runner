@@ -715,8 +715,8 @@ others, as for any tracing span. `/status` has a `run_metrics` object with the c
 `atr serve` (`GET /status` on `listen`, hub or not) and prints them as
 `runs since …`, `run lanes:`, `run outcomes:` and `run phases (avg / max):`
 lines, or `runs: unknown (…)` when nothing answers. The dashboard shows them
-in its "Runs since start" card, and the hub dashboard shows each worker's under
-"Runs" on its machine card (from the `/status` the hub already reads).
+in its "Runs since start" card, and the hub dashboard shows each worker's in the
+Details of its machine card (from the `/status` the hub already reads).
 
 ## Shared config (hub-owned class lists and repo list)
 
