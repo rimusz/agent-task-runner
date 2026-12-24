@@ -9,7 +9,7 @@
 //! finishes while it is down, and a new hub over the same state db resumes
 //! the lane and sends the one end-wake.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use atr::Shared;
 use std::future::Future;

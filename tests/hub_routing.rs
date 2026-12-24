@@ -9,7 +9,7 @@
 //! the atr repo too but has GitHub intake off. The hub host's own
 //! `[[repo]] atr` still lists the intake label `atr:code`.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use atr::hub::{placement, router, Env, GhSeen, Hub, RealActions, RealGh, RealStatus};
 use atr::Shared;

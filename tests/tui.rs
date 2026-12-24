@@ -1,5 +1,5 @@
 //! `atr tui` / `atr ask` run the engine in-process (no `atr serve`) with fake CLIs.
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use atr::{tui, Shared, SubmitOpts};
 use std::fs;

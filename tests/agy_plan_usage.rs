@@ -2,7 +2,7 @@
 //! worker `/status`, the hub dashboard Usage box, and pre-limit provider skip.
 //! Uses a fake `agy` binary only; never calls a real CLI.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use atr::clock::Clock;
 use atr::config::parse_config_toml;

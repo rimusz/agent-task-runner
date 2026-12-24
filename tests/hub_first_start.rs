@@ -9,7 +9,7 @@
 //! `atr serve --import-history` starts one, is the control: the same leftover
 //! tasks do open cycles and wake there.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use atr::Shared;
 use std::path::{Path, PathBuf};

@@ -8,7 +8,7 @@
 //! test process never holds a write fd to an executable it later runs.
 //!
 //! Compiled into the library tests (`crate::test_exec`) and included by the
-//! integration tests with `#[path = "../src/test_exec.rs"] mod test_exec;`.
+//! integration tests with `#[path = "../src/test_support/exec.rs"] mod test_exec;`.
 #![allow(dead_code)]
 
 use std::path::Path;

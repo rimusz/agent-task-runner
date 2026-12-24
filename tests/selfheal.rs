@@ -1,5 +1,5 @@
 mod common;
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 
 use common::Harness;

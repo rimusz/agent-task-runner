@@ -9,7 +9,7 @@
 //!    and exposes state in `atr hub cycles` and the hub dashboard.
 //! 3. Feature off (default) makes zero GitHub calls.
 
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use atr::hub::{placement, pr_watch, router, Env, GhSeen, Hub, RealActions, RealGh, RealStatus};
 use atr::Shared;

@@ -478,7 +478,7 @@ pub struct HubEvent {
     pub at: String,
 }
 
-/// One task as the worker-side hub reporter sees it (`src/hub_report.rs`).
+/// One task as the worker-side hub reporter sees it (`src/hub/report.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskReportRow {
     pub key: String,

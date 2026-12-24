@@ -8,7 +8,7 @@
 //! every path the hub touches is inside the test's temp dir.
 
 mod serve_child;
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 
 use axum::body::Bytes;

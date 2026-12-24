@@ -3,9 +3,17 @@
 //! The decision logic is pure (`decide`, `view_for`, `lane_outcome`) and the
 //! I/O sits behind three small traits (`GhApi`, `StatusApi`, `Actions`), so the
 //! tests run with no network. See `docs/HUB.md`.
+//!
+//! The crate root re-exports `chat`, `cmd`, `command`, `config`, `report`,
+//! `task` and `watch` under their old names (`hub_chat`, `hub_cmd`, ...), so
+//! existing paths still work (#557 family grouping).
 
 use crate::util::ResultLogExt;
 mod baseline;
+pub(crate) mod chat;
+pub mod cmd;
+pub(crate) mod command;
+pub(crate) mod config;
 pub mod dash;
 pub mod history;
 mod io;
@@ -13,9 +21,12 @@ pub mod placement;
 mod policy;
 pub mod pr_watch;
 pub(crate) mod quota_trend;
+pub mod report;
 mod review_wake;
 pub mod router;
 pub(crate) mod statuses;
+pub(crate) mod task;
+pub(crate) mod watch;
 
 #[cfg(test)]
 mod tests;

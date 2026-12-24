@@ -1,5 +1,5 @@
 //! `atr providers detect` against fake CLIs on PATH.
-#[path = "../src/test_exec.rs"]
+#[path = "../src/test_support/exec.rs"]
 mod test_exec;
 use std::fs;
 use std::process::Command;
