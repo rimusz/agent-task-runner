@@ -496,7 +496,7 @@ pub(super) async fn dispatch_matching(
                 },
             );
         }
-        match shared.db.claim_task(&key) {
+        match shared.db.claim_task_for(&task) {
             Ok(true) => {
                 pauses.clear(&key);
                 if (cfg.host.enabled || crate::host::adaptive_on(&cfg.host)) && !chat_turn(&key) {

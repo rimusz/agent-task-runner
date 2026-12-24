@@ -1329,6 +1329,18 @@ mod grok_stream_tests {
     }
 
     #[test]
+    fn agy_markdown_verdict_in_the_result_response_is_read() {
+        let c = "11111111-2222-4333-8444-555555555564";
+        let blob = format!(
+            r#"{{"event":"result","result":{{"conversation_id":"{c}","status":"SUCCESS","response":"Done.\n\n**VERDICT: PASS**\n\nThanks for waiting."}}}}"#
+        );
+        let text = last_assistant_text(&agy_stdout(&blob)).expect("agy final message");
+        let (verdict, line) = crate::lane_verdict::parse(&text).expect("a verdict");
+        assert_eq!(verdict, crate::lane_verdict::Verdict::Pass);
+        assert_eq!(line, "VERDICT: PASS");
+    }
+
+    #[test]
     fn agy_failed_result_is_not_taken_as_the_final_message() {
         let failed = AGY_NO_VERDICT.replace(
             r#""status":"SUCCESS","response":"I looked at the change and found nothing to report.""#,
