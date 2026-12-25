@@ -336,6 +336,20 @@ pub struct BeginIn<'a> {
     pub resume: bool,
 }
 
+/// Drop what `task_key` noted as passed so far: the credit file in
+/// `files_dir` and what the task says it carried over. For a lane whose
+/// kept tree was reset to another commit before a resumed turn (#659):
+/// [`begin`] keeps both on a resume, and they are about the commit the tree
+/// was at. The stored record of the repo and lane is checked against the
+/// head by [`begin`] itself.
+pub fn forget_progress(db: &crate::db::Db, task_key: &str, files_dir: &Path) {
+    let file = files_dir.join(FILE_NAME);
+    if file.exists() {
+        std::fs::write(&file, "").or_log("proof_credit.reset_file");
+    }
+    db.meta_delete(&used_key(task_key)).or_log("db.meta_delete");
+}
+
 /// Before a carry-over lane's run: check the stored record, drop it when the
 /// head or the build changed, note what this task carries over, and start
 /// the credit file (kept on a resumed turn). `None` when atr cannot tell
@@ -667,6 +681,46 @@ mod tests {
             }
         )
         .is_none());
+    }
+
+    /// #659: the lane's kept tree was reset to a new head before a resumed
+    /// turn. What it noted on the old head is not credit for the new one.
+    #[test]
+    fn progress_noted_on_another_head_is_forgotten_before_a_resumed_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("state.db")).unwrap();
+        let files = dir.path().join("files");
+        let mk = |head: &'static str, resume| BeginIn {
+            task_key: "t1",
+            repo_id: "app-repo",
+            lane: "android",
+            head: Some(head),
+            build: Some("android-1"),
+            files_dir: &files,
+            suite: suite(),
+            rule: rule(),
+            resume,
+        };
+        // A stalled run on the old head: the line is in the file only.
+        let rc = begin(&db, mk("abc", false)).unwrap();
+        std::fs::write(&rc.file, "PASS full customer.smoke\n").unwrap();
+        db.meta_set(&used_key("t1"), "{}").unwrap();
+
+        forget_progress(&db, "t1", &files);
+        assert_eq!(std::fs::read_to_string(&rc.file).unwrap(), "");
+        assert_eq!(db.meta_get(&used_key("t1")).unwrap(), None);
+
+        // The resumed turn on the new head records only what ran on it.
+        let rc = begin(&db, mk("def", true)).unwrap();
+        std::fs::write(&rc.file, "PASS full provider.smoke\n").unwrap();
+        finish(&db, &rc, "t1", 2, Some("android-1"), false);
+        let stored = load(&db, &record_key("app-repo", "android")).unwrap();
+        assert_eq!(stored.passed, vec!["full:provider.smoke"]);
+
+        // A folder with no file gets none.
+        let empty = dir.path().join("empty");
+        forget_progress(&db, "t1", &empty);
+        assert!(!empty.join(FILE_NAME).exists());
     }
 
     #[test]

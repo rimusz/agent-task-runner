@@ -729,8 +729,22 @@ async fn slot_reused_by_another_task_puts_a_resumed_coding_task_back_on_its_bran
     assert_eq!(other.status, "waiting", "{other:?}");
     assert_eq!(rev(&wt, "HEAD"), fx.develop);
     assert!(!wt.join("fix.txt").exists());
+    // The other task left a commit on a detached HEAD, tree clean, and was
+    // cancelled: nothing holds the slot, and only the reflog has the commit.
+    git(&wt, &["checkout", "--quiet", "--detach"]);
+    std::fs::write(wt.join("other.txt"), "the other task's work\n").unwrap();
+    git(&wt, &["add", "other.txt"]);
+    git(&wt, &["commit", "-m", "the other task's work"]);
+    let others = rev(&wt, "HEAD");
+    fx.shared.db.set_status("app-9", "cancelled").unwrap();
+    assert_eq!(leftover_commits(&fx.repo), "");
 
     let t = fx.run_other("app-8", "one more thing").await;
+
+    assert!(
+        leftover_commits(&fx.repo).contains(&others),
+        "the other task's commit is saved before the slot is reset"
+    );
 
     assert_eq!(t.worktree.as_deref().map(PathBuf::from), Some(wt.clone()));
     assert_eq!(worktree::current_branch(&wt), Some(branch));

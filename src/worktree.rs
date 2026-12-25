@@ -162,7 +162,11 @@ pub fn proof_start_on_kept_tree(
     }
     match record_proof_start(repo, key, pr_head) {
         Ok(()) => KeptStart::Recorded(pr_head.to_string()),
-        Err(e) => KeptStart::Base(format!("could not record the start commit: {e:#}")),
+        Err(e) => {
+            // A note an earlier head left must not stand in for this one.
+            clear_proof_start(repo, key);
+            KeptStart::Base(format!("could not record the start commit: {e:#}"))
+        }
     }
 }
 
@@ -1432,33 +1436,53 @@ pub fn slot_task(dest: &Path) -> Option<String> {
     (!key.is_empty()).then(|| key.to_string())
 }
 
-/// Who took the pool slot at `dest` since task `key` last ran in it (#659).
+/// The task that took the pool slot at `dest` since task `key` last ran in
+/// it (#659): its key. `None` means the tree is still this task's own.
 ///
 /// A task's stored worktree path only says which directory it ran in. Once
 /// the task rests and its work is delivered the slot is free, and another
 /// task may be given the same directory and reset it; the path of the first
-/// task still names it. `None` means the tree is still this task's own.
+/// task still names it.
 ///
-/// The slot's own note decides. A slot without one (reset by an older atr)
-/// is judged by its branch: the task branch of another task (`<prefix>/...`
-/// that is not `branch`) means it was reset for that task. A detached HEAD
-/// or any other branch is the task's own doing and stays.
+/// The slot's note and its branch are both read, and either can say
+/// "another task". The note names the task of the last reset that came to
+/// its end. The branch covers a slot with no note or a wrong one (reset by
+/// an older atr, which leaves a newer note as it was): the task branch of
+/// another task (`<prefix>/<other>`, not `branch`) means the slot was reset
+/// for that task. A detached HEAD or any other branch is the task's own
+/// doing and stays.
 pub fn slot_taken_by_other(
     dest: &Path,
     key: &str,
     branch: &str,
     branch_prefix: &str,
 ) -> Option<String> {
-    if let Some(owner) = slot_task(dest) {
-        return (owner != key).then(|| format!("task {owner}"));
+    if let Some(owner) = slot_task(dest).filter(|owner| owner != key) {
+        return Some(owner);
     }
     let on = current_branch(dest)?;
-    let other_task = on != branch
-        && !branch_prefix.is_empty()
-        && on
-            .strip_prefix(branch_prefix)
-            .is_some_and(|rest| rest.starts_with('/'));
-    other_task.then(|| format!("branch {on}"))
+    if on == branch || branch_prefix.is_empty() {
+        return None;
+    }
+    on.strip_prefix(branch_prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|other| !other.is_empty())
+        .map(str::to_string)
+}
+
+/// Keep the commits task `other` left on the HEAD of the slot at `dest`
+/// before the slot is reset for the task that held it earlier (#659). The
+/// reset saves uncommitted files itself; a clean HEAD with commits that no
+/// remote-tracking ref and no other local branch has would only be in the
+/// reflog. Returns the `refs/atr/leftover/...` ref, if one was needed.
+pub fn save_slot_head(dest: &Path, other: &str) -> Result<Option<String>> {
+    if !dest_is_git(dest) || resolve_commit(dest, "HEAD").is_none() {
+        return Ok(None);
+    }
+    if unpushed_commits(dest, other, noted_task_branch(dest, other).as_deref())? == 0 {
+        return Ok(None);
+    }
+    create_unique_ref(dest, &format!("{}-head", leftover_ref_name(dest)), "HEAD").map(Some)
 }
 
 /// [`keep_pool_worktree`] for a task on the local branch `branch`.
@@ -1746,6 +1770,10 @@ fn reset_pool_slot_with(
             )));
         }
     }
+    // The note of the task that had the slot goes first: a reset that stops
+    // half way must not leave the old name on a tree that is no longer that
+    // task's (#659). It is written again, for `key`, when the reset is done.
+    let _ = std::fs::remove_file(dest.join(SLOT_TASK_REL_PATH));
     // Clear the tree and detach HEAD before `checkout -B` recreates the task
     // branch on this slot. Any failure (timeout, spawn error or non-zero exit)
     // may have left the tree half-updated, so stop before switching (#556, #609).
@@ -1780,11 +1808,14 @@ fn reset_pool_slot_with(
     let _ = std::fs::remove_file(dest.join(crate::scratch::REL_PATH));
     let _ = std::fs::remove_file(dest.join(crate::scratch::REVERTED_REL_PATH));
     let _ = std::fs::remove_file(dest.join(TASK_BRANCH_REL_PATH));
+    // The progress a proof lane noted is about the commit the tree was at
+    // (`proof_credit`): it does not carry over to another commit or task.
+    let _ = std::fs::remove_file(dest.join(".atr").join(crate::proof_credit::FILE_NAME));
     // From here on the tree is this task's: a task that ran in the same
     // directory before reads the note and does not take the tree for its
-    // own (#659). A note that cannot be written must not stay the old one.
+    // own (#659). The old note is gone already, so a note that cannot be
+    // written leaves the branch to decide.
     if let Err(e) = record_slot_task(dest, key) {
-        let _ = std::fs::remove_file(dest.join(SLOT_TASK_REL_PATH));
         tracing::warn!(task = %key, worktree = %dest.display(), "could not note the slot's task: {e:#}");
     }
     Ok(())
@@ -3722,7 +3753,7 @@ mod tests {
         // The slot goes to another task: same directory.
         assert_eq!(acquire("task-b", true), wt);
         assert_eq!(slot_task(&wt).as_deref(), Some("task-b"));
-        assert_eq!(taken(&wt, "task-a").as_deref(), Some("task task-b"));
+        assert_eq!(taken(&wt, "task-a").as_deref(), Some("task-b"));
         assert_eq!(taken(&wt, "task-b"), None);
         // Its path alone still says "keep" for the first task (#659).
         assert!(keep_pool_worktree(
@@ -3734,8 +3765,13 @@ mod tests {
 
         // A slot an older atr reset has no note: the branch decides.
         std::fs::remove_file(wt.join(SLOT_TASK_REL_PATH)).unwrap();
-        assert_eq!(taken(&wt, "task-a").as_deref(), Some("branch atr/task-b"));
+        assert_eq!(taken(&wt, "task-a").as_deref(), Some("task-b"));
         assert_eq!(taken(&wt, "task-b"), None);
+        // A wrong note (an older atr reset the slot for task-b and left the
+        // note of task-a as it was): the branch still says whose tree it is.
+        std::fs::write(wt.join(SLOT_TASK_REL_PATH), "task-a\n").unwrap();
+        assert_eq!(taken(&wt, "task-a").as_deref(), Some("task-b"));
+        std::fs::remove_file(wt.join(SLOT_TASK_REL_PATH)).unwrap();
         git_in(&wt, &["checkout", "-q", "--detach"]);
         assert_eq!(
             taken(&wt, "task-a"),
@@ -3746,6 +3782,61 @@ mod tests {
         // The task that keeps such a slot is noted as the one it holds.
         assert_eq!(acquire("task-b", false), wt);
         assert_eq!(slot_task(&wt).as_deref(), Some("task-b"));
+    }
+
+    #[test]
+    fn a_reset_that_stops_half_way_does_not_leave_the_old_tasks_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let wt = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-a", "atr", "main", true, false,
+        )
+        .unwrap();
+        std::fs::create_dir_all(wt.join(".atr")).unwrap();
+        std::fs::write(wt.join(".atr/proof-credit.txt"), "PASS full a.flow\n").unwrap();
+        assert_eq!(slot_task(&wt).as_deref(), Some("task-a"));
+        // The reset for task-b fails at its first git step.
+        let err = reset_pool_slot_with(&wt, "task-b", "atr/task-b", "main", &|| Ok(None), &|_| {
+            Err(std::io::Error::other("git did not answer"))
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not switching"), "{err:#}");
+        assert_eq!(slot_task(&wt), None, "no name on a half-reset tree");
+
+        // A reset that comes to its end names its task and drops the proof
+        // progress the earlier task noted.
+        reset_pool_slot(&wt, "task-b", "atr/task-b", "main").unwrap();
+        assert_eq!(slot_task(&wt).as_deref(), Some("task-b"));
+        assert!(!wt.join(".atr/proof-credit.txt").exists());
+    }
+
+    #[test]
+    fn the_head_another_task_left_in_a_slot_is_saved_when_nothing_else_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let wt = acquire_pool_worktree(
+            &repo, &root, "claude", 0, "task-b", "atr", "main", true, false,
+        )
+        .unwrap();
+        assert_eq!(
+            save_slot_head(&wt, "task-b").unwrap(),
+            None,
+            "nothing of its own on HEAD"
+        );
+        // A commit on a detached HEAD, tree clean: only the reflog has it.
+        git_in(&wt, &["checkout", "-q", "--detach"]);
+        std::fs::write(wt.join("work.txt"), "work\n").unwrap();
+        git_in(&wt, &["add", "work.txt"]);
+        git_in(&wt, &["commit", "-qm", "work of task-b"]);
+        let commit = head_sha(&wt);
+        let saved = save_slot_head(&wt, "task-b").unwrap().expect("a ref");
+        assert!(saved.starts_with("refs/atr/leftover/"), "{saved}");
+        assert_eq!(resolve_commit(&repo, &saved), Some(commit));
+        assert_eq!(save_slot_head(dir.path(), "task-b").unwrap(), None);
     }
 
     #[test]

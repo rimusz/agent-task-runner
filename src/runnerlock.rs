@@ -154,7 +154,9 @@ struct Batch {
 fn collect(cfg: &Config, key: &str, root: u32) -> Batch {
     let mut pids = Vec::new();
     if root > 1 {
-        pids.extend(crate::runner::descendant_pids(root));
+        // `root` is the run's CLI: its session is the run's too (#659). A
+        // pid the lock names (below) is only ever followed by its tree.
+        pids.extend(crate::runner::cli_tree_pids(root));
     }
     let mut port = None;
     let mut owned = false;

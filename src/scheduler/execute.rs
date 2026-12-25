@@ -709,6 +709,9 @@ fn acquire_task_worktree(
     // True when the tree was created or reset for this run, false when the
     // task got its own earlier tree back as it was.
     let mut fresh_tree = false;
+    // True when the tree this task ran in before was reset to another
+    // commit for this run (#659).
+    let mut reset_kept = false;
     // gc removes a tree only under the exclusive side of this gate, after it
     // read the task again (#282). This task is already `running`, so gc
     // leaves its tree alone from here on. No `.await` while it is held.
@@ -805,12 +808,25 @@ fn acquire_task_worktree(
                 let taken = keep
                     .then(|| worktree::slot_taken_by_other(&dest, &key, &branch, branch_prefix))
                     .flatten();
-                if let Some(who) = &taken {
+                if let Some(other) = &taken {
                     tracing::warn!(
                         worktree = %dest.display(),
-                        "worktree slot was reused since this task's last turn ({who}); resetting it for this task"
+                        "worktree slot was reused since this task's last turn (task {other}); resetting it for this task"
                     );
+                    // The reset saves uncommitted files. Commits the other
+                    // task left on HEAD and nowhere else get a ref too; a
+                    // tree that cannot be read is not reset.
+                    let saved = worktree::save_slot_head(&dest, other).map_err(|e| {
+                        e.context(format!(
+                            "could not save what task {other} left in {}; not resetting the slot",
+                            dest.display()
+                        ))
+                    })?;
+                    if let Some(r) = saved {
+                        tracing::warn!(leftover_ref = %r, "saved the commits task {other} left in the slot before the reset (git log {r})");
+                    }
                     keep = false;
+                    reset_kept = true;
                 }
                 // The task comes back to its own slot and gc removed the
                 // idle tree meanwhile, or another task took the slot:
@@ -905,6 +921,7 @@ fn acquire_task_worktree(
                     tracing::warn!(leftover_ref = %r, "saved the kept tree's commits before the reset (git log {r})");
                 }
                 fresh_tree = true;
+                reset_kept = true;
             }
             other => kept_start = Some(other),
         }
@@ -927,6 +944,13 @@ fn acquire_task_worktree(
             tracing::warn!(leftover_ref = %r, "saved the kept tree's commits before the reset (git log {r})");
         }
         fresh_tree = true;
+        reset_kept = true;
+    }
+    // What a proof lane noted as passed was about the commit the tree was
+    // at. A resumed session keeps that note, so it is dropped here when the
+    // tree moved: the new commit gets credit only for what ran on it.
+    if reset_kept {
+        crate::proof_credit::forget_progress(db, &key, &wt.join(".atr"));
     }
     drop(tree_gate);
 
@@ -973,7 +997,10 @@ fn finalize_workspace_setup(
             match branch_tip.as_deref().or(pr_head.as_deref()) {
                 Some(head) => {
                     if let Err(e) = worktree::record_proof_start(repo, &key, head) {
-                        tracing::warn!("could not record the start commit: {e:#}");
+                        // A note an earlier start left would name another
+                        // commit than the tree is at: none is better.
+                        worktree::clear_proof_start(repo, &key);
+                        tracing::warn!("could not record the start commit, protect_tests compares with the base branch: {e:#}");
                     }
                     if branch_tip.is_some() {
                         tracing::info!(branch = %branch, head = %head, "task starts at the tip of its branch on origin");
