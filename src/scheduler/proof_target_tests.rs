@@ -431,41 +431,485 @@ async fn kept_tree_without_a_start_note_records_the_pull_request_head() {
     }
 }
 
-/// The pull request moved on while the lane kept its tree at the older head:
-/// the note is the older head the tree holds, not the new one (which would
-/// show the new push's test files as removed by the run).
+/// Pull request 7 for the other proof lane of the same pull request, no
+/// issue for a coding task.
+fn slots_issue(key: &str) -> Option<i64> {
+    key.ends_with("-ios").then_some(7)
+}
+
+fn leftover_commits(repo: &Path) -> String {
+    let out = crate::util::git_capture()
+        .current_dir(repo)
+        .args([
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/atr/leftover/",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// #659: the pull request moved on while the lane kept its tree at the older
+/// head. The tree is reset to the new head and the note follows it, whether
+/// an earlier start left a note or not: a note says where the tree was then.
+/// A commit the lane made on the older head is saved first.
 #[tokio::test]
-async fn kept_tree_at_an_older_pull_request_head_records_that_head() {
+async fn kept_tree_behind_an_advanced_pull_request_head_is_reset_to_it() {
+    for (pool, noted) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fx = Fixture::new(pool, "PR");
+        fx.github_says(OPEN_PR);
+        let first = fx.run("prove pull request 7").await;
+        assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
+        let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+        if !noted {
+            worktree::clear_proof_start(&fx.repo, KEY);
+        }
+        std::fs::write(wt.join("notes.txt"), "earlier turn\n").unwrap();
+        git(&wt, &["add", "notes.txt"]);
+        git(&wt, &["commit", "-m", "earlier turn"]);
+        let earlier = rev(&wt, "HEAD");
+        // What the lane noted as passed on the older head.
+        let credit = wt.join(".atr").join(crate::proof_credit::FILE_NAME);
+        std::fs::write(&credit, "PASS full customer.smoke\n").unwrap();
+
+        let new_head = fx.push_to_pull_request();
+        assert_ne!(new_head, fx.pr_head);
+        let t = fx.run("one more round").await;
+
+        let case = format!("pool={pool} noted={noted}");
+        assert_eq!(
+            std::fs::read_to_string(&credit).ok().as_deref(),
+            Some(""),
+            "{case}: the credit file is there and empty for the new head"
+        );
+        assert_eq!(
+            t.worktree.as_deref().map(PathBuf::from),
+            Some(wt.clone()),
+            "{case}"
+        );
+        assert_eq!(rev(&wt, "HEAD"), new_head, "{case}: tree at the new head");
+        assert_eq!(
+            std::fs::read_to_string(wt.join("tests/more.sh")).unwrap(),
+            "MORE\n",
+            "{case}"
+        );
+        assert!(!wt.join("notes.txt").exists(), "{case}");
+        assert!(
+            leftover_commits(&fx.repo).contains(&earlier),
+            "{case}: the earlier turn's commit is saved before the reset"
+        );
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(new_head.as_str()),
+            "{case}: the note is the head the tree is at now"
+        );
+        assert_eq!(worktree::baseline_rev(&wt, KEY, "develop"), new_head);
+        assert_eq!(fx.claude_runs(), 2, "{case}");
+        assert_eq!(t.status, "waiting", "{case}: {t:?}");
+        assert_eq!(
+            fx.shared.db.last_run_outcome(KEY).unwrap().as_deref(),
+            Some("success"),
+            "{case}"
+        );
+    }
+}
+
+/// #659 review: the pull request moved on and the lane's agent brought the
+/// new head into its tree itself. The tree is kept (it holds the head), but
+/// what the lane noted as passed is about the old head: it is dropped, and
+/// the note follows the head.
+#[tokio::test]
+async fn kept_tree_already_at_a_new_head_drops_the_progress_of_the_old_one() {
     for pool in [true, false] {
         let fx = Fixture::new(pool, "PR");
         fx.github_says(OPEN_PR);
         let first = fx.run("prove pull request 7").await;
         assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
         let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
-        worktree::clear_proof_start(&fx.repo, KEY);
+        let credit = wt.join(".atr").join(crate::proof_credit::FILE_NAME);
+        std::fs::write(&credit, "PASS full customer.smoke\n").unwrap();
+        std::fs::write(wt.join("evidence.txt"), "kept\n").unwrap();
 
         let new_head = fx.push_to_pull_request();
-        assert_ne!(new_head, fx.pr_head);
+        let origin = fx.dir.path().join("origin.git").display().to_string();
+        git(&wt, &["fetch", "--quiet", &origin, "refs/pull/7/head"]);
+        git(&wt, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"]);
+        assert_eq!(rev(&wt, "HEAD"), new_head);
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(fx.pr_head.as_str()),
+            "pool={pool}: the note is still the old head"
+        );
+
+        let t = fx.run("one more round").await;
+
+        assert_eq!(fx.claude_runs(), 2, "pool={pool}");
+        assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+        assert_eq!(rev(&wt, "HEAD"), new_head, "pool={pool}");
+        assert!(
+            wt.join("evidence.txt").exists(),
+            "pool={pool}: the tree is kept, not reset"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&credit).ok().as_deref(),
+            Some(""),
+            "pool={pool}: nothing noted on the old head is left"
+        );
+        assert!(!crate::proof_credit::is_stale(&fx.shared.db, KEY));
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(new_head.as_str()),
+            "pool={pool}"
+        );
+
+        // The same head again: what the lane notes now stays.
+        std::fs::write(&credit, "PASS full provider.smoke\n").unwrap();
+        let t = fx.run("and again").await;
+        assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+        assert_eq!(
+            std::fs::read_to_string(&credit).unwrap(),
+            "PASS full provider.smoke\n",
+            "pool={pool}: progress on an unchanged head is kept"
+        );
+    }
+}
+
+/// #659 review: the start note names an older head and can be neither moved
+/// nor removed (its ref lock is held). Verify would compare with the older
+/// head, so the run does not start; once the lock is gone it does.
+#[tokio::test]
+async fn a_start_note_stuck_on_an_older_head_stops_the_run() {
+    let fx = Fixture::new(true, "PR");
+    fx.github_says(OPEN_PR);
+    let first = fx.run("prove pull request 7").await;
+    assert_eq!(first.status, "waiting", "{first:?}");
+    let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+    let new_head = fx.push_to_pull_request();
+    let lock = fx
+        .repo
+        .join(".git/refs/atr/proof-start")
+        .join(format!("{KEY}.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+
+    let db = &fx.shared.db;
+    db.enqueue_message(KEY, "one more round", "github").unwrap();
+    db.set_status(KEY, "running").unwrap();
+    let provider = fx.cfg.provider("claude").unwrap().clone();
+    let _ = run_claimed(fx.shared.clone(), KEY.into(), provider).await;
+    assert_eq!(fx.claude_runs(), 1, "the agent was not started");
+    assert_eq!(
+        worktree::proof_start(&fx.repo, KEY).as_deref(),
+        Some(fx.pr_head.as_str()),
+        "the stuck note"
+    );
+
+    std::fs::remove_file(&lock).unwrap();
+    let t = fx.run("one more round").await;
+    assert_eq!(fx.claude_runs(), 2);
+    assert_eq!(t.status, "waiting", "{t:?}");
+    assert_eq!(rev(&wt, "HEAD"), new_head);
+    assert_eq!(
+        worktree::proof_start(&fx.repo, KEY).as_deref(),
+        Some(new_head.as_str())
+    );
+}
+
+/// #659: a resumed lane whose tree is still at the pull request head keeps
+/// it exactly as it is: no reset, nothing cleaned, nothing saved away. That
+/// holds with commits of its own on top of the head too.
+#[tokio::test]
+async fn unchanged_kept_tree_is_resumed_without_a_reset() {
+    for (pool, own_commit) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fx = Fixture::new(pool, "PR");
+        fx.github_says(OPEN_PR);
+        let first = fx.run("prove pull request 7").await;
+        assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
+        let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+        let branch = worktree::current_branch(&wt);
+        // What a reset would take away: an untracked file, an edit that is
+        // not committed, and (in one round) a commit on top of the head.
+        std::fs::write(wt.join("evidence.txt"), "kept\n").unwrap();
+        if own_commit {
+            std::fs::write(wt.join("notes.txt"), "earlier turn\n").unwrap();
+            git(&wt, &["add", "notes.txt"]);
+            git(&wt, &["commit", "-m", "earlier turn"]);
+        }
+        std::fs::write(wt.join("README.md"), "edited, not committed\n").unwrap();
+        let head = rev(&wt, "HEAD");
+
+        let t = fx.run("one more round").await;
+
+        let case = format!("pool={pool} own_commit={own_commit}");
+        assert_eq!(
+            t.worktree.as_deref().map(PathBuf::from),
+            Some(wt.clone()),
+            "{case}"
+        );
+        assert_eq!(fx.claude_runs(), 2, "{case}");
+        assert_eq!(rev(&wt, "HEAD"), head, "{case}: HEAD not moved");
+        assert_eq!(worktree::current_branch(&wt), branch, "{case}");
+        assert_eq!(
+            std::fs::read_to_string(wt.join("evidence.txt")).unwrap(),
+            "kept\n",
+            "{case}: nothing cleaned"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("README.md")).unwrap(),
+            "edited, not committed\n",
+            "{case}: nothing reset"
+        );
+        assert_eq!(leftover_commits(&fx.repo), "", "{case}: nothing saved away");
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(fx.pr_head.as_str()),
+            "{case}: the note stays the pull request head"
+        );
+    }
+}
+
+impl Fixture {
+    /// Run a coding task (`key` is no proof lane) the way the dispatcher
+    /// does after its claim.
+    async fn run_other(&self, key: &str, message: &str) -> crate::db::Task {
+        let db = &self.shared.db;
+        let issue = slots_issue(key);
+        db.upsert_task(key, &self.repo.display().to_string(), issue)
+            .unwrap();
+        db.enqueue_message(key, message, "cli").unwrap();
+        db.set_status(key, "running").unwrap();
+        let provider = self.cfg.provider("claude").unwrap().clone();
+        run_claimed(self.shared.clone(), key.into(), provider)
+            .await
+            .unwrap();
+        db.get_task(key).unwrap().unwrap()
+    }
+}
+
+/// #659: a proof lane rested, another task was given its pool slot and reset
+/// it for itself, and the lane came back. Its stored worktree path still
+/// names the slot and its start note still names the pull request head, so
+/// the lane took the tree for its own and tested the other task's checkout.
+/// Now the slot is reset to the pull request head for the lane again.
+#[tokio::test]
+async fn slot_reused_by_another_task_is_reset_for_the_resumed_proof_lane() {
+    // The other task is a coding task on the base branch, or the other proof
+    // lane of the same pull request: that one leaves the slot at the very
+    // head this lane wants, on its own branch. With a slot note an older atr
+    // left out (`legacy`), the slot's branch says whose tree it is.
+    for (other_key, legacy) in [
+        ("app-9", false),
+        ("app-9", true),
+        ("app-7-ios", false),
+        ("app-7-ios", true),
+    ] {
+        let case = format!("other={other_key} legacy={legacy}");
+        // Verify passes on either tree: the other task must come to rest,
+        // or it keeps the slot for its next turn.
+        let fx = Fixture::new(true, "DEVELOP|PR");
+        fx.github_says(OPEN_PR);
+        let first = fx.run("prove pull request 7").await;
+        assert_eq!(first.status, "waiting", "{first:?}");
+        let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+        let lane_branch = worktree::current_branch(&wt).expect("the lane's branch");
+        assert_eq!(rev(&wt, "HEAD"), fx.pr_head);
+        assert_eq!(worktree::slot_task(&wt).as_deref(), Some(KEY));
+
+        // The pull request's branch is on the remote too, as it is for a
+        // pull request from the same repo, and the next fetch brings it in:
+        // the lane's tree holds nothing undelivered, so its slot is free.
+        git(
+            &fx.repo,
+            &[
+                "fetch",
+                "--quiet",
+                "origin",
+                "refs/pull/7/head:refs/remotes/origin/pr",
+            ],
+        );
+        assert_eq!(worktree::undelivered(&wt, KEY), None);
+
+        // Another task takes the free slot: same directory, its own branch,
+        // the base branch's files.
+        let other = fx.run_other(other_key, "something else").await;
+        assert_eq!(
+            other.worktree.as_deref().map(PathBuf::from),
+            Some(wt.clone()),
+            "{case}: the other task was given the same slot"
+        );
+        assert_eq!(other.status, "waiting", "{case}: {other:?}");
+        let other_head = if other_key == "app-9" {
+            &fx.develop
+        } else {
+            &fx.pr_head
+        };
+        assert_eq!(&rev(&wt, "HEAD"), other_head, "{case}");
+        let other_branch = worktree::current_branch(&wt).expect("the other task's branch");
+        assert_ne!(other_branch, lane_branch, "{case}");
+        assert_eq!(worktree::slot_task(&wt).as_deref(), Some(other_key));
+        if legacy {
+            std::fs::remove_file(wt.join(".atr/slot-task")).unwrap();
+        }
+        // Exactly the state of the report: the lane's path and note are as
+        // its first run left them.
+        let lane = fx.shared.db.get_task(KEY).unwrap().unwrap();
+        assert_eq!(
+            lane.worktree.as_deref().map(PathBuf::from),
+            Some(wt.clone())
+        );
+        assert_eq!(
+            worktree::proof_start(&fx.repo, KEY).as_deref(),
+            Some(fx.pr_head.as_str())
+        );
+
         let t = fx.run("one more round").await;
 
         assert_eq!(
             t.worktree.as_deref().map(PathBuf::from),
             Some(wt.clone()),
-            "pool={pool}"
+            "{case}"
         );
-        assert_eq!(rev(&wt, "HEAD"), fx.pr_head, "pool={pool}: tree not reset");
+        assert_eq!(
+            rev(&wt, "HEAD"),
+            fx.pr_head,
+            "{case}: the slot is back at the pull request head"
+        );
+        assert_eq!(
+            worktree::current_branch(&wt),
+            Some(lane_branch),
+            "{case}: and on the lane's branch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("tests/check.sh")).unwrap(),
+            "PR\n",
+            "{case}"
+        );
+        assert_eq!(worktree::slot_task(&wt).as_deref(), Some(KEY));
         assert_eq!(
             worktree::proof_start(&fx.repo, KEY).as_deref(),
             Some(fx.pr_head.as_str()),
-            "pool={pool}: the note is the head the tree was made at"
+            "{case}"
         );
-        assert_eq!(t.status, "waiting", "pool={pool}: {t:?}");
+        assert_eq!(t.status, "waiting", "{case}: {t:?}");
+        assert_eq!(fx.claude_runs(), 3, "{case}");
         assert_eq!(
             fx.shared.db.last_run_outcome(KEY).unwrap().as_deref(),
             Some("success"),
-            "pool={pool}"
+            "{case}"
         );
     }
+}
+
+/// #659, any task: a coding task rested with its commits pushed, another
+/// task was given its pool slot, and a follow-up brought the first one back.
+/// It continues on its own branch with its commits, not in the other task's
+/// checkout.
+#[tokio::test]
+async fn slot_reused_by_another_task_puts_a_resumed_coding_task_back_on_its_branch() {
+    let fx = Fixture::new(true, "DEVELOP");
+    let first = fx.run_other("app-8", "fix it").await;
+    assert_eq!(first.status, "waiting", "{first:?}");
+    let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+    let branch = worktree::current_branch(&wt).expect("the task's branch");
+    // The task's work, pushed: nothing undelivered holds the slot.
+    std::fs::write(wt.join("fix.txt"), "the fix\n").unwrap();
+    git(&wt, &["add", "fix.txt"]);
+    git(&wt, &["commit", "-m", "the fix"]);
+    let fix = rev(&wt, "HEAD");
+    git(
+        &wt,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("HEAD:refs/heads/{branch}"),
+        ],
+    );
+    git(&fx.repo, &["fetch", "--quiet", "origin"]);
+    assert_eq!(worktree::undelivered(&wt, "app-8"), None);
+
+    let other = fx.run_other("app-9", "something else").await;
+    assert_eq!(
+        other.worktree.as_deref().map(PathBuf::from),
+        Some(wt.clone()),
+        "the other task was given the same slot"
+    );
+    assert_eq!(other.status, "waiting", "{other:?}");
+    assert_eq!(rev(&wt, "HEAD"), fx.develop);
+    assert!(!wt.join("fix.txt").exists());
+    // The other task left a commit on a detached HEAD, tree clean, and was
+    // cancelled: nothing holds the slot, and only the reflog has the commit.
+    git(&wt, &["checkout", "--quiet", "--detach"]);
+    std::fs::write(wt.join("other.txt"), "the other task's work\n").unwrap();
+    git(&wt, &["add", "other.txt"]);
+    git(&wt, &["commit", "-m", "the other task's work"]);
+    let others = rev(&wt, "HEAD");
+    fx.shared.db.set_status("app-9", "cancelled").unwrap();
+    assert_eq!(leftover_commits(&fx.repo), "");
+
+    let t = fx.run_other("app-8", "one more thing").await;
+
+    assert!(
+        leftover_commits(&fx.repo).contains(&others),
+        "the other task's commit is saved before the slot is reset"
+    );
+
+    assert_eq!(t.worktree.as_deref().map(PathBuf::from), Some(wt.clone()));
+    assert_eq!(worktree::current_branch(&wt), Some(branch));
+    assert_eq!(rev(&wt, "HEAD"), fix, "back on its own commits");
+    assert_eq!(worktree::slot_task(&wt).as_deref(), Some("app-8"));
+    assert_eq!(fx.claude_runs(), 3);
+    assert_eq!(t.status, "waiting", "{t:?}");
+}
+
+/// #659: a lane whose key names the commit under test gets its kept tree
+/// back. A tree still at that commit stays as it is; one that left it (HEAD
+/// moved to another history) is reset to the commit.
+#[tokio::test]
+async fn kept_tree_of_a_lane_keyed_by_commit_is_reset_when_it_left_that_commit() {
+    let fx = Fixture::new(true, "PR");
+    fx.github_says(OPEN_PR);
+    git(
+        &fx.repo,
+        &[
+            "fetch",
+            "--quiet",
+            "origin",
+            "refs/pull/7/head:refs/remotes/origin/pr",
+        ],
+    );
+    let key = format!("app-7-{}-ios", &fx.pr_head[..8]);
+    let first = fx.run_other(&key, "prove pull request 7").await;
+    assert_eq!(first.status, "waiting", "{first:?}");
+    let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+    assert_eq!(rev(&wt, "HEAD"), fx.pr_head);
+
+    std::fs::write(wt.join("evidence.txt"), "kept\n").unwrap();
+    let t = fx.run_other(&key, "one more round").await;
+    assert_eq!(t.worktree.as_deref().map(PathBuf::from), Some(wt.clone()));
+    assert_eq!(rev(&wt, "HEAD"), fx.pr_head);
+    assert!(
+        wt.join("evidence.txt").exists(),
+        "a tree at its commit is not reset"
+    );
+    assert_eq!(fx.claude_runs(), 2);
+
+    std::fs::remove_file(wt.join("evidence.txt")).unwrap();
+    git(&wt, &["checkout", "--quiet", "--detach", &fx.develop]);
+    let t = fx.run_other(&key, "and again").await;
+    assert_eq!(t.worktree.as_deref().map(PathBuf::from), Some(wt.clone()));
+    assert_eq!(
+        rev(&wt, "HEAD"),
+        fx.pr_head,
+        "back at the commit in the key"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("tests/check.sh")).unwrap(),
+        "PR\n"
+    );
+    assert_eq!(fx.claude_runs(), 3);
+    assert_eq!(t.status, "waiting", "{t:?}");
 }
 
 /// A kept tree that started at the base branch (GitHub could not be asked
@@ -530,9 +974,9 @@ async fn kept_tree_that_started_at_the_base_branch_is_reset_to_the_head() {
     }
 }
 
-/// A kept tree that holds the pull request, where only writing the note
-/// fails, is left as it is (#480 review): a reset would drop the older head
-/// the tree was made at.
+/// A kept tree at the pull request head, where only writing the note fails,
+/// is left as it is (#480 review): it is the tree under test, and the run
+/// goes on with `protect_tests` comparing with the base branch.
 #[tokio::test]
 async fn kept_tree_whose_note_cannot_be_written_is_not_moved() {
     for pool in [true, false] {
@@ -542,7 +986,6 @@ async fn kept_tree_whose_note_cannot_be_written_is_not_moved() {
         assert_eq!(first.status, "waiting", "pool={pool}: {first:?}");
         let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
         worktree::clear_proof_start(&fx.repo, KEY);
-        let new_head = fx.push_to_pull_request();
         // A ref below the note's name: `git update-ref` cannot write it.
         git(
             &fx.repo,
@@ -562,7 +1005,6 @@ async fn kept_tree_whose_note_cannot_be_written_is_not_moved() {
         );
         assert_eq!(fx.claude_runs(), 2, "pool={pool}");
         assert_eq!(rev(&wt, "HEAD"), fx.pr_head, "pool={pool}: tree not moved");
-        assert_ne!(rev(&wt, "HEAD"), new_head);
         assert_eq!(worktree::proof_start(&fx.repo, KEY), None, "pool={pool}");
     }
 }

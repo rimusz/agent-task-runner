@@ -82,6 +82,10 @@ pub async fn run(
     let pid = child.id().unwrap_or(0);
     if pid > 0 {
         db.set_run_pid(run_id, pid)?;
+        // The caller's `TreeWatch` follows this CLI's session and forgets
+        // the pid when the run's leftovers are stopped. Noted with the pid
+        // published, so the watch always learns what to forget.
+        crate::runner::note_cli_root(pid);
         *crate::util::lock_or_recover(&inflight_pid) = Some(pid);
     }
 

@@ -31,6 +31,8 @@ pub const ENV: &str = "ATR_PROOF_CREDIT_FILE";
 const META: &str = "proof_credit:";
 /// `meta` prefix of what a task carried over (removed with the task).
 const USED: &str = "proof_credit_used:";
+/// Per task: its noted progress is about another commit ([`mark_stale`]).
+const STALE: &str = "proof_credit_stale:";
 
 /// What passed on one head and Dev Client build.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -263,6 +265,11 @@ pub fn used_key(task: &str) -> String {
     format!("{USED}{task}")
 }
 
+/// The meta key of [`mark_stale`].
+pub fn stale_key(task: &str) -> String {
+    format!("{STALE}{task}")
+}
+
 pub fn load(db: &crate::db::Db, key: &str) -> Option<Credit> {
     db.meta_get(key)
         .ok()
@@ -334,6 +341,50 @@ pub struct BeginIn<'a> {
     pub rule: LoopRule,
     /// A turn that resumes the same session: keep the file as it is.
     pub resume: bool,
+}
+
+/// Note that what `task` noted as passed is about another commit than its
+/// next run starts at (#659). The note is in the state db and is set before
+/// the tree is moved, so a run that stops between the two, or one whose
+/// [`forget_progress`] fails, still has it on the next try.
+pub fn mark_stale(db: &crate::db::Db, task: &str) -> anyhow::Result<()> {
+    db.meta_set(&stale_key(task), "1")
+}
+
+/// True until [`forget_progress`] has dropped what [`mark_stale`] named. A
+/// state db that does not answer counts as stale: forgetting once too often
+/// only runs a flow again.
+pub fn is_stale(db: &crate::db::Db, task: &str) -> bool {
+    !matches!(db.meta_get(&stale_key(task)), Ok(None))
+}
+
+/// Drop what `task_key` noted as passed so far: the credit file in
+/// `files_dir` and what the task says it carried over. For a proof lane
+/// whose next run starts at another commit than its last (#659): [`begin`]
+/// keeps both on a resumed session, and they are about the commit the tree
+/// was at. The stored record of the repo and lane is checked against the
+/// head by [`begin`] itself.
+///
+/// The file is left empty, never missing: a reset of the tree removes it,
+/// a resumed [`begin`] does not make one, and the runner names the file for
+/// the agent only when it is there. An error means the old lines may still
+/// be there: the caller does not start the run, and [`is_stale`] stays true
+/// for the next try.
+pub fn forget_progress(db: &crate::db::Db, task_key: &str, files_dir: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let file = files_dir.join(FILE_NAME);
+    std::fs::create_dir_all(files_dir)
+        .with_context(|| format!("create {}", files_dir.display()))?;
+    // A new file, not a write into the old one: a file that cannot be
+    // written can often still be replaced.
+    let _ = std::fs::remove_file(&file);
+    std::fs::write(&file, "").with_context(|| format!("empty {}", file.display()))?;
+    let left = std::fs::metadata(&file)
+        .with_context(|| format!("read {}", file.display()))?
+        .len();
+    anyhow::ensure!(left == 0, "{} is not empty", file.display());
+    db.meta_delete(&used_key(task_key))?;
+    db.meta_delete(&stale_key(task_key))
 }
 
 /// Before a carry-over lane's run: check the stored record, drop it when the
@@ -667,6 +718,100 @@ mod tests {
             }
         )
         .is_none());
+    }
+
+    /// #659: the lane's next run starts at a new head, on a resumed
+    /// session. What it noted on the old head is not credit for the new one.
+    #[test]
+    fn progress_noted_on_another_head_is_forgotten_before_a_resumed_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("state.db")).unwrap();
+        let files = dir.path().join("files");
+        let mk = |head: &'static str, resume| BeginIn {
+            task_key: "t1",
+            repo_id: "app-repo",
+            lane: "android",
+            head: Some(head),
+            build: Some("android-1"),
+            files_dir: &files,
+            suite: suite(),
+            rule: rule(),
+            resume,
+        };
+        // A stalled run on the old head: the line is in the file only.
+        let rc = begin(&db, mk("abc", false)).unwrap();
+        std::fs::write(&rc.file, "PASS full customer.smoke\n").unwrap();
+        db.meta_set(&used_key("t1"), "{}").unwrap();
+        assert!(!is_stale(&db, "t1"));
+
+        mark_stale(&db, "t1").unwrap();
+        assert!(is_stale(&db, "t1"));
+        forget_progress(&db, "t1", &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&rc.file).unwrap(), "");
+        assert_eq!(db.meta_get(&used_key("t1")).unwrap(), None);
+        assert!(!is_stale(&db, "t1"), "forgotten: nothing left to do");
+
+        // The order of a real run: the reset of the tree removed the file,
+        // then the progress is forgotten, then the resumed turn begins. The
+        // file must be there, empty, or the agent is never told its name.
+        std::fs::write(&rc.file, "PASS full customer.smoke\n").unwrap();
+        std::fs::remove_file(&rc.file).unwrap();
+        forget_progress(&db, "t1", &files).unwrap();
+        let rc = begin(&db, mk("def", true)).unwrap();
+        assert!(rc.file.is_file(), "the resumed turn has a credit file");
+        assert_eq!(std::fs::read_to_string(&rc.file).unwrap(), "");
+
+        // The resumed turn on the new head records only what ran on it.
+        std::fs::write(&rc.file, "PASS full provider.smoke\n").unwrap();
+        finish(&db, &rc, "t1", 2, Some("android-1"), false);
+        let stored = load(&db, &record_key("app-repo", "android")).unwrap();
+        assert_eq!(stored.passed, vec!["full:provider.smoke"]);
+
+        // A files folder that is not there yet is made.
+        let fresh = dir.path().join("fresh");
+        forget_progress(&db, "t1", &fresh).unwrap();
+        assert_eq!(std::fs::read_to_string(fresh.join(FILE_NAME)).unwrap(), "");
+    }
+
+    /// #659 review: progress that cannot be dropped is an error, and the
+    /// task stays marked until it can.
+    #[test]
+    fn progress_that_cannot_be_forgotten_is_an_error_and_stays_marked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("state.db")).unwrap();
+        let files = dir.path().join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let file = files.join(FILE_NAME);
+        std::fs::write(&file, "PASS full customer.smoke\n").unwrap();
+        db.meta_set(&used_key("t1"), "{}").unwrap();
+        mark_stale(&db, "t1").unwrap();
+        let mode = |path: &Path, m: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        // A read-only file in a read-only folder: it can be neither
+        // replaced nor written.
+        mode(&file, 0o444);
+        mode(&files, 0o555);
+        if std::fs::write(files.join("probe"), "").is_ok() {
+            // Root writes anywhere: the case cannot be made here.
+            mode(&files, 0o755);
+            return;
+        }
+        let err = forget_progress(&db, "t1", &files).unwrap_err();
+        assert!(format!("{err:#}").contains(FILE_NAME), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "PASS full customer.smoke\n"
+        );
+        assert!(is_stale(&db, "t1"), "still to do on the next try");
+        assert!(db.meta_get(&used_key("t1")).unwrap().is_some());
+
+        // The next try, with the folder writable again.
+        mode(&files, 0o755);
+        forget_progress(&db, "t1", &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        assert!(!is_stale(&db, "t1"));
     }
 
     #[test]

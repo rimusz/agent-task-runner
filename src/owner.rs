@@ -68,6 +68,36 @@ pub fn process_start_token(pid: i64) -> Option<String> {
     }
 }
 
+/// [`process_start_token`] that also answers for a process that has exited
+/// and was not waited for yet (a zombie): its pid is still taken, so the
+/// token still says whose pid it is. The same text as
+/// [`process_start_token`] gives while the process runs.
+pub fn start_token_any_state(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Not `process_start_token`: that one answers nothing for a zombie.
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_linux_starttime_any_state(&text).map(|n| n.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        epoch_from_lstart(String::from_utf8_lossy(&out.stdout).trim())
+    }
+}
+
 /// `Some(true)` when `pid` is gone or a zombie, `Some(false)` when it is
 /// running, `None` when that could not be read.
 pub fn process_exited(pid: i64) -> Option<bool> {
@@ -114,6 +144,14 @@ pub fn parse_linux_starttime(stat: &str) -> Option<i64> {
         return None;
     }
     fields.nth(18)?.parse().ok()
+}
+
+/// [`parse_linux_starttime`] for any state: a zombie's `stat` line still
+/// carries the start time of the process that had the pid.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_linux_starttime_any_state(stat: &str) -> Option<i64> {
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// Parse `ps -o stat=,lstart=` (`S+   Thu Oct 29 10:17:41 2026`). Returns
@@ -175,6 +213,37 @@ fn ps_lstart_token(pid: i64) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// #659 review: the token of a process that has exited and is not
+    /// waited for yet is the one it had while it ran. The live-only reader
+    /// answers nothing for it, which is right for "is it running" and wrong
+    /// for "whose pid is this".
+    #[test]
+    fn start_token_any_state_is_the_same_before_and_after_exit_until_waited() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = i64::from(child.id());
+        let before = start_token_any_state(pid).expect("token of a running process");
+        assert_eq!(process_start_token(pid).as_deref(), Some(before.as_str()));
+        child.kill().expect("kill");
+        // Killed, not waited: the pid is still taken by what is left of it.
+        let start = std::time::Instant::now();
+        while process_exited(pid) != Some(true) {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "the child never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(pid_alive(pid), "an unwaited child keeps its pid");
+        assert_eq!(start_token_any_state(pid).as_deref(), Some(before.as_str()));
+        assert_eq!(process_start_token(pid), None, "not running any more");
+        let _ = child.wait();
+        assert_eq!(start_token_any_state(pid), None, "waited: the pid is free");
+    }
+
     #[test]
     fn current_process_is_alive_and_stable() {
         let a = current();
@@ -204,6 +273,12 @@ mod tests {
         let dead = "1 (some name) X 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 0";
         assert_eq!(parse_linux_starttime(dead), None);
         assert_eq!(parse_linux_starttime("broken"), None);
+        // The any-state reader gives the same number, also for a process
+        // that has exited and is not waited for yet.
+        assert_eq!(parse_linux_starttime_any_state(stat), Some(12345));
+        assert_eq!(parse_linux_starttime_any_state(zombie), Some(12345));
+        assert_eq!(parse_linux_starttime_any_state(dead), Some(12345));
+        assert_eq!(parse_linux_starttime_any_state("broken"), None);
     }
 
     #[test]
