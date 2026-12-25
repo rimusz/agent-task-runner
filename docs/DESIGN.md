@@ -388,8 +388,9 @@ descendant: a dev server a tool shell started in the background and left
 (no parent link to the CLI, another process group) is stopped with the run,
 so it does not reach the next task in that worktree slot. The Grok stdio
 session gets the same cleanup. The session rule is for a CLI atr started
-itself; a pid a host's runner lock names is followed by its process tree
-only. Only a process that called `setsid` itself
+itself, checked by the start token taken at the spawn: once the pid holds
+another process its session is left alone. A pid a host's runner lock names
+is followed by its process tree only. Only a process that called `setsid` itself
 and was never seen while its parent lived is out of reach.
 
 Wall-clock cap (`run_timeout` per provider, default `90m`); per-task and

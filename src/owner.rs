@@ -68,6 +68,34 @@ pub fn process_start_token(pid: i64) -> Option<String> {
     }
 }
 
+/// [`process_start_token`] that also answers for a process that has exited
+/// and was not waited for yet (a zombie): its pid is still taken, so the
+/// token still says whose pid it is. The same text as
+/// [`process_start_token`] gives while the process runs.
+pub fn start_token_any_state(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        process_start_token(pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        epoch_from_lstart(String::from_utf8_lossy(&out.stdout).trim())
+    }
+}
+
 /// `Some(true)` when `pid` is gone or a zombie, `Some(false)` when it is
 /// running, `None` when that could not be read.
 pub fn process_exited(pid: i64) -> Option<bool> {

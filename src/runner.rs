@@ -47,15 +47,94 @@ pub fn descendant_pids(root: u32) -> Vec<u32> {
     descendant_pids_by(root, &|_| None)
 }
 
+/// The CLIs this process started and has not finished with: pid and the
+/// start token read right after the spawn (#659). The session rule of
+/// [`cli_tree_pids`] is only for a pid in here, and only while the pid is
+/// still that CLI's.
+static CLI_ROOTS: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+
+/// Note a CLI atr just spawned (with `setsid`), so [`cli_tree_pids`] may
+/// follow its session. Call while the child is unwaited: the pid cannot
+/// have been reused then. Pair with [`forget_cli_root`], or use
+/// [`CliRoot`].
+pub(crate) fn note_cli_root(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let Some(token) = crate::owner::start_token_any_state(i64::from(pid)) else {
+        return;
+    };
+    crate::util::lock_or_recover(&CLI_ROOTS)
+        .get_or_insert_with(HashMap::new)
+        .insert(pid, token);
+}
+
+/// The start token [`note_cli_root`] took for `pid`, if it is on record.
+pub(crate) fn cli_root_token(pid: u32) -> Option<String> {
+    crate::util::lock_or_recover(&CLI_ROOTS)
+        .as_ref()
+        .and_then(|m| m.get(&pid).cloned())
+}
+
+/// The run of the CLI `pid` is over and its leftovers are stopped.
+pub(crate) fn forget_cli_root(pid: u32) {
+    if let Some(m) = crate::util::lock_or_recover(&CLI_ROOTS).as_mut() {
+        m.remove(&pid);
+    }
+}
+
+/// [`note_cli_root`] until dropped.
+pub(crate) struct CliRoot(u32);
+
+impl CliRoot {
+    pub(crate) fn note(pid: u32) -> Self {
+        note_cli_root(pid);
+        Self(pid)
+    }
+}
+
+impl Drop for CliRoot {
+    fn drop(&mut self) {
+        forget_cli_root(self.0);
+    }
+}
+
 /// [`descendant_pids`] for a CLI atr started itself, plus what is left of
 /// the session that CLI leads (#659): a dev server a tool shell left in the
 /// background has no parent link once that shell is gone, and it is in the
 /// shell's process group, not the CLI's. atr starts a CLI with `setsid`, so
 /// everything it starts stays in its session unless it calls `setsid`
-/// itself. Never for a pid atr did not start: that pid's session is not the
-/// task's to stop.
+/// itself.
+///
+/// The session is followed only for a pid on record ([`note_cli_root`]),
+/// see [`cli_tree_pids_as`]. For any other pid this is [`descendant_pids`].
 pub fn cli_tree_pids(root: u32) -> Vec<u32> {
-    descendant_pids_by(root, &session_of)
+    cli_tree_pids_as(root, cli_root_token(root).as_deref())
+}
+
+/// [`cli_tree_pids`] with the CLI's start token given. A session id is its
+/// leader's pid, and a pid is used again once the process is gone and
+/// waited for, so "session == root" alone could name the session of a
+/// later process (#556). The session is followed only when `root` is still
+/// the CLI: the pid holds a process with the token (running, or exited and
+/// not waited for yet), or holds none at all (then no later process has
+/// taken it). A pid that holds another process, and a pid with no token on
+/// record, get the tree and the process group only.
+pub(crate) fn cli_tree_pids_as(root: u32, token: Option<&str>) -> Vec<u32> {
+    if token.is_some_and(|t| root_is_still(root, t)) {
+        descendant_pids_by(root, &session_of)
+    } else {
+        descendant_pids(root)
+    }
+}
+
+/// True when pid `root` is free or still holds the process with `token`.
+fn root_is_still(root: u32, token: &str) -> bool {
+    let pid = i64::from(root);
+    if !crate::db::pid_alive(pid) {
+        return true;
+    }
+    crate::owner::start_token_any_state(pid).as_deref() == Some(token)
 }
 
 /// The session id of `pid`, when it can be read.
@@ -517,8 +596,9 @@ fn apply_kill(root: u32, tree: &[u32], sig: i32) {
 }
 
 /// Force-cancel: TERM then KILL the snapshotted tree so orphans cannot reparent.
-/// `root` is a CLI atr started itself: what is left of its session goes too
-/// ([`cli_tree_pids`]). Never pass a pid atr did not start.
+/// For a CLI of a run in flight ([`note_cli_root`]) what is left of its
+/// session goes too ([`cli_tree_pids`]); any other pid loses its tree and
+/// process group only.
 pub fn terminate_tree_now(root: u32) {
     if root == 0 {
         return;
@@ -999,6 +1079,9 @@ pub(crate) async fn run_cli_with_options(
     let mut child = crate::util::retry_exec_busy(|| cmd.spawn())
         .with_context(|| format!("spawn {} ({})", spec.program.display(), provider.name))?;
     let pid = child.id().unwrap_or(0);
+    // On record until this function returns: the session of this CLI is
+    // followed only while the pid is still its own (#659).
+    let _cli_root = CliRoot::note(pid);
     // The run's wall-clock starts at spawn, so the cap covers everything
     // after it, the prompt write included.
     let started = Instant::now();
@@ -1834,10 +1917,15 @@ fn tree_dead(root: u32, tree: &[u32]) -> bool {
 }
 
 fn note_descendants(root: u32, into: &mut HashMap<u32, String>) {
+    note_descendants_as(root, cli_root_token(root).as_deref(), into);
+}
+
+/// [`note_descendants`] with the CLI's start token given.
+fn note_descendants_as(root: u32, token: Option<&str>, into: &mut HashMap<u32, String>) {
     if root == 0 {
         return;
     }
-    for p in cli_tree_pids(root) {
+    for p in cli_tree_pids_as(root, token) {
         if into.contains_key(&p) {
             continue;
         }
@@ -1876,6 +1964,8 @@ struct TreeState {
 struct TreeSeen {
     /// The CLI's pid, kept after the run cleared the shared one.
     root: u32,
+    /// The CLI's start token ([`note_cli_root`]), kept for the last scan.
+    token: Option<String>,
     pids: HashMap<u32, String>,
 }
 
@@ -1885,17 +1975,35 @@ impl TreeState {
     fn scan(&self) -> HashMap<u32, String> {
         let _one = crate::util::lock_or_recover(&self.scanning);
         let now = *crate::util::lock_or_recover(&self.pid);
-        let (root, mut pids) = {
+        let (root, token, mut pids) = {
             let mut seen = crate::util::lock_or_recover(&self.seen);
             if let Some(p) = now.filter(|p| *p > 0) {
+                if seen.root != p {
+                    seen.token = None;
+                }
                 seen.root = p;
             }
-            (seen.root, seen.pids.clone())
+            if seen.token.is_none() {
+                seen.token = cli_root_token(seen.root);
+            }
+            (seen.root, seen.token.clone(), seen.pids.clone())
         };
-        note_descendants(root, &mut pids);
+        note_descendants_as(root, token.as_deref(), &mut pids);
         let mut seen = crate::util::lock_or_recover(&self.seen);
         seen.pids.extend(pids);
         seen.pids.clone()
+    }
+}
+
+impl TreeState {
+    /// The run is over: its CLI is no longer one whose session is followed.
+    /// The spawn site noted it ([`note_cli_root`]) and cannot say when the
+    /// leftovers are stopped; the watch can.
+    fn forget_root(&self) {
+        let root = crate::util::lock_or_recover(&self.seen).root;
+        if root > 0 {
+            forget_cli_root(root);
+        }
     }
 }
 
@@ -1943,6 +2051,7 @@ impl TreeWatch {
             .await
             .unwrap_or_default();
         reap_leftovers_async(&pids, grace).await;
+        self.state.forget_root();
         self.done = true;
     }
 }
@@ -1963,6 +2072,7 @@ impl Drop for TreeWatch {
             .spawn(move || {
                 let pids: Vec<(u32, String)> = state.scan().into_iter().collect();
                 reap_leftovers_now(&pids, Duration::from_secs(2));
+                state.forget_root();
             });
     }
 }
@@ -2862,6 +2972,7 @@ while not os.path.exists(sys.argv[1]):
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("server.pid");
         let mut root = spawn_session_root(&pid_file);
+        let _on_record = CliRoot::note(root.id());
         let server = leaked_pid(&pid_file).unwrap();
         let token = crate::owner::process_start_token(i64::from(server)).expect("server token");
 
@@ -2900,6 +3011,7 @@ while not os.path.exists(sys.argv[1]):
         let mut root = tokio::task::spawn_blocking(move || spawn_session_root(&pf))
             .await
             .unwrap();
+        note_cli_root(root.id());
         *shared.lock().unwrap() = Some(root.id());
         let server = leaked_pid(&pid_file).unwrap();
         let token = crate::owner::process_start_token(i64::from(server)).expect("server token");
@@ -2930,6 +3042,8 @@ while not os.path.exists(sys.argv[1]):
         let mut root = tokio::task::spawn_blocking(move || spawn_session_root(&pf))
             .await
             .unwrap();
+        // On record at the spawn, as the Grok stdio run does it.
+        note_cli_root(root.id());
         let server = leaked_pid(&pid_file).unwrap();
         let token = crate::owner::process_start_token(i64::from(server)).expect("server token");
         let _ = root.kill();
@@ -2945,6 +3059,51 @@ while not os.path.exists(sys.argv[1]):
             !crate::owner::owner_alive(i64::from(server), &token),
             "server {server} must be stopped when the watch finishes"
         );
+        assert_eq!(cli_root_token(root.id()), None, "the watch forgets the pid");
+    }
+
+    /// #659 review: a session id is its leader's pid, and a pid is used
+    /// again. A pid on record that now holds another process (another start
+    /// token) is not the CLI: its session is left alone, by the scan, by a
+    /// kill of the tree and by the watch.
+    #[tokio::test]
+    async fn a_pid_that_now_holds_another_process_keeps_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let pf = pid_file.clone();
+        // A live session leader with a member that has no parent link to
+        // it: what a later, unrelated process at a reused pid looks like.
+        let mut other = tokio::task::spawn_blocking(move || spawn_session_root(&pf))
+            .await
+            .unwrap();
+        let member = leaked_pid(&pid_file).unwrap();
+        let token = crate::owner::process_start_token(i64::from(member)).expect("member token");
+        // The record of an earlier CLI that had this pid.
+        crate::util::lock_or_recover(&CLI_ROOTS)
+            .get_or_insert_with(HashMap::new)
+            .insert(other.id(), "1".into());
+
+        assert!(!cli_tree_pids(other.id()).contains(&member));
+        let mut seen = HashMap::new();
+        note_descendants(other.id(), &mut seen);
+        assert!(!seen.contains_key(&member), "not a leftover of that CLI");
+        let watch = TreeWatch::start(Arc::new(Mutex::new(Some(other.id()))));
+        watch.finish(Duration::from_millis(200)).await;
+        assert!(
+            crate::owner::owner_alive(i64::from(member), &token),
+            "a process of another session leader must not be signalled"
+        );
+        // With no record at all the session is not followed either.
+        assert_eq!(cli_root_token(other.id()), None);
+        assert!(!cli_tree_pids(other.id()).contains(&member));
+        // The same pid on record with its own token is followed.
+        let own = CliRoot::note(other.id());
+        assert!(cli_tree_pids(other.id()).contains(&member));
+        drop(own);
+
+        let _ = other.kill();
+        let _ = other.wait();
+        reap_leftovers_now(&[(member, token)], Duration::from_millis(200));
     }
 
     /// A watch dropped before `finish` is through (the run task was aborted)
@@ -2959,6 +3118,7 @@ while not os.path.exists(sys.argv[1]):
             .unwrap();
         let server = leaked_pid(&pid_file).unwrap();
         let token = crate::owner::process_start_token(i64::from(server)).expect("server token");
+        note_cli_root(root.id());
         let watch = TreeWatch::start(Arc::new(Mutex::new(Some(root.id()))));
         let _ = root.kill();
         let _ = root.wait();
