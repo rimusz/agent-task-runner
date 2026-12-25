@@ -337,16 +337,18 @@ pub struct BeginIn<'a> {
 }
 
 /// Drop what `task_key` noted as passed so far: the credit file in
-/// `files_dir` and what the task says it carried over. For a lane whose
-/// kept tree was reset to another commit before a resumed turn (#659):
-/// [`begin`] keeps both on a resume, and they are about the commit the tree
-/// was at. The stored record of the repo and lane is checked against the
-/// head by [`begin`] itself.
+/// `files_dir` and what the task says it carried over. For a proof lane
+/// whose kept tree was reset to another commit before a resumed turn
+/// (#659): [`begin`] keeps both on a resume, and they are about the commit
+/// the tree was at. The stored record of the repo and lane is checked
+/// against the head by [`begin`] itself.
+///
+/// The file is left empty, never missing: the reset removed it, a resumed
+/// [`begin`] does not make one, and the runner names the file for the agent
+/// only when it is there.
 pub fn forget_progress(db: &crate::db::Db, task_key: &str, files_dir: &Path) {
-    let file = files_dir.join(FILE_NAME);
-    if file.exists() {
-        std::fs::write(&file, "").or_log("proof_credit.reset_file");
-    }
+    std::fs::create_dir_all(files_dir).or_log("proof_credit.create_dir");
+    std::fs::write(files_dir.join(FILE_NAME), "").or_log("proof_credit.reset_file");
     db.meta_delete(&used_key(task_key)).or_log("db.meta_delete");
 }
 
@@ -710,17 +712,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&rc.file).unwrap(), "");
         assert_eq!(db.meta_get(&used_key("t1")).unwrap(), None);
 
-        // The resumed turn on the new head records only what ran on it.
+        // The order of a real run: the reset of the tree removed the file,
+        // then the progress is forgotten, then the resumed turn begins. The
+        // file must be there, empty, or the agent is never told its name.
+        std::fs::write(&rc.file, "PASS full customer.smoke\n").unwrap();
+        std::fs::remove_file(&rc.file).unwrap();
+        forget_progress(&db, "t1", &files);
         let rc = begin(&db, mk("def", true)).unwrap();
+        assert!(rc.file.is_file(), "the resumed turn has a credit file");
+        assert_eq!(std::fs::read_to_string(&rc.file).unwrap(), "");
+
+        // The resumed turn on the new head records only what ran on it.
         std::fs::write(&rc.file, "PASS full provider.smoke\n").unwrap();
         finish(&db, &rc, "t1", 2, Some("android-1"), false);
         let stored = load(&db, &record_key("app-repo", "android")).unwrap();
         assert_eq!(stored.passed, vec!["full:provider.smoke"]);
 
-        // A folder with no file gets none.
-        let empty = dir.path().join("empty");
-        forget_progress(&db, "t1", &empty);
-        assert!(!empty.join(FILE_NAME).exists());
+        // A files folder that is not there yet is made.
+        let fresh = dir.path().join("fresh");
+        forget_progress(&db, "t1", &fresh);
+        assert_eq!(std::fs::read_to_string(fresh.join(FILE_NAME)).unwrap(), "");
     }
 
     #[test]

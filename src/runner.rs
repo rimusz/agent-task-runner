@@ -517,6 +517,8 @@ fn apply_kill(root: u32, tree: &[u32], sig: i32) {
 }
 
 /// Force-cancel: TERM then KILL the snapshotted tree so orphans cannot reparent.
+/// `root` is a CLI atr started itself: what is left of its session goes too
+/// ([`cli_tree_pids`]). Never pass a pid atr did not start.
 pub fn terminate_tree_now(root: u32) {
     if root == 0 {
         return;

@@ -949,7 +949,7 @@ fn acquire_task_worktree(
     // What a proof lane noted as passed was about the commit the tree was
     // at. A resumed session keeps that note, so it is dropped here when the
     // tree moved: the new commit gets credit only for what ran on it.
-    if reset_kept {
+    if reset_kept && crate::slots::is_proof_lane(cfg, task) {
         crate::proof_credit::forget_progress(db, &key, &wt.join(".atr"));
     }
     drop(tree_gate);

@@ -469,12 +469,20 @@ async fn kept_tree_behind_an_advanced_pull_request_head_is_reset_to_it() {
         git(&wt, &["add", "notes.txt"]);
         git(&wt, &["commit", "-m", "earlier turn"]);
         let earlier = rev(&wt, "HEAD");
+        // What the lane noted as passed on the older head.
+        let credit = wt.join(".atr").join(crate::proof_credit::FILE_NAME);
+        std::fs::write(&credit, "PASS full customer.smoke\n").unwrap();
 
         let new_head = fx.push_to_pull_request();
         assert_ne!(new_head, fx.pr_head);
         let t = fx.run("one more round").await;
 
         let case = format!("pool={pool} noted={noted}");
+        assert_eq!(
+            std::fs::read_to_string(&credit).ok().as_deref(),
+            Some(""),
+            "{case}: the credit file is there and empty for the new head"
+        );
         assert_eq!(
             t.worktree.as_deref().map(PathBuf::from),
             Some(wt.clone()),
