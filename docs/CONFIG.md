@@ -2235,7 +2235,7 @@ first pass and the verdict needs only them and the looped flows. A
 the whole suite. `fallback_loop_flows` replaces only the `(no mapping hit)`
 fallback; its note keeps the old text and adds the list. Ids outside `suite`
 are logged and dropped. The map's `repos` list is matched like `app_repos`
-below. See [Proof scope](HOW-IT-WORKS.md#proof-scope).
+below; an `owner/name` entry there matches only that GitHub slug. See [Proof scope](HOW-IT-WORKS.md#proof-scope).
 
 ```toml
 [proof]

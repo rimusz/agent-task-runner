@@ -351,7 +351,12 @@ pub fn prompt_block(
     rule: LoopRule,
 ) -> String {
     let suite = scope.suite.join(", ");
-    let subset = !first_pass.is_empty() && first_pass != scope.suite.as_slice();
+    // Every suite flow, in any order, is the whole suite.
+    let subset = !first_pass.is_empty()
+        && !scope
+            .suite
+            .iter()
+            .all(|s| first_pass.iter().any(|f| f.eq_ignore_ascii_case(s)));
     let (first, phase_full, untouched) = if subset {
         let first = first_pass.join(", ");
         let phase_full = format!(
@@ -721,14 +726,40 @@ pub fn full_requested(labels: &str, body: &str) -> bool {
         || body_field(body, "proof-scope").is_some_and(|v| v.eq_ignore_ascii_case("full"))
 }
 
-/// Whether `repo` (a path, a GitHub slug or a name) is in `list`, by its
-/// last part and ignoring case: the match `[proof] app_repos` uses.
+/// Carry a whole-suite first-pass request from a task's previous note to a
+/// new lane decision (a later `--loop-flows` replaces the note, #657).
+pub fn keep_full_request(previous_note: &str, d: &mut Decision) {
+    if previous_note.ends_with(NOTE_FIRST_PASS_FULL)
+        && !d.note.is_empty()
+        && d.note != NOTE_IGNORED
+        && !d.note.ends_with(NOTE_FIRST_PASS_FULL)
+    {
+        d.note.push_str(NOTE_FIRST_PASS_FULL);
+    }
+}
+
+/// Whether `repo` (a path, a GitHub slug or a name) is in `list`, ignoring
+/// case: the match `[proof] app_repos` uses. An `owner/name` entry matches
+/// only that GitHub slug; any other entry matches by the last part.
 pub fn name_listed(list: &[String], repo: &str) -> bool {
     let name = repo_basename(repo);
     !name.is_empty()
-        && list
-            .iter()
-            .any(|r| repo_basename(r).eq_ignore_ascii_case(&name))
+        && list.iter().any(|r| {
+            let r = r.trim();
+            if is_slug(r) {
+                repo.trim().eq_ignore_ascii_case(r)
+            } else {
+                repo_basename(r).eq_ignore_ascii_case(&name)
+            }
+        })
+}
+
+/// `owner/name`: one `/`, not a path.
+fn is_slug(s: &str) -> bool {
+    s.matches('/').count() == 1
+        && !s.starts_with(['/', '.', '~'])
+        && !s.ends_with('/')
+        && !s.contains('\\')
 }
 
 fn lane_decision(input: &ResolveIn<'_>, provided: Option<Vec<String>>) -> Decision {
@@ -1992,6 +2023,12 @@ cli = "/bin/true"
              Do not rerun the whole suite on each loop.\n\
              ATR_LOOP_FLOWS=provider.smoke\n"
         );
+        // Every suite flow in another order is the whole suite too.
+        let reordered: Vec<String> = scope.suite.iter().rev().cloned().collect();
+        assert_eq!(
+            prompt_block(&scope, &reordered, "provider.smoke", LoopRule::fixed(5)),
+            block
+        );
         // An empty first pass is the whole suite too.
         assert_eq!(
             prompt_block(&scope, &[], "provider.smoke", LoopRule::fixed(5)),
@@ -2099,6 +2136,34 @@ cli = "/bin/true"
             );
         }
         assert!(full_requested("", "- Proof-Scope: \"FULL\""));
+        // A later loop list on the same lane keeps the request; an ignored
+        // (non-lane) decision does not get it.
+        let mut later = Decision {
+            flows: "provider.smoke".into(),
+            note: NOTE_EXPLICIT.into(),
+        };
+        keep_full_request(
+            &format!("{NOTE_DERIVED_PREFIX}x{NOTE_FIRST_PASS_FULL}"),
+            &mut later,
+        );
+        assert_eq!(later.note, format!("{NOTE_EXPLICIT}{NOTE_FIRST_PASS_FULL}"));
+        keep_full_request(
+            &format!("{NOTE_DERIVED_PREFIX}x{NOTE_FIRST_PASS_FULL}"),
+            &mut later,
+        );
+        assert_eq!(later.note, format!("{NOTE_EXPLICIT}{NOTE_FIRST_PASS_FULL}"));
+        let mut plain = Decision {
+            flows: "provider.smoke".into(),
+            note: NOTE_EXPLICIT.into(),
+        };
+        keep_full_request(NOTE_EXPLICIT, &mut plain);
+        assert_eq!(plain.note, NOTE_EXPLICIT);
+        let mut ignored = Decision {
+            flows: "provider.smoke".into(),
+            note: NOTE_IGNORED.into(),
+        };
+        keep_full_request(NOTE_FIRST_PASS_FULL, &mut ignored);
+        assert_eq!(ignored.note, NOTE_IGNORED);
         assert!(!full_requested("proof", ""));
 
         // The injected block follows the stored note or the label.
@@ -2232,8 +2297,11 @@ cli = "/bin/true"
                 d.note
             );
         }
-        write_scope("\"other-app\"");
-        assert_eq!(run().note, NOTE_FALLBACK_UNKNOWN);
+        // Another repo, or the same name under another owner: unknown.
+        for listed in ["\"other-app\"", "\"other/my-app\""] {
+            write_scope(listed);
+            assert_eq!(run().note, NOTE_FALLBACK_UNKNOWN, "{listed}");
+        }
         // Plain resolve: the extra names count, a bare mismatch does not.
         let scope = Scope {
             repos: vec!["my-app".into()],

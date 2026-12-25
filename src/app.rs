@@ -486,7 +486,12 @@ impl Shared {
         if opts.overflow_on_cap.is_some() {
             self.db.set_overflow_on_cap(key, opts.overflow_on_cap)?;
         }
-        if let Some(d) = scope_decision.as_ref() {
+        if let Some(mut d) = scope_decision {
+            // A new loop list on an existing task keeps a whole-suite first
+            // pass the task asked for (#657).
+            if let Some(t) = existing.as_ref() {
+                crate::proof_scope::keep_full_request(&t.loop_flows_note, &mut d);
+            }
             if !d.flows.is_empty() || !d.note.is_empty() {
                 self.db.set_loop_flows(key, &d.flows, &d.note)?;
             }
