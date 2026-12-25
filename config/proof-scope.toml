@@ -3,9 +3,18 @@
 # touches. Suite length is this list, not a hardcoded count.
 # A repo checkout may override this file with `.atr/proof-scope.toml` or
 # `qa/e2e/proof-scope.toml` (used only when it parses and `suite` is non-empty).
-# `repos` is the basename allow-list. Empty means the caller already decided
-# the lane. A basename outside a non-empty list is the unknown-repo fallback.
+# `repos` is the repo allow-list. Empty means the caller already decided
+# the lane. A repo outside a non-empty list is the unknown-repo fallback.
+# Entries match like `[proof] app_repos`: the checkout folder name, or the
+# GitHub slug or name of the `[[repo]]` at that path.
 # The built-in map leaves it empty: `[proof] app_repos` makes that decision.
+#
+# Optional (#657), both unset here:
+# first_pass = ["customer.smoke", "provider.smoke"]  # first pass of a standard
+#   proof instead of the whole suite; a `proof-scope: full` brief line or a
+#   `proof-scope:full` label still runs the whole suite.
+# fallback_loop_flows = ["customer.smoke", "provider.smoke"]  # loops of a diff
+#   that maps to no flow, instead of the whole suite.
 
 loop_count = 5
 repos = []

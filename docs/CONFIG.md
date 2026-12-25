@@ -2219,6 +2219,24 @@ See [Proof scope](HOW-IT-WORKS.md#proof-scope). The touched-flow list is
 `.atr/proof-scope.toml` or `qa/e2e/proof-scope.toml`, else `[proof]
 scope_file`, else the built-in example `config/proof-scope.toml`.
 
+The scope map (not `config.toml`) has two optional keys for a cheaper
+standard proof (#657). Both are unset in the built-in example, which keeps
+the whole suite for both:
+
+```toml
+# proof-scope.toml
+first_pass = ["customer.smoke", "provider.smoke"]           # first pass of a standard proof; empty = the whole suite
+fallback_loop_flows = ["customer.smoke", "provider.smoke"]  # loops of a diff that maps to no flow; empty = the whole suite
+```
+
+With `first_pass` set, the `## Proof scope` block lists those flows as the
+first pass and the verdict needs only them and the looped flows. A
+`proof-scope: full` brief line or a `proof-scope:full` label still asks for
+the whole suite. `fallback_loop_flows` replaces only the `(no mapping hit)`
+fallback; its note keeps the old text and adds the list. Ids outside `suite`
+are logged and dropped. The map's `repos` list is matched like `app_repos`
+below; an `owner/name` entry there matches only that GitHub slug. See [Proof scope](HOW-IT-WORKS.md#proof-scope).
+
 ```toml
 [proof]
 app_repos = []          # repo names, any case: the checkout folder name, or the GitHub slug or name of the [[repo]] at that path; empty = none (doctor warns when proof lanes are set up)
