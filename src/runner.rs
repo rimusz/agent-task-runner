@@ -2922,18 +2922,37 @@ while not os.path.exists(sys.argv[1]):
         std::fs::read_to_string(file).ok()?.trim().parse().ok()
     }
 
-    /// Wait until `pid` is gone; a pid that is still there after a long
-    /// wait is killed so the test leaves nothing, and the answer is false.
+    /// True when the process `pid` had under `token` runs no more: the pid
+    /// is free, holds another process, or holds what is left of one that
+    /// exited and was not waited for yet.
+    fn has_stopped(pid: u32, token: &str) -> bool {
+        !crate::owner::owner_alive(i64::from(pid), token)
+            || crate::owner::process_exited(i64::from(pid)) == Some(true)
+    }
+
+    /// Wait until `pid` has stopped ([`has_stopped`]). A signal is not
+    /// instant, so this waits on the condition; the server sleeps for ten
+    /// minutes and nothing but the code under test stops it. A pid that is
+    /// still running after a long wait is killed so the test leaves
+    /// nothing, and the answer is false.
     fn gone_soon(pid: u32, token: &str) -> bool {
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(20) {
-            if !crate::owner::owner_alive(i64::from(pid), token) {
+            if has_stopped(pid, token) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
         reap_leftovers_now(&[(pid, token.to_string())], Duration::from_millis(200));
         false
+    }
+
+    /// [`gone_soon`] from an async test.
+    async fn gone_soon_async(pid: u32, token: &str) -> bool {
+        let token = token.to_string();
+        tokio::task::spawn_blocking(move || gone_soon(pid, &token))
+            .await
+            .unwrap()
     }
 
     /// A CLI stand-in in its own session, as the runner starts one: it
@@ -2989,8 +3008,27 @@ while not os.path.exists(sys.argv[1]):
             "a left server's activity is not the CLI's heartbeat"
         );
 
-        // The CLI ends; the server stays, as it did before #659.
+        // The CLI ends; the server stays, as it did before #659. First the
+        // moment the runner takes its last look in: the CLI has exited and
+        // is not waited for yet. Its pid is still its own, by its token.
         let _ = root.kill();
+        let start = std::time::Instant::now();
+        while crate::owner::process_exited(i64::from(root.id())) != Some(true) {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "the CLI never exited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(crate::db::pid_alive(i64::from(root.id())), "not waited yet");
+        assert!(
+            cli_tree_pids(root.id()).contains(&server),
+            "found while the exited CLI is not waited for yet"
+        );
+        let mut unwaited = HashMap::new();
+        note_descendants(root.id(), &mut unwaited);
+        assert_eq!(unwaited.get(&server), Some(&token));
+        // Then with the CLI waited for: the pid is free.
         let _ = root.wait();
         assert!(crate::owner::owner_alive(i64::from(server), &token));
         let mut seen = HashMap::new();
@@ -3027,7 +3065,7 @@ while not os.path.exists(sys.argv[1]):
         *shared.lock().unwrap() = None;
         watch.finish(Duration::from_millis(200)).await;
         assert!(
-            !crate::owner::owner_alive(i64::from(server), &token),
+            gone_soon_async(server, &token).await,
             "server {server} must be stopped when the watch finishes"
         );
     }
@@ -3056,7 +3094,7 @@ while not os.path.exists(sys.argv[1]):
         *shared.lock().unwrap() = Some(root.id());
         watch.finish(Duration::from_millis(200)).await;
         assert!(
-            !crate::owner::owner_alive(i64::from(server), &token),
+            gone_soon_async(server, &token).await,
             "server {server} must be stopped when the watch finishes"
         );
         assert_eq!(cli_root_token(root.id()), None, "the watch forgets the pid");
@@ -3089,8 +3127,11 @@ while not os.path.exists(sys.argv[1]):
         assert!(!seen.contains_key(&member), "not a leftover of that CLI");
         let watch = TreeWatch::start(Arc::new(Mutex::new(Some(other.id()))));
         watch.finish(Duration::from_millis(200)).await;
+        // Long enough for a signal to have shown: the watch waits out its
+        // grace before it returns.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
-            crate::owner::owner_alive(i64::from(member), &token),
+            !has_stopped(member, &token),
             "a process of another session leader must not be signalled"
         );
         // With no record at all the session is not followed either.
@@ -3123,11 +3164,10 @@ while not os.path.exists(sys.argv[1]):
         let _ = root.kill();
         let _ = root.wait();
         drop(watch);
-        let (s, t) = (server, token.clone());
-        let gone = tokio::task::spawn_blocking(move || gone_soon(s, &t))
-            .await
-            .unwrap();
-        assert!(gone, "server {server} must be stopped by the dropped watch");
+        assert!(
+            gone_soon_async(server, &token).await,
+            "server {server} must be stopped by the dropped watch"
+        );
     }
 
     /// One run of a fake CLI that leaves a server behind and then does
@@ -3193,12 +3233,10 @@ while not os.path.exists(sys.argv[1]):
         let (server, token) = tokio::task::spawn_blocking(move || watcher.join().unwrap())
             .await
             .unwrap()?;
-        // The run has returned: the server is stopped already, not later.
-        let alive = crate::owner::owner_alive(i64::from(server), &token);
-        if alive {
-            reap_leftovers_now(&[(server, token)], Duration::from_millis(200));
-        }
-        Some((res, !alive))
+        // The run signalled the server before it returned; the wait is for
+        // the signal to show (and cleans up a server that was left alone).
+        let stopped = gone_soon_async(server, &token).await;
+        Some((res, stopped))
     }
 
     #[tokio::test]

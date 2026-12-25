@@ -1554,11 +1554,26 @@ pub fn slot_taken_by_other(
 /// reset saves uncommitted files itself; a clean HEAD with commits that no
 /// remote-tracking ref and no other local branch has would only be in the
 /// reflog. Returns the `refs/atr/leftover/...` ref, if one was needed.
+///
+/// With an empty `other` (a reset that did not finish: whose commits they
+/// are is not known) no local branch counts as having them, because the
+/// reset may be about to move the very branch that does: every commit on
+/// HEAD that no remote-tracking ref has gets the ref.
 pub fn save_slot_head(dest: &Path, other: &str) -> Result<Option<String>> {
     if !dest_is_git(dest) || resolve_commit(dest, "HEAD").is_none() {
         return Ok(None);
     }
-    if unpushed_commits(dest, other, noted_task_branch(dest, other).as_deref())? == 0 {
+    let unpushed = if other.is_empty() {
+        unpushed_count(
+            capture_git()
+                .args(["rev-list", "--count", "HEAD", "--not", "--remotes"])
+                .current_dir(dest)
+                .git_output(),
+        )?
+    } else {
+        unpushed_commits(dest, other, noted_task_branch(dest, other).as_deref())?
+    };
+    if unpushed == 0 {
         return Ok(None);
     }
     create_unique_ref(dest, &format!("{}-head", leftover_ref_name(dest)), "HEAD").map(Some)
@@ -1855,6 +1870,10 @@ fn reset_pool_slot_with(
     // From here until the reset is done the tree is nobody's: a reset that
     // stops half way must not leave a tree the next task takes for a kept
     // one (#659). A slot that cannot be marked is not touched.
+    // `.atr/` must be git-excluded before the mark is written: the reset
+    // cleans untracked files, and on a tree that was just added the exclude
+    // is not there yet.
+    let _ = ensure_atr_exclude(dest);
     mark_slot_reset(dest, key).with_context(|| {
         format!(
             "could not mark the reset of {}; not resetting the slot",
@@ -1900,14 +1919,23 @@ fn reset_pool_slot_with(
     let _ = std::fs::remove_file(dest.join(".atr").join(crate::proof_credit::FILE_NAME));
     // From here on the tree is this task's: a task that ran in the same
     // directory before reads the note and does not take the tree for its
-    // own (#659). The reset mark goes only once the note is written, so a
-    // slot whose note could not be written is reset again next time.
-    match record_slot_task(dest, key) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(dest.join(SLOT_RESET_REL_PATH));
-        }
+    // own (#659). The reset mark goes only once the note is written. Either
+    // failing means the reset is not complete: the caller does not start a
+    // run in the slot, and the mark makes the next acquire reset it again.
+    record_slot_task(dest, key).with_context(|| {
+        format!(
+            "the reset of {} is not complete: its task could not be noted",
+            dest.display()
+        )
+    })?;
+    match std::fs::remove_file(dest.join(SLOT_RESET_REL_PATH)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            tracing::warn!(task = %key, worktree = %dest.display(), "could not note the slot's task: {e:#}");
+            return Err(anyhow::Error::new(e).context(format!(
+                "the reset of {} is not complete: its mark could not be removed",
+                dest.display()
+            )));
         }
     }
     Ok(())
@@ -4003,6 +4031,17 @@ mod tests {
         let commit = head_sha(&wt);
         let saved = save_slot_head(&wt, "task-b").unwrap().expect("a ref");
         assert!(saved.starts_with("refs/atr/leftover/"), "{saved}");
+        assert_eq!(resolve_commit(&repo, &saved), Some(commit.clone()));
+        // After a reset that did not finish nobody knows whose commits are
+        // on HEAD, and a local branch that has them may be moved next: they
+        // get a ref even with a branch on them.
+        git_in(&wt, &["branch", "-f", "atr/task-b", &commit]);
+        assert_eq!(
+            save_slot_head(&wt, "task-c").unwrap(),
+            None,
+            "for a known other task a local branch has them"
+        );
+        let saved = save_slot_head(&wt, "").unwrap().expect("a ref");
         assert_eq!(resolve_commit(&repo, &saved), Some(commit));
         assert_eq!(save_slot_head(dir.path(), "task-b").unwrap(), None);
     }
