@@ -90,33 +90,33 @@ pub fn record_proof_start(repo: &Path, key: &str, sha: &str) -> Result<()> {
 /// The start note of a proof lane that got its kept tree back (#404).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeptStart {
-    /// An earlier start wrote the note; it stays.
+    /// The tree holds the pull request head and the note names it; it stays.
     Noted(String),
-    /// There was no note; it is written now. `at_head` is false when the
-    /// pull request moved on since the tree was made: the note is then the
-    /// older head the tree holds.
-    Recorded { sha: String, at_head: bool },
-    /// The tree holds none of the pull request (no HEAD, no shared history,
-    /// or it started at the base branch): the caller resets it to the head
-    /// (#480). The text says why.
+    /// The tree holds the pull request head and the note did not name it (no
+    /// note, or one an earlier head left): it is written now.
+    Recorded(String),
+    /// The tree does not hold the pull request head: it has no HEAD, shares
+    /// no history with it, started at the base branch (#480), or stands at
+    /// an older head the pull request has moved on from (#659). The caller
+    /// resets it to the head. The text says why.
     OffPr(String),
-    /// The tree holds the pull request but the note could not be written:
-    /// the tree is left as it is and `protect_tests` compares with the base
-    /// branch. The text says why.
+    /// The tree holds the pull request head but the note could not be
+    /// written: the tree is left as it is and `protect_tests` compares with
+    /// the base branch. The text says why.
     Base(String),
 }
 
-/// Make sure a proof lane on a kept tree (a pool slot it held before, its own
-/// tree from an earlier turn) has `refs/atr/proof-start/<key>`, as a fresh
-/// tree at the pull request head gets one. Without it `protect_tests` diffs
-/// against the base branch and blames every test file the pull request
-/// itself changes (#404).
+/// Check a proof lane's kept tree (a pool slot it held before, its own tree
+/// from an earlier turn) against the pull request head before it runs, and
+/// make sure it has `refs/atr/proof-start/<key>`, as a fresh tree at the
+/// head gets one. Without the note `protect_tests` diffs against the base
+/// branch and blames every test file the pull request itself changes (#404).
 ///
-/// The note is the commit the tree started at: the newest commit the tree
-/// shares with `pr_head`. That is `pr_head` itself while the pull request has
-/// not moved, else the older head the tree was made at. A tree that holds
-/// none of the pull request (it started at the base branch) gets no note:
-/// [`KeptStart::OffPr`].
+/// The tree itself is read every time: a note an earlier start wrote says
+/// where the tree was then, not where it is now (#659). A tree whose HEAD
+/// holds `pr_head` (at it, or with commits of its own on top) is kept, and
+/// the note is `pr_head`. Any other tree is [`KeptStart::OffPr`]: it would
+/// test something else than the pull request as it is now.
 pub fn proof_start_on_kept_tree(
     repo: &Path,
     wt: &Path,
@@ -124,21 +124,18 @@ pub fn proof_start_on_kept_tree(
     pr_head: &str,
     base: &str,
 ) -> KeptStart {
-    if let Some(sha) = proof_start(repo, key) {
-        return KeptStart::Noted(sha);
-    }
     let Some(head) = resolve_commit(wt, "HEAD") else {
         return KeptStart::OffPr("the kept tree has no HEAD commit".into());
     };
     let short = |s: &str| s.chars().take(12).collect::<String>();
-    let Some(shared) = merge_base(wt, &head, pr_head) else {
-        return KeptStart::OffPr(format!(
-            "the kept tree at {} shares no history with the pull request head {}",
-            short(&head),
-            short(pr_head)
-        ));
-    };
-    if shared != pr_head {
+    if head != pr_head && !is_merged_into(wt, pr_head, &head) {
+        let Some(shared) = merge_base(wt, &head, pr_head) else {
+            return KeptStart::OffPr(format!(
+                "the kept tree at {} shares no history with the pull request head {}",
+                short(&head),
+                short(pr_head)
+            ));
+        };
         let mut bases = vec![base.to_string()];
         if !base.starts_with("origin/") {
             bases.push(format!("origin/{base}"));
@@ -146,21 +143,34 @@ pub fn proof_start_on_kept_tree(
         let on_base = bases
             .iter()
             .any(|b| resolve_commit(repo, b).is_some() && is_merged_into(repo, &shared, b));
-        if on_base {
-            return KeptStart::OffPr(format!(
+        return KeptStart::OffPr(if on_base {
+            format!(
                 "the kept tree at {} holds none of the pull request (head {}): it started at the base branch",
                 short(&head),
                 short(pr_head)
-            ));
-        }
+            )
+        } else {
+            format!(
+                "the kept tree at {} is behind the pull request, whose head is now {}",
+                short(&head),
+                short(pr_head)
+            )
+        });
     }
-    match record_proof_start(repo, key, &shared) {
-        Ok(()) => KeptStart::Recorded {
-            at_head: shared == pr_head,
-            sha: shared,
-        },
+    if proof_start(repo, key).as_deref() == Some(pr_head) {
+        return KeptStart::Noted(pr_head.to_string());
+    }
+    match record_proof_start(repo, key, pr_head) {
+        Ok(()) => KeptStart::Recorded(pr_head.to_string()),
         Err(e) => KeptStart::Base(format!("could not record the start commit: {e:#}")),
     }
+}
+
+/// True when the kept tree `wt` holds the commit `sha`: its HEAD is that
+/// commit or has it in its history. A proof lane whose key names the commit
+/// under test is checked with it before a run (#659).
+pub fn kept_tree_holds(wt: &Path, sha: &str) -> bool {
+    resolve_commit(wt, "HEAD").is_some_and(|head| head == sha || is_merged_into(wt, sha, &head))
 }
 
 fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
@@ -184,7 +194,7 @@ pub fn reset_read_only_tree(wt: &Path, head: &str) -> Result<()> {
     git_ok(wt, &["clean", "-fdq"])
 }
 
-/// Put a kept proof lane tree that holds none of the pull request
+/// Put a kept proof lane tree that does not hold the pull request head
 /// ([`KeptStart::OffPr`]) back at `head` on `branch`, exactly as a pool slot
 /// is reset for a new task (#480). Uncommitted leftovers are saved under
 /// `refs/atr/leftover/...` first, and so is a HEAD with commits that are on
@@ -1399,6 +1409,58 @@ pub fn align_named_branch(wt: &Path, branch: &str, tip: &str) -> Result<bool> {
     )
 }
 
+/// The task a pool slot was last reset for (#659), inside the git-excluded
+/// `.atr/` like the other per-tree notes.
+const SLOT_TASK_REL_PATH: &str = ".atr/slot-task";
+
+/// Note that the slot at `dest` holds the tree of task `key`.
+fn record_slot_task(dest: &Path, key: &str) -> Result<()> {
+    let path = dest.join(SLOT_TASK_REL_PATH);
+    if std::fs::read_to_string(&path).is_ok_and(|t| t.trim() == key) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    std::fs::write(&path, format!("{key}\n")).with_context(|| format!("write {}", path.display()))
+}
+
+/// The task [`record_slot_task`] named for the slot at `dest`, if any.
+pub fn slot_task(dest: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dest.join(SLOT_TASK_REL_PATH)).ok()?;
+    let key = text.trim();
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+/// Who took the pool slot at `dest` since task `key` last ran in it (#659).
+///
+/// A task's stored worktree path only says which directory it ran in. Once
+/// the task rests and its work is delivered the slot is free, and another
+/// task may be given the same directory and reset it; the path of the first
+/// task still names it. `None` means the tree is still this task's own.
+///
+/// The slot's own note decides. A slot without one (reset by an older atr)
+/// is judged by its branch: the task branch of another task (`<prefix>/...`
+/// that is not `branch`) means it was reset for that task. A detached HEAD
+/// or any other branch is the task's own doing and stays.
+pub fn slot_taken_by_other(
+    dest: &Path,
+    key: &str,
+    branch: &str,
+    branch_prefix: &str,
+) -> Option<String> {
+    if let Some(owner) = slot_task(dest) {
+        return (owner != key).then(|| format!("task {owner}"));
+    }
+    let on = current_branch(dest)?;
+    let other_task = on != branch
+        && !branch_prefix.is_empty()
+        && on
+            .strip_prefix(branch_prefix)
+            .is_some_and(|rest| rest.starts_with('/'));
+    other_task.then(|| format!("branch {on}"))
+}
+
 /// [`keep_pool_worktree`] for a task on the local branch `branch`.
 pub fn keep_pool_worktree_on(
     dest: &Path,
@@ -1511,6 +1573,9 @@ pub fn acquire_pool_worktree_on(
     if dest_is_valid_git(&dest) {
         if !reset {
             let _ = ensure_atr_exclude(&dest);
+            // A slot an older atr reset has no note yet: the task that
+            // keeps it is the one it holds.
+            let _ = record_slot_task(&dest, key);
             return Ok(dest);
         }
         warn_if_worktree_busy(&dest, key);
@@ -1715,6 +1780,13 @@ fn reset_pool_slot_with(
     let _ = std::fs::remove_file(dest.join(crate::scratch::REL_PATH));
     let _ = std::fs::remove_file(dest.join(crate::scratch::REVERTED_REL_PATH));
     let _ = std::fs::remove_file(dest.join(TASK_BRANCH_REL_PATH));
+    // From here on the tree is this task's: a task that ran in the same
+    // directory before reads the note and does not take the tree for its
+    // own (#659). A note that cannot be written must not stay the old one.
+    if let Err(e) = record_slot_task(dest, key) {
+        let _ = std::fs::remove_file(dest.join(SLOT_TASK_REL_PATH));
+        tracing::warn!(task = %key, worktree = %dest.display(), "could not note the slot's task: {e:#}");
+    }
     Ok(())
 }
 
@@ -3613,6 +3685,83 @@ mod tests {
             !keep_pool_worktree(&dest, "task-a", "atr", None),
             "no existing path and no branch → prepare"
         );
+    }
+
+    #[test]
+    fn a_slot_reset_for_another_task_is_not_the_first_tasks_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let root = dir.path().join("work");
+        let acquire = |key: &str, reset: bool| {
+            acquire_pool_worktree(&repo, &root, "claude", 0, key, "atr", "main", reset, false)
+                .unwrap()
+        };
+        let taken =
+            |wt: &Path, key: &str| slot_taken_by_other(wt, key, &branch_name("atr", key), "atr");
+        let wt = acquire("task-a", true);
+        assert_eq!(slot_task(&wt).as_deref(), Some("task-a"));
+        assert_eq!(taken(&wt, "task-a"), None);
+        // What the task's own agent does with HEAD does not change whose
+        // tree it is.
+        git_in(&wt, &["checkout", "-q", "--detach"]);
+        assert_eq!(taken(&wt, "task-a"), None, "detached by its agent");
+        git_in(&wt, &["checkout", "-q", "-b", "spike"]);
+        assert_eq!(taken(&wt, "task-a"), None, "a branch its agent made");
+        let dirty = capture_git()
+            .args(["status", "--porcelain"])
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&dirty.stdout).trim(),
+            "",
+            "the note is not a change in the tree"
+        );
+
+        // The slot goes to another task: same directory.
+        assert_eq!(acquire("task-b", true), wt);
+        assert_eq!(slot_task(&wt).as_deref(), Some("task-b"));
+        assert_eq!(taken(&wt, "task-a").as_deref(), Some("task task-b"));
+        assert_eq!(taken(&wt, "task-b"), None);
+        // Its path alone still says "keep" for the first task (#659).
+        assert!(keep_pool_worktree(
+            &wt,
+            "task-a",
+            "atr",
+            Some(wt.to_str().unwrap())
+        ));
+
+        // A slot an older atr reset has no note: the branch decides.
+        std::fs::remove_file(wt.join(SLOT_TASK_REL_PATH)).unwrap();
+        assert_eq!(taken(&wt, "task-a").as_deref(), Some("branch atr/task-b"));
+        assert_eq!(taken(&wt, "task-b"), None);
+        git_in(&wt, &["checkout", "-q", "--detach"]);
+        assert_eq!(
+            taken(&wt, "task-a"),
+            None,
+            "detached: nothing says otherwise"
+        );
+        git_in(&wt, &["checkout", "-q", "atr/task-b"]);
+        // The task that keeps such a slot is noted as the one it holds.
+        assert_eq!(acquire("task-b", false), wt);
+        assert_eq!(slot_task(&wt).as_deref(), Some("task-b"));
+    }
+
+    #[test]
+    fn kept_tree_holds_a_commit_at_or_below_its_head_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_sample_repo(&repo).unwrap();
+        let first = head_sha(&repo);
+        std::fs::write(repo.join("README.md"), "second\n").unwrap();
+        git_in(&repo, &["commit", "-qam", "second"]);
+        let second = head_sha(&repo);
+        assert!(kept_tree_holds(&repo, &second));
+        assert!(kept_tree_holds(&repo, &first), "own commits on top");
+        git_in(&repo, &["checkout", "-q", "--detach", &first]);
+        assert!(!kept_tree_holds(&repo, &second), "behind the commit");
+        assert!(!kept_tree_holds(dir.path(), &first), "no tree to read");
     }
 
     #[test]

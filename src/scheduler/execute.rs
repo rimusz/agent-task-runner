@@ -797,11 +797,26 @@ fn acquire_task_worktree(
                 // Same task/session (stall retry, resume, fork, follow-up):
                 // reuse the tree as-is, including detached HEAD. Reset only
                 // when this slot is going to a different task.
-                let keep = worktree::keep_pool_worktree_on(&dest, &branch, existing_wt);
+                let mut keep = worktree::keep_pool_worktree_on(&dest, &branch, existing_wt);
+                // The stored path only names the directory. Another task may
+                // have been given the slot while this one rested, and reset
+                // it for itself: the tree in it is then not this task's, and
+                // it is reset like any slot that goes to a new task (#659).
+                let taken = keep
+                    .then(|| worktree::slot_taken_by_other(&dest, &key, &branch, branch_prefix))
+                    .flatten();
+                if let Some(who) = &taken {
+                    tracing::warn!(
+                        worktree = %dest.display(),
+                        "worktree slot was reused since this task's last turn ({who}); resetting it for this task"
+                    );
+                    keep = false;
+                }
                 // The task comes back to its own slot and gc removed the
-                // idle tree meanwhile: continue on the task's branch.
+                // idle tree meanwhile, or another task took the slot:
+                // continue on the task's branch.
                 let own_slot_gone = !keep
-                    && !dest.exists()
+                    && (!dest.exists() || taken.is_some())
                     && existing_wt
                         .is_some_and(|w| crate::config::paths_eq(std::path::Path::new(w), &dest));
                 let resume = own_slot_gone
@@ -883,7 +898,7 @@ fn acquire_task_worktree(
     if let (Some(head), None, false) = (pr_head.as_deref(), branch_tip.as_deref(), fresh_tree) {
         match worktree::proof_start_on_kept_tree(repo, &wt, &key, head, base_branch) {
             worktree::KeptStart::OffPr(why) => {
-                tracing::warn!(head = %head, "proof lane: kept tree is not on the pull request, resetting it to the head: {why}");
+                tracing::warn!(head = %head, "proof lane: kept tree is not at the pull request head, resetting it to the head: {why}");
                 let saved = worktree::reset_kept_tree(repo, &wt, &key, &branch, head, base_branch)
                     .map_err(|e| e.context("reset the kept tree to the pull request head"))?;
                 if let Some(r) = saved {
@@ -893,6 +908,25 @@ fn acquire_task_worktree(
             }
             other => kept_start = Some(other),
         }
+    }
+    // A proof lane whose key names the commit under test: a kept tree that
+    // no longer holds that commit is reset to it (#659).
+    if ws_kind == crate::task::WorkspaceKind::Git
+        && !fresh_tree
+        && pr_head.is_none()
+        && target.is_none()
+        && start_rev != base_branch
+        && crate::hub::proof_lane_sha_token(&key).is_some()
+        && worktree::is_git_repo(&wt)
+        && !worktree::kept_tree_holds(&wt, start_rev)
+    {
+        tracing::warn!(head = %start_rev, "proof lane: kept tree does not hold the commit in the task key, resetting it to that commit");
+        let saved = worktree::reset_kept_tree(repo, &wt, &key, &branch, start_rev, base_branch)
+            .map_err(|e| e.context("reset the kept tree to the commit in the task key"))?;
+        if let Some(r) = saved {
+            tracing::warn!(leftover_ref = %r, "saved the kept tree's commits before the reset (git log {r})");
+        }
+        fresh_tree = true;
     }
     drop(tree_gate);
 
@@ -958,14 +992,8 @@ fn finalize_workspace_setup(
             if let (Some(head), Some(start)) = (pr_head.as_deref(), kept_start) {
                 match start {
                     worktree::KeptStart::Noted(_) => {}
-                    worktree::KeptStart::Recorded { sha, at_head: true } => {
+                    worktree::KeptStart::Recorded(sha) => {
                         tracing::info!(head = %sha, "proof lane starts at the pull request head (kept tree)");
-                    }
-                    worktree::KeptStart::Recorded {
-                        sha,
-                        at_head: false,
-                    } => {
-                        tracing::info!(start = %sha, head = %head, "proof lane: kept tree is at an older pull request head; protect_tests compares with that commit");
                     }
                     // Reset to the head above.
                     worktree::KeptStart::OffPr(_) => {}

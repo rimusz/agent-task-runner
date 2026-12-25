@@ -382,7 +382,13 @@ A stall marks the provider degraded for a short configurable window; the flag
 clears when that window expires and on the next successful run.
 `atr cancel --force` does not cool the provider.
 
-Stall, cancel, **and a normal CLI exit** kill leftover descendants.
+Stall, cancel, the run cap, **and a normal CLI exit** kill leftover descendants.
+The CLI runs in its own session, and what is left of that session counts as a
+descendant: a dev server a tool shell started in the background and left
+(no parent link to the CLI, another process group) is stopped with the run,
+so it does not reach the next task in that worktree slot. The Grok stdio
+session gets the same cleanup. Only a process that called `setsid` itself
+and was never seen while its parent lived is out of reach.
 
 Wall-clock cap (`run_timeout` per provider, default `90m`); per-task and
 `[labels.<name>]` overrides (task > label > provider). Hitting the cap is
@@ -443,7 +449,7 @@ a blocking main-checkout guard (other providers: warning only) and a fresh
 session on `atr retry` (other providers resume). Every provider gets `PWD` =
 worktree, atr-owned commit/push/PR, honest no-ops, and sanitized
 `issue_comment` output capped at GitHub's 65,000-character limit.
-`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo, or the pull request head a proof lane was reset to (atr asks GitHub before every start of the lane and keeps the commit under `refs/atr/proof-start/<key>`; a kept tree without that note gets it at the newest commit it shares with the pull request head). Test files the base branch itself changed, brought in by a fast-forward or merge during the run, are not counted, and the restore uses its own index file so nothing is staged. A proof lane whose pull request or issue is already merged or closed is refused before it gets a worktree. Same-session retries after a wall-clock cap snapshot test files before the retry run so pre-existing branch divergence is not flagged as `tests_modified`.
+`[verify] protect_tests` restores baseline test files before checks. The baseline is the base branch, or the PR head named in a proof-lane key when that commit is in the repo, or the pull request head a proof lane was reset to (atr asks GitHub before every start of the lane and keeps the commit under `refs/atr/proof-start/<key>`; a kept tree is read before every run: one whose HEAD holds the pull request head keeps or gets the note at that head, any other is reset to the head first). Test files the base branch itself changed, brought in by a fast-forward or merge during the run, are not counted, and the restore uses its own index file so nothing is staged. A proof lane whose pull request or issue is already merged or closed is refused before it gets a worktree. Same-session retries after a wall-clock cap snapshot test files before the retry run so pre-existing branch divergence is not flagged as `tests_modified`.
 Opt-out: `atr:tests-ok` or `--tests-ok`. `[checklist]` keeps
 `.atr/checklist.md` in the variable prompt (prefix unchanged).
 
