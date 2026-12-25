@@ -865,9 +865,9 @@ async fn kept_tree_that_started_at_the_base_branch_is_reset_to_the_head() {
     }
 }
 
-/// A kept tree that holds the pull request, where only writing the note
-/// fails, is left as it is (#480 review): a reset would drop the older head
-/// the tree was made at.
+/// A kept tree at the pull request head, where only writing the note fails,
+/// is left as it is (#480 review): it is the tree under test, and the run
+/// goes on with `protect_tests` comparing with the base branch.
 #[tokio::test]
 async fn kept_tree_whose_note_cannot_be_written_is_not_moved() {
     for pool in [true, false] {

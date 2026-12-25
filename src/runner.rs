@@ -136,7 +136,10 @@ pub(crate) fn sample_tree_activity(root: u32) -> HashMap<u32, ProcActivity> {
     if let Some(s) = sample_pid_activity(root) {
         map.insert(root, s);
     }
-    for pid in cli_tree_pids(root) {
+    // Parent links and the CLI's group only, not the rest of its session
+    // ([`cli_tree_pids`]): a server the CLI left running is stopped with the
+    // run, but its CPU must not make a silent CLI look alive.
+    for pid in descendant_pids(root) {
         if let Some(s) = sample_pid_activity(pid) {
             map.insert(pid, s);
         }
@@ -2867,6 +2870,10 @@ while not os.path.exists(sys.argv[1]):
         assert!(
             cli_tree_pids(root.id()).contains(&server),
             "the CLI's session does"
+        );
+        assert!(
+            !sample_tree_activity(root.id()).contains_key(&server),
+            "a left server's activity is not the CLI's heartbeat"
         );
 
         // The CLI ends; the server stays, as it did before #659.
