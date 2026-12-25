@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v0.1.98 (2026-12-25)
+
+- Run tracing and run metrics (#647, #653, #655). Every task run now has a span that carries its task and provider, so the log lines of a run no longer repeat `task=` and `provider=` (the spans are ERROR level, so a filter such as `RUST_LOG=warn` still shows them, and they add no lines of their own). Work spawned during a run keeps the span. Counters per run (started, finished, failed, in progress, lanes, outcomes, and phase times as count, average, max, last and total) show in `/status` (as `run_metrics`), in `atr status` and on the dashboard. `atr status` now asks the running `atr serve` for them on every host, not only on a hub, and prints `runs: unknown (...)` when nothing answers. The dashboard has a "Runs since start" card, and each machine card on the hub dashboard has the worker's run counters in Details. A run does the same work as before. LOCKSTEP: none.
+- Config schema table (#649, #651, #652). One table in `src/config/schema.rs` now has a row for every config key (name, type, built-in default, doc text). The key index in `docs/CONFIG.md` and `config/example.toml` are generated from it (`ATR_UPDATE_SCHEMA_DOCS=1 cargo test --test config_schema` rewrites them), tests fail when a key and its row disagree, and the "did you mean" hints for unknown keys (`atr doctor`, `atr config set`) read their key names from the table. No key, default or file format changed. LOCKSTEP: none.
+- Property tests and fuzz targets for the parsers (#648). The tests run as part of `cargo test`; a separate `fuzz/` crate with four targets is not built by CI. They found two bugs, both fixed: a label such as `🐛` made the proof scope decision panic, and a driver review JSON inside a `result` string was read as request changes instead of the verdict it holds. LOCKSTEP: none.
+- Fixed a flaky chat test on macOS and the BSDs (#654): a connection the peer had reset can fail with EINVAL instead of a reset, and a forwarded chat request is now retried once for that as well. LOCKSTEP: none.
+- Internal: hub, Telegram, lane and test helper modules grouped into families, and more helpers take only the state groups they use (#641, #643, #644, #650, #652, part of #557). Two `bool::then` closures that newer clippy flags are now plain values (#645). No behaviour change. LOCKSTEP: none.
+
 ## v0.1.97 (2026-12-24)
 
 - Building from source now needs Rust 1.95 or newer (was 1.89): the sysinfo 0.40 update (#624) raised the minimum, and `rust-version` in Cargo.toml follows it. Prebuilt release binaries are unaffected. LOCKSTEP: none.
