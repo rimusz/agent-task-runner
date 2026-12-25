@@ -1451,8 +1451,7 @@ impl ProofRepo {
 impl ProofConfig {
     /// Whether `repo` (a path, a GitHub slug or a name) is one of `app_repos`.
     pub fn is_app_repo(&self, repo: &str) -> bool {
-        let name = crate::proof_scope::repo_basename(repo);
-        !name.is_empty() && self.app_repos.iter().any(|r| r.eq_ignore_ascii_case(&name))
+        crate::proof_scope::name_listed(&self.app_repos, repo)
     }
 
     /// The `[proof.repo.<name>]` table for `repo` (a path, a GitHub slug or

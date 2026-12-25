@@ -1,7 +1,8 @@
 //! The app team proof-lane scope.
 //!
-//! One full pass of the Dev Client suite, then [`DEFAULT_LOOP_COUNT`] loops of
-//! only the flows the pull request touches. The suite and path map live in
+//! One pass of the Dev Client suite (or of the scope file's `first_pass`
+//! subset, #657), then [`DEFAULT_LOOP_COUNT`] loops of only the flows the
+//! pull request touches. The suite and path map live in
 //! `config/proof-scope.toml` (or a repo-local override). Coding tasks are
 //! unchanged. A non-proof task that passes an explicit list stores it and
 //! records [`NOTE_IGNORED`].
@@ -29,6 +30,14 @@ pub const NOTE_FALLBACK_EMPTY_DIFF: &str =
 /// A diff of config or startup paths only (#504): the loops run the repo's
 /// `[proof.repo.<name>] config_only_loop_flows`.
 pub const NOTE_CONFIG_ONLY_PREFIX: &str = "loop-flows config-only diff: smoke subset ";
+/// Added after [`NOTE_FALLBACK_NO_HIT`] when the scope file's
+/// `fallback_loop_flows` replaces the whole suite (#657).
+pub const NOTE_FALLBACK_LIST_PREFIX: &str = "; fallback_loop_flows used instead: ";
+/// Added to the note when the task asks for a whole-suite first pass (#657):
+/// a `proof-scope: full` brief line or the [`LABEL_FULL`] label.
+pub const NOTE_FIRST_PASS_FULL: &str = "; first pass: whole suite (requested)";
+/// The task label that asks for a whole-suite first pass.
+pub const LABEL_FULL: &str = "proof-scope:full";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
@@ -36,6 +45,10 @@ pub struct Scope {
     pub suite: Vec<String>,
     pub repos: Vec<String>,
     pub rules: Vec<Rule>,
+    /// First pass of a standard proof (#657). Empty = the whole suite.
+    pub first_pass: Vec<String>,
+    /// Loops of a diff that maps to no flow (#657). Empty = the whole suite.
+    pub fallback_loop_flows: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +91,10 @@ struct RawScope {
     repos: Vec<String>,
     #[serde(default)]
     rule: Vec<RawRule>,
+    #[serde(default)]
+    first_pass: Vec<String>,
+    #[serde(default)]
+    fallback_loop_flows: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,12 +158,35 @@ pub fn parse_scope(text: &str) -> Result<Scope, String> {
     } else {
         raw.loop_count
     };
+    let first_pass = suite_subset("first_pass", &raw.first_pass, &suite);
+    let fallback_loop_flows = suite_subset("fallback_loop_flows", &raw.fallback_loop_flows, &suite);
     Ok(Scope {
         loop_count,
         suite,
         repos,
         rules,
+        first_pass,
+        fallback_loop_flows,
     })
+}
+
+/// The ids of `list` that are in `suite`, with the suite's spelling, in the
+/// list's order and without duplicates. Unknown ids are logged and dropped,
+/// so a list of only unknown ids is unset.
+fn suite_subset(key: &str, list: &[String], suite: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in list {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match suite.iter().find(|s| s.eq_ignore_ascii_case(token)) {
+            Some(id) if !out.contains(id) => out.push(id.clone()),
+            Some(_) => {}
+            None => tracing::info!("proof scope {key}: {token} is not in the suite; ignored"),
+        }
+    }
+    out
 }
 
 /// Repo-local override, else the built-in file. An unreadable or empty
@@ -291,19 +331,57 @@ impl LoopRule {
     }
 }
 
-pub fn prompt_block(scope: &Scope, loop_flows_csv: &str, rule: LoopRule) -> String {
+/// The flows of the first pass (#657): the scope's `first_pass`, or the
+/// whole suite when it is unset or the task asked for the whole suite.
+pub fn first_pass_flows(scope: &Scope, full_requested: bool) -> Vec<String> {
+    if full_requested || scope.first_pass.is_empty() {
+        scope.suite.clone()
+    } else {
+        scope.first_pass.clone()
+    }
+}
+
+/// `## Proof scope`: one pass of `first_pass` (phase `full`), then the loops
+/// of `loop_flows_csv`. A `first_pass` that is the whole suite (or empty) is
+/// the whole-suite wording; a subset says which flows the verdict needs.
+pub fn prompt_block(
+    scope: &Scope,
+    first_pass: &[String],
+    loop_flows_csv: &str,
+    rule: LoopRule,
+) -> String {
     let suite = scope.suite.join(", ");
+    let subset = !first_pass.is_empty() && first_pass != scope.suite.as_slice();
+    let (first, phase_full, untouched) = if subset {
+        let first = first_pass.join(", ");
+        let phase_full = format!(
+            "Phase full is one pass of the first-pass flows ({first}), not the whole suite ({suite}). \
+             Do not run the other suite flows in it.\n"
+        );
+        (
+            first,
+            phase_full,
+            "Untouched first-pass flows must pass the single first pass. \
+             Suite flows outside the first pass and the loops are not required.\n",
+        )
+    } else {
+        (
+            suite.clone(),
+            format!("Phase full is one pass of the whole suite ({suite}).\n"),
+            "Untouched flows must pass the single full-suite run.\n",
+        )
+    };
     if rule.is_fixed() {
         let n = rule.fast;
         let flaky_hi = n.saturating_sub(1);
         return format!(
             "## Proof scope\n\
              Run these phases on this platform, in order. Do not rewrite the brief above.\n\
-             - full: {suite}\n\
+             - full: {first}\n\
              - loop1..loop{n}: {loop_flows_csv} each\n\
-             Phase full is one pass of the whole suite ({suite}).\n\
+             {phase_full}\
              PASS only if loop1..loop{n} are {n}/{n} pass. 1–{flaky_hi}/{n} is FLAKY (not PASS). 0/{n} is FAIL.\n\
-             Untouched flows must pass the single full-suite run.\n\
+             {untouched}\
              Do not rerun the whole suite on each loop.\n\
              ATR_LOOP_FLOWS={loop_flows_csv}\n"
         );
@@ -316,14 +394,14 @@ pub fn prompt_block(scope: &Scope, loop_flows_csv: &str, rule: LoopRule) -> Stri
     format!(
         "## Proof scope\n\
          Run these phases on this platform, in order. Do not rewrite the brief above.\n\
-         - full: {suite}\n\
+         - full: {first}\n\
          - loop1..loopN: {loop_flows_csv} each, N = {fast} or {slow} (below)\n\
-         Phase full is one pass of the whole suite ({suite}).\n\
+         {phase_full}\
          Loop count: take how long one loop of {loop_flows_csv} takes, from the time those flows took in phase full or from loop1. \
          {minutes} minutes or less: N = {fast}. More: N = {slow}. Decide before loop2 and keep N. \
          Say it in your final message as `LOOPS: N (one loop M min)`.\n\
          PASS only if loop1..loopN are N/N pass. Fewer passes but not 0 is FLAKY (not PASS). 0/N is FAIL.\n\
-         Untouched flows must pass the single full-suite run.\n\
+         {untouched}\
          Do not rerun the whole suite on each loop.\n\
          ATR_LOOP_FLOWS={loop_flows_csv}\n\
          ATR_LOOP_COUNT_FAST={fast} ATR_LOOP_COUNT_SLOW={slow} ATR_LOOP_MINUTES={minutes}\n"
@@ -579,6 +657,10 @@ fn config_only_flows(
 
 pub struct ResolveIn<'a> {
     pub repo: &'a str,
+    /// Other names of the checkout at `repo` (the GitHub slug and name of
+    /// its `[[repo]]` entry), matched against the scope's `repos` like
+    /// `[proof] app_repos` (#657).
+    pub repo_names: &'a [String],
     /// Whether `repo` is in `[proof] app_repos`.
     pub app_repo: bool,
     pub labels: &'a str,
@@ -624,28 +706,52 @@ pub fn resolve(input: ResolveIn<'_>) -> Result<Decision, String> {
             },
         });
     }
+    let mut decision = lane_decision(&input, provided);
+    if full_requested(input.labels, input.body) {
+        decision.note.push_str(NOTE_FIRST_PASS_FULL);
+    }
+    Ok(decision)
+}
+
+/// Whether a task asks for a whole-suite first pass: the [`LABEL_FULL`]
+/// label or a `proof-scope: full` line in its brief. The brief is the
+/// trusted task text; pull request comments never reach it.
+pub fn full_requested(labels: &str, body: &str) -> bool {
+    has_label(labels, LABEL_FULL)
+        || body_field(body, "proof-scope").is_some_and(|v| v.eq_ignore_ascii_case("full"))
+}
+
+/// Whether `repo` (a path, a GitHub slug or a name) is in `list`, by its
+/// last part and ignoring case: the match `[proof] app_repos` uses.
+pub fn name_listed(list: &[String], repo: &str) -> bool {
+    let name = repo_basename(repo);
+    !name.is_empty()
+        && list
+            .iter()
+            .any(|r| repo_basename(r).eq_ignore_ascii_case(&name))
+}
+
+fn lane_decision(input: &ResolveIn<'_>, provided: Option<Vec<String>>) -> Decision {
     if let Some(flows) = provided {
         let note = if input.explicit.is_some() {
             NOTE_EXPLICIT
         } else {
             NOTE_BODY
         };
-        return Ok(Decision {
+        return Decision {
             flows: flows.join(","),
             note: note.into(),
-        });
+        };
     }
-    let base = repo_basename(input.repo);
-    let unknown = !input.scope.repos.is_empty()
-        && !input
-            .scope
-            .repos
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(&base));
+    let repos = &input.scope.repos;
+    let unknown = !repos.is_empty()
+        && !std::iter::once(input.repo)
+            .chain(input.repo_names.iter().map(String::as_str))
+            .any(|r| name_listed(repos, r));
     if unknown {
-        return Ok(fallback_all(input.scope, NOTE_FALLBACK_UNKNOWN));
+        return fallback_all(input.scope, NOTE_FALLBACK_UNKNOWN);
     }
-    Ok(match &input.files {
+    match &input.files {
         FileList::Unreadable => fallback_all(input.scope, NOTE_FALLBACK_GH),
         FileList::Missing => fallback_all(input.scope, NOTE_FALLBACK_NO_PR),
         FileList::Known(files) if files.iter().all(|f| f.trim().is_empty()) => {
@@ -653,22 +759,28 @@ pub fn resolve(input: ResolveIn<'_>) -> Result<Decision, String> {
         }
         FileList::Known(files) => {
             if let Some(flows) = config_only_flows(input.scope, input.config_only, files) {
-                return Ok(Decision {
+                return Decision {
                     flows: flows.join(","),
                     note: format!("{NOTE_CONFIG_ONLY_PREFIX}{}", flows.join(",")),
-                });
+                };
             }
             let derived = derive(input.scope, files);
-            if derived.is_empty() {
-                fallback_all(input.scope, NOTE_FALLBACK_NO_HIT)
-            } else {
+            if !derived.is_empty() {
                 Decision {
                     flows: derived.join(","),
                     note: format!("{NOTE_DERIVED_PREFIX}{}", derived.join(",")),
                 }
+            } else if input.scope.fallback_loop_flows.is_empty() {
+                fallback_all(input.scope, NOTE_FALLBACK_NO_HIT)
+            } else {
+                let flows = input.scope.fallback_loop_flows.join(",");
+                Decision {
+                    note: format!("{NOTE_FALLBACK_NO_HIT}{NOTE_FALLBACK_LIST_PREFIX}{flows}"),
+                    flows,
+                }
             }
         }
-    })
+    }
 }
 
 fn fallback_all(scope: &Scope, note: &str) -> Decision {
@@ -725,8 +837,10 @@ pub fn prepare(opts: PrepareOpts<'_>) -> Result<Decision, String> {
         }
     };
     let settings = opts.cfg.proof_repo_for(opts.repo);
+    let names = opts.cfg.checkout_names(opts.repo);
     let decision = resolve(ResolveIn {
         repo: opts.repo,
+        repo_names: &names,
         app_repo,
         labels: opts.labels,
         body: opts.body,
@@ -865,7 +979,14 @@ pub fn injection_for_task(cfg: &Config, task: &Task, fixed_loops: Option<u32>) -
     let rule = fixed_loops
         .map(LoopRule::fixed)
         .unwrap_or_else(|| LoopRule::new(&cfg.proof, &scope));
-    Some(prompt_block(&scope, task.loop_flows.trim(), rule))
+    let first = first_pass_flows(&scope, task_wants_full(task));
+    Some(prompt_block(&scope, &first, task.loop_flows.trim(), rule))
+}
+
+/// A whole-suite first pass was asked for when the task was created (the
+/// note records it) or the task carries the [`LABEL_FULL`] label.
+fn task_wants_full(task: &Task) -> bool {
+    task.loop_flows_note.ends_with(NOTE_FIRST_PASS_FULL) || has_label(&task.labels, LABEL_FULL)
 }
 
 /// Whether `task` is an app proof lane with a stored loop-flows list.
@@ -1003,6 +1124,7 @@ mod tests {
         };
         resolve(ResolveIn {
             repo,
+            repo_names: &[],
             app_repo: repo_basename(repo).eq_ignore_ascii_case("app-repo"),
             labels,
             body,
@@ -1299,6 +1421,7 @@ mod tests {
         assert_eq!(custom.len(), 1 + DEFAULT_LOOP_COUNT as usize);
         let block = prompt_block(
             &embedded(),
+            &embedded().suite,
             "customer.smoke,provider.smoke",
             LoopRule::fixed(5),
         );
@@ -1456,6 +1579,7 @@ mod tests {
         let run = |files: &[&str], flows: &[String], globs: &[String]| {
             resolve(ResolveIn {
                 repo: "/src/app-repo",
+                repo_names: &[],
                 app_repo: true,
                 labels: "proof",
                 body: "",
@@ -1499,6 +1623,7 @@ mod tests {
         // An explicit list still wins over a config-only diff.
         let d = resolve(ResolveIn {
             repo: "/src/app-repo",
+            repo_names: &[],
             app_repo: true,
             labels: "proof",
             body: "",
@@ -1837,5 +1962,301 @@ cli = "/bin/true"
         let view = crate::output::with_task_model(serde_json::json!({"key": "k"}), &t);
         assert_eq!(view["loop_flows"], "customer.smoke,provider.smoke");
         assert_eq!(view["loop_flows_note"], NOTE_EXPLICIT);
+    }
+
+    fn scope_with(extra: &str) -> Scope {
+        parse_scope(&format!(
+            "suite = [\"customer.smoke\", \"customer.browse-list\", \"provider.smoke\", \"negative.mobile\"]\n{extra}\n\
+             [[rule]]\nflow = \"customer.browse-list\"\nglobs = [\"**/*browse-list*\"]\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn unset_first_pass_and_fallback_keep_todays_block_and_loops() {
+        let scope = scope_with("");
+        assert!(scope.first_pass.is_empty() && scope.fallback_loop_flows.is_empty());
+        assert!(embedded().first_pass.is_empty() && embedded().fallback_loop_flows.is_empty());
+        let first = first_pass_flows(&scope, false);
+        assert_eq!(first, scope.suite);
+        let block = prompt_block(&scope, &first, "provider.smoke", LoopRule::fixed(5));
+        assert_eq!(
+            block,
+            "## Proof scope\n\
+             Run these phases on this platform, in order. Do not rewrite the brief above.\n\
+             - full: customer.smoke, customer.browse-list, provider.smoke, negative.mobile\n\
+             - loop1..loop5: provider.smoke each\n\
+             Phase full is one pass of the whole suite (customer.smoke, customer.browse-list, provider.smoke, negative.mobile).\n\
+             PASS only if loop1..loop5 are 5/5 pass. 1–4/5 is FLAKY (not PASS). 0/5 is FAIL.\n\
+             Untouched flows must pass the single full-suite run.\n\
+             Do not rerun the whole suite on each loop.\n\
+             ATR_LOOP_FLOWS=provider.smoke\n"
+        );
+        // An empty first pass is the whole suite too.
+        assert_eq!(
+            prompt_block(&scope, &[], "provider.smoke", LoopRule::fixed(5)),
+            block
+        );
+        let d = decide(
+            "/src/app-repo",
+            "proof",
+            "",
+            None,
+            FileList::Known(vec!["mobile/App.js".into()]),
+            Some(&scope),
+        )
+        .unwrap();
+        assert_eq!(d.flows, scope.suite.join(","));
+        assert_eq!(d.note, NOTE_FALLBACK_NO_HIT);
+    }
+
+    #[test]
+    fn first_pass_lists_the_subset_and_loops_the_touched_flows() {
+        let scope = scope_with(
+            "first_pass = [\"Provider.Smoke\", \"customer.smoke\", \"nope\", \"provider.smoke\"]",
+        );
+        // Suite spelling, list order, unknown and repeated ids dropped.
+        assert_eq!(scope.first_pass, ["provider.smoke", "customer.smoke"]);
+        let d = decide(
+            "/src/app-repo",
+            "proof",
+            "",
+            None,
+            FileList::Known(vec!["mobile/src/browse-list.tsx".into()]),
+            Some(&scope),
+        )
+        .unwrap();
+        assert_eq!(d.flows, "customer.browse-list");
+        assert!(d.note.starts_with(NOTE_DERIVED_PREFIX), "{}", d.note);
+        let first = first_pass_flows(&scope, false);
+        for rule in [
+            LoopRule::fixed(5),
+            LoopRule {
+                fast: 5,
+                slow: 3,
+                minutes: 10,
+            },
+        ] {
+            let block = prompt_block(&scope, &first, &d.flows, rule);
+            assert!(
+                block.contains("- full: provider.smoke, customer.smoke\n"),
+                "{block}"
+            );
+            assert!(
+                block.contains(
+                    "first-pass flows (provider.smoke, customer.smoke), not the whole suite"
+                ),
+                "{block}"
+            );
+            assert!(block.contains("Untouched first-pass flows must pass the single first pass."));
+            assert!(!block.contains("single full-suite run"), "{block}");
+            assert!(block.contains("ATR_LOOP_FLOWS=customer.browse-list\n"));
+        }
+        // Only unknown ids: unset.
+        assert!(scope_with("first_pass = [\"nope\"]").first_pass.is_empty());
+    }
+
+    #[test]
+    fn an_explicit_full_suite_request_keeps_the_whole_suite_first_pass() {
+        let scope = scope_with("first_pass = [\"customer.smoke\"]");
+        assert_eq!(first_pass_flows(&scope, true), scope.suite);
+        let files = || FileList::Known(vec!["mobile/src/browse-list.tsx".into()]);
+        // A brief line.
+        let d = decide(
+            "/src/app-repo",
+            "proof",
+            "Prove it\nproof-scope: full\n",
+            None,
+            files(),
+            Some(&scope),
+        )
+        .unwrap();
+        assert_eq!(d.flows, "customer.browse-list");
+        assert!(d.note.starts_with(NOTE_DERIVED_PREFIX), "{}", d.note);
+        assert!(d.note.ends_with(NOTE_FIRST_PASS_FULL), "{}", d.note);
+        // A task label.
+        let d = decide(
+            "/src/app-repo",
+            "proof, proof-scope:full",
+            "",
+            None,
+            files(),
+            Some(&scope),
+        )
+        .unwrap();
+        assert!(d.note.ends_with(NOTE_FIRST_PASS_FULL), "{}", d.note);
+        // Anything else is not a request, and a non-proof task records nothing.
+        for (labels, body) in [
+            ("proof", "proof-scope: smoke"),
+            ("proof", "proof scope full"),
+            ("", "proof-scope: full"),
+        ] {
+            let d = decide("/src/app-repo", labels, body, None, files(), Some(&scope)).unwrap();
+            assert!(
+                !d.note.ends_with(NOTE_FIRST_PASS_FULL),
+                "{labels} {body}: {}",
+                d.note
+            );
+        }
+        assert!(full_requested("", "- Proof-Scope: \"FULL\""));
+        assert!(!full_requested("proof", ""));
+
+        // The injected block follows the stored note or the label.
+        let dir = tempfile::tempdir().unwrap();
+        let scope_file = dir.path().join("scope.toml");
+        std::fs::write(
+            &scope_file,
+            "suite = [\"a.smoke\", \"b.smoke\", \"c.smoke\"]\nfirst_pass = [\"a.smoke\"]\n",
+        )
+        .unwrap();
+        let cfg = crate::config::parse_config_toml(&format!(
+            "[proof]\nscope_file = \"{}\"\n[[provider]]\nname = \"c\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+            scope_file.display()
+        ))
+        .unwrap();
+        let mut task = Task {
+            repo: Some("/src/app-repo".into()),
+            loop_flows: "b.smoke".into(),
+            loop_flows_note: format!("{NOTE_DERIVED_PREFIX}b.smoke"),
+            ..Task::default()
+        };
+        let block = injection_for_task(&cfg, &task, Some(5)).unwrap();
+        assert!(block.contains("- full: a.smoke\n"), "{block}");
+        task.loop_flows_note.push_str(NOTE_FIRST_PASS_FULL);
+        let block = injection_for_task(&cfg, &task, Some(5)).unwrap();
+        assert!(
+            block.contains("- full: a.smoke, b.smoke, c.smoke\n"),
+            "{block}"
+        );
+        assert!(block.contains("Untouched flows must pass the single full-suite run."));
+        task.loop_flows_note = format!("{NOTE_DERIVED_PREFIX}b.smoke");
+        task.labels = "proof,proof-scope:full".into();
+        let block = injection_for_task(&cfg, &task, Some(5)).unwrap();
+        assert!(
+            block.contains("- full: a.smoke, b.smoke, c.smoke\n"),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn fallback_loop_flows_replace_the_whole_suite_for_an_unmapped_diff() {
+        let scope =
+            scope_with("fallback_loop_flows = [\"customer.smoke\", \"provider.smoke\", \"nope\"]");
+        assert_eq!(
+            scope.fallback_loop_flows,
+            ["customer.smoke", "provider.smoke"]
+        );
+        let run = |files: Vec<String>| {
+            decide(
+                "/src/app-repo",
+                "proof",
+                "",
+                None,
+                FileList::Known(files),
+                Some(&scope),
+            )
+            .unwrap()
+        };
+        let d = run(vec!["mobile/App.js".into()]);
+        assert_eq!(d.flows, "customer.smoke,provider.smoke");
+        assert_eq!(
+            d.note,
+            "loop-flows fallback: all suite flows (no mapping hit); fallback_loop_flows used instead: customer.smoke,provider.smoke"
+        );
+        assert!(d.note.starts_with(NOTE_FALLBACK_NO_HIT));
+        // A mapped diff still derives; the other fallbacks keep the whole suite.
+        assert_eq!(
+            run(vec!["mobile/src/browse-list.tsx".into()]).flows,
+            "customer.browse-list"
+        );
+        let d = run(vec![]);
+        assert_eq!(
+            (d.flows, d.note),
+            (scope.suite.join(","), NOTE_FALLBACK_EMPTY_DIFF.to_string())
+        );
+        let d = decide(
+            "/src/app-repo",
+            "proof",
+            "",
+            None,
+            FileList::Missing,
+            Some(&scope),
+        )
+        .unwrap();
+        assert_eq!(d.note, NOTE_FALLBACK_NO_PR);
+        assert_eq!(d.flows, scope.suite.join(","));
+    }
+
+    #[test]
+    fn scope_repos_match_the_checkout_like_app_repos() {
+        // `/…/my-app-atr` checks out `acme/my-app`; the repo's own scope file
+        // lists `repos = ["my-app"]`.
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = temp_cfg_in(dir.path(), "my-app-atr", "my-app");
+        let repo = cfg.repo_path.display().to_string();
+        let names = cfg.checkout_names(&repo);
+        assert_eq!(names[..2], [repo.clone(), "acme/my-app".to_string()]);
+        let write_scope = |repos: &str| {
+            std::fs::create_dir_all(cfg.repo_path.join(".atr")).unwrap();
+            std::fs::write(
+                cfg.repo_path.join(".atr/proof-scope.toml"),
+                format!(
+                    "repos = [{repos}]\nsuite = [\"customer.smoke\", \"customer.browse-list\"]\n\
+                     [[rule]]\nflow = \"customer.browse-list\"\nglobs = [\"**/*browse-list*\"]\n"
+                ),
+            )
+            .unwrap();
+        };
+        let run = || {
+            prepare(PrepareOpts {
+                key: "acme-10-ios",
+                repo: &repo,
+                labels: "proof",
+                body: "prove",
+                issue: Some(10),
+                explicit: None,
+                pr: Some(10),
+                changed_files: Some(vec!["mobile/src/browse-list.tsx".into()]),
+                cfg: &cfg,
+                config_path: &cfg_path,
+            })
+            .unwrap()
+        };
+        for listed in ["\"my-app\"", "\"Acme/My-App\"", "\"my-app-atr\""] {
+            write_scope(listed);
+            let d = run();
+            assert_eq!(d.flows, "customer.browse-list", "{listed}: {}", d.note);
+            assert!(
+                d.note.starts_with(NOTE_DERIVED_PREFIX),
+                "{listed}: {}",
+                d.note
+            );
+        }
+        write_scope("\"other-app\"");
+        assert_eq!(run().note, NOTE_FALLBACK_UNKNOWN);
+        // Plain resolve: the extra names count, a bare mismatch does not.
+        let scope = Scope {
+            repos: vec!["my-app".into()],
+            ..scope_with("")
+        };
+        let resolve_with = |names: &[String]| {
+            resolve(ResolveIn {
+                repo: "/src/my-app-atr",
+                repo_names: names,
+                app_repo: true,
+                labels: "proof",
+                body: "",
+                explicit: None,
+                files: FileList::Known(vec!["mobile/src/browse-list.tsx".into()]),
+                proof_class_label: "",
+                coding_class_label: "",
+                scope: &scope,
+                config_only: None,
+            })
+            .unwrap()
+            .note
+        };
+        assert_eq!(resolve_with(&[]), NOTE_FALLBACK_UNKNOWN);
+        assert!(resolve_with(&["my-app".into()]).starts_with(NOTE_DERIVED_PREFIX));
     }
 }

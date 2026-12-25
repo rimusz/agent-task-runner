@@ -502,10 +502,25 @@ impl Config {
     /// `[proof] app_repos`. A checkout folder named differently from the repo
     /// (`/srv/mobile` for `acme/my-app`) still counts through its entry.
     pub fn is_app_checkout(&self, path: &str) -> bool {
-        self.proof.is_app_repo(path)
-            || self.repo_for_path(Path::new(path)).is_some_and(|e| {
-                self.proof.is_app_repo(&e.github) || self.proof.is_app_repo(&e.name)
-            })
+        self.checkout_names(path)
+            .iter()
+            .any(|n| self.proof.is_app_repo(n))
+    }
+
+    /// The names a checkout answers to for proof lanes: the path itself
+    /// (its folder name), then the GitHub slug and name of the `[[repo]]`
+    /// at that path. `[proof] app_repos` and the proof scope's `repos` list
+    /// are both matched against these.
+    pub fn checkout_names(&self, path: &str) -> Vec<String> {
+        let mut names = vec![path.to_string()];
+        if let Some(e) = self.repo_for_path(Path::new(path)) {
+            names.extend(
+                [e.github, e.name]
+                    .into_iter()
+                    .filter(|s| !s.trim().is_empty()),
+            );
+        }
+        names
     }
 
     /// The `[proof.repo.<name>]` table of a checkout path (or slug), by its
