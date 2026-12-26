@@ -49,8 +49,8 @@ jobs:
           # Docs-only: docs/, *.md, LICENSE*, issue templates.
           code=$(printf '%s\n' "$files" | grep -vE '(^docs/)|(\.md$)|(^LICENSE)|(^\.github/ISSUE_TEMPLATE/)|^$' || true)
           echo "code=$([ -n "$code" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          # tests/readme.rs checks README.md and docs/*.md.
-          readme=$(printf '%s\n' "$files" | grep -E '^(README\.md|docs/)' || true)
+          # tests/readme.rs checks README.md and docs/*.md (and the INSTALL.md pin against CHANGELOG.md).
+          readme=$(printf '%s\n' "$files" | grep -E '^(README\.md|CHANGELOG\.md|docs/)' || true)
           echo "readme=$([ -n "$readme" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           # A change to the lint lines themselves (this file) runs shellcheck too.
           shell=$(printf '%s\n' "$files" | grep -E '(\.sh$)|(^\.github/workflows/ci\.yml$)' || true)
@@ -64,7 +64,7 @@ jobs:
             "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
             >> "$GITHUB_STEP_SUMMARY"
 
-  # Docs-only change touching README or docs/: run just the README test.
+  # Docs-only change touching README, CHANGELOG or docs/: run just the README test.
   readme:
     needs: changes
     if: needs.changes.outputs.code != 'true' && needs.changes.outputs.readme == 'true'

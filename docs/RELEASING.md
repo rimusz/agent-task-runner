@@ -6,6 +6,7 @@ Releases happen only when you ask for one. A push or merge to `main` just builds
 
 - Cut `CHANGELOG.md` for the version you are about to release:
   1. Rename `## Unreleased` to `## vX.Y.Z (YYYY-MM-DD)` (UTC release date) and add a fresh, empty `## Unreleased` heading above it.
+     In the same commit, set `ver=X.Y.Z` in the manual install example of [INSTALL.md](INSTALL.md#manual-install). `cargo test --test readme` (`install_example_pins_the_latest_changelog_release`) fails while that pin is not the top release in `CHANGELOG.md`, and CI runs it on every pull request that changes `CHANGELOG.md`.
   2. Check the cut locally:
 
      ```sh
