@@ -81,7 +81,7 @@ Use a throwaway config/home when trying the service so you do not touch a real i
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all -- --test-threads=4
-cargo test --test readme          # docs checks only (README.md, docs/*.md)
+cargo test --test readme          # docs checks only (README.md, docs/*.md, INSTALL.md pin vs CHANGELOG.md)
 sh tests/release-decide.sh        # release version rules + changelog check
 sh tests/changelog-check.sh       # CHANGELOG.md structure and release-cut cases
 sh tests/skills-sync.sh           # skill copies/symlinks have not drifted

@@ -64,7 +64,7 @@ jobs:
             "$GITHUB_JOB" "${{ job.status }}" $((elapsed / 60)) $((elapsed % 60)) \
             >> "$GITHUB_STEP_SUMMARY"
 
-  # Docs-only change touching README or docs/: run just the README test.
+  # Docs-only change touching README, CHANGELOG or docs/: run just the README test.
   readme:
     needs: changes
     if: needs.changes.outputs.code != 'true' && needs.changes.outputs.readme == 'true'
