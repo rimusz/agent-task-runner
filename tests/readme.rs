@@ -1150,3 +1150,32 @@ fn config_md_key_index_matches_the_example_config() {
         "CONFIG.md key index names keys that are not fields of that table: {wrong:?}"
     );
 }
+
+/// The version in `docs/INSTALL.md`'s manual install example must be the top
+/// release in `CHANGELOG.md`, so the changelog cut (docs/RELEASING.md) bumps
+/// it in the same commit (#661).
+#[test]
+fn install_example_pins_the_latest_changelog_release() {
+    let changelog = repo_file("CHANGELOG.md");
+    let latest = changelog
+        .lines()
+        .find_map(|l| l.strip_prefix("## v"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("CHANGELOG.md has a `## vX.Y.Z (date)` release heading");
+    let install = repo_file("docs/INSTALL.md");
+    let pins: Vec<&str> = install
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("ver="))
+        .collect();
+    assert!(
+        !pins.is_empty(),
+        "docs/INSTALL.md lost its `ver=` manual install line"
+    );
+    for pin in pins {
+        assert_eq!(
+            pin, latest,
+            "docs/INSTALL.md pins ver={pin}, but the latest CHANGELOG.md release is v{latest}: \
+             bump the manual install example in the changelog cut (docs/RELEASING.md)"
+        );
+    }
+}
