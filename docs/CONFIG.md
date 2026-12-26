@@ -260,6 +260,7 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[[worker]] status_url` — [[[worker]]](#hub-mode-hub-and-worker)
 - `[[worker]] local` — [[[worker]]](#hub-mode-hub-and-worker)
 - `[[worker]] capabilities` — [[[worker]]](#hub-mode-hub-and-worker)
+- `[[worker]] preferred_capabilities` — [[[worker]]](#hub-mode-hub-and-worker)
 - `[[worker]] proof` — [[[worker]]](#hub-mode-hub-and-worker)
 - `[[worker]] daytime_only` — [[[worker]]](#hub-mode-hub-and-worker)
 - `[[worker]] window` — [[[worker]]](#hub-mode-hub-and-worker)
@@ -2951,6 +2952,7 @@ name = "mhost"                 # letters, digits, - or _; unique
 label = "atr:mhost"            # default atr:<name>; starts with atr:, no lane suffix; unique
 local = true                  # this process; at most one local worker (a hub-only service has none)
 capabilities = ["ios", "android"]   # default both; omitted or [] = both
+preferred_capabilities = []   # soft: ["ios"] = take ios first while free; must be in capabilities
 proof = true                  # false = coding-only: never an ios/android proof lane; capabilities must then be left out
 daytime_only = false
 window = ""                   # HH:MM-HH:MM; default 08:00-20:00 when daytime_only. Zone is `timezone`, else the display timezone
@@ -2983,6 +2985,32 @@ same `proof` and `capabilities`, and its dashboard card says it tests nothing.
 name = "host-c"
 status_url = "https://host-c.example/status"
 proof = false
+```
+
+`preferred_capabilities` is a soft preference (#663). Two workers that can
+both take `ios` and `android` are otherwise ranked by compute headroom, so a
+small difference in load can swap which one gets which platform. With
+opposite preferences, free workers take the platform they prefer first, then
+headroom, running tasks and config order break ties as before. It never
+holds a lane back: when the preferred worker is busy, its runner lock is
+held, it is draining or it is offline, any other eligible worker takes the
+lane, and one worker can still take both. A failed lane still moves to
+another eligible worker. Each value must be `ios` or `android` and one of the
+worker's effective `capabilities` (so not with `proof = false`); anything
+else is a config error, which `atr doctor` reports when it loads the file.
+Omitted or `[]` keeps today's ranking. The doctor's `hub worker <name>` line
+names the preference (`prefers ios`).
+
+```toml
+[[worker]]
+name = "host-a"
+status_url = "https://host-a.example/status"
+preferred_capabilities = ["ios"]
+
+[[worker]]
+name = "host-b"
+status_url = "https://host-b.example/status"
+preferred_capabilities = ["android"]
 ```
 
 On a worker, `[hub_report]` pushes task reports and a heartbeat to the hub

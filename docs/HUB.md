@@ -191,6 +191,13 @@ operator hold (`hold`, set by `atr worker drain` and by `/drain`). Only
 
 Capabilities: a lane needs the worker's configured capability **and**, when the worker reports it, the live `/status` `capabilities` flag.
 
+`preferred_capabilities` (for example `["ios"]`) is a soft rank on top (#663):
+among free workers that can take a platform lane, the ones that prefer it come
+first, before compute headroom, running tasks and config order. A busy,
+lock-held, draining or offline preferred worker is skipped, so another eligible
+worker takes the lane (or both lanes), and a failed lane still moves. It must be
+a subset of the worker's `capabilities`; omitted keeps the headroom ranking.
+
 A coding-only worker sets `proof = false` on its `[[worker]]` (#466). It
 takes no `ios` or `android` lane: not at the claim, even when it is the only
 free worker, and not as the target of a failed lane's move. It still takes
@@ -581,6 +588,7 @@ name = "mhost"
 label = "atr:mhost"                # default atr:<name>
 local = true                      # at most one: this process. A hub-only service (`atr serve --role hub`) has none
 capabilities = ["ios", "android"] # default both (omitted or [] too)
+# preferred_capabilities = ["ios"] # soft: ios first while free; others still fall back
 # proof = false                   # coding-only: never an ios/android proof lane
 
 [[worker]]

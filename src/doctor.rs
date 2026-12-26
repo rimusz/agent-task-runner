@@ -3543,11 +3543,18 @@ fn hub_check(
                         None,
                     );
                 } else {
+                    // #663: the soft preference, so an operator sees why
+                    // this worker gets that platform first.
+                    let prefers = if w.preferred_capabilities.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; prefers {}", w.preferred_capabilities.join(","))
+                    };
                     push(
                         checks,
                         &name,
                         Status::Ok,
-                        format!("reachable; github auth {level}"),
+                        format!("reachable; github auth {level}{prefers}"),
                         None,
                     );
                 }
@@ -5254,6 +5261,29 @@ window = "00:00-00:01"
         assert_eq!(
             c.detail,
             "testing 1, coding 3, research 3, total 3, heavy off"
+        );
+    }
+
+    /// #663: a worker with `preferred_capabilities` names them on its line.
+    #[test]
+    fn hub_check_names_a_workers_preferred_capabilities() {
+        let mut cfg = hub_cfg("");
+        cfg.workers[1].preferred_capabilities = vec!["ios".into()];
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| {
+            Ok(serde_json::json!({"github_auth": {"level": "ok"},
+                "capabilities": {"ios": true, "android": true}}))
+        });
+        let line = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(line("hub worker m1").status, Status::Ok);
+        assert_eq!(
+            line("hub worker m1").detail,
+            "reachable; github auth ok; prefers ios"
+        );
+        assert_eq!(
+            line("hub worker rhost").detail,
+            "reachable; github auth ok",
+            "no preference, no suffix"
         );
     }
 
