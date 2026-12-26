@@ -157,11 +157,13 @@ fn config_preferences_reach_decide_through_placement() {
         place([&none, &none]),
         vec![(Some("ios"), 1), (Some("android"), 0)]
     );
-    // Offline preferred worker: the other takes both lanes.
+    // Offline preferred worker: the other takes both lanes. The blocked
+    // view still says what it prefers.
     let views = [
         view_for(&a, None, &[], noon),
         view_for(&b, Some(&status(&[], vec![])), &[], noon),
     ];
+    assert_eq!(views[0].prefers, [true, false]);
     assert_eq!(
         lanes_of(&decide(&IntakeKind::Proof, &views)),
         vec![(Some("ios"), 1), (Some("android"), 1)]

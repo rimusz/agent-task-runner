@@ -193,10 +193,16 @@ Capabilities: a lane needs the worker's configured capability **and**, when the 
 
 `preferred_capabilities` (for example `["ios"]`) is a soft rank on top (#663):
 among free workers that can take a platform lane, the ones that prefer it come
-first, before compute headroom, running tasks and config order. A busy,
-lock-held, draining or offline preferred worker is skipped, so another eligible
-worker takes the lane (or both lanes), and a failed lane still moves. It must be
-a subset of the worker's `capabilities`; omitted keeps the headroom ranking.
+first, before compute headroom, running tasks and config order. A preferred
+worker that is running a proof, holds its runner lock, is draining or is
+offline is skipped, so another eligible worker takes the lane (or both lanes),
+and a failed lane still moves. A worker busy with coding is ranked after free
+workers: a free worker with room for both lanes takes them, and only when no
+worker has room for both may it get the lane it prefers while a free worker
+takes the other. It must be a subset of the worker's `capabilities`; omitted
+keeps the headroom ranking. `atr doctor` (`hub worker <name>: …; prefers ios`)
+and `hub_placement.workers[].preferred_capabilities` in the hub's `/status`
+show it.
 
 A coding-only worker sets `proof = false` on its `[[worker]]` (#466). It
 takes no `ios` or `android` lane: not at the claim, even when it is the only

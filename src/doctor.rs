@@ -3486,16 +3486,24 @@ fn hub_check(
     let now = jiff::Timestamp::now();
     for w in cfg.workers.iter().filter(|w| w.enabled) {
         let name = format!("hub worker {}", w.name);
+        // #663: every `hub worker` line names the soft preference, so an
+        // operator sees why this worker gets that platform first.
+        let prefers = if w.preferred_capabilities.is_empty() {
+            String::new()
+        } else {
+            format!("; prefers {}", w.preferred_capabilities.join(","))
+        };
         if w.local {
             push(
                 checks,
                 &name,
                 Status::Ok,
-                "local (this process)".into(),
+                format!("local (this process){prefers}"),
                 None,
             );
             continue;
         }
+        let first = checks.len();
         if w.plain_http_status() {
             push(
                 checks,
@@ -3543,18 +3551,11 @@ fn hub_check(
                         None,
                     );
                 } else {
-                    // #663: the soft preference, so an operator sees why
-                    // this worker gets that platform first.
-                    let prefers = if w.preferred_capabilities.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; prefers {}", w.preferred_capabilities.join(","))
-                    };
                     push(
                         checks,
                         &name,
                         Status::Ok,
-                        format!("reachable; github auth {level}{prefers}"),
+                        format!("reachable; github auth {level}"),
                         None,
                     );
                 }
@@ -3584,6 +3585,9 @@ fn hub_check(
                 format!("{} unreachable: {e:#}", w.status_url),
                 Some("check Tailscale Serve on that host (`atr worker list`)".into()),
             ),
+        }
+        if let Some(c) = checks[first..].iter_mut().find(|c| c.name == name) {
+            c.detail.push_str(&prefers);
         }
     }
 }
@@ -5285,6 +5289,29 @@ window = "00:00-00:01"
             "reachable; github auth ok",
             "no preference, no suffix"
         );
+
+        // The local worker, a failing worker and an unreachable one name it too.
+        cfg.workers[0].preferred_capabilities = vec!["android".into()];
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| anyhow::bail!("timed out"));
+        let line = |n: &str| checks.iter().find(|c| c.name == n).unwrap();
+        assert_eq!(
+            line("hub worker mhost").detail,
+            "local (this process); prefers android"
+        );
+        assert_eq!(line("hub worker m1").status, Status::Fail);
+        assert!(
+            line("hub worker m1").detail.ends_with("; prefers ios"),
+            "{}",
+            line("hub worker m1").detail
+        );
+        let mut checks = Vec::new();
+        hub_check(&mut checks, &cfg, &|_| {
+            Ok(serde_json::json!({"github_auth": {"level": "fail"}}))
+        });
+        let m1 = checks.iter().find(|c| c.name == "hub worker m1").unwrap();
+        assert_eq!(m1.status, Status::Fail);
+        assert!(m1.detail.ends_with("; prefers ios"), "{}", m1.detail);
     }
 
     #[test]

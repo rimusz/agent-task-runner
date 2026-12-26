@@ -590,10 +590,12 @@ pub fn view_for_at(
     hm: (u32, u32),
     now: Option<jiff::Timestamp>,
 ) -> WorkerView {
+    let prefers = [w.prefers("ios"), w.prefers("android")];
     let blocked = |why: &str| WorkerView {
         avail: Avail::Blocked(why.into()),
         ios: false,
         android: false,
+        prefers,
         ..WorkerView::default()
     };
     if !w.enabled {
@@ -728,7 +730,7 @@ pub fn view_for_at(
         headroom: 0,
         fits_two: true,
         two_why: String::new(),
-        prefers: [w.prefers("ios"), w.prefers("android")],
+        prefers,
     }
 }
 
