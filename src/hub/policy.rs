@@ -57,6 +57,10 @@ pub struct WorkerView {
     pub fits_two: bool,
     /// The limit two lanes at once would go over, when `fits_two` is false.
     pub two_why: String,
+    /// `[[worker]] preferred_capabilities` (#663), in the order of
+    /// [`crate::hub_config::LANES`]. A soft rank only: it never makes a
+    /// worker take or refuse a lane.
+    pub prefers: [bool; 2],
 }
 
 impl Default for WorkerView {
@@ -74,6 +78,7 @@ impl Default for WorkerView {
             headroom: 0,
             fits_two: true,
             two_why: String::new(),
+            prefers: [false, false],
         }
     }
 }
@@ -84,6 +89,16 @@ impl WorkerView {
             Some("ios") => self.ios,
             Some("android") => self.android,
             _ => true,
+        }
+    }
+
+    /// The worker prefers this platform lane (#663). `None` and non-platform
+    /// lanes (coding, review) are never preferred.
+    pub(super) fn prefers(&self, lane: Option<&str>) -> bool {
+        match lane {
+            Some("ios") => self.prefers[0],
+            Some("android") => self.prefers[1],
+            _ => false,
         }
     }
 
@@ -224,6 +239,17 @@ pub(super) fn repo_names_match(status_repo: &str, repo_name: &str) -> bool {
 /// Order candidates: free before coding-busy, then most compute headroom,
 /// then lighter load, then config order.
 pub(super) fn ranked(views: &[WorkerView], ok: impl Fn(&WorkerView) -> bool) -> Vec<usize> {
+    ranked_lane(views, None, ok)
+}
+
+/// [`ranked`] for one platform lane: within a tier, a worker that lists the
+/// lane in `preferred_capabilities` comes first (#663), then the usual
+/// headroom, load and config order. `None` ranks exactly like [`ranked`].
+fn ranked_lane(
+    views: &[WorkerView],
+    lane: Option<&str>,
+    ok: impl Fn(&WorkerView) -> bool,
+) -> Vec<usize> {
     let tier = |v: &WorkerView| match v.avail {
         Avail::Free => 0,
         Avail::CodingBusy => 1,
@@ -232,7 +258,7 @@ pub(super) fn ranked(views: &[WorkerView], ok: impl Fn(&WorkerView) -> bool) -> 
     let mut idx: Vec<usize> = (0..views.len())
         .filter(|i| tier(&views[*i]) < 9 && ok(&views[*i]))
         .collect();
-    idx.sort_by_key(|i| rank_key(tier(&views[*i]), &views[*i], *i));
+    idx.sort_by_key(|i| lane_rank_key(tier(&views[*i]), &views[*i], *i, lane));
     idx
 }
 
@@ -240,10 +266,47 @@ fn rank_key(tier: u8, v: &WorkerView, i: usize) -> (u8, std::cmp::Reverse<i64>, 
     (tier, std::cmp::Reverse(v.headroom), v.load, i)
 }
 
+/// [`rank_key`] with the soft lane preference (#663) right after the tier.
+fn lane_rank_key(
+    tier: u8,
+    v: &WorkerView,
+    i: usize,
+    lane: Option<&str>,
+) -> (u8, bool, std::cmp::Reverse<i64>, usize, usize) {
+    let (tier, head, load, i) = rank_key(tier, v, i);
+    (tier, !v.prefers(lane), head, load, i)
+}
+
 pub(super) fn free_only(views: &[WorkerView], lane: Option<&str>, need: SlotNeed) -> Vec<usize> {
-    ranked(views, |v| {
+    ranked_lane(views, lane, |v| {
         v.avail == Avail::Free && v.can(lane) && v.slots.fits(need, 1)
     })
+}
+
+/// The ios and android workers for a split proof (two different workers),
+/// from each lane's ranked list. The first pair in list order wins, except
+/// that a pair on fewer busy workers, then a pair where more workers get a
+/// lane they prefer (#663), comes first. With no preference set this is the
+/// first pair in list order: a pair on two free workers would already have
+/// been taken by the free-only pass.
+fn split_pair(views: &[WorkerView], ios: &[usize], and: &[usize]) -> Option<(usize, usize)> {
+    // Fewer busy workers first, then more preferred lanes (lower is better).
+    type PairKey = (u8, std::cmp::Reverse<u8>);
+    let tier = |i: usize| u8::from(views[i].avail != Avail::Free);
+    let mut best: Option<(PairKey, (usize, usize))> = None;
+    for &a in ios {
+        for &b in and {
+            if a == b {
+                continue;
+            }
+            let liked = u8::from(views[a].prefers[0]) + u8::from(views[b].prefers[1]);
+            let key = (tier(a) + tier(b), std::cmp::Reverse(liked));
+            if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                best = Some((key, (a, b)));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// Who gets what. Pure.
@@ -287,21 +350,21 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
         }
         IntakeKind::Review => decide_review(views),
         IntakeKind::Proof => {
+            // Two free workers: the soft preference (#663) decides who takes
+            // which platform before headroom does.
             let ios_free = free_only(views, Some("ios"), SlotNeed::Testing);
             let and_free = free_only(views, Some("android"), SlotNeed::Testing);
-            for a in &ios_free {
-                if let Some(b) = and_free.iter().find(|b| *b != a) {
-                    return Decision::Assign(vec![
-                        Pick {
-                            lane: Some("ios"),
-                            worker: *a,
-                        },
-                        Pick {
-                            lane: Some("android"),
-                            worker: *b,
-                        },
-                    ]);
-                }
+            if let Some((a, b)) = split_pair(views, &ios_free, &and_free) {
+                return Decision::Assign(vec![
+                    Pick {
+                        lane: Some("ios"),
+                        worker: a,
+                    },
+                    Pick {
+                        lane: Some("android"),
+                        worker: b,
+                    },
+                ]);
             }
             // Not two free workers: one worker takes both lanes when it has
             // room for two testing tasks.
@@ -322,21 +385,23 @@ pub fn decide(kind: &IntakeKind, views: &[WorkerView]) -> Decision {
             }
             // No single worker covers both (capabilities differ, or one host
             // has only one testing slot): per lane.
-            let ios = ranked(views, |v| v.ios && v.slots.fits(SlotNeed::Testing, 1));
-            let and = ranked(views, |v| v.android && v.slots.fits(SlotNeed::Testing, 1));
-            for a in &ios {
-                if let Some(b) = and.iter().copied().find(|b| b != a) {
-                    return Decision::Assign(vec![
-                        Pick {
-                            lane: Some("ios"),
-                            worker: *a,
-                        },
-                        Pick {
-                            lane: Some("android"),
-                            worker: b,
-                        },
-                    ]);
-                }
+            let ios = ranked_lane(views, Some("ios"), |v| {
+                v.ios && v.slots.fits(SlotNeed::Testing, 1)
+            });
+            let and = ranked_lane(views, Some("android"), |v| {
+                v.android && v.slots.fits(SlotNeed::Testing, 1)
+            });
+            if let Some((a, b)) = split_pair(views, &ios, &and) {
+                return Decision::Assign(vec![
+                    Pick {
+                        lane: Some("ios"),
+                        worker: a,
+                    },
+                    Pick {
+                        lane: Some("android"),
+                        worker: b,
+                    },
+                ]);
             }
             match ios.first().copied() {
                 Some(a)
@@ -441,7 +506,7 @@ pub fn pick_other(
         Avail::Blocked(_) => 9,
     };
     let mut idx: Vec<usize> = (0..views.len()).filter(|i| ok(&views[*i])).collect();
-    idx.sort_by_key(|i| rank_key(tier(&views[*i]), &views[*i], *i));
+    idx.sort_by_key(|i| lane_rank_key(tier(&views[*i]), &views[*i], *i, lane));
     idx.into_iter().find(|i| *i != exclude)
 }
 
@@ -525,10 +590,12 @@ pub fn view_for_at(
     hm: (u32, u32),
     now: Option<jiff::Timestamp>,
 ) -> WorkerView {
+    let prefers = [w.prefers("ios"), w.prefers("android")];
     let blocked = |why: &str| WorkerView {
         avail: Avail::Blocked(why.into()),
         ios: false,
         android: false,
+        prefers,
         ..WorkerView::default()
     };
     if !w.enabled {
@@ -663,6 +730,7 @@ pub fn view_for_at(
         headroom: 0,
         fits_two: true,
         two_why: String::new(),
+        prefers,
     }
 }
 

@@ -360,6 +360,7 @@ pub static LAYOUT: &[Part] = &[
     Part::Line { table: "worker", key: "status_url", commented: true, value: r#""http://127.0.0.1:7420/status""#, tail: "", doc: None },
     Part::Line { table: "worker", key: "local", commented: true, value: "false", tail: "                   # true only when hub and worker are one process (--role both)", doc: None },
     Part::Line { table: "worker", key: "capabilities", commented: true, value: r#"["ios", "android"]"#, tail: "  # omitted or [] = both", doc: None },
+    Part::Line { table: "worker", key: "preferred_capabilities", commented: true, value: "[]", tail: r#"     # soft: e.g. ["ios"] takes ios first when free; others still fall back"#, doc: None },
     Part::Line { table: "worker", key: "proof", commented: true, value: "true", tail: "                    # false: coding-only, never an ios/android proof lane (leave capabilities out)", doc: None },
     Part::Line { table: "worker", key: "daytime_only", commented: true, value: "false", tail: "            # true: gets work only inside `window`", doc: None },
     Part::Line { table: "worker", key: "window", commented: true, value: r#""""#, tail: r#"                     # "HH:MM-HH:MM"; default 08:00-20:00. Zone is `timezone`, or the display timezone"#, doc: None },

@@ -436,6 +436,12 @@ pub struct RawWorker {
     /// Subset of `["ios", "android"]`. Empty = both.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Soft preference (#663): a subset of the effective `capabilities`. A
+    /// free worker that lists a platform here is ranked first for that
+    /// platform's proof lane; when it is busy or offline any other eligible
+    /// worker still takes the lane. Empty = no preference.
+    #[serde(default)]
+    pub preferred_capabilities: Vec<String>,
     /// False: a coding-only worker. It takes no `ios` or `android` proof
     /// lane, not even as a move target; coding, research and review are as
     /// before. `capabilities` must then be empty (#466).
@@ -772,6 +778,8 @@ pub struct WorkerEntry {
     pub local: bool,
     /// Normalised (`ios`, `android`). Empty only when `proof` is false.
     pub capabilities: Vec<String>,
+    /// Normalised soft preference, a subset of `capabilities` (#663).
+    pub preferred_capabilities: Vec<String>,
     /// False: takes no proof lane (`[[worker]] proof = false`, #466).
     pub proof: bool,
     pub daytime_only: bool,
@@ -814,6 +822,11 @@ impl WorkerEntry {
 
     pub fn can(&self, lane: &str) -> bool {
         self.capabilities.iter().any(|c| c == lane)
+    }
+
+    /// The worker lists `lane` in `preferred_capabilities` (#663).
+    pub fn prefers(&self, lane: &str) -> bool {
+        self.preferred_capabilities.iter().any(|c| c == lane)
     }
 
     /// True when `drain` or the operator `hold` is set. A window does not
@@ -1379,6 +1392,30 @@ pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerE
         } else if caps.is_empty() {
             caps = LANES.iter().map(|s| s.to_string()).collect();
         }
+        let mut preferred: Vec<String> = Vec::new();
+        for c in &w.preferred_capabilities {
+            let c = c.trim().to_ascii_lowercase();
+            if c.is_empty() {
+                continue;
+            }
+            if !LANES.contains(&c.as_str()) {
+                bail!("[[worker]] {name}: preferred capability {c:?} must be ios or android");
+            }
+            if !caps.contains(&c) {
+                if caps.is_empty() {
+                    bail!(
+                        "[[worker]] {name}: preferred capability {c} needs a proof lane, but proof = false takes none"
+                    );
+                }
+                bail!(
+                    "[[worker]] {name}: preferred capability {c} is not in its capabilities ({})",
+                    caps.join(", ")
+                );
+            }
+            if !preferred.contains(&c) {
+                preferred.push(c);
+            }
+        }
         let mut aliases = Vec::new();
         for a in &w.aliases {
             let a = a.trim().to_string();
@@ -1445,6 +1482,7 @@ pub fn parse_workers(raw: Vec<RawWorker>, hub: &HubConfig) -> Result<Vec<WorkerE
             status_url,
             local: w.local,
             capabilities: caps,
+            preferred_capabilities: preferred,
             proof: w.proof,
             daytime_only: w.daytime_only,
             window,
@@ -1714,6 +1752,50 @@ proof = false
                 .contains("capability"),
             "an unknown value is still rejected first"
         );
+    }
+
+    /// #663: `preferred_capabilities` is optional, normalised like
+    /// `capabilities`, and must be a known platform the worker can take.
+    #[test]
+    fn preferred_capabilities_parse_and_validate() {
+        let c = cfg(&format!(
+            r#"{BASE}
+[[worker]]
+name = "a"
+preferred_capabilities = [" iOS ", "ios"]
+[[worker]]
+name = "b"
+capabilities = ["ios", "android"]
+preferred_capabilities = ["android"]
+[[worker]]
+name = "c"
+"#
+        ))
+        .unwrap();
+        assert_eq!(c.workers[0].preferred_capabilities, vec!["ios"]);
+        assert!(c.workers[0].prefers("ios") && !c.workers[0].prefers("android"));
+        assert_eq!(c.workers[1].preferred_capabilities, vec!["android"]);
+        assert!(
+            c.workers[2].preferred_capabilities.is_empty(),
+            "unset = none"
+        );
+
+        let bad = |extra: &str| cfg(&format!("{BASE}\n{extra}")).unwrap_err().to_string();
+        let e = bad("[[worker]]\nname = \"a\"\npreferred_capabilities = [\"mac\"]\n");
+        assert!(
+            e.contains("preferred capability") && e.contains("ios or android"),
+            "{e}"
+        );
+        let e = bad(
+            "[[worker]]\nname = \"a\"\ncapabilities = [\"android\"]\npreferred_capabilities = [\"ios\"]\n",
+        );
+        assert!(
+            e.contains("not in its capabilities") && e.contains("android"),
+            "{e}"
+        );
+        let e =
+            bad("[[worker]]\nname = \"a\"\nproof = false\npreferred_capabilities = [\"ios\"]\n");
+        assert!(e.contains("proof = false"), "{e}");
     }
 
     #[test]

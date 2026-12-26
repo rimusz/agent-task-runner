@@ -9,6 +9,7 @@ fn entry(name: &str, url: &str) -> WorkerEntry {
         status_url: url.into(),
         local: false,
         capabilities: vec![],
+        preferred_capabilities: vec![],
         proof: true,
         daytime_only: false,
         window: None,

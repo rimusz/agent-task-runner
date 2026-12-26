@@ -602,6 +602,8 @@ pub fn worker_json(w: &crate::hub_config::WorkerEntry, v: &WorkerView, hub: &Hub
         // #466: `false` for a coding-only worker; `capabilities` is then empty.
         "proof": w.proof,
         "capabilities": w.capabilities,
+        // #663: the soft per-platform preference (empty = none).
+        "preferred_capabilities": w.preferred_capabilities,
     })
 }
 
