@@ -1725,7 +1725,7 @@ async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
                 output_kind: output_kind.as_str().into(),
                 output_spec: output_spec.unwrap_or_default(),
                 title: title.clone(),
-                labels: String::new(),
+                labels: labels.join(","),
                 providers,
                 kill_switch: kill_switch.limits(),
             },
