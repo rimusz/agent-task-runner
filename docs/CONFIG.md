@@ -2225,11 +2225,12 @@ left, and a Grok Build run (which always gets one) gets at most that many; no
 other budget flag is added (atr does not rely on one). Grok Build reports no
 turn count, so under `max_turns_total` each Grok run counts as the whole
 `--max-turns` it was given, from the moment it starts (a run cut short by a
-shutdown or a cancel still counts), whether it used them all or not: Grok runs summed
+shutdown or a cancel still counts; a CLI that fails to spawn gets the charge
+back), whether it used them all or not: Grok runs summed
 over the task never get more model turns than `max_turns_total`, and a task
 can stop before it used them all. A
-spend that cannot be read (a database error), before a start or as the run
-is readied, fails closed: the run is not started and the task ends
+spend that cannot be read, or a Grok turn charge that cannot be stored (a
+database error), before a start or as the run is readied, fails closed: the run is not started and the task ends
 `budget_exceeded`, like any other kill-switch stop. A failure signature is the run outcome plus the
 first line of its message (else the last stderr line) with numbers and long
 hex ids blanked; delivered work (`success`, `checked`), `limit`, `auth` and

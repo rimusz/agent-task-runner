@@ -93,13 +93,25 @@ pub(super) fn prepare_run(
 /// The run a failed spend read ends before its CLI starts (#667): a
 /// `budget_exceeded` stop, so nothing resumes, retries or fails over.
 pub(super) fn spend_unreadable(error: &str) -> runner::RunResult {
+    not_started(unreadable_reason(error))
+}
+
+/// The run whose Grok turn charge could not be stored (#667): not started,
+/// a `budget_exceeded` stop like a spend that cannot be read.
+pub(super) fn charge_unstored(error: &str) -> runner::RunResult {
+    not_started(format!(
+        "the Grok turn charge could not be stored ({error})"
+    ))
+}
+
+fn not_started(reason: String) -> runner::RunResult {
     runner::RunResult {
         outcome: kill_switch::BUDGET_OUTCOME.into(),
         exit_code: None,
         session_id: None,
         usage: Default::default(),
         usage_raw: Vec::new(),
-        snippet: unreadable_reason(error),
+        snippet: reason,
         classified: None,
         stderr: String::new(),
     }
@@ -132,18 +144,35 @@ fn cap_provider_turns(spent: &kill_switch::Totals, limits: &Limits, provider: &m
 /// that within the turns the task has left, so Grok runs summed over the
 /// task never get more model turns than `max_turns_total`. Charged before
 /// the CLI starts, so a run cut short (a shutdown, a cancel) still counts.
+/// A charge that cannot be stored is an error: the caller does not start
+/// the run. A run whose CLI then fails to spawn gets the charge back
+/// (`uncharge_unspawned`).
 pub(super) fn charge_grok_turns(
     db: &Db,
     run_id: i64,
     limits: &Limits,
     provider: &Provider,
     stdio: bool,
-) {
+) -> Result<()> {
     if provider.kind != "grok" || limits.max_turns_total.is_none() {
-        return;
+        return Ok(());
     }
     db.set_run_turns(run_id, grok_turn_cap(provider, stdio))
-        .or_log("db.set_run_turns");
+        .context("store the Grok turn charge for the kill-switch")
+}
+
+/// After a run that ended in an error: a CLI that never spawned (no pid
+/// stored) used no turns, so its Grok charge is dropped and a failover is
+/// not refused for turns nobody took.
+pub(super) fn uncharge_unspawned(db: &Db, run_id: i64) {
+    match db.uncharge_unspawned_run(run_id) {
+        Ok(true) => tracing::info!(
+            run_id,
+            "kill-switch: the CLI never started; turn charge dropped"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(run_id, "db.uncharge_unspawned_run: {e:#}"),
+    }
 }
 
 /// The `--max-turns` a Grok Build run gets. The stdio path builds it from
@@ -533,7 +562,7 @@ mod tests {
             // Charged as it starts; a cut-short run (no usage, no turns
             // reported) keeps the charge, and the turn the run reports
             // later never lowers it.
-            charge_grok_turns(&db, run, &limits, &grok, true);
+            charge_grok_turns(&db, run, &limits, &grok, true).unwrap();
             db.set_run_turns(run, 1).unwrap();
             given.push(u64::from(Config::worker_max_turns(&grok)));
         }
@@ -555,7 +584,7 @@ mod tests {
         assert_eq!(grok_turn_cap(&headless, false), 4);
         // Not grok, or no turn total: nothing is charged.
         let run = db.start_run("k", "claude", "m").unwrap();
-        charge_grok_turns(&db, run, &limits, &Provider::test_stub("claude"), true);
+        charge_grok_turns(&db, run, &limits, &Provider::test_stub("claude"), true).unwrap();
         let grok_run = db.start_run("k", "grok", "m").unwrap();
         let tokens_only = Limits {
             max_tokens: Some(10),
@@ -567,8 +596,22 @@ mod tests {
             &tokens_only,
             &Provider::test_stub("grok"),
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(db.task_spend("k").unwrap().turns, 50);
+        // A CLI that never spawned (no pid stored) gets its charge back; one
+        // that started keeps it.
+        let mut grok = Provider::test_stub("grok");
+        grok.max_turns = 7;
+        let unspawned = db.start_run("k", "grok", "m").unwrap();
+        charge_grok_turns(&db, unspawned, &limits, &grok, true).unwrap();
+        let spawned = db.start_run("k", "grok", "m").unwrap();
+        charge_grok_turns(&db, spawned, &limits, &grok, true).unwrap();
+        db.set_run_pid_with_token(spawned, 4242, None).unwrap();
+        assert_eq!(db.task_spend("k").unwrap().turns, 64);
+        uncharge_unspawned(&db, unspawned);
+        uncharge_unspawned(&db, spawned);
+        assert_eq!(db.task_spend("k").unwrap().turns, 57);
     }
 
     /// #667: a spend that cannot be read fails closed: no guard and no

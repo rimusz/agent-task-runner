@@ -729,6 +729,18 @@ impl Db {
         Ok(())
     }
 
+    /// Drop the turns charged to a run whose CLI never started (no pid was
+    /// stored: the spawn failed). True when a charge was dropped (#667).
+    pub fn uncharge_unspawned_run(&self, run_id: i64) -> Result<bool> {
+        let conn = self.lock();
+        let n = conn.execute(
+            "UPDATE runs SET turns = 0 WHERE id = ?1 AND turns > 0
+             AND (pid IS NULL OR pid = 0)",
+            params![run_id],
+        )?;
+        Ok(n > 0)
+    }
+
     /// A run that used tokens but reported no turns counts as one turn.
     pub fn ensure_run_turn(&self, run_id: i64) -> Result<()> {
         let conn = self.lock();

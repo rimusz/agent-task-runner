@@ -1693,7 +1693,7 @@ async fn launch_and_run_cli(
     let limits = super::kill::limits_for(&prep.cfg, &prep.task, &prep.provider);
     let guard = match limits.as_ref() {
         Some(l) => super::kill::prepare_run(&shared.db, &key, l, &mut prep.provider)
-            .map_err(|e| format!("{e:#}")),
+            .map_err(|e| Box::new(super::kill::spend_unreadable(&format!("{e:#}")))),
         None => Ok(None),
     };
     let cfg = &prep.cfg;
@@ -1754,12 +1754,23 @@ async fn launch_and_run_cli(
             kill
         }
     };
+    // #667: a Grok run is charged its whole turn cap before it starts, so a
+    // run that shutdown or a cancel cuts short still counts. A spend that
+    // cannot be read, or a charge that cannot be stored, starts no CLI.
+    let guard = guard.and_then(|g| {
+        if let Some(l) = limits.as_ref() {
+            let stdio = runner::uses_grok_stdio(cfg, provider, new_session, fork_from.as_deref());
+            super::kill::charge_grok_turns(&shared.db, run_id, l, provider, stdio)
+                .map_err(|e| Box::new(super::kill::charge_unstored(&format!("{e:#}"))))?;
+        }
+        Ok(g)
+    });
     let guard = match guard {
         Ok(g) => g,
-        Err(e) => {
-            tracing::warn!(task = %key, run_id, "kill-switch: {e}; the CLI is not started");
+        Err(stopped) => {
+            tracing::warn!(task = %key, run_id, "kill-switch: {}; the CLI is not started", stopped.snippet);
             return Ok(RunExecution {
-                result: Ok(super::kill::spend_unreadable(&e)),
+                result: Ok(*stopped),
                 pid_slot,
                 _own_entry: own_entry,
                 main_guard: None,
@@ -1872,12 +1883,6 @@ async fn launch_and_run_cli(
             "assistant turn: prompt ready, starting the CLI"
         );
     }
-    // #667: a Grok run is charged its whole turn cap as it starts, so a run
-    // that shutdown or a cancel cuts short still counts.
-    if let Some(l) = limits.as_ref() {
-        let stdio = runner::uses_grok_stdio(cfg, provider, new_session, fork_from.as_deref());
-        super::kill::charge_grok_turns(&shared.db, run_id, l, provider, stdio);
-    }
     let cli_started = std::time::Instant::now();
     let result = runner::run_cli_with_options(
         &shared.db,
@@ -1908,6 +1913,9 @@ async fn launch_and_run_cli(
         guard,
     )
     .await;
+    if limits.is_some() && result.is_err() {
+        super::kill::uncharge_unspawned(&shared.db, run_id);
+    }
     if assistant {
         tracing::info!(
             run_id,

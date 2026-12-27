@@ -1,5 +1,6 @@
 use super::*;
 use crate::util::ResultLogExt;
+use anyhow::Context;
 use tracing::Instrument;
 
 pub(super) enum ReviewAfter {
@@ -64,10 +65,22 @@ pub(super) async fn maybe_review(
     let dir_ws = crate::task::WorkspaceKind::parse(&task.workspace_kind).ok()
         == Some(crate::task::WorkspaceKind::Dir);
     let files_dir = runner::runtime_files_dir(&cfg.state_db, key, wt, dir_ws);
-    // #667: charged as it starts, like a worker run.
+    // #667: charged before it starts, like a worker run; a charge that
+    // cannot be stored starts no review.
     if let Some(l) = limits.as_ref() {
         let stdio = runner::uses_grok_stdio(cfg, &driver, true, None);
-        super::kill::charge_grok_turns(&shared.db, run_id, l, &driver, stdio);
+        if let Err(e) = super::kill::charge_grok_turns(&shared.db, run_id, l, &driver, stdio) {
+            tracing::warn!(task = %key, "review skipped: kill-switch: {e:#}");
+            shared
+                .db
+                .finish_run(run_id, "failed", None)
+                .or_log("db.finish_run");
+            shared
+                .db
+                .finish_turn(turn_id, "failed")
+                .or_log("db.finish_turn");
+            return Ok(ReviewAfter::Skip);
+        }
     }
     let result = runner::run_cli_with_options(
         &shared.db,
@@ -99,6 +112,7 @@ pub(super) async fn maybe_review(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("review: {e:#}");
+            super::kill::uncharge_unspawned(&shared.db, run_id);
             shared
                 .db
                 .finish_run(run_id, "failed", None)
@@ -115,7 +129,8 @@ pub(super) async fn maybe_review(
         .finish_run(run_id, &result.outcome, result.exit_code)?;
     shared.db.finish_turn(turn_id, &result.outcome)?;
     // Its usage is stored whatever the limits (#667): its tokens and turns
-    // count toward the task's kill-switch totals.
+    // count toward the task's kill-switch totals. A write that fails is an
+    // error, as on a worker run, not a review that cost nothing.
     super::execute::record_run_usage(
         &shared.db,
         run_id,
@@ -125,7 +140,7 @@ pub(super) async fn maybe_review(
         false,
         false,
     )
-    .or_log("review usage");
+    .context("store the review's usage")?;
     shared
         .db
         .ensure_run_turn(run_id)

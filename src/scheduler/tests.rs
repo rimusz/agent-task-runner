@@ -5527,6 +5527,18 @@ cli = "{rev}"
         assert_eq!(db.list_runs(Some(key)).unwrap().len(), runs, "{key}");
         assert_eq!(db.task_spend(key).unwrap().tokens, tokens, "{key}");
     }
+    // A review whose usage cannot be stored is an error, as on a worker
+    // run, not a review that cost nothing.
+    rusqlite::Connection::open(dir.path().join("s.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE usage")
+        .unwrap();
+    let task = db.get_task("open").unwrap().unwrap();
+    let err = maybe_review(&shared, &cfg, "open", &task, &unlimited, wt, false)
+        .await
+        .err()
+        .expect("the usage write fails");
+    assert!(format!("{err:#}").contains("review's usage"), "{err:#}");
 }
 
 /// #665: the built-in review is another start of the task. With the budget
