@@ -6,9 +6,13 @@ use super::*;
 use crate::kill_switch::{self, Limits, RunGuard, Stop};
 use crate::util::ResultLogExt;
 
-/// Classified runs read back for the loop cutoff (a streak longer than any
-/// sensible `max_repeated_failures` stops long before this).
+/// Classified runs read back for the loop cutoff: enough for a streak of
+/// `max` identical failures, and never fewer than this.
 const PAST_RUNS: usize = 64;
+
+fn history_for(max: u32) -> usize {
+    PAST_RUNS.max(usize::try_from(max).unwrap_or(usize::MAX))
+}
 
 /// The limits for `task` on `provider`, or `None` when the kill-switch does
 /// not apply (chat and TUI sessions, nothing configured).
@@ -35,7 +39,7 @@ pub(super) fn before_start(db: &Db, key: &str, limits: &Limits) -> Result<Option
         }
     }
     if let Some(max) = limits.max_repeated_failures {
-        let past = db.past_failures(key, None, PAST_RUNS)?;
+        let past = db.past_failures(key, None, history_for(max))?;
         if let Some(stop) = kill_switch::loop_before_start(max, &past) {
             return Ok(Some(stop));
         }
@@ -169,8 +173,9 @@ pub(super) struct Ended<'a> {
     pub outcome: &'a str,
     pub snippet: &'a str,
     pub stderr: &'a str,
-    /// The run resumed a session it already had.
-    pub resumed: bool,
+    /// The session the run resumed (`provider/session`), `None` for a
+    /// fresh one.
+    pub resumed: Option<String>,
     pub worktree: Option<&'a std::path::Path>,
 }
 
@@ -215,7 +220,8 @@ pub(super) fn after_run(
         }
         _ => None,
     };
-    let earlier = db.past_failures(key, Some(run.run_id), PAST_RUNS)?;
+    let history = history_for(limits.max_repeated_failures.unwrap_or(0));
+    let earlier = db.past_failures(key, Some(run.run_id), history)?;
     db.set_run_failure(run.run_id, &signature, progress.as_deref())?;
     if !failed {
         return Ok(None);
@@ -231,7 +237,7 @@ pub(super) fn after_run(
             max,
             &signature,
             progress.as_deref(),
-            run.resumed,
+            run.resumed.as_deref(),
             &earlier,
         ));
     }

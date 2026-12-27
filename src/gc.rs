@@ -1041,6 +1041,8 @@ cli = "/bin/true"
         let rid = shared.db.start_run("demo-1", "claude", "m").unwrap();
         shared.db.finish_run(rid, "success", Some(0)).unwrap();
         shared.db.set_run_times(rid, &old(10), &old(10)).unwrap();
+        // Finished: a queued task's current window is kept (#665).
+        shared.db.set_status("demo-1", "waiting").unwrap();
         shared
             .db
             .insert_event_at(rid, "assistant", "{}", &old(10))

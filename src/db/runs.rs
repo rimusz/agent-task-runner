@@ -29,6 +29,17 @@ pub(super) fn read_start_token_with(
     None
 }
 
+/// Runs history cleanup may drop: ended before `?1`, and not part of the
+/// current wall-clock window of a task that can still start without a new
+/// turn (queued, running, held, failed, needs attention), so the kill-switch
+/// spend and turn totals (#665) survive `run_retention` and
+/// `atr gc --history-older-than`. A finished (`waiting`) or cancelled task's
+/// next start comes with a new turn, which opens a new window anyway.
+const PRUNABLE_RUN: &str = "ended IS NOT NULL AND ended < ?1 AND NOT EXISTS (
+    SELECT 1 FROM tasks t WHERE t.key = runs.task_key
+    AND t.status NOT IN ('waiting', 'done', 'cancelled')
+    AND runs.started >= t.clock_started)";
+
 impl Db {
     /// Keep-warm: (provider, ended, input + cache_read + cache_write) of the
     /// task's last finished run.
@@ -575,8 +586,7 @@ impl Db {
         let conn = self.lock();
         if dry_run {
             let n: i64 = conn.query_row(
-                r#"SELECT COUNT(*) FROM runs
-                   WHERE ended IS NOT NULL AND ended < ?1"#,
+                &format!("SELECT COUNT(*) FROM runs WHERE {PRUNABLE_RUN}"),
                 params![before],
                 |r| r.get(0),
             )?;
@@ -589,32 +599,29 @@ impl Db {
         let tx =
             fk.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let n: i64 = tx.query_row(
-            r#"SELECT COUNT(*) FROM runs
-               WHERE ended IS NOT NULL AND ended < ?1"#,
+            &format!("SELECT COUNT(*) FROM runs WHERE {PRUNABLE_RUN}"),
             params![before],
             |r| r.get(0),
         )?;
         if n > 0 {
             tx.execute(
-                r#"DELETE FROM events WHERE run_id IN (
-                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
-                   )"#,
+                &format!(
+                    "DELETE FROM events WHERE run_id IN (SELECT id FROM runs WHERE {PRUNABLE_RUN})"
+                ),
                 params![before],
             )?;
             tx.execute(
-                r#"DELETE FROM turns WHERE run_id IN (
-                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
-                   )"#,
+                &format!(
+                    "DELETE FROM turns WHERE run_id IN (SELECT id FROM runs WHERE {PRUNABLE_RUN})"
+                ),
                 params![before],
             )?;
             tx.execute(
-                r#"DELETE FROM verify_results WHERE run_id IN (
-                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
-                   )"#,
+                &format!("DELETE FROM verify_results WHERE run_id IN (SELECT id FROM runs WHERE {PRUNABLE_RUN})"),
                 params![before],
             )?;
             tx.execute(
-                "DELETE FROM runs WHERE ended IS NOT NULL AND ended < ?1",
+                &format!("DELETE FROM runs WHERE {PRUNABLE_RUN}"),
                 params![before],
             )?;
         }
@@ -785,7 +792,8 @@ impl Db {
     ) -> Result<Vec<crate::kill_switch::PastRun>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT r.failure_sig, r.progress FROM runs r JOIN tasks t ON t.key = r.task_key
+            "SELECT r.failure_sig, r.progress, r.provider, r.session_id
+             FROM runs r JOIN tasks t ON t.key = r.task_key
              WHERE r.task_key = ?1 AND r.started >= t.clock_started
                AND r.failure_sig IS NOT NULL AND r.id != ?2
              ORDER BY r.id DESC LIMIT ?3",
@@ -800,6 +808,10 @@ impl Db {
                 Ok(crate::kill_switch::PastRun {
                     signature: r.get::<_, String>(0)?,
                     progress: r.get::<_, Option<String>>(1)?,
+                    session: crate::kill_switch::session_identity(
+                        &r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?.as_deref(),
+                    ),
                 })
             },
         )?;

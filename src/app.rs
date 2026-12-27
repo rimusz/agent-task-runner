@@ -490,13 +490,7 @@ impl Shared {
         }
         if !opts.kill_switch.normalized().is_off() {
             // A follow-up sets the keys it names; the task keeps the rest.
-            let current = self
-                .db
-                .get_task(key)?
-                .map(|t| t.kill_switch)
-                .unwrap_or_default();
-            let merged = opts.kill_switch.normalized().or(current);
-            self.db.set_task_kill_switch(key, &merged)?;
+            self.db.merge_task_kill_switch(key, &opts.kill_switch)?;
         }
         if let Some(mut d) = scope_decision {
             // A new loop list on an existing task keeps a whole-suite first

@@ -48,6 +48,8 @@ pub struct CompareSpec {
     pub labels: String,
     /// Exactly two distinct provider names, in arm order.
     pub providers: Vec<String>,
+    /// Per-task kill-switch limits (#665), set on each arm (and the parent).
+    pub kill_switch: crate::kill_switch::Limits,
 }
 
 /// The arm key for `suffix` under `parent`.
@@ -119,6 +121,10 @@ pub fn create(db: &Db, spec: &CompareSpec) -> Result<Vec<String>> {
     if !spec.labels.is_empty() {
         db.set_task_labels(&spec.key, &spec.labels)?;
     }
+    let limits = spec.kill_switch.normalized();
+    if !limits.is_off() {
+        db.set_task_kill_switch(&spec.key, &limits)?;
+    }
     db.enqueue_message(&spec.key, &spec.message, "compare")?;
     db.set_status(&spec.key, "waiting")?;
 
@@ -144,6 +150,9 @@ pub fn create(db: &Db, spec: &CompareSpec) -> Result<Vec<String>> {
         }
         db.set_provider_session(&key, Some(provider), None)?;
         db.set_pin_strict(&key, true)?;
+        if !limits.is_off() {
+            db.set_task_kill_switch(&key, &limits)?;
+        }
         db.enqueue_message(&key, &spec.message, "compare")?;
         keys.push(key);
     }
@@ -967,10 +976,39 @@ mod tests {
                 output_kind: "reply".into(),
                 output_spec: String::new(),
                 providers: vec!["claude".into(), "codex".into()],
+                kill_switch: Default::default(),
             },
         )
         .unwrap_err();
         assert!(err.to_string().contains("cmp-a"), "{err:#}");
         assert!(db.get_task("cmp").unwrap().is_none());
+    }
+
+    /// #665: `atr add --compare` keeps the task's kill-switch limits on the
+    /// parent and on both arms.
+    #[test]
+    fn create_sets_the_kill_switch_on_parent_and_arms() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let limits = crate::kill_switch::Limits {
+            max_tokens: Some(1000),
+            ..Default::default()
+        };
+        let keys = create(
+            &db,
+            &CompareSpec {
+                key: "cmp".into(),
+                repo: "/tmp/r".into(),
+                message: "m".into(),
+                providers: vec!["claude".into(), "codex".into()],
+                kill_switch: limits,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for key in keys.iter().map(String::as_str).chain(["cmp"]) {
+            let t = db.get_task(key).unwrap().unwrap();
+            assert_eq!(t.kill_switch, limits, "{key}");
+        }
     }
 }

@@ -2820,7 +2820,11 @@ fn kill_switch_stopped(
         outcome: &eval.final_outcome,
         snippet: &result.snippet,
         stderr: &result.stderr,
-        resumed: !sess.new_session && sess.session.as_deref().is_some_and(|s| !s.is_empty()),
+        resumed: if sess.new_session {
+            None
+        } else {
+            crate::kill_switch::session_identity(&provider.name, sess.session.as_deref())
+        },
         worktree: (resolved.ws_kind == crate::task::WorkspaceKind::Git).then_some(ws.wt.as_path()),
     };
     let Some(stop) = super::kill::after_run(&shared.db, &task.key, limits.as_ref(), &ended)? else {

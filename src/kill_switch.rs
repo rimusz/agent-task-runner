@@ -375,15 +375,27 @@ pub struct PastRun {
     pub signature: String,
     /// Work-tree fingerprint at the end of the run; `None` = not taken.
     pub progress: Option<String>,
+    /// `provider/session` the run used; `None` = no session known.
+    pub session: Option<String>,
+}
+
+/// The identity [`loop_stop`] compares sessions by.
+pub fn session_identity(provider: &str, session: Option<&str>) -> Option<String> {
+    session
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{provider}/{s}"))
 }
 
 /// The loop decision for a run that just ended with `signature`.
 /// `earlier` is the task's classified runs before it, newest first.
+/// `resumed` is the session the run resumed (`provider/session`), if any:
+/// the no-progress cutoff applies only when the run before it failed the
+/// same way in that same session.
 pub fn loop_stop(
     max: u32,
     signature: &str,
     progress: Option<&str>,
-    resumed: bool,
+    resumed: Option<&str>,
     earlier: &[PastRun],
 ) -> Option<Stop> {
     if signature.is_empty() || max == 0 {
@@ -402,10 +414,12 @@ pub fn loop_stop(
             no_progress: false,
         });
     }
-    let stuck = resumed
+    let stuck = resumed.is_some()
         && progress.is_some()
         && earlier.first().is_some_and(|prev| {
-            prev.signature == signature && prev.progress.as_deref() == progress
+            prev.signature == signature
+                && prev.progress.as_deref() == progress
+                && prev.session.as_deref() == resumed
         });
     stuck.then(|| Stop::Loop {
         count,
@@ -696,6 +710,7 @@ mod tests {
         PastRun {
             signature: sig.into(),
             progress: progress.map(str::to_string),
+            session: Some("grok/s1".into()),
         }
     }
 
@@ -708,7 +723,7 @@ mod tests {
             past(sig, None),
             past("failed: other", None),
         ];
-        let stop = loop_stop(3, sig, None, false, &earlier).expect("3 in a row");
+        let stop = loop_stop(3, sig, None, None, &earlier).expect("3 in a row");
         assert_eq!(
             stop,
             Stop::Loop {
@@ -720,18 +735,19 @@ mod tests {
         );
         // A success in between breaks the streak.
         let broken = [past(sig, None), past("", None), past(sig, None)];
-        assert_eq!(loop_stop(3, sig, None, false, &broken), None);
+        assert_eq!(loop_stop(3, sig, None, None, &broken), None);
         // A different failure does not count.
-        assert_eq!(loop_stop(2, "failed: new", None, false, &earlier), None);
+        assert_eq!(loop_stop(2, "failed: new", None, None, &earlier), None);
         // A run that did not fail never trips it.
-        assert_eq!(loop_stop(1, "", None, false, &earlier), None);
+        assert_eq!(loop_stop(1, "", None, None, &earlier), None);
     }
 
     #[test]
     fn resume_with_no_progress_and_the_same_error_is_a_loop() {
         let sig = "stalled";
         let earlier = [past(sig, Some("tree-a"))];
-        let stop = loop_stop(5, sig, Some("tree-a"), true, &earlier).expect("no progress");
+        let stop =
+            loop_stop(5, sig, Some("tree-a"), Some("grok/s1"), &earlier).expect("no progress");
         assert!(matches!(
             stop,
             Stop::Loop {
@@ -742,9 +758,23 @@ mod tests {
         ));
         assert!(stop.describe("grok").contains("made no progress"));
         // The tree changed: progress.
-        assert_eq!(loop_stop(5, sig, Some("tree-b"), true, &earlier), None);
-        // Not a resume (fresh session or another provider).
-        assert_eq!(loop_stop(5, sig, Some("tree-a"), false, &earlier), None);
+        assert_eq!(
+            loop_stop(5, sig, Some("tree-b"), Some("grok/s1"), &earlier),
+            None
+        );
+        // Not a resume (fresh session).
+        assert_eq!(loop_stop(5, sig, Some("tree-a"), None, &earlier), None);
+        // A resume of another session than the failed run's (a failover
+        // back to an older session on another provider).
+        assert_eq!(
+            loop_stop(5, sig, Some("tree-a"), Some("claude/s0"), &earlier),
+            None
+        );
+        assert_eq!(
+            session_identity("grok", Some("s1")).as_deref(),
+            Some("grok/s1")
+        );
+        assert_eq!(session_identity("grok", Some("")), None);
     }
 
     #[test]

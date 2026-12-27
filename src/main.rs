@@ -1727,6 +1727,7 @@ async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
                 title: title.clone(),
                 labels: String::new(),
                 providers,
+                kill_switch: kill_switch.limits(),
             },
         )?;
         if let Some(g) = claim_guard.as_mut() {

@@ -157,6 +157,15 @@ impl Db {
         )?;
         ddl(conn, "ALTER TABLE runs ADD COLUMN failure_sig TEXT")?;
         ddl(conn, "ALTER TABLE runs ADD COLUMN progress TEXT")?;
+        // Runs from before the column count one turn when they used tokens,
+        // the same fallback a finished run gets, so a window open across the
+        // upgrade keeps its turn total.
+        conn.execute(
+            "UPDATE runs SET turns = 1 WHERE turns = 0
+             AND EXISTS (SELECT 1 FROM usage u WHERE u.run_id = runs.id
+                         AND u.input + u.output + u.cache_read > 0)",
+            [],
+        )?;
         Ok(())
     }
 

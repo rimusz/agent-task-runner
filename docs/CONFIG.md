@@ -2164,7 +2164,9 @@ prepares the tree.
 ### Per-task kill-switch
 
 A hard per-task limit on spend and loops (#665). Every key is optional and
-off when unset (or `0`): a config without them behaves as before. They are
+off when no level sets it: a config without them behaves as before. `0` means
+"not set at this level", not "no limit": a task or label `0` inherits the
+label or provider value. They are
 per task, not per run: `max_tokens`, `max_cost_usd` and `max_turns_total` sum
 every run of the task since its wall clock last started (the same window as
 `task_timeout`: `atr retry` or a new message on a finished task starts it
@@ -2195,7 +2197,17 @@ max_turns_total = 200
 Per task: `atr add` / `atr submit` `--max-tokens N`, `--max-cost-usd USD`,
 `--max-turns-total N`, `--max-repeated-failures N`, or the same keys in the
 HTTP `POST /tasks` / `POST /tasks/<key>/messages` body and the MCP
-`add_task` arguments.
+`add_task` arguments. A follow-up message sets the keys it names and keeps
+the task's others; a `0` or missing key leaves the task's value as it is
+(there is no way to unset a task-level limit, only to raise it).
+
+**Raising a limit.** For a task-level limit, send a follow-up with a higher
+value (`atr submit <key> --max-tokens N "..."` or the same key on
+`POST /tasks/<key>/messages`): the follow-up starts a new window and queues
+the task, so no retry is needed. For a label or provider limit, change the
+config, then `atr retry <key>`. History cleanup (`run_retention`,
+`atr gc --history-older-than`) keeps the runs of a task's current window
+while the task can still start, so the totals survive it.
 
 **Enforcement.** A CLI that streams usage events while it runs is stopped
 when the task total reaches a limit: unless it ends by itself within
