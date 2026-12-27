@@ -29,6 +29,23 @@ pub struct RunResult {
     pub stderr: String,
 }
 
+/// The context of a CLI that could not be spawned, so a caller can tell it
+/// from an error after the CLI started (`err.downcast_ref::<SpawnFailed>()`).
+/// Displays as its message.
+#[derive(Debug)]
+pub struct SpawnFailed(pub String);
+
+impl std::fmt::Display for SpawnFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// True when `err` is a CLI that never spawned.
+pub fn is_spawn_failure(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SpawnFailed>().is_some()
+}
+
 pub fn kill_group(pid: u32, sig: i32) {
     unsafe {
         libc::kill(-(pid as i32), sig);
@@ -1079,8 +1096,13 @@ pub(crate) async fn run_cli_with_options(
     // lock directory was removed.
     let _track = crate::runnerlock::RunTrack::start(cfg, task_key, inflight_pid.clone());
 
-    let mut child = crate::util::retry_exec_busy(|| cmd.spawn())
-        .with_context(|| format!("spawn {} ({})", spec.program.display(), provider.name))?;
+    let mut child = crate::util::retry_exec_busy(|| cmd.spawn()).with_context(|| {
+        SpawnFailed(format!(
+            "spawn {} ({})",
+            spec.program.display(),
+            provider.name
+        ))
+    })?;
     let pid = child.id().unwrap_or(0);
     // On record until this function returns: the session of this CLI is
     // followed only while the pid is still its own (#659).

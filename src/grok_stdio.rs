@@ -75,9 +75,9 @@ pub async fn run(
         });
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn grok agent stdio ({})", provider.name))?;
+    let mut child = cmd.spawn().with_context(|| {
+        crate::runner::SpawnFailed(format!("spawn grok agent stdio ({})", provider.name))
+    })?;
     let spawned = Instant::now();
     let pid = child.id().unwrap_or(0);
     if pid > 0 {

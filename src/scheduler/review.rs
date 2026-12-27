@@ -1,5 +1,6 @@
 use super::*;
 use crate::util::ResultLogExt;
+use anyhow::Context;
 use tracing::Instrument;
 
 pub(super) enum ReviewAfter {
@@ -14,6 +15,7 @@ pub(super) async fn maybe_review(
     cfg: &Config,
     key: &str,
     task: &crate::db::Task,
+    worker: &Provider,
     wt: &std::path::Path,
     assistant: bool,
 ) -> Result<ReviewAfter> {
@@ -32,17 +34,26 @@ pub(super) async fn maybe_review(
     // #665: the review is another start of the task. With its budget or
     // loop limit used up it does not start (the worker's result stands);
     // otherwise it runs under the same guard and turn cap as a worker run.
-    let limits = super::kill::limits_for(cfg, task, &driver);
+    // The limits are the worker's (task, label, the worker's provider), so
+    // a limit set only on the worker's `[[provider]]` covers it too (#667).
+    // A spend that cannot be read does not start it either.
+    let limits = super::kill::review_limits(cfg, task, worker, &driver);
+    let mut guard = None;
     if let Some(limits) = limits.as_ref() {
-        if let Some(stop) = super::kill::before_start(&shared.db, key, limits)? {
-            tracing::warn!(task = %key, "review skipped: {}", stop.describe(&driver.name));
-            return Ok(ReviewAfter::Skip);
+        let ready = match super::kill::before_start(&shared.db, key, limits) {
+            Ok(Some(stop)) => Err(stop.describe(&driver.name)),
+            Ok(None) => super::kill::prepare_run(&shared.db, key, limits, &mut driver)
+                .map_err(|e| format!("kill-switch: {e:#}")),
+            Err(e) => Err(format!("kill-switch: {e:#}")),
+        };
+        match ready {
+            Ok(g) => guard = g,
+            Err(why) => {
+                tracing::warn!(task = %key, "review skipped: {why}");
+                return Ok(ReviewAfter::Skip);
+            }
         }
-        super::kill::cap_provider_turns(&shared.db, key, limits, &mut driver);
     }
-    let guard = limits
-        .as_ref()
-        .and_then(|l| super::kill::run_guard(&shared.db, key, l));
     let diff = git_diff(wt);
     let prompt = crate::review::review_prompt(key, &diff);
     let run_id = shared.db.start_run(key, &driver.name, &driver.model)?;
@@ -54,6 +65,23 @@ pub(super) async fn maybe_review(
     let dir_ws = crate::task::WorkspaceKind::parse(&task.workspace_kind).ok()
         == Some(crate::task::WorkspaceKind::Dir);
     let files_dir = runner::runtime_files_dir(&cfg.state_db, key, wt, dir_ws);
+    // #667: charged before it starts, like a worker run; a charge that
+    // cannot be stored starts no review.
+    if let Some(l) = limits.as_ref() {
+        let stdio = runner::uses_grok_stdio(cfg, &driver, true, None);
+        if let Err(e) = super::kill::charge_grok_turns(&shared.db, run_id, l, &driver, stdio) {
+            tracing::warn!(task = %key, "review skipped: kill-switch: {e:#}");
+            shared
+                .db
+                .finish_run(run_id, "failed", None)
+                .or_log("db.finish_run");
+            shared
+                .db
+                .finish_turn(turn_id, "failed")
+                .or_log("db.finish_turn");
+            return Ok(ReviewAfter::Skip);
+        }
+    }
     let result = runner::run_cli_with_options(
         &shared.db,
         cfg,
@@ -84,6 +112,7 @@ pub(super) async fn maybe_review(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("review: {e:#}");
+            super::kill::uncharge_unspawned(&shared.db, run_id, &e);
             shared
                 .db
                 .finish_run(run_id, "failed", None)
@@ -99,23 +128,23 @@ pub(super) async fn maybe_review(
         .db
         .finish_run(run_id, &result.outcome, result.exit_code)?;
     shared.db.finish_turn(turn_id, &result.outcome)?;
-    if limits.is_some() {
-        // Its tokens and turns count toward the task's kill-switch totals.
-        super::execute::record_run_usage(
-            &shared.db,
-            run_id,
-            Some(turn_id),
-            &driver,
-            &result,
-            false,
-            false,
-        )
-        .or_log("review usage");
-        shared
-            .db
-            .ensure_run_turn(run_id)
-            .or_log("db.ensure_run_turn");
-    }
+    // Its usage is stored whatever the limits (#667): its tokens and turns
+    // count toward the task's kill-switch totals. A write that fails is an
+    // error, as on a worker run, not a review that cost nothing.
+    super::execute::record_run_usage(
+        &shared.db,
+        run_id,
+        Some(turn_id),
+        &driver,
+        &result,
+        false,
+        false,
+    )
+    .context("store the review's usage")?;
+    shared
+        .db
+        .ensure_run_turn(run_id)
+        .or_log("db.ensure_run_turn");
     if result.outcome != "success" {
         tracing::warn!(outcome = %result.outcome, "review skipped");
         return Ok(ReviewAfter::Skip);

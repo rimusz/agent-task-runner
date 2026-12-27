@@ -2176,7 +2176,7 @@ again), resumes and provider failovers included.
 |-----|---------------------|
 | `max_tokens` | input + output tokens reach N (prompt-cache reads and writes do not count; the same tokens as a `[[provider.quota]]` window with `unit = "tokens"`) |
 | `max_cost_usd` | the cost the CLI reports reaches this many USD (a subscription CLI that reports no cost never trips it) |
-| `max_turns_total` | agent turns reach N (the highest `num_turns` a run reports, else one per turn event: a codex `turn.completed`, an opencode `step_finish`, an agy finished step; a run that used tokens but reported no turns counts as one) |
+| `max_turns_total` | agent turns reach N (the highest `num_turns` a run reports, else one per turn event: a codex `turn.completed`, an opencode `step_finish`, an agy finished step, or an agy plain JSON result's `num_turns` when it has no step; a run that used tokens but reported no turns counts as one; a Grok Build run counts as the whole `--max-turns` it was given, see below) |
 | `max_repeated_failures` | the same failure ends N runs in a row (`verify_failed` included), or a resume of the same session fails the same way with no change to the work tree (HEAD, diff, and the size and time of untracked files) |
 
 Precedence is **task > label > provider**, key by key, like the cap fields
@@ -2222,14 +2222,28 @@ after the run and before any resume, retry or failover, and the next start
 is refused. As a second line of defence, a `--max-turns` the run already
 passes (a plan or review run, `args`) is lowered to the turns the task has
 left, and a Grok Build run (which always gets one) gets at most that many; no
-other budget flag is added (atr does not rely on one). A failure signature is the run outcome plus the
+other budget flag is added (atr does not rely on one). Grok Build reports no
+turn count, so under `max_turns_total` each Grok run counts as the whole
+`--max-turns` it was given, from the moment it starts (a run cut short by a
+shutdown or a cancel still counts; a CLI that fails to spawn gets the charge
+back), whether it used them all or not: Grok runs summed
+over the task never get more model turns than `max_turns_total`, and a task
+can stop before it used them all. A
+spend that cannot be read, or a Grok turn charge that cannot be stored (a
+database error), before a start or as the run is readied, fails closed: the run is not started and the task ends
+`budget_exceeded`, like any other kill-switch stop. A failure signature is the run outcome plus the
 first line of its message (else the last stderr line) with numbers and long
 hex ids blanked; delivered work (`success`, `checked`), `limit`, `auth` and
 cancels never count. A run that delivered is settled as usual even past a
 limit: the limit then refuses the next start. The built-in `[review]` run is
-a start too: with the budget used up it is skipped (the worker's result
-stands); otherwise it runs under the same mid-run stop and turn cap, and its
-tokens and turns count toward the task's totals.
+a start too, under the worker's limits (task, label, the worker's
+`[[provider]]`, then any key only the review driver's `[[provider]]` sets):
+with the budget used up, or a spend that cannot be read, it is skipped (the
+worker's result stands); otherwise it runs under the same mid-run stop and
+turn cap. Its tokens and turns are always stored and count toward the task's
+totals. The subtasks a plan creates inherit the planning task's own limits,
+key by key, unless a subtask sets that key itself; each subtask has its own
+totals.
 
 **What you see.** The task ends `failed`; the run (or a marker run, when no
 start was allowed) has outcome `budget_exceeded` or `loop_detected`, distinct

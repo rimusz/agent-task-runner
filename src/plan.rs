@@ -218,6 +218,11 @@ pub fn apply_plan(db: &Db, parent: &Task, plan: &Plan, max_subtasks: u32) -> Res
 
     db.set_task_role(&parent.key, "parent")?;
     db.set_status(&parent.key, "waiting")?;
+    // The parent's limits as stored now: a follow-up may have changed them
+    // while it planned.
+    let limits = db
+        .get_task(&parent.key)?
+        .map_or(parent.kill_switch, |t| t.kill_switch);
     let mut keys = Vec::new();
     let mut title_to_key = Vec::new();
     for (i, sub) in subs.iter().enumerate() {
@@ -234,6 +239,11 @@ pub fn apply_plan(db: &Db, parent: &Task, plan: &Plan, max_subtasks: u32) -> Res
         }
         if parent.check_only {
             db.set_check_only(&key, true)?;
+        }
+        // #667: a limit set on the planning task caps its subtasks too,
+        // unless a subtask already sets that key itself.
+        if !limits.is_off() {
+            db.inherit_task_kill_switch(&key, &limits)?;
         }
         keys.push(key.clone());
         title_to_key.push((sub.title.to_ascii_lowercase(), key));
@@ -427,6 +437,54 @@ kind = "grok"
         assert!(db.get_task("p-s2").unwrap().unwrap().check_only);
         assert!(db.get_task("p").unwrap().unwrap().check_only);
         assert_eq!(db.get_task("p").unwrap().unwrap().role, "parent");
+    }
+
+    #[test]
+    fn apply_plan_children_inherit_the_kill_switch_unless_they_set_their_own() {
+        use crate::kill_switch::Limits;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task("p", "/tmp/r", None).unwrap();
+        db.set_task_role("p", "plan").unwrap();
+        db.set_task_kill_switch(
+            "p",
+            &Limits {
+                max_tokens: Some(5000),
+                max_turns_total: Some(20),
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        // A subtask that already sets its own token limit keeps it.
+        db.upsert_task("p-s2", "/tmp/r", None).unwrap();
+        db.set_task_kill_switch(
+            "p-s2",
+            &Limits {
+                max_tokens: Some(900),
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        // The snapshot predates the limits: the stored ones count.
+        let mut parent = db.get_task("p").unwrap().unwrap();
+        parent.kill_switch = Limits::default();
+        let stored = db.get_task("p").unwrap().unwrap().kill_switch;
+        let sub = |t: &str| Subtask {
+            title: t.into(),
+            prompt: format!("do {t}"),
+            provider_hint: String::new(),
+            deps: vec![],
+        };
+        let plan = Plan {
+            subtasks: vec![sub("A"), sub("B")],
+        };
+        let kids = apply_plan(&db, &parent, &plan, 8).unwrap();
+        assert_eq!(kids, vec!["p-s1", "p-s2"]);
+        let s1 = db.get_task("p-s1").unwrap().unwrap().kill_switch;
+        assert_eq!(s1, stored);
+        let s2 = db.get_task("p-s2").unwrap().unwrap().kill_switch;
+        assert_eq!(s2.max_tokens, Some(900), "its own key stays");
+        assert_eq!(s2.max_turns_total, Some(20), "the rest is inherited");
     }
 
     #[test]

@@ -360,8 +360,11 @@ async fn prepare_task_and_provider(
     }
     // #665: a task whose budget is used up, or that keeps failing the same
     // way, does not start again (resume, retry and failover included).
+    // A spend or history that cannot be read stops it too (#667).
     if let Some(limits) = super::kill::limits_for(&cfg, &task, &provider) {
-        if let Some(stop) = super::kill::before_start(&shared.db, &key, &limits)? {
+        let stop = super::kill::before_start(&shared.db, &key, &limits)
+            .unwrap_or_else(|e| Some(super::kill::unreadable(&format!("{e:#}"))));
+        if let Some(stop) = stop {
             super::kill::settle(shared, &cfg, &task, &provider.name, None, &stop)?;
             shared.run.kick.notify_waiters();
             return Ok(None);
@@ -1685,10 +1688,14 @@ async fn launch_and_run_cli(
 ) -> Result<RunExecution> {
     let key = key.to_string();
     // #665: after the plan or review args are in, so their own
-    // `--max-turns` is lowered too.
-    if let Some(limits) = super::kill::limits_for(&prep.cfg, &prep.task, &prep.provider) {
-        super::kill::cap_provider_turns(&shared.db, &key, &limits, &mut prep.provider);
-    }
+    // `--max-turns` is lowered too. A spend that cannot be read does not
+    // start the CLI: the run ends `budget_exceeded` (#667).
+    let limits = super::kill::limits_for(&prep.cfg, &prep.task, &prep.provider);
+    let guard = match limits.as_ref() {
+        Some(l) => super::kill::prepare_run(&shared.db, &key, l, &mut prep.provider)
+            .map_err(|e| Box::new(super::kill::spend_unreadable(&format!("{e:#}")))),
+        None => Ok(None),
+    };
     let cfg = &prep.cfg;
     let assistant = prep.assistant;
     let stages = &mut prep.stages;
@@ -1745,6 +1752,32 @@ async fn launch_and_run_cli(
                 kill: kill.clone(),
             });
             kill
+        }
+    };
+    // #667: a Grok run is charged its whole turn cap before it starts, so a
+    // run that shutdown or a cancel cuts short still counts. A spend that
+    // cannot be read, or a charge that cannot be stored, starts no CLI.
+    let guard = guard.and_then(|g| {
+        if let Some(l) = limits.as_ref() {
+            let stdio = runner::uses_grok_stdio(cfg, provider, new_session, fork_from.as_deref());
+            super::kill::charge_grok_turns(&shared.db, run_id, l, provider, stdio)
+                .map_err(|e| Box::new(super::kill::charge_unstored(&format!("{e:#}"))))?;
+        }
+        Ok(g)
+    });
+    let guard = match guard {
+        Ok(g) => g,
+        Err(stopped) => {
+            tracing::warn!(task = %key, run_id, "kill-switch: {}; the CLI is not started", stopped.snippet);
+            return Ok(RunExecution {
+                result: Ok(*stopped),
+                pid_slot,
+                _own_entry: own_entry,
+                main_guard: None,
+                pre_run_tests: None,
+                prior,
+                resume_delta,
+            });
         }
     };
 
@@ -1850,8 +1883,6 @@ async fn launch_and_run_cli(
             "assistant turn: prompt ready, starting the CLI"
         );
     }
-    let guard = super::kill::limits_for(cfg, task, provider)
-        .and_then(|l| super::kill::run_guard(&shared.db, &key, &l));
     let cli_started = std::time::Instant::now();
     let result = runner::run_cli_with_options(
         &shared.db,
@@ -1882,6 +1913,9 @@ async fn launch_and_run_cli(
         guard,
     )
     .await;
+    if let (Some(_), Err(e)) = (limits.as_ref(), result.as_ref()) {
+        super::kill::uncharge_unspawned(&shared.db, run_id, e);
+    }
     if assistant {
         tracing::info!(
             run_id,
@@ -3064,7 +3098,7 @@ async fn settle_success_outcome(
         finish_plan(shared, cfg, &key, task, result, run_id)?;
     } else {
         shared.db.set_verify_retries(&key, 0)?;
-        match maybe_review(shared, cfg, &key, task, wt, assistant).await? {
+        match maybe_review(shared, cfg, &key, task, provider, wt, assistant).await? {
             ReviewAfter::Requeue => {
                 shared.db.set_status(&key, "queued")?;
                 shared.run.kick.notify_waiters();

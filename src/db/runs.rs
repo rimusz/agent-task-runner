@@ -718,13 +718,27 @@ impl Db {
     }
 
     /// Agent turns this run has taken so far (#665).
+    /// The run's turns raised to `turns`; never lowered, so the turn cap a
+    /// Grok run is charged as it starts (#667) stays.
     pub fn set_run_turns(&self, run_id: i64, turns: u64) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE runs SET turns = ?1 WHERE id = ?2",
+            "UPDATE runs SET turns = MAX(turns, ?1) WHERE id = ?2",
             params![i64::try_from(turns).unwrap_or(i64::MAX), run_id],
         )?;
         Ok(())
+    }
+
+    /// Drop the turns charged to a run whose CLI never started (no pid was
+    /// stored: the spawn failed). True when a charge was dropped (#667).
+    pub fn uncharge_unspawned_run(&self, run_id: i64) -> Result<bool> {
+        let conn = self.lock();
+        let n = conn.execute(
+            "UPDATE runs SET turns = 0 WHERE id = ?1 AND turns > 0
+             AND (pid IS NULL OR pid = 0)",
+            params![run_id],
+        )?;
+        Ok(n > 0)
     }
 
     /// A run that used tokens but reported no turns counts as one turn.

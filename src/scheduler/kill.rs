@@ -5,6 +5,7 @@
 use super::*;
 use crate::kill_switch::{self, Limits, RunGuard, Stop};
 use crate::util::ResultLogExt;
+use anyhow::Context;
 
 /// Classified runs read back for the loop cutoff: enough for a streak of
 /// `max` identical failures, and never fewer than this.
@@ -28,6 +29,24 @@ pub(super) fn limits_for(
     (!limits.is_off()).then_some(limits)
 }
 
+/// The limits of the built-in review of `task` (#667): the worker's (task,
+/// label, the worker's `[[provider]]`), then any key only the review
+/// driver's `[[provider]]` sets. `None` when nothing applies.
+pub(super) fn review_limits(
+    cfg: &Config,
+    task: &crate::db::Task,
+    worker: &Provider,
+    driver: &Provider,
+) -> Option<Limits> {
+    if kill_switch::exempt(&task.key) {
+        return None;
+    }
+    let limits = cfg
+        .kill_switch(task, worker)
+        .or(driver.kill_switch.normalized());
+    (!limits.is_off()).then_some(limits)
+}
+
 /// Before any start (a first run, a resume, a retry or a failover): a task
 /// whose budget is used up, or whose newest runs already repeat the same
 /// failure `max_repeated_failures` times, does not start again.
@@ -47,24 +66,55 @@ pub(super) fn before_start(db: &Db, key: &str, limits: &Limits) -> Result<Option
     Ok(None)
 }
 
-/// The mid-run guard: the limits plus what the task spent before this run.
-pub(super) fn run_guard(db: &Db, key: &str, limits: &Limits) -> Option<RunGuard> {
+/// Ready one run under `limits`: lower its turn cap (`cap_provider_turns`)
+/// and build the mid-run guard from what the task spent before it. Reads the
+/// spend once; a read that fails is an error, never zero spend (#667), so
+/// the caller does not start the run.
+pub(super) fn prepare_run(
+    db: &Db,
+    key: &str,
+    limits: &Limits,
+    provider: &mut Provider,
+) -> Result<Option<RunGuard>> {
     if !limits.has_budget() {
-        return None;
+        return Ok(None);
     }
+    let prior = db
+        .task_spend(key)
+        .context("read the task's spend for the kill-switch")?;
+    cap_provider_turns(&prior, limits, provider);
     // The run being started has no usage yet and 0 turns.
-    let prior = spent(db, key);
-    Some(RunGuard {
+    Ok(Some(RunGuard {
         limits: *limits,
         prior,
-    })
+    }))
 }
 
-fn spent(db: &Db, key: &str) -> kill_switch::Totals {
-    db.task_spend(key).unwrap_or_else(|e| {
-        tracing::warn!(task = %key, "db.task_spend: {e:#}");
-        kill_switch::Totals::default()
-    })
+/// The run a failed spend read ends before its CLI starts (#667): a
+/// `budget_exceeded` stop, so nothing resumes, retries or fails over.
+pub(super) fn spend_unreadable(error: &str) -> runner::RunResult {
+    not_started(unreadable_reason(error))
+}
+
+/// The run whose Grok turn charge could not be stored (#667): not started,
+/// a `budget_exceeded` stop like a spend that cannot be read.
+pub(super) fn charge_unstored(error: &str) -> runner::RunResult {
+    not_started(format!(
+        "the Grok turn charge could not be stored ({error})"
+    ))
+}
+
+fn not_started(reason: String) -> runner::RunResult {
+    runner::RunResult {
+        outcome: kill_switch::BUDGET_OUTCOME.into(),
+        exit_code: None,
+        session_id: None,
+        usage: Default::default(),
+        usage_raw: Vec::new(),
+        snippet: reason,
+        classified: None,
+        stderr: String::new(),
+    }
 }
 
 /// The second line of defence on turns (#665): a `--max-turns` the run
@@ -73,11 +123,8 @@ fn spent(db: &Db, key: &str) -> kill_switch::Totals {
 /// path builds it from `max_turns` alone, ignoring `args`), gets at most
 /// that many. Other CLIs get no budget flag added: atr does not rely on one
 /// and still counts and stops by itself.
-pub(super) fn cap_provider_turns(db: &Db, key: &str, limits: &Limits, provider: &mut Provider) {
-    if limits.max_turns_total.is_none() {
-        return;
-    }
-    let Some(left) = limits.turns_left(&spent(db, key)) else {
+fn cap_provider_turns(spent: &kill_switch::Totals, limits: &Limits, provider: &mut Provider) {
+    let Some(left) = limits.turns_left(spent) else {
         return;
     };
     let left = left.max(1);
@@ -89,6 +136,83 @@ pub(super) fn cap_provider_turns(db: &Db, key: &str, limits: &Limits, provider: 
             provider.max_turns = u32::try_from(left).unwrap_or(u32::MAX);
         }
     }
+}
+
+/// A Grok Build run under `max_turns_total` (#667), as it starts: Grok
+/// reports no turn count (a run with usage counts as one), so the run is
+/// charged the whole `--max-turns` it is given. `cap_provider_turns` keeps
+/// that within the turns the task has left, so Grok runs summed over the
+/// task never get more model turns than `max_turns_total`. Charged before
+/// the CLI starts, so a run cut short (a shutdown, a cancel) still counts.
+/// A charge that cannot be stored is an error: the caller does not start
+/// the run. A run whose CLI then fails to spawn gets the charge back
+/// (`uncharge_unspawned`).
+pub(super) fn charge_grok_turns(
+    db: &Db,
+    run_id: i64,
+    limits: &Limits,
+    provider: &Provider,
+    stdio: bool,
+) -> Result<()> {
+    if provider.kind != "grok" || limits.max_turns_total.is_none() {
+        return Ok(());
+    }
+    db.set_run_turns(run_id, grok_turn_cap(provider, stdio))
+        .context("store the Grok turn charge for the kill-switch")
+}
+
+/// After a run that ended in `err`: a CLI that never spawned used no
+/// turns, so its Grok charge is dropped and a failover is not refused for
+/// turns nobody took. Only a spawn failure (`runner::SpawnFailed`) with no
+/// pid stored: an error after the CLI started keeps the charge.
+pub(super) fn uncharge_unspawned(db: &Db, run_id: i64, err: &anyhow::Error) {
+    if !runner::is_spawn_failure(err) {
+        return;
+    }
+    match db.uncharge_unspawned_run(run_id) {
+        Ok(true) => tracing::info!(
+            run_id,
+            "kill-switch: the CLI never started; turn charge dropped"
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(run_id, "db.uncharge_unspawned_run: {e:#}"),
+    }
+}
+
+/// The `--max-turns` a Grok Build run gets. The stdio path builds it from
+/// `max_turns` alone. Headless takes a `--max-turns N` from `args` /
+/// `extra_args` and adds one from `max_turns` only when there is none
+/// (`providers::build_command_opts`); with several, the largest counts.
+fn grok_turn_cap(provider: &Provider, stdio: bool) -> u64 {
+    let worker = u64::from(Config::worker_max_turns(provider));
+    if stdio {
+        return worker;
+    }
+    let args: Vec<&String> = provider.args.iter().chain(&provider.extra_args).collect();
+    let has_spaced = args.iter().any(|a| *a == "--max-turns");
+    let spaced = args
+        .windows(2)
+        .filter(|w| w[0] == "--max-turns")
+        .filter_map(|w| w[1].parse::<u64>().ok());
+    let joined = args
+        .iter()
+        .filter_map(|a| a.strip_prefix("--max-turns=")?.parse::<u64>().ok());
+    let added = (!has_spaced).then_some(worker);
+    spaced.chain(joined).chain(added).max().unwrap_or(worker)
+}
+
+/// The stop for a task whose spend or run history cannot be read (#667): a
+/// `budget_exceeded` stop, never a start on zero spend.
+pub(super) fn unreadable(error: &str) -> Stop {
+    Stop::Budget {
+        limit: "budget",
+        max: "set".into(),
+        reached: unreadable_reason(error),
+    }
+}
+
+fn unreadable_reason(error: &str) -> String {
+    format!("the task's spend or run history could not be read ({error})")
 }
 
 /// Every `--max-turns N` / `--max-turns=N` in `args` set to at most `left`.
@@ -199,9 +323,14 @@ pub(super) fn after_run(
     };
     if run.outcome == kill_switch::BUDGET_OUTCOME {
         // The runner stopped it mid-run; its line names the limit.
-        let spent = db.task_spend(key)?;
+        // A failed read still stops it (#667).
+        let spent = db
+            .task_spend(key)
+            .map_err(|e| tracing::warn!(task = %key, "db.task_spend: {e:#}"))
+            .ok();
         let stop = limits
-            .and_then(|l| kill_switch::over_budget(l, &spent))
+            .zip(spent.as_ref())
+            .and_then(|(l, spent)| kill_switch::over_budget(l, spent))
             .unwrap_or_else(|| Stop::Budget {
                 limit: "budget",
                 max: "set".into(),
@@ -376,36 +505,178 @@ mod tests {
         assert!(!lower_max_turns(&mut none, 3));
     }
 
-    #[test]
-    fn grok_and_plan_runs_get_at_most_the_turns_left() {
+    fn turns_db(turns: u64) -> (tempfile::TempDir, Db) {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         db.upsert_task("k", "/tmp/r", None).unwrap();
-        let run = db.start_run("k", "grok", "m").unwrap();
-        db.set_run_turns(run, 26).unwrap();
+        if turns > 0 {
+            let run = db.start_run("k", "grok", "m").unwrap();
+            db.set_run_turns(run, turns).unwrap();
+        }
+        (dir, db)
+    }
+
+    #[test]
+    fn grok_and_plan_runs_get_at_most_the_turns_left() {
+        let (_dir, db) = turns_db(26);
         let limits = Limits {
             max_turns_total: Some(30),
             ..Limits::default()
         };
         let mut grok = Provider::test_stub("grok");
-        cap_provider_turns(&db, "k", &limits, &mut grok);
+        prepare_run(&db, "k", &limits, &mut grok).unwrap();
         assert_eq!(grok.max_turns, 4);
         // Grok stdio builds its flag from `max_turns` alone: an existing
         // `--max-turns` in `args` is lowered and `max_turns` too.
         let mut stdio = Provider::test_stub("grok");
         stdio.args = strings(&["--max-turns", "8"]);
         stdio.max_turns = 30;
-        cap_provider_turns(&db, "k", &limits, &mut stdio);
+        prepare_run(&db, "k", &limits, &mut stdio).unwrap();
         assert_eq!(stdio.args, strings(&["--max-turns", "4"]));
         assert_eq!(stdio.max_turns, 4);
         // A plan run on claude: its own flag is lowered, nothing added.
         let mut plan = Provider::test_stub("claude");
         plan.extra_args = strings(&["--max-turns", "8"]);
-        cap_provider_turns(&db, "k", &limits, &mut plan);
+        prepare_run(&db, "k", &limits, &mut plan).unwrap();
         assert_eq!(plan.extra_args, strings(&["--max-turns", "4"]));
         let mut claude = Provider::test_stub("claude");
-        cap_provider_turns(&db, "k", &limits, &mut claude);
+        prepare_run(&db, "k", &limits, &mut claude).unwrap();
         assert!(!claude.args.iter().any(|a| a.contains("max-turns")));
+    }
+
+    /// #667: Grok reports no turn count, so each run is charged the whole
+    /// `--max-turns` it was given; with the cap lowered to the turns left,
+    /// Grok runs summed over the task never pass `max_turns_total`.
+    #[test]
+    fn grok_turns_summed_over_the_task_stay_within_max_turns_total() {
+        let (_dir, db) = turns_db(0);
+        let limits = Limits {
+            max_turns_total: Some(50),
+            ..Limits::default()
+        };
+        let mut given = Vec::new();
+        for _ in 0..5 {
+            if before_start(&db, "k", &limits).unwrap().is_some() {
+                break;
+            }
+            let mut grok = Provider::test_stub("grok");
+            grok.max_turns = 30;
+            prepare_run(&db, "k", &limits, &mut grok).unwrap();
+            let run = db.start_run("k", "grok", "m").unwrap();
+            // Charged as it starts; a cut-short run (no usage, no turns
+            // reported) keeps the charge, and the turn the run reports
+            // later never lowers it.
+            charge_grok_turns(&db, run, &limits, &grok, true).unwrap();
+            db.set_run_turns(run, 1).unwrap();
+            given.push(u64::from(Config::worker_max_turns(&grok)));
+        }
+        assert_eq!(given, vec![30, 20], "the second run gets what is left");
+        assert_eq!(given.iter().sum::<u64>(), 50);
+        assert_eq!(db.task_spend("k").unwrap().turns, 50);
+        // Headless: the `--max-turns` the command passes. One in args wins
+        // over `max_turns` (none is added then), even when smaller.
+        let mut headless = Provider::test_stub("grok");
+        headless.max_turns = 30;
+        headless.args = strings(&["--max-turns", "5"]);
+        assert_eq!(grok_turn_cap(&headless, false), 5);
+        assert_eq!(grok_turn_cap(&headless, true), 30, "stdio ignores args");
+        // A `--max-turns=N` alone does not stop the added one.
+        headless.args = strings(&["--max-turns=9"]);
+        headless.max_turns = 4;
+        assert_eq!(grok_turn_cap(&headless, false), 9);
+        headless.args.clear();
+        assert_eq!(grok_turn_cap(&headless, false), 4);
+        // Not grok, or no turn total: nothing is charged.
+        let run = db.start_run("k", "claude", "m").unwrap();
+        charge_grok_turns(&db, run, &limits, &Provider::test_stub("claude"), true).unwrap();
+        let grok_run = db.start_run("k", "grok", "m").unwrap();
+        let tokens_only = Limits {
+            max_tokens: Some(10),
+            ..Limits::default()
+        };
+        charge_grok_turns(
+            &db,
+            grok_run,
+            &tokens_only,
+            &Provider::test_stub("grok"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(db.task_spend("k").unwrap().turns, 50);
+        // A CLI that never spawned (no pid stored) gets its charge back; one
+        // that started keeps it.
+        let mut grok = Provider::test_stub("grok");
+        grok.max_turns = 7;
+        let unspawned = db.start_run("k", "grok", "m").unwrap();
+        charge_grok_turns(&db, unspawned, &limits, &grok, true).unwrap();
+        let spawned = db.start_run("k", "grok", "m").unwrap();
+        charge_grok_turns(&db, spawned, &limits, &grok, true).unwrap();
+        db.set_run_pid_with_token(spawned, 4242, None).unwrap();
+        assert_eq!(db.task_spend("k").unwrap().turns, 64);
+        let spawn_err = anyhow::anyhow!("No such file or directory")
+            .context(runner::SpawnFailed("spawn grok (grok)".into()));
+        assert_eq!(format!("{spawn_err}"), "spawn grok (grok)");
+        uncharge_unspawned(&db, spawned, &spawn_err);
+        assert_eq!(db.task_spend("k").unwrap().turns, 64, "it has a pid");
+        // The CLI started but its pid write failed: not a spawn failure, so
+        // the charge stays.
+        let after_spawn = anyhow::anyhow!("database is locked");
+        uncharge_unspawned(&db, unspawned, &after_spawn);
+        assert_eq!(db.task_spend("k").unwrap().turns, 64);
+        uncharge_unspawned(&db, unspawned, &spawn_err);
+        assert_eq!(db.task_spend("k").unwrap().turns, 57);
+    }
+
+    /// #667: a spend that cannot be read fails closed: no guard and no
+    /// start, and a run already stopped mid-run still settles as a stop.
+    #[test]
+    fn a_spend_read_error_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let db = Db::open(&path).unwrap();
+        db.upsert_task("k", "/tmp/r", None).unwrap();
+        let run = db.start_run("k", "claude", "m").unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE usage")
+            .unwrap();
+        assert!(db.task_spend("k").is_err());
+        let limits = Limits {
+            max_tokens: Some(1000),
+            max_turns_total: Some(10),
+            ..Limits::default()
+        };
+        let mut grok = Provider::test_stub("grok");
+        assert!(prepare_run(&db, "k", &limits, &mut grok).is_err());
+        assert!(before_start(&db, "k", &limits).is_err());
+        let unread = spend_unreadable("no such table: usage");
+        assert_eq!(unread.outcome, kill_switch::BUDGET_OUTCOME);
+        let ended = Ended {
+            run_id: run,
+            outcome: &unread.outcome,
+            snippet: &unread.snippet,
+            stderr: "",
+            resumed: None,
+            worktree: None,
+        };
+        let stop = after_run(&db, "k", Some(&limits), &ended)
+            .unwrap()
+            .expect("a stop");
+        assert_eq!(stop.outcome(), kill_switch::BUDGET_OUTCOME);
+        assert!(stop.describe("claude").contains("could not be read"));
+        // The check before a start: the scheduler turns the read error into
+        // this stop and settles it like any other (no CLI start).
+        let before = unreadable("no such table: usage");
+        assert_eq!(before.outcome(), kill_switch::BUDGET_OUTCOME);
+        assert!(before.describe("grok").contains("could not be read"));
+        // Limits without a budget never read the spend.
+        let loop_only = Limits {
+            max_repeated_failures: Some(3),
+            ..Limits::default()
+        };
+        assert!(prepare_run(&db, "k", &loop_only, &mut grok)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

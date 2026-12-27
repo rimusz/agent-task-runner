@@ -233,14 +233,15 @@ pub fn run_usage(kind: &str, summed: &UsageNumbers, raw: &[serde_json::Value]) -
 
 /// Agent turns a run has taken so far, never fewer than it reported:
 /// - agy: its finished steps, one per model call (its terminal `result`
-///   holds the whole conversation's `num_turns`, so that is not used);
+///   holds the whole conversation's `num_turns`, so that is used only for
+///   a run with no finished step, a plain JSON result);
 /// - the highest `num_turns` any usage event reported (claude, cursor);
 /// - else one per turn event: a codex `turn.completed`, an opencode
 ///   `step_finish`;
 /// - else one once the run has reported any usage (a grok `usage` record).
 pub fn run_turns(kind: &str, raw: &[serde_json::Value]) -> u64 {
     if kind == "agy" {
-        return raw
+        let done = raw
             .iter()
             .filter(|r| {
                 r.get("state")
@@ -248,6 +249,10 @@ pub fn run_turns(kind: &str, raw: &[serde_json::Value]) -> u64 {
                     .is_some_and(|s| s.eq_ignore_ascii_case("DONE"))
             })
             .count() as u64;
+        // A plain `--output-format json` run has no steps: its `num_turns`.
+        if done > 0 {
+            return done;
+        }
     }
     if let Some(n) = raw
         .iter()
@@ -628,7 +633,9 @@ mod tests {
         assert_eq!(run_turns("grok", &[grok_usage]), 1);
         let step = serde_json::json!({"state": "DONE", "usage": {}});
         let agy_end = serde_json::json!({"status": "SUCCESS", "num_turns": 40});
-        assert_eq!(run_turns("agy", &[step.clone(), step, agy_end]), 2);
+        assert_eq!(run_turns("agy", &[step.clone(), step, agy_end.clone()]), 2);
+        // A plain JSON agy run (no steps): its reported `num_turns`.
+        assert_eq!(run_turns("agy", &[agy_end]), 40);
     }
 
     #[test]

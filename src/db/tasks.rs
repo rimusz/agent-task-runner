@@ -510,6 +510,27 @@ impl Db {
         key: &str,
         limits: &crate::kill_switch::Limits,
     ) -> Result<()> {
+        let limits = limits.normalized();
+        self.update_task_kill_switch(key, |current| limits.or(current))
+    }
+
+    /// The keys the task does not set itself taken from `fallback` (#667: a
+    /// plan's subtasks inherit the planning task's limits). Keys the task
+    /// already has stay.
+    pub fn inherit_task_kill_switch(
+        &self,
+        key: &str,
+        fallback: &crate::kill_switch::Limits,
+    ) -> Result<()> {
+        let fallback = fallback.normalized();
+        self.update_task_kill_switch(key, |current| current.or(fallback))
+    }
+
+    fn update_task_kill_switch(
+        &self,
+        key: &str,
+        merge: impl FnOnce(crate::kill_switch::Limits) -> crate::kill_switch::Limits,
+    ) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current: Option<String> = tx
@@ -522,9 +543,7 @@ impl Db {
         let Some(current) = current else {
             return Ok(());
         };
-        let merged = limits
-            .normalized()
-            .or(crate::kill_switch::Limits::from_column(&current));
+        let merged = merge(crate::kill_switch::Limits::from_column(&current));
         tx.execute(
             "UPDATE tasks SET kill_switch = ?1, updated = ?2 WHERE key = ?3",
             params![merged.normalized().to_column(), now_rfc3339(), key],

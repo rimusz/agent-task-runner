@@ -5460,6 +5460,87 @@ fn git_diff_says_unavailable_when_git_times_out_or_fails() {
     assert_eq!(git_diff(plain.path()), "(git diff unavailable)");
 }
 
+/// #667: a limit set only on the worker's `[[provider]]` guards the
+/// built-in review too, and the review's usage is stored under every source
+/// of limits (none included), so its tokens count toward the task total.
+#[tokio::test]
+async fn review_counts_under_the_worker_provider_limits_and_without_any() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let worker_cli = fake_cli(dir.path(), "worker-cli");
+    let rev_cli = dir.path().join("rev-cli");
+    crate::test_exec::write_exec(
+        &rev_cli,
+        "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"looks fine\",\"session_id\":\"s1\",\"usage\":{\"input_tokens\":30,\"output_tokens\":9}}'\n",
+    );
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+driver = "rev"
+[review]
+enabled = true
+[[provider]]
+name = "worker"
+kind = "claude"
+cli = "{worker}"
+max_tokens = 100
+[[provider]]
+name = "rev"
+kind = "claude"
+cli = "{rev}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+        worker = worker_cli.display(),
+        rev = rev_cli.display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    let db = &shared.db;
+    let worker = cfg.provider("worker").unwrap().clone();
+    assert_eq!(worker.kill_switch.max_tokens, Some(100));
+    let mut unlimited = worker.clone();
+    unlimited.kill_switch = crate::kill_switch::Limits::default();
+    for (key, input) in [("spent", 150), ("fresh", 10), ("open", 150)] {
+        db.upsert_task(key, "/repo", None).unwrap();
+        let run = db.start_run(key, "worker", "m").unwrap();
+        db.insert_usage(run, None, "worker", input, 0, 0, 0, None, None, "{}")
+            .unwrap();
+        db.finish_run(run, "success", Some(0)).unwrap();
+    }
+    let wt = dir.path();
+    // (task, worker provider, runs after, tokens after)
+    for (key, provider, runs, tokens) in [
+        ("spent", &worker, 1, 150),
+        ("fresh", &worker, 2, 49),
+        ("open", &unlimited, 2, 189),
+    ] {
+        let task = db.get_task(key).unwrap().unwrap();
+        maybe_review(&shared, &cfg, key, &task, provider, wt, false)
+            .await
+            .unwrap();
+        assert_eq!(db.list_runs(Some(key)).unwrap().len(), runs, "{key}");
+        assert_eq!(db.task_spend(key).unwrap().tokens, tokens, "{key}");
+    }
+    // A review whose usage cannot be stored is an error, as on a worker
+    // run, not a review that cost nothing.
+    rusqlite::Connection::open(dir.path().join("s.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE usage")
+        .unwrap();
+    let task = db.get_task("open").unwrap().unwrap();
+    let err = maybe_review(&shared, &cfg, "open", &task, &unlimited, wt, false)
+        .await
+        .err()
+        .expect("the usage write fails");
+    assert!(format!("{err:#}").contains("review's usage"), "{err:#}");
+}
+
 /// #665: the built-in review is another start of the task. With the budget
 /// used up it does not start; the worker's result stands.
 #[tokio::test]
@@ -5510,7 +5591,8 @@ cli = "{cli}"
     let wt = dir.path();
     for (key, runs) in [("spent", 1), ("fresh", 2)] {
         let task = db.get_task(key).unwrap().unwrap();
-        let after = maybe_review(&shared, &cfg, key, &task, wt, false)
+        let worker = cfg.provider("claude").unwrap().clone();
+        let after = maybe_review(&shared, &cfg, key, &task, &worker, wt, false)
             .await
             .unwrap();
         assert!(matches!(after, ReviewAfter::Skip), "{key}");
