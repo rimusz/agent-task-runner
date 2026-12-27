@@ -784,6 +784,9 @@ A compare task runs one job on two providers and keeps the better result.
 It is a parent `K` (role `compare`, status `waiting`, shown as `idle`; the scheduler never
 runs it) plus two arms `K-a` and `K-b` (role `arm`, `parent_key = K`, the
 same message, `output_kind = text` so an arm never delivers anything).
+The parent and both arms carry the task's `labels` and kill-switch limits,
+so `[labels.<name>]` settings (kill-switch limits included) apply to each
+arm, resolved task > label > provider key by key.
 
 Each arm has a **strict provider pin** (`tasks.pin_strict`):
 
