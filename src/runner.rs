@@ -346,7 +346,7 @@ const LIVENESS_MAX_ENTRIES: u32 = 4000;
 
 /// Grace period after a Claude Code `ScheduleWakeup` timer should fire,
 /// covering API round-trip and first streamed event latency.
-const WAKEUP_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const WAKEUP_GRACE: Duration = Duration::from_secs(120);
 
 fn path_touched_since(root: &Path, since: SystemTime, skip_worktree_meta: bool) -> bool {
     fn walk(
@@ -1228,8 +1228,6 @@ pub(crate) async fn run_cli_with_options(
             }
         }
         if let Some(stop) = budget.due() {
-            let line = stop.describe(&provider.name);
-            tracing::warn!(run_id, "{line}; killing process group");
             if let Some(h) = proof_scan.take() {
                 h.abort();
             }
@@ -1247,18 +1245,9 @@ pub(crate) async fn run_cli_with_options(
             })
             .await
             .unwrap_or_default();
-            terminate(pid, cfg.kill_grace).await;
-            let _ = child.wait().await;
-            reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
-            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
-            let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            db.insert_event(
-                run_id,
-                crate::kill_switch::BUDGET_OUTCOME,
-                &serde_json::json!({"type": crate::kill_switch::BUDGET_OUTCOME, "reason": line})
-                    .to_string(),
-            )
-            .or_log("db.insert_event");
+            let kill = (pid, &mut child, &seen_descendants, stderr_handle);
+            let (line, stderr_text) =
+                budget_kill(db, run_id, cfg, provider, kill, &err_buf, stop).await;
             return Ok(finish(
                 crate::kill_switch::BUDGET_OUTCOME,
                 None,
@@ -1567,7 +1556,31 @@ pub(crate) async fn run_cli_with_options(
     })
     .await
     .unwrap_or_default();
-    let status = child.wait().await?;
+    // A stop armed before stdout closed still runs out on time (#665).
+    let status = match budget.left() {
+        Some(left) => tokio::time::timeout(left, child.wait()).await.ok(),
+        None => Some(child.wait().await),
+    };
+    let status = match (status, budget.take()) {
+        (Some(status), _) => status?,
+        (None, stop) => {
+            let stop = stop.context("budget stop")?;
+            let kill = (pid, &mut child, &seen_descendants, stderr_handle);
+            let (line, stderr_text) =
+                budget_kill(db, run_id, cfg, provider, kill, &err_buf, stop).await;
+            let out = crate::kill_switch::BUDGET_OUTCOME;
+            return Ok(finish(
+                out,
+                None,
+                session_id_found,
+                usage,
+                usage_raw,
+                line,
+                None,
+                stderr_text,
+            ));
+        }
+    };
     reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
     let mut stderr_handle = stderr_handle;
     if tokio::time::timeout(Duration::from_millis(200), &mut stderr_handle)
@@ -1773,6 +1786,18 @@ impl BudgetWatch {
             .map(|(_, s)| s)
     }
 
+    /// The grace an armed stop has left, `None` when none is armed.
+    fn left(&self) -> Option<Duration> {
+        self.stop
+            .as_ref()
+            .map(|(at, _)| self.grace.saturating_sub(at.elapsed()))
+    }
+
+    /// The armed stop, grace or not.
+    fn take(&mut self) -> Option<crate::kill_switch::Stop> {
+        self.stop.take().map(|(_, s)| s)
+    }
+
     /// `wait`, or less when a stop's grace ends sooner.
     fn wait(&self, wait: Duration) -> Duration {
         match &self.stop {
@@ -1780,6 +1805,43 @@ impl BudgetWatch {
             None => wait,
         }
     }
+}
+
+/// The CLI, its process id, the descendants seen and the stderr reader.
+type KillTarget<'a> = (
+    u32,
+    &'a mut tokio::process::Child,
+    &'a HashMap<u32, String>,
+    tokio::task::JoinHandle<()>,
+);
+
+/// Carry out a kill-switch stop (#665): end the process group like the run
+/// cap (`SIGTERM`, `kill_grace`, `SIGKILL`), stop what it left behind and
+/// store the `budget_exceeded` event. Returns the reason and the stderr.
+async fn budget_kill(
+    db: &Db,
+    run_id: i64,
+    cfg: &Config,
+    provider: &Provider,
+    (pid, child, seen, stderr_handle): KillTarget<'_>,
+    err_buf: &Arc<Mutex<String>>,
+    stop: crate::kill_switch::Stop,
+) -> (String, String) {
+    let line = stop.describe(&provider.name);
+    tracing::warn!(run_id, "{line}; killing process group");
+    terminate(pid, cfg.kill_grace).await;
+    let _ = child.wait().await;
+    reap_leftovers_async(seen, cfg.kill_grace).await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+    let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    db.insert_event(
+        run_id,
+        crate::kill_switch::BUDGET_OUTCOME,
+        &serde_json::json!({"type": crate::kill_switch::BUDGET_OUTCOME, "reason": line})
+            .to_string(),
+    )
+    .or_log("db.insert_event");
+    (line, stderr_text)
 }
 
 /// Shadow mode: put the `gh` shim first on PATH, drop GitHub tokens from the

@@ -125,6 +125,42 @@ async fn a_streaming_provider_is_stopped_mid_run_at_the_token_budget() {
     assert!(sent.contains("max_tokens"), "{sent}");
 }
 
+/// A CLI that goes over the budget and then closes stdout but keeps running
+/// is still stopped when the grace runs out.
+#[tokio::test]
+async fn a_stop_armed_before_stdout_closes_still_ends_the_cli() {
+    let h = Harness::with_providers(
+        &[("agy", true, "burn_quiet"), ("codex", true, "success")],
+        "127.0.0.1:0",
+    )
+    .await;
+    h.patient(Stall::Never);
+    let started = std::time::Instant::now();
+    submit_with_limits(
+        &h,
+        "demo-665q",
+        Limits {
+            max_tokens: Some(400),
+            ..Default::default()
+        },
+    );
+    h.wait_status("demo-665q", &["failed"], PATIENT_MS).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(40),
+        "the quiet CLI sleeps 60s: {:?}",
+        started.elapsed()
+    );
+    let runs = h.shared.db.list_runs(Some("demo-665q")).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].outcome.as_deref(), Some("budget_exceeded"));
+    let pids = std::fs::read_to_string(h.fake_dir.join("agy.burn.pids")).unwrap();
+    for line in pids.lines() {
+        let pid: i64 = line.trim().parse().unwrap();
+        assert!(!atr::db::pid_alive(pid), "quiet CLI {pid} must be stopped");
+    }
+    assert_eq!(runs_of(&h, "codex"), 0);
+}
+
 #[tokio::test]
 async fn usage_reported_at_the_end_refuses_the_next_start() {
     let h = Harness::with_providers(

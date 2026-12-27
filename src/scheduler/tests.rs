@@ -5459,3 +5459,61 @@ fn git_diff_says_unavailable_when_git_times_out_or_fails() {
     let plain = tempfile::tempdir().unwrap();
     assert_eq!(git_diff(plain.path()), "(git diff unavailable)");
 }
+
+/// #665: the built-in review is another start of the task. With the budget
+/// used up it does not start; the worker's result stands.
+#[tokio::test]
+async fn review_does_not_start_once_the_budget_is_used_up() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("p.md"), "p\n").unwrap();
+    let cli = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let text = format!(
+        r#"
+listen = "127.0.0.1:0"
+state_db = "{db}"
+worktree_root = "{root}"
+repo_path = "{root}"
+system_prompt_file = "{root}/p.md"
+[review]
+enabled = true
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "{cli}"
+"#,
+        db = dir.path().join("s.db").display(),
+        root = dir.path().display(),
+    );
+    let raw: crate::config::RawConfig = toml::from_str(&text).unwrap();
+    let cfg = crate::config::Config::from_raw(raw).unwrap();
+    let shared = crate::app::Shared::from_config(dir.path().join("c.toml"), cfg.clone()).unwrap();
+    let db = &shared.db;
+    for key in ["spent", "fresh"] {
+        db.upsert_task(key, "/repo", None).unwrap();
+        db.set_task_kill_switch(
+            key,
+            &crate::kill_switch::Limits {
+                max_tokens: Some(if key == "spent" { 100 } else { 10_000 }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let run = db.start_run(key, "claude", "m").unwrap();
+        db.insert_usage(run, None, "claude", 100, 50, 0, 0, None, None, "{}")
+            .unwrap();
+        db.finish_run(run, "success", Some(0)).unwrap();
+    }
+    let wt = dir.path();
+    for (key, runs) in [("spent", 1), ("fresh", 2)] {
+        let task = db.get_task(key).unwrap().unwrap();
+        let after = maybe_review(&shared, &cfg, key, &task, wt, false)
+            .await
+            .unwrap();
+        assert!(matches!(after, ReviewAfter::Skip), "{key}");
+        assert_eq!(db.list_runs(Some(key)).unwrap().len(), runs, "{key}");
+    }
+}

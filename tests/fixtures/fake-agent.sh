@@ -465,6 +465,19 @@ PY
     emit_success
     exit 0
     ;;
+  burn_quiet)
+    in_harness_worktree || { emit_success; exit 0; }
+    # #665: agy stream-json, three finished model calls (450 tokens), then
+    # stdout closes while the CLI keeps running.
+    echo "{\"event\":\"init\",\"conversation_id\":\"${sid}\",\"init\":{\"cwd\":\"/wt\",\"permission_mode\":\"always-proceed\"}}"
+    echo $$ >> "$DIR/${KIND}.burn.pids"
+    for _ in 1 2 3; do
+      echo '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"x","usage":{"input_tokens":100,"output_tokens":50,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":150}}}'
+    done
+    exec 1>&-
+    sleep 60
+    exit 0
+    ;;
   multi_turn)
     # #665: codex exec with three turns: one `turn.completed` each, no
     # `num_turns` anywhere.

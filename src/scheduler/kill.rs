@@ -69,7 +69,8 @@ fn spent(db: &Db, key: &str) -> kill_switch::Totals {
 
 /// The second line of defence on turns (#665): a `--max-turns` the run
 /// already passes (a plan or review run, `args`) is lowered to the turns the
-/// task has left, and a Grok Build run, which always gets one, gets at most
+/// task has left, and a Grok Build run, which always gets one (the stdio
+/// path builds it from `max_turns` alone, ignoring `args`), gets at most
 /// that many. Other CLIs get no budget flag added: atr does not rely on one
 /// and still counts and stops by itself.
 pub(super) fn cap_provider_turns(db: &Db, key: &str, limits: &Limits, provider: &mut Provider) {
@@ -80,9 +81,9 @@ pub(super) fn cap_provider_turns(db: &Db, key: &str, limits: &Limits, provider: 
         return;
     };
     let left = left.max(1);
-    let lowered =
-        lower_max_turns(&mut provider.args, left) | lower_max_turns(&mut provider.extra_args, left);
-    if provider.kind == "grok" && !lowered {
+    lower_max_turns(&mut provider.args, left);
+    lower_max_turns(&mut provider.extra_args, left);
+    if provider.kind == "grok" {
         let per_run = u64::from(Config::worker_max_turns(provider));
         if left < per_run {
             provider.max_turns = u32::try_from(left).unwrap_or(u32::MAX);
@@ -389,6 +390,14 @@ mod tests {
         let mut grok = Provider::test_stub("grok");
         cap_provider_turns(&db, "k", &limits, &mut grok);
         assert_eq!(grok.max_turns, 4);
+        // Grok stdio builds its flag from `max_turns` alone: an existing
+        // `--max-turns` in `args` is lowered and `max_turns` too.
+        let mut stdio = Provider::test_stub("grok");
+        stdio.args = strings(&["--max-turns", "8"]);
+        stdio.max_turns = 30;
+        cap_provider_turns(&db, "k", &limits, &mut stdio);
+        assert_eq!(stdio.args, strings(&["--max-turns", "4"]));
+        assert_eq!(stdio.max_turns, 4);
         // A plan run on claude: its own flag is lowered, nothing added.
         let mut plan = Provider::test_stub("claude");
         plan.extra_args = strings(&["--max-turns", "8"]);

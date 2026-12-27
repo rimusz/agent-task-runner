@@ -2212,7 +2212,8 @@ while the task can still start, so the totals survive it.
 **Enforcement.** A CLI that streams usage events while it runs is stopped
 when the task total reaches a limit: unless it ends by itself within
 `kill_grace` (at most 2 seconds), atr ends its process group like the run cap
-(`SIGTERM`, `kill_grace`, then `SIGKILL`) and stops what it left behind. A
+(`SIGTERM`, `kill_grace`, then `SIGKILL`) and stops what it left behind, also
+when the CLI closed its output but kept running. A
 limit crossed by the run's own final result (a `type: result` line, agy's
 `result`) never kills it: the run ends, delivered work is settled as usual,
 and the next start is refused. Usage a CLI reports only at
@@ -2225,7 +2226,10 @@ other budget flag is added (atr does not rely on one). A failure signature is th
 first line of its message (else the last stderr line) with numbers and long
 hex ids blanked; delivered work (`success`, `checked`), `limit`, `auth` and
 cancels never count. A run that delivered is settled as usual even past a
-limit: the limit then refuses the next start.
+limit: the limit then refuses the next start. The built-in `[review]` run is
+a start too: with the budget used up it is skipped (the worker's result
+stands); otherwise it runs under the same mid-run stop and turn cap, and its
+tokens and turns count toward the task's totals.
 
 **What you see.** The task ends `failed`; the run (or a marker run, when no
 start was allowed) has outcome `budget_exceeded` or `loop_detected`, distinct
