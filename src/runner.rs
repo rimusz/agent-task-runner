@@ -346,7 +346,7 @@ const LIVENESS_MAX_ENTRIES: u32 = 4000;
 
 /// Grace period after a Claude Code `ScheduleWakeup` timer should fire,
 /// covering API round-trip and first streamed event latency.
-const WAKEUP_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const WAKEUP_GRACE: Duration = Duration::from_secs(120);
 
 fn path_touched_since(root: &Path, since: SystemTime, skip_worktree_meta: bool) -> bool {
     fn walk(
@@ -795,6 +795,7 @@ pub async fn run_cli(
         crate::proof_evidence::DEFAULT_STOP_GRACE,
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
         None,
+        None,
     )
     .instrument(cli_span(task_key, provider))
     .await
@@ -843,6 +844,7 @@ async fn run_cli_with_wakeup_grace(
         wakeup_grace,
         crate::proof_evidence::DEFAULT_STOP_GRACE,
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
+        None,
         None,
     )
     .instrument(cli_span(task_key, provider))
@@ -920,6 +922,7 @@ pub(crate) async fn run_cli_with_options(
     proof_stop_grace: Duration,
     proof_poll_interval: Duration,
     swarm: Option<Arc<crate::swarm::SwarmTracker>>,
+    guard: Option<crate::kill_switch::RunGuard>,
 ) -> Result<RunResult> {
     if uses_grok_stdio(cfg, provider, new_session, fork_from) {
         // Drop reaps setsid leftovers and releases the runner lock, including
@@ -1162,6 +1165,7 @@ pub(crate) async fn run_cli_with_options(
     > = None;
     let mut proof_stop_detected: Option<(Instant, crate::proof_evidence::HardFlowFailure)> = None;
     let mut pending_wakeup: Option<PendingWakeup> = None;
+    let mut budget = BudgetWatch::new(guard, cfg.kill_grace);
 
     loop {
         if desc_scan.as_ref().is_some_and(|h| h.is_finished()) {
@@ -1223,6 +1227,38 @@ pub(crate) async fn run_cli_with_options(
                 ));
             }
         }
+        if let Some(stop) = budget.due() {
+            if let Some(h) = proof_scan.take() {
+                h.abort();
+            }
+            if let Some(h) = desc_scan.take() {
+                if let Ok(found) = h.await {
+                    for (p, tok) in found {
+                        seen_descendants.entry(p).or_insert(tok);
+                    }
+                }
+            }
+            let mut desc = std::mem::take(&mut seen_descendants);
+            seen_descendants = crate::util::spawn_blocking_in_span(move || {
+                note_descendants(pid, &mut desc);
+                desc
+            })
+            .await
+            .unwrap_or_default();
+            let kill = (pid, &mut child, &seen_descendants, stderr_handle);
+            let (line, stderr_text) =
+                budget_kill(db, run_id, cfg, provider, kill, &err_buf, stop).await;
+            return Ok(finish(
+                crate::kill_switch::BUDGET_OUTCOME,
+                None,
+                session_id_found,
+                usage,
+                usage_raw,
+                line,
+                None,
+                stderr_text,
+            ));
+        }
         let now = Instant::now();
         let until_beat = next_beat.saturating_duration_since(now);
         let until_cap = run_cap.saturating_sub(started.elapsed());
@@ -1262,6 +1298,7 @@ pub(crate) async fn run_cli_with_options(
             ));
         }
         let mut wait = until_beat.min(until_cap);
+        wait = budget.wait(wait);
         if let Some((detected_at, _)) = &proof_stop_detected {
             let until_proof_stop = proof_stop_grace.saturating_sub(detected_at.elapsed());
             wait = wait.min(until_proof_stop);
@@ -1370,6 +1407,7 @@ pub(crate) async fn run_cli_with_options(
                             }
                         }
                         if let Some(ev) = parse_line(&provider.kind, &line) {
+                            let usage_event = matches!(ev, ParsedEvent::Usage { .. });
                             apply_event(
                                 &provider.kind,
                                 ev,
@@ -1384,6 +1422,9 @@ pub(crate) async fn run_cli_with_options(
                                 task_key,
                                 &provider.name,
                             )?;
+                            if usage_event {
+                                budget.observe(db, run_id, &provider.kind, &usage, &usage_raw);
+                            }
                         }
                     }
                     Ok(None) => break,
@@ -1515,7 +1556,31 @@ pub(crate) async fn run_cli_with_options(
     })
     .await
     .unwrap_or_default();
-    let status = child.wait().await?;
+    // A stop armed before stdout closed still runs out on time (#665).
+    let status = match budget.left() {
+        Some(left) => tokio::time::timeout(left, child.wait()).await.ok(),
+        None => Some(child.wait().await),
+    };
+    let status = match (status, budget.take()) {
+        (Some(status), _) => status?,
+        (None, stop) => {
+            let stop = stop.context("budget stop")?;
+            let kill = (pid, &mut child, &seen_descendants, stderr_handle);
+            let (line, stderr_text) =
+                budget_kill(db, run_id, cfg, provider, kill, &err_buf, stop).await;
+            let out = crate::kill_switch::BUDGET_OUTCOME;
+            return Ok(finish(
+                out,
+                None,
+                session_id_found,
+                usage,
+                usage_raw,
+                line,
+                None,
+                stderr_text,
+            ));
+        }
+    };
     reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
     let mut stderr_handle = stderr_handle;
     if tokio::time::timeout(Duration::from_millis(200), &mut stderr_handle)
@@ -1645,6 +1710,9 @@ pub(crate) async fn run_cli_with_options(
         }
     }
     let _ = turn_id;
+    // #665: the turns of usage found only at the end (a plain JSON result,
+    // `grok usage`).
+    budget.note_turns(db, run_id, &provider.kind, &usage_raw);
 
     Ok(finish(
         outcome,
@@ -1656,6 +1724,124 @@ pub(crate) async fn run_cli_with_options(
         classified,
         stderr_text,
     ))
+}
+
+/// The kill-switch watch of one run (#665): the turns it has taken, and the
+/// stop that streamed usage set off. A CLI that crossed a limit gets
+/// `grace` (at most 2 s) to end by itself before its process group is
+/// stopped; a limit its own final result crosses never stops it.
+struct BudgetWatch {
+    guard: Option<crate::kill_switch::RunGuard>,
+    turns: u64,
+    stop: Option<(Instant, crate::kill_switch::Stop)>,
+    grace: Duration,
+}
+
+impl BudgetWatch {
+    fn new(guard: Option<crate::kill_switch::RunGuard>, kill_grace: Duration) -> Self {
+        Self {
+            guard,
+            turns: 0,
+            stop: None,
+            grace: kill_grace.min(Duration::from_secs(2)),
+        }
+    }
+
+    /// Store the run's turns when they grew.
+    fn note_turns(&mut self, db: &Db, run_id: i64, kind: &str, raw: &[serde_json::Value]) {
+        let turns = crate::kill_switch::run_turns(kind, raw);
+        if turns > self.turns {
+            self.turns = turns;
+            db.set_run_turns(run_id, turns).or_log("db.set_run_turns");
+        }
+    }
+
+    /// After a streamed usage event.
+    fn observe(
+        &mut self,
+        db: &Db,
+        run_id: i64,
+        kind: &str,
+        usage: &UsageNumbers,
+        raw: &[serde_json::Value],
+    ) {
+        self.note_turns(db, run_id, kind, raw);
+        let terminal = raw
+            .last()
+            .is_some_and(|r| crate::kill_switch::is_terminal_event(kind, r));
+        if terminal || self.stop.is_some() {
+            return;
+        }
+        if let Some(g) = &self.guard {
+            let live = crate::kill_switch::run_usage(kind, usage, raw);
+            self.stop = g.check(&live, self.turns).map(|s| (Instant::now(), s));
+        }
+    }
+
+    /// The stop to carry out now: its grace is over.
+    fn due(&mut self) -> Option<crate::kill_switch::Stop> {
+        let grace = self.grace;
+        self.stop
+            .take_if(|(at, _)| at.elapsed() >= grace)
+            .map(|(_, s)| s)
+    }
+
+    /// The grace an armed stop has left, `None` when none is armed.
+    fn left(&self) -> Option<Duration> {
+        self.stop
+            .as_ref()
+            .map(|(at, _)| self.grace.saturating_sub(at.elapsed()))
+    }
+
+    /// The armed stop, grace or not.
+    fn take(&mut self) -> Option<crate::kill_switch::Stop> {
+        self.stop.take().map(|(_, s)| s)
+    }
+
+    /// `wait`, or less when a stop's grace ends sooner.
+    fn wait(&self, wait: Duration) -> Duration {
+        match &self.stop {
+            Some((at, _)) => wait.min(self.grace.saturating_sub(at.elapsed())),
+            None => wait,
+        }
+    }
+}
+
+/// The CLI, its process id, the descendants seen and the stderr reader.
+type KillTarget<'a> = (
+    u32,
+    &'a mut tokio::process::Child,
+    &'a HashMap<u32, String>,
+    tokio::task::JoinHandle<()>,
+);
+
+/// Carry out a kill-switch stop (#665): end the process group like the run
+/// cap (`SIGTERM`, `kill_grace`, `SIGKILL`), stop what it left behind and
+/// store the `budget_exceeded` event. Returns the reason and the stderr.
+async fn budget_kill(
+    db: &Db,
+    run_id: i64,
+    cfg: &Config,
+    provider: &Provider,
+    (pid, child, seen, stderr_handle): KillTarget<'_>,
+    err_buf: &Arc<Mutex<String>>,
+    stop: crate::kill_switch::Stop,
+) -> (String, String) {
+    let line = stop.describe(&provider.name);
+    tracing::warn!(run_id, "{line}; killing process group");
+    terminate(pid, cfg.kill_grace).await;
+    let _ = child.wait().await;
+    reap_leftovers_async(seen, cfg.kill_grace).await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+    let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    db.insert_event(
+        run_id,
+        crate::kill_switch::BUDGET_OUTCOME,
+        &serde_json::json!({"type": crate::kill_switch::BUDGET_OUTCOME, "reason": line})
+            .to_string(),
+    )
+    .or_log("db.insert_event");
+    (line, stderr_text)
 }
 
 /// Shadow mode: put the `gh` shim first on PATH, drop GitHub tokens from the
@@ -3794,6 +3980,7 @@ done
             Duration::from_millis(120),
             Duration::from_millis(40),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3861,6 +4048,7 @@ echo '{{"type":"result","subtype":"success","result":"done","usage":{{"input_tok
             Duration::from_millis(30),
             Duration::from_millis(20),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3913,6 +4101,7 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
             Duration::from_secs(120),
             Duration::from_millis(600),
             Duration::from_millis(30),
+            None,
             None,
         )
         .await

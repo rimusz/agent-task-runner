@@ -1680,6 +1680,13 @@ impl Config {
                 native_agents_md: p
                     .native_agents_md
                     .unwrap_or_else(|| default_native_agents_md(&p.kind)),
+                kill_switch: raw::raw_kill_switch(
+                    &format!("[[provider]] {}", p.name),
+                    p.max_tokens,
+                    p.max_cost_usd,
+                    p.max_turns_total,
+                    p.max_repeated_failures,
+                )?,
                 name: p.name,
                 kind: p.kind.clone(),
                 preset: p.preset.clone(),

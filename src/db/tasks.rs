@@ -488,6 +488,51 @@ impl Db {
         Ok(())
     }
 
+    /// The task's own kill-switch limits (#665). All unset = inherit.
+    pub fn set_task_kill_switch(
+        &self,
+        key: &str,
+        limits: &crate::kill_switch::Limits,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET kill_switch = ?1, updated = ?2 WHERE key = ?3",
+            params![limits.normalized().to_column(), now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
+    /// A follow-up's kill-switch keys (#665): the keys it names replace the
+    /// task's, the rest stay. Read, merge and write happen in one
+    /// transaction so two follow-ups at once never drop each other's keys.
+    pub fn merge_task_kill_switch(
+        &self,
+        key: &str,
+        limits: &crate::kill_switch::Limits,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT kill_switch FROM tasks WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(());
+        };
+        let merged = limits
+            .normalized()
+            .or(crate::kill_switch::Limits::from_column(&current));
+        tx.execute(
+            "UPDATE tasks SET kill_switch = ?1, updated = ?2 WHERE key = ?3",
+            params![merged.normalized().to_column(), now_rfc3339(), key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_task_stall_resumes(&self, key: &str, n: Option<u32>) -> Result<()> {
         let conn = self.lock();
         conn.execute(

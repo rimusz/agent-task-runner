@@ -757,6 +757,27 @@ captures the result text and diff. `atr tasks <key>` shows it even after the
 log has rotated. With `[lessons]` on it also queues a reflection (signal
 `task_timeout`), like other informative failures.
 
+## Per-task kill-switch
+
+Optional hard limits per task (#665): `max_tokens`, `max_cost_usd`,
+`max_turns_total` and `max_repeated_failures`, task > `[labels.<name>]` >
+`[[provider]]`, all off when unset. Spend is summed over every run of the
+task in the `task_timeout` window, across resumes and provider failovers.
+While a CLI streams usage, the runner adds it to what the task spent before
+and stops the process group (like the run cap) when a limit is reached and
+the CLI does not end by itself within a short grace: outcome
+`budget_exceeded`. A limit crossed by the run's own final result does not
+kill it; the result is settled and the next start is refused. Before every start (first run, resume, retry,
+failover) the stored totals and the newest run outcomes are checked again,
+so usage reported only at the end of a run refuses the next start. The loop
+cutoff stops a task whose newest runs end with the same failure signature
+`max_repeated_failures` times, or whose resume of the same session made no
+change to the work tree and failed the same way: outcome `loop_detected`.
+Either stop ends the task `failed` with no resume, retry or overflow, and
+the result, PR or task comment and `failed` notification name the limit,
+the value reached and the provider. See
+[CONFIG.md](CONFIG.md#per-task-kill-switch).
+
 ## Compare (parent and arms)
 
 A compare task runs one job on two providers and keeps the better result.

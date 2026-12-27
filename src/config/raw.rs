@@ -1037,6 +1037,19 @@ pub struct RawProvider {
     /// `cursor`: true; others false).
     #[serde(default)]
     pub native_agents_md: Option<bool>,
+    /// Per-task kill-switch (#665): input + output tokens summed over all
+    /// runs of a task. Unset or 0 = off.
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    /// Per-task kill-switch: reported cost in USD summed over all runs.
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    /// Per-task kill-switch: agent turns summed over all runs.
+    #[serde(default)]
+    pub max_turns_total: Option<u64>,
+    /// Loop cutoff: the same failure this many runs in a row stops the task.
+    #[serde(default)]
+    pub max_repeated_failures: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1082,6 +1095,19 @@ pub struct RawLabelPolicy {
     /// `reply`. Empty = not set (coding labels give `[github] coding_output`).
     #[serde(default)]
     pub output: String,
+    /// Per-task kill-switch (#665): input + output tokens summed over all
+    /// runs of a task. Unset or 0 = off.
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    /// Per-task kill-switch: reported cost in USD summed over all runs.
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    /// Per-task kill-switch: agent turns summed over all runs.
+    #[serde(default)]
+    pub max_turns_total: Option<u64>,
+    /// Loop cutoff: the same failure this many runs in a row stops the task.
+    #[serde(default)]
+    pub max_repeated_failures: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1620,7 +1646,37 @@ pub(super) fn parse_label_policy(name: &str, raw: &RawLabelPolicy) -> Result<Lab
         priority: raw.priority,
         providers_from: None,
         output,
+        kill_switch: raw_kill_switch(
+            &format!("[labels.{name}]"),
+            raw.max_tokens,
+            raw.max_cost_usd,
+            raw.max_turns_total,
+            raw.max_repeated_failures,
+        )?,
     })
+}
+
+/// The kill-switch keys of one table (#665). 0 = off; a negative or
+/// non-finite `max_cost_usd` is an error.
+pub(super) fn raw_kill_switch(
+    table: &str,
+    max_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
+    max_turns_total: Option<u64>,
+    max_repeated_failures: Option<u32>,
+) -> Result<crate::kill_switch::Limits> {
+    if let Some(c) = max_cost_usd {
+        if !c.is_finite() || c < 0.0 {
+            bail!("{table} max_cost_usd must be a number >= 0 (0 = off), got {c}");
+        }
+    }
+    Ok(crate::kill_switch::Limits {
+        max_tokens,
+        max_cost_usd,
+        max_turns_total,
+        max_repeated_failures,
+    }
+    .normalized())
 }
 
 /// GitHub intake output names: `pr`, `branch`, or `reply` (normalised).

@@ -1578,6 +1578,7 @@ fn delete_task_keeps_fk_on_and_prune_runs_restores_fk_on() {
     db.finish_run(rid2, "success", Some(0)).unwrap();
     db.set_run_times(rid2, "2025-01-01T00:00:00Z", "2025-01-01T00:01:00Z")
         .unwrap();
+    db.set_status("keep-task", "waiting").unwrap();
     let pruned = db.prune_runs("2026-01-01T00:00:00Z", false).unwrap();
     assert_eq!(pruned, 1);
     let fk2: i64 = db
@@ -3199,4 +3200,175 @@ fn a_claim_follows_the_pin_the_pick_used() {
     assert!(!db.claim_task_pinned("pin-1", "codex", "").unwrap());
     assert_eq!(db.get_task("pin-1").unwrap().unwrap().status, "queued");
     assert!(db.claim_task_pinned("pin-1", "claude", "").unwrap());
+}
+
+/// #665: a task's spend sums every run since its wall clock started, across
+/// providers, without prompt-cache reads; a retry (clock restart) starts over.
+#[test]
+fn task_spend_sums_runs_and_providers_in_the_clock_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("k-1", "/tmp/r", None).unwrap();
+    assert_eq!(
+        db.task_spend("k-1").unwrap(),
+        crate::kill_switch::Totals::default()
+    );
+    let a = db.start_run("k-1", "claude", "m").unwrap();
+    db.insert_usage(
+        a,
+        None,
+        "claude",
+        100,
+        50,
+        9_999,
+        7,
+        Some(0.5),
+        Some("est"),
+        "{}",
+    )
+    .unwrap();
+    db.set_run_turns(a, 4).unwrap();
+    db.finish_run(a, "run_timeout", None).unwrap();
+    let b = db.start_run("k-1", "codex", "m").unwrap();
+    db.insert_usage(b, None, "codex", 10, 5, 0, 0, None, Some("plan"), "{}")
+        .unwrap();
+    db.ensure_run_turn(b).unwrap();
+    db.finish_run(b, "failed", None).unwrap();
+    // A run with no usage adds nothing.
+    let c = db.start_run("k-1", "grok", "m").unwrap();
+    db.ensure_run_turn(c).unwrap();
+    let spent = db.task_spend("k-1").unwrap();
+    assert_eq!(spent.tokens, 165);
+    assert!((spent.cost_usd - 0.5).abs() < 1e-9);
+    assert_eq!(spent.turns, 5);
+    // Another task's runs never count.
+    db.upsert_task("k-2", "/tmp/r", None).unwrap();
+    assert_eq!(db.task_spend("k-2").unwrap().tokens, 0);
+    // A retry restarts the window.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    db.restart_task_clock("k-1").unwrap();
+    assert_eq!(
+        db.task_spend("k-1").unwrap(),
+        crate::kill_switch::Totals::default()
+    );
+}
+
+/// #665: the loop cutoff reads classified runs newest first; unclassified
+/// runs (interrupted, marker runs) are skipped.
+#[test]
+fn past_failures_are_newest_first_and_skip_unclassified_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("k-1", "/tmp/r", None).unwrap();
+    let a = db.start_run("k-1", "claude", "m").unwrap();
+    db.set_run_failure(a, "failed: boom", Some("t1")).unwrap();
+    let _unclassified = db.start_run("k-1", "claude", "m").unwrap();
+    let b = db.start_run("k-1", "claude", "m").unwrap();
+    db.set_run_failure(b, "", None).unwrap();
+    let c = db.start_run("k-1", "claude", "m").unwrap();
+    db.set_run_failure(c, "failed: boom", None).unwrap();
+    let all = db.past_failures("k-1", None, 10).unwrap();
+    let sigs: Vec<&str> = all.iter().map(|r| r.signature.as_str()).collect();
+    assert_eq!(sigs, ["failed: boom", "", "failed: boom"]);
+    assert_eq!(all[2].progress.as_deref(), Some("t1"));
+    let without_c = db.past_failures("k-1", Some(c), 10).unwrap();
+    assert_eq!(without_c.len(), 2);
+}
+
+/// #665: a task's own limits survive a reload of the row.
+#[test]
+fn task_kill_switch_column_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("k-1", "/tmp/r", None).unwrap();
+    assert!(db.get_task("k-1").unwrap().unwrap().kill_switch.is_off());
+    let l = crate::kill_switch::Limits {
+        max_tokens: Some(500),
+        max_repeated_failures: Some(2),
+        ..Default::default()
+    };
+    db.set_task_kill_switch("k-1", &l).unwrap();
+    assert_eq!(db.get_task("k-1").unwrap().unwrap().kill_switch, l);
+}
+
+/// #665: a follow-up's keys merge into the task's limits; the rest stay.
+#[test]
+fn merge_task_kill_switch_keeps_unnamed_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("k-1", "/tmp/r", None).unwrap();
+    let tokens = crate::kill_switch::Limits {
+        max_tokens: Some(400),
+        ..Default::default()
+    };
+    let turns = crate::kill_switch::Limits {
+        max_turns_total: Some(40),
+        max_tokens: Some(0),
+        ..Default::default()
+    };
+    db.merge_task_kill_switch("k-1", &tokens).unwrap();
+    db.merge_task_kill_switch("k-1", &turns).unwrap();
+    let got = db.get_task("k-1").unwrap().unwrap().kill_switch;
+    assert_eq!(got.max_tokens, Some(400));
+    assert_eq!(got.max_turns_total, Some(40));
+    // An unknown task is a no-op, not an error.
+    db.merge_task_kill_switch("nope", &tokens).unwrap();
+}
+
+/// #665: history cleanup keeps the current window of a task that can still
+/// start, so its spend survives; a finished task's old runs go.
+#[test]
+fn prune_runs_keeps_the_current_window_of_a_startable_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    let old = |key: &str| {
+        db.upsert_task(key, "/repo", None).unwrap();
+        let rid = db.start_run(key, "claude", "m").unwrap();
+        db.insert_usage(rid, None, "claude", 300, 100, 0, 0, None, None, "{}")
+            .unwrap();
+        db.finish_run(rid, "failed", Some(1)).unwrap();
+        db.set_run_times(rid, "2025-01-01T00:00:00Z", "2025-01-01T00:01:00Z")
+            .unwrap();
+    };
+    old("live");
+    old("done");
+    db.set_status("done", "waiting").unwrap();
+    db.set_status("live", "failed").unwrap();
+    assert_eq!(db.prune_runs("2026-01-01T00:00:00Z", true).unwrap(), 1);
+    assert_eq!(db.prune_runs("2026-01-01T00:00:00Z", false).unwrap(), 1);
+    assert_eq!(db.task_spend("live").unwrap().tokens, 400);
+    assert_eq!(db.task_spend("done").unwrap().tokens, 0);
+    // Once the window moves on, the old run is history like any other.
+    db.restart_task_clock("live").unwrap();
+    assert_eq!(db.prune_runs("2026-01-01T00:00:00Z", false).unwrap(), 1);
+}
+
+/// #665: runs from before schema 15 that used tokens count one turn each, so
+/// a window open across the upgrade keeps its turn total.
+#[test]
+fn migrate_v15_backfills_one_turn_for_usage_bearing_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 14);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for (id, tokens) in [(1, 120), (2, 0), (3, 80)] {
+            conn.execute(
+                "INSERT INTO runs (id, task_key, provider, started, ended)
+                 VALUES (?1, 'old-1', 'claude', '2026-12-01T10:00:00.000Z',
+                         '2026-12-01T10:05:00.000Z')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage (run_id, provider, input, output, recorded)
+                 VALUES (?1, 'claude', ?2, 0, '2026-12-01T10:05:00.000Z')",
+                [id, tokens],
+            )
+            .unwrap();
+        }
+    }
+    let db = Db::open(&path).unwrap();
+    db.upsert_task("old-1", "/repo", None).unwrap();
+    assert_eq!(db.task_spend("old-1").unwrap().turns, 2);
 }

@@ -762,6 +762,10 @@ struct TaskIn {
     stall_resumes: Option<u32>,
     #[serde(default)]
     overflow_on_cap: Option<bool>,
+    /// Per-task kill-switch (#665): `max_tokens`, `max_cost_usd`,
+    /// `max_turns_total`, `max_repeated_failures`.
+    #[serde(default, flatten)]
+    kill_switch: crate::kill_switch::Limits,
     /// Touched Dev Client flows (`customer.smoke,provider.smoke`). Alias `loop-flows`.
     #[serde(default, alias = "loop-flows")]
     loop_flows: Option<String>,
@@ -822,6 +826,9 @@ struct MessageIn {
     stall_resumes: Option<u32>,
     #[serde(default)]
     overflow_on_cap: Option<bool>,
+    /// Per-task kill-switch (#665).
+    #[serde(default, flatten)]
+    kill_switch: crate::kill_switch::Limits,
     #[serde(default)]
     liveness_paths: Option<Vec<String>>,
 }
@@ -884,6 +891,7 @@ async fn create_task(
                 run_timeout: payload.run_timeout.unwrap_or_default(),
                 stall_resumes: payload.stall_resumes,
                 overflow_on_cap: payload.overflow_on_cap,
+                kill_switch: payload.kill_switch.normalized(),
                 loop_flows: payload.loop_flows,
                 pr: payload.pr,
                 liveness_paths: payload.liveness_paths,
@@ -1020,6 +1028,7 @@ async fn post_message(
             run_timeout: payload.run_timeout.unwrap_or_default(),
             stall_resumes: payload.stall_resumes,
             overflow_on_cap: payload.overflow_on_cap,
+            kill_switch: payload.kill_switch.normalized(),
             liveness_paths: payload.liveness_paths,
             ..crate::app::SubmitOpts::default()
         },

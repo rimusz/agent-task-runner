@@ -24,7 +24,7 @@ fn ddl(conn: &Connection, sql: &str) -> Result<()> {
 }
 
 /// Every schema step, oldest first: `(the version it leaves the db at, step)`.
-const STEPS: [(i64, Step); 14] = [
+const STEPS: [(i64, Step); 15] = [
     (1, Db::migrate_v1),
     (2, Db::migrate_v2),
     (3, Db::migrate_v3),
@@ -39,6 +39,7 @@ const STEPS: [(i64, Step); 14] = [
     (12, Db::migrate_v12),
     (13, Db::migrate_v13),
     (14, Db::migrate_v14),
+    (15, Db::migrate_v15),
 ];
 
 impl Db {
@@ -136,6 +137,34 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_hub_quota_samples
                 ON hub_quota_samples(worker, provider, metric, at);
             "#,
+        )?;
+        Ok(())
+    }
+
+    /// The per-task kill-switch (#665): `tasks.kill_switch` holds a task's
+    /// own limits (JSON, empty = inherit); `runs.turns` the agent turns a
+    /// run took, `runs.failure_sig` its failure signature (empty = it did not
+    /// fail, `NULL` = not classified) and `runs.progress` a work-tree
+    /// fingerprint for the no-progress check. Additive and idempotent.
+    fn migrate_v15(conn: &Connection) -> Result<()> {
+        ddl(
+            conn,
+            "ALTER TABLE tasks ADD COLUMN kill_switch TEXT NOT NULL DEFAULT ''",
+        )?;
+        ddl(
+            conn,
+            "ALTER TABLE runs ADD COLUMN turns INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ddl(conn, "ALTER TABLE runs ADD COLUMN failure_sig TEXT")?;
+        ddl(conn, "ALTER TABLE runs ADD COLUMN progress TEXT")?;
+        // Runs from before the column count one turn when they used tokens,
+        // the same fallback a finished run gets, so a window open across the
+        // upgrade keeps its turn total.
+        conn.execute(
+            "UPDATE runs SET turns = 1 WHERE turns = 0
+             AND EXISTS (SELECT 1 FROM usage u WHERE u.run_id = runs.id
+                         AND u.input + u.output + u.cache_read > 0)",
+            [],
         )?;
         Ok(())
     }

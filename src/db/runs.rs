@@ -29,6 +29,17 @@ pub(super) fn read_start_token_with(
     None
 }
 
+/// Runs history cleanup may drop: ended before `?1`, and not part of the
+/// current wall-clock window of a task that can still start without a new
+/// turn (queued, running, held, failed, needs attention), so the kill-switch
+/// spend and turn totals (#665) survive `run_retention` and
+/// `atr gc --history-older-than`. A finished (`waiting`) or cancelled task's
+/// next start comes with a new turn, which opens a new window anyway.
+const PRUNABLE_RUN: &str = "ended IS NOT NULL AND ended < ?1 AND NOT EXISTS (
+    SELECT 1 FROM tasks t WHERE t.key = runs.task_key
+    AND t.status NOT IN ('waiting', 'done', 'cancelled')
+    AND runs.started >= t.clock_started)";
+
 impl Db {
     /// Keep-warm: (provider, ended, input + cache_read + cache_write) of the
     /// task's last finished run.
@@ -575,8 +586,7 @@ impl Db {
         let conn = self.lock();
         if dry_run {
             let n: i64 = conn.query_row(
-                r#"SELECT COUNT(*) FROM runs
-                   WHERE ended IS NOT NULL AND ended < ?1"#,
+                &format!("SELECT COUNT(*) FROM runs WHERE {PRUNABLE_RUN}"),
                 params![before],
                 |r| r.get(0),
             )?;
@@ -589,32 +599,29 @@ impl Db {
         let tx =
             fk.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let n: i64 = tx.query_row(
-            r#"SELECT COUNT(*) FROM runs
-               WHERE ended IS NOT NULL AND ended < ?1"#,
+            &format!("SELECT COUNT(*) FROM runs WHERE {PRUNABLE_RUN}"),
             params![before],
             |r| r.get(0),
         )?;
         if n > 0 {
             tx.execute(
-                r#"DELETE FROM events WHERE run_id IN (
-                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
-                   )"#,
+                &format!(
+                    "DELETE FROM events WHERE run_id IN (SELECT id FROM runs WHERE {PRUNABLE_RUN})"
+                ),
                 params![before],
             )?;
             tx.execute(
-                r#"DELETE FROM turns WHERE run_id IN (
-                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
-                   )"#,
+                &format!(
+                    "DELETE FROM turns WHERE run_id IN (SELECT id FROM runs WHERE {PRUNABLE_RUN})"
+                ),
                 params![before],
             )?;
             tx.execute(
-                r#"DELETE FROM verify_results WHERE run_id IN (
-                       SELECT id FROM runs WHERE ended IS NOT NULL AND ended < ?1
-                   )"#,
+                &format!("DELETE FROM verify_results WHERE run_id IN (SELECT id FROM runs WHERE {PRUNABLE_RUN})"),
                 params![before],
             )?;
             tx.execute(
-                "DELETE FROM runs WHERE ended IS NOT NULL AND ended < ?1",
+                &format!("DELETE FROM runs WHERE {PRUNABLE_RUN}"),
                 params![before],
             )?;
         }
@@ -708,6 +715,107 @@ impl Db {
             params![now_rfc3339(), outcome, exit_code, run_id],
         )?;
         Ok(n > 0)
+    }
+
+    /// Agent turns this run has taken so far (#665).
+    pub fn set_run_turns(&self, run_id: i64, turns: u64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET turns = ?1 WHERE id = ?2",
+            params![i64::try_from(turns).unwrap_or(i64::MAX), run_id],
+        )?;
+        Ok(())
+    }
+
+    /// A run that used tokens but reported no turns counts as one turn.
+    pub fn ensure_run_turn(&self, run_id: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET turns = 1 WHERE id = ?1 AND turns = 0
+             AND EXISTS (SELECT 1 FROM usage u WHERE u.run_id = ?1
+                         AND u.input + u.output + u.cache_read > 0)",
+            params![run_id],
+        )?;
+        Ok(())
+    }
+
+    /// The loop cutoff's record of a finished run: its failure signature
+    /// (empty = it did not fail) and work-tree fingerprint (#665).
+    pub fn set_run_failure(
+        &self,
+        run_id: i64,
+        signature: &str,
+        progress: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET failure_sig = ?1, progress = ?2 WHERE id = ?3",
+            params![signature, progress, run_id],
+        )?;
+        Ok(())
+    }
+
+    /// What a task has spent since its wall clock last started (#665):
+    /// input + output tokens, reported cost and turns, over every run,
+    /// resume and provider of the task.
+    pub fn task_spend(&self, key: &str) -> Result<crate::kill_switch::Totals> {
+        let conn = self.lock();
+        let (tokens, cost, turns) = conn.query_row(
+            "SELECT COALESCE(SUM(u.input + u.output), 0), COALESCE(SUM(u.cost_usd), 0.0),
+                    COALESCE(SUM(r.turns), 0)
+             FROM runs r JOIN tasks t ON t.key = r.task_key
+             LEFT JOIN usage u ON u.run_id = r.id
+             WHERE r.task_key = ?1 AND r.started >= t.clock_started",
+            params![key],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
+        Ok(crate::kill_switch::Totals {
+            tokens: u64::try_from(tokens).unwrap_or(0),
+            cost_usd: cost,
+            turns: u64::try_from(turns).unwrap_or(0),
+        })
+    }
+
+    /// The task's classified runs since its wall clock last started, newest
+    /// first, leaving out `except` (the run being judged).
+    pub fn past_failures(
+        &self,
+        key: &str,
+        except: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<crate::kill_switch::PastRun>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT r.failure_sig, r.progress, r.provider, r.session_id
+             FROM runs r JOIN tasks t ON t.key = r.task_key
+             WHERE r.task_key = ?1 AND r.started >= t.clock_started
+               AND r.failure_sig IS NOT NULL AND r.id != ?2
+             ORDER BY r.id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                key,
+                except.unwrap_or(-1),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |r| {
+                Ok(crate::kill_switch::PastRun {
+                    signature: r.get::<_, String>(0)?,
+                    progress: r.get::<_, Option<String>>(1)?,
+                    session: crate::kill_switch::session_identity(
+                        &r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?.as_deref(),
+                    ),
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn set_run_outcome(&self, run_id: i64, outcome: &str) -> Result<()> {

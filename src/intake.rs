@@ -64,6 +64,8 @@ pub struct CreateIn {
     pub run_timeout: String,
     pub stall_resumes: Option<u32>,
     pub overflow_on_cap: Option<bool>,
+    /// Per-task kill-switch limits (#665). Unset keys inherit.
+    pub kill_switch: crate::kill_switch::Limits,
     /// Explicit loop-flows list. `None` = absent. `Some` wins over the brief.
     pub loop_flows: Option<String>,
     /// Pull request number used when deriving touched flows.
@@ -544,6 +546,7 @@ pub fn create(shared: &Shared, spec: CreateIn) -> Result<CreateOut, CreateError>
             run_timeout: spec.run_timeout.clone(),
             stall_resumes: spec.stall_resumes,
             overflow_on_cap: spec.overflow_on_cap,
+            kill_switch: spec.kill_switch,
             loop_flows: spec.loop_flows.clone(),
             pr: spec.pr,
             changed_files: None,
@@ -766,6 +769,10 @@ fn request_hash(spec: &CreateIn, title: &str) -> String {
     }
     if let Some(v) = spec.overflow_on_cap {
         put(&mut h, b"overflow_on_cap", if v { b"1" } else { b"0" });
+    }
+    let kill = spec.kill_switch.normalized();
+    if !kill.is_off() {
+        put(&mut h, b"kill_switch", kill.to_column().as_bytes());
     }
     if let Some(v) = spec
         .loop_flows

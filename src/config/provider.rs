@@ -51,6 +51,8 @@ pub struct Provider {
     pub allow_shell: bool,
     /// The CLI loads `AGENTS.md` itself; atr's stable prefix leaves it out (#627).
     pub native_agents_md: bool,
+    /// Default kill-switch limits for tasks on this provider (#665).
+    pub kill_switch: crate::kill_switch::Limits,
 }
 
 impl Provider {

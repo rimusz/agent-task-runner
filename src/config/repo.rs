@@ -74,6 +74,8 @@ pub struct LabelPolicy {
     pub providers_from: Option<String>,
     /// GitHub intake output (`pr`, `branch`, `reply`). `None` = not set.
     pub output: Option<String>,
+    /// Kill-switch limits (#665); each unset key falls through.
+    pub kill_switch: crate::kill_switch::Limits,
 }
 
 /// One `[labels.<name>]` that names a provider list.
@@ -237,6 +239,7 @@ impl Config {
             if out.output.is_none() {
                 out.output = p.output.clone();
             }
+            out.kill_switch = out.kill_switch.or(p.kill_switch);
         }
         out
     }
@@ -357,6 +360,19 @@ impl Config {
             stall_resumes,
             overflow_on_cap,
         }
+    }
+
+    /// Kill-switch limits for `task` on `provider` (#665), key by key:
+    /// task > `[labels.<name>]` > `[[provider]]`. All unset = off.
+    pub fn kill_switch(
+        &self,
+        task: &crate::db::Task,
+        provider: &Provider,
+    ) -> crate::kill_switch::Limits {
+        task.kill_switch
+            .or(self.label_policy(&task.labels).kill_switch)
+            .or(provider.kill_switch)
+            .normalized()
     }
 
     /// Configured driver name, or grok when enabled, else the first enabled
