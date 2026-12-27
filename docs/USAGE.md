@@ -401,7 +401,7 @@ atr add --repo R --output pr --compare grok,claude "Fix the flaky date parser te
 atr compare show <key> [--json]   # arms, outcomes, verify, diff sizes, decision, PR URL
 ```
 
-atr creates the task `K` plus two arms, `K-a` (first provider) and `K-b`. Each arm runs only on its own provider: if that provider hits a limit, auth error or stall, the arm fails instead of moving to the other provider. Arms work in their own worktrees and can't push or write to GitHub.
+atr creates the task `K` plus two arms, `K-a` (first provider) and `K-b`. Each arm runs only on its own provider: if that provider hits a limit, auth error or stall, the arm fails instead of moving to the other provider. Arms work in their own worktrees and can't push or write to GitHub. `--labels` is stored on `K` and on both arms, so label settings, including the kill-switch limits under `[labels.<name>]`, apply to each arm (task limits such as `--max-tokens` still win key by key).
 
 When both arms are done, atr keeps the arm that **passed verify** with the **smallest diff** against the repo's base branch (added + removed lines, untracked files included). Ties go to fewer files, then fewer verify retries, fewer tokens, lower cost, shorter run time, then the first arm. If only one arm passed, it wins (a *walkover* when the other ended before verify). An empty diff never beats a real change. The winner's branch becomes `atr/K` and its output (for `--output pr`, the PR, with a short comparison table in the body) is delivered from `K`. The loser's worktree and local branch are removed. Follow-ups on `K` continue the winner's session in its tree.
 

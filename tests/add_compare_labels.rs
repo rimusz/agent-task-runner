@@ -21,7 +21,8 @@ fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let cli = dir.path().join("cli");
     fs::write(&cli, "#!/bin/sh\n").unwrap();
     let cfg = dir.path().join("config.toml");
-    // Port 9 is not listening: `atr add` falls back to its local submit.
+    // `--compare` writes the tasks to the state db itself (no daemon call);
+    // port 9 only keeps the config from naming a live listener.
     fs::write(
         &cfg,
         format!(
