@@ -220,15 +220,13 @@ pub fn over_budget(limits: &Limits, spent: &Totals) -> Option<Stop> {
 
 /// A run's usage so far, counted the way atr stores it
 /// (`scheduler::record_run_usage`): agy's finished steps added up (`summed`),
-/// every other kind its last usage event, since those repeat running totals.
+/// every other kind by [`crate::providers::events_run_usage`] (opencode's
+/// per-step events added up, the rest their last event, a running total).
 pub fn run_usage(kind: &str, summed: &UsageNumbers, raw: &[serde_json::Value]) -> UsageNumbers {
     if kind == "agy" {
         return summed.clone();
     }
-    match raw.last() {
-        Some(last) => crate::providers::extract_usage(kind, last),
-        None => summed.clone(),
-    }
+    crate::providers::events_run_usage(kind, summed, raw).unwrap_or_else(|| summed.clone())
 }
 
 /// Agent turns a run has taken so far, never fewer than it reported:
@@ -658,6 +656,18 @@ mod tests {
         assert_eq!(budget_tokens(&live), 22);
         // agy: the finished steps added up.
         assert_eq!(budget_tokens(&run_usage("agy", &summed, &[])), 44);
+        // opencode (#670): per-step events, added up, tokens and cost.
+        let steps = [
+            serde_json::json!({"type":"step_finish","part":{"cost":0.25,"tokens":{"input":100,"output":10}}}),
+            serde_json::json!({"type":"step_finish","part":{"cost":0.5,"tokens":{"input":20,"output":5}}}),
+        ];
+        let mut summed = UsageNumbers::default();
+        for s in &steps {
+            summed.merge(&crate::providers::extract_usage("opencode", s));
+        }
+        let live = run_usage("opencode", &summed, &steps);
+        assert_eq!(budget_tokens(&live), 135);
+        assert!((live.cost_usd.unwrap() - 0.75).abs() < 1e-9);
         // Nothing raw yet: the sum (0).
         assert_eq!(
             budget_tokens(&run_usage("claude", &UsageNumbers::default(), &[])),

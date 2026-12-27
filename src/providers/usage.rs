@@ -206,6 +206,59 @@ pub fn extract_usage(kind: &str, value: &Value) -> UsageNumbers {
     }
 }
 
+/// Kinds whose usage events each carry one step's tokens and cost rather than
+/// the run's running total (#670), so the run is their sum.
+///
+/// OpenCode `step_finish`: each step is its own model call and its event holds
+/// that call's `tokens` and `cost`. Seen on a real three-step 2.x run (input
+/// 7455, then 128 and 200 with the prompt read from cache) and in upstream:
+/// 1.x builds the part from the AI SDK `finish-step` usage while adding its
+/// cost to the message total, 2.x emits one per `session.step.ended`.
+/// Every other kind (agy aside, see [`agy_run_usage`]) repeats running totals,
+/// so its last usage event is the run.
+pub fn usage_events_are_per_step(kind: &str) -> bool {
+    kind == "opencode"
+}
+
+/// A run's usage counted the way atr stores it, from the runner's summed
+/// usage events and the raw events: the sum for per-step kinds
+/// ([`usage_events_are_per_step`]), else the last event. `None` when there is
+/// no raw event. agy is decided by [`agy_run_usage`] instead.
+pub fn events_run_usage(kind: &str, summed: &UsageNumbers, raw: &[Value]) -> Option<UsageNumbers> {
+    let last = raw.last()?;
+    Some(if usage_events_are_per_step(kind) {
+        summed.clone()
+    } else {
+        extract_usage(kind, last)
+    })
+}
+
+/// The raw record stored with [`events_run_usage`]'s numbers: the last event
+/// for running-total kinds; for per-step kinds the summed numbers (so
+/// re-reading it with `extract_usage` gives the same columns), the step count
+/// and the last event.
+pub fn events_usage_record(kind: &str, u: &UsageNumbers, raw: &[Value]) -> Value {
+    let last = raw.last().cloned().unwrap_or(Value::Null);
+    if !usage_events_are_per_step(kind) {
+        return last;
+    }
+    let mut record = serde_json::json!({
+        "source": format!("{kind} steps"),
+        "steps": raw.len(),
+        "usage": {
+            "input_tokens": u.input,
+            "output_tokens": u.output,
+            "cache_read": u.cache_read,
+            "cache_write": u.cache_write,
+        },
+        "last": last,
+    });
+    if let Some(cost) = u.cost_usd {
+        record["total_cost_usd"] = cost.into();
+    }
+    record
+}
+
 /// A raw agy event that is one step (a model call), not the terminal result.
 fn is_agy_step(v: &Value) -> bool {
     v.get("step_type").is_some() || v.get("step_index").is_some()
