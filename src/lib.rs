@@ -45,6 +45,7 @@ pub mod init;
 pub mod intake;
 pub mod items;
 pub(crate) mod keepwarm;
+pub mod kill_switch;
 pub mod lane;
 pub mod lessons;
 pub(crate) mod live_state;

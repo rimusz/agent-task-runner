@@ -224,6 +224,8 @@ pub struct SubmitOpts {
     pub stall_resumes: Option<u32>,
     /// Per-task overflow-on-cap. `None` = inherit.
     pub overflow_on_cap: Option<bool>,
+    /// Per-task kill-switch limits (#665). Unset keys inherit.
+    pub kill_switch: crate::kill_switch::Limits,
     /// Explicit `--loop-flows`. `None` = absent (brief field or derivation).
     /// `Some` wins over the brief, including an empty string.
     pub loop_flows: Option<String>,
@@ -485,6 +487,16 @@ impl Shared {
         }
         if opts.overflow_on_cap.is_some() {
             self.db.set_overflow_on_cap(key, opts.overflow_on_cap)?;
+        }
+        if !opts.kill_switch.normalized().is_off() {
+            // A follow-up sets the keys it names; the task keeps the rest.
+            let current = self
+                .db
+                .get_task(key)?
+                .map(|t| t.kill_switch)
+                .unwrap_or_default();
+            let merged = opts.kill_switch.normalized().or(current);
+            self.db.set_task_kill_switch(key, &merged)?;
         }
         if let Some(mut d) = scope_decision {
             // A new loop list on an existing task keeps a whole-suite first

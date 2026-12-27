@@ -118,6 +118,7 @@ pub(crate) fn stub(kind: &str) -> Provider {
         capabilities: Vec::new(),
         allow_shell: false,
         native_agents_md: false,
+        kill_switch: Default::default(),
     }
 }
 

@@ -2,6 +2,7 @@ use crate::util::ResultLogExt;
 mod dispatch;
 mod execute;
 mod failover;
+mod kill;
 pub mod metrics;
 mod pick;
 mod reconcile;

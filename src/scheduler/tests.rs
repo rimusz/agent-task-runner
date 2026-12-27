@@ -341,6 +341,7 @@ fn stub_provider(name: &str, session_id_flag: &str) -> Provider {
         capabilities: Vec::new(),
         allow_shell: false,
         native_agents_md: false,
+        kill_switch: Default::default(),
     }
 }
 

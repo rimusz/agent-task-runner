@@ -795,6 +795,7 @@ pub async fn run_cli(
         crate::proof_evidence::DEFAULT_STOP_GRACE,
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
         None,
+        None,
     )
     .instrument(cli_span(task_key, provider))
     .await
@@ -843,6 +844,7 @@ async fn run_cli_with_wakeup_grace(
         wakeup_grace,
         crate::proof_evidence::DEFAULT_STOP_GRACE,
         crate::proof_evidence::DEFAULT_POLL_INTERVAL,
+        None,
         None,
     )
     .instrument(cli_span(task_key, provider))
@@ -920,6 +922,7 @@ pub(crate) async fn run_cli_with_options(
     proof_stop_grace: Duration,
     proof_poll_interval: Duration,
     swarm: Option<Arc<crate::swarm::SwarmTracker>>,
+    guard: Option<crate::kill_switch::RunGuard>,
 ) -> Result<RunResult> {
     if uses_grok_stdio(cfg, provider, new_session, fork_from) {
         // Drop reaps setsid leftovers and releases the runner lock, including
@@ -1162,6 +1165,10 @@ pub(crate) async fn run_cli_with_options(
     > = None;
     let mut proof_stop_detected: Option<(Instant, crate::proof_evidence::HardFlowFailure)> = None;
     let mut pending_wakeup: Option<PendingWakeup> = None;
+    // #665: agent turns this run has taken, and the kill-switch stop the
+    // streamed usage set off (handled at the top of the loop, like the cap).
+    let mut run_turns: u64 = 0;
+    let mut budget_stop: Option<crate::kill_switch::Stop> = None;
 
     loop {
         if desc_scan.as_ref().is_some_and(|h| h.is_finished()) {
@@ -1222,6 +1229,49 @@ pub(crate) async fn run_cli_with_options(
                     stderr_text,
                 ));
             }
+        }
+        if let Some(stop) = budget_stop.take() {
+            let line = stop.describe(&provider.name);
+            tracing::warn!(run_id, "{line}; killing process group");
+            if let Some(h) = proof_scan.take() {
+                h.abort();
+            }
+            if let Some(h) = desc_scan.take() {
+                if let Ok(found) = h.await {
+                    for (p, tok) in found {
+                        seen_descendants.entry(p).or_insert(tok);
+                    }
+                }
+            }
+            let mut desc = std::mem::take(&mut seen_descendants);
+            seen_descendants = crate::util::spawn_blocking_in_span(move || {
+                note_descendants(pid, &mut desc);
+                desc
+            })
+            .await
+            .unwrap_or_default();
+            terminate(pid, cfg.kill_grace).await;
+            let _ = child.wait().await;
+            reap_leftovers_async(&seen_descendants, cfg.kill_grace).await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+            let stderr_text = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            db.insert_event(
+                run_id,
+                crate::kill_switch::BUDGET_OUTCOME,
+                &serde_json::json!({"type": crate::kill_switch::BUDGET_OUTCOME, "reason": line})
+                    .to_string(),
+            )
+            .or_log("db.insert_event");
+            return Ok(finish(
+                crate::kill_switch::BUDGET_OUTCOME,
+                None,
+                session_id_found,
+                usage,
+                usage_raw,
+                line,
+                None,
+                stderr_text,
+            ));
         }
         let now = Instant::now();
         let until_beat = next_beat.saturating_duration_since(now);
@@ -1370,6 +1420,7 @@ pub(crate) async fn run_cli_with_options(
                             }
                         }
                         if let Some(ev) = parse_line(&provider.kind, &line) {
+                            let usage_event = matches!(ev, ParsedEvent::Usage { .. });
                             apply_event(
                                 &provider.kind,
                                 ev,
@@ -1384,6 +1435,23 @@ pub(crate) async fn run_cli_with_options(
                                 task_key,
                                 &provider.name,
                             )?;
+                            if usage_event {
+                                let turns = crate::kill_switch::run_turns(&provider.kind, &usage_raw);
+                                if turns != run_turns {
+                                    run_turns = turns;
+                                    db.set_run_turns(run_id, run_turns).or_log("db.set_run_turns");
+                                }
+                                if let Some(g) = guard.as_ref() {
+                                    if budget_stop.is_none() {
+                                        let live = crate::kill_switch::run_usage(
+                                            &provider.kind,
+                                            &usage,
+                                            &usage_raw,
+                                        );
+                                        budget_stop = g.check(&live, run_turns);
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok(None) => break,
@@ -1645,6 +1713,12 @@ pub(crate) async fn run_cli_with_options(
         }
     }
     let _ = turn_id;
+    // #665: the turns of usage found only at the end (a plain JSON result,
+    // `grok usage`).
+    let turns = crate::kill_switch::run_turns(&provider.kind, &usage_raw);
+    if turns != run_turns {
+        db.set_run_turns(run_id, turns).or_log("db.set_run_turns");
+    }
 
     Ok(finish(
         outcome,
@@ -3794,6 +3868,7 @@ done
             Duration::from_millis(120),
             Duration::from_millis(40),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3861,6 +3936,7 @@ echo '{{"type":"result","subtype":"success","result":"done","usage":{{"input_tok
             Duration::from_millis(30),
             Duration::from_millis(20),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3913,6 +3989,7 @@ echo '{{"type":"result","subtype":"success","result":"stopped cleanly","usage":{
             Duration::from_secs(120),
             Duration::from_millis(600),
             Duration::from_millis(30),
+            None,
             None,
         )
         .await

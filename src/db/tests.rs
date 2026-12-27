@@ -3200,3 +3200,92 @@ fn a_claim_follows_the_pin_the_pick_used() {
     assert_eq!(db.get_task("pin-1").unwrap().unwrap().status, "queued");
     assert!(db.claim_task_pinned("pin-1", "claude", "").unwrap());
 }
+
+/// #665: a task's spend sums every run since its wall clock started, across
+/// providers, without prompt-cache reads; a retry (clock restart) starts over.
+#[test]
+fn task_spend_sums_runs_and_providers_in_the_clock_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("k-1", "/tmp/r", None).unwrap();
+    assert_eq!(
+        db.task_spend("k-1").unwrap(),
+        crate::kill_switch::Totals::default()
+    );
+    let a = db.start_run("k-1", "claude", "m").unwrap();
+    db.insert_usage(
+        a,
+        None,
+        "claude",
+        100,
+        50,
+        9_999,
+        7,
+        Some(0.5),
+        Some("est"),
+        "{}",
+    )
+    .unwrap();
+    db.set_run_turns(a, 4).unwrap();
+    db.finish_run(a, "run_timeout", None).unwrap();
+    let b = db.start_run("k-1", "codex", "m").unwrap();
+    db.insert_usage(b, None, "codex", 10, 5, 0, 0, None, Some("plan"), "{}")
+        .unwrap();
+    db.ensure_run_turn(b).unwrap();
+    db.finish_run(b, "failed", None).unwrap();
+    // A run with no usage adds nothing.
+    let c = db.start_run("k-1", "grok", "m").unwrap();
+    db.ensure_run_turn(c).unwrap();
+    let spent = db.task_spend("k-1").unwrap();
+    assert_eq!(spent.tokens, 165);
+    assert!((spent.cost_usd - 0.5).abs() < 1e-9);
+    assert_eq!(spent.turns, 5);
+    // Another task's runs never count.
+    db.upsert_task("k-2", "/tmp/r", None).unwrap();
+    assert_eq!(db.task_spend("k-2").unwrap().tokens, 0);
+    // A retry restarts the window.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    db.restart_task_clock("k-1").unwrap();
+    assert_eq!(
+        db.task_spend("k-1").unwrap(),
+        crate::kill_switch::Totals::default()
+    );
+}
+
+/// #665: the loop cutoff reads classified runs newest first; unclassified
+/// runs (interrupted, marker runs) are skipped.
+#[test]
+fn past_failures_are_newest_first_and_skip_unclassified_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("k-1", "/tmp/r", None).unwrap();
+    let a = db.start_run("k-1", "claude", "m").unwrap();
+    db.set_run_failure(a, "failed: boom", Some("t1")).unwrap();
+    let _unclassified = db.start_run("k-1", "claude", "m").unwrap();
+    let b = db.start_run("k-1", "claude", "m").unwrap();
+    db.set_run_failure(b, "", None).unwrap();
+    let c = db.start_run("k-1", "claude", "m").unwrap();
+    db.set_run_failure(c, "failed: boom", None).unwrap();
+    let all = db.past_failures("k-1", None, 10).unwrap();
+    let sigs: Vec<&str> = all.iter().map(|r| r.signature.as_str()).collect();
+    assert_eq!(sigs, ["failed: boom", "", "failed: boom"]);
+    assert_eq!(all[2].progress.as_deref(), Some("t1"));
+    let without_c = db.past_failures("k-1", Some(c), 10).unwrap();
+    assert_eq!(without_c.len(), 2);
+}
+
+/// #665: a task's own limits survive a reload of the row.
+#[test]
+fn task_kill_switch_column_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("k-1", "/tmp/r", None).unwrap();
+    assert!(db.get_task("k-1").unwrap().unwrap().kill_switch.is_off());
+    let l = crate::kill_switch::Limits {
+        max_tokens: Some(500),
+        max_repeated_failures: Some(2),
+        ..Default::default()
+    };
+    db.set_task_kill_switch("k-1", &l).unwrap();
+    assert_eq!(db.get_task("k-1").unwrap().unwrap().kill_switch, l);
+}

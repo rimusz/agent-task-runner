@@ -488,6 +488,20 @@ impl Db {
         Ok(())
     }
 
+    /// The task's own kill-switch limits (#665). All unset = inherit.
+    pub fn set_task_kill_switch(
+        &self,
+        key: &str,
+        limits: &crate::kill_switch::Limits,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET kill_switch = ?1, updated = ?2 WHERE key = ?3",
+            params![limits.normalized().to_column(), now_rfc3339(), key],
+        )?;
+        Ok(())
+    }
+
     pub fn set_task_stall_resumes(&self, key: &str, n: Option<u32>) -> Result<()> {
         let conn = self.lock();
         conn.execute(

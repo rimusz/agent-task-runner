@@ -43,6 +43,7 @@ impl Provider {
             capabilities: Vec::new(),
             allow_shell: false,
             native_agents_md: false,
+            kill_switch: Default::default(),
         }
     }
 }
@@ -1578,6 +1579,79 @@ run_timeout = "10m"
             !unlabelled.overflow_on_cap,
             "global overflow_on_cap = false"
         );
+    }
+
+    fn kill_cfg(provider_keys: &str, labels: &str) -> Config {
+        parse_config_toml(&format!(
+            r#"
+repo_path = "/tmp"
+{labels}
+[[provider]]
+name = "claude"
+kind = "claude"
+cli = "/bin/true"
+{provider_keys}
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn kill_switch_is_off_when_no_key_is_set() {
+        let cfg = cap_cfg("");
+        let claude = cfg.provider("claude").unwrap();
+        assert!(claude.kill_switch.is_off());
+        assert!(cfg
+            .kill_switch(&cap_task("proof", "claude"), claude)
+            .is_off());
+    }
+
+    #[test]
+    fn kill_switch_precedence_is_task_then_label_then_provider_per_key() {
+        let cfg = kill_cfg(
+            "max_tokens = 3000\nmax_cost_usd = 3.0\nmax_turns_total = 30\nmax_repeated_failures = 3",
+            "[labels.proof]\nmax_tokens = 2000\nmax_cost_usd = 2.5\n[labels.other]\nmax_tokens = 1",
+        );
+        let claude = cfg.provider("claude").unwrap();
+        let provider_only = cfg.kill_switch(&cap_task("", "claude"), claude);
+        assert_eq!(provider_only.max_tokens, Some(3000));
+        assert_eq!(provider_only.max_repeated_failures, Some(3));
+
+        let from_label = cfg.kill_switch(&cap_task("proof,other", "claude"), claude);
+        assert_eq!(
+            from_label.max_tokens,
+            Some(2000),
+            "first matching label wins"
+        );
+        assert_eq!(from_label.max_cost_usd, Some(2.5));
+        assert_eq!(
+            from_label.max_turns_total,
+            Some(30),
+            "unset on the label: provider"
+        );
+
+        let mut task = cap_task("proof", "claude");
+        task.kill_switch = crate::kill_switch::Limits {
+            max_tokens: Some(1000),
+            max_repeated_failures: Some(2),
+            ..Default::default()
+        };
+        let from_task = cfg.kill_switch(&task, claude);
+        assert_eq!(from_task.max_tokens, Some(1000));
+        assert_eq!(from_task.max_cost_usd, Some(2.5));
+        assert_eq!(from_task.max_turns_total, Some(30));
+        assert_eq!(from_task.max_repeated_failures, Some(2));
+    }
+
+    #[test]
+    fn kill_switch_zero_is_off_and_a_negative_cost_is_an_error() {
+        let cfg = kill_cfg("max_tokens = 0\nmax_cost_usd = 0.0", "");
+        assert!(cfg.provider("claude").unwrap().kill_switch.is_off());
+        let err = parse_config_toml(
+            "repo_path = \"/tmp\"\n[labels.x]\nmax_cost_usd = -1.0\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("max_cost_usd"), "{err:#}");
     }
 
     #[test]

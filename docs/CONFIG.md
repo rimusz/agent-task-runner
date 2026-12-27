@@ -454,6 +454,14 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[proof.repo.<name>] android_package` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 
 **Also documented here** (in the section, not as an assignment in the example file)
+- `[labels.<name>] max_tokens` — [[labels.<name>]](#per-task-kill-switch)
+- `[labels.<name>] max_cost_usd` — [[labels.<name>]](#per-task-kill-switch)
+- `[labels.<name>] max_turns_total` — [[labels.<name>]](#per-task-kill-switch)
+- `[labels.<name>] max_repeated_failures` — [[labels.<name>]](#per-task-kill-switch)
+- `[[provider]] max_tokens` — [[[provider]]](#per-task-kill-switch)
+- `[[provider]] max_cost_usd` — [[[provider]]](#per-task-kill-switch)
+- `[[provider]] max_turns_total` — [[[provider]]](#per-task-kill-switch)
+- `[[provider]] max_repeated_failures` — [[[provider]]](#per-task-kill-switch)
 - `[telegram.assistant] providers` — [[telegram.assistant]](#telegram)
 - `[telegram.agent] enabled` — [[telegram.agent]](#telegram)
 - `[telegram.agent] owner` — [[telegram.agent]](#telegram)
@@ -2152,6 +2160,64 @@ of the same session reuses the worktree as-is (no checkout/reset) while that
 task still owns the pool slot. A new task never checks out a slot a live task
 owns; it takes another slot or waits. When it does land on a free slot, it
 prepares the tree.
+
+### Per-task kill-switch
+
+A hard per-task limit on spend and loops (#665). Every key is optional and
+off when unset (or `0`): a config without them behaves as before. They are
+per task, not per run: `max_tokens`, `max_cost_usd` and `max_turns_total` sum
+every run of the task since its wall clock last started (the same window as
+`task_timeout`: `atr retry` or a new message on a finished task starts it
+again), resumes and provider failovers included.
+
+| Key | Stops the task when |
+|-----|---------------------|
+| `max_tokens` | input + output tokens reach N (prompt-cache reads and writes do not count; the same tokens as a `[[provider.quota]]` window with `unit = "tokens"`) |
+| `max_cost_usd` | the cost the CLI reports reaches this many USD (a subscription CLI that reports no cost never trips it) |
+| `max_turns_total` | agent turns reach N (a result's `num_turns`, else one per usage event; a run that used tokens but reported none counts as one) |
+| `max_repeated_failures` | the same failure ends N runs in a row, or a resume of the same session fails the same way with no change to the work tree (HEAD and diff) |
+
+Precedence is **task > label > provider**, key by key, like the cap fields
+above:
+
+```toml
+[[provider]]
+name = "claude"
+kind = "claude"
+max_tokens = 2000000          # default for every task on this provider
+max_repeated_failures = 3
+
+[labels.proof]
+max_cost_usd = 5.0            # wins over a provider default for tasks with this label
+max_turns_total = 200
+```
+
+Per task: `atr add` / `atr submit` `--max-tokens N`, `--max-cost-usd USD`,
+`--max-turns-total N`, `--max-repeated-failures N`, or the same keys in the
+HTTP `POST /tasks` / `POST /tasks/<key>/messages` body and the MCP
+`add_task` arguments.
+
+**Enforcement.** A CLI that streams usage events while it runs is stopped the moment the task total reaches a
+limit: atr ends its process group like the run cap (`SIGTERM`, `kill_grace`,
+then `SIGKILL`) and stops what it left behind. Usage a CLI reports only at
+the end of a run (Grok Build's `grok usage`, a plain JSON result) is checked
+after the run and before any resume, retry or failover, and the next start
+is refused. A Grok Build run's `--max-turns` is lowered to the turns the
+task has left, as a second line of defence; no other CLI gets a budget flag
+(atr does not rely on one). A failure signature is the run outcome plus the
+first line of its message (else the last stderr line) with numbers and long
+hex ids blanked; delivered work (`success`, `checked`), `limit`, `auth` and
+cancels never count. A run that delivered is settled as usual even past a
+limit: the limit then refuses the next start.
+
+**What you see.** The task ends `failed`; the run (or a marker run, when no
+start was allowed) has outcome `budget_exceeded` or `loop_detected`, distinct
+from `run_timeout`, `stalled` and a usage-limit cooldown, with an event of the
+same name. Nothing resumes, retries or overflows it. The task result, the
+comment on its pull request (or its reply / issue comment) and the `failed`
+notification name the limit, the value reached and the provider, for example
+`budget_exceeded: max_tokens = 2000000 reached (2001234 tokens) on provider
+claude`. Chat and TUI sessions are never stopped by it.
 
 ### Run wall-clock cap
 

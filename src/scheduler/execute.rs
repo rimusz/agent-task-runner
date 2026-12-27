@@ -358,6 +358,16 @@ async fn prepare_task_and_provider(
         let policy = cfg.cap_policy(&task, &provider);
         provider.run_timeout = policy.run_timeout;
     }
+    // #665: a task whose budget is used up, or that keeps failing the same
+    // way, does not start again (resume, retry and failover included).
+    if let Some(limits) = super::kill::limits_for(&cfg, &task, &provider) {
+        if let Some(stop) = super::kill::before_start(&shared.db, &key, &limits)? {
+            super::kill::settle(shared, &cfg, &task, &provider.name, None, &stop)?;
+            shared.run.kick.notify_waiters();
+            return Ok(None);
+        }
+        super::kill::cap_provider_turns(&shared.db, &key, &limits, &mut provider);
+    }
 
     if assistant && provider.reported_usage == "grok_billing" {
         // A chat turn does not wait for the billing probe (up to 20 s when
@@ -1836,6 +1846,8 @@ async fn launch_and_run_cli(
             "assistant turn: prompt ready, starting the CLI"
         );
     }
+    let guard = super::kill::limits_for(cfg, task, provider)
+        .and_then(|l| super::kill::run_guard(&shared.db, &key, &l));
     let cli_started = std::time::Instant::now();
     let result = runner::run_cli_with_options(
         &shared.db,
@@ -1863,6 +1875,7 @@ async fn launch_and_run_cli(
         } else {
             None
         },
+        guard,
     )
     .await;
     if assistant {
@@ -2147,6 +2160,11 @@ async fn record_usage_and_cache(
         resume_delta,
         session.as_deref().is_some_and(|s| !s.is_empty()),
     )?;
+    // #665: a run that used tokens but reported no turns is one turn.
+    shared
+        .db
+        .ensure_run_turn(run_id)
+        .or_log("db.ensure_run_turn");
 
     let stored_usage = recorded_usage.as_ref().map(|(u, _)| u.clone());
     let (usage_for_cache, reports_cache) = match recorded_usage {
@@ -2506,6 +2524,11 @@ async fn dispatch_outcome(
     let noop = &eval.noop;
     let check_only_changes = &eval.check_only_changes;
     let match_on = eval.match_on.as_str();
+    // #665: the kill-switch is settled before any resume, retry or failover
+    // the outcome below would start.
+    if kill_switch_stopped(shared, prep, resolved, ws, sess, result, match_on)? {
+        return Ok(());
+    }
     match match_on {
         "checked" => {
             shared.db.set_run_outcome(run_id, "checked")?;
@@ -2770,6 +2793,37 @@ async fn dispatch_outcome(
     }
 
     Ok(())
+}
+
+/// The kill-switch check after a run (#665): true when it stopped the task.
+fn kill_switch_stopped(
+    shared: &Arc<Shared>,
+    prep: &PreparedTask,
+    resolved: &ResolvedTarget,
+    ws: &PreparedWorkspace,
+    sess: &StartedSession,
+    result: &runner::RunResult,
+    match_on: &str,
+) -> Result<bool> {
+    if prep.assistant {
+        return Ok(false);
+    }
+    let (cfg, task, provider) = (&prep.cfg, &prep.task, &prep.provider);
+    let limits = super::kill::limits_for(cfg, task, provider);
+    let ended = super::kill::Ended {
+        run_id: sess.run_id,
+        outcome: match_on,
+        snippet: &result.snippet,
+        stderr: &result.stderr,
+        resumed: !sess.new_session && sess.session.as_deref().is_some_and(|s| !s.is_empty()),
+        worktree: (resolved.ws_kind == crate::task::WorkspaceKind::Git).then_some(ws.wt.as_path()),
+    };
+    let Some(stop) = super::kill::after_run(&shared.db, &task.key, limits.as_ref(), &ended)? else {
+        return Ok(false);
+    };
+    super::kill::settle(shared, cfg, task, &provider.name, Some(sess.run_id), &stop)?;
+    shared.run.kick.notify_waiters();
+    Ok(true)
 }
 
 fn settle_proof_hard_fail_outcome(
@@ -3173,10 +3227,16 @@ async fn finalize_after_outcome(
     let run_id = sess.run_id;
     let noop = &eval.noop;
     let final_outcome = &eval.final_outcome;
+    // A kill-switch stop (#665) already wrote its reason as the result.
+    let kill_stop = matches!(
+        shared.db.run_outcome(run_id).ok().flatten().as_deref(),
+        Some(crate::kill_switch::BUDGET_OUTCOME | crate::kill_switch::LOOP_OUTCOME)
+    );
     if final_outcome != "success"
         && final_outcome != crate::config::PROOF_HARD_FAIL_OUTCOME
         && noop.is_none()
         && !task.check_only
+        && !kill_stop
     {
         crate::util::blocking_here(|| crate::output::capture(&shared.config, &shared.db, &key))
             .or_log("output.capture");

@@ -17,6 +17,7 @@ pub(crate) struct HttpSubmitReq<'a> {
     pub(crate) run_timeout: Option<&'a str>,
     pub(crate) stall_resumes: Option<u32>,
     pub(crate) overflow_on_cap: Option<bool>,
+    pub(crate) kill_switch: atr::kill_switch::Limits,
     pub(crate) liveness_paths: Option<&'a [String]>,
 }
 
@@ -42,6 +43,7 @@ pub(crate) struct HttpCreateReq<'a> {
     pub(crate) run_timeout: Option<&'a str>,
     pub(crate) stall_resumes: Option<u32>,
     pub(crate) overflow_on_cap: Option<bool>,
+    pub(crate) kill_switch: atr::kill_switch::Limits,
     pub(crate) loop_flows: Option<&'a str>,
     pub(crate) pr: Option<u64>,
     pub(crate) liveness_paths: Option<&'a [String]>,
@@ -116,11 +118,7 @@ pub(crate) fn http_submit(r: HttpSubmitReq<'_>) -> Result<u16> {
         r.listen,
         encode_path_seg(r.key)
     );
-    let resp = post_json(
-        &url,
-        r.auth,
-        None,
-        serde_json::json!({
+    let mut payload = serde_json::json!({
             "body": r.body,
             "source": r.source,
             "repo": r.repo,
@@ -134,9 +132,19 @@ pub(crate) fn http_submit(r: HttpSubmitReq<'_>) -> Result<u16> {
             "stall_resumes": r.stall_resumes,
             "overflow_on_cap": r.overflow_on_cap,
             "liveness_paths": r.liveness_paths,
-        }),
-    )?;
+    });
+    put_kill_switch(&mut payload, &r.kill_switch);
+    let resp = post_json(&url, r.auth, None, payload)?;
     Ok(resp.status())
+}
+
+/// The per-task kill-switch keys (#665), only the ones that are set.
+fn put_kill_switch(payload: &mut serde_json::Value, limits: &atr::kill_switch::Limits) {
+    if let (Some(obj), Ok(serde_json::Value::Object(set))) =
+        (payload.as_object_mut(), serde_json::to_value(limits))
+    {
+        obj.extend(set);
+    }
 }
 
 pub(crate) fn http_create(r: HttpCreateReq<'_>) -> Result<u16> {
@@ -187,6 +195,7 @@ pub(crate) fn http_create(r: HttpCreateReq<'_>) -> Result<u16> {
     if let Some(v) = r.overflow_on_cap {
         payload["overflow_on_cap"] = serde_json::Value::Bool(v);
     }
+    put_kill_switch(&mut payload, &r.kill_switch);
     if let Some(flows) = r.loop_flows {
         payload["loop_flows"] = serde_json::Value::String(flows.into());
     }
@@ -321,6 +330,7 @@ mod tests {
             run_timeout: None,
             stall_resumes: None,
             overflow_on_cap: None,
+            kill_switch: Default::default(),
             loop_flows: None,
             pr: None,
             liveness_paths: None,

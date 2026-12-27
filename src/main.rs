@@ -127,6 +127,8 @@ enum Cmd {
         /// Overflow to another provider when the run cap is exhausted.
         #[arg(long, value_name = "BOOL")]
         overflow_on_cap: Option<bool>,
+        #[command(flatten)]
+        kill_switch: KillSwitchArgs,
         /// Extra directory whose recent file writes count as heartbeat liveness (repeatable).
         #[arg(long = "liveness-path", value_name = "PATH")]
         liveness_paths: Vec<String>,
@@ -207,6 +209,8 @@ enum Cmd {
         /// Overflow to another provider when the run cap is exhausted.
         #[arg(long, value_name = "BOOL")]
         overflow_on_cap: Option<bool>,
+        #[command(flatten)]
+        kill_switch: KillSwitchArgs,
         /// Touched Dev Client flows for an app proof lane
         /// (`--loop-flows customer.smoke,provider.smoke`).
         /// Comma-separated ids; whitespace is trimmed, empty entries are
@@ -596,6 +600,36 @@ enum TriageCmd {
     },
     /// Reject a suggestion (nothing is posted).
     Reject { id: String },
+}
+
+/// Per-task kill-switch limits (#665). Unset or 0 inherits
+/// `[labels.<name>]`, then `[[provider]]`; off when nothing sets them.
+#[derive(Args, Debug, Clone, Default)]
+struct KillSwitchArgs {
+    /// Stop the task once its input + output tokens, summed over all runs, reach N.
+    #[arg(long, value_name = "N")]
+    max_tokens: Option<u64>,
+    /// Stop the task once its reported cost, summed over all runs, reaches USD.
+    #[arg(long, value_name = "USD")]
+    max_cost_usd: Option<f64>,
+    /// Stop the task once its agent turns, summed over all runs, reach N.
+    #[arg(long, value_name = "N")]
+    max_turns_total: Option<u64>,
+    /// Stop the task when the same failure ends N runs in a row.
+    #[arg(long, value_name = "N")]
+    max_repeated_failures: Option<u32>,
+}
+
+impl KillSwitchArgs {
+    fn limits(&self) -> atr::kill_switch::Limits {
+        atr::kill_switch::Limits {
+            max_tokens: self.max_tokens,
+            max_cost_usd: self.max_cost_usd,
+            max_turns_total: self.max_turns_total,
+            max_repeated_failures: self.max_repeated_failures,
+        }
+        .normalized()
+    }
 }
 
 #[derive(Args, Debug)]
@@ -1497,6 +1531,7 @@ fn run_submit(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
         run_timeout,
         stall_resumes,
         overflow_on_cap,
+        kill_switch,
         liveness_paths,
     } = cmd
     else {
@@ -1526,6 +1561,7 @@ fn run_submit(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
         run_timeout: run_timeout.as_deref(),
         stall_resumes,
         overflow_on_cap,
+        kill_switch: kill_switch.limits(),
         liveness_paths: liveness_paths.as_deref(),
     }) {
         return Ok(match status {
@@ -1549,6 +1585,7 @@ fn run_submit(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
             run_timeout: run_timeout.clone().unwrap_or_default(),
             stall_resumes,
             overflow_on_cap,
+            kill_switch: kill_switch.limits(),
             liveness_paths,
             ..atr::SubmitOpts::default()
         },
@@ -1587,6 +1624,7 @@ async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
         run_timeout,
         stall_resumes,
         overflow_on_cap,
+        kill_switch,
         loop_flows,
         pr,
         liveness_paths,
@@ -1719,6 +1757,7 @@ async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
         run_timeout: run_timeout.as_deref(),
         stall_resumes,
         overflow_on_cap,
+        kill_switch: kill_switch.limits(),
         loop_flows: loop_flows.as_deref(),
         pr,
         liveness_paths: liveness_paths.as_deref(),
@@ -1761,6 +1800,7 @@ async fn run_add(path: PathBuf, cmd: Cmd) -> Result<ExitCode> {
             run_timeout: run_timeout.clone().unwrap_or_default(),
             stall_resumes,
             overflow_on_cap,
+            kill_switch: kill_switch.limits(),
             loop_flows,
             pr,
             changed_files: None,
@@ -2918,6 +2958,7 @@ async fn run_triage_cmd(path: PathBuf, cmd: TriageCmd) -> anyhow::Result<ExitCod
                 run_timeout: None,
                 stall_resumes: None,
                 overflow_on_cap: None,
+                kill_switch: Default::default(),
                 loop_flows: None,
                 pr: None,
                 liveness_paths: None,

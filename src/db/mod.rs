@@ -127,6 +127,9 @@ pub struct Task {
     /// `failed`, `cancelled`, `needs_attention`); empty while it is queued,
     /// running or held, and on rows finished by a binary older than #246.
     pub finished_at: String,
+    /// The task's own kill-switch limits (#665). Unset keys inherit from
+    /// `[labels.<name>]`, then `[[provider]]`.
+    pub kill_switch: crate::kill_switch::Limits,
 }
 
 impl Default for Task {
@@ -180,6 +183,7 @@ impl Default for Task {
             liveness_paths: None,
             route_reason: String::new(),
             finished_at: String::new(),
+            kill_switch: crate::kill_switch::Limits::default(),
         }
     }
 }
@@ -221,7 +225,7 @@ pub(super) const TASK_SELECT: &str = "key, repo, issue, status, provider, sessio
                           hold_reason, hold_notified, model_override, check_only,
                           run_timeout, stall_resumes, overflow_on_cap,
                           loop_flows, loop_flows_note, liveness_paths, route_reason,
-                          finished_at";
+                          finished_at, kill_switch";
 
 pub(super) const RUN_SELECT: &str = "id, task_key, provider, model, pid, started, ended, outcome,
                           last_event_at, exit_code, session_id, handoff, prefix_hash,
@@ -722,6 +726,9 @@ pub(super) fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()),
         route_reason: r.get::<_, Option<String>>(46)?.unwrap_or_default(),
         finished_at: r.get::<_, Option<String>>(47)?.unwrap_or_default(),
+        kill_switch: crate::kill_switch::Limits::from_column(
+            &r.get::<_, Option<String>>(48)?.unwrap_or_default(),
+        ),
     })
 }
 

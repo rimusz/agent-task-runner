@@ -379,6 +379,8 @@ MCP `add_task` takes the same `provider` and `model` arguments. On GitHub, add t
 
 Long proofs can also set a per-task run wall-clock cap and same-session resume budget (`--run-timeout`, `--stall-resumes`, `--overflow-on-cap`, `--labels`, or HTTP/MCP `run_timeout` / `stall_resumes` / `overflow_on_cap` / `labels`). Those override `[labels.<name>]`, which override `[[provider]] run_timeout` / `stall_resumes`. A pinned provider does not overflow when the cap is exhausted unless overflow is allowed. See [CONFIG.md](CONFIG.md#run-wall-clock-cap).
 
+A hard per-task spend and loop kill-switch is off unless set: `--max-tokens`, `--max-cost-usd`, `--max-turns-total` and `--max-repeated-failures` (or the same HTTP/MCP keys) override `[labels.<name>]`, which override `[[provider]]`. A stopped task ends `failed` with the outcome `budget_exceeded` or `loop_detected` and is not resumed, retried or failed over. See [CONFIG.md](CONFIG.md#per-task-kill-switch).
+
 Validation at intake:
 
 - The provider must be a configured `[[provider]]` name.

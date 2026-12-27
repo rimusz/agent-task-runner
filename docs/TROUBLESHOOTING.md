@@ -848,6 +848,18 @@ A host with a hub service has two state dbs (`state.db` and
 newer db and save only one; see
 [hub-and-workers.md](hub-and-workers.md#upgrade-order).
 
+## Task ended `budget_exceeded` or `loop_detected`
+
+The per-task kill-switch stopped it ([CONFIG.md](CONFIG.md#per-task-kill-switch)).
+The task result (`atr tasks <key>`), the run's event of the same name and the
+`failed` notification say which limit (`max_tokens`, `max_cost_usd`,
+`max_turns_total`, `max_repeated_failures`), the value reached and the
+provider. It is not resumed, retried or failed over. To run it again, raise
+or unset the limit (task flag, `[labels.<name>]` or `[[provider]]`) and
+`atr retry <key>`: a retry starts a new spend window, so the earlier runs no
+longer count. A `loop_detected` task kept failing the same way; read the
+signature in the result before retrying.
+
 ## Tasks that set a model
 
 - **Task failed with `model override X pins provider P: …`:** setting a model pins the task strictly to the named provider, so atr fails it rather than running elsewhere. Fix what the reason names (enable the provider, install its CLI, add the capability), then `atr retry KEY`. To allow other providers, re-add the task with `--provider` alone. A queued task with a model is waiting for that provider (busy, cooling, degraded or over quota).

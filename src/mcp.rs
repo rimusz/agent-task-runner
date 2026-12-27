@@ -399,9 +399,20 @@ fn tools_list() -> Value {
     json!({"tools": tools})
 }
 
+/// The per-task kill-switch keys of `add_task` (#665).
+fn with_kill_switch_props(mut schema: Value) -> Value {
+    if let Some(props) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
+        props.insert("max_tokens".into(), json!({"type": "integer", "description": "Kill-switch: stop the task once its input + output tokens, summed over all runs, resumes and failovers, reach this. Omit to inherit label/provider (off by default)."}));
+        props.insert("max_cost_usd".into(), json!({"type": "number", "description": "Kill-switch: stop the task once its reported cost in USD, summed over all runs, reaches this."}));
+        props.insert("max_turns_total".into(), json!({"type": "integer", "description": "Kill-switch: stop the task once its agent turns, summed over all runs, reach this."}));
+        props.insert("max_repeated_failures".into(), json!({"type": "integer", "description": "Loop cutoff: stop the task when the same failure ends this many runs in a row."}));
+    }
+    schema
+}
+
 fn tool_schema(name: &str) -> Value {
     match name {
-        "add_task" => json!({
+        "add_task" => with_kill_switch_props(json!({
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
@@ -444,7 +455,7 @@ fn tool_schema(name: &str) -> Value {
                 }
             },
             "required": ["body"]
-        }),
+        })),
         "wait_task" => json!({
             "type": "object",
             "properties": {
@@ -715,6 +726,16 @@ fn add_task(shared: &Shared, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_u64())
                 .and_then(|n| u32::try_from(n).ok()),
             overflow_on_cap: args.get("overflow_on_cap").and_then(|v| v.as_bool()),
+            kill_switch: crate::kill_switch::Limits {
+                max_tokens: args.get("max_tokens").and_then(|v| v.as_u64()),
+                max_cost_usd: args.get("max_cost_usd").and_then(|v| v.as_f64()),
+                max_turns_total: args.get("max_turns_total").and_then(|v| v.as_u64()),
+                max_repeated_failures: args
+                    .get("max_repeated_failures")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok()),
+            }
+            .normalized(),
             loop_flows: arg_loop_flows(args),
             pr: args.get("pr").and_then(|v| v.as_u64()).filter(|n| *n > 0),
             liveness_paths: args.get("liveness_paths").and_then(|v| {

@@ -452,6 +452,27 @@ PY
     printf 'brand-new-untracked\n' > ATR_NEW.md
     sleep 1000
     ;;
+  burn)
+    in_harness_worktree || { emit_success; exit 0; }
+    # #665: agy stream-json, one finished model call (100 + 50 tokens) every
+    # 0.1s, on and on until atr stops it.
+    echo "{\"event\":\"init\",\"conversation_id\":\"${sid}\",\"init\":{\"cwd\":\"/wt\",\"permission_mode\":\"always-proceed\"}}"
+    echo $$ >> "$DIR/${KIND}.burn.pids"
+    for _ in $(seq 1 600); do
+      echo '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"x","usage":{"input_tokens":100,"output_tokens":50,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":150}}}'
+      sleep 0.1
+    done
+    emit_success
+    exit 0
+    ;;
+  fail_usage_at_end)
+    # #665: no usage on the stream; grok reports it only through
+    # `grok usage <sid>` after the run. The run fails as unavailable, which
+    # would otherwise retry or fail over.
+    echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"${sid}\"}"
+    echo '{"type":"result","is_error":true,"result":"connection reset by peer"}'
+    exit 1
+    ;;
   die)
     echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"${sid}\"}"
     echo '{"type":"assistant","message":{"content":[{"type":"text","text":"dying mid-run"}]}}'
