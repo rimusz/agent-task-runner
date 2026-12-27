@@ -2427,6 +2427,58 @@ mod tests {
     use std::process::{Command as StdCommand, Stdio as StdStdio};
 
     #[test]
+    fn budget_watch_counts_every_opencode_step() {
+        // #670: the live kill-switch check adds up OpenCode's per-step usage.
+        // Each step alone (7525 or 227 tokens, $0.25 or $0.50) is under both
+        // limits; the run (7752 tokens, $0.75) is over each.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task("acme-k", "/repo", None).unwrap();
+        let run_id = db.start_run("acme-k", "opencode", "m").unwrap();
+        let steps = crate::scheduler::tests::opencode_two_steps();
+        for (limits, key) in [
+            (
+                crate::kill_switch::Limits {
+                    max_tokens: Some(7600),
+                    ..Default::default()
+                },
+                "max_tokens",
+            ),
+            (
+                crate::kill_switch::Limits {
+                    max_cost_usd: Some(0.6),
+                    ..Default::default()
+                },
+                "max_cost_usd",
+            ),
+        ] {
+            let guard = crate::kill_switch::RunGuard {
+                limits,
+                prior: Default::default(),
+            };
+            for step in &steps {
+                let mut alone = BudgetWatch::new(Some(guard), Duration::ZERO);
+                let u = crate::providers::extract_usage("opencode", step);
+                alone.observe(&db, run_id, "opencode", &u, std::slice::from_ref(step));
+                assert!(alone.stop.is_none(), "{key}: one step alone is under");
+            }
+
+            let mut watch = BudgetWatch::new(Some(guard), Duration::ZERO);
+            let mut usage = UsageNumbers::default();
+            let mut raw = Vec::new();
+            for step in &steps {
+                usage.merge(&crate::providers::extract_usage("opencode", step));
+                raw.push(step.clone());
+                watch.observe(&db, run_id, "opencode", &usage, &raw);
+            }
+            match watch.due() {
+                Some(crate::kill_switch::Stop::Budget { limit, .. }) => assert_eq!(limit, key),
+                other => panic!("{key}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn opencode_prefix_attach_path_is_the_same_for_every_slot_and_task() {
         let state = tempfile::tempdir().unwrap();
         let db = state.path().join("state.db");

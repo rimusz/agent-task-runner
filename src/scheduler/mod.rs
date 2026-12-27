@@ -22,7 +22,7 @@ mod stop_tests;
 #[cfg(test)]
 mod swarm_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::app::{ConfigHandle, InFlight, Shared};
 use crate::clock::Clock;
@@ -30,9 +30,7 @@ use crate::config::{Config, Provider, ShadowVerifyMode};
 use crate::db::{cooldown_rfc3339, pid_alive, Db};
 use crate::notify;
 use crate::prompt;
-use crate::providers::{
-    cache_hit_ratio, extract_usage, new_session_uuid, usage_cost_kind, ErrorClass,
-};
+use crate::providers::{cache_hit_ratio, new_session_uuid, usage_cost_kind, ErrorClass};
 use crate::runner;
 use crate::worktree;
 use anyhow::Result;

@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::ConfigHandle;
 use crate::db::Db;
+use crate::providers::extract_usage;
 
 #[test]
 fn serve_skips_tui_session_keys() {
@@ -49,6 +50,75 @@ fn record_run_usage_last_event_wins_and_is_idempotent() {
     assert_eq!(rows[0].cache_read, 90);
     assert!((rows[0].cost_usd.unwrap() - 0.004).abs() < 1e-9);
     assert_eq!(rows[0].cost_kind.as_deref(), Some("est"));
+}
+
+/// Two OpenCode `step_finish` events as a real two-step 2.x run prints
+/// them: each holds its own step's tokens and cost (#670).
+pub(crate) fn opencode_two_steps() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"type":"step_finish","sessionID":"ses_a","part":{"type":"step-finish","reason":"tool-calls","cost":0.25,"tokens":{"input":7455,"output":70,"reasoning":0,"cache":{"read":0,"write":0}}}}),
+        serde_json::json!({"type":"step_finish","sessionID":"ses_a","part":{"type":"step-finish","reason":"stop","cost":0.5,"tokens":{"input":200,"output":27,"reasoning":0,"cache":{"read":7424,"write":0}}}}),
+    ]
+}
+
+#[test]
+fn record_run_usage_opencode_adds_up_its_steps() {
+    // #670: OpenCode step events are per step, not running totals; storing
+    // the last one dropped every earlier step of the run.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("s.db")).unwrap();
+    db.upsert_task("acme-o", "/repo", None).unwrap();
+    let run = db.start_run("acme-o", "opencode", "m").unwrap();
+    db.finish_run(run, "success", Some(0)).unwrap();
+    let opencode = stub_provider("opencode", "");
+    let usage_raw = opencode_two_steps();
+    let mut usage = crate::providers::UsageNumbers::default();
+    for raw in &usage_raw {
+        usage.merge(&extract_usage("opencode", raw));
+    }
+    let result = runner::RunResult {
+        outcome: "success".into(),
+        exit_code: Some(0),
+        session_id: Some("ses_a".into()),
+        usage,
+        usage_raw,
+        snippet: String::new(),
+        classified: None,
+        stderr: String::new(),
+    };
+    let (u, raw) = record_run_usage(&db, run, Some(1), &opencode, &result, false, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!((u.input, u.output, u.cache_read), (7655, 97, 7424));
+    assert!((u.cost_usd.unwrap() - 0.75).abs() < 1e-9);
+    let rows = db.list_usage_for_run(run).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].input, rows[0].output, rows[0].cache_read),
+        (7655, 97, 7424)
+    );
+    assert!((rows[0].cost_usd.unwrap() - 0.75).abs() < 1e-9);
+    assert_eq!(rows[0].cost_kind.as_deref(), Some("est"));
+    // The stored raw reads back as the same columns.
+    let raw = raw.unwrap();
+    assert_eq!(raw["steps"], 2);
+    assert_eq!(extract_usage("opencode", &raw), u);
+    assert!(crate::cache_miss::usage_has_cache_numbers(&u, Some(&raw)));
+    // Steps that reported no cache fields leave them out of the record, so
+    // the run stays unknown to the cache classifier.
+    let no_cache =
+        [serde_json::json!({"type":"step_finish","part":{"tokens":{"input":5,"output":1}}})];
+    let u = crate::providers::UsageNumbers {
+        input: 5,
+        output: 1,
+        ..Default::default()
+    };
+    let record = crate::providers::events_usage_record("opencode", &u, &no_cache);
+    assert!(!crate::cache_miss::usage_has_cache_numbers(
+        &u,
+        Some(&record)
+    ));
+    assert_eq!(extract_usage("opencode", &record), u);
 }
 
 #[test]

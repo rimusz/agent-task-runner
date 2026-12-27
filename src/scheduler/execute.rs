@@ -3745,12 +3745,14 @@ pub(super) fn record_run_usage(
         };
         let raw = record.to_string();
         (u, Some(record), raw)
-    } else if let Some(raw) = result.usage_raw.last() {
-        (
-            extract_usage(&provider.kind, raw),
-            Some(raw.clone()),
-            raw.to_string(),
-        )
+    } else if let Some(u) =
+        crate::providers::events_run_usage(&provider.kind, &result.usage, &result.usage_raw)
+    {
+        // #670: opencode's step events are per step and are added up; the
+        // other kinds repeat running totals, so their last event is the run.
+        let record = crate::providers::events_usage_record(&provider.kind, &u, &result.usage_raw);
+        let raw = record.to_string();
+        (u, Some(record), raw)
     } else if result.usage.input
         + result.usage.output
         + result.usage.cache_read
