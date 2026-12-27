@@ -855,8 +855,8 @@ The task result (`atr tasks <key>`), the run's event of the same name and the
 `failed` notification say which limit (`max_tokens`, `max_cost_usd`,
 `max_turns_total`, `max_repeated_failures`), the value reached and the
 provider. It is not resumed, retried or failed over. To run it again, raise
-or unset the limit (task flag, `[labels.<name>]` or `[[provider]]`) and
-`atr retry <key>`: a retry starts a new spend window, so the earlier runs no
+the limit (a task flag, or `[labels.<name>]` / `[[provider]]` in the config,
+where it can also be removed) and `atr retry <key>`: a retry starts a new spend window, so the earlier runs no
 longer count. A `loop_detected` task kept failing the same way; read the
 signature in the result before retrying.
 

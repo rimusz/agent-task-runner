@@ -231,10 +231,13 @@ pub fn run_usage(kind: &str, summed: &UsageNumbers, raw: &[serde_json::Value]) -
     }
 }
 
-/// Agent turns a run has taken so far: agy's finished steps (one per model
-/// call; its terminal `result` holds the whole conversation's `num_turns`),
-/// else the `num_turns` the newest usage event reports (claude, cursor),
-/// else one once the run has reported any usage.
+/// Agent turns a run has taken so far, never fewer than it reported:
+/// - agy: its finished steps, one per model call (its terminal `result`
+///   holds the whole conversation's `num_turns`, so that is not used);
+/// - the highest `num_turns` any usage event reported (claude, cursor);
+/// - else one per turn event: a codex `turn.completed`, an opencode
+///   `step_finish`;
+/// - else one once the run has reported any usage (a grok `usage` record).
 pub fn run_turns(kind: &str, raw: &[serde_json::Value]) -> u64 {
     if kind == "agy" {
         return raw
@@ -246,10 +249,37 @@ pub fn run_turns(kind: &str, raw: &[serde_json::Value]) -> u64 {
             })
             .count() as u64;
     }
-    match raw.last() {
-        Some(last) => last.get("num_turns").and_then(|v| v.as_u64()).unwrap_or(1),
-        None => 0,
+    if let Some(n) = raw
+        .iter()
+        .filter_map(|r| r.get("num_turns").and_then(|v| v.as_u64()))
+        .max()
+    {
+        return n;
     }
+    let turn_events = raw
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.get("type").and_then(|t| t.as_str()),
+                Some("turn.completed" | "step_finish")
+            )
+        })
+        .count() as u64;
+    if turn_events > 0 {
+        return turn_events;
+    }
+    u64::from(!raw.is_empty())
+}
+
+/// The event that ends a run: a `type: result` (claude, cursor, gemini) or
+/// agy's terminal `result`. A limit it crosses never kills the CLI: the run
+/// ends by itself, a delivered result is settled as usual, and the next
+/// start is refused.
+pub fn is_terminal_event(kind: &str, raw: &serde_json::Value) -> bool {
+    if raw.get("type").and_then(|t| t.as_str()) == Some("result") {
+        return true;
+    }
+    kind == "agy" && raw.get("status").is_some() && raw.get("state").is_none()
 }
 
 /// The mid-run check the runner makes on every streamed usage event.
@@ -564,14 +594,45 @@ mod tests {
     }
 
     #[test]
-    fn turns_come_from_num_turns_agy_steps_or_one_per_run() {
+    fn turns_count_every_turn_and_never_go_down() {
         let claude = serde_json::json!({"type": "result", "num_turns": 7});
         assert_eq!(run_turns("claude", std::slice::from_ref(&claude)), 7);
-        let codex = serde_json::json!({"type": "turn.completed"});
-        assert_eq!(run_turns("codex", &[codex.clone(), codex]), 1);
+        // Codex: one `turn.completed` per turn, no `num_turns`.
+        let turn = serde_json::json!({"type": "turn.completed", "usage": {"input_tokens": 1}});
+        let item = serde_json::json!({"type": "item.completed", "usage": {"input_tokens": 1}});
+        assert_eq!(
+            run_turns("codex", &[item, turn.clone(), turn.clone(), turn]),
+            3
+        );
         assert_eq!(run_turns("codex", &[]), 0);
+        // Grok: the `grok usage` record added after the run (no num_turns)
+        // does not replace a higher count the stream reported.
+        let grok_stream = serde_json::json!({"text": "done", "num_turns": 9});
+        let grok_usage = serde_json::json!({"source": "grok usage", "usage": {}});
+        assert_eq!(run_turns("grok", &[grok_stream, grok_usage.clone()]), 9);
+        // A grok run whose only usage is that record: one turn.
+        assert_eq!(run_turns("grok", &[grok_usage]), 1);
         let step = serde_json::json!({"state": "DONE", "usage": {}});
-        assert_eq!(run_turns("agy", &[step.clone(), step, claude]), 2);
+        let agy_end = serde_json::json!({"status": "SUCCESS", "num_turns": 40});
+        assert_eq!(run_turns("agy", &[step.clone(), step, agy_end]), 2);
+    }
+
+    #[test]
+    fn terminal_results_are_told_from_turn_events() {
+        let result = serde_json::json!({"type": "result", "usage": {}});
+        assert!(is_terminal_event("claude", &result));
+        assert!(is_terminal_event(
+            "agy",
+            &serde_json::json!({"status": "SUCCESS"})
+        ));
+        assert!(!is_terminal_event(
+            "agy",
+            &serde_json::json!({"state": "DONE"})
+        ));
+        assert!(!is_terminal_event(
+            "codex",
+            &serde_json::json!({"type": "turn.completed"})
+        ));
     }
 
     #[test]

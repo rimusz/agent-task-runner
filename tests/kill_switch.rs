@@ -284,3 +284,74 @@ async fn http_create_and_message_store_the_task_limits() {
     assert_eq!(t.kill_switch.max_tokens, Some(5000));
     assert_eq!(t.kill_switch.max_repeated_failures, Some(3));
 }
+
+#[tokio::test]
+async fn a_final_result_over_the_limit_is_delivered_and_the_next_start_refused() {
+    let h = Harness::with_providers(
+        &[("claude", true, "success"), ("codex", true, "success")],
+        "127.0.0.1:0",
+    )
+    .await;
+    h.patient(Stall::Never);
+    // The one success result carries 100 + 50 tokens.
+    submit_with_limits(
+        &h,
+        "demo-665e",
+        Limits {
+            max_tokens: Some(100),
+            ..Default::default()
+        },
+    );
+    h.wait_status("demo-665e", &["waiting"], PATIENT_MS).await;
+    let runs = h.shared.db.list_runs(Some("demo-665e")).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome.as_deref(), Some("success"), "{runs:?}");
+    let t = h.shared.db.get_task("demo-665e").unwrap().unwrap();
+    assert!(
+        !t.result_text.contains("budget_exceeded"),
+        "{}",
+        t.result_text
+    );
+
+    // Queued again in the same clock window: refused, no second CLI.
+    h.shared.db.unconsume_run(runs[0].id).unwrap();
+    h.shared.db.set_status("demo-665e", "queued").unwrap();
+    h.shared.run.kick.notify_waiters();
+    h.wait_until("demo-665e", PATIENT_MS, |h| {
+        let t = h.shared.db.get_task("demo-665e").unwrap().unwrap();
+        t.status == "failed" && h.shared.db.list_runs(Some("demo-665e")).unwrap().len() == 2
+    })
+    .await;
+    let runs = h.shared.db.list_runs(Some("demo-665e")).unwrap();
+    let marker = runs.iter().max_by_key(|r| r.id).unwrap();
+    assert_eq!(marker.outcome.as_deref(), Some("budget_exceeded"));
+    assert!(marker.pid.is_none(), "{marker:?}");
+    assert_eq!(runs_of(&h, "claude"), 1);
+    assert_eq!(runs_of(&h, "codex"), 0);
+}
+
+#[tokio::test]
+async fn turns_are_counted_per_codex_turn_and_once_for_a_grok_usage_record() {
+    let h = Harness::with_providers(
+        &[("codex", true, "multi_turn"), ("grok", false, "success")],
+        "127.0.0.1:0",
+    )
+    .await;
+    h.patient(Stall::Never);
+    h.submit("demo-665f", "do the work");
+    h.wait_status("demo-665f", &["waiting"], PATIENT_MS).await;
+    assert_eq!(h.shared.db.task_spend("demo-665f").unwrap().turns, 3);
+
+    // Grok's only usage is the `grok usage` record read after the run.
+    {
+        let mut cfg = h.shared.config.write();
+        for p in &mut cfg.providers {
+            p.enabled = p.name == "grok";
+        }
+    }
+    h.submit("demo-665g", "do the work");
+    h.wait_status("demo-665g", &["waiting"], PATIENT_MS).await;
+    let runs = h.shared.db.list_runs(Some("demo-665g")).unwrap();
+    assert_eq!(runs[0].provider, "grok");
+    assert_eq!(h.shared.db.task_spend("demo-665g").unwrap().turns, 1);
+}

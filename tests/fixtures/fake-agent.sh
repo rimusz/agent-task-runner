@@ -465,6 +465,16 @@ PY
     emit_success
     exit 0
     ;;
+  multi_turn)
+    # #665: codex exec with three turns: one `turn.completed` each, no
+    # `num_turns` anywhere.
+    echo "{\"type\":\"thread.started\",\"thread_id\":\"${sid}\"}"
+    for _ in 1 2 3; do
+      echo '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5}}'
+    done
+    echo '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"done"}}'
+    exit 0
+    ;;
   fail_usage_at_end)
     # #665: no usage on the stream; grok reports it only through
     # `grok usage <sid>` after the run. The run fails as unavailable, which

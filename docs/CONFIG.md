@@ -2174,8 +2174,8 @@ again), resumes and provider failovers included.
 |-----|---------------------|
 | `max_tokens` | input + output tokens reach N (prompt-cache reads and writes do not count; the same tokens as a `[[provider.quota]]` window with `unit = "tokens"`) |
 | `max_cost_usd` | the cost the CLI reports reaches this many USD (a subscription CLI that reports no cost never trips it) |
-| `max_turns_total` | agent turns reach N (a result's `num_turns`, else one per usage event; a run that used tokens but reported none counts as one) |
-| `max_repeated_failures` | the same failure ends N runs in a row, or a resume of the same session fails the same way with no change to the work tree (HEAD and diff) |
+| `max_turns_total` | agent turns reach N (the highest `num_turns` a run reports, else one per turn event: a codex `turn.completed`, an opencode `step_finish`, an agy finished step; a run that used tokens but reported no turns counts as one) |
+| `max_repeated_failures` | the same failure ends N runs in a row (`verify_failed` included), or a resume of the same session fails the same way with no change to the work tree (HEAD, diff, and the size and time of untracked files) |
 
 Precedence is **task > label > provider**, key by key, like the cap fields
 above:
@@ -2197,14 +2197,19 @@ Per task: `atr add` / `atr submit` `--max-tokens N`, `--max-cost-usd USD`,
 HTTP `POST /tasks` / `POST /tasks/<key>/messages` body and the MCP
 `add_task` arguments.
 
-**Enforcement.** A CLI that streams usage events while it runs is stopped the moment the task total reaches a
-limit: atr ends its process group like the run cap (`SIGTERM`, `kill_grace`,
-then `SIGKILL`) and stops what it left behind. Usage a CLI reports only at
+**Enforcement.** A CLI that streams usage events while it runs is stopped
+when the task total reaches a limit: unless it ends by itself within
+`kill_grace` (at most 2 seconds), atr ends its process group like the run cap
+(`SIGTERM`, `kill_grace`, then `SIGKILL`) and stops what it left behind. A
+limit crossed by the run's own final result (a `type: result` line, agy's
+`result`) never kills it: the run ends, delivered work is settled as usual,
+and the next start is refused. Usage a CLI reports only at
 the end of a run (Grok Build's `grok usage`, a plain JSON result) is checked
 after the run and before any resume, retry or failover, and the next start
-is refused. A Grok Build run's `--max-turns` is lowered to the turns the
-task has left, as a second line of defence; no other CLI gets a budget flag
-(atr does not rely on one). A failure signature is the run outcome plus the
+is refused. As a second line of defence, a `--max-turns` the run already
+passes (a plan or review run, `args`) is lowered to the turns the task has
+left, and a Grok Build run (which always gets one) gets at most that many; no
+other budget flag is added (atr does not rely on one). A failure signature is the run outcome plus the
 first line of its message (else the last stderr line) with numbers and long
 hex ids blanked; delivered work (`success`, `checked`), `limit`, `auth` and
 cancels never count. A run that delivered is settled as usual even past a
@@ -2217,7 +2222,9 @@ same name. Nothing resumes, retries or overflows it. The task result, the
 comment on its pull request (or its reply / issue comment) and the `failed`
 notification name the limit, the value reached and the provider, for example
 `budget_exceeded: max_tokens = 2000000 reached (2001234 tokens) on provider
-claude`. Chat and TUI sessions are never stopped by it.
+claude`. Chat and TUI sessions are never stopped by it. `0` means "not set",
+so a task flag can raise a task's own limit but not clear it; clear a label
+or provider default in the config.
 
 ### Run wall-clock cap
 

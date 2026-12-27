@@ -764,8 +764,10 @@ Optional hard limits per task (#665): `max_tokens`, `max_cost_usd`,
 `[[provider]]`, all off when unset. Spend is summed over every run of the
 task in the `task_timeout` window, across resumes and provider failovers.
 While a CLI streams usage, the runner adds it to what the task spent before
-and stops the process group (like the run cap) when a limit is reached:
-outcome `budget_exceeded`. Before every start (first run, resume, retry,
+and stops the process group (like the run cap) when a limit is reached and
+the CLI does not end by itself within a short grace: outcome
+`budget_exceeded`. A limit crossed by the run's own final result does not
+kill it; the result is settled and the next start is refused. Before every start (first run, resume, retry,
 failover) the stored totals and the newest run outcomes are checked again,
 so usage reported only at the end of a run refuses the next start. The loop
 cutoff stops a task whose newest runs end with the same failure signature

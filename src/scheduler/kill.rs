@@ -63,49 +63,103 @@ fn spent(db: &Db, key: &str) -> kill_switch::Totals {
     })
 }
 
-/// A Grok Build run's `--max-turns` capped to the turns the task has left
-/// (a second line of defence; atr still counts and stops by itself). Other
-/// kinds get no budget flag: their CLIs have none atr can rely on.
+/// The second line of defence on turns (#665): a `--max-turns` the run
+/// already passes (a plan or review run, `args`) is lowered to the turns the
+/// task has left, and a Grok Build run, which always gets one, gets at most
+/// that many. Other CLIs get no budget flag added: atr does not rely on one
+/// and still counts and stops by itself.
 pub(super) fn cap_provider_turns(db: &Db, key: &str, limits: &Limits, provider: &mut Provider) {
-    if provider.kind != "grok" || limits.max_turns_total.is_none() {
+    if limits.max_turns_total.is_none() {
         return;
     }
-    if let Some(left) = limits.turns_left(&spent(db, key)) {
+    let Some(left) = limits.turns_left(&spent(db, key)) else {
+        return;
+    };
+    let left = left.max(1);
+    let lowered =
+        lower_max_turns(&mut provider.args, left) | lower_max_turns(&mut provider.extra_args, left);
+    if provider.kind == "grok" && !lowered {
         let per_run = u64::from(Config::worker_max_turns(provider));
         if left < per_run {
-            provider.max_turns = u32::try_from(left.max(1)).unwrap_or(1);
+            provider.max_turns = u32::try_from(left).unwrap_or(u32::MAX);
         }
     }
 }
 
-/// A fingerprint of the work tree (HEAD plus the uncommitted diff), so a
-/// resume that changed nothing can be told from one that made progress.
+/// Every `--max-turns N` / `--max-turns=N` in `args` set to at most `left`.
+/// True when `args` has the flag.
+fn lower_max_turns(args: &mut [String], left: u64) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--max-turns" {
+            found = true;
+            if let Some(v) = args.get_mut(i + 1) {
+                if v.parse::<u64>().map_or(true, |n| n > left) {
+                    *v = left.to_string();
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = args[i].strip_prefix("--max-turns=") {
+            found = true;
+            if v.parse::<u64>().map_or(true, |n| n > left) {
+                args[i] = format!("--max-turns={left}");
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// A fingerprint of the work tree, so a resume that changed nothing can be
+/// told from one that made progress: HEAD, `git status`, the diff against
+/// HEAD, and the size and modification time of every untracked file (an
+/// edit to an untracked file is progress too). SHA-256, so it stays the
+/// same across atr builds.
 pub(super) fn progress_mark(wt: &std::path::Path) -> Option<String> {
     use crate::util::GitRun;
-    use std::hash::{Hash, Hasher};
-    let head = crate::util::git_capture()
-        .args(["rev-parse", "HEAD"])
-        .current_dir(wt)
-        .git_output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let status = crate::util::git_capture()
-        .args(["status", "--porcelain"])
-        .current_dir(wt)
-        .git_output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let diff = crate::util::git_capture()
-        .args(["diff", "HEAD"])
-        .current_dir(wt)
-        .git_output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    head.stdout.hash(&mut h);
-    status.stdout.hash(&mut h);
-    diff.stdout.hash(&mut h);
-    Some(format!("{:016x}", h.finish()))
+    let git = |args: &[&str]| {
+        crate::util::git_capture()
+            .args(args)
+            .current_dir(wt)
+            .git_output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in [
+        git(&["rev-parse", "HEAD"])?,
+        git(&["status", "--porcelain"])?,
+        git(&["diff", "HEAD"])?,
+    ] {
+        ctx.update(&part);
+        ctx.update(b"\0");
+    }
+    let untracked = git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for path in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        ctx.update(path);
+        let rel = String::from_utf8_lossy(path);
+        if let Ok(meta) = std::fs::metadata(wt.join(rel.as_ref())) {
+            ctx.update(&meta.len().to_le_bytes());
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            ctx.update(&mtime.to_le_bytes());
+        }
+    }
+    Some(
+        ctx.finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 /// What the check after a run sees of it.
@@ -285,4 +339,71 @@ pub(super) fn settle(
         crate::compare::after_arm(shared, key);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_existing_max_turns_is_lowered_to_the_turns_left() {
+        // A plan run passes its own `--max-turns` in extra_args.
+        let mut args = strings(&["--max-turns", "8", "--output-format", "json"]);
+        assert!(lower_max_turns(&mut args, 3));
+        assert_eq!(
+            args,
+            strings(&["--max-turns", "3", "--output-format", "json"])
+        );
+        // Already lower: kept.
+        let mut low = strings(&["--max-turns=2"]);
+        assert!(lower_max_turns(&mut low, 3));
+        assert_eq!(low, strings(&["--max-turns=2"]));
+        let mut eq = strings(&["--max-turns=9"]);
+        assert!(lower_max_turns(&mut eq, 4));
+        assert_eq!(eq, strings(&["--max-turns=4"]));
+        let mut none = strings(&["-p"]);
+        assert!(!lower_max_turns(&mut none, 3));
+    }
+
+    #[test]
+    fn grok_and_plan_runs_get_at_most_the_turns_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task("k", "/tmp/r", None).unwrap();
+        let run = db.start_run("k", "grok", "m").unwrap();
+        db.set_run_turns(run, 26).unwrap();
+        let limits = Limits {
+            max_turns_total: Some(30),
+            ..Limits::default()
+        };
+        let mut grok = Provider::test_stub("grok");
+        cap_provider_turns(&db, "k", &limits, &mut grok);
+        assert_eq!(grok.max_turns, 4);
+        // A plan run on claude: its own flag is lowered, nothing added.
+        let mut plan = Provider::test_stub("claude");
+        plan.extra_args = strings(&["--max-turns", "8"]);
+        cap_provider_turns(&db, "k", &limits, &mut plan);
+        assert_eq!(plan.extra_args, strings(&["--max-turns", "4"]));
+        let mut claude = Provider::test_stub("claude");
+        cap_provider_turns(&db, "k", &limits, &mut claude);
+        assert!(!claude.args.iter().any(|a| a.contains("max-turns")));
+    }
+
+    #[test]
+    fn progress_mark_sees_edits_to_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        crate::worktree::init_sample_repo(&repo).unwrap();
+        let before = progress_mark(&repo).unwrap();
+        assert_eq!(progress_mark(&repo).unwrap(), before, "stable");
+        std::fs::write(repo.join("scratch.txt"), "a").unwrap();
+        let untracked = progress_mark(&repo).unwrap();
+        assert_ne!(untracked, before);
+        std::fs::write(repo.join("scratch.txt"), "a longer edit").unwrap();
+        assert_ne!(progress_mark(&repo).unwrap(), untracked);
+    }
 }

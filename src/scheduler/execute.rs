@@ -366,7 +366,6 @@ async fn prepare_task_and_provider(
             shared.run.kick.notify_waiters();
             return Ok(None);
         }
-        super::kill::cap_provider_turns(&shared.db, &key, &limits, &mut provider);
     }
 
     if assistant && provider.reported_usage == "grok_billing" {
@@ -1685,6 +1684,11 @@ async fn launch_and_run_cli(
     proof_poll_interval: Duration,
 ) -> Result<RunExecution> {
     let key = key.to_string();
+    // #665: after the plan or review args are in, so their own
+    // `--max-turns` is lowered too.
+    if let Some(limits) = super::kill::limits_for(&prep.cfg, &prep.task, &prep.provider) {
+        super::kill::cap_provider_turns(&shared.db, &key, &limits, &mut prep.provider);
+    }
     let cfg = &prep.cfg;
     let assistant = prep.assistant;
     let stages = &mut prep.stages;
@@ -2526,7 +2530,7 @@ async fn dispatch_outcome(
     let match_on = eval.match_on.as_str();
     // #665: the kill-switch is settled before any resume, retry or failover
     // the outcome below would start.
-    if kill_switch_stopped(shared, prep, resolved, ws, sess, result, match_on)? {
+    if kill_switch_stopped(shared, prep, resolved, ws, sess, result, eval)? {
         return Ok(());
     }
     match match_on {
@@ -2803,7 +2807,7 @@ fn kill_switch_stopped(
     ws: &PreparedWorkspace,
     sess: &StartedSession,
     result: &runner::RunResult,
-    match_on: &str,
+    eval: &PostRunEval,
 ) -> Result<bool> {
     if prep.assistant {
         return Ok(false);
@@ -2812,7 +2816,8 @@ fn kill_switch_stopped(
     let limits = super::kill::limits_for(cfg, task, provider);
     let ended = super::kill::Ended {
         run_id: sess.run_id,
-        outcome: match_on,
+        // The stored outcome: a `verify_failed` run counts as a failure.
+        outcome: &eval.final_outcome,
         snippet: &result.snippet,
         stderr: &result.stderr,
         resumed: !sess.new_session && sess.session.as_deref().is_some_and(|s| !s.is_empty()),

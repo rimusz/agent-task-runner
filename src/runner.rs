@@ -1165,10 +1165,7 @@ pub(crate) async fn run_cli_with_options(
     > = None;
     let mut proof_stop_detected: Option<(Instant, crate::proof_evidence::HardFlowFailure)> = None;
     let mut pending_wakeup: Option<PendingWakeup> = None;
-    // #665: agent turns this run has taken, and the kill-switch stop the
-    // streamed usage set off (handled at the top of the loop, like the cap).
-    let mut run_turns: u64 = 0;
-    let mut budget_stop: Option<crate::kill_switch::Stop> = None;
+    let mut budget = BudgetWatch::new(guard, cfg.kill_grace);
 
     loop {
         if desc_scan.as_ref().is_some_and(|h| h.is_finished()) {
@@ -1230,7 +1227,7 @@ pub(crate) async fn run_cli_with_options(
                 ));
             }
         }
-        if let Some(stop) = budget_stop.take() {
+        if let Some(stop) = budget.due() {
             let line = stop.describe(&provider.name);
             tracing::warn!(run_id, "{line}; killing process group");
             if let Some(h) = proof_scan.take() {
@@ -1312,6 +1309,7 @@ pub(crate) async fn run_cli_with_options(
             ));
         }
         let mut wait = until_beat.min(until_cap);
+        wait = budget.wait(wait);
         if let Some((detected_at, _)) = &proof_stop_detected {
             let until_proof_stop = proof_stop_grace.saturating_sub(detected_at.elapsed());
             wait = wait.min(until_proof_stop);
@@ -1436,21 +1434,7 @@ pub(crate) async fn run_cli_with_options(
                                 &provider.name,
                             )?;
                             if usage_event {
-                                let turns = crate::kill_switch::run_turns(&provider.kind, &usage_raw);
-                                if turns != run_turns {
-                                    run_turns = turns;
-                                    db.set_run_turns(run_id, run_turns).or_log("db.set_run_turns");
-                                }
-                                if let Some(g) = guard.as_ref() {
-                                    if budget_stop.is_none() {
-                                        let live = crate::kill_switch::run_usage(
-                                            &provider.kind,
-                                            &usage,
-                                            &usage_raw,
-                                        );
-                                        budget_stop = g.check(&live, run_turns);
-                                    }
-                                }
+                                budget.observe(db, run_id, &provider.kind, &usage, &usage_raw);
                             }
                         }
                     }
@@ -1715,10 +1699,7 @@ pub(crate) async fn run_cli_with_options(
     let _ = turn_id;
     // #665: the turns of usage found only at the end (a plain JSON result,
     // `grok usage`).
-    let turns = crate::kill_switch::run_turns(&provider.kind, &usage_raw);
-    if turns != run_turns {
-        db.set_run_turns(run_id, turns).or_log("db.set_run_turns");
-    }
+    budget.note_turns(db, run_id, &provider.kind, &usage_raw);
 
     Ok(finish(
         outcome,
@@ -1730,6 +1711,75 @@ pub(crate) async fn run_cli_with_options(
         classified,
         stderr_text,
     ))
+}
+
+/// The kill-switch watch of one run (#665): the turns it has taken, and the
+/// stop that streamed usage set off. A CLI that crossed a limit gets
+/// `grace` (at most 2 s) to end by itself before its process group is
+/// stopped; a limit its own final result crosses never stops it.
+struct BudgetWatch {
+    guard: Option<crate::kill_switch::RunGuard>,
+    turns: u64,
+    stop: Option<(Instant, crate::kill_switch::Stop)>,
+    grace: Duration,
+}
+
+impl BudgetWatch {
+    fn new(guard: Option<crate::kill_switch::RunGuard>, kill_grace: Duration) -> Self {
+        Self {
+            guard,
+            turns: 0,
+            stop: None,
+            grace: kill_grace.min(Duration::from_secs(2)),
+        }
+    }
+
+    /// Store the run's turns when they grew.
+    fn note_turns(&mut self, db: &Db, run_id: i64, kind: &str, raw: &[serde_json::Value]) {
+        let turns = crate::kill_switch::run_turns(kind, raw);
+        if turns > self.turns {
+            self.turns = turns;
+            db.set_run_turns(run_id, turns).or_log("db.set_run_turns");
+        }
+    }
+
+    /// After a streamed usage event.
+    fn observe(
+        &mut self,
+        db: &Db,
+        run_id: i64,
+        kind: &str,
+        usage: &UsageNumbers,
+        raw: &[serde_json::Value],
+    ) {
+        self.note_turns(db, run_id, kind, raw);
+        let terminal = raw
+            .last()
+            .is_some_and(|r| crate::kill_switch::is_terminal_event(kind, r));
+        if terminal || self.stop.is_some() {
+            return;
+        }
+        if let Some(g) = &self.guard {
+            let live = crate::kill_switch::run_usage(kind, usage, raw);
+            self.stop = g.check(&live, self.turns).map(|s| (Instant::now(), s));
+        }
+    }
+
+    /// The stop to carry out now: its grace is over.
+    fn due(&mut self) -> Option<crate::kill_switch::Stop> {
+        let grace = self.grace;
+        self.stop
+            .take_if(|(at, _)| at.elapsed() >= grace)
+            .map(|(_, s)| s)
+    }
+
+    /// `wait`, or less when a stop's grace ends sooner.
+    fn wait(&self, wait: Duration) -> Duration {
+        match &self.stop {
+            Some((at, _)) => wait.min(self.grace.saturating_sub(at.elapsed())),
+            None => wait,
+        }
+    }
 }
 
 /// Shadow mode: put the `gh` shim first on PATH, drop GitHub tokens from the
