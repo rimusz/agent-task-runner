@@ -179,7 +179,7 @@ pub(super) fn unreadable(error: &str) -> Stop {
 }
 
 fn unreadable_reason(error: &str) -> String {
-    format!("the task's spend could not be read ({error})")
+    format!("the task's spend or run history could not be read ({error})")
 }
 
 /// Every `--max-turns N` / `--max-turns=N` in `args` set to at most `left`.
