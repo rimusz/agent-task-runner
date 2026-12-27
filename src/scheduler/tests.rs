@@ -104,6 +104,21 @@ fn record_run_usage_opencode_adds_up_its_steps() {
     assert_eq!(raw["steps"], 2);
     assert_eq!(extract_usage("opencode", &raw), u);
     assert!(crate::cache_miss::usage_has_cache_numbers(&u, Some(&raw)));
+    // Steps that reported no cache fields leave them out of the record, so
+    // the run stays unknown to the cache classifier.
+    let no_cache =
+        [serde_json::json!({"type":"step_finish","part":{"tokens":{"input":5,"output":1}}})];
+    let u = crate::providers::UsageNumbers {
+        input: 5,
+        output: 1,
+        ..Default::default()
+    };
+    let record = crate::providers::events_usage_record("opencode", &u, &no_cache);
+    assert!(!crate::cache_miss::usage_has_cache_numbers(
+        &u,
+        Some(&record)
+    ));
+    assert_eq!(extract_usage("opencode", &record), u);
 }
 
 #[test]

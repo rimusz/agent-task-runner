@@ -248,11 +248,19 @@ pub fn events_usage_record(kind: &str, u: &UsageNumbers, raw: &[Value]) -> Value
         "usage": {
             "input_tokens": u.input,
             "output_tokens": u.output,
-            "cache_read": u.cache_read,
-            "cache_write": u.cache_write,
         },
         "last": last,
     });
+    // Cache columns only when a step reported them: a present key counts as
+    // "reported" for the cache classifier, so a run with none stays unknown.
+    let none = UsageNumbers::default();
+    if raw
+        .iter()
+        .any(|r| crate::cache_miss::usage_has_cache_numbers(&none, Some(r)))
+    {
+        record["usage"]["cache_read"] = u.cache_read.into();
+        record["usage"]["cache_write"] = u.cache_write.into();
+    }
     if let Some(cost) = u.cost_usd {
         record["total_cost_usd"] = cost.into();
     }

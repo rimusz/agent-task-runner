@@ -2407,8 +2407,8 @@ mod tests {
     #[test]
     fn budget_watch_counts_every_opencode_step() {
         // #670: the live kill-switch check adds up OpenCode's per-step usage.
-        // The last step alone (227 tokens, $0.50) is under both limits; the
-        // run (7752 tokens, $0.75) is over each.
+        // Each step alone (7525 or 227 tokens, $0.25 or $0.50) is under both
+        // limits; the run (7752 tokens, $0.75) is over each.
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("s.db")).unwrap();
         db.upsert_task("acme-k", "/repo", None).unwrap();
@@ -2417,7 +2417,7 @@ mod tests {
         for (limits, key) in [
             (
                 crate::kill_switch::Limits {
-                    max_tokens: Some(1000),
+                    max_tokens: Some(7600),
                     ..Default::default()
                 },
                 "max_tokens",
@@ -2434,14 +2434,12 @@ mod tests {
                 limits,
                 prior: Default::default(),
             };
-            let last = steps.last().unwrap();
-            let mut only_last = BudgetWatch::new(Some(guard), Duration::ZERO);
-            let u = crate::providers::extract_usage("opencode", last);
-            only_last.observe(&db, run_id, "opencode", &u, std::slice::from_ref(last));
-            assert!(
-                only_last.stop.is_none(),
-                "{key}: the last step alone is under"
-            );
+            for step in &steps {
+                let mut alone = BudgetWatch::new(Some(guard), Duration::ZERO);
+                let u = crate::providers::extract_usage("opencode", step);
+                alone.observe(&db, run_id, "opencode", &u, std::slice::from_ref(step));
+                assert!(alone.stop.is_none(), "{key}: one step alone is under");
+            }
 
             let mut watch = BudgetWatch::new(Some(guard), Duration::ZERO);
             let mut usage = UsageNumbers::default();
