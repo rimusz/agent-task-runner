@@ -161,10 +161,14 @@ pub(super) fn charge_grok_turns(
         .context("store the Grok turn charge for the kill-switch")
 }
 
-/// After a run that ended in an error: a CLI that never spawned (no pid
-/// stored) used no turns, so its Grok charge is dropped and a failover is
-/// not refused for turns nobody took.
-pub(super) fn uncharge_unspawned(db: &Db, run_id: i64) {
+/// After a run that ended in `err`: a CLI that never spawned used no
+/// turns, so its Grok charge is dropped and a failover is not refused for
+/// turns nobody took. Only a spawn failure (`runner::SpawnFailed`) with no
+/// pid stored: an error after the CLI started keeps the charge.
+pub(super) fn uncharge_unspawned(db: &Db, run_id: i64, err: &anyhow::Error) {
+    if !runner::is_spawn_failure(err) {
+        return;
+    }
     match db.uncharge_unspawned_run(run_id) {
         Ok(true) => tracing::info!(
             run_id,
@@ -609,8 +613,17 @@ mod tests {
         charge_grok_turns(&db, spawned, &limits, &grok, true).unwrap();
         db.set_run_pid_with_token(spawned, 4242, None).unwrap();
         assert_eq!(db.task_spend("k").unwrap().turns, 64);
-        uncharge_unspawned(&db, unspawned);
-        uncharge_unspawned(&db, spawned);
+        let spawn_err = anyhow::anyhow!("No such file or directory")
+            .context(runner::SpawnFailed("spawn grok (grok)".into()));
+        assert_eq!(format!("{spawn_err}"), "spawn grok (grok)");
+        uncharge_unspawned(&db, spawned, &spawn_err);
+        assert_eq!(db.task_spend("k").unwrap().turns, 64, "it has a pid");
+        // The CLI started but its pid write failed: not a spawn failure, so
+        // the charge stays.
+        let after_spawn = anyhow::anyhow!("database is locked");
+        uncharge_unspawned(&db, unspawned, &after_spawn);
+        assert_eq!(db.task_spend("k").unwrap().turns, 64);
+        uncharge_unspawned(&db, unspawned, &spawn_err);
         assert_eq!(db.task_spend("k").unwrap().turns, 57);
     }
 

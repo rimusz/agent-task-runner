@@ -112,7 +112,7 @@ pub(super) async fn maybe_review(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("review: {e:#}");
-            super::kill::uncharge_unspawned(&shared.db, run_id);
+            super::kill::uncharge_unspawned(&shared.db, run_id, &e);
             shared
                 .db
                 .finish_run(run_id, "failed", None)

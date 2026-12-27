@@ -1913,8 +1913,8 @@ async fn launch_and_run_cli(
         guard,
     )
     .await;
-    if limits.is_some() && result.is_err() {
-        super::kill::uncharge_unspawned(&shared.db, run_id);
+    if let (Some(_), Err(e)) = (limits.as_ref(), result.as_ref()) {
+        super::kill::uncharge_unspawned(&shared.db, run_id, e);
     }
     if assistant {
         tracing::info!(
