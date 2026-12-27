@@ -64,6 +64,11 @@ pub(super) async fn maybe_review(
     let dir_ws = crate::task::WorkspaceKind::parse(&task.workspace_kind).ok()
         == Some(crate::task::WorkspaceKind::Dir);
     let files_dir = runner::runtime_files_dir(&cfg.state_db, key, wt, dir_ws);
+    // #667: charged as it starts, like a worker run.
+    if let Some(l) = limits.as_ref() {
+        let stdio = runner::uses_grok_stdio(cfg, &driver, true, None);
+        super::kill::charge_grok_turns(&shared.db, run_id, l, &driver, stdio);
+    }
     let result = runner::run_cli_with_options(
         &shared.db,
         cfg,
@@ -125,9 +130,6 @@ pub(super) async fn maybe_review(
         .db
         .ensure_run_turn(run_id)
         .or_log("db.ensure_run_turn");
-    if let Some(l) = limits.as_ref() {
-        super::kill::charge_grok_turns(&shared.db, run_id, l, &driver);
-    }
     if result.outcome != "success" {
         tracing::warn!(outcome = %result.outcome, "review skipped");
         return Ok(ReviewAfter::Skip);

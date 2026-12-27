@@ -99,7 +99,7 @@ pub(super) fn spend_unreadable(error: &str) -> runner::RunResult {
         session_id: None,
         usage: Default::default(),
         usage_raw: Vec::new(),
-        snippet: format!("the task's spend could not be read ({error})"),
+        snippet: unreadable_reason(error),
         classified: None,
         stderr: String::new(),
     }
@@ -126,24 +126,37 @@ fn cap_provider_turns(spent: &kill_switch::Totals, limits: &Limits, provider: &m
     }
 }
 
-/// After a Grok Build run under `max_turns_total` (#667): Grok reports no
-/// turn count (a run with usage counts as one), so the run is charged the
-/// whole `--max-turns` it was given. `cap_provider_turns` keeps that within
-/// the turns the task had left, so Grok runs summed over the task never get
-/// more model turns than `max_turns_total`.
-pub(super) fn charge_grok_turns(db: &Db, run_id: i64, limits: &Limits, provider: &Provider) {
+/// A Grok Build run under `max_turns_total` (#667), as it starts: Grok
+/// reports no turn count (a run with usage counts as one), so the run is
+/// charged the whole `--max-turns` it is given. `cap_provider_turns` keeps
+/// that within the turns the task has left, so Grok runs summed over the
+/// task never get more model turns than `max_turns_total`. Charged before
+/// the CLI starts, so a run cut short (a shutdown, a cancel) still counts.
+pub(super) fn charge_grok_turns(
+    db: &Db,
+    run_id: i64,
+    limits: &Limits,
+    provider: &Provider,
+    stdio: bool,
+) {
     if provider.kind != "grok" || limits.max_turns_total.is_none() {
         return;
     }
-    db.raise_run_turns(run_id, grok_turn_cap(provider))
-        .or_log("db.raise_run_turns");
+    db.set_run_turns(run_id, grok_turn_cap(provider, stdio))
+        .or_log("db.set_run_turns");
 }
 
-/// The most turns a Grok Build run can take: the `--max-turns` it passes
-/// (headless takes one from `args`; stdio builds its own from `max_turns`),
-/// so the larger of the two.
-fn grok_turn_cap(provider: &Provider) -> u64 {
+/// The `--max-turns` a Grok Build run gets. The stdio path builds it from
+/// `max_turns` alone. Headless takes a `--max-turns N` from `args` /
+/// `extra_args` and adds one from `max_turns` only when there is none
+/// (`providers::build_command_opts`); with several, the largest counts.
+fn grok_turn_cap(provider: &Provider, stdio: bool) -> u64 {
+    let worker = u64::from(Config::worker_max_turns(provider));
+    if stdio {
+        return worker;
+    }
     let args: Vec<&String> = provider.args.iter().chain(&provider.extra_args).collect();
+    let has_spaced = args.iter().any(|a| *a == "--max-turns");
     let spaced = args
         .windows(2)
         .filter(|w| w[0] == "--max-turns")
@@ -151,11 +164,22 @@ fn grok_turn_cap(provider: &Provider) -> u64 {
     let joined = args
         .iter()
         .filter_map(|a| a.strip_prefix("--max-turns=")?.parse::<u64>().ok());
-    spaced
-        .chain(joined)
-        .chain([u64::from(Config::worker_max_turns(provider))])
-        .max()
-        .unwrap_or(0)
+    let added = (!has_spaced).then_some(worker);
+    spaced.chain(joined).chain(added).max().unwrap_or(worker)
+}
+
+/// The stop for a task whose spend or run history cannot be read (#667): a
+/// `budget_exceeded` stop, never a start on zero spend.
+pub(super) fn unreadable(error: &str) -> Stop {
+    Stop::Budget {
+        limit: "budget",
+        max: "set".into(),
+        reached: unreadable_reason(error),
+    }
+}
+
+fn unreadable_reason(error: &str) -> String {
+    format!("the task's spend could not be read ({error})")
 }
 
 /// Every `--max-turns N` / `--max-turns=N` in `args` set to at most `left`.
@@ -506,28 +530,44 @@ mod tests {
             grok.max_turns = 30;
             prepare_run(&db, "k", &limits, &mut grok).unwrap();
             let run = db.start_run("k", "grok", "m").unwrap();
-            // The run reported usage: one turn so far.
+            // Charged as it starts; a cut-short run (no usage, no turns
+            // reported) keeps the charge, and the turn the run reports
+            // later never lowers it.
+            charge_grok_turns(&db, run, &limits, &grok, true);
             db.set_run_turns(run, 1).unwrap();
-            charge_grok_turns(&db, run, &limits, &grok);
             given.push(u64::from(Config::worker_max_turns(&grok)));
         }
         assert_eq!(given, vec![30, 20], "the second run gets what is left");
         assert_eq!(given.iter().sum::<u64>(), 50);
         assert_eq!(db.task_spend("k").unwrap().turns, 50);
-        // A headless run's `--max-turns` in args counts when it is larger.
+        // Headless: the `--max-turns` the command passes. One in args wins
+        // over `max_turns` (none is added then), even when smaller.
         let mut headless = Provider::test_stub("grok");
+        headless.max_turns = 30;
+        headless.args = strings(&["--max-turns", "5"]);
+        assert_eq!(grok_turn_cap(&headless, false), 5);
+        assert_eq!(grok_turn_cap(&headless, true), 30, "stdio ignores args");
+        // A `--max-turns=N` alone does not stop the added one.
+        headless.args = strings(&["--max-turns=9"]);
         headless.max_turns = 4;
-        headless.extra_args = strings(&["--max-turns=9"]);
-        assert_eq!(grok_turn_cap(&headless), 9);
+        assert_eq!(grok_turn_cap(&headless, false), 9);
+        headless.args.clear();
+        assert_eq!(grok_turn_cap(&headless, false), 4);
         // Not grok, or no turn total: nothing is charged.
         let run = db.start_run("k", "claude", "m").unwrap();
-        charge_grok_turns(&db, run, &limits, &Provider::test_stub("claude"));
+        charge_grok_turns(&db, run, &limits, &Provider::test_stub("claude"), true);
         let grok_run = db.start_run("k", "grok", "m").unwrap();
         let tokens_only = Limits {
             max_tokens: Some(10),
             ..Limits::default()
         };
-        charge_grok_turns(&db, grok_run, &tokens_only, &Provider::test_stub("grok"));
+        charge_grok_turns(
+            &db,
+            grok_run,
+            &tokens_only,
+            &Provider::test_stub("grok"),
+            true,
+        );
         assert_eq!(db.task_spend("k").unwrap().turns, 50);
     }
 
@@ -568,6 +608,11 @@ mod tests {
             .expect("a stop");
         assert_eq!(stop.outcome(), kill_switch::BUDGET_OUTCOME);
         assert!(stop.describe("claude").contains("could not be read"));
+        // The check before a start: the scheduler turns the read error into
+        // this stop and settles it like any other (no CLI start).
+        let before = unreadable("no such table: usage");
+        assert_eq!(before.outcome(), kill_switch::BUDGET_OUTCOME);
+        assert!(before.describe("grok").contains("could not be read"));
         // Limits without a budget never read the spend.
         let loop_only = Limits {
             max_repeated_failures: Some(3),

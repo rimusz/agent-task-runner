@@ -360,8 +360,11 @@ async fn prepare_task_and_provider(
     }
     // #665: a task whose budget is used up, or that keeps failing the same
     // way, does not start again (resume, retry and failover included).
+    // A spend or history that cannot be read stops it too (#667).
     if let Some(limits) = super::kill::limits_for(&cfg, &task, &provider) {
-        if let Some(stop) = super::kill::before_start(&shared.db, &key, &limits)? {
+        let stop = super::kill::before_start(&shared.db, &key, &limits)
+            .unwrap_or_else(|e| Some(super::kill::unreadable(&format!("{e:#}"))));
+        if let Some(stop) = stop {
             super::kill::settle(shared, &cfg, &task, &provider.name, None, &stop)?;
             shared.run.kick.notify_waiters();
             return Ok(None);
@@ -1869,6 +1872,12 @@ async fn launch_and_run_cli(
             "assistant turn: prompt ready, starting the CLI"
         );
     }
+    // #667: a Grok run is charged its whole turn cap as it starts, so a run
+    // that shutdown or a cancel cuts short still counts.
+    if let Some(l) = limits.as_ref() {
+        let stdio = runner::uses_grok_stdio(cfg, provider, new_session, fork_from.as_deref());
+        super::kill::charge_grok_turns(&shared.db, run_id, l, provider, stdio);
+    }
     let cli_started = std::time::Instant::now();
     let result = runner::run_cli_with_options(
         &shared.db,
@@ -1899,9 +1908,6 @@ async fn launch_and_run_cli(
         guard,
     )
     .await;
-    if let (Some(l), Ok(_)) = (limits.as_ref(), result.as_ref()) {
-        super::kill::charge_grok_turns(&shared.db, run_id, l, provider);
-    }
     if assistant {
         tracing::info!(
             run_id,

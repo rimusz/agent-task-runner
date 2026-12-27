@@ -218,6 +218,11 @@ pub fn apply_plan(db: &Db, parent: &Task, plan: &Plan, max_subtasks: u32) -> Res
 
     db.set_task_role(&parent.key, "parent")?;
     db.set_status(&parent.key, "waiting")?;
+    // The parent's limits as stored now: a follow-up may have changed them
+    // while it planned.
+    let limits = db
+        .get_task(&parent.key)?
+        .map_or(parent.kill_switch, |t| t.kill_switch);
     let mut keys = Vec::new();
     let mut title_to_key = Vec::new();
     for (i, sub) in subs.iter().enumerate() {
@@ -237,8 +242,8 @@ pub fn apply_plan(db: &Db, parent: &Task, plan: &Plan, max_subtasks: u32) -> Res
         }
         // #667: a limit set on the planning task caps its subtasks too,
         // unless a subtask already sets that key itself.
-        if !parent.kill_switch.is_off() {
-            db.inherit_task_kill_switch(&key, &parent.kill_switch)?;
+        if !limits.is_off() {
+            db.inherit_task_kill_switch(&key, &limits)?;
         }
         keys.push(key.clone());
         title_to_key.push((sub.title.to_ascii_lowercase(), key));
@@ -460,7 +465,10 @@ kind = "grok"
             },
         )
         .unwrap();
-        let parent = db.get_task("p").unwrap().unwrap();
+        // The snapshot predates the limits: the stored ones count.
+        let mut parent = db.get_task("p").unwrap().unwrap();
+        parent.kill_switch = Limits::default();
+        let stored = db.get_task("p").unwrap().unwrap().kill_switch;
         let sub = |t: &str| Subtask {
             title: t.into(),
             prompt: format!("do {t}"),
@@ -473,7 +481,7 @@ kind = "grok"
         let kids = apply_plan(&db, &parent, &plan, 8).unwrap();
         assert_eq!(kids, vec!["p-s1", "p-s2"]);
         let s1 = db.get_task("p-s1").unwrap().unwrap().kill_switch;
-        assert_eq!(s1, parent.kill_switch);
+        assert_eq!(s1, stored);
         let s2 = db.get_task("p-s2").unwrap().unwrap().kill_switch;
         assert_eq!(s2.max_tokens, Some(900), "its own key stays");
         assert_eq!(s2.max_turns_total, Some(20), "the rest is inherited");
