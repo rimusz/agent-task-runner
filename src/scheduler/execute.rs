@@ -1685,10 +1685,14 @@ async fn launch_and_run_cli(
 ) -> Result<RunExecution> {
     let key = key.to_string();
     // #665: after the plan or review args are in, so their own
-    // `--max-turns` is lowered too.
-    if let Some(limits) = super::kill::limits_for(&prep.cfg, &prep.task, &prep.provider) {
-        super::kill::cap_provider_turns(&shared.db, &key, &limits, &mut prep.provider);
-    }
+    // `--max-turns` is lowered too. A spend that cannot be read does not
+    // start the CLI: the run ends `budget_exceeded` (#667).
+    let limits = super::kill::limits_for(&prep.cfg, &prep.task, &prep.provider);
+    let guard = match limits.as_ref() {
+        Some(l) => super::kill::prepare_run(&shared.db, &key, l, &mut prep.provider)
+            .map_err(|e| format!("{e:#}")),
+        None => Ok(None),
+    };
     let cfg = &prep.cfg;
     let assistant = prep.assistant;
     let stages = &mut prep.stages;
@@ -1745,6 +1749,21 @@ async fn launch_and_run_cli(
                 kill: kill.clone(),
             });
             kill
+        }
+    };
+    let guard = match guard {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!(task = %key, run_id, "kill-switch: {e}; the CLI is not started");
+            return Ok(RunExecution {
+                result: Ok(super::kill::spend_unreadable(&e)),
+                pid_slot,
+                _own_entry: own_entry,
+                main_guard: None,
+                pre_run_tests: None,
+                prior,
+                resume_delta,
+            });
         }
     };
 
@@ -1850,8 +1869,6 @@ async fn launch_and_run_cli(
             "assistant turn: prompt ready, starting the CLI"
         );
     }
-    let guard = super::kill::limits_for(cfg, task, provider)
-        .and_then(|l| super::kill::run_guard(&shared.db, &key, &l));
     let cli_started = std::time::Instant::now();
     let result = runner::run_cli_with_options(
         &shared.db,
@@ -1882,6 +1899,9 @@ async fn launch_and_run_cli(
         guard,
     )
     .await;
+    if let (Some(l), Ok(_)) = (limits.as_ref(), result.as_ref()) {
+        super::kill::charge_grok_turns(&shared.db, run_id, l, provider);
+    }
     if assistant {
         tracing::info!(
             run_id,
@@ -3064,7 +3084,7 @@ async fn settle_success_outcome(
         finish_plan(shared, cfg, &key, task, result, run_id)?;
     } else {
         shared.db.set_verify_retries(&key, 0)?;
-        match maybe_review(shared, cfg, &key, task, wt, assistant).await? {
+        match maybe_review(shared, cfg, &key, task, provider, wt, assistant).await? {
             ReviewAfter::Requeue => {
                 shared.db.set_status(&key, "queued")?;
                 shared.run.kick.notify_waiters();

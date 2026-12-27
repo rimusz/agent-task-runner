@@ -727,6 +727,17 @@ impl Db {
         Ok(())
     }
 
+    /// The run's turns raised to at least `turns` (#667: a Grok Build run is
+    /// charged the whole `--max-turns` it was given).
+    pub fn raise_run_turns(&self, run_id: i64, turns: u64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE runs SET turns = MAX(turns, ?1) WHERE id = ?2",
+            params![i64::try_from(turns).unwrap_or(i64::MAX), run_id],
+        )?;
+        Ok(())
+    }
+
     /// A run that used tokens but reported no turns counts as one turn.
     pub fn ensure_run_turn(&self, run_id: i64) -> Result<()> {
         let conn = self.lock();
