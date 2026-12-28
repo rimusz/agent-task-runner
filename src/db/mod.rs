@@ -37,6 +37,29 @@ pub fn canonical_usage_window(raw: &str) -> String {
         .to_string()
 }
 
+/// Add the roster `bot` column (#673) to `table` when it is missing:
+/// `TEXT NOT NULL DEFAULT ''`, so every row already there belongs to the
+/// default assistant ([`crate::config::DEFAULT_BOT`]). Idempotent; for the
+/// tables made on first write (items, automations), not a schema step.
+pub(crate) fn ensure_bot_column(conn: &Connection, table: &str) -> Result<()> {
+    let have = {
+        let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+        let mut found = false;
+        for name in rows {
+            found |= name? == "bot";
+        }
+        found
+    };
+    if !have {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN bot TEXT NOT NULL DEFAULT ''"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn now_rfc3339() -> String {
     crate::rfc3339::millis(Timestamp::now())
 }

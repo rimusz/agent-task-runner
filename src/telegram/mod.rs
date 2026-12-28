@@ -17,6 +17,7 @@ pub(crate) mod knowledge;
 mod markdown;
 mod model_cmd;
 mod notify_batch;
+mod roster;
 pub mod setup;
 mod shared_cmds;
 mod skills_cmds;
@@ -60,9 +61,9 @@ use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,
 };
 pub use client::assistant_footer_html;
-pub use client::configured_agent_name;
 pub(crate) use client::send_alert_to_chat_once_timeout;
 pub use client::Delivery;
+pub use client::{agent_name_for_key, agent_name_of, configured_agent_name};
 pub use client::{
     assistant_started, cancel_markup, doctor_markup, edit_hub_interim, hub_interim,
     interim_done_text, interim_working_text, is_working_text, provider_label, send_alert,
@@ -624,6 +625,18 @@ pub fn bot_token(cfg: &TelegramConfig) -> Option<String> {
         .or_else(|| read_secret_file(&cfg.token_file))
 }
 
+/// The token to reach `chat` with (#673): the own token of the roster bot
+/// that owns `chat` when it has one, else `token`. With no roster this is
+/// always `token`.
+pub(crate) fn chat_token<'a>(cfg: &TelegramConfig, token: &'a str, chat: i64) -> Cow<'a, str> {
+    cfg.bots
+        .iter()
+        .find(|b| b.has_own_token() && b.telegram_chats.contains(&chat))
+        .and_then(|b| b.own_token())
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(token))
+}
+
 pub(super) fn read_secret_file(path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
@@ -641,6 +654,22 @@ pub fn allowed_chats(cfg: &TelegramConfig) -> Vec<i64> {
         if let Ok(n) = s.parse::<i64>() {
             if !ids.contains(&n) {
                 ids.push(n);
+            }
+        }
+    }
+    ids
+}
+
+/// Chats this process talks with: [`allowed_chats`] plus the Telegram chats
+/// of the assistant roster (#673). Broadcasts (alerts, the daily summary)
+/// still go to [`allowed_chats`] only. With no roster this is
+/// [`allowed_chats`].
+pub fn served_chats(cfg: &TelegramConfig) -> Vec<i64> {
+    let mut ids = allowed_chats(cfg);
+    for b in &cfg.bots {
+        for c in &b.telegram_chats {
+            if !ids.contains(c) {
+                ids.push(*c);
             }
         }
     }
@@ -695,7 +724,7 @@ pub fn update_allowed(cfg: &TelegramConfig, update: &Value) -> bool {
         );
         return false;
     }
-    if !allowed_chats(cfg).contains(&chat_id) {
+    if !served_chats(cfg).contains(&chat_id) {
         tracing::debug!(
             chat_id,
             from_id,
@@ -703,7 +732,10 @@ pub fn update_allowed(cfg: &TelegramConfig, update: &Value) -> bool {
         );
         return false;
     }
-    if !allowed_users(cfg).contains(&from_id) {
+    // #673: a roster bot's chat is a private chat, so its id is the person's
+    // own user id: that person may write there.
+    let roster_chat = cfg.bots.iter().any(|b| b.telegram_chats.contains(&chat_id));
+    if !(allowed_users(cfg).contains(&from_id) || roster_chat && from_id == chat_id) {
         tracing::debug!(chat_id, from_id, "telegram: drop user not in allowed users");
         return false;
     }
@@ -768,6 +800,8 @@ pub(super) fn redact(s: &str, secret: &str) -> String {
 
 pub async fn bot_loop(shared: Arc<Shared>) {
     ensure_typing_ticker(shared.clone());
+    // #673: roster bots with their own token poll it beside this loop.
+    tokio::spawn(roster::run(shared.clone()));
     let mut err_streak = 0u32;
     // One poller per bot token on this host (#447): see `bot_lock`.
     let mut lock = crate::bot_lock::Holder::new(crate::bot_lock::Kind::Telegram);
@@ -785,7 +819,7 @@ pub async fn bot_loop(shared: Arc<Shared>) {
             .await;
             continue;
         }
-        if bot_token(&cfg).is_none() || allowed_chats(&cfg).is_empty() {
+        if bot_token(&cfg).is_none() || served_chats(&cfg).is_empty() {
             tracing::warn!("telegram enabled but bot_token_env or allowed_chat_ids is missing");
             tokio::time::sleep(Duration::from_secs(10)).await;
             continue;
@@ -990,7 +1024,7 @@ pub(super) fn pulse_drafts(shared: &Shared) {
     let Some(token) = bot_token(&cfg) else {
         return;
     };
-    let allowed = allowed_chats(&cfg);
+    let allowed = served_chats(&cfg);
     let live: Vec<(String, i64)> = shared
         .run
         .inflight
@@ -1048,7 +1082,7 @@ pub(super) fn pulse_typing(config: &ConfigHandle) {
     let Some(token) = bot_token(&cfg) else {
         return;
     };
-    let allowed = allowed_chats(&cfg);
+    let allowed = served_chats(&cfg);
     let now = Instant::now();
     for chat in typing_due(now) {
         if !allowed.contains(&chat) {
@@ -1163,7 +1197,7 @@ fn update_goes_to_worker(shared: &Shared, update: &Value) -> bool {
 /// Run an update a worker answers (#447), then answer its button tap with
 /// the worker's toast and send what the worker said.
 fn run_worker_update(shared: Arc<Shared>, update: Value) {
-    let cfg = shared.config.read().telegram.clone();
+    let cfg = telegram_cfg_for_update(&shared.config, &update);
     let outs = handle_update(&shared, &update).unwrap_or_default();
     #[cfg(test)]
     if let Some(id) = update.get("update_id").and_then(|n| n.as_i64()) {
@@ -1334,8 +1368,19 @@ fn run_slow_update(shared: Arc<Shared>, update: Value) {
 
 /// Handle one polled update. Slow commands return immediately after arming
 /// typing; the result is sent from a blocking task.
+/// The `[telegram]` settings an update is answered with: the shared ones,
+/// or, for a chat of a roster bot with its own token (#673), that bot's (its
+/// token answers the button taps and sends the replies).
+pub(super) fn telegram_cfg_for_update(config: &ConfigHandle, update: &Value) -> TelegramConfig {
+    let cfg = config.read();
+    match update_chat_id(update).and_then(|c| cfg.own_token_bot_for_chat(c)) {
+        Some(bot) => cfg.for_bot(Some(bot)).telegram,
+        None => cfg.telegram.clone(),
+    }
+}
+
 pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bool {
-    let cfg = shared.config.read().telegram.clone();
+    let cfg = telegram_cfg_for_update(&shared.config, update);
     let allowed = update_allowed(&cfg, update);
     if allowed && update_goes_to_worker(shared, update) {
         // #540: when the update reached this bot, and how old Telegram says
@@ -1365,7 +1410,7 @@ pub(super) fn dispatch_polled_update(shared: &Arc<Shared>, update: &Value) -> bo
     if allowed && update_is_slow(update) {
         if let Some(token) = bot_token(&cfg) {
             if let Some(chat) = update_chat_id(update) {
-                if allowed_chats(&cfg).contains(&chat) {
+                if served_chats(&cfg).contains(&chat) {
                     arm_typing(chat);
                     let _ = send_chat_action(&cfg, &token, chat, "typing");
                     mark_typing_sent(chat, Instant::now());
@@ -1422,16 +1467,31 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
     let Some(token) = bot_token(&cfg) else {
         return PollOutcome::Ok;
     };
+    poll_token_once(shared, &cfg, &token, crate::config::DEFAULT_BOT)
+}
+
+/// One `getUpdates` long poll on `token`. `poller` is the roster bot that
+/// owns the token (#673), [`crate::config::DEFAULT_BOT`] for the shared
+/// token. An update from a chat another poller owns is skipped (its offset
+/// still moves), so a chat is always answered by exactly one bot.
+pub(super) fn poll_token_once(
+    shared: &Arc<Shared>,
+    cfg: &TelegramConfig,
+    token: &str,
+    poller: &str,
+) -> PollOutcome {
+    let offset_key = roster::offset_key(poller);
+    let shared_token = poller == crate::config::DEFAULT_BOT;
     let mut offset = shared
         .db
-        .meta_get("telegram_offset")
+        .meta_get(&offset_key)
         .ok()
         .flatten()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     let url = format!(
         "{}/bot{}/getUpdates?timeout={}&offset={}",
-        api_base(&cfg),
+        api_base(cfg),
         token,
         LONG_POLL_SECS,
         offset
@@ -1454,8 +1514,10 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
                 .as_ref()
                 .and_then(|v| v.get("description").and_then(|d| d.as_str()))
                 .unwrap_or("http error");
-            let msg = redact(&format!("getUpdates status {code}: {desc}"), &token);
-            crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, Some(&msg));
+            let msg = redact(&format!("getUpdates status {code}: {desc}"), token);
+            if shared_token {
+                crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, Some(&msg));
+            }
             if code == 409 {
                 say_conflict(&msg);
                 return PollOutcome::Backoff(Some(CONFLICT_BACKOFF_SECS));
@@ -1463,12 +1525,18 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
             return PollOutcome::Backoff(retry_after);
         }
         Err(e) => {
-            let msg = redact(&e.to_string(), &token);
-            crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, Some(&msg));
+            let msg = redact(&e.to_string(), token);
+            if shared_token {
+                crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, Some(&msg));
+            } else {
+                tracing::debug!(bot = poller, "telegram roster poll failed: {msg}");
+            }
             return PollOutcome::Backoff(None);
         }
     };
-    crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, None);
+    if shared_token {
+        crate::telegram_health::observe_poll(&full_cfg, &shared.config.path, None);
+    }
     let v: Value = match crate::util::read_json(resp) {
         Ok(v) => v,
         Err(_) => return PollOutcome::Backoff(None),
@@ -1483,14 +1551,26 @@ pub(super) fn poll_once(shared: &Arc<Shared>) -> PollOutcome {
         return PollOutcome::Backoff(None);
     };
     for upd in arr {
-        dispatch_polled_update(shared, upd);
+        // #673: one bot per chat. A chat of a bot with its own token is
+        // answered only through that token; every other chat only through
+        // the shared one. With no roster every chat belongs here.
+        let owner = update_chat_id(upd).map(|c| full_cfg.telegram_poller_for_chat(c));
+        if owner.is_none_or(|o| o == poller) {
+            dispatch_polled_update(shared, upd);
+        } else {
+            tracing::debug!(
+                poller,
+                owner = owner.unwrap_or_default(),
+                "telegram: update from a chat another bot answers; skipped"
+            );
+        }
         if let Some(id) = upd.get("update_id").and_then(|n| n.as_i64()) {
             let next = id + 1;
             if next > offset {
                 offset = next;
                 shared
                     .db
-                    .meta_set("telegram_offset", &offset.to_string())
+                    .meta_set(&offset_key, &offset.to_string())
                     .or_log("db.meta_set");
             }
         }
@@ -1532,6 +1612,13 @@ pub(super) fn register_commands_once(cfg: &TelegramConfig) {
     let Some(token) = bot_token(cfg) else {
         return;
     };
+    if set_commands(cfg, &token) {
+        let _ = COMMANDS_SET.set(());
+    }
+}
+
+/// `setMyCommands` on `token` (the `/` menu). True when Telegram took it.
+pub(super) fn set_commands(cfg: &TelegramConfig, token: &str) -> bool {
     let url = format!("{}/bot{}/setMyCommands", api_base(cfg), token);
     let payload = agent_commands_payload(cfg);
     match crate::util::ureq_agent(Duration::from_secs(10))
@@ -1539,10 +1626,13 @@ pub(super) fn register_commands_once(cfg: &TelegramConfig) {
         .send_json(payload)
     {
         Ok(_) => {
-            let _ = COMMANDS_SET.set(());
             tracing::info!("telegram: registered bot commands");
+            true
         }
-        Err(e) => tracing::debug!("telegram setMyCommands: {}", redact(&e.to_string(), &token)),
+        Err(e) => {
+            tracing::debug!("telegram setMyCommands: {}", redact(&e.to_string(), token));
+            false
+        }
     }
 }
 

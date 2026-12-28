@@ -1,0 +1,611 @@
+//! The assistant roster (#673, part 1): `[[telegram.bot]]` entries, each a
+//! named assistant with its own persona, memory folder and chats, in the
+//! same atr process. The config file is the only list of bots; the state db
+//! only records which bot a chat session, item or automation belongs to
+//! (`bot` column, empty = the default assistant).
+//!
+//! Off by default: with no `[[telegram.bot]]` every chat resolves to the
+//! default assistant ([`DEFAULT_BOT`]) and [`Config::for_bot`] is never
+//! asked to change anything, so behaviour is exactly as before.
+//!
+//! Routing: a Telegram chat id or a Slack channel / thread resolves to at
+//! most one bot ([`Config::bot_for_telegram_chat`],
+//! [`Config::bot_for_slack`], [`Config::bot_for_key`]). A chat that matches
+//! no bot keeps the single-assistant behaviour. Bots never message each
+//! other and start tasks only through the existing create path.
+
+use super::raw::RawAssistantBot;
+use super::*;
+
+/// The bot name of the default (single) assistant: what the state db's
+/// `bot` column holds for rows written before the roster, and for chats
+/// that match no `[[telegram.bot]]`.
+pub const DEFAULT_BOT: &str = "";
+
+/// One `[[telegram.bot]]` entry, parsed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssistantBot {
+    /// Unique, `[a-z0-9_-]`, 1..=32 characters.
+    pub name: String,
+    /// Persona file; empty = `SOUL.md` in [`Self::memory_dir`], else the
+    /// built-in persona with this bot's name.
+    pub persona_file: PathBuf,
+    /// Memory folder (`MEMORY.md`, the turn log, `SOUL.md`). Empty in config =
+    /// `<worktree_root>/_src/assistant-<name>/memory`; never shared with the
+    /// default assistant.
+    pub memory_dir: PathBuf,
+    /// Telegram chat ids this bot answers.
+    pub telegram_chats: Vec<i64>,
+    /// Slack channel ids (`D…`, `C…`) or single threads (`C…/<thread ts>`).
+    pub slack_channels: Vec<String>,
+    /// Env var holding this bot's own Telegram token; empty = the shared bot.
+    pub token_env: String,
+    /// File holding this bot's own Telegram token; empty = none.
+    pub token_file: String,
+    /// The assistant provider for this bot; empty = `[telegram.assistant]`.
+    /// When set it comes first and `[telegram.assistant] providers` still
+    /// follows as the fallback list.
+    pub provider: String,
+}
+
+impl AssistantBot {
+    /// True when this bot has a Telegram token of its own (a separate
+    /// poller; its chats never go through the shared token).
+    pub fn has_own_token(&self) -> bool {
+        !self.token_env.is_empty() || !self.token_file.is_empty()
+    }
+
+    /// The bot's own Telegram token, read from its env var or file. `None`
+    /// for a bot on the shared token, or when the secret is missing.
+    pub fn own_token(&self) -> Option<String> {
+        if !self.token_env.is_empty() {
+            if let Some(t) = std::env::var(&self.token_env)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(t);
+            }
+        }
+        if self.token_file.is_empty() {
+            return None;
+        }
+        std::fs::read_to_string(expand_path(&self.token_file))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// The bot's assistant workspace (a scratch git repo, like
+    /// `<worktree_root>/_src/assistant` for the default assistant).
+    pub fn workspace(&self, worktree_root: &Path) -> PathBuf {
+        worktree_root
+            .join("_src")
+            .join(format!("assistant-{}", self.name))
+    }
+}
+
+/// A bot name is short and safe in a path and a log line.
+pub fn valid_bot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Parse and validate `[[telegram.bot]]`. A duplicate name, a chat (Telegram
+/// chat id or Slack channel / thread) listed under more than one bot, or a
+/// Telegram token source shared by two bots (or with the shared bot) fails
+/// the load with a clear error.
+pub(super) fn parse_bots(
+    raw: Vec<RawAssistantBot>,
+    worktree_root: &Path,
+    shared_token_env: &str,
+    shared_token_file: &str,
+) -> Result<Vec<AssistantBot>> {
+    let mut out: Vec<AssistantBot> = Vec::with_capacity(raw.len());
+    for r in raw {
+        let name = r.name.trim().to_string();
+        if !valid_bot_name(&name) {
+            bail!("[[telegram.bot]] name {name:?} is not valid: use 1-32 of a-z, 0-9, '_' and '-'");
+        }
+        if out.iter().any(|b| b.name == name) {
+            bail!("[[telegram.bot]] name {name:?} is listed twice; bot names must be unique");
+        }
+        let mut telegram_chats: Vec<i64> = Vec::new();
+        for id in r.telegram_chats {
+            if id == 0 {
+                bail!("[[telegram.bot]] {name:?}: telegram_chats has 0, which is not a chat id");
+            }
+            if !telegram_chats.contains(&id) {
+                telegram_chats.push(id);
+            }
+        }
+        let mut slack_channels: Vec<String> = Vec::new();
+        for c in r.slack_channels {
+            let c = normalize_slack_entry(&c)
+                .with_context(|| format!("[[telegram.bot]] {name:?}: slack_channels"))?;
+            if !slack_channels.contains(&c) {
+                slack_channels.push(c);
+            }
+        }
+        for other in &out {
+            if let Some(id) = telegram_chats
+                .iter()
+                .find(|id| other.telegram_chats.contains(id))
+            {
+                bail!(
+                    "[[telegram.bot]] Telegram chat {id} is mapped to both {:?} and {name:?}; a chat belongs to one bot",
+                    other.name
+                );
+            }
+            if let Some(c) = slack_channels
+                .iter()
+                .find(|c| other.slack_channels.contains(c))
+            {
+                bail!(
+                    "[[telegram.bot]] Slack channel {c:?} is mapped to both {:?} and {name:?}; a chat belongs to one bot",
+                    other.name
+                );
+            }
+        }
+        let token_env = r.token_env.trim().to_string();
+        let token_file = r.token_file.trim().to_string();
+        if !token_env.is_empty() && token_env == shared_token_env.trim() {
+            bail!(
+                "[[telegram.bot]] {name:?}: token_env {token_env:?} is the shared [telegram] bot_token_env; leave it empty to use the shared bot"
+            );
+        }
+        if !token_file.is_empty() && token_file == shared_token_file.trim() {
+            bail!(
+                "[[telegram.bot]] {name:?}: token_file is the shared [telegram] token_file; leave it empty to use the shared bot"
+            );
+        }
+        for other in &out {
+            if (!token_env.is_empty() && token_env == other.token_env)
+                || (!token_file.is_empty() && token_file == other.token_file)
+            {
+                bail!(
+                    "[[telegram.bot]] {:?} and {name:?} use the same Telegram token source; each own token belongs to one bot",
+                    other.name
+                );
+            }
+        }
+        let memory_dir = match r.memory_dir.trim() {
+            "" => worktree_root
+                .join("_src")
+                .join(format!("assistant-{name}"))
+                .join("memory"),
+            d => expand_path(d),
+        };
+        out.push(AssistantBot {
+            persona_file: match r.persona_file.trim() {
+                "" => PathBuf::new(),
+                p => expand_path(p),
+            },
+            memory_dir,
+            telegram_chats,
+            slack_channels,
+            token_env,
+            token_file,
+            provider: r.provider.trim().to_string(),
+            name,
+        });
+    }
+    Ok(out)
+}
+
+/// A bot's provider comes first; `[telegram.assistant] providers` stays the
+/// fallback list behind it. Idempotent.
+fn apply_bot_provider(ast: &mut TelegramAssistant, provider: &str) {
+    let fallback = std::mem::take(&mut ast.providers);
+    ast.provider = provider.to_string();
+    if !fallback.is_empty() {
+        let mut list = vec![provider.to_string()];
+        list.extend(fallback.into_iter().filter(|n| n != provider));
+        ast.providers = list;
+    }
+}
+
+/// `C0123` or `C0123/1700000000.000100` (a single thread). Letters and
+/// digits for the channel, digits and one `.` for the thread ts.
+fn normalize_slack_entry(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    let (channel, thread) = match s.split_once('/') {
+        Some((c, t)) => (c.trim(), Some(t.trim())),
+        None => (s, None),
+    };
+    if channel.is_empty() || !channel.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!("{s:?} is not a Slack channel id (C…, D…, G…) or channel/thread_ts");
+    }
+    match thread {
+        None => Ok(channel.to_string()),
+        Some(t)
+            if !t.is_empty()
+                && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && t.matches('.').count() <= 1 =>
+        {
+            Ok(format!("{channel}/{t}"))
+        }
+        Some(_) => bail!("{s:?}: the thread part must be a Slack ts such as 1700000000.000100"),
+    }
+}
+
+impl Config {
+    /// True when at least one `[[telegram.bot]]` is configured.
+    pub fn has_bots(&self) -> bool {
+        !self.telegram.bots.is_empty()
+    }
+
+    /// The bot named `name` (`None` for [`DEFAULT_BOT`] or an unknown name).
+    pub fn bot(&self, name: &str) -> Option<&AssistantBot> {
+        if name == DEFAULT_BOT {
+            return None;
+        }
+        self.telegram.bots.iter().find(|b| b.name == name)
+    }
+
+    /// The bot that owns Telegram chat `chat`, if any.
+    pub fn bot_for_telegram_chat(&self, chat: i64) -> Option<&AssistantBot> {
+        self.telegram
+            .bots
+            .iter()
+            .find(|b| b.telegram_chats.contains(&chat))
+    }
+
+    /// The bot that owns a Slack channel or thread. A `channel/thread_ts`
+    /// entry is more specific than a plain `channel` entry and wins.
+    pub fn bot_for_slack(&self, channel: &str, thread: Option<&str>) -> Option<&AssistantBot> {
+        if let Some(t) = thread.filter(|t| !t.is_empty()) {
+            let entry = format!("{channel}/{t}");
+            if let Some(b) = self
+                .telegram
+                .bots
+                .iter()
+                .find(|b| b.slack_channels.contains(&entry))
+            {
+                return Some(b);
+            }
+        }
+        self.telegram
+            .bots
+            .iter()
+            .find(|b| b.slack_channels.iter().any(|c| c == channel))
+    }
+
+    /// The bot an assistant session key (`tg<chat>[_t<topic>]` or
+    /// `sl_<channel>[_t<ts>]`) belongs to. `None` = the default assistant
+    /// (no roster, not an assistant key, or a chat that matches no bot).
+    pub fn bot_for_key(&self, key: &str) -> Option<&AssistantBot> {
+        if !self.has_bots() {
+            return None;
+        }
+        if let Some(chat) = crate::telegram::chat_from_assistant_key(key) {
+            return self.bot_for_telegram_chat(chat);
+        }
+        let channel = crate::slack::channel_from_assistant_key(key)?;
+        let thread = crate::slack::thread_from_assistant_key(key);
+        self.bot_for_slack(&channel, thread.as_deref())
+    }
+
+    /// The bot name for `key` ([`DEFAULT_BOT`] when none).
+    pub fn bot_name_for_key(&self, key: &str) -> String {
+        self.bot_for_key(key)
+            .map(|b| b.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// The bot with its own Telegram token that owns `chat`, if any: sends
+    /// to that chat go through that bot's token, never the shared one.
+    pub fn own_token_bot_for_chat(&self, chat: i64) -> Option<&AssistantBot> {
+        self.bot_for_telegram_chat(chat)
+            .filter(|b| b.has_own_token())
+    }
+
+    /// This config as `bot` sees it: its name, persona, memory folder,
+    /// provider and (when it has one) Telegram token, over the shared
+    /// assistant settings. Skills, the shared brain, owners and every other
+    /// setting stay shared. `None` returns the config unchanged.
+    pub fn for_bot(&self, bot: Option<&AssistantBot>) -> Config {
+        let mut cfg = self.clone();
+        if let Some(bot) = bot {
+            cfg.apply_bot(bot);
+        }
+        cfg
+    }
+
+    /// [`Self::for_bot`] for the bot of an assistant session key.
+    pub fn for_key(&self, key: &str) -> Config {
+        self.for_bot(self.bot_for_key(key))
+    }
+
+    /// [`Self::for_key`] on an owned config (no second copy). Unchanged
+    /// when `key` belongs to the default assistant.
+    pub fn with_bot_for_key(mut self, key: &str) -> Config {
+        if let Some(bot) = self.bot_for_key(key).cloned() {
+            self.apply_bot(&bot);
+        }
+        self
+    }
+
+    /// [`Self::assistant_order`] as the bot of `key` sees it (its provider
+    /// first, then the shared fallback list), without copying the config.
+    pub fn assistant_order_for(&self, key: &str) -> Vec<String> {
+        match self.bot_for_key(key).filter(|b| !b.provider.is_empty()) {
+            Some(bot) => {
+                let mut ast = self.telegram.assistant.clone();
+                apply_bot_provider(&mut ast, &bot.provider);
+                self.order_of(&ast)
+            }
+            None => self.assistant_order(),
+        }
+    }
+
+    fn apply_bot(&mut self, bot: &AssistantBot) {
+        let t = &mut self.telegram;
+        t.active_bot = bot.name.clone();
+        t.agent.name = bot.name.clone();
+        // The inline personality belongs to the default assistant.
+        t.agent.personality = String::new();
+        t.agent.persona_file = bot.persona_file.clone();
+        t.agent.memory.dir = bot.memory_dir.clone();
+        if !bot.provider.is_empty() {
+            apply_bot_provider(&mut t.assistant, &bot.provider);
+        }
+        if bot.has_own_token() {
+            t.bot_token_env = bot.token_env.clone();
+            t.token_file = bot.token_file.clone();
+            t.allowed_chat_ids = bot.telegram_chats.clone();
+            t.chat_id_file = String::new();
+        }
+    }
+
+    /// Which bot (by name, [`DEFAULT_BOT`] = the shared token) polls the
+    /// Telegram updates of `chat`. A chat of a bot with its own token is
+    /// polled only by that bot; every other chat by the shared token.
+    pub fn telegram_poller_for_chat(&self, chat: i64) -> &str {
+        self.own_token_bot_for_chat(chat)
+            .map(|b| b.name.as_str())
+            .unwrap_or(DEFAULT_BOT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROVIDERS: &str = "\n[[provider]]\nname = \"claude\"\nkind = \"claude\"\ncli = \"/bin/true\"\n\n[[provider]]\nname = \"grok\"\nkind = \"grok\"\ncli = \"/bin/true\"\n";
+
+    fn load(extra: &str) -> Result<Config> {
+        parse_config_toml(&format!(
+            "worktree_root = \"/home/user/atr\"\n[telegram]\nallowed_chat_ids = [42]\n{extra}\n{PROVIDERS}"
+        ))
+    }
+
+    const ROSTER: &str = r#"
+[telegram.assistant]
+enabled = true
+providers = ["grok", "claude"]
+
+[[telegram.bot]]
+name = "alpha"
+persona_file = "/home/user/bots/alpha/SOUL.md"
+memory_dir = "/home/user/bots/alpha/memory"
+telegram_chats = [101, 101]
+slack_channels = ["D0ALPHA01"]
+
+[[telegram.bot]]
+name = "beta"
+telegram_chats = [202]
+slack_channels = ["C0TEAM001/1700000000.000100"]
+token_env = "ATR_TELEGRAM_TOKEN_BETA"
+provider = "claude"
+"#;
+
+    #[test]
+    fn no_roster_changes_nothing() {
+        let cfg = load("[telegram.assistant]\nenabled = true\n").unwrap();
+        assert!(!cfg.has_bots());
+        assert!(cfg.telegram.active_bot.is_empty());
+        for key in ["tg42", "tg101", "tg42_t5", "sl_D0ALPHA01", "issue-1"] {
+            assert!(cfg.bot_for_key(key).is_none(), "{key}");
+            assert_eq!(cfg.bot_name_for_key(key), DEFAULT_BOT);
+            assert_eq!(cfg.assistant_order_for(key), cfg.assistant_order());
+            let same = cfg.clone().with_bot_for_key(key);
+            assert_eq!(
+                format!("{:?}", same.telegram),
+                format!("{:?}", cfg.telegram)
+            );
+        }
+        assert_eq!(cfg.telegram_poller_for_chat(42), DEFAULT_BOT);
+        assert!(cfg.own_token_bot_for_chat(42).is_none());
+    }
+
+    #[test]
+    fn parses_the_roster() {
+        let cfg = load(ROSTER).unwrap();
+        assert_eq!(cfg.telegram.bots.len(), 2);
+        let alpha = &cfg.telegram.bots[0];
+        assert_eq!(alpha.name, "alpha");
+        assert_eq!(
+            alpha.telegram_chats,
+            vec![101],
+            "duplicates in one bot fold"
+        );
+        assert_eq!(
+            alpha.memory_dir,
+            PathBuf::from("/home/user/bots/alpha/memory")
+        );
+        assert!(!alpha.has_own_token());
+        let beta = &cfg.telegram.bots[1];
+        assert_eq!(
+            beta.memory_dir,
+            PathBuf::from("/home/user/atr/_src/assistant-beta/memory"),
+            "an unset memory folder is the bot's own, never the default assistant's"
+        );
+        assert!(beta.persona_file.as_os_str().is_empty());
+        assert!(beta.has_own_token());
+        assert_eq!(beta.provider, "claude");
+        assert_eq!(
+            beta.workspace(&cfg.worktree_root),
+            PathBuf::from("/home/user/atr/_src/assistant-beta")
+        );
+    }
+
+    #[test]
+    fn a_duplicate_bot_name_fails() {
+        let err = load("[[telegram.bot]]\nname = \"alpha\"\n[[telegram.bot]]\nname = \"alpha\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"alpha\" is listed twice"), "{err}");
+    }
+
+    #[test]
+    fn a_bad_bot_name_fails() {
+        for bad in ["", "Alpha", "al pha", "a/b"] {
+            let err = load(&format!("[[telegram.bot]]\nname = \"{bad}\"\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is not valid"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_telegram_chat_on_two_bots_fails() {
+        let err = load(
+            "[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [7]\n[[telegram.bot]]\nname = \"beta\"\ntelegram_chats = [8, 7]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("Telegram chat 7 is mapped to both \"alpha\" and \"beta\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_slack_channel_on_two_bots_fails() {
+        let err = load(
+            "[[telegram.bot]]\nname = \"alpha\"\nslack_channels = [\"C0TEAM001\"]\n[[telegram.bot]]\nname = \"beta\"\nslack_channels = [\" C0TEAM001 \"]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("Slack channel \"C0TEAM001\" is mapped to both \"alpha\" and \"beta\""),
+            "{err}"
+        );
+        let err =
+            load("[[telegram.bot]]\nname = \"alpha\"\nslack_channels = [\"C0TEAM001/abc\"]\n")
+                .unwrap_err();
+        assert!(format!("{err:#}").contains("thread part"), "{err:#}");
+    }
+
+    #[test]
+    fn a_shared_token_source_fails() {
+        let err = load("[[telegram.bot]]\nname = \"alpha\"\ntoken_env = \"ATR_TELEGRAM_TOKEN\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("shared [telegram] bot_token_env"), "{err}");
+        let err = load(
+            "[[telegram.bot]]\nname = \"alpha\"\ntoken_env = \"T_A\"\n[[telegram.bot]]\nname = \"beta\"\ntoken_env = \"T_A\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("same Telegram token source"), "{err}");
+    }
+
+    #[test]
+    fn chats_resolve_to_exactly_one_bot() {
+        let cfg = load(ROSTER).unwrap();
+        let name = |key: &str| cfg.bot_name_for_key(key);
+        assert_eq!(name("tg101"), "alpha");
+        assert_eq!(name("tg101_t9"), "alpha", "a topic is the same chat");
+        assert_eq!(name("tg202"), "beta");
+        assert_eq!(name("tg42"), DEFAULT_BOT, "no bot: the single assistant");
+        assert_eq!(name("sl_D0ALPHA01"), "alpha");
+        assert_eq!(name("sl_C0TEAM001_t1700000000-000100"), "beta");
+        assert_eq!(
+            name("sl_C0TEAM001_t1700000001-000100"),
+            DEFAULT_BOT,
+            "another thread of that channel is not beta's"
+        );
+        assert_eq!(name("sl_C0TEAM001"), DEFAULT_BOT);
+        assert_eq!(name("issue-7"), DEFAULT_BOT);
+        assert_eq!(cfg.bot("beta").map(|b| b.name.as_str()), Some("beta"));
+        assert!(cfg.bot(DEFAULT_BOT).is_none());
+        // Only beta has its own token: its chat is polled there, the rest on
+        // the shared token.
+        assert_eq!(cfg.telegram_poller_for_chat(202), "beta");
+        assert_eq!(cfg.telegram_poller_for_chat(101), DEFAULT_BOT);
+        assert_eq!(cfg.telegram_poller_for_chat(42), DEFAULT_BOT);
+    }
+
+    #[test]
+    fn a_thread_entry_wins_over_its_channel() {
+        let cfg = load(
+            "[[telegram.bot]]\nname = \"alpha\"\nslack_channels = [\"C0TEAM001\"]\n[[telegram.bot]]\nname = \"beta\"\nslack_channels = [\"C0TEAM001/1700000000.000100\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.bot_name_for_key("sl_C0TEAM001"), "alpha");
+        assert_eq!(
+            cfg.bot_name_for_key("sl_C0TEAM001_t1700000000-000100"),
+            "beta"
+        );
+        assert_eq!(
+            cfg.bot_name_for_key("sl_C0TEAM001_t1700000009-000100"),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn a_bot_config_has_its_own_persona_memory_and_provider() {
+        let cfg = load(ROSTER).unwrap();
+        let alpha = cfg.for_key("tg101");
+        assert_eq!(alpha.telegram.active_bot, "alpha");
+        assert_eq!(alpha.telegram.agent.name, "alpha");
+        assert_eq!(
+            alpha.telegram.agent.persona_file,
+            PathBuf::from("/home/user/bots/alpha/SOUL.md")
+        );
+        assert_eq!(
+            alpha.telegram.agent.memory.dir,
+            PathBuf::from("/home/user/bots/alpha/memory")
+        );
+        // No provider of its own: the assistant default and list.
+        assert_eq!(alpha.assistant_order(), vec!["grok", "claude"]);
+        assert_eq!(alpha.telegram.bot_token_env, cfg.telegram.bot_token_env);
+        // Skills stay one shared folder.
+        assert_eq!(alpha.telegram.skills.dir, cfg.telegram.skills.dir);
+
+        let beta = cfg.for_key("tg202");
+        assert_eq!(beta.telegram.active_bot, "beta");
+        assert_eq!(beta.assistant_order(), vec!["claude", "grok"]);
+        assert_eq!(cfg.assistant_order_for("tg202"), vec!["claude", "grok"]);
+        assert_eq!(beta.telegram.assistant.provider, "claude");
+        assert_eq!(beta.telegram.bot_token_env, "ATR_TELEGRAM_TOKEN_BETA");
+        assert_eq!(beta.telegram.allowed_chat_ids, vec![202]);
+        // Applying twice is the same as once.
+        let twice = beta.clone().with_bot_for_key("tg202");
+        assert_eq!(twice.assistant_order(), vec!["claude", "grok"]);
+
+        // A bot provider with no fallback list is a single pin.
+        let solo = load(
+            "[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [5]\nprovider = \"claude\"\n",
+        )
+        .unwrap()
+        .for_key("tg5");
+        assert_eq!(solo.telegram.assistant.provider, "claude");
+        assert!(solo.assistant_order().is_empty());
+    }
+
+    #[test]
+    fn a_bot_provider_that_is_not_configured_is_caught_at_turn_time_like_the_default() {
+        // The load keeps working (like `[telegram.assistant] provider`); the
+        // turn refuses it with the same message.
+        let cfg =
+            load("[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [5]\nprovider = \"nope\"\n")
+                .unwrap();
+        assert_eq!(cfg.for_key("tg5").telegram.assistant.provider, "nope");
+    }
+}

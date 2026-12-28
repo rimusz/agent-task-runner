@@ -287,8 +287,14 @@ async fn prepare_task_and_provider(
     mut provider: Provider,
 ) -> Result<Option<PreparedTask>> {
     let key = key.to_string();
-    let cfg = shared.config.snapshot();
     let assistant = crate::telegram::is_assistant_key(&key);
+    // #673: an assistant turn runs as its roster bot (persona, memory,
+    // provider); unchanged for the default assistant and every other task.
+    let cfg = if assistant {
+        shared.config.snapshot().with_bot_for_key(&key)
+    } else {
+        shared.config.snapshot()
+    };
     // #540: where an assistant turn's time goes before its CLI starts.
     let stages = crate::telegram::turn::Stages::start();
     if assistant {
@@ -3585,7 +3591,7 @@ fn assistant_other_provider_later(
         .split(',')
         .map(str::trim)
         .collect();
-    let order = cfg.assistant_order();
+    let order = cfg.assistant_order_for(&task.key);
     let names: Vec<&str> = if order.is_empty() {
         cfg.providers.iter().map(|p| p.name.as_str()).collect()
     } else {

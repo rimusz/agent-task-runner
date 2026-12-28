@@ -22,7 +22,8 @@ const ITEMS_TABLES: &str = r#"
         origin TEXT NOT NULL DEFAULT '',
         created TEXT NOT NULL,
         updated TEXT NOT NULL,
-        closed_at TEXT
+        closed_at TEXT,
+        bot TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_items_status ON items(status, updated);
     CREATE TABLE IF NOT EXISTS item_links (
@@ -48,13 +49,13 @@ const ITEMS_TABLES: &str = r#"
 /// Only the write paths call it.
 fn ensure_items_tables(conn: &Connection) -> Result<()> {
     // All three, so a set left partial by an older build is completed.
-    if items_table_count(conn)? == 3 {
-        return Ok(());
+    if items_table_count(conn)? != 3 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(ITEMS_TABLES)?;
+        tx.commit()?;
     }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(ITEMS_TABLES)?;
-    tx.commit()?;
-    Ok(())
+    // #673: items made before the roster belong to the default assistant.
+    ensure_bot_column(conn, "items")
 }
 
 /// True when the items tables exist (a read never creates them).

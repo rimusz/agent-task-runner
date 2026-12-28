@@ -246,6 +246,7 @@ pub fn serde_tables() -> Vec<SerdeTable> {
         st::<RawTelegramAgentMemory>("telegram.agent.memory", false),
         st::<RawSharedBrain>("telegram.agent.shared_brain", false),
         st::<RawOwner>("telegram.agent.owner", true),
+        st::<super::raw::RawAssistantBot>("telegram.bot", true),
         st::<RawSlack>("slack", false),
         st::<RawSlackAlerts>("slack.alerts", false),
         st_seed::<RawProvider>("provider", true, "name = \"x\"\nkind = \"claude\"\n"),

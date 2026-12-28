@@ -1096,7 +1096,11 @@ pub(super) fn handle_callback_with_text(
         }
         Action::Hub(action) => super::hub_cmds::apply(shared, action),
         Action::Shared(action) => super::shared_cmds::apply(shared, action),
-        Action::Agent(action) => crate::tgagent::apply_confirmed_result(&shared.config, action),
+        Action::Agent(action) => crate::tgagent::apply_confirmed_result(
+            &shared.config,
+            &assistant_task_key(chat),
+            action,
+        ),
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
     let mut out = match outcome {

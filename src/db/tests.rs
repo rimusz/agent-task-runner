@@ -3372,3 +3372,99 @@ fn migrate_v15_backfills_one_turn_for_usage_bearing_runs() {
     db.upsert_task("old-1", "/repo", None).unwrap();
     assert_eq!(db.task_spend("old-1").unwrap().turns, 2);
 }
+
+/// #673: schema 16 gives every chat session row (and every other task row)
+/// a `bot` column; rows from before it belong to the default assistant.
+#[test]
+fn migrate_v16_assigns_existing_chats_to_the_default_bot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    db_at_schema(&path, 15);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (key, status, created, updated) VALUES ('tg42', 'waiting', ?1, ?1)",
+            ["2026-12-01T10:00:00.000Z"],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(user_version_at(&path), 16);
+    assert_eq!(
+        db.task_bot("tg42").unwrap().as_deref(),
+        Some(crate::config::DEFAULT_BOT)
+    );
+    assert_eq!(
+        db.task_bot("old-1").unwrap().as_deref(),
+        Some(crate::config::DEFAULT_BOT)
+    );
+    assert_eq!(db.task_bot("missing").unwrap(), None);
+    db.set_task_bot("tg42", "alpha").unwrap();
+    assert_eq!(db.task_bot("tg42").unwrap().as_deref(), Some("alpha"));
+    drop(db);
+    // Opening again runs nothing twice.
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.task_bot("tg42").unwrap().as_deref(), Some("alpha"));
+}
+
+/// #673: items and automations made before the roster get a `bot` column on
+/// their next write, every old row on the default assistant.
+#[test]
+fn items_and_automations_from_before_the_roster_belong_to_the_default_bot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = Db::open(&path).unwrap();
+    {
+        let conn = db.lock();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                done_means TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'in_progress',
+                question TEXT NOT NULL DEFAULT '',
+                options TEXT NOT NULL DEFAULT '[]',
+                origin TEXT NOT NULL DEFAULT '',
+                created TEXT NOT NULL,
+                updated TEXT NOT NULL,
+                closed_at TEXT
+            );
+            CREATE TABLE item_links (item_id INTEGER NOT NULL, kind TEXT NOT NULL,
+                ref TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (item_id, kind, ref));
+            CREATE TABLE item_comments (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL, at TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL);
+            INSERT INTO items (title, created, updated) VALUES ('old item', 'x', 'x');
+            CREATE TABLE automations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                spec TEXT NOT NULL DEFAULT '',
+                text TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'active',
+                next_at TEXT,
+                fired_at TEXT,
+                fired_count INTEGER NOT NULL DEFAULT 0,
+                created TEXT NOT NULL,
+                updated TEXT NOT NULL
+            );
+            INSERT INTO automations (kind, text, created, updated) VALUES ('remind', 'old', 'x', 'x');
+            "#,
+        )
+        .unwrap();
+    }
+    db.item_create("new item", "", "tg:42").unwrap();
+    db.automation_create(crate::automations::Kind::Remind, "", "new", "tg:42", None)
+        .unwrap();
+    let conn = db.lock();
+    for table in ["items", "automations"] {
+        let bots: Vec<String> = conn
+            .prepare(&format!("SELECT bot FROM {table} ORDER BY id"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(bots, vec!["", ""], "{table}");
+    }
+}

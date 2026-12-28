@@ -228,7 +228,8 @@ pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
 /// `VARIABLE_MARKER`; stable memory and the shared brain are in
 /// [`stable_context`].
 pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
-    let cfg = shared.config.snapshot();
+    // #673: the roster bot's memory for its chats.
+    let cfg = shared.config.snapshot().with_bot_for_key(task_key);
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
@@ -256,7 +257,8 @@ pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
 }
 
 pub fn on_assistant_turn(config: &ConfigHandle, db: &Db, key: &str, run_id: i64, outcome: &str) {
-    let cfg = config.snapshot();
+    // #673: the turn goes into its roster bot's memory folder.
+    let cfg = config.snapshot().with_bot_for_key(key);
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return;
     }
@@ -307,7 +309,7 @@ pub fn on_session_start(cfg: &Config) {
 }
 
 pub fn note_queued(config: &ConfigHandle, key: &str) {
-    let cfg = config.snapshot();
+    let cfg = config.snapshot().with_bot_for_key(key);
     let _ = memory::note_queued(&cfg, key);
 }
 
@@ -395,7 +397,11 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
 /// Typed commands and `ATR:` lines. `None` when the agent is off or the
 /// command is not an agent command (caller keeps today's path).
 pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>> {
-    let cfg = shared.config.snapshot();
+    // #673: `/memory`, `/remember`, `/soul`, `/whoami` … act on the chat's bot.
+    let cfg = shared
+        .config
+        .snapshot()
+        .with_bot_for_key(&crate::telegram::assistant_task_key(chat));
     if !cfg.telegram.agent.enabled {
         return None;
     }
@@ -649,11 +655,14 @@ pub fn proof_label_confirm(
     }
 }
 
+/// `key` is the chat's session key: a memory edit lands in the memory of
+/// that chat's roster bot (#673).
 pub fn apply_confirmed_result(
     config: &ConfigHandle,
+    key: &str,
     action: AgentAction,
 ) -> std::result::Result<String, String> {
-    let cfg = config.snapshot();
+    let cfg = config.snapshot().with_bot_for_key(key);
     let res = match action {
         AgentAction::Remember { text } => memory::remember(&cfg, &text),
         AgentAction::Forget { n } => memory::forget(&cfg, n),
@@ -669,7 +678,8 @@ pub fn apply_confirmed_result(
 }
 
 pub fn apply_confirmed(config: &ConfigHandle, chat: i64, action: AgentAction) -> Outgoing {
-    let text = match apply_confirmed_result(config, action) {
+    let key = crate::telegram::assistant_task_key(chat);
+    let text = match apply_confirmed_result(config, &key, action) {
         Ok(s) | Err(s) => s,
     };
     Outgoing {

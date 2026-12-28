@@ -1,3 +1,4 @@
+mod bots;
 mod defaults;
 mod provider;
 mod raw;
@@ -16,6 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use bots::{valid_bot_name, AssistantBot, DEFAULT_BOT};
 use defaults::{
     default_agent_name, default_assistant_session_max_idle, default_assistant_timeout, default_at,
     default_avoidable_miss_warn_rate, default_branch, default_branch_prefix, default_cache_warn,
@@ -65,13 +67,13 @@ use raw::{
     parse_telegram_agent, parse_tincan, validate_github,
 };
 pub use raw::{
-    RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth, RawHost,
-    RawLabelPolicy, RawLessons, RawLog, RawMcp, RawNotify, RawPlanner, RawPlannerIn, RawPlugin,
-    RawPreset, RawProof, RawProofRepo, RawProvider, RawQuota, RawRepo, RawRestart, RawRetry,
-    RawReview, RawScratch, RawSelfcheck, RawSelfheal, RawShadow, RawSlack, RawSlackAlerts,
-    RawSource, RawSwarmAwareness, RawTelegram, RawTelegramAgent, RawTelegramAgentMemory,
-    RawTelegramAssistant, RawTelegramDeny, RawTincan, RawTui, RawUi, RawUpdate, RawUpgrade,
-    RawVerify, RawVerifyRepo, RawWorktree,
+    RawAssistantBot, RawCache, RawChecklist, RawConfig, RawDashboard, RawGc, RawHandoff, RawHealth,
+    RawHost, RawLabelPolicy, RawLessons, RawLog, RawMcp, RawNotify, RawPlanner, RawPlannerIn,
+    RawPlugin, RawPreset, RawProof, RawProofRepo, RawProvider, RawQuota, RawRepo, RawRestart,
+    RawRetry, RawReview, RawScratch, RawSelfcheck, RawSelfheal, RawShadow, RawSlack,
+    RawSlackAlerts, RawSource, RawSwarmAwareness, RawTelegram, RawTelegramAgent,
+    RawTelegramAgentMemory, RawTelegramAssistant, RawTelegramDeny, RawTincan, RawTui, RawUi,
+    RawUpdate, RawUpgrade, RawVerify, RawVerifyRepo, RawWorktree,
 };
 pub use repo::{
     one_class_label_reason, parse_github_slug, paths_eq, repo_short_name, short_repo_name,
@@ -525,6 +527,12 @@ pub struct TelegramConfig {
     pub deny: TelegramDeny,
     /// Conversational agent. Off unless `[telegram.agent] enabled = true`.
     pub agent: TelegramAgent,
+    /// `[[telegram.bot]]`: the assistant roster (#673). Empty = the single
+    /// assistant.
+    pub bots: Vec<AssistantBot>,
+    /// The bot this config was laid out for by [`Config::for_bot`];
+    /// [`DEFAULT_BOT`] (empty) on the config as loaded.
+    pub active_bot: String,
 }
 
 impl Default for TelegramConfig {
@@ -554,6 +562,8 @@ impl Default for TelegramConfig {
             host_dir: default_host_dir(),
             deny: TelegramDeny::default(),
             agent: TelegramAgent::default(),
+            bots: Vec::new(),
+            active_bot: String::new(),
         }
     }
 }
@@ -1567,7 +1577,10 @@ impl Config {
     /// the rest in file order. A limited or cooling provider is skipped, so
     /// the turn fails over down this list.
     pub fn assistant_order(&self) -> Vec<String> {
-        let ast = &self.telegram.assistant;
+        self.order_of(&self.telegram.assistant)
+    }
+
+    fn order_of(&self, ast: &TelegramAssistant) -> Vec<String> {
         if !ast.providers.is_empty() {
             return ast.providers.clone();
         }
@@ -1867,8 +1880,20 @@ impl Config {
                 worker_page: raw.dashboard.worker_page,
             },
             telegram: {
-                let t = raw.telegram;
+                let mut t = raw.telegram;
+                let shared_env = match t.bot_token_env.trim() {
+                    "" => default_tg_token_env(),
+                    e => e.to_string(),
+                };
+                let bots = bots::parse_bots(
+                    std::mem::take(&mut t.bots),
+                    &worktree_root,
+                    &shared_env,
+                    &t.token_file,
+                )?;
                 TelegramConfig {
+                    bots,
+                    active_bot: String::new(),
                     enabled: t.enabled,
                     bot_token_env: if t.bot_token_env.trim().is_empty() {
                         default_tg_token_env()

@@ -414,7 +414,11 @@ pub(super) fn handle_assistant_cmd<'a>(
 }
 
 pub fn ensure_assistant_repo(cfg: &Config) -> Result<PathBuf> {
-    let path = cfg.worktree_root.join("_src").join("assistant");
+    // #673: each roster bot has its own workspace (its persona README).
+    let path = match cfg.bot(&cfg.telegram.active_bot) {
+        Some(bot) => bot.workspace(&cfg.worktree_root),
+        None => cfg.worktree_root.join("_src").join("assistant"),
+    };
     if !path.join(".git").exists() {
         crate::worktree::init_sample_repo(&path)?;
         std::fs::write(
@@ -435,12 +439,14 @@ pub(super) fn handle_assistant(
     text: &str,
     provider_override: Option<&str>,
 ) -> Outgoing {
-    let cfg = shared.config.snapshot();
+    let key = assistant_task_key(chat);
+    // #673: the chat's roster bot (its persona, memory, provider, workspace);
+    // the config as it is for a chat that matches no bot.
+    let cfg = shared.config.snapshot().with_bot_for_key(&key);
     let ast = &cfg.telegram.assistant;
     if !ast.enabled && !(is_slack_transport() && cfg.telegram.agent.enabled) {
         return help_outgoing(shared, chat);
     }
-    let key = assistant_task_key(chat);
     if ast.providers.is_empty()
         && !ast.provider.trim().is_empty()
         && cfg.provider(ast.provider.trim()).is_none()
@@ -460,8 +466,24 @@ pub(super) fn handle_assistant(
     let pin = provider_override
         .map(str::to_string)
         .or_else(|| chat_assistant_provider(&shared.db, chat))
-        .or_else(|| crate::scheduler::assistant_provider_now(shared))
+        .or_else(|| crate::scheduler::assistant_provider_now(shared, &key))
         .unwrap_or_default();
+    // #673: a session another bot started (the chat moved to another bot in
+    // the config) is never resumed by this one.
+    let bot = cfg.telegram.active_bot.as_str();
+    if shared
+        .db
+        .task_bot(&key)
+        .ok()
+        .flatten()
+        .is_some_and(|was| was != bot)
+    {
+        tracing::info!(key = %key, bot, "chat moved to another roster bot; starting a fresh session");
+        shared
+            .db
+            .clear_task_sessions(&key)
+            .or_log("db.clear_task_sessions");
+    }
     let existing_sid = if pin.is_empty() {
         None
     } else {
@@ -506,13 +528,14 @@ pub(super) fn handle_assistant(
                 None => format!("telegram:{chat}"),
             };
             crate::tgagent::record_speaker(&shared.db, &key, &speaker);
+            shared.db.set_task_bot(&key, bot).or_log("db.set_task_bot");
             if !pin.is_empty() {
                 shared
                     .db
                     .set_provider_session(&key, Some(&pin), existing_sid.as_deref())
                     .or_log("db.set_provider_session");
             }
-            let name = configured_agent_name(&shared.config);
+            let name = agent_name_of(&cfg);
             Outgoing {
                 chat_id: chat,
                 text: match outcome {
@@ -1043,7 +1066,10 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
                 &cfg,
                 Outgoing {
                     chat_id: chat,
-                    text: interim_working_text(Some(&configured_agent_name(&shared.config))),
+                    text: interim_working_text(Some(&agent_name_for_key(
+                        &shared.config,
+                        &assistant_task_key(chat),
+                    ))),
                     markup: None,
                     edit_message_id: None,
                     callback_toast: None,

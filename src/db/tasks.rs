@@ -621,6 +621,25 @@ impl Db {
         Ok(())
     }
 
+    /// The roster bot (#673) a chat session row belongs to; `''` is the
+    /// default assistant. Does not touch `updated`.
+    pub fn set_task_bot(&self, key: &str, bot: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET bot = ?1 WHERE key = ?2",
+            params![bot, key],
+        )?;
+        Ok(())
+    }
+
+    /// The roster bot of a task row (`None` when there is no such row).
+    pub fn task_bot(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row("SELECT bot FROM tasks WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
     pub fn set_task_role(&self, key: &str, role: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

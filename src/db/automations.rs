@@ -23,19 +23,20 @@ const AUTOMATIONS_TABLE: &str = r#"
         fired_at TEXT,
         fired_count INTEGER NOT NULL DEFAULT 0,
         created TEXT NOT NULL,
-        updated TEXT NOT NULL
+        updated TEXT NOT NULL,
+        bot TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(state, next_at);
 "#;
 
 fn ensure_automations_table(conn: &Connection) -> Result<()> {
-    if automations_table_exists(conn)? {
-        return Ok(());
+    if !automations_table_exists(conn)? {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(AUTOMATIONS_TABLE)?;
+        tx.commit()?;
     }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(AUTOMATIONS_TABLE)?;
-    tx.commit()?;
-    Ok(())
+    // #673: automations made before the roster belong to the default assistant.
+    ensure_bot_column(conn, "automations")
 }
 
 fn automations_table_exists(conn: &Connection) -> Result<bool> {
