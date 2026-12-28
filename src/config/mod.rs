@@ -1899,11 +1899,8 @@ impl Config {
                     bots,
                     active_bot: String::new(),
                     enabled: t.enabled,
-                    bot_token_env: if t.bot_token_env.trim().is_empty() {
-                        default_tg_token_env()
-                    } else {
-                        t.bot_token_env
-                    },
+                    // The same trimmed name the roster checks read (#673).
+                    bot_token_env: shared_env,
                     allowed_chat_ids: t.allowed_chat_ids,
                     allowed_user_ids: t.allowed_user_ids,
                     events: crate::notify::parse_event_names(&t.events)?,

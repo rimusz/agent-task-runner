@@ -755,7 +755,19 @@ pub fn apply_confirmed_result(
     key: &str,
     action: AgentAction,
 ) -> std::result::Result<String, String> {
-    let cfg = config.snapshot().with_bot_for_key(key);
+    apply_confirmed_result_on(config, config.snapshot(), key, action)
+}
+
+/// [`apply_confirmed_result`] on `snapshot`: the same config the caller
+/// checked the chat's bot against, so a reload in between cannot move the
+/// edit to another bot's memory.
+pub fn apply_confirmed_result_on(
+    config: &ConfigHandle,
+    snapshot: Config,
+    key: &str,
+    action: AgentAction,
+) -> std::result::Result<String, String> {
+    let cfg = snapshot.with_bot_for_key(key);
     let res = match action {
         AgentAction::Remember { text } => memory::remember(&cfg, &text),
         AgentAction::Forget { n } => memory::forget(&cfg, n),

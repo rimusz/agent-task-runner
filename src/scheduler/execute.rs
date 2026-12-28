@@ -1246,20 +1246,21 @@ fn start_run_session(
     }
     stages.mark("session");
 
-    let run_id = match db.try_start_run(
+    // #673: the reply of an assistant run belongs to the bot it runs as,
+    // recorded with the run itself.
+    let run_bot = if assistant {
+        cfg.telegram.active_bot.as_str()
+    } else {
+        ""
+    };
+    let run_id = match db.try_start_run_as(
         &key,
         &provider.name,
         &provider.model,
         cfg.provider_run_cap(provider.max_parallel),
+        run_bot,
     )? {
-        Some(id) => {
-            if assistant && !cfg.telegram.active_bot.is_empty() {
-                // #673: the reply of this run belongs to this bot.
-                db.set_run_bot(id, &cfg.telegram.active_bot)
-                    .or_log("db.set_run_bot");
-            }
-            id
-        }
+        Some(id) => id,
         None => {
             tracing::info!("provider at limit; waiting");
             db.release_pool_slots(&key).or_log("db.release_pool_slots");

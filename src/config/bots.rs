@@ -635,6 +635,13 @@ provider = "claude"
         .unwrap_err()
         .to_string();
         assert!(err.contains("same Telegram token source"), "{err}");
+        // The shared env name is kept trimmed: the poller reads the same
+        // variable the roster checks compared against.
+        let cfg = parse_config_toml(&format!(
+            "worktree_root = \"/home/user/atr\"\n[telegram]\nbot_token_env = \" ATR_TG_PADDED \"\n{PROVIDERS}"
+        ))
+        .unwrap();
+        assert_eq!(cfg.telegram.bot_token_env, "ATR_TG_PADDED");
     }
 
     #[test]

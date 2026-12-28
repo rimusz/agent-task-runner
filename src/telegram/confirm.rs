@@ -1133,8 +1133,11 @@ pub(super) fn settle_pending(
                     | crate::tgagent::AgentAction::Note { .. }
                     | crate::tgagent::AgentAction::Soul { .. }
             );
-            if !memory_edit || shared.config.read().bot_name_for_key(&key) == bot {
-                crate::tgagent::apply_confirmed_result(&shared.config, &key, action)
+            // One snapshot for the check and the write (a reload in between
+            // cannot retarget the edit).
+            let snapshot = shared.config.snapshot();
+            if !memory_edit || snapshot.bot_name_for_key(&key) == bot {
+                crate::tgagent::apply_confirmed_result_on(&shared.config, snapshot, &key, action)
             } else {
                 Err(
                     "This chat now talks to another assistant; nothing was changed. Ask again."
