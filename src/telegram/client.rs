@@ -94,6 +94,18 @@ pub(super) fn send_document(
         return Err("telegram bot token unset".into());
     };
     let token: &str = &token;
+    // #673: never send the token this request uses inside the file or caption.
+    let caption = &redact(caption, token);
+    let content: std::borrow::Cow<[u8]> =
+        if !token.is_empty() && content.windows(token.len()).any(|w| w == token.as_bytes()) {
+            String::from_utf8_lossy(content)
+                .replace(token, "***")
+                .into_bytes()
+                .into()
+        } else {
+            content.into()
+        };
+    let content: &[u8] = &content;
     let url = format!("{}/bot{}/sendDocument", api_base(cfg), token);
     let (ct, body) = crate::telegram_health::multipart_document_in(
         chat_id,
@@ -277,6 +289,8 @@ pub(super) fn send_message_draft(
         return false;
     };
     let token: &str = &token;
+    // #673: never send the token this request uses inside its text.
+    let text = &redact(text, token);
     let url = format!("{}/bot{}/sendMessageDraft", api_base(cfg), token);
     let payload = draft_payload(chat_id, draft_id, text, parse_mode, current_thread());
     match crate::util::ureq_agent(Duration::from_secs(10))
@@ -325,6 +339,8 @@ pub(super) fn send_message_mode(
         return Err("telegram bot token unset".into());
     };
     let token: &str = &token;
+    // #673: never send the token this request uses inside its text.
+    let text = &redact(text, token);
     let url = format!("{}/bot{}/sendMessage", api_base(cfg), token);
     let mut payload = json!({
         "chat_id": chat_id,
@@ -438,6 +454,8 @@ pub(super) fn edit_message(
         return false;
     };
     let token: &str = &token;
+    // #673: never send the token this request uses inside its text.
+    let text = &redact(text, token);
     let url = format!("{}/bot{}/editMessageText", api_base(cfg), token);
     let mut payload = json!({
         "chat_id": chat_id,

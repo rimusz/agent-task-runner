@@ -1890,6 +1890,7 @@ impl Config {
                     &worktree_root,
                     &shared_env,
                     &t.token_file,
+                    &t.allowed_chat_ids,
                 )?;
                 TelegramConfig {
                     bots,

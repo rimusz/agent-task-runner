@@ -1051,7 +1051,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
             // A message that came while the answer went out put up its own
             // "thinking" message: only the one this answer ends goes.
             Some(id) if now != Some(id) => {
-                if let Some(token) = bot_token(&cfg) {
+                if let Some(token) = token_for_chat(&cfg, chat) {
                     super::client::delete_message(&cfg, &token, chat, id);
                 }
             }
@@ -1439,6 +1439,8 @@ pub(super) fn snapshot_secrets(cfg: &Config) -> Vec<String> {
     if let Some(t) = bot_token(&cfg.telegram) {
         s.push(t);
     }
+    // #673: each roster bot's own Telegram token.
+    s.extend(cfg.telegram.bots.iter().filter_map(|b| b.own_token()));
     if let Some(t) = crate::slack::bot_token(&cfg.slack) {
         s.push(t);
     }

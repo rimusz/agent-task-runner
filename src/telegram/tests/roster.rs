@@ -231,3 +231,51 @@ fn a_memory_confirm_is_refused_after_the_chat_moved_to_another_bot() {
         out[0].text
     );
 }
+
+#[test]
+fn a_suggestions_pass_into_a_roster_chat_keeps_its_bot_and_workspace() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        "[telegram.suggestions]\nenabled = true\n[telegram.assistant]\nenabled = true\n[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [42]\n",
+    );
+    crate::telegram::suggestions::on_tick(&shared);
+    let past = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(1);
+    shared
+        .db
+        .meta_set("suggestions.next_at", &crate::rfc3339::millis(past))
+        .unwrap();
+    shared
+        .db
+        .upsert_task("tg42", "", None)
+        .and_then(|_| shared.db.set_task_bot("tg42", "alpha"))
+        .unwrap();
+    shared
+        .db
+        .set_provider_session("tg42", Some("claude"), Some("sid-alpha"))
+        .unwrap();
+    shared.db.set_status("tg42", "waiting").unwrap();
+    crate::telegram::suggestions::on_tick(&shared);
+    assert_eq!(shared.db.pending_messages("tg42").unwrap().len(), 1);
+    assert!(workspace_of(&shared, "tg42").ends_with("_src/assistant-bots/alpha"));
+    assert_eq!(
+        shared.db.task_bot("tg42").unwrap().as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(
+        shared.db.task_session("tg42", "claude").unwrap().as_deref(),
+        Some("sid-alpha"),
+        "the bot's own session is kept"
+    );
+}
+
+#[test]
+fn roster_tokens_are_redacted_like_the_shared_one() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    std::env::set_var("ATR_TEST_TG_TOKEN_BETA", "tok-beta");
+    let shared = harness_shared_with(ROSTER);
+    let cfg = shared.config.snapshot();
+    let secrets = assistant::snapshot_secrets(&cfg);
+    assert!(secrets.iter().any(|s| s == "tok-beta"), "{secrets:?}");
+    let all = crate::dashboard::collect_secrets_with_path(&cfg, None);
+    assert!(all.iter().any(|s| s == "tok-beta"));
+}

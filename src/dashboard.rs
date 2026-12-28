@@ -1191,6 +1191,10 @@ pub(crate) fn collect_secrets_with_path(
     if let Some(t) = crate::telegram::bot_token(&cfg.telegram) {
         push(t);
     }
+    // #673: each roster bot's own Telegram token.
+    for t in cfg.telegram.bots.iter().filter_map(|b| b.own_token()) {
+        push(t);
+    }
     if let Some(t) = crate::slack::bot_token_from(&cfg.slack, config_path) {
         push(t);
     }

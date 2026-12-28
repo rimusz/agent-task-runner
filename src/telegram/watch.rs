@@ -746,7 +746,10 @@ fn ask_assistant(
     if !can_ask(&shared.db, &shared.run, target) {
         anyhow::bail!("the watch chat already has a turn queued or running");
     }
-    let repo = ensure_assistant_repo(cfg)?;
+    // #673: the chat's roster bot workspace, and the row keeps that bot.
+    let bot_cfg = cfg.for_key(&key);
+    let repo = ensure_assistant_repo(&bot_cfg)?;
+    super::assistant::reconcile_bot(&shared.db, &bot_cfg, &key)?;
     let body = incident_body(&shared.db, task, kind, cause);
     // The message is a `watch` message (its buttons and the no-command rule
     // key on that), but the session is a chat session: Telegram or Slack,
@@ -768,6 +771,7 @@ fn ask_assistant(
             ..Default::default()
         },
     )?;
+    shared.db.set_task_bot(&key, &bot_cfg.telegram.active_bot)?;
     Ok(key)
 }
 

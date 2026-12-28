@@ -502,7 +502,7 @@ pub(crate) fn send_document_to(
     bytes: &[u8],
     caption: &str,
 ) -> bool {
-    match bot_token(cfg) {
+    match token_for_chat(cfg, chat) {
         Some(token) if served_chats(cfg).contains(&chat) => {
             super::client::send_document(cfg, &token, chat, name, bytes, caption).is_ok()
         }
@@ -560,7 +560,7 @@ fn send_doc_note(
         );
     }
     let cfg = config.read().telegram.clone();
-    let sent = match bot_token(&cfg) {
+    let sent = match token_for_chat(&cfg, chat) {
         Some(token) if served_chats(&cfg).contains(&chat) => {
             super::client::send_document(&cfg, &token, chat, name, bytes, caption).is_ok()
         }
@@ -807,7 +807,7 @@ pub(crate) fn send_task_reply_here(cfg: &Config, to: &str, text: &str) -> bool {
 /// [`send_task_reply_here`] for one Telegram chat (in the current topic).
 fn send_tg_here(cfg: &Config, chat: i64, text: &str) -> bool {
     let tg = &cfg.telegram;
-    let Some(token) = bot_token(tg) else {
+    let Some(token) = token_for_chat(tg, chat) else {
         return false;
     };
     if !served_chats(tg).contains(&chat) {

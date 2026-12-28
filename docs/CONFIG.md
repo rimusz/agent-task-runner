@@ -1843,7 +1843,9 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   before the roster belong to the default assistant).
 - **One bot per chat.** The load fails with a clear error when two bots share
   a name, a Telegram chat or a Slack channel / thread entry, or a Telegram
-  token source (or reuse the shared `[telegram]` token). A `channel/thread_ts`
+  token source (or reuse the shared `[telegram]` token), or when a bot with
+  its own token lists a chat that is also in `allowed_chat_ids` (that chat
+  would get the shared bot's alerts from the roster bot). A `channel/thread_ts`
   entry is more specific than a plain channel entry and wins for that thread.
 - **Chats that match no bot** keep the single assistant (`allowed_chat_ids`,
   `[slack]`). A bot's Telegram chats are served even when they are not in

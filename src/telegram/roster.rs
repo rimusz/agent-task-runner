@@ -53,17 +53,34 @@ pub(super) async fn run(shared: Arc<Shared>) {
                 .insert(name.clone());
             if fresh {
                 let shared2 = shared.clone();
-                let running2 = running.clone();
+                // Leaves the set when the poller ends, even by a panic, so the
+                // next check starts it again.
+                let slot = Running {
+                    set: running.clone(),
+                    name,
+                };
                 tokio::spawn(async move {
-                    bot_poller(shared2, &name).await;
-                    running2
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&name);
+                    bot_poller(shared2, &slot.name).await;
+                    drop(slot);
                 });
             }
         }
         tokio::time::sleep(ROSTER_CHECK).await;
+    }
+}
+
+/// A running poller's name in the set; removed when dropped.
+struct Running {
+    set: Arc<Mutex<HashSet<String>>>,
+    name: String,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.name);
     }
 }
 

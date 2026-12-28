@@ -89,7 +89,10 @@ This pass is read-only: do not add ATR: lines; atr runs no command from it."
 
 fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
     let key = target.assistant_key_pub();
-    let repo = super::assistant::ensure_assistant_repo(cfg)?;
+    // #673: the chat's roster bot workspace, and the row keeps that bot.
+    let bot_cfg = cfg.for_key(&key);
+    let repo = super::assistant::ensure_assistant_repo(&bot_cfg)?;
+    super::assistant::reconcile_bot(&shared.db, &bot_cfg, &key)?;
     let source_kind = match target {
         Target::Telegram(_) => "telegram",
         Target::Slack { .. } => "slack",
@@ -107,6 +110,7 @@ fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
             ..Default::default()
         },
     )?;
+    shared.db.set_task_bot(&key, &bot_cfg.telegram.active_bot)?;
     Ok(())
 }
 

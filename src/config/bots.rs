@@ -133,6 +133,7 @@ pub(super) fn parse_bots(
     worktree_root: &Path,
     shared_token_env: &str,
     shared_token_file: &str,
+    shared_chats: &[i64],
 ) -> Result<Vec<AssistantBot>> {
     let mut out: Vec<AssistantBot> = Vec::with_capacity(raw.len());
     for r in raw {
@@ -200,6 +201,13 @@ pub(super) fn parse_bots(
                 bail!(
                     "[[telegram.bot]] {:?} and {name:?} use the same Telegram token source; each own token belongs to one bot",
                     other.name
+                );
+            }
+        }
+        if !token_env.is_empty() || !token_file.is_empty() {
+            if let Some(id) = telegram_chats.iter().find(|c| shared_chats.contains(c)) {
+                bail!(
+                    "[[telegram.bot]] {name:?} has its own Telegram token, but chat {id} is also in [telegram] allowed_chat_ids; that chat would get the shared bot's alerts from {name:?}. List it in one place"
                 );
             }
         }
@@ -693,5 +701,20 @@ provider = "claude"
         let listed = load(ROSTER).unwrap();
         assert_eq!(listed.assistant_pick_order("tg202"), vec!["claude", "grok"]);
         assert_eq!(listed.assistant_pick_order("tg101"), vec!["grok", "claude"]);
+    }
+
+    #[test]
+    fn an_own_token_chat_in_allowed_chat_ids_fails() {
+        let err = load(
+            "[[telegram.bot]]\nname = \"beta\"\ntelegram_chats = [42]\ntoken_env = \"T_BETA\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("chat 42 is also in [telegram] allowed_chat_ids"),
+            "{err}"
+        );
+        // A bot on the shared token may list an allowed chat: it answers it.
+        assert!(load("[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [42]\n").is_ok());
     }
 }
