@@ -1104,7 +1104,17 @@ pub(super) fn handle_callback_with_text(
         Action::Shared(action) => super::shared_cmds::apply(shared, action),
         Action::Agent(action, bot) => {
             let key = assistant_task_key(chat);
-            if shared.config.read().bot_name_for_key(&key) == bot {
+            // A memory edit lands in one bot's memory: refuse it when the
+            // chat moved to another bot since the preview (#673). Labels and
+            // the shared brain belong to no bot.
+            let memory_edit = matches!(
+                action,
+                crate::tgagent::AgentAction::Remember { .. }
+                    | crate::tgagent::AgentAction::Forget { .. }
+                    | crate::tgagent::AgentAction::Note { .. }
+                    | crate::tgagent::AgentAction::Soul { .. }
+            );
+            if !memory_edit || shared.config.read().bot_name_for_key(&key) == bot {
                 crate::tgagent::apply_confirmed_result(&shared.config, &key, action)
             } else {
                 Err(

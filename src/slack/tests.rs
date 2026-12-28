@@ -1754,7 +1754,7 @@ slack = "U_OWNER"
     assert!(other.contains("not listed as an owner"), "{other}");
     // The block reaches the turn's variable tail for that chat.
     crate::tgagent::record_speaker(&shared.db, "sl_D9", "slack:U_OWNER");
-    let tail = crate::tgagent::variable_tail(&shared, "sl_D9");
+    let tail = crate::tgagent::variable_tail(&shared, &shared.config.snapshot(), "sl_D9");
     assert!(
         tail.contains("## Who you are talking to\nthe owner (owner)"),
         "{tail}"

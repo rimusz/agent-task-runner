@@ -166,7 +166,7 @@ fn name_and_persona_stay_in_the_stable_prefix() {
     );
 
     let rendered = format!("{after}{VARIABLE_MARKER}\n\n## Messages\nhello\n");
-    let tail = variable_tail(&shared, "tg42");
+    let tail = variable_tail(&shared, &shared.config.snapshot(), "tg42");
     assert!(tail.contains("## Recent turns (atr log)"), "{tail}");
     assert!(tail.contains("## atr status (live)"), "{tail}");
     assert!(
@@ -752,7 +752,8 @@ fn shared_brain_pulls_injects_and_writes_back_only_after_confirm() {
     assert!(block.contains("Merge only on green CI."), "{block}");
     assert!(!block.contains("outside the subdir"), "{block}");
     assert!(prefix_of(&cfg).contains("Merge only on green CI."));
-    assert!(!variable_tail(&shared, "tg42").contains("Merge only on green CI."));
+    assert!(!variable_tail(&shared, &shared.config.snapshot(), "tg42")
+        .contains("Merge only on green CI."));
     assert!(prefix_of(&cfg).contains("Propose a lasting ruling"));
 
     // Upstream moves on: the next pull follows it.

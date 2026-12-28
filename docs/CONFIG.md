@@ -1826,7 +1826,7 @@ and chats:
 [[telegram.bot]]
 name = "alpha"                              # unique; a-z, 0-9, _ and -
 persona_file = "~/.config/atr/bots/alpha/SOUL.md"   # empty = SOUL.md in memory_dir, else the built-in persona
-memory_dir = "~/.config/atr/bots/alpha/memory"      # empty = <worktree_root>/_src/assistant-bots/alpha/memory
+memory_dir = "~/.config/atr/bots/alpha/memory"      # empty = <worktree_root>/_src/assistant-bots/assistant-alpha/memory
 telegram_chats = [111111111]                # private chats this bot answers on the shared [telegram] bot
 slack_channels = ["D0AAAAAAA"]              # Slack DM / channel ids, or "C0CCCCCCC/1700000000.000100" for one thread
 provider = "claude"                         # empty = [telegram.assistant]; the providers list stays the fallback
@@ -1844,7 +1844,8 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
 - **One bot per chat.** The load fails with a clear error when two bots share
   a name, a Telegram chat or a Slack channel / thread entry, or a Telegram
   token source (or reuse the shared `[telegram]` token), or when a bot with
-  its own token lists a chat that is also in `allowed_chat_ids` (that chat
+  its own token lists a chat that is also in `allowed_chat_ids` or
+  `chat_id_file` (that chat
   would get the shared bot's alerts from the roster bot). A `channel/thread_ts`
   entry is more specific than a plain channel entry and wins for that thread.
 - **Chats that match no bot** keep the single assistant (`allowed_chat_ids`,
@@ -1862,7 +1863,7 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   default.
 - **Shared:** skills (`[telegram.skills]`), the shared brain, owners, items,
   automations, watch and suggestions settings. Each bot has its own memory
-  folder and its own workspace (`<worktree_root>/_src/assistant-bots/<name>`).
+  folder and its own workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`).
 - Tasks a bot starts go through the same create path as `/add`, `/code`,
   `/test`; the hub still picks the worker. Bots do not message each other.
 - Persona and memory apply while `[telegram.agent] enabled = true`, as for the

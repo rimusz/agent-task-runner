@@ -31,7 +31,7 @@ fn each_chat_goes_to_its_own_bot() {
     assert_eq!(out[0].text, "⏳ alpha is thinking…");
     assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("alpha"));
     assert!(
-        workspace_of(&shared, "tg7").ends_with("_src/assistant-bots/alpha"),
+        workspace_of(&shared, "tg7").ends_with("_src/assistant-bots/assistant-alpha"),
         "{}",
         workspace_of(&shared, "tg7")
     );
@@ -39,7 +39,7 @@ fn each_chat_goes_to_its_own_bot() {
     let out = handle_update(&shared, &msg(8, "hello")).unwrap();
     assert_eq!(out[0].text, "⏳ beta is thinking…");
     assert_eq!(shared.db.task_bot("tg8").unwrap().as_deref(), Some("beta"));
-    assert!(workspace_of(&shared, "tg8").ends_with("_src/assistant-bots/beta"));
+    assert!(workspace_of(&shared, "tg8").ends_with("_src/assistant-bots/assistant-beta"));
 
     // A chat that matches no bot keeps the single assistant.
     let out = handle_update(&shared, &msg(42, "hello")).unwrap();
@@ -198,7 +198,7 @@ fn a_turn_queued_by_another_path_follows_the_chats_bot() {
         .set_provider_session("tg7", Some("claude"), Some("sid-default"))
         .unwrap();
     reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap();
-    assert!(workspace_of(&shared, "tg7").ends_with("_src/assistant-bots/alpha"));
+    assert!(workspace_of(&shared, "tg7").ends_with("_src/assistant-bots/assistant-alpha"));
     assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("alpha"));
     assert_eq!(shared.db.task_session("tg7", "claude").unwrap(), None);
     // The default assistant's own rows are never touched.
@@ -256,7 +256,7 @@ fn a_suggestions_pass_into_a_roster_chat_keeps_its_bot_and_workspace() {
     shared.db.set_status("tg42", "waiting").unwrap();
     crate::telegram::suggestions::on_tick(&shared);
     assert_eq!(shared.db.pending_messages("tg42").unwrap().len(), 1);
-    assert!(workspace_of(&shared, "tg42").ends_with("_src/assistant-bots/alpha"));
+    assert!(workspace_of(&shared, "tg42").ends_with("_src/assistant-bots/assistant-alpha"));
     assert_eq!(
         shared.db.task_bot("tg42").unwrap().as_deref(),
         Some("alpha")
@@ -278,4 +278,55 @@ fn roster_tokens_are_redacted_like_the_shared_one() {
     assert!(secrets.iter().any(|s| s == "tok-beta"), "{secrets:?}");
     let all = crate::dashboard::collect_secrets_with_path(&cfg, None);
     assert!(all.iter().any(|s| s == "tok-beta"));
+}
+
+#[test]
+fn a_live_run_keeps_its_row_until_it_ends() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ROSTER);
+    let cfg = shared.config.snapshot();
+    handle_update(&shared, &msg(7, "hello")).unwrap();
+    shared.db.set_task_bot("tg7", "beta").unwrap();
+    shared
+        .db
+        .set_provider_session("tg7", Some("claude"), Some("sid-beta"))
+        .unwrap();
+    shared.db.set_status("tg7", "running").unwrap();
+    reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap();
+    assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("beta"));
+    assert!(shared.db.task_session("tg7", "claude").unwrap().is_some());
+    // Once that run ended, the next turn moves the row.
+    shared.db.set_status("tg7", "waiting").unwrap();
+    reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap();
+    assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("alpha"));
+    assert_eq!(shared.db.task_session("tg7", "claude").unwrap(), None);
+}
+
+#[test]
+fn a_label_confirm_belongs_to_no_bot() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ROSTER);
+    let id = insert_pending(
+        7,
+        Action::Agent(
+            crate::tgagent::AgentAction::Label {
+                repo: "example/app-repo".into(),
+                issue: 1,
+                label: "atr:proof".into(),
+            },
+            String::new(),
+        ),
+    );
+    let cb = json!({"callback_query":{
+        "id": "cb-1",
+        "from": {"id": 7},
+        "data": format!("y:{id}"),
+        "message": {"message_id": 55, "chat": {"id": 7, "type": "private"}}
+    }});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert!(
+        !out[0].text.contains("now talks to another assistant"),
+        "{}",
+        out[0].text
+    );
 }

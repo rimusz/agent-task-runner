@@ -1891,6 +1891,7 @@ impl Config {
                     &shared_env,
                     &t.token_file,
                     &t.allowed_chat_ids,
+                    &t.chat_id_file,
                 )?;
                 TelegramConfig {
                     bots,

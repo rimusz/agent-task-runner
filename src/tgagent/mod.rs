@@ -227,19 +227,19 @@ pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
 /// Who wrote, the recent memory log, then live status. All belong after
 /// `VARIABLE_MARKER`; stable memory and the shared brain are in
 /// [`stable_context`].
-pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
-    // #673: the roster bot's memory for its chats.
-    let cfg = shared.config.snapshot().with_bot_for_key(task_key);
+/// `cfg` is the turn's prepared config (laid out for the chat's roster bot,
+/// #673), so the tail reads the same bot's memory as the stable prefix.
+pub fn variable_tail(shared: &Shared, cfg: &Config, task_key: &str) -> String {
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
     let mut out = String::new();
     if let Ok(Some(speaker)) = shared.db.meta_get(&speaker_key(task_key)) {
-        out.push_str(&speaker_block(&cfg, &speaker, task_key));
+        out.push_str(&speaker_block(cfg, &speaker, task_key));
     }
     // Facts, topics, context and the shared brain are in the stable prefix
     // ([`stable_context`]); only what changes every turn goes here.
-    let log = memory::log_block(&cfg);
+    let log = memory::log_block(cfg);
     if !log.is_empty() {
         out.push_str(&log);
         if !out.ends_with('\n') {
@@ -658,9 +658,11 @@ pub fn proof_label_confirm(
     issue: i64,
     label: &str,
 ) -> Vec<Outgoing> {
+    // The chat's roster bot (#673); `cfg` is the base config here.
+    let bot = cfg.bot_name_for_key(&crate::telegram::assistant_task_key(chat));
     match label::proposal(cfg, repo, issue, label) {
         Ok(summary) => vec![crate::telegram::confirm_agent(
-            &cfg.telegram.active_bot,
+            &bot,
             chat,
             AgentAction::Label {
                 repo: repo.to_string(),
