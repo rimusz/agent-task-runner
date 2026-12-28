@@ -111,6 +111,8 @@ fn a_quick_reply_answers_only_an_item_of_that_chats_bot() {
     for chat in [8, 42] {
         let o = tap_in(&shared, chat, &yes);
         assert!(!o.text.contains("Alpha plan"), "{}", o.text);
+        assert!(o.text.contains("belongs to another bot"), "{}", o.text);
+        assert_eq!(o.callback_toast.as_deref(), Some("Other bot"));
         assert_eq!(item(&shared, 1).status, Status::NeedsYou);
     }
     let o = tap_in(&shared, 7, &yes);

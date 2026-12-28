@@ -497,11 +497,16 @@ pub(super) fn quick_reply(
         return settle("that button is not valid".into(), "Invalid");
     };
     let bot = bot_here(&cfg, chat);
+    let mut other_bot = false;
     let answered = (|| -> Result<Option<(Item, String, Status)>> {
         let Some(it) = db.item_get(id)? else {
             return Ok(None);
         };
-        if it.bot != bot || it.status != Status::NeedsYou || question_check(&it) != check {
+        if it.bot != bot {
+            other_bot = true;
+            return Ok(None);
+        }
+        if it.status != Status::NeedsYou || question_check(&it) != check {
             return Ok(None);
         }
         let Some(choice) = it.options.get(idx).cloned() else {
@@ -527,6 +532,11 @@ pub(super) fn quick_reply(
                 }
             ),
             "Answered",
+        ),
+        // The title stays hidden: the item belongs to another bot (#673).
+        Ok(None) if other_bot => settle(
+            format!("#{id} belongs to another bot; answer it in that bot's chat"),
+            "Other bot",
         ),
         Ok(None) => settle(
             format!("#{id}: that question was already answered or has changed; /item {id}"),

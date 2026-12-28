@@ -26,6 +26,8 @@ fn harness_shared() -> Arc<Shared> {
 }
 
 fn harness_shared_with(extra: &str) -> Arc<Shared> {
+    // A test that panicked earlier on this thread may have left questions.
+    items_cmds::ASKED.take();
     let dir = tempfile::tempdir().unwrap();
     let dbp = dir.path().join("s.db");
     let cfg = format!(
