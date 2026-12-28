@@ -120,6 +120,7 @@ use format::{
 };
 #[cfg(test)]
 use format::{format_status_body, human_reset_date, nonempty, repo_bullet};
+pub(crate) use items_cmds::target_is_bots;
 use markdown::html_escape;
 pub(crate) use markdown::markdown_to_telegram_html;
 use notify_batch::maybe_daily;

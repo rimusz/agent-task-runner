@@ -744,6 +744,41 @@ fn two_replies_of_one_task_held_at_once_both_reach_the_chat() {
     }
 }
 
+/// #673: an item question carries its bot; the hub sends it only while the
+/// chat is still that bot's in the hub's config.
+#[test]
+fn an_item_question_for_a_chat_of_another_bot_is_not_sent_by_the_hub() {
+    let m = mesh();
+    report_once(&m);
+    let wcfg = m.worker.config.snapshot();
+    // Chat 42 is the default assistant's on the hub (no roster there).
+    for (text, bot) in [("MARK-ITEM-KEEP", ""), ("MARK-ITEM-MOVED", "alpha")] {
+        assert!(crate::hub_report::leave_item_question_to_hub(
+            &m.worker, &wcfg, "tg:42", text, None, bot,
+        ));
+    }
+    let reply = report_once(&m);
+    assert_eq!(
+        reply["alerts_stored"].as_array().unwrap().len(),
+        2,
+        "{reply}"
+    );
+    let hcfg = m.hub.config.snapshot();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let sent = m.hub_tg.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|b| b.contains("MARK-ITEM-KEEP")),
+        "{sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|b| b.contains("MARK-ITEM-MOVED")),
+        "{sent:?}"
+    );
+    // Dropped, not kept for another try.
+    let left = m.hub.db.meta_with_prefix("chat_outbox:").unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 #[test]
 fn a_report_keeps_only_the_task_cards_own_buttons_for_that_task() {
     let m = mesh();

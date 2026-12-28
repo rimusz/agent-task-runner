@@ -608,23 +608,41 @@ pub(super) fn cancel_unqueued_item(db: &Db, item: Option<i64>, key: &str) {
 /// (#673) must not hear of it, so the notice goes to the bot's own chat
 /// ([`home_target`]). None = nowhere: no origin, or a bot that is no longer
 /// configured (the item keeps its state).
-fn notice_target(cfg: &Config, it: &Item) -> Option<super::watch::Target> {
+fn notice_target(
+    cfg: &Config,
+    it: &Item,
+    usable: impl Fn(&super::watch::Target) -> bool,
+) -> Option<super::watch::Target> {
     let origin = super::watch::Target::decode(&it.origin)?;
     if cfg.bot_name_for_key(&origin.assistant_key_pub()) == it.bot {
         return Some(origin);
     }
-    let home = home_target(cfg, &it.bot);
+    let home = home_target(cfg, &it.bot, usable);
     if home.is_none() {
         tracing::warn!(item = it.id, bot = %it.bot, "items: no chat of the item's bot to tell");
     }
     home
 }
 
+/// True when chat `to` (`tg:<chat>`, `sl:<channel>[/<thread>]`) belongs to
+/// `bot` in `cfg` (`""` = the default assistant). The hub checks it before
+/// it sends a worker's item question (#673).
+pub(crate) fn target_is_bots(cfg: &Config, to: &str, bot: &str) -> bool {
+    super::watch::Target::decode(to)
+        .is_some_and(|t| cfg.bot_name_for_key(&t.assistant_key_pub()) == bot)
+}
+
 /// The chat a bot is reached in when no request names one (#673): the first
 /// Telegram chat that is its own (for the default assistant, an owner's or
-/// allowed chat of no roster bot), else its first Slack entry. With owners
-/// listed only an owner's Telegram chat counts, as items are the owner's.
-fn home_target(cfg: &Config, bot: &str) -> Option<super::watch::Target> {
+/// allowed chat of no roster bot), else its first Slack entry. Only a chat
+/// `usable` says can be delivered to (this process or its hub sends on that
+/// front end) counts. With owners listed only an owner's Telegram chat
+/// counts, as items are the owner's.
+fn home_target(
+    cfg: &Config,
+    bot: &str,
+    usable: impl Fn(&super::watch::Target) -> bool,
+) -> Option<super::watch::Target> {
     use super::watch::Target;
     let agent = &cfg.telegram.agent;
     let entry = cfg.bot(bot);
@@ -638,6 +656,7 @@ fn home_target(cfg: &Config, bot: &str) -> Option<super::watch::Target> {
             .map(|o| o.telegram)
             .filter(|c| *c != 0)
             .map(Target::Telegram)
+            .filter(|t| usable(t))
             .find(|t| cfg.bot_name_for_key(&t.assistant_key_pub()) == bot);
     }
     match entry {
@@ -645,12 +664,25 @@ fn home_target(cfg: &Config, bot: &str) -> Option<super::watch::Target> {
             .telegram_chats
             .first()
             .map(|c| Target::Telegram(*c))
-            .or_else(|| Target::decode(&format!("sl:{}", b.slack_channels.first()?))),
+            .filter(|t| usable(t))
+            .or_else(|| Target::decode(&format!("sl:{}", b.slack_channels.first()?)))
+            .filter(|t| usable(t)),
         None => super::allowed_chats(&cfg.telegram)
             .into_iter()
             .find(|c| cfg.bot_for_telegram_chat(*c).is_none())
-            .map(Target::Telegram),
+            .map(Target::Telegram)
+            .filter(|t| usable(t)),
     }
+}
+
+/// True when a notice to `t` can be delivered: this process sends on its
+/// front end, or its hub sends replies there for it (#447).
+fn deliverable(shared: &Shared, cfg: &Config, t: &super::watch::Target) -> bool {
+    let local = match t {
+        super::watch::Target::Telegram(_) => cfg.telegram.enabled,
+        super::watch::Target::Slack { .. } => cfg.slack.enabled,
+    };
+    local || crate::hub_report::hub_sends_replies(cfg, &shared.db, &t.encode())
 }
 
 /// Ask the owner about an item in its bot's chat ([`notice_target`]: where
@@ -662,7 +694,7 @@ fn home_target(cfg: &Config, bot: &str) -> Option<super::watch::Target> {
 /// task's config can predate a reload that moved its chat to another bot.
 pub(crate) fn ask_owner(shared: &Shared, it: &Item) {
     let cfg = shared.config.snapshot();
-    let Some(target) = notice_target(&cfg, it) else {
+    let Some(target) = notice_target(&cfg, it, |t| deliverable(shared, &cfg, t)) else {
         return;
     };
     let mut text = format!("❓ #{} {}\n{}", it.id, it.title, it.question);
@@ -671,13 +703,13 @@ pub(crate) fn ask_owner(shared: &Shared, it: &Item) {
     }
     let markup = quick_reply_markup(it);
     // #447 part 3: this worker's chat comes through the hub's bot.
-    if crate::hub_report::leave_chat_to_hub(
+    if crate::hub_report::leave_item_question_to_hub(
         shared,
         &cfg,
-        "",
         &target.encode(),
         &text,
         markup.as_ref(),
+        &it.bot,
     ) {
         return;
     }

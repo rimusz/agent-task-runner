@@ -210,6 +210,35 @@ fn a_moved_notice_goes_only_to_an_owner_when_owners_are_listed() {
     }
 }
 
+/// A moved notice falls back only to a front end that can deliver it: with
+/// Telegram off here (and no hub to send it), the bot's Slack entry.
+#[test]
+fn a_moved_notice_skips_a_front_end_that_is_off() {
+    let shared = roster();
+    shared.config.write().telegram.enabled = false;
+    shared.config.write().slack.enabled = true;
+    let key = "moved-off".to_string();
+    shared.db.upsert_task(&key, "/r", None).unwrap();
+    shared
+        .db
+        .item_create_linked("alpha", "Moved", "", "tg:8", LinkKind::Task, &key)
+        .unwrap();
+    event(&shared, &key, Event::Finished, "waiting");
+    let sent: Vec<String> = asked_about(&key).into_iter().map(|s| s.0).collect();
+    assert_eq!(sent, vec!["sl:D0ALPHA01".to_string()]);
+    // Slack off too: nowhere, and the item keeps the question.
+    shared.config.write().slack.enabled = false;
+    let key = "moved-off-both".to_string();
+    shared.db.upsert_task(&key, "/r", None).unwrap();
+    let id = shared
+        .db
+        .item_create_linked("alpha", "Moved", "", "tg:8", LinkKind::Task, &key)
+        .unwrap();
+    event(&shared, &key, Event::Finished, "waiting");
+    assert!(asked_about(&key).is_empty());
+    assert_eq!(item(&shared, id).status, Status::NeedsYou);
+}
+
 /// A task's config can predate a reload that moved its chat to another
 /// bot: the question follows the live config, not the task's copy.
 #[test]
@@ -219,6 +248,8 @@ fn a_question_is_routed_by_the_live_config_after_a_reload() {
     let stale = shared.config.snapshot();
     {
         let mut cfg = shared.config.write();
+        // Alpha's Slack DM is its next home; Slack must be on to reach it.
+        cfg.slack.enabled = true;
         let bots = &mut cfg.telegram.bots;
         bots.iter_mut()
             .find(|b| b.name == "alpha")

@@ -641,7 +641,10 @@ for a chat is filtered by it (`Db::items_list_of`, `item_counts_of`,
 `items_open_from`, `Scope::get`), also the open items in a turn's prompt. A
 task finds its item by its link, so its events need no bot; the question to
 the owner goes to the item's origin while that chat still belongs to the
-item's bot, else to a chat of that bot (`items_cmds::notice_target`). The
+item's bot, else to a chat of that bot on a front end this process or its
+hub sends on (`items_cmds::notice_target`). A question left to the hub
+carries the item's bot (`ChatAlert::bot`), and the hub drops it if that chat
+belongs to another bot in its own config. The
 owner of an item is given by who creates it (`Db::item_create_for`), not read
 from its origin, so an item can be made for another bot. A read of an items
 table from before the column treats its rows as the default assistant's and
