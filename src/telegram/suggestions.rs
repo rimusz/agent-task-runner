@@ -91,8 +91,9 @@ fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
     let key = target.assistant_key_pub();
     // #673: the chat's roster bot workspace, and the row keeps that bot.
     let bot_cfg = cfg.for_key(&key);
-    let repo = super::assistant::ensure_assistant_repo(&bot_cfg)?;
-    super::assistant::reconcile_bot(&shared.db, &bot_cfg, &key)?;
+    let fresh = super::assistant::ensure_assistant_repo(&bot_cfg)?;
+    let ready = super::assistant::reconcile_bot(&shared.db, &bot_cfg, &key)?;
+    let repo = super::assistant::submit_repo(&shared.db, &key, ready, &fresh);
     let source_kind = match target {
         Target::Telegram(_) => "telegram",
         Target::Slack { .. } => "slack",
@@ -101,7 +102,7 @@ fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
         &key,
         &body(cfg),
         SOURCE,
-        Some(&repo.display().to_string()),
+        Some(&repo),
         None,
         false,
         true,
@@ -110,7 +111,9 @@ fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
             ..Default::default()
         },
     )?;
-    shared.db.set_task_bot(&key, &bot_cfg.telegram.active_bot)?;
+    if ready {
+        shared.db.set_task_bot(&key, &bot_cfg.telegram.active_bot)?;
+    }
     Ok(())
 }
 

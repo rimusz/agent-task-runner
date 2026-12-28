@@ -280,8 +280,11 @@ fn roster_tokens_are_redacted_like_the_shared_one() {
     assert!(all.iter().any(|s| s == "tok-beta"));
 }
 
+/// A turn claimed after the chat moved to another bot: the claim sets
+/// `running` before prepare, and prepare still moves the row (no run is open
+/// yet), so the turn never resumes the other bot's session.
 #[test]
-fn a_live_run_keeps_its_row_until_it_ends() {
+fn a_claimed_turn_moves_to_the_chats_new_bot() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = harness_shared_with(ROSTER);
     let cfg = shared.config.snapshot();
@@ -289,17 +292,56 @@ fn a_live_run_keeps_its_row_until_it_ends() {
     shared.db.set_task_bot("tg7", "beta").unwrap();
     shared
         .db
+        .set_task_repo("tg7", "/old/beta/workspace")
+        .unwrap();
+    shared
+        .db
+        .set_provider_session("tg7", Some("claude"), Some("sid-beta"))
+        .unwrap();
+    assert!(shared.db.claim_task("tg7").unwrap());
+    assert_eq!(
+        shared.db.get_task("tg7").unwrap().unwrap().status,
+        "running"
+    );
+    assert!(reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap());
+    assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("alpha"));
+    assert_eq!(shared.db.task_session("tg7", "claude").unwrap(), None);
+    assert!(workspace_of(&shared, "tg7").ends_with("_src/assistant-bots/assistant-alpha"));
+}
+
+/// While the old bot's run is open, nothing moves: not by the reconcile and
+/// not by a message typed meanwhile. After that run, the next turn moves it.
+#[test]
+fn an_open_run_keeps_its_row_until_it_ends() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ROSTER);
+    let cfg = shared.config.snapshot();
+    handle_update(&shared, &msg(7, "hello")).unwrap();
+    shared.db.set_task_bot("tg7", "beta").unwrap();
+    shared
+        .db
+        .set_task_repo("tg7", "/old/beta/workspace")
+        .unwrap();
+    shared
+        .db
         .set_provider_session("tg7", Some("claude"), Some("sid-beta"))
         .unwrap();
     shared.db.set_status("tg7", "running").unwrap();
-    reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap();
+    let run = shared.db.start_run("tg7", "claude", "m").unwrap();
+    assert!(!reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap());
+    // A follow-up typed now is queued but moves nothing.
+    handle_update(&shared, &msg(7, "and another thing")).unwrap();
     assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("beta"));
+    assert_eq!(workspace_of(&shared, "tg7"), "/old/beta/workspace");
     assert!(shared.db.task_session("tg7", "claude").unwrap().is_some());
-    // Once that run ended, the next turn moves the row.
-    shared.db.set_status("tg7", "waiting").unwrap();
-    reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap();
+    // That run ends (and wrote its session back); the next turn moves the row.
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    shared.db.set_status("tg7", "queued").unwrap();
+    assert!(shared.db.claim_task("tg7").unwrap());
+    assert!(reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap());
     assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("alpha"));
     assert_eq!(shared.db.task_session("tg7", "claude").unwrap(), None);
+    assert!(workspace_of(&shared, "tg7").ends_with("_src/assistant-bots/assistant-alpha"));
 }
 
 #[test]

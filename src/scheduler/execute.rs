@@ -312,6 +312,8 @@ async fn prepare_task_and_provider(
         // #673: the row follows the chat's bot as the config says now
         // (workspace, sessions), whichever path queued the turn.
         crate::telegram::reconcile_bot(&shared.db, &cfg, &key)?;
+        // (`false` only while another run of this row is open, which a
+        // claimed turn never has.)
     }
     let mut task = shared
         .db

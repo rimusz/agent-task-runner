@@ -309,6 +309,10 @@ pub fn on_notify_tick(config: &ConfigHandle, db: &Db) {
     let cfg = config.snapshot();
     if cfg.telegram.agent.enabled && cfg.telegram.agent.memory.enabled {
         memory::settle(&cfg, db).or_log("memory.settle");
+        // #673: each roster bot's own memory folder too.
+        for bot in &cfg.telegram.bots {
+            memory::settle(&cfg.for_bot(Some(bot)), db).or_log("memory.settle");
+        }
     }
     brain::maybe_sync(&cfg, false);
 }
