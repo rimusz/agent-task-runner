@@ -89,10 +89,6 @@ This pass is read-only: do not add ATR: lines; atr runs no command from it."
 
 fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
     let key = target.assistant_key_pub();
-    // #675: a roster bot over its daily budget takes no new turn.
-    if let Some(why) = super::budget::refusal_for_key(shared, &key, super::budget::Gate::Turn) {
-        anyhow::bail!("{why}");
-    }
     // #673: the chat's roster bot workspace, and the row keeps that bot.
     let bot_cfg = cfg.for_key(&key);
     let fresh = super::assistant::ensure_assistant_repo(&bot_cfg)?;
@@ -136,6 +132,9 @@ pub enum Skip {
         used: u32,
         max: u32,
     },
+    /// #675: the chat's roster bot used its own daily budget (its refusal
+    /// line). Waits a full interval, like [`Skip::Budget`].
+    BotBudget(String),
 }
 
 impl Skip {
@@ -149,6 +148,7 @@ impl Skip {
             Skip::Budget { used, max } => {
                 format!("today's budget is used ({used} of {max} turns)")
             }
+            Skip::BotBudget(why) => why.clone(),
         }
     }
 }
@@ -188,6 +188,19 @@ pub(super) fn claim_pass(db: &Db, seen: Option<&str>, later: &str) -> Result<boo
         })
     })?;
     Ok(won)
+}
+
+/// #675: the pass's chat belongs to a roster bot over its daily budget.
+/// Checked after the pass is claimed and before a suggestions turn is
+/// taken, so neither budget is spent on a pass that cannot run, and the
+/// skip is a log line, not a tick error.
+fn bot_budget_skip(shared: &Shared, target: &Target) -> Option<Skip> {
+    super::budget::refusal_for_key(
+        shared,
+        &target.assistant_key_pub(),
+        super::budget::Gate::Turn,
+    )
+    .map(Skip::BotBudget)
 }
 
 /// Give a turn back when its pass could not be queued.
@@ -240,6 +253,10 @@ pub(super) fn pass_now_from(
     let later = crate::rfc3339::millis(now + every(cfg));
     if !claim_pass(&shared.db, seen.as_deref(), &later)? {
         return Ok(Err(Skip::Taken));
+    }
+    if let Some(why) = bot_budget_skip(shared, &target) {
+        unclaim_pass(&shared.db, seen.as_deref(), &later);
+        return Ok(Err(why));
     }
     if let Err(why) = claim_turn(&shared.db, cfg, now)? {
         unclaim_pass(&shared.db, seen.as_deref(), &later);
@@ -314,6 +331,10 @@ pub fn on_tick(shared: &Shared) {
         // transaction: only one tick (one process) takes this pass.
         let later = crate::rfc3339::millis(now + every(&cfg));
         if !claim_pass(&shared.db, seen.as_deref(), &later)? {
+            return Ok(());
+        }
+        if let Some(why) = bot_budget_skip(shared, &target) {
+            tracing::info!("suggestions: pass skipped: {}", why.words());
             return Ok(());
         }
         match claim_turn(&shared.db, &cfg, now)? {

@@ -1919,7 +1919,12 @@ daily_tasks = 5           # tasks started from its chats a day (/add, /code, /te
   turns (messages, watch incidents, suggestions passes, `/diag` follow-ups),
   `daily_tasks` stops new tasks, `daily_tokens` stops both. A turn or task
   that is already running is not stopped (the per-task kill-switch is for
-  that), so tokens can end a little over the limit.
+  that), so tokens can end a little over the limit. A follow-up message or
+  `/retry` on a task that was already started is not a new task and is not
+  refused; cap such a task with the per-task kill-switch (`max_tokens`). A
+  watch incident for an over-budget bot gets the plain incident card (no
+  assistant turn), and a suggestions pass waits a full interval. If a limit
+  is changed during the day, the alerts can come once more for the new value.
 - **Where it is counted.** Limits are checked by the process that runs the
   bot's turns and starts its tasks. A `/add` that a hub forwards to a worker
   is created on the worker and is not counted on the hub.
