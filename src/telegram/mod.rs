@@ -8,6 +8,7 @@ pub mod command_table;
 mod commands;
 mod confirm;
 pub mod diag;
+mod escalation;
 pub mod features;
 mod format;
 pub(crate) mod health;

@@ -46,6 +46,9 @@ pub struct AssistantBot {
     /// When set it comes first and `[telegram.assistant] providers` still
     /// follows as the fallback list.
     pub provider: String,
+    /// What this bot may do on its own, what needs the owner's approval and
+    /// what it must never do (#676). Empty = today's behaviour.
+    pub escalation: super::escalation::Escalation,
 }
 
 impl AssistantBot {
@@ -211,6 +214,7 @@ pub(super) fn parse_bots(
                 );
             }
         }
+        let escalation = super::escalation::parse_escalation(&name, r.escalation)?;
         let memory_dir = match r.memory_dir.trim() {
             "" => bots_root(worktree_root).join(&name).join("memory"),
             d => expand_path(d),
@@ -226,6 +230,7 @@ pub(super) fn parse_bots(
             token_env,
             token_file,
             provider: r.provider.trim().to_string(),
+            escalation,
             name,
         });
     }

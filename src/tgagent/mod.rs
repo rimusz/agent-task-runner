@@ -109,6 +109,7 @@ pub fn stable_instructions(cfg: &Config) -> String {
     } else {
         ""
     };
+    let rules = escalation_instructions(cfg);
     format!(
         "\n## {name}\n\
 Name: {name}\n\
@@ -123,8 +124,32 @@ For work, emit exactly one `ATR: /add <repo|host> --labels <one class: atr:test|
 {brain}\
 Save a durable one-line fact with `ATR: /remember <text>`, details on a topic with `ATR: /note <topic> <text>`, \
 and propose a change to how you work with `ATR: /soul add <line>` (owner confirms). No secrets in any of them.\n\
-Never ask for or store tokens, keys, passwords, or env values.\n"
+Never ask for or store tokens, keys, passwords, or env values.\n{rules}"
     )
+}
+
+/// The roster bot's escalation rules (#676) as one instruction line, so it
+/// does not propose what atr will refuse. Empty with no rules: the prompt
+/// is unchanged.
+fn escalation_instructions(cfg: &Config) -> String {
+    let Some(bot) = cfg.bot(&cfg.telegram.active_bot) else {
+        return String::new();
+    };
+    if bot.escalation.is_empty() {
+        return String::new();
+    }
+    let rules = escalation_summary(&bot.escalation);
+    format!(
+        "Your escalation rules: {rules}. allow = atr applies it without asking; approve = the owner confirms; \
+deny = atr refuses it, so do not propose it: tell the person to ask the owner.\n"
+    )
+}
+
+fn escalation_summary(e: &crate::config::Escalation) -> String {
+    e.rules()
+        .map(|(c, d)| format!("{} = {}", c.name(), d.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Workspace README when the agent is on. The assistant CLI reads this file.
@@ -612,8 +637,14 @@ fn whoami(cfg: &Config) -> String {
     } else {
         "off".into()
     };
+    let rules = match cfg.bot(&cfg.telegram.active_bot) {
+        Some(bot) if !bot.escalation.is_empty() => {
+            format!("\nescalation: {}", escalation_summary(&bot.escalation))
+        }
+        _ => String::new(),
+    };
     format!(
-        "{}\n{}\nchat providers: {providers}\nmemory: {memory}",
+        "{}\n{}\nchat providers: {providers}\nmemory: {memory}{rules}",
         cfg.telegram.agent.name,
         personality_text(cfg)
     )

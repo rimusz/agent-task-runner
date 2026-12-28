@@ -589,6 +589,10 @@ pub struct RawAssistantBot {
     /// Assistant provider for this bot. Empty = `[telegram.assistant]`.
     #[serde(default)]
     pub provider: String,
+    /// Escalation rules (#676): action class → `allow`, `approve` or `deny`.
+    /// Empty = no rules (today's behaviour).
+    #[serde(default)]
+    pub escalation: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

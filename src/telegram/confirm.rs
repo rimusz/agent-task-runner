@@ -994,14 +994,33 @@ pub(super) fn handle_callback_with_text(
             );
         }
     };
+    if yn != "y" {
+        let card_ctx = if p.prompt.trim().is_empty() {
+            original_text
+        } else {
+            Some(p.prompt.as_str())
+        };
+        return settled_with_context(chat, message_id, card_ctx, "✖️ Cancelled", "Cancelled");
+    }
+    settle_pending(shared, chat, p, message_id, original_text, "Confirmed")
+}
+
+/// Apply a confirmed pending action and build the settled card. `done` is
+/// the word on success ("Confirmed" for a tap; the escalation rules use
+/// another word when a bot may act without asking, #676).
+pub(super) fn settle_pending(
+    shared: &Shared,
+    chat: i64,
+    p: Pending,
+    message_id: Option<i64>,
+    original_text: Option<&str>,
+    done: &str,
+) -> Outgoing {
     let card_ctx = if p.prompt.trim().is_empty() {
         original_text
     } else {
         Some(p.prompt.as_str())
     };
-    if yn != "y" {
-        return settled_with_context(chat, message_id, card_ctx, "✖️ Cancelled", "Cancelled");
-    }
     let redact = match &p.action {
         Action::ProviderAdd { key: Some(k), .. } if !k.is_empty() => vec![k.clone()],
         _ => vec![],
@@ -1122,8 +1141,8 @@ pub(super) fn handle_callback_with_text(
                 chat,
                 message_id,
                 card_ctx,
-                &format!("✅ Confirmed — {body}"),
-                "Confirmed",
+                &format!("✅ {done} — {body}"),
+                done,
             )
         }
         Err(text) => {

@@ -474,6 +474,7 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[[telegram.bot]] token_env` — [[[telegram.bot]]](#assistant-roster)
 - `[[telegram.bot]] token_file` — [[[telegram.bot]]](#assistant-roster)
 - `[[telegram.bot]] provider` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] escalation` — [[[telegram.bot]]](#escalation-rules)
 - `[telegram.items] enabled` — [[telegram.items]](#telegram)
 - `[telegram.automations] enabled` — [[telegram.automations]](#telegram)
 - `[telegram.automations] pr_check_interval` — [[telegram.automations]](#telegram)
@@ -1875,6 +1876,53 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   `persona_file`, `memory_dir` and `provider`. The simplest is the same
   `[[telegram.bot]]` blocks in both. Keep Telegram polling on in one of them
   only, as for the shared bot.
+
+#### Escalation rules
+
+Optional, per bot (#676). `escalation` on a `[[telegram.bot]]` entry says
+what that bot may do on its own, what needs the owner's approval and what it
+must never do. Each key is an action class and each value is `"allow"`,
+`"approve"` or `"deny"`:
+
+```toml
+[[telegram.bot]]
+name = "alpha"
+telegram_chats = [111111111]
+escalation = { start_task = "allow", open_pr = "approve", push = "deny", settings = "deny" }
+```
+
+| Class | Commands the bot proposes |
+|-------|---------------------------|
+| `start_task` | `/add`, `/code`, `/test`, `/retry`, `/label` (an intake label starts a task) |
+| `open_pr` | `/pr` (push the task branch and open a pull request) |
+| `push` | `/brain note` (commit and push to the shared brain repo) |
+| `cancel` | `/cancel` |
+| `settings` | `/config` edits, `/providers` edits, `/enable`, `/disable`, `/pause`, `/resume`, `/drain`, `/undrain` |
+
+- **`deny`:** atr runs nothing and answers in the bot's chat with the bot, the
+  action and the rule (`⛔ Not done: alpha may not start a task (escalation
+  rule start_task = deny)`), so the bot or the person can ask the owner.
+- **`approve`:** the usual Confirm card, headed with the bot and the rule
+  (`🔐 alpha needs the owner's approval to …`). Every classed command already
+  asks first today, so this mainly makes the rule visible.
+- **`allow`:** atr applies the command at once, as if the owner had tapped
+  Confirm, and posts the result (`✅ Done without asking (start_task = allow
+  for alpha)`). Only where an owner's tap would be accepted from that chat:
+  with `[[telegram.agent.owner]]` set, a chat or Slack thread that is not an
+  owner's keeps the Confirm card, so a guest gets no more done through a bot
+  than by typing. On a hub, a task command routed to a worker keeps that
+  worker's card.
+- **No rule** for a class (and no `escalation` at all) keeps today's
+  behaviour exactly. Read-only commands (`/status`, `/tasks`, `/diag` …) and
+  `/config get` have no class and always run.
+- The rules check what a bot *proposes* (`ATR:` lines), in the same command
+  path that builds today's Confirm cards; there is no second queue. A command
+  someone types is theirs and is not checked. The default assistant (a chat
+  that matches no bot) has no rules.
+- The bot is told its rules in its instructions, and `/whoami` lists them.
+- An unknown class or value fails the config load with an error that names
+  the bot and the accepted values. Merging, opening issues or comments and
+  spending have no chat command in atr, so they are not classes yet.
 
 ### Slack (`[slack]`)
 

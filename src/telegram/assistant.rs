@@ -838,20 +838,37 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     // proposes goes to the workers, as when it is typed to the hub's bot.
     let hub = crate::hub_chat::routes_here(&shared.config, &shared.serve);
     for cmd in cmds {
+        // #676: the roster bot's escalation rule for this command, if any.
+        let rule = {
+            let cfg = shared.config.read();
+            super::escalation::rule_for(&cfg, key, &cmd)
+        };
+        if let Some(r) = rule
+            .as_ref()
+            .filter(|r| r.decision == crate::config::Decision::Deny)
+        {
+            outs.push(super::escalation::denied(chat, r, &cmd));
+            continue;
+        }
+        let mut these = Vec::new();
         if let Some(routed) = hub
             .then(|| super::commands::route_to_worker(shared, chat, &cmd, None))
             .flatten()
         {
-            outs.extend(routed);
+            these.extend(routed);
         } else if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
-            outs.extend(pages);
+            these.extend(pages);
         } else if cmd == "/add" || cmd.starts_with("/add ") {
-            outs.push(propose_add(&shared.config, &shared.db, chat, &cmd));
+            these.push(propose_add(&shared.config, &shared.db, chat, &cmd));
         } else if let Some(card) = super::hub_cmds::propose_drain(chat, &cmd) {
             // #549: a typed `/drain` applies at once; proposed, it asks first.
-            outs.push(card);
+            these.push(card);
         } else {
-            outs.push(handle_command(shared, chat, &cmd));
+            these.push(handle_command(shared, chat, &cmd));
+        }
+        match &rule {
+            Some(r) => outs.extend(super::escalation::apply(shared, chat, r, these)),
+            None => outs.extend(these),
         }
     }
     for cmd in item_cmds {

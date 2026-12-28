@@ -532,6 +532,12 @@ owner's env var, ok/warn/fail and days left without printing values.
   token_env/token_file set but no token is there`. Messages from that chat to
   the shared bot are skipped on purpose (one bot per chat;
   [CONFIG.md](CONFIG.md#assistant-roster)).
+- A roster bot answers `⛔ Not done: <bot> may not …`: its `escalation` rule
+  for that class is `deny`; do it yourself or change the rule. A bot with
+  `start_task = "allow"` still shows a Confirm card: the chat is not an
+  owner's (`[[telegram.agent.owner]]`), or the command went to a hub worker.
+  `atr serve` refuses a config with an unknown escalation class or value and
+  names the bot ([CONFIG.md](CONFIG.md#escalation-rules)).
 - Bot silent, and `atr logs` shows `another atr process on this host already
   receives for this bot token`: the same token is turned on in two configs
   (on a host with a hub service, usually `config.toml` and `hub.toml`). Only

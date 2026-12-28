@@ -1,5 +1,6 @@
 mod bots;
 mod defaults;
+mod escalation;
 mod provider;
 mod raw;
 mod repo;
@@ -57,6 +58,7 @@ pub use defaults::{
     default_lessons_on, default_native_agents_md, default_state_db_path,
     default_system_prompt_flag, default_test_globs, is_ollama_model,
 };
+pub use escalation::{ActionClass, Decision, Escalation};
 use provider::{fill_model_from_preset, fill_string};
 pub use provider::{
     find_in_path, is_known_kind, kind_defaults, known_kinds_hint, resolve_cli, CapPolicy,

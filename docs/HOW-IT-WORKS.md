@@ -630,6 +630,15 @@ token are told apart by chat id. Tasks a bot starts go through the normal
 create path (`/add`, `/code`, `/test`); there is no second queue, and bots do
 not message each other.
 
+Escalation rules (#676, [CONFIG.md](CONFIG.md#escalation-rules)): a bot's
+`escalation` table maps an action class (`start_task`, `open_pr`, `push`,
+`cancel`, `settings`) to `allow`, `approve` or `deny`. When the bot's reply
+proposes an `ATR:` command, `telegram::escalation` classes it before it runs:
+`deny` answers with the reason and runs nothing, `approve` heads the usual
+Confirm card with the rule, and `allow` settles that card at once through the
+same apply code a Confirm tap uses (only where an owner's tap would be taken
+from that chat). A class with no rule goes the usual way.
+
 ## Tincan notifications
 
 `[notify.tincan]` is a second sink beside Telegram. It reuses the same
