@@ -17,8 +17,9 @@
 //!   same day as `/usage` and the dashboard. The counters "reset" because
 //!   only rows from today are summed.
 //! - **At ~80%** of a limit the owner gets one alert per bot, limit and day
-//!   (the shared `[telegram]` recipients, the way the GitHub auth alerts
-//!   go, and the Slack alert channel). **At 100%** one more
+//!   (one more if the limit is changed that day), sent to the shared
+//!   `[telegram]` recipients the way the GitHub auth alerts go, and to the
+//!   Slack alert channel. **At 100%** one more
 //!   alert, and the bot refuses what that limit covers with a clear line in
 //!   its own chat: `daily_turns` new chat turns, `daily_tasks` new tasks,
 //!   `daily_tokens` both. A turn or task already running is not stopped (the
@@ -245,16 +246,19 @@ pub fn after_run(shared: &Shared, key: &str) {
     }
 }
 
-/// One alert per bot, limit, level and day: true the first time today.
-fn first_today(db: &Db, bot: &str, limit: Limit, lvl: u64, day: &str) -> bool {
+/// One alert per bot, limit, level and day: true the first time today. The
+/// marker holds the day and the limit it was sent for, so a limit changed
+/// later the same day can alert again for its new value.
+fn first_today(db: &Db, bot: &str, limit: Limit, lvl: u64, day: &str, max: u64) -> bool {
     let key = format!("bot_budget_alert:{bot}:{}:{lvl}", limit.word());
+    let mark = format!("{day}/{max}");
     let mut first = false;
     db.meta_update(&key, |old| {
-        if old == Some(day) {
+        if old == Some(mark.as_str()) {
             None
         } else {
             first = true;
-            Some(day.to_string())
+            Some(mark.clone())
         }
     })
     .or_log("db.meta_update bot_budget_alert");
@@ -277,7 +281,7 @@ fn alerts_with(
         match level(used, max) {
             Level::Under => {}
             Level::Warn => {
-                if first_today(db, name, l, WARN_PERCENT, &day) {
+                if first_today(db, name, l, WARN_PERCENT, &day, max) {
                     send(&format!(
                         "{name} has used {}% of its daily budget of {max} {} ({used} so far today). At 100% it refuses {} until midnight ({tz}).",
                         used.saturating_mul(100) / max,
@@ -288,8 +292,8 @@ fn alerts_with(
             }
             Level::Full => {
                 // Past the early mark in one step: only the 100% alert.
-                first_today(db, name, l, WARN_PERCENT, &day);
-                if first_today(db, name, l, 100, &day) {
+                first_today(db, name, l, WARN_PERCENT, &day, max);
+                if first_today(db, name, l, 100, &day, max) {
                     send(&format!(
                         "{name} reached its daily budget of {max} {} ({used} today). It refuses {} until midnight ({tz}).",
                         l.noun(),
@@ -592,6 +596,40 @@ mod tests {
         })
         .unwrap();
         assert!(why.contains("2 of 2 tasks started"), "{why}");
+    }
+
+    #[test]
+    fn a_limit_changed_the_same_day_alerts_again() {
+        let (_d, db) = db();
+        let now = Timestamp::now();
+        let mut sent = Vec::new();
+        for _ in 0..4 {
+            turn(&db, 7, "alpha", 0);
+        }
+        let at = |max: u64| {
+            load(&format!(
+                "[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [7]\ndaily_turns = {max}\n"
+            ))
+        };
+        // Straight to 100% of 4: only the 100% alert.
+        assert!(
+            refusal_with(&at(4), &db, "alpha", Gate::Turn, now, &mut |t| sent
+                .push(t.to_string()))
+            .is_some()
+        );
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        // Raised to 5 the same day: 4 of 5 is 80% of the new limit.
+        assert!(
+            refusal_with(&at(5), &db, "alpha", Gate::Turn, now, &mut |t| sent
+                .push(t.to_string()))
+            .is_none()
+        );
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(
+            sent[1].contains("80% of its daily budget of 5 chat turns"),
+            "{}",
+            sent[1]
+        );
     }
 
     #[test]

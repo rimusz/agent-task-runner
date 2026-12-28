@@ -536,6 +536,13 @@ owner's env var, ok/warn/fail and days left without printing values.
   default assistant, as every item from before the roster does); ask in a chat
   of that bot. `items: no chat of the item's bot to tell` in `atr logs`: that
   bot is gone from the config or has no chat a question may go to.
+- A roster bot answers `⛔ Not done: <bot> may not …`: its `escalation` rule
+  for that class is `deny`; do it yourself or change the rule. A bot with
+  `start_task = "allow"` still shows a Confirm card: the chat is not an
+  owner's (`[[telegram.agent.owner]]`), or the command went to a hub worker.
+  `atr serve` refuses a config with an unknown escalation class or value and
+  names the bot ([CONFIG.md](CONFIG.md#escalation-rules)).
+
 - A roster bot answers `⛔ <name> has used its daily budget: …`: it reached
   a `daily_turns`, `daily_tokens` or `daily_tasks` limit of its
   `[[telegram.bot]]` entry. It takes work again after midnight in the display

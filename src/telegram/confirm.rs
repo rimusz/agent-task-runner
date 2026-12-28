@@ -436,6 +436,9 @@ impl Action {
             Action::Agent(AgentAction::Soul { replace: true, .. }, _) => "Replace SOUL".into(),
             Action::Agent(AgentAction::Soul { replace: false, .. }, _) => "Add to SOUL".into(),
             Action::Agent(AgentAction::BrainNote { .. }, _) => "Write & push".into(),
+            Action::Proposed { cmd, .. } => {
+                format!("Run {}", cmd.split_whitespace().next().unwrap_or("command"))
+            }
         };
         clip_button_label(label)
     }
@@ -504,6 +507,7 @@ impl Action {
             Action::Agent(AgentAction::BrainNote { file, .. }, _) => {
                 format!("Write to shared brain {file}")
             }
+            Action::Proposed { cmd, .. } => cmd.clone(),
         }
     }
 }
@@ -994,20 +998,49 @@ pub(super) fn handle_callback_with_text(
             );
         }
     };
+    if yn != "y" {
+        let card_ctx = if p.prompt.trim().is_empty() {
+            original_text
+        } else {
+            Some(p.prompt.as_str())
+        };
+        return settled_with_context(chat, message_id, card_ctx, "✖️ Cancelled", "Cancelled");
+    }
+    settle_pending(shared, chat, p, message_id, original_text, "Confirmed")
+}
+
+/// Apply a confirmed pending action and build the settled card. `done` is
+/// the word on success ("Confirmed" for a tap; the escalation rules use
+/// another word when a bot may act without asking, #676).
+pub(super) fn settle_pending(
+    shared: &Shared,
+    chat: i64,
+    p: Pending,
+    message_id: Option<i64>,
+    original_text: Option<&str>,
+    done: &str,
+) -> Outgoing {
     let card_ctx = if p.prompt.trim().is_empty() {
         original_text
     } else {
         Some(p.prompt.as_str())
     };
-    if yn != "y" {
-        return settled_with_context(chat, message_id, card_ctx, "✖️ Cancelled", "Cancelled");
-    }
     let redact = match &p.action {
         Action::ProviderAdd { key: Some(k), .. } if !k.is_empty() => vec![k.clone()],
         _ => vec![],
     };
     if let Action::OpenPr { key } = &p.action {
-        return open_pr_settled(&shared.config, &shared.db, chat, key, message_id, card_ctx);
+        let mut out = open_pr_settled(&shared.config, &shared.db, chat, key, message_id, card_ctx);
+        if done != "Confirmed" {
+            // #676: say that no one was asked.
+            out.text = out
+                .text
+                .replacen("✅ PR opened", &format!("✅ PR opened ({done})"), 1);
+        }
+        return out;
+    }
+    if let Action::Proposed { cmd, ran_as } = &p.action {
+        return proposed_settled(shared, chat, cmd, ran_as, message_id, card_ctx, done);
     }
     let mut queued = None;
     let outcome: std::result::Result<String, String> = match p.action {
@@ -1101,6 +1134,7 @@ pub(super) fn handle_callback_with_text(
             }
         }
         Action::Hub(action) => super::hub_cmds::apply(shared, action),
+        Action::Proposed { .. } => unreachable!("handled above"),
         Action::Shared(action) => super::shared_cmds::apply(shared, action),
         Action::Agent(action, bot) => {
             let key = assistant_task_key(chat);
@@ -1135,8 +1169,8 @@ pub(super) fn handle_callback_with_text(
                 chat,
                 message_id,
                 card_ctx,
-                &format!("✅ Confirmed — {body}"),
-                "Confirmed",
+                &format!("✅ {done} — {body}"),
+                done,
             )
         }
         Err(text) => {
@@ -1152,6 +1186,40 @@ pub(super) fn handle_callback_with_text(
     };
     // A queued task: the hub notes which worker has it.
     out.task_key = queued;
+    out
+}
+
+/// Run a held proposed command (#676) as it would have run with no rule.
+/// Its reply is shown as it came (no ✅: the command reports its own
+/// failures), and its buttons (an Interrupt, a picker) are kept.
+fn proposed_settled(
+    shared: &Shared,
+    chat: i64,
+    cmd: &str,
+    ran_as: &str,
+    message_id: Option<i64>,
+    card_ctx: Option<&str>,
+    done: &str,
+) -> Outgoing {
+    let outs = super::assistant::dispatch_proposed(shared, chat, cmd, ran_as);
+    let text = outs
+        .iter()
+        .map(|o| o.text.trim_start_matches(HTML_MARK).trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let word = if done == "Confirmed" { "Ran" } else { done };
+    let mut out = settled_with_context(
+        chat,
+        message_id,
+        card_ctx,
+        &sanitize(&format!("▶️ {word} — {text}"), &[]),
+        word,
+    );
+    if let Some(m) = outs.iter().find_map(|o| o.markup.clone()) {
+        out.markup = Some(m);
+    }
+    out.task_key = outs.iter().find_map(|o| o.task_key.clone());
     out
 }
 

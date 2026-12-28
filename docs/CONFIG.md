@@ -474,6 +474,7 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[[telegram.bot]] token_env` — [[[telegram.bot]]](#assistant-roster)
 - `[[telegram.bot]] token_file` — [[[telegram.bot]]](#assistant-roster)
 - `[[telegram.bot]] provider` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] escalation` — [[[telegram.bot]]](#escalation-rules)
 - `[[telegram.bot]] daily_turns` — [[[telegram.bot]]](#per-bot-daily-budgets)
 - `[[telegram.bot]] daily_tokens` — [[[telegram.bot]]](#per-bot-daily-budgets)
 - `[[telegram.bot]] daily_tasks` — [[[telegram.bot]]](#per-bot-daily-budgets)
@@ -1902,6 +1903,60 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   makes are the default assistant's. Keep Telegram polling on in one of them
   only, as for the shared bot.
 
+#### Escalation rules
+
+Optional, per bot (#676). `escalation` on a `[[telegram.bot]]` entry says
+what that bot may do on its own, what needs the owner's approval and what it
+must never do. Each key is an action class and each value is `"allow"`,
+`"approve"` or `"deny"`:
+
+```toml
+[[telegram.bot]]
+name = "alpha"
+telegram_chats = [111111111]
+escalation = { start_task = "allow", open_pr = "approve", push = "deny", settings = "deny" }
+```
+
+| Class | Commands the bot proposes |
+|-------|---------------------------|
+| `start_task` | `/add`, `/code`, `/test`, `/retry`, `/steer` (a follow-up restarts a finished task), `/label` (an intake label starts a task) |
+| `open_pr` | `/pr` (push the task branch and open a pull request) |
+| `push` | `/brain note` (commit and push to the shared brain repo) |
+| `cancel` | `/cancel` |
+| `settings` | `/config` edits and `/config pull`, `/providers` edits, `/assistant <provider>`, `/enable`, `/disable`, `/pause`, `/resume`, `/drain`, `/undrain` |
+
+- **`deny`:** atr runs nothing and answers in the bot's chat with the bot, the
+  action and the rule (`⛔ Not done: alpha may not start a task (escalation
+  rule start_task = deny)`), so the bot or the person can ask the owner.
+- **`approve`:** the usual Confirm card, headed with the bot and the rule
+  (`🔐 alpha needs the owner's approval to …`). The few classed commands that
+  apply at once when run (`/steer`, `/config pull`, `/assistant <provider>`)
+  get a card of their own (`alpha proposes: /config pull`) and run only when
+  the owner taps it.
+- **`allow`:** atr applies the command at once, as if the owner had tapped
+  Confirm, and posts the result (`✅ Done without asking (start_task = allow
+  for alpha)`). Only where an owner's tap would be accepted from that chat:
+  when `[telegram.agent] enabled = true` and `[[telegram.agent.owner]]` is
+  set, a Telegram chat that is not an owner's keeps the Confirm card, and so
+  does every Slack thread (the reply does not carry who wrote), so a guest
+  gets no more done through a bot than by typing. With the agent off or no
+  owners listed, `allow` applies in every chat of that bot. On a hub, a task
+  command routed to a worker keeps that worker's card (`approve` still heads
+  it with the rule).
+- **No rule** for a class (and no `escalation` at all) keeps today's
+  behaviour exactly. Read-only commands (`/status`, `/tasks`, `/diag` …),
+  `/config get`, `/config shared` and `/config lists` have no class and
+  always run. Memory commands (`/remember`, `/note`, `/soul`, `/forget`) and
+  `/brain pull` are the bot's own and have no class either.
+- The rules check what a bot *proposes* (`ATR:` lines), in the same command
+  path that builds today's Confirm cards; there is no second queue. A command
+  someone types is theirs and is not checked. The default assistant (a chat
+  that matches no bot) has no rules.
+- The bot is told its rules in its instructions, and `/whoami` lists them.
+- An unknown class or value fails the config load with an error that names
+  the bot and the accepted values. Merging, opening issues or comments and
+  spending have no chat command in atr, so they are not classes yet.
+
 ### Per-bot daily budgets
 
 Optional (#675). Each `[[telegram.bot]]` may cap what it uses in a day. Every
@@ -1938,7 +1993,12 @@ daily_tasks = 5           # tasks started from its chats a day (/add, /code, /te
   turns (messages, watch incidents, suggestions passes, `/diag` follow-ups),
   `daily_tasks` stops new tasks, `daily_tokens` stops both. A turn or task
   that is already running is not stopped (the per-task kill-switch is for
-  that), so tokens can end a little over the limit.
+  that), so tokens can end a little over the limit. A follow-up message or
+  `/retry` on a task that was already started is not a new task and is not
+  refused; cap such a task with the per-task kill-switch (`max_tokens`). A
+  watch incident for an over-budget bot gets the plain incident card (no
+  assistant turn), and a suggestions pass waits a full interval. If a limit
+  is changed during the day, the alerts can come once more for the new value.
 - **Where it is counted.** Limits are checked by the process that runs the
   bot's turns and starts its tasks. A `/add` that a hub forwards to a worker
   is created on the worker and is not counted on the hub.
