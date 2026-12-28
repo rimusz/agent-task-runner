@@ -199,8 +199,8 @@ pub(crate) static SENT_TO_ORIGIN: std::sync::Mutex<Vec<(String, String)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Ask the owner about an item (#402), off the caller's thread.
-pub(crate) fn ask_owner_about_item(shared: &Shared, cfg: &Config, item: &crate::items::Item) {
-    items_cmds::ask_owner(shared, cfg, item)
+pub(crate) fn ask_owner_about_item(shared: &Shared, item: &crate::items::Item) {
+    items_cmds::ask_owner(shared, item)
 }
 
 /// #447 part 3, hub side: an assistant answer a worker sent through this

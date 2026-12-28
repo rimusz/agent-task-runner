@@ -210,6 +210,33 @@ fn a_moved_notice_goes_only_to_an_owner_when_owners_are_listed() {
     }
 }
 
+/// A task's config can predate a reload that moved its chat to another
+/// bot: the question follows the live config, not the task's copy.
+#[test]
+fn a_question_is_routed_by_the_live_config_after_a_reload() {
+    let shared = roster();
+    let key = start_task(&shared, 7, "reloaded work");
+    let stale = shared.config.snapshot();
+    {
+        let mut cfg = shared.config.write();
+        let bots = &mut cfg.telegram.bots;
+        bots.iter_mut()
+            .find(|b| b.name == "alpha")
+            .unwrap()
+            .telegram_chats = vec![];
+        bots.iter_mut()
+            .find(|b| b.name == "beta")
+            .unwrap()
+            .telegram_chats = vec![8, 7];
+    }
+    let mut task = shared.db.get_task(&key).unwrap().unwrap();
+    task.status = "waiting".into();
+    crate::items::on_task_event(&shared, &stale, Event::Finished, "body", &task);
+    // Chat 7 is beta's now; alpha's next home is its Slack DM.
+    let sent: Vec<String> = asked_about(&key).into_iter().map(|s| s.0).collect();
+    assert_eq!(sent, vec!["sl:D0ALPHA01".to_string()]);
+}
+
 #[test]
 fn a_replys_item_lines_act_as_the_bot_the_run_ran_as() {
     let shared = roster();
@@ -281,9 +308,8 @@ fn no_roster_leaves_items_exactly_as_they_were() {
         format!("❓ #3 what is 2+2?\nTask {key} finished. Is this done?")
     );
     // A question goes to its origin, whatever chat that is.
-    let cfg = shared.config.snapshot();
     shared.db.item_needs_you(2, "elsewhere-ok?", &[]).unwrap();
-    items_cmds::ask_owner(&shared, &cfg, &item(&shared, 2));
+    items_cmds::ask_owner(&shared, &item(&shared, 2));
     let sent = asked_about("elsewhere-ok?");
     assert_eq!(sent[0].0, "tg:43");
     assert_eq!(

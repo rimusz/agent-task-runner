@@ -297,7 +297,7 @@ pub fn on_task_event(
     let err = match run {
         Ok(Ok(asks)) => {
             for it in asks {
-                crate::telegram::ask_owner_about_item(shared, cfg, &it);
+                crate::telegram::ask_owner_about_item(shared, &it);
             }
             return;
         }

@@ -658,9 +658,11 @@ fn home_target(cfg: &Config, bot: &str) -> Option<super::watch::Target> {
 /// a bot with its own Telegram token is reached with that token. Sent on
 /// its own thread, so a slow or broken Telegram/Slack never holds the
 /// caller (a task event on the scheduler's path). An item with no origin is
-/// not sent anywhere.
-pub(crate) fn ask_owner(shared: &Shared, cfg: &Config, it: &Item) {
-    let Some(target) = notice_target(cfg, it) else {
+/// not sent anywhere. Routed with the live config, not the caller's copy: a
+/// task's config can predate a reload that moved its chat to another bot.
+pub(crate) fn ask_owner(shared: &Shared, it: &Item) {
+    let cfg = shared.config.snapshot();
+    let Some(target) = notice_target(&cfg, it) else {
         return;
     };
     let mut text = format!("❓ #{} {}\n{}", it.id, it.title, it.question);
@@ -671,7 +673,7 @@ pub(crate) fn ask_owner(shared: &Shared, cfg: &Config, it: &Item) {
     // #447 part 3: this worker's chat comes through the hub's bot.
     if crate::hub_report::leave_chat_to_hub(
         shared,
-        cfg,
+        &cfg,
         "",
         &target.encode(),
         &text,
@@ -686,7 +688,6 @@ pub(crate) fn ask_owner(shared: &Shared, cfg: &Config, it: &Item) {
     }
     #[cfg(not(test))]
     {
-        let cfg = cfg.clone();
         let spawned = std::thread::Builder::new()
             .name("atr-items-ask".into())
             .spawn(move || send(&cfg, &target, text, markup));
