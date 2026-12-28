@@ -621,6 +621,11 @@ fn add_process_fields(shared: &Shared, cfg: &Config, v: &mut Value) {
     if crate::items::enabled(cfg) {
         v["items"] = crate::items::dashboard_view(&shared.db, Timestamp::now(), &|t| tz.format(t));
     }
+    // #675: each roster bot's usage today against its daily budget, for the
+    // roster page; omitted entirely without a `[[telegram.bot]]`.
+    if let Some(budgets) = crate::telegram::budget::dashboard_view(cfg, &shared.db) {
+        v["roster_budgets"] = budgets;
+    }
     // Hub: each worker's last pushed heartbeat. Worker: where it reports.
     v["hub_heartbeats"] = json!(crate::hub_report::hub_status_json(cfg, &shared.db));
     v["hub_report"] = json!(crate::hub_report::worker_status_json(cfg, &shared.db));

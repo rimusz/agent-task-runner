@@ -589,6 +589,17 @@ pub struct RawAssistantBot {
     /// Assistant provider for this bot. Empty = `[telegram.assistant]`.
     #[serde(default)]
     pub provider: String,
+    /// Daily budget (#675): chat turns a day. 0 = no limit.
+    #[serde(default)]
+    pub daily_turns: u64,
+    /// Daily budget (#675): input + output tokens a day, where the provider
+    /// reports them. 0 = no limit.
+    #[serde(default)]
+    pub daily_tokens: u64,
+    /// Daily budget (#675): tasks started from this bot's chats a day.
+    /// 0 = no limit.
+    #[serde(default)]
+    pub daily_tasks: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

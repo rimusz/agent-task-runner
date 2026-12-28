@@ -89,6 +89,10 @@ This pass is read-only: do not add ATR: lines; atr runs no command from it."
 
 fn queue(shared: &Shared, cfg: &Config, target: &Target) -> Result<()> {
     let key = target.assistant_key_pub();
+    // #675: a roster bot over its daily budget takes no new turn.
+    if let Some(why) = super::budget::refusal_for_key(shared, &key, super::budget::Gate::Turn) {
+        anyhow::bail!("{why}");
+    }
     // #673: the chat's roster bot workspace, and the row keeps that bot.
     let bot_cfg = cfg.for_key(&key);
     let fresh = super::assistant::ensure_assistant_repo(&bot_cfg)?;

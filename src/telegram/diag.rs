@@ -340,6 +340,10 @@ pub fn after_turn(shared: &Shared, key: &str, run_id: i64, answer: &str) -> Foll
     for why in &refused {
         results.push(("(refused)".into(), why.clone()));
     }
+    // #675: a roster bot over its daily budget takes no new turn.
+    if let Some(why) = super::budget::refusal_for_key(shared, key, super::budget::Gate::Turn) {
+        return Followup::Refused(vec![why]);
+    }
     let body = followup_body(&results);
     let task = shared.db.get_task(key).ok().flatten();
     let repo = task.as_ref().and_then(|t| t.repo.clone());

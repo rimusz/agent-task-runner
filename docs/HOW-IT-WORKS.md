@@ -634,6 +634,21 @@ token are told apart by chat id. Tasks a bot starts go through the normal
 create path (`/add`, `/code`, `/test`); there is no second queue, and bots do
 not message each other.
 
+Per-bot daily budgets (#675, optional; settings in
+[CONFIG.md](CONFIG.md#per-bot-daily-budgets)) are checked where a bot takes
+new work: before a chat turn is queued (a typed message, a watch incident, a
+suggestions pass, a `/diag` follow-up) and before `/add` creates a task.
+Usage is summed on demand from the state db since midnight in the display
+time zone: the runs that ran as the bot (`runs.bot`) count as turns, their
+input + output tokens plus those of every run of the tasks started from its
+chats (`tasks.bot`) as tokens, and those tasks as tasks started. At 80% of a
+limit the owner gets one alert per bot, limit and day (a `meta` marker per
+bot and limit holds the day it was sent); at 100% one more, and the bot
+answers its chat with the refusal instead of queuing. The alerts are also
+checked after every run of a bot's chat or task ends. A bot with no limit is
+never read, so a setup without budgets does exactly what it did before.
+`dashboard.json` `roster_budgets` shows each bot's usage against its budget.
+
 ## Tincan notifications
 
 `[notify.tincan]` is a second sink beside Telegram. It reuses the same

@@ -532,6 +532,14 @@ owner's env var, ok/warn/fail and days left without printing values.
   token_env/token_file set but no token is there`. Messages from that chat to
   the shared bot are skipped on purpose (one bot per chat;
   [CONFIG.md](CONFIG.md#assistant-roster)).
+- A roster bot answers `⛔ <name> has used its daily budget: …`: it reached
+  a `daily_turns`, `daily_tokens` or `daily_tasks` limit of its
+  `[[telegram.bot]]` entry. It takes work again after midnight in the display
+  time zone (`[ui] timezone`). To lift it today, raise or remove the limit in
+  the config (a running atr reloads it). `dashboard.json` `roster_budgets`
+  shows each bot's usage; the owner got an alert at 80% and at 100%
+  ([CONFIG.md](CONFIG.md#per-bot-daily-budgets)). A bot whose provider
+  reports no usage never reaches a token limit.
 - Bot silent, and `atr logs` shows `another atr process on this host already
   receives for this bot token`: the same token is turned on in two configs
   (on a host with a hub service, usually `config.toml` and `hub.toml`). Only
