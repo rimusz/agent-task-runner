@@ -779,6 +779,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         return outs;
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    // #673: the bot this run ran as; its reply's memory commands act on it.
+    let ran_as = shared.db.run_bot(run_id).ok().flatten().unwrap_or_default();
     // Never the run's outcome word: that once put a bare "success" in the
     // chat (#400). The scheduler already turns a run with no answer text
     // into `empty_reply`, so this is only a guard.
@@ -866,7 +868,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             .flatten()
         {
             outs.extend(routed);
-        } else if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
+        } else if let Some(pages) = crate::tgagent::try_pages_as(shared, chat, &cmd, Some(&ran_as))
+        {
             outs.extend(pages);
         } else if cmd == "/add" || cmd.starts_with("/add ") {
             outs.push(propose_add(&shared.config, &shared.db, chat, &cmd));

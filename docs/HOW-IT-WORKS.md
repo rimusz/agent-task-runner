@@ -621,7 +621,11 @@ bot's settings over the assistant ones: its name, persona, memory folder,
 workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`) and provider (its own
 first, then `[telegram.assistant] providers`). Skills stay one shared folder.
 A chat that moves to another bot in the config starts a fresh session rather
-than resuming the other bot's.
+than resuming the other bot's: before each turn the row is moved to the bot
+the config names now, unless a run of the old bot is still open (then the
+next turn moves it). Each assistant run records the bot it ran as
+(`runs.bot`), and its turn log and the memory commands in its reply stay with
+that bot.
 
 A bot with its own Telegram token gets its own long poll (one per token per
 host, like the shared bot); its chats are answered and messaged only through

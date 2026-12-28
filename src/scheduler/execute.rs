@@ -1252,7 +1252,14 @@ fn start_run_session(
         &provider.model,
         cfg.provider_run_cap(provider.max_parallel),
     )? {
-        Some(id) => id,
+        Some(id) => {
+            if assistant && !cfg.telegram.active_bot.is_empty() {
+                // #673: the reply of this run belongs to this bot.
+                db.set_run_bot(id, &cfg.telegram.active_bot)
+                    .or_log("db.set_run_bot");
+            }
+            id
+        }
         None => {
             tracing::info!("provider at limit; waiting");
             db.release_pool_slots(&key).or_log("db.release_pool_slots");

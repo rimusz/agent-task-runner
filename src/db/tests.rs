@@ -3401,6 +3401,10 @@ fn migrate_v16_assigns_existing_chats_to_the_default_bot() {
     assert_eq!(db.task_bot("missing").unwrap(), None);
     db.set_task_bot("tg42", "alpha").unwrap();
     assert_eq!(db.task_bot("tg42").unwrap().as_deref(), Some("alpha"));
+    let run = db.start_run("tg42", "claude", "m").unwrap();
+    assert_eq!(db.run_bot(run).unwrap().as_deref(), Some(""));
+    db.set_run_bot(run, "alpha").unwrap();
+    assert_eq!(db.run_bot(run).unwrap().as_deref(), Some("alpha"));
     drop(db);
     // Opening again runs nothing twice.
     let db = Db::open(&path).unwrap();

@@ -257,18 +257,12 @@ pub fn variable_tail(shared: &Shared, cfg: &Config, task_key: &str) -> String {
 }
 
 pub fn on_assistant_turn(config: &ConfigHandle, db: &Db, key: &str, run_id: i64, outcome: &str) {
-    // #673: the turn goes into the memory folder of the bot that ran it (the
-    // row's bot, recorded before the run), even if the config moved the chat
-    // since. A bot gone from the config gets no log line.
-    let base = config.snapshot();
-    let ran_as = db.task_bot(key).ok().flatten().unwrap_or_default();
-    let cfg = if ran_as.is_empty() {
-        base
-    } else {
-        match base.bot(&ran_as).cloned() {
-            Some(bot) => base.for_bot(Some(&bot)),
-            None => return,
-        }
+    // #673: the turn goes into the memory folder of the bot the run ran as
+    // (`runs.bot`), even if the config moved the chat since. A bot gone from
+    // the config gets no log line.
+    let ran_as = db.run_bot(run_id).ok().flatten().unwrap_or_default();
+    let Some(cfg) = config_as(&config.snapshot(), &ran_as) else {
+        return;
     };
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return;
@@ -409,17 +403,58 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
     }]
 }
 
+/// `base` laid out for the roster bot named `bot` (#673; `''` = the default
+/// assistant, unchanged). `None` when that bot is no longer configured.
+fn config_as(base: &Config, bot: &str) -> Option<Config> {
+    if bot.is_empty() {
+        return Some(base.clone());
+    }
+    base.bot(bot).map(|b| base.for_bot(Some(b)))
+}
+
 /// Typed commands and `ATR:` lines. `None` when the agent is off or the
 /// command is not an agent command (caller keeps today's path).
 pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>> {
+    try_pages_as(shared, chat, raw, None)
+}
+
+/// [`try_pages`] for `ATR:` lines of a reply (#673): `ran_as` is the bot the
+/// run ran as (`runs.bot`), so a memory command in the reply acts on that
+/// bot's memory even when the chat moved to another bot meanwhile. `None` =
+/// a typed command: the chat's bot as the config says now.
+pub fn try_pages_as(
+    shared: &Shared,
+    chat: i64,
+    raw: &str,
+    ran_as: Option<&str>,
+) -> Option<Vec<Outgoing>> {
     // #673: `/memory`, `/remember`, `/soul`, `/whoami` … act on the chat's bot.
-    let cfg = shared
-        .config
-        .snapshot()
-        .with_bot_for_key(&crate::telegram::assistant_task_key(chat));
-    if !cfg.telegram.agent.enabled {
+    let base = shared.config.snapshot();
+    if !base.telegram.agent.enabled {
         return None;
     }
+    let cfg = match ran_as {
+        None => base.with_bot_for_key(&crate::telegram::assistant_task_key(chat)),
+        Some(bot) => match config_as(&base, bot) {
+            Some(cfg) => cfg,
+            None if !matches!(
+                crate::telegram::strip_bot_mention(raw)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(""),
+                "/remember" | "/forget" | "/memory" | "/note" | "/soul" | "/whoami"
+            ) =>
+            {
+                return None
+            }
+            None => {
+                return Some(one(
+                    chat,
+                    format!("the assistant {bot:?} is no longer configured; nothing was changed"),
+                ))
+            }
+        },
+    };
     let text = crate::telegram::strip_bot_mention(raw);
     let mut parts = text.split_whitespace();
     let cmd = parts.next().unwrap_or("");
