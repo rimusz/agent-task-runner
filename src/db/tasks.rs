@@ -632,6 +632,16 @@ impl Db {
         Ok(())
     }
 
+    /// A task's source repo / workspace path. Does not touch `updated`.
+    pub fn set_task_repo(&self, key: &str, repo: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET repo = ?1 WHERE key = ?2",
+            params![repo, key],
+        )?;
+        Ok(())
+    }
+
     /// The roster bot of a task row (`None` when there is no such row).
     pub fn task_bot(&self, key: &str) -> Result<Option<String>> {
         let conn = self.lock();

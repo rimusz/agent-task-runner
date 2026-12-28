@@ -413,6 +413,34 @@ pub(super) fn handle_assistant_cmd<'a>(
     }
 }
 
+/// Make a chat session row match the roster bot `cfg` was laid out for
+/// (#673): its workspace, and, when the row belonged to another bot, no
+/// session of that bot and the new bot's name. Called before a typed turn is
+/// queued and again before any assistant turn runs (so watch and
+/// suggestions turns, and turns queued before a config change, follow the
+/// config too). A no-op for the default assistant on a row that never had a
+/// bot, so with no roster nothing changes.
+pub fn reconcile_bot(db: &Db, cfg: &Config, key: &str) -> Result<()> {
+    let stored = db.task_bot(key)?.unwrap_or_default();
+    let bot = cfg.telegram.active_bot.as_str();
+    if stored.is_empty() && bot.is_empty() {
+        return Ok(());
+    }
+    let Some(task) = db.get_task(key)? else {
+        return Ok(());
+    };
+    let want = ensure_assistant_repo(cfg)?.display().to_string();
+    if task.repo.as_deref() != Some(want.as_str()) {
+        db.set_task_repo(key, &want)?;
+    }
+    if stored != bot {
+        tracing::info!(key, from = %stored, to = bot, "chat moved to another roster bot; starting a fresh session");
+        db.clear_task_sessions(key)?;
+        db.set_task_bot(key, bot)?;
+    }
+    Ok(())
+}
+
 pub fn ensure_assistant_repo(cfg: &Config) -> Result<PathBuf> {
     // #673: each roster bot has its own workspace (its persona README).
     let path = match cfg.bot(&cfg.telegram.active_bot) {
@@ -471,18 +499,8 @@ pub(super) fn handle_assistant(
     // #673: a session another bot started (the chat moved to another bot in
     // the config) is never resumed by this one.
     let bot = cfg.telegram.active_bot.as_str();
-    if shared
-        .db
-        .task_bot(&key)
-        .ok()
-        .flatten()
-        .is_some_and(|was| was != bot)
-    {
-        tracing::info!(key = %key, bot, "chat moved to another roster bot; starting a fresh session");
-        shared
-            .db
-            .clear_task_sessions(&key)
-            .or_log("db.clear_task_sessions");
+    if let Err(e) = reconcile_bot(&shared.db, &cfg, &key) {
+        return fail(chat, e);
     }
     let existing_sid = if pin.is_empty() {
         None

@@ -31,8 +31,8 @@ pub struct AssistantBot {
     /// built-in persona with this bot's name.
     pub persona_file: PathBuf,
     /// Memory folder (`MEMORY.md`, the turn log, `SOUL.md`). Empty in config =
-    /// `<worktree_root>/_src/assistant-<name>/memory`; never shared with the
-    /// default assistant.
+    /// `<worktree_root>/_src/assistant-bots/<name>/memory`; never shared with
+    /// the default assistant.
     pub memory_dir: PathBuf,
     /// Telegram chat ids this bot answers.
     pub telegram_chats: Vec<i64>,
@@ -77,12 +77,42 @@ impl AssistantBot {
     }
 
     /// The bot's assistant workspace (a scratch git repo, like
-    /// `<worktree_root>/_src/assistant` for the default assistant).
+    /// `<worktree_root>/_src/assistant` for the default assistant). Under
+    /// its own `assistant-bots` folder, so no bot name can land on another
+    /// `_src` folder (such as the shared brain's `assistant-brain`).
     pub fn workspace(&self, worktree_root: &Path) -> PathBuf {
-        worktree_root
-            .join("_src")
-            .join(format!("assistant-{}", self.name))
+        bots_root(worktree_root).join(&self.name)
     }
+}
+
+/// `<worktree_root>/_src/assistant-bots`: the folder of every roster bot's
+/// workspace and default memory folder.
+fn bots_root(worktree_root: &Path) -> PathBuf {
+    worktree_root.join("_src").join("assistant-bots")
+}
+
+/// A token file path as one spelling of that file: `~` expanded and `.` /
+/// `..` folded, so `/a/./t` and `/a/t` are the same source. Empty stays empty.
+fn token_file_id(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let p = expand_path(raw);
+    if let Ok(real) = p.canonicalize() {
+        return real.display().to_string();
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.display().to_string()
 }
 
 /// A bot name is short and safe in a path and a log line.
@@ -152,19 +182,20 @@ pub(super) fn parse_bots(
         }
         let token_env = r.token_env.trim().to_string();
         let token_file = r.token_file.trim().to_string();
+        let file_id = token_file_id(&token_file);
         if !token_env.is_empty() && token_env == shared_token_env.trim() {
             bail!(
                 "[[telegram.bot]] {name:?}: token_env {token_env:?} is the shared [telegram] bot_token_env; leave it empty to use the shared bot"
             );
         }
-        if !token_file.is_empty() && token_file == shared_token_file.trim() {
+        if !file_id.is_empty() && file_id == token_file_id(shared_token_file) {
             bail!(
                 "[[telegram.bot]] {name:?}: token_file is the shared [telegram] token_file; leave it empty to use the shared bot"
             );
         }
         for other in &out {
             if (!token_env.is_empty() && token_env == other.token_env)
-                || (!token_file.is_empty() && token_file == other.token_file)
+                || (!file_id.is_empty() && file_id == token_file_id(&other.token_file))
             {
                 bail!(
                     "[[telegram.bot]] {:?} and {name:?} use the same Telegram token source; each own token belongs to one bot",
@@ -173,10 +204,7 @@ pub(super) fn parse_bots(
             }
         }
         let memory_dir = match r.memory_dir.trim() {
-            "" => worktree_root
-                .join("_src")
-                .join(format!("assistant-{name}"))
-                .join("memory"),
+            "" => bots_root(worktree_root).join(&name).join("memory"),
             d => expand_path(d),
         };
         out.push(AssistantBot {
@@ -342,6 +370,22 @@ impl Config {
         }
     }
 
+    /// The list the scheduler picks an assistant turn's provider from: the
+    /// [`Self::assistant_order_for`] list, or, for a roster bot whose own
+    /// `provider` is its only choice (no shared fallback list), that one
+    /// provider. So a turn no typed message pinned (watch, suggestions) still
+    /// starts on the bot's provider. The default assistant is unchanged.
+    pub fn assistant_pick_order(&self, key: &str) -> Vec<String> {
+        let order = self.assistant_order_for(key);
+        if !order.is_empty() {
+            return order;
+        }
+        match self.bot_for_key(key).filter(|b| !b.provider.is_empty()) {
+            Some(bot) => vec![bot.provider.clone()],
+            None => order,
+        }
+    }
+
     fn apply_bot(&mut self, bot: &AssistantBot) {
         let t = &mut self.telegram;
         t.active_bot = bot.name.clone();
@@ -441,7 +485,7 @@ provider = "claude"
         let beta = &cfg.telegram.bots[1];
         assert_eq!(
             beta.memory_dir,
-            PathBuf::from("/home/user/atr/_src/assistant-beta/memory"),
+            PathBuf::from("/home/user/atr/_src/assistant-bots/beta/memory"),
             "an unset memory folder is the bot's own, never the default assistant's"
         );
         assert!(beta.persona_file.as_os_str().is_empty());
@@ -449,7 +493,7 @@ provider = "claude"
         assert_eq!(beta.provider, "claude");
         assert_eq!(
             beta.workspace(&cfg.worktree_root),
-            PathBuf::from("/home/user/atr/_src/assistant-beta")
+            PathBuf::from("/home/user/atr/_src/assistant-bots/beta")
         );
     }
 
@@ -607,5 +651,47 @@ provider = "claude"
             load("[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [5]\nprovider = \"nope\"\n")
                 .unwrap();
         assert_eq!(cfg.for_key("tg5").telegram.assistant.provider, "nope");
+    }
+
+    #[test]
+    fn the_same_token_file_spelled_twice_fails() {
+        let err = load(
+            "[[telegram.bot]]\nname = \"alpha\"\ntoken_file = \"/home/user/t\"\n[[telegram.bot]]\nname = \"beta\"\ntoken_file = \"/home/user/./x/../t\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("same Telegram token source"), "{err}");
+        let cfg = parse_config_toml(&format!(
+            "worktree_root = \"/home/user/atr\"\n[telegram]\ntoken_file = \"/home/user/tg-token\"\n[[telegram.bot]]\nname = \"alpha\"\ntoken_file = \"/home/user/./tg-token\"\n{PROVIDERS}"
+        ));
+        let err = cfg.unwrap_err().to_string();
+        assert!(err.contains("shared [telegram] token_file"), "{err}");
+    }
+
+    #[test]
+    fn no_bot_name_lands_on_another_src_folder() {
+        let cfg = load("[[telegram.bot]]\nname = \"brain\"\n").unwrap();
+        let brain = &cfg.telegram.bots[0];
+        assert_ne!(
+            brain.workspace(&cfg.worktree_root),
+            cfg.telegram.agent.shared_brain.dir
+        );
+        assert!(!brain
+            .memory_dir
+            .starts_with(&cfg.telegram.agent.shared_brain.dir));
+    }
+
+    #[test]
+    fn a_bot_with_only_its_own_provider_is_picked_on_it() {
+        let cfg = load(
+            "[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [5]\nprovider = \"claude\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.assistant_pick_order("tg5"), vec!["claude"]);
+        // The default assistant keeps its own order.
+        assert_eq!(cfg.assistant_pick_order("tg42"), cfg.assistant_order());
+        let listed = load(ROSTER).unwrap();
+        assert_eq!(listed.assistant_pick_order("tg202"), vec!["claude", "grok"]);
+        assert_eq!(listed.assistant_pick_order("tg101"), vec!["grok", "claude"]);
     }
 }

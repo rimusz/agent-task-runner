@@ -31,7 +31,7 @@ fn each_chat_goes_to_its_own_bot() {
     assert_eq!(out[0].text, "⏳ alpha is thinking…");
     assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("alpha"));
     assert!(
-        workspace_of(&shared, "tg7").ends_with("_src/assistant-alpha"),
+        workspace_of(&shared, "tg7").ends_with("_src/assistant-bots/alpha"),
         "{}",
         workspace_of(&shared, "tg7")
     );
@@ -39,7 +39,7 @@ fn each_chat_goes_to_its_own_bot() {
     let out = handle_update(&shared, &msg(8, "hello")).unwrap();
     assert_eq!(out[0].text, "⏳ beta is thinking…");
     assert_eq!(shared.db.task_bot("tg8").unwrap().as_deref(), Some("beta"));
-    assert!(workspace_of(&shared, "tg8").ends_with("_src/assistant-beta"));
+    assert!(workspace_of(&shared, "tg8").ends_with("_src/assistant-bots/beta"));
 
     // A chat that matches no bot keeps the single assistant.
     let out = handle_update(&shared, &msg(42, "hello")).unwrap();
@@ -78,9 +78,18 @@ fn a_bot_with_its_own_token_sends_through_it() {
     std::env::set_var("ATR_TEST_TG_TOKEN_BETA", "tok-beta");
     let shared = harness_shared_with(ROSTER);
     let cfg = shared.config.read().telegram.clone();
-    assert_eq!(chat_token(&cfg, "tok-secret", 8), "tok-beta");
-    assert_eq!(chat_token(&cfg, "tok-secret", 7), "tok-secret");
-    assert_eq!(chat_token(&cfg, "tok-secret", 42), "tok-secret");
+    assert_eq!(
+        chat_token(&cfg, "tok-secret", 8).as_deref(),
+        Some("tok-beta")
+    );
+    assert_eq!(
+        chat_token(&cfg, "tok-secret", 7).as_deref(),
+        Some("tok-secret")
+    );
+    assert_eq!(
+        chat_token(&cfg, "tok-secret", 42).as_deref(),
+        Some("tok-secret")
+    );
     // Its updates are answered with its own settings.
     let beta = telegram_cfg_for_update(&shared.config, &msg(8, "hi"));
     assert_eq!(bot_token(&beta).as_deref(), Some("tok-beta"));
@@ -122,7 +131,10 @@ fn no_roster_keeps_the_single_assistant() {
     extend_assistant_prefix(&cfg.clone().with_bot_for_key("tg42"), &mut after);
     assert_eq!(before, after);
     assert_eq!(served_chats(&cfg.telegram), allowed_chats(&cfg.telegram));
-    assert_eq!(chat_token(&cfg.telegram, "tok-secret", 42), "tok-secret");
+    assert_eq!(
+        chat_token(&cfg.telegram, "tok-secret", 42).as_deref(),
+        Some("tok-secret")
+    );
     assert_eq!(
         crate::telegram::roster::offset_key(cfg.telegram_poller_for_chat(42)),
         "telegram_offset"
@@ -154,5 +166,68 @@ fn a_bot_turn_carries_its_own_persona_and_memory() {
     assert_eq!(
         cfg.for_key("tg7").telegram.agent.memory.dir,
         root.join("alpha-memory")
+    );
+}
+
+#[test]
+fn an_own_token_chat_never_falls_back_to_the_shared_token() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        "[telegram.assistant]\nenabled = true\n[[telegram.bot]]\nname = \"gamma\"\ntelegram_chats = [9]\ntoken_env = \"ATR_TEST_TG_TOKEN_UNSET_GAMMA\"\n",
+    );
+    std::env::remove_var("ATR_TEST_TG_TOKEN_UNSET_GAMMA");
+    let cfg = shared.config.read().telegram.clone();
+    assert!(chat_token(&cfg, "tok-secret", 9).is_none());
+    assert_eq!(token_for_chat(&cfg, 9), None);
+    assert_eq!(token_for_chat(&cfg, 42).as_deref(), Some("tok-secret"));
+}
+
+#[test]
+fn a_turn_queued_by_another_path_follows_the_chats_bot() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ROSTER);
+    // As watch or suggestions queue it: the default workspace, no bot.
+    let cfg = shared.config.snapshot();
+    let default_ws = ensure_assistant_repo(&cfg).unwrap();
+    shared
+        .db
+        .upsert_task("tg7", &default_ws.display().to_string(), None)
+        .unwrap();
+    shared
+        .db
+        .set_provider_session("tg7", Some("claude"), Some("sid-default"))
+        .unwrap();
+    reconcile_bot(&shared.db, &cfg.for_key("tg7"), "tg7").unwrap();
+    assert!(workspace_of(&shared, "tg7").ends_with("_src/assistant-bots/alpha"));
+    assert_eq!(shared.db.task_bot("tg7").unwrap().as_deref(), Some("alpha"));
+    assert_eq!(shared.db.task_session("tg7", "claude").unwrap(), None);
+    // The default assistant's own rows are never touched.
+    shared
+        .db
+        .upsert_task("tg42", "/somewhere/else", None)
+        .unwrap();
+    reconcile_bot(&shared.db, &cfg.for_key("tg42"), "tg42").unwrap();
+    assert_eq!(workspace_of(&shared, "tg42"), "/somewhere/else");
+}
+
+#[test]
+fn a_memory_confirm_is_refused_after_the_chat_moved_to_another_bot() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(ROSTER);
+    let id = insert_pending(
+        7,
+        Action::Agent(crate::tgagent::AgentAction::Forget { n: 1 }, "beta".into()),
+    );
+    let cb = json!({"callback_query":{
+        "id": "cb-1",
+        "from": {"id": 7},
+        "data": format!("y:{id}"),
+        "message": {"message_id": 55, "chat": {"id": 7, "type": "private"}}
+    }});
+    let out = handle_update(&shared, &cb).unwrap();
+    assert!(
+        out[0].text.contains("now talks to another assistant"),
+        "{}",
+        out[0].text
     );
 }

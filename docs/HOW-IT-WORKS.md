@@ -618,7 +618,7 @@ single assistant, exactly as without a roster.
 The chat session stays one task per chat (`tg<chat>`, `sl_<channel>…`); its
 row records the bot (`tasks.bot`). When a turn runs, the scheduler lays the
 bot's settings over the assistant ones: its name, persona, memory folder,
-workspace (`<worktree_root>/_src/assistant-<name>`) and provider (its own
+workspace (`<worktree_root>/_src/assistant-bots/<name>`) and provider (its own
 first, then `[telegram.assistant] providers`). Skills stay one shared folder.
 A chat that moves to another bot in the config starts a fresh session rather
 than resuming the other bot's.

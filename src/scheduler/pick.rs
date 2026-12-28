@@ -253,7 +253,7 @@ pub(super) fn pick_detail_excluding(
     // wins over the list. This list is unchanged by class labels.
     let assistant_order =
         if crate::telegram::is_assistant_key(&task.key) && task.provider_hint.is_empty() {
-            cfg.assistant_order_for(&task.key)
+            cfg.assistant_pick_order(&task.key)
         } else {
             Vec::new()
         };

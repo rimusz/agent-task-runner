@@ -308,6 +308,11 @@ async fn prepare_task_and_provider(
     if crate::tui::is_tui_key(&key) {
         crate::tui::apply_session_knobs(&mut provider, &shared.db, &key);
     }
+    if assistant {
+        // #673: the row follows the chat's bot as the config says now
+        // (workspace, sessions), whichever path queued the turn.
+        crate::telegram::reconcile_bot(&shared.db, &cfg, &key)?;
+    }
     let mut task = shared
         .db
         .get_task(&key)?

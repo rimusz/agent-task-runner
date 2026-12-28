@@ -354,12 +354,15 @@ pub(super) fn fail(chat: i64, e: anyhow::Error) -> Outgoing {
     }
 }
 
+/// `bot` is the roster bot (#673) the preview was made for
+/// ([`crate::config::DEFAULT_BOT`] for the single assistant).
 pub(crate) fn confirm_agent(
+    bot: &str,
     chat: i64,
     action: crate::tgagent::AgentAction,
     prompt: &str,
 ) -> Outgoing {
-    confirm(chat, Action::Agent(action), prompt)
+    confirm(chat, Action::Agent(action, bot.to_string()), prompt)
 }
 
 const CONFIRM_BUTTON_LIMIT: usize = 32;
@@ -426,13 +429,13 @@ impl Action {
             Action::Shared(SharedAction::RepoAdd { .. }) => "Add repo".into(),
             Action::Shared(SharedAction::RepoRemove(name)) => format!("Remove {name}"),
             Action::Shared(SharedAction::RepoNotify { name, .. }) => format!("Save {name} notify"),
-            Action::Agent(AgentAction::Remember { .. }) => "Remember fact".into(),
-            Action::Agent(AgentAction::Forget { n }) => format!("Forget #{n}"),
-            Action::Agent(AgentAction::Label { label, .. }) => format!("Add {label}"),
-            Action::Agent(AgentAction::Note { topic, .. }) => format!("Save {topic} note"),
-            Action::Agent(AgentAction::Soul { replace: true, .. }) => "Replace SOUL".into(),
-            Action::Agent(AgentAction::Soul { replace: false, .. }) => "Add to SOUL".into(),
-            Action::Agent(AgentAction::BrainNote { .. }) => "Write & push".into(),
+            Action::Agent(AgentAction::Remember { .. }, _) => "Remember fact".into(),
+            Action::Agent(AgentAction::Forget { n }, _) => format!("Forget #{n}"),
+            Action::Agent(AgentAction::Label { label, .. }, _) => format!("Add {label}"),
+            Action::Agent(AgentAction::Note { topic, .. }, _) => format!("Save {topic} note"),
+            Action::Agent(AgentAction::Soul { replace: true, .. }, _) => "Replace SOUL".into(),
+            Action::Agent(AgentAction::Soul { replace: false, .. }, _) => "Add to SOUL".into(),
+            Action::Agent(AgentAction::BrainNote { .. }, _) => "Write & push".into(),
         };
         clip_button_label(label)
     }
@@ -487,15 +490,18 @@ impl Action {
             Action::Shared(SharedAction::RepoAdd { github, .. }) => format!("Add repo {github}"),
             Action::Shared(SharedAction::RepoRemove(n)) => format!("Remove repo {n}"),
             Action::Shared(SharedAction::RepoNotify { name, .. }) => format!("Set {name} notify"),
-            Action::Agent(AgentAction::Remember { .. }) => "Remember fact".into(),
-            Action::Agent(AgentAction::Forget { n }) => format!("Forget fact #{n}"),
-            Action::Agent(AgentAction::Label {
-                repo, issue, label, ..
-            }) => format!("Add {label} to {repo}#{issue}"),
-            Action::Agent(AgentAction::Note { topic, .. }) => format!("Save note in {topic}.md"),
-            Action::Agent(AgentAction::Soul { replace: true, .. }) => "Replace SOUL.md".into(),
-            Action::Agent(AgentAction::Soul { replace: false, .. }) => "Add to SOUL.md".into(),
-            Action::Agent(AgentAction::BrainNote { file, .. }) => {
+            Action::Agent(AgentAction::Remember { .. }, _) => "Remember fact".into(),
+            Action::Agent(AgentAction::Forget { n }, _) => format!("Forget fact #{n}"),
+            Action::Agent(
+                AgentAction::Label {
+                    repo, issue, label, ..
+                },
+                _,
+            ) => format!("Add {label} to {repo}#{issue}"),
+            Action::Agent(AgentAction::Note { topic, .. }, _) => format!("Save note in {topic}.md"),
+            Action::Agent(AgentAction::Soul { replace: true, .. }, _) => "Replace SOUL.md".into(),
+            Action::Agent(AgentAction::Soul { replace: false, .. }, _) => "Add to SOUL.md".into(),
+            Action::Agent(AgentAction::BrainNote { file, .. }, _) => {
                 format!("Write to shared brain {file}")
             }
         }
@@ -1096,11 +1102,17 @@ pub(super) fn handle_callback_with_text(
         }
         Action::Hub(action) => super::hub_cmds::apply(shared, action),
         Action::Shared(action) => super::shared_cmds::apply(shared, action),
-        Action::Agent(action) => crate::tgagent::apply_confirmed_result(
-            &shared.config,
-            &assistant_task_key(chat),
-            action,
-        ),
+        Action::Agent(action, bot) => {
+            let key = assistant_task_key(chat);
+            if shared.config.read().bot_name_for_key(&key) == bot {
+                crate::tgagent::apply_confirmed_result(&shared.config, &key, action)
+            } else {
+                Err(
+                    "This chat now talks to another assistant; nothing was changed. Ask again."
+                        .into(),
+                )
+            }
+        }
     };
     let secrets: Vec<&str> = redact.iter().map(String::as_str).collect();
     let mut out = match outcome {

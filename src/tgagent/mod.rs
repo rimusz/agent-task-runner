@@ -257,8 +257,19 @@ pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
 }
 
 pub fn on_assistant_turn(config: &ConfigHandle, db: &Db, key: &str, run_id: i64, outcome: &str) {
-    // #673: the turn goes into its roster bot's memory folder.
-    let cfg = config.snapshot().with_bot_for_key(key);
+    // #673: the turn goes into the memory folder of the bot that ran it (the
+    // row's bot, recorded before the run), even if the config moved the chat
+    // since. A bot gone from the config gets no log line.
+    let base = config.snapshot();
+    let ran_as = db.task_bot(key).ok().flatten().unwrap_or_default();
+    let cfg = if ran_as.is_empty() {
+        base
+    } else {
+        match base.bot(&ran_as).cloned() {
+            Some(bot) => base.for_bot(Some(&bot)),
+            None => return,
+        }
+    };
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return;
     }
@@ -428,6 +439,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
                 }
                 match memory::accept_text(rest) {
                     Ok(clean) => Some(vec![crate::telegram::confirm_agent(
+                        &cfg.telegram.active_bot,
                         chat,
                         AgentAction::Remember {
                             text: clean.clone(),
@@ -453,6 +465,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
             }
             match memory::preview_fact(&cfg, n) {
                 Ok(fact) => Some(vec![crate::telegram::confirm_agent(
+                    &cfg.telegram.active_bot,
                     chat,
                     AgentAction::Forget { n },
                     &format!("Forget fact {n}?\n{fact}"),
@@ -478,6 +491,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
                 }
                 return Some(match memory::accept_text(&rest) {
                     Ok(clean) => vec![crate::telegram::confirm_agent(
+                        &cfg.telegram.active_bot,
                         chat,
                         AgentAction::Note {
                             topic: topic.to_string(),
@@ -525,6 +539,7 @@ fn soul_command(chat: i64, cfg: &Config, args: Vec<&str>) -> Vec<Outgoing> {
                 format!("Add this line to SOUL.md?\n{clean}")
             };
             vec![crate::telegram::confirm_agent(
+                &cfg.telegram.active_bot,
                 chat,
                 AgentAction::Soul {
                     text: clean,
@@ -562,6 +577,7 @@ fn brain_command(chat: i64, cfg: &Config, args: Vec<&str>) -> Vec<Outgoing> {
             }
             match memory::accept_text(&rest.join(" ")) {
                 Ok(clean) => vec![crate::telegram::confirm_agent(
+                    &cfg.telegram.active_bot,
                     chat,
                     AgentAction::BrainNote {
                         file: file.to_string(),
@@ -620,6 +636,7 @@ fn label_proposal(_shared: &Shared, chat: i64, cfg: &Config, text: &str) -> Vec<
     };
     match label::proposal(cfg, repo, issue_n, label) {
         Ok(summary) => vec![crate::telegram::confirm_agent(
+            &cfg.telegram.active_bot,
             chat,
             AgentAction::Label {
                 repo: repo.to_string(),
@@ -643,6 +660,7 @@ pub fn proof_label_confirm(
 ) -> Vec<Outgoing> {
     match label::proposal(cfg, repo, issue, label) {
         Ok(summary) => vec![crate::telegram::confirm_agent(
+            &cfg.telegram.active_bot,
             chat,
             AgentAction::Label {
                 repo: repo.to_string(),

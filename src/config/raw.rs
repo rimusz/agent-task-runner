@@ -571,7 +571,7 @@ pub struct RawAssistantBot {
     /// Persona file. Empty = `SOUL.md` in `memory_dir`, else the built-in persona.
     #[serde(default)]
     pub persona_file: String,
-    /// Memory folder. Empty = `<worktree_root>/_src/assistant-<name>/memory`.
+    /// Memory folder. Empty = `<worktree_root>/_src/assistant-bots/<name>/memory`.
     #[serde(default)]
     pub memory_dir: String,
     /// Telegram chat ids this bot answers.

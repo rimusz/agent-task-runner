@@ -55,7 +55,7 @@ pub use assistant::{
     assistant_snapshot_timed, assistant_stable_suffix, assistant_task_key, chat_from_assistant_key,
     commit_snapshot_hash, deliver_assistant_result, ensure_assistant_repo, ensure_host_dir,
     extend_assistant_prefix, is_assistant_key, note_doctor_report, parse_atr_commands,
-    run_diag_followup, thread_from_assistant_key,
+    reconcile_bot, run_diag_followup, thread_from_assistant_key,
 };
 use assistant::{
     handle_assistant, handle_assistant_cmd, handle_at_provider, handle_new, parse_at_provider,
@@ -580,7 +580,9 @@ pub(super) enum Action {
     /// Shared config edits (`/config class ...`, `/config repo ...`).
     Shared(shared_cmds::SharedAction),
     /// Telegram agent Confirm (`/forget`, `/label`). Only built when the agent is on.
-    Agent(crate::tgagent::AgentAction),
+    /// The second field is the roster bot (#673) whose memory the preview
+    /// showed; the tap is refused when the chat has moved to another bot.
+    Agent(crate::tgagent::AgentAction, String),
 }
 
 pub(super) struct Pending {
@@ -626,15 +628,33 @@ pub fn bot_token(cfg: &TelegramConfig) -> Option<String> {
 }
 
 /// The token to reach `chat` with (#673): the own token of the roster bot
-/// that owns `chat` when it has one, else `token`. With no roster this is
-/// always `token`.
-pub(crate) fn chat_token<'a>(cfg: &TelegramConfig, token: &'a str, chat: i64) -> Cow<'a, str> {
+/// that owns `chat` when it has one, else `token`. `None` when that bot's
+/// own token is missing: its chats are never reached through the shared bot.
+/// With no roster this is always `token`.
+pub(crate) fn chat_token<'a>(
+    cfg: &TelegramConfig,
+    token: &'a str,
+    chat: i64,
+) -> Option<Cow<'a, str>> {
+    match own_token_bot(cfg, chat) {
+        Some(bot) => bot.own_token().map(Cow::Owned),
+        None => Some(Cow::Borrowed(token)),
+    }
+}
+
+/// [`bot_token`] for a send to `chat` (#673): a roster bot's own token for
+/// its chats (`None` when it is missing), else the shared token.
+pub(crate) fn token_for_chat(cfg: &TelegramConfig, chat: i64) -> Option<String> {
+    match own_token_bot(cfg, chat) {
+        Some(bot) => bot.own_token(),
+        None => bot_token(cfg),
+    }
+}
+
+fn own_token_bot(cfg: &TelegramConfig, chat: i64) -> Option<&crate::config::AssistantBot> {
     cfg.bots
         .iter()
         .find(|b| b.has_own_token() && b.telegram_chats.contains(&chat))
-        .and_then(|b| b.own_token())
-        .map(Cow::Owned)
-        .unwrap_or(Cow::Borrowed(token))
 }
 
 pub(super) fn read_secret_file(path: &str) -> Option<String> {
@@ -1254,7 +1274,7 @@ fn confirm_is_open_pr(update: &Value) -> bool {
     confirm_tap_matches(update, |a| {
         matches!(
             a,
-            Action::OpenPr { .. } | Action::Agent(crate::tgagent::AgentAction::BrainNote { .. })
+            Action::OpenPr { .. } | Action::Agent(crate::tgagent::AgentAction::BrainNote { .. }, _)
         )
     })
 }

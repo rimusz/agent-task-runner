@@ -3468,3 +3468,16 @@ fn items_and_automations_from_before_the_roster_belong_to_the_default_bot() {
         assert_eq!(bots, vec!["", ""], "{table}");
     }
 }
+
+/// #673: adding the `bot` column twice (two processes racing on one db) is
+/// not an error, and only the two roster tables are accepted.
+#[test]
+fn ensure_bot_column_is_idempotent_and_takes_only_its_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("state.db")).unwrap();
+    db.item_create("x", "", "tg:42").unwrap();
+    let conn = db.lock();
+    super::ensure_bot_column(&conn, "items").unwrap();
+    super::ensure_bot_column(&conn, "items").unwrap();
+    assert!(super::ensure_bot_column(&conn, "tasks; DROP TABLE tasks").is_err());
+}

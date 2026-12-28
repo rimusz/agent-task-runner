@@ -19,7 +19,7 @@ pub(super) fn send_all(config: &ConfigHandle, text: &str, markup: Option<Value>)
 }
 
 pub(super) fn send_one(cfg: &TelegramConfig, chat_id: i64, text: &str, markup: Option<Value>) {
-    let Some(token) = bot_token(cfg) else {
+    let Some(token) = token_for_chat(cfg, chat_id) else {
         return;
     };
     let body = sanitize(text, &[&token]);
@@ -36,7 +36,7 @@ pub(super) fn send_one_markdown_footer(
     markup: Option<Value>,
     footer_html: Option<&str>,
 ) {
-    let Some(token) = bot_token(cfg) else {
+    let Some(token) = token_for_chat(cfg, chat_id) else {
         return;
     };
     let body = sanitize_full(text, &[&token]);
@@ -90,7 +90,10 @@ pub(super) fn send_document(
     caption: &str,
 ) -> std::result::Result<(), String> {
     // #673: a chat of a roster bot with its own token goes through that token.
-    let token: &str = &chat_token(cfg, token, chat_id);
+    let Some(token) = chat_token(cfg, token, chat_id) else {
+        return Err("telegram bot token unset".into());
+    };
+    let token: &str = &token;
     let url = format!("{}/bot{}/sendDocument", api_base(cfg), token);
     let (ct, body) = crate::telegram_health::multipart_document_in(
         chat_id,
@@ -160,7 +163,11 @@ pub(crate) fn send_alert_to_chat_once_timeout(
     } else {
         cfg.prefix.as_str()
     };
-    let token = chat_token(cfg, &token, chat_id).into_owned();
+    let Some(token) = chat_token(cfg, &token, chat_id).map(Cow::into_owned) else {
+        return crate::notify::DeliveryOutcome::PermanentOrAmbiguous(
+            "telegram bot token unset".into(),
+        );
+    };
     let body = sanitize(&format!("{prefix} {text}"), &[&token]);
     let url = format!("{}/bot{}/sendMessage", api_base(cfg), token);
     let payload = json!({
@@ -266,7 +273,10 @@ pub(super) fn send_message_draft(
     }
     *last = Some(now);
     // #673: a chat of a roster bot with its own token goes through that token.
-    let token: &str = &chat_token(cfg, token, chat_id);
+    let Some(token) = chat_token(cfg, token, chat_id) else {
+        return false;
+    };
+    let token: &str = &token;
     let url = format!("{}/bot{}/sendMessageDraft", api_base(cfg), token);
     let payload = draft_payload(chat_id, draft_id, text, parse_mode, current_thread());
     match crate::util::ureq_agent(Duration::from_secs(10))
@@ -311,7 +321,10 @@ pub(super) fn send_message_mode(
     parse_mode: Option<&str>,
 ) -> std::result::Result<Option<i64>, String> {
     // #673: a chat of a roster bot with its own token goes through that token.
-    let token: &str = &chat_token(cfg, token, chat_id);
+    let Some(token) = chat_token(cfg, token, chat_id) else {
+        return Err("telegram bot token unset".into());
+    };
+    let token: &str = &token;
     let url = format!("{}/bot{}/sendMessage", api_base(cfg), token);
     let mut payload = json!({
         "chat_id": chat_id,
@@ -365,7 +378,10 @@ pub(super) fn send_chat_action(
         return false;
     };
     // #673: a chat of a roster bot with its own token goes through that token.
-    let token: &str = &chat_token(cfg, token, chat_id);
+    let Some(token) = chat_token(cfg, token, chat_id) else {
+        return false;
+    };
+    let token: &str = &token;
     let url = format!("{}/bot{}/sendChatAction", api_base(cfg), token);
     match crate::util::ureq_agent(Duration::from_secs(10))
         .post(&url)
@@ -389,7 +405,10 @@ pub(super) fn delete_message(
     message_id: i64,
 ) -> bool {
     // #673: a chat of a roster bot with its own token goes through that token.
-    let token: &str = &chat_token(cfg, token, chat_id);
+    let Some(token) = chat_token(cfg, token, chat_id) else {
+        return false;
+    };
+    let token: &str = &token;
     let url = format!("{}/bot{}/deleteMessage", api_base(cfg), token);
     let payload = json!({ "chat_id": chat_id, "message_id": message_id });
     match crate::util::ureq_agent(Duration::from_secs(10))
@@ -415,7 +434,10 @@ pub(super) fn edit_message(
     parse_mode: Option<&str>,
 ) -> bool {
     // #673: a chat of a roster bot with its own token goes through that token.
-    let token: &str = &chat_token(cfg, token, chat_id);
+    let Some(token) = chat_token(cfg, token, chat_id) else {
+        return false;
+    };
+    let token: &str = &token;
     let url = format!("{}/bot{}/editMessageText", api_base(cfg), token);
     let mut payload = json!({
         "chat_id": chat_id,
@@ -566,7 +588,7 @@ fn send_outgoing_inner(
     cfg: &TelegramConfig,
     o: Outgoing,
 ) -> Delivery {
-    let Some(token) = bot_token(cfg) else {
+    let Some(token) = token_for_chat(cfg, o.chat_id) else {
         return Delivery::Refused;
     };
     let mut text = o.text;
@@ -686,7 +708,7 @@ pub fn edit_hub_interim(
             return false;
         };
         let cfg = config.read().telegram.clone();
-        let Some(token) = bot_token(&cfg) else {
+        let Some(token) = token_for_chat(&cfg, chat) else {
             return false;
         };
         let body = sanitize(text, &[&token]);
@@ -725,7 +747,7 @@ fn assistant_started_inner(config: &ConfigHandle, db: &Db, key: &str, provider: 
         return;
     };
     let cfg = config.read().telegram.clone();
-    let Some(token) = bot_token(&cfg) else {
+    let Some(token) = token_for_chat(&cfg, chat) else {
         return;
     };
     let Some((id, t, old)) = interim_get(db, chat) else {
@@ -768,7 +790,7 @@ pub(super) fn finish_interim(
     disarm_typing(chat);
     let secs = (Timestamp::now().as_second() - t).max(0) as u64;
     let provider = provider.unwrap_or("assistant").to_string();
-    let Some(token) = bot_token(cfg) else {
+    let Some(token) = token_for_chat(cfg, chat) else {
         return Some((provider, secs));
     };
     if !delete_message(cfg, &token, chat, id) {

@@ -1826,7 +1826,7 @@ and chats:
 [[telegram.bot]]
 name = "alpha"                              # unique; a-z, 0-9, _ and -
 persona_file = "~/.config/atr/bots/alpha/SOUL.md"   # empty = SOUL.md in memory_dir, else the built-in persona
-memory_dir = "~/.config/atr/bots/alpha/memory"      # empty = <worktree_root>/_src/assistant-alpha/memory
+memory_dir = "~/.config/atr/bots/alpha/memory"      # empty = <worktree_root>/_src/assistant-bots/alpha/memory
 telegram_chats = [111111111]                # private chats this bot answers on the shared [telegram] bot
 slack_channels = ["D0AAAAAAA"]              # Slack DM / channel ids, or "C0CCCCCCC/1700000000.000100" for one thread
 provider = "claude"                         # empty = [telegram.assistant]; the providers list stays the fallback
@@ -1860,12 +1860,19 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   default.
 - **Shared:** skills (`[telegram.skills]`), the shared brain, owners, items,
   automations, watch and suggestions settings. Each bot has its own memory
-  folder and its own workspace (`<worktree_root>/_src/assistant-<name>`).
+  folder and its own workspace (`<worktree_root>/_src/assistant-bots/<name>`).
 - Tasks a bot starts go through the same create path as `/add`, `/code`,
   `/test`; the hub still picks the worker. Bots do not message each other.
 - Persona and memory apply while `[telegram.agent] enabled = true`, as for the
-  single assistant. With a hub, put the roster in the config of the host that
-  runs the assistant turns.
+  single assistant.
+- **With a hub**, two configs read the roster. The host whose bot receives
+  Telegram updates (often `hub.toml`) needs each bot's `name`,
+  `telegram_chats` and `token_env` / `token_file`: it decides which chats it
+  serves and polls the own tokens. The host that runs the assistant turns
+  (`[hub] assistant_worker`) needs the full entries, including
+  `persona_file`, `memory_dir` and `provider`. The simplest is the same
+  `[[telegram.bot]]` blocks in both. Keep Telegram polling on in one of them
+  only, as for the shared bot.
 
 ### Slack (`[slack]`)
 
