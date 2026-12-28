@@ -2144,6 +2144,31 @@ cli = "/bin/sh"
         );
     }
 
+    /// #675: a roster bot over its own daily turns gets the plain card, and
+    /// the watch's own turn budget is not spent on it.
+    #[test]
+    fn a_roster_bot_over_its_daily_turns_gets_the_plain_card() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared_with(
+            "max_turns_per_day = 5\n[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [42]\ndaily_turns = 1",
+            true,
+        );
+        shared.db.upsert_task("tg42", "/r", None).unwrap();
+        let run = shared
+            .db
+            .try_start_run_as("tg42", "claude", "", 8, "alpha")
+            .unwrap()
+            .unwrap();
+        shared.db.finish_run(run, "success", Some(0)).unwrap();
+        let t = failed_task(&shared.db, "demo-15", "assertion failed");
+        assert_eq!(
+            incident(&shared, &cfg(&shared.config), &t, Kind::Failed),
+            Outcome::Posted
+        );
+        let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+        assert_eq!(meta(&shared.db, &format!("watch.turns.{day}")), None);
+    }
+
     #[test]
     fn pure_helpers() {
         assert!(in_quiet_hours("23:00-07:00", (23, 30)));

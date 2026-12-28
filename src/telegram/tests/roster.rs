@@ -507,3 +507,33 @@ fn no_budget_keeps_today_s_behaviour() {
         );
     }
 }
+
+/// #675: the end of a run of a task a bot started sends that bot's owner
+/// alert (`scheduler::dispatch::run_ended` calls `after_run`).
+#[test]
+fn the_end_of_a_bot_task_run_checks_its_alerts() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        "[telegram.assistant]\nenabled = true\n\n[[telegram.bot]]\nname = \"delta-run\"\ntelegram_chats = [7]\ndaily_tokens = 100\n",
+    );
+    let out = super::super::commands::handle_add(&shared, 7, "/add what is 2+2?");
+    let key = out.task_key.unwrap_or_else(|| panic!("{}", out.text));
+    let run = shared.db.start_run(&key, "claude", "").unwrap();
+    shared
+        .db
+        .insert_usage(run, None, "claude", 90, 0, 0, 0, None, None, "{}")
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    crate::telegram::budget::after_run(&shared, &key);
+    let sent: Vec<String> = crate::util::lock_or_recover(&crate::telegram::budget::SENT)
+        .iter()
+        .filter(|t| t.starts_with("delta-run "))
+        .cloned()
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("90% of its daily budget of 100 tokens"),
+        "{}",
+        sent[0]
+    );
+}

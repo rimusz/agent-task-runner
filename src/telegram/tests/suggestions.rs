@@ -481,3 +481,42 @@ fn a_pass_with_no_chat_stays_due() {
     );
     assert_eq!(turns(&shared), None, "no budget spent");
 }
+
+/// #675: a pass into the chat of a roster bot over its daily turns queues
+/// nothing, spends no suggestions turn, waits a full interval and is no tick
+/// error.
+#[test]
+fn a_roster_bot_over_its_daily_turns_skips_the_pass() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(&format!(
+        "{ON}[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [42]\ndaily_turns = 1\n"
+    ));
+    let key = assistant_task_key(42);
+    shared.db.upsert_task(&key, "/r", None).unwrap();
+    let run = shared
+        .db
+        .try_start_run_as(&key, "claude", "", 8, "alpha")
+        .unwrap()
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    let o = say(&shared, "/suggestions now");
+    assert!(
+        o.text
+            .contains("alpha has used its daily budget: 1 of 1 chat turns"),
+        "{}",
+        o.text
+    );
+    make_due(&shared);
+    crate::telegram::suggestions::on_tick(&shared);
+    assert!(shared.db.pending_messages(&key).unwrap().is_empty());
+    assert!((next_at(&shared).unwrap() - jiff::Timestamp::now()).as_secs() > 3600);
+    let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+    assert_eq!(
+        shared
+            .db
+            .meta_get(&format!("suggestions.turns.{day}"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(shared.db.meta_get("suggestions.last_error").unwrap(), None);
+}
