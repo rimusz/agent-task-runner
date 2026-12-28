@@ -252,7 +252,54 @@ pub(super) fn parse_bots(
             name,
         });
     }
+    reject_shared_token_values(&out, shared_token_env, shared_token_file)?;
     Ok(out)
+}
+
+/// Two token sources that hold the same secret are one Telegram bot: only
+/// one poller can hold its lock, and that poller skips the other's chats,
+/// so their updates would be lost. Fail the load when both secrets can be
+/// read. The error names the bots, never the secret.
+fn reject_shared_token_values(
+    bots: &[AssistantBot],
+    shared_token_env: &str,
+    shared_token_file: &str,
+) -> Result<()> {
+    let read_file = |p: &str| {
+        let p = p.trim();
+        if p.is_empty() {
+            return None;
+        }
+        std::fs::read_to_string(expand_path(p))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let shared = std::env::var(shared_token_env.trim())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| read_file(shared_token_file));
+    let mut seen: Vec<(&str, String)> = Vec::new();
+    for b in bots.iter().filter(|b| b.has_own_token()) {
+        let Some(token) = b.own_token() else {
+            continue;
+        };
+        if shared.as_deref() == Some(token.as_str()) {
+            bail!(
+                "[[telegram.bot]] {:?}: its own token is the same Telegram bot as the shared [telegram] token; give it a different bot token, or leave token_env and token_file empty to use the shared bot",
+                b.name
+            );
+        }
+        if let Some((other, _)) = seen.iter().find(|(_, t)| *t == token) {
+            bail!(
+                "[[telegram.bot]] {other:?} and {:?} hold the same Telegram token; each own token belongs to one bot",
+                b.name
+            );
+        }
+        seen.push((&b.name, token));
+    }
+    Ok(())
 }
 
 /// A bot's provider comes first; `[telegram.assistant] providers` stays the
@@ -697,6 +744,44 @@ provider = "claude"
         ));
         let err = cfg.unwrap_err().to_string();
         assert!(err.contains("shared [telegram] token_file"), "{err}");
+    }
+
+    #[test]
+    fn two_token_sources_with_the_same_secret_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            p.display().to_string()
+        };
+        let shared = file("shared", "111:same\n");
+        let copy = file("copy", "111:same");
+        let other = file("other", "222:own\n");
+        let other_copy = file("other-copy", " 222:own ");
+        // A bot's own token that is the shared bot under another file.
+        let err = parse_config_toml(&format!(
+            "worktree_root = \"/home/user/atr\"\n[telegram]\nbot_token_env = \"ATR_TEST_UNSET_TOKEN_673\"\ntoken_file = \"{shared}\"\n[[telegram.bot]]\nname = \"alpha\"\ntoken_file = \"{copy}\"\n{PROVIDERS}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("same Telegram bot as the shared"), "{err}");
+        assert!(!err.contains("111:same"), "never the secret: {err}");
+        // Two bots holding one token under different files.
+        let err = parse_config_toml(&format!(
+            "worktree_root = \"/home/user/atr\"\n[telegram]\nbot_token_env = \"ATR_TEST_UNSET_TOKEN_673\"\ntoken_file = \"{shared}\"\n[[telegram.bot]]\nname = \"alpha\"\ntoken_file = \"{other}\"\n[[telegram.bot]]\nname = \"beta\"\ntoken_file = \"{other_copy}\"\n{PROVIDERS}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("\"alpha\" and \"beta\" hold the same"),
+            "{err}"
+        );
+        assert!(!err.contains("222:own"), "never the secret: {err}");
+        // Different secrets load.
+        parse_config_toml(&format!(
+            "worktree_root = \"/home/user/atr\"\n[telegram]\nbot_token_env = \"ATR_TEST_UNSET_TOKEN_673\"\ntoken_file = \"{shared}\"\n[[telegram.bot]]\nname = \"alpha\"\ntoken_file = \"{other}\"\n{PROVIDERS}"
+        ))
+        .unwrap();
     }
 
     #[test]

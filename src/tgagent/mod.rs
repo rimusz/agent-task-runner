@@ -342,8 +342,11 @@ pub fn on_session_start(cfg: &Config) {
     brain::maybe_sync(cfg, true);
 }
 
-pub fn note_queued(config: &ConfigHandle, key: &str) {
-    let cfg = config.snapshot().with_bot_for_key(key);
+/// `session` is the chat session key (`tg<chat>` / `sl_<channel>`) the task
+/// was queued from: its bot's memory remembers `key` (#673). The new task's
+/// own key names no chat, so it cannot pick the bot.
+pub fn note_queued(config: &ConfigHandle, session: &str, key: &str) {
+    let cfg = config.snapshot().with_bot_for_key(session);
     let _ = memory::note_queued(&cfg, key);
 }
 

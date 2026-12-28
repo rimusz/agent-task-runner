@@ -465,6 +465,40 @@ fn terminal_task_logs_once() {
 }
 
 #[test]
+fn a_task_queued_from_a_roster_chat_is_remembered_by_its_bot() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = shared_with(&agent_toml(
+        "[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [7]\nmemory_dir = \"{root}/alpha-mem\"\n",
+    ));
+    let cfg = shared.config.snapshot();
+    let root = cfg.worktree_root.clone();
+    shared
+        .db
+        .upsert_task("k-alpha", &cfg.repo_path.display().to_string(), None)
+        .unwrap();
+    // As `/add` from chat 7 does: the session key picks the bot.
+    note_queued(&shared.config, "tg7", "k-alpha");
+    let alpha = fs::read_to_string(root.join("alpha-mem").join("queued.json")).unwrap();
+    assert!(alpha.contains("k-alpha"), "{alpha}");
+    let default = fs::read_to_string(root.join("mem").join("queued.json")).unwrap_or_default();
+    assert!(!default.contains("k-alpha"), "{default}");
+
+    shared.db.set_status("k-alpha", "failed").unwrap();
+    shared
+        .db
+        .set_task_result("k-alpha", "alpha summary", "", None)
+        .unwrap();
+    on_notify_tick(&shared.config, &shared.db);
+    let day = Timestamp::now().strftime("%Y-%m-%d").to_string();
+    let log =
+        fs::read_to_string(root.join("alpha-mem").join("log").join(format!("{day}.md"))).unwrap();
+    assert!(log.contains("task k-alpha failed"), "{log}");
+    let default_log = fs::read_to_string(root.join("mem").join("log").join(format!("{day}.md")))
+        .unwrap_or_default();
+    assert!(!default_log.contains("k-alpha"), "{default_log}");
+}
+
+#[test]
 fn hub_swarm_status_cap_and_stale_cache() {
     std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
     let shared = shared_with(
