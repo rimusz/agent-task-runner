@@ -1541,6 +1541,12 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             thread_id: None,
         };
     }
+    // #675: a roster bot over its daily budget starts no new task.
+    if let Some(why) =
+        super::budget::refusal_for_key(shared, &assistant_task_key(chat), super::budget::Gate::Task)
+    {
+        return plain_outgoing(chat, &why);
+    }
     if shared.intake.paused.load(Ordering::Relaxed) {
         return Outgoing {
             chat_id: chat,
@@ -1681,6 +1687,15 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     );
     if submitted.is_ok() {
         claim_guard.keep();
+        // #675: the task counts for the roster bot of the chat that started it.
+        let bot = shared
+            .config
+            .read()
+            .bot_name_for_key(&assistant_task_key(chat));
+        if !bot.is_empty() {
+            shared.db.set_task_bot(&key, &bot).or_log("db.set_task_bot");
+            super::budget::check_alerts(&shared.config.snapshot(), &shared.db, &bot);
+        }
     } else {
         // Not queued: its item is cancelled, never left open.
         super::items_cmds::cancel_unqueued_item(&shared.db, item_id, &key);

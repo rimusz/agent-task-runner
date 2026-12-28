@@ -506,6 +506,18 @@ pub(super) fn handle_assistant(
             ),
         );
     }
+    // #675: a roster bot over its daily budget takes no new turn.
+    if let Some(why) = super::budget::refusal_for_key(shared, &key, super::budget::Gate::Turn) {
+        return Outgoing {
+            chat_id: chat,
+            text: why,
+            markup: None,
+            edit_message_id: None,
+            callback_toast: None,
+            task_key: None,
+            thread_id: None,
+        };
+    }
     let repo = match ensure_assistant_repo(&cfg) {
         Ok(p) => p,
         Err(e) => return fail(chat, e),

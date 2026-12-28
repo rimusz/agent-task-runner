@@ -2,6 +2,7 @@ use crate::util::ResultLogExt;
 pub(crate) mod alert;
 mod assistant;
 mod automations_cmds;
+pub mod budget;
 mod chat_md;
 mod client;
 pub mod command_table;

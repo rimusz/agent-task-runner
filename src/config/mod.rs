@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use bots::{valid_bot_name, AssistantBot, DEFAULT_BOT};
+pub use bots::{valid_bot_name, AssistantBot, BotBudget, DEFAULT_BOT};
 use defaults::{
     default_agent_name, default_assistant_session_max_idle, default_assistant_timeout, default_at,
     default_avoidable_miss_warn_rate, default_branch, default_branch_prefix, default_cache_warn,

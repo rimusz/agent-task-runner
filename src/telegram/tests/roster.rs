@@ -402,3 +402,108 @@ fn a_reply_memory_command_stays_with_the_bot_that_ran() {
     let alpha = std::fs::read_to_string(root.join("alpha-mem/MEMORY.md")).unwrap_or_default();
     assert!(alpha.contains("the alpha fact"), "{alpha}");
 }
+
+const BUDGET_ROSTER: &str = r#"
+[telegram.assistant]
+enabled = true
+
+[[telegram.bot]]
+name = "alpha"
+telegram_chats = [7]
+daily_turns = 1
+daily_tasks = 1
+"#;
+
+/// #675: a roster bot over its daily turn budget answers with the refusal in
+/// its own chat and queues nothing; another chat is not affected.
+#[test]
+fn a_bot_over_its_daily_turns_refuses_in_its_own_chat() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(BUDGET_ROSTER);
+    let out = handle_update(&shared, &msg(7, "hello")).unwrap();
+    assert_eq!(out[0].text, "⏳ alpha is thinking…");
+    // That turn ran (and ended) as alpha.
+    let run = shared
+        .db
+        .try_start_run_as("tg7", "claude", "", 8, "alpha")
+        .unwrap()
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    let pending = shared.db.pending_messages("tg7").unwrap().len();
+
+    let out = handle_update(&shared, &msg(7, "again")).unwrap();
+    assert_eq!(
+        out[0].text,
+        "⛔ alpha has used its daily budget: 1 of 1 chat turns today. It takes new chat turns again after midnight (UTC)."
+    );
+    assert_eq!(
+        shared.db.pending_messages("tg7").unwrap().len(),
+        pending,
+        "nothing queued"
+    );
+    // The default assistant has no budget.
+    let out = handle_update(&shared, &msg(42, "hello")).unwrap();
+    assert_eq!(out[0].text, "⏳ atr is thinking…");
+}
+
+/// #675: a task started from a bot's chat belongs to that bot (`tasks.bot`)
+/// and counts against its `daily_tasks`.
+#[test]
+fn tasks_started_from_a_bot_chat_count_against_its_budget() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(BUDGET_ROSTER);
+    let out = super::super::commands::handle_add(&shared, 7, "/add what is 2+2?");
+    let key = out
+        .task_key
+        .clone()
+        .unwrap_or_else(|| panic!("{}", out.text));
+    assert_eq!(shared.db.task_bot(&key).unwrap().as_deref(), Some("alpha"));
+    let out = super::super::commands::handle_add(&shared, 7, "/add and 3+3?");
+    assert!(out.task_key.is_none());
+    assert_eq!(
+        out.text,
+        "⛔ alpha has used its daily budget: 1 of 1 tasks started today. It takes new tasks again after midnight (UTC)."
+    );
+    // The shared chat starts tasks as before; they belong to no bot.
+    let out = super::super::commands::handle_add(&shared, 42, "/add what is 4+4?");
+    let key = out
+        .task_key
+        .clone()
+        .unwrap_or_else(|| panic!("{}", out.text));
+    assert_eq!(shared.db.task_bot(&key).unwrap().as_deref(), Some(""));
+    let dash =
+        crate::telegram::budget::dashboard_view(&shared.config.snapshot(), &shared.db).unwrap();
+    assert_eq!(dash["bots"][0]["tasks"]["used"], 1);
+    assert_eq!(dash["bots"][0]["stopped"], json!(["tasks"]));
+}
+
+/// #675 off by default: no roster (or a roster without budgets) never refuses
+/// a turn or a task, and the dashboard has no budget field without a roster.
+#[test]
+fn no_budget_keeps_today_s_behaviour() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    for extra in ["[telegram.assistant]\nenabled = true\n", ROSTER] {
+        let shared = harness_shared_with(extra);
+        for i in 0..3 {
+            let out = handle_update(&shared, &msg(42, &format!("hello {i}"))).unwrap();
+            assert!(
+                out[0].text.ends_with("is thinking…") || out[0].text.contains("queued"),
+                "{}",
+                out[0].text
+            );
+            let run = shared
+                .db
+                .try_start_run_as("tg42", "claude", "", 8, "")
+                .unwrap()
+                .unwrap();
+            shared.db.finish_run(run, "success", Some(0)).unwrap();
+            let out = super::super::commands::handle_add(&shared, 42, &format!("/add q{i}"));
+            assert!(out.task_key.is_some(), "{}", out.text);
+        }
+        let cfg = shared.config.snapshot();
+        assert_eq!(
+            crate::telegram::budget::dashboard_view(&cfg, &shared.db).is_some(),
+            cfg.has_bots()
+        );
+    }
+}

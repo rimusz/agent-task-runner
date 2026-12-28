@@ -49,6 +49,30 @@ pub struct AssistantBot {
     /// What this bot may do on its own, what needs the owner's approval and
     /// what it must never do (#676). Empty = today's behaviour.
     pub escalation: super::escalation::Escalation,
+    /// Daily budget (#675): what this bot may use per day, 0 = no limit.
+    /// See `telegram::budget`.
+    pub budget: BotBudget,
+}
+
+/// A roster bot's daily budget (#675). Every limit is optional: 0 = no
+/// limit, and a bot with none set ([`BotBudget::is_unlimited`]) behaves as
+/// before the budgets existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BotBudget {
+    /// Chat turns (assistant runs) a day.
+    pub turns: u64,
+    /// Input + output tokens a day, of the bot's chat turns and of the tasks
+    /// started from its chats, where the provider reports them.
+    pub tokens: u64,
+    /// Tasks started from the bot's chats a day.
+    pub tasks: u64,
+}
+
+impl BotBudget {
+    /// True when no limit is set.
+    pub fn is_unlimited(&self) -> bool {
+        self.turns == 0 && self.tokens == 0 && self.tasks == 0
+    }
 }
 
 impl AssistantBot {
@@ -249,6 +273,11 @@ pub(super) fn parse_bots(
             token_file,
             provider: r.provider.trim().to_string(),
             escalation,
+            budget: BotBudget {
+                turns: r.daily_turns,
+                tokens: r.daily_tokens,
+                tasks: r.daily_tasks,
+            },
             name,
         });
     }
@@ -524,6 +553,23 @@ slack_channels = ["C0TEAM001/1700000000.000100"]
 token_env = "ATR_TELEGRAM_TOKEN_BETA"
 provider = "claude"
 "#;
+
+    #[test]
+    fn daily_budgets_parse_and_default_to_no_limit() {
+        let cfg = load(
+            "[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [7]\ndaily_turns = 50\ndaily_tokens = 2000000\ndaily_tasks = 5\n\n[[telegram.bot]]\nname = \"beta\"\ntelegram_chats = [8]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.bot("alpha").unwrap().budget,
+            BotBudget {
+                turns: 50,
+                tokens: 2_000_000,
+                tasks: 5
+            }
+        );
+        assert!(cfg.bot("beta").unwrap().budget.is_unlimited());
+    }
 
     #[test]
     fn no_roster_changes_nothing() {
