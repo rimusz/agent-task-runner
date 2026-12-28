@@ -622,7 +622,9 @@ impl Db {
     }
 
     /// The roster bot (#673) a chat session row belongs to; `''` is the
-    /// default assistant. Does not touch `updated`.
+    /// default assistant. On any other task row: the bot whose chat started
+    /// it, which its daily budget counts it for (#675). Does not touch
+    /// `updated`.
     pub fn set_task_bot(&self, key: &str, bot: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

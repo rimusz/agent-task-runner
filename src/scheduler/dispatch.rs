@@ -545,8 +545,7 @@ pub(super) async fn dispatch_matching(
             // in-flight slot is dropped, so a follow-up or a retry is not
             // refused while git looks at the tree. gc reads the task again
             // under the tree gate, so a run that starts now keeps its tree.
-            let _ =
-                tokio::task::spawn_blocking(move || crate::gc::on_task_end(&shared, &key)).await;
+            let _ = tokio::task::spawn_blocking(move || run_ended(&shared, &key)).await;
         });
         // So a stop of `atr serve` can end this run task (`stop_runs`).
         let mut map = crate::util::lock_or_recover(&tasks.run.run_tasks);
@@ -554,6 +553,14 @@ pub(super) async fn dispatch_matching(
         map.insert(run_key, handle.abort_handle());
     }
     Ok(())
+}
+
+/// After a run task ended: the daily budget alerts of the roster bot the run
+/// counts for (#675; nothing without a roster budget), then the task's own
+/// worktree cleanup (#282).
+fn run_ended(shared: &Shared, key: &str) -> crate::gc::Outcome {
+    crate::telegram::budget::after_run(shared, key);
+    crate::gc::on_task_end(shared, key)
 }
 
 /// In-process inflight plus open runs from every owner that is still alive.

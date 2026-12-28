@@ -536,6 +536,14 @@ owner's env var, ok/warn/fail and days left without printing values.
   default assistant, as every item from before the roster does); ask in a chat
   of that bot. `items: no chat of the item's bot to tell` in `atr logs`: that
   bot is gone from the config or has no chat a question may go to.
+- A roster bot answers `⛔ <name> has used its daily budget: …`: it reached
+  a `daily_turns`, `daily_tokens` or `daily_tasks` limit of its
+  `[[telegram.bot]]` entry. It takes work again after midnight in the display
+  time zone (`[ui] timezone`). To lift it today, raise or remove the limit in
+  the config (a running atr reloads it). `dashboard.json` `roster_budgets`
+  shows each bot's usage; the owner got an alert at 80% and at 100%
+  ([CONFIG.md](CONFIG.md#per-bot-daily-budgets)). A bot whose provider
+  reports no usage never reaches a token limit.
 - Bot silent, and `atr logs` shows `another atr process on this host already
   receives for this bot token`: the same token is turned on in two configs
   (on a host with a hub service, usually `config.toml` and `hub.toml`). Only

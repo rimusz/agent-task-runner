@@ -474,6 +474,9 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[[telegram.bot]] token_env` — [[[telegram.bot]]](#assistant-roster)
 - `[[telegram.bot]] token_file` — [[[telegram.bot]]](#assistant-roster)
 - `[[telegram.bot]] provider` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] daily_turns` — [[[telegram.bot]]](#per-bot-daily-budgets)
+- `[[telegram.bot]] daily_tokens` — [[[telegram.bot]]](#per-bot-daily-budgets)
+- `[[telegram.bot]] daily_tasks` — [[[telegram.bot]]](#per-bot-daily-budgets)
 - `[telegram.items] enabled` — [[telegram.items]](#telegram)
 - `[telegram.automations] enabled` — [[telegram.automations]](#telegram)
 - `[telegram.automations] pr_check_interval` — [[telegram.automations]](#telegram)
@@ -1884,6 +1887,8 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   folder and its own workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`).
 - Tasks a bot starts go through the same create path as `/add`, `/code`,
   `/test`; the hub still picks the worker. Bots do not message each other.
+- **Daily budgets** per bot (turns, tokens, tasks started) are optional; see
+  [Per-bot daily budgets](#per-bot-daily-budgets).
 - Persona and memory apply while `[telegram.agent] enabled = true`, as for the
   single assistant.
 - **With a hub**, two configs read the roster. The host whose bot receives
@@ -1896,6 +1901,51 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   its own items on needs each bot's `name` and chats too, or the items it
   makes are the default assistant's. Keep Telegram polling on in one of them
   only, as for the shared bot.
+
+### Per-bot daily budgets
+
+Optional (#675). Each `[[telegram.bot]]` may cap what it uses in a day. Every
+limit is optional and 0 (or absent) means no limit, so a bot without them, the
+default assistant and a config without a roster work exactly as before.
+
+```toml
+[[telegram.bot]]
+name = "alpha"
+telegram_chats = [111111111]
+daily_turns = 50          # chat turns a day (each assistant run; a provider failover counts each try)
+daily_tokens = 2000000    # input + output tokens a day, of its chat turns and of the tasks started from its chats
+daily_tasks = 5           # tasks started from its chats a day (/add, /code, /test, a confirmed proposal)
+```
+
+- **What counts.** Turns are the assistant runs that ran as the bot. Tokens
+  are input plus output (prompt-cache reads and writes are left out, as for
+  the per-task `max_tokens`), of those turns and of every run of the tasks
+  started from the bot's chats, and only where the provider reports usage: a
+  provider that reports none adds nothing. Tasks are the tasks created from
+  the bot's chats; such a task records the bot (`tasks.bot`). The numbers are
+  summed from the same run and usage rows as `/usage` and the per-task
+  kill-switch; there is no separate counter.
+- **The day** starts at midnight in the display time zone (`[ui] timezone`,
+  else `display_timezone`, else the host's zone), the same day as `/usage`
+  and the dashboard. Nothing is reset by hand: at midnight only the new day's
+  rows count.
+- **At 80%** of a limit the owner gets one alert per bot, limit and day: the
+  shared `[telegram]` recipients (`allowed_chat_ids`, the same way as the
+  GitHub auth alerts) and the `[slack.alerts]` channel. **At
+  100%** one more alert, and the bot refuses with a clear line in its own chat
+  (`⛔ alpha has used its daily budget: 50 of 50 chat turns today. It takes
+  new chat turns again after midnight (UTC).`). `daily_turns` stops new chat
+  turns (messages, watch incidents, suggestions passes, `/diag` follow-ups),
+  `daily_tasks` stops new tasks, `daily_tokens` stops both. A turn or task
+  that is already running is not stopped (the per-task kill-switch is for
+  that), so tokens can end a little over the limit.
+- **Where it is counted.** Limits are checked by the process that runs the
+  bot's turns and starts its tasks. A `/add` that a hub forwards to a worker
+  is created on the worker and is not counted on the hub.
+- **Read it:** `dashboard.json` has `roster_budgets` while a roster is set:
+  the day, `timezone`, `resets_at` (next midnight, RFC 3339) and, per bot,
+  `turns`, `tokens` and `tasks` as `{used, limit, percent, warn}` (`limit` is
+  `null` for no limit) plus `stopped` (the limits at 100%).
 
 ### Slack (`[slack]`)
 
