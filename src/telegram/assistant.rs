@@ -420,19 +420,23 @@ pub(super) fn handle_assistant_cmd<'a>(
 /// suggestions turns, and turns queued before a config change, follow the
 /// config too). A no-op for the default assistant on a row that never had a
 /// bot, so with no roster nothing changes.
-pub fn reconcile_bot(db: &Db, cfg: &Config, key: &str) -> Result<()> {
+///
+/// `Ok(false)` = not moved: a run of the old bot is still open (its CLI or
+/// its post-processing would write that bot's session back when it ends).
+/// The caller then leaves the row's workspace, bot and sessions as they are;
+/// the prepare of the next turn, after that run, moves it. A claimed turn
+/// has `status = running` but no open run yet, so its prepare does move it.
+pub fn reconcile_bot(db: &Db, cfg: &Config, key: &str) -> Result<bool> {
     let stored = db.task_bot(key)?.unwrap_or_default();
     let bot = cfg.telegram.active_bot.as_str();
     if stored.is_empty() && bot.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let Some(task) = db.get_task(key)? else {
-        return Ok(());
+        return Ok(true);
     };
-    // A live run of the old bot would write its session back when it ends:
-    // move the row after it, before the next turn starts.
-    if task.status == "running" {
-        return Ok(());
+    if stored != bot && db.open_run_for_task(key)?.is_some() {
+        return Ok(false);
     }
     let want = ensure_assistant_repo(cfg)?.display().to_string();
     if task.repo.as_deref() != Some(want.as_str()) {
@@ -443,7 +447,17 @@ pub fn reconcile_bot(db: &Db, cfg: &Config, key: &str) -> Result<()> {
         db.clear_task_sessions(key)?;
         db.set_task_bot(key, bot)?;
     }
-    Ok(())
+    Ok(true)
+}
+
+/// The workspace a submit into chat session `key` names: `fresh` (the bot's
+/// own) when [`reconcile_bot`] moved the row, else the row's own, so a
+/// message typed while the old bot's run is open does not move it early.
+pub(super) fn submit_repo(db: &Db, key: &str, ready: bool, fresh: &Path) -> String {
+    let own = (!ready)
+        .then(|| db.get_task(key).ok().flatten().and_then(|t| t.repo))
+        .flatten();
+    own.unwrap_or_else(|| fresh.display().to_string())
 }
 
 pub fn ensure_assistant_repo(cfg: &Config) -> Result<PathBuf> {
@@ -504,9 +518,10 @@ pub(super) fn handle_assistant(
     // #673: a session another bot started (the chat moved to another bot in
     // the config) is never resumed by this one.
     let bot = cfg.telegram.active_bot.as_str();
-    if let Err(e) = reconcile_bot(&shared.db, &cfg, &key) {
-        return fail(chat, e);
-    }
+    let ready = match reconcile_bot(&shared.db, &cfg, &key) {
+        Ok(ready) => ready,
+        Err(e) => return fail(chat, e),
+    };
     let existing_sid = if pin.is_empty() {
         None
     } else {
@@ -532,7 +547,7 @@ pub(super) fn handle_assistant(
         &key,
         text,
         source,
-        Some(&repo.display().to_string()),
+        Some(&submit_repo(&shared.db, &key, ready, &repo)),
         None,
         false,
         true,
@@ -551,8 +566,11 @@ pub(super) fn handle_assistant(
                 None => format!("telegram:{chat}"),
             };
             crate::tgagent::record_speaker(&shared.db, &key, &speaker);
-            shared.db.set_task_bot(&key, bot).or_log("db.set_task_bot");
-            if !pin.is_empty() {
+            // Moved later (after the open run) when not `ready`.
+            if ready {
+                shared.db.set_task_bot(&key, bot).or_log("db.set_task_bot");
+            }
+            if ready && !pin.is_empty() {
                 shared
                     .db
                     .set_provider_session(&key, Some(&pin), existing_sid.as_deref())
