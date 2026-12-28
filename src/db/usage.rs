@@ -206,6 +206,65 @@ impl Db {
         Ok((runs, tokens))
     }
 
+    /// What roster bot `bot` (#675) used since `since` (RFC 3339): its chat
+    /// turns (assistant runs that ran as it, `runs.bot`), the input + output
+    /// tokens of those turns and of every run of the tasks started from its
+    /// chats (`tasks.bot` on a task row that is not a chat session), and how
+    /// many such tasks were created. Tokens count only where the provider
+    /// reported usage. Reads the same `runs` / `usage` rows as the per-task
+    /// kill-switch (`task_spend`); there is no second counter.
+    pub fn bot_usage_since(
+        &self,
+        bot: &str,
+        since: &str,
+    ) -> Result<crate::telegram::budget::Usage> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            r#"SELECT r.task_key, r.bot, COALESCE(t.bot, ''),
+                      COALESCE(SUM(u.input + u.output), 0)
+               FROM runs r
+               LEFT JOIN tasks t ON t.key = r.task_key
+               LEFT JOIN usage u ON u.run_id = r.id
+               WHERE r.started >= ?2 AND (r.bot = ?1 OR t.bot = ?1)
+               GROUP BY r.id"#,
+        )?;
+        let rows = stmt.query_map(params![bot, since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut out = crate::telegram::budget::Usage::default();
+        for row in rows {
+            let (key, run_bot, task_bot, tokens) = row?;
+            // A chat turn belongs to the bot it ran as, even when the chat
+            // moved to another bot since; any other run to its task's bot.
+            let counts = if crate::telegram::is_assistant_key(&key) {
+                run_bot == bot
+            } else {
+                task_bot == bot
+            };
+            if !counts {
+                continue;
+            }
+            if crate::telegram::is_assistant_key(&key) {
+                out.turns += 1;
+            }
+            out.tokens += u64::try_from(tokens).unwrap_or(0);
+        }
+        drop(stmt);
+        let mut stmt = conn.prepare("SELECT key FROM tasks WHERE bot = ?1 AND created >= ?2")?;
+        let keys = stmt.query_map(params![bot, since], |r| r.get::<_, String>(0))?;
+        for key in keys {
+            if !crate::telegram::is_assistant_key(&key?) {
+                out.tasks += 1;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_usage_for_run(&self, run_id: i64) -> Result<Vec<UsageRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(

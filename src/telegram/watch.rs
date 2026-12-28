@@ -465,8 +465,16 @@ pub fn incident(shared: &Shared, cfg: &Config, task: &Task, kind: Kind) -> Outco
     }
 
     // The daily budget is spent only when a turn can actually be queued.
+    // #675: a roster bot over its own daily budget takes no turn either
+    // (checked first, so the watch budget is not spent on it).
     if cfg.telegram.assistant.enabled
         && can_ask(&shared.db, &shared.run, &target)
+        && super::budget::refusal_for_key(
+            shared,
+            &target.assistant_key(),
+            super::budget::Gate::Turn,
+        )
+        .is_none()
         && take_turn(&shared.db, cfg)
     {
         match ask_assistant(shared, cfg, &target, task, &kind, cause) {
