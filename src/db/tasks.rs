@@ -642,16 +642,6 @@ impl Db {
         Ok(())
     }
 
-    /// The roster bot an assistant run ran as (#673); `''` = the default.
-    pub fn set_run_bot(&self, run_id: i64, bot: &str) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "UPDATE runs SET bot = ?1 WHERE id = ?2",
-            params![bot, run_id],
-        )?;
-        Ok(())
-    }
-
     /// The roster bot a run ran as (`None` when there is no such run).
     pub fn run_bot(&self, run_id: i64) -> Result<Option<String>> {
         let conn = self.lock();

@@ -194,6 +194,20 @@ impl Db {
         model: &str,
         max_parallel: u32,
     ) -> Result<Option<i64>> {
+        self.try_start_run_as(task_key, provider, model, max_parallel, "")
+    }
+
+    /// [`Self::try_start_run`] for an assistant run of roster bot `bot`
+    /// (#673; `''` = the default assistant). The bot is written in the same
+    /// insert, so a run never exists without the bot it runs as.
+    pub fn try_start_run_as(
+        &self,
+        task_key: &str,
+        provider: &str,
+        model: &str,
+        max_parallel: u32,
+        bot: &str,
+    ) -> Result<Option<i64>> {
         let owner = crate::owner::current();
         let now = now_rfc3339();
         let cap = max_parallel.max(1);
@@ -205,8 +219,8 @@ impl Db {
         }
         tx.execute(
             r#"INSERT INTO runs (task_key, provider, model, started, last_event_at,
-                                 owner_pid, owner_started)
-               VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)"#,
+                                 owner_pid, owner_started, bot)
+               VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7)"#,
             params![
                 task_key,
                 provider,
@@ -214,6 +228,7 @@ impl Db {
                 now,
                 owner.pid,
                 owner.started.as_str(),
+                bot,
             ],
         )?;
         let id = tx.last_insert_rowid();
