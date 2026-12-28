@@ -779,7 +779,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         return outs;
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
-    // #673: the bot this run ran as; its reply's memory commands act on it.
+    // #673: the bot this run ran as; its reply's memory and items commands
+    // act on it.
     let ran_as = shared.db.run_bot(run_id).ok().flatten().unwrap_or_default();
     // Never the run's outcome word: that once put a bare "success" in the
     // chat (#400). The scheduler already turns a run with no answer text
@@ -882,7 +883,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     }
     for cmd in item_cmds {
         outs.push(super::items_cmds::handle_for_session(
-            shared, chat, key, &cmd,
+            shared, chat, key, &cmd, &ran_as,
         ));
     }
     for cmd in automation_cmds {

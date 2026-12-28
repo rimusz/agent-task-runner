@@ -634,6 +634,19 @@ token are told apart by chat id. Tasks a bot starts go through the normal
 create path (`/add`, `/code`, `/test`); there is no second queue, and bots do
 not message each other.
 
+Each item records its owner in `items.bot` (`''` = the default assistant). The
+commands take the bot of the chat they came from (`items_cmds::bot_here`); the
+`ATR:` lines of a reply take the bot the run ran as (`runs.bot`). Every read
+for a chat is filtered by it (`Db::items_list_of`, `item_counts_of`,
+`items_open_from`, `Scope::get`), also the open items in a turn's prompt. A
+task finds its item by its link, so its events need no bot; the question to
+the owner goes to the item's origin while that chat still belongs to the
+item's bot, else to a chat of that bot (`items_cmds::notice_target`). The
+owner of an item is given by who creates it (`Db::item_create_for`), not read
+from its origin, so an item can be made for another bot. A read of an items
+table from before the column treats its rows as the default assistant's and
+does not alter it.
+
 ## Tincan notifications
 
 `[notify.tincan]` is a second sink beside Telegram. It reuses the same

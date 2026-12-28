@@ -45,27 +45,12 @@ pub fn canonical_usage_window(raw: &str) -> String {
 /// race finds the column there and goes on.
 pub(crate) fn ensure_bot_column(conn: &Connection, table: &str) -> Result<()> {
     // Only these tables; the name is never user input.
-    let (info, alter) = match table {
-        "items" => (
-            "PRAGMA table_info(items)",
-            "ALTER TABLE items ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
-        ),
-        "automations" => (
-            "PRAGMA table_info(automations)",
-            "ALTER TABLE automations ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
-        ),
+    let alter = match table {
+        "items" => "ALTER TABLE items ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
+        "automations" => "ALTER TABLE automations ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
         other => anyhow::bail!("ensure_bot_column: unexpected table {other:?}"),
     };
-    let have = {
-        let mut st = conn.prepare(info)?;
-        let rows = st.query_map([], |r| r.get::<_, String>(1))?;
-        let mut found = false;
-        for name in rows {
-            found |= name? == "bot";
-        }
-        found
-    };
-    if have {
+    if has_bot_column(conn, table)? {
         return Ok(());
     }
     match conn.execute(alter, []) {
@@ -79,6 +64,16 @@ pub(crate) fn ensure_bot_column(conn: &Connection, table: &str) -> Result<()> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether `table` has the roster `bot` column (#673). A read only.
+pub(crate) fn has_bot_column(conn: &Connection, table: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = 'bot'",
+        params![table],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
 }
 
 pub fn now_rfc3339() -> String {

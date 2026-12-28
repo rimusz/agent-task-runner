@@ -162,6 +162,11 @@ item yourself. When items are off, say they can be switched on with
 `[telegram.items] enabled = true` in the file of the service that runs the
 chat bot.
 
+With an assistant roster (`[[telegram.bot]]`) each item belongs to one bot.
+You see and change only your own: `no item #<n>` can mean the item is another
+bot's, so say so and do not make a copy of it. The owner reads another bot's
+items in that bot's chat.
+
 ## Actions (owner confirms)
 
 Never run an action yourself. Propose it as one `ATR:` line; atr shows a

@@ -1589,7 +1589,7 @@ async fn build_run_prompt(
     // Items (#402): the open items, after VARIABLE_MARKER, only while on.
     if assistant && cfg.telegram.items.enabled {
         let origin = crate::telegram::item_origin_of_session(&key).unwrap_or_default();
-        let block = crate::items::prompt_block(&shared.db, &origin);
+        let block = crate::items::prompt_block(&shared.db, &cfg.telegram.active_bot, &origin);
         if !block.is_empty() {
             if resume_delta {
                 if !rendered.ends_with('\n') {
