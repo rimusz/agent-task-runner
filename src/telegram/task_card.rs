@@ -502,8 +502,8 @@ pub(crate) fn send_document_to(
     bytes: &[u8],
     caption: &str,
 ) -> bool {
-    match bot_token(cfg) {
-        Some(token) if allowed_chats(cfg).contains(&chat) => {
+    match token_for_chat(cfg, chat) {
+        Some(token) if served_chats(cfg).contains(&chat) => {
             super::client::send_document(cfg, &token, chat, name, bytes, caption).is_ok()
         }
         _ => false,
@@ -560,8 +560,8 @@ fn send_doc_note(
         );
     }
     let cfg = config.read().telegram.clone();
-    let sent = match bot_token(&cfg) {
-        Some(token) if allowed_chats(&cfg).contains(&chat) => {
+    let sent = match token_for_chat(&cfg, chat) {
+        Some(token) if served_chats(&cfg).contains(&chat) => {
             super::client::send_document(&cfg, &token, chat, name, bytes, caption).is_ok()
         }
         _ => false,
@@ -677,7 +677,7 @@ pub(super) fn task_callback(
 /// checked against the allow-list.
 pub(super) fn reply_chat(cfg: &TelegramConfig, task: &Task) -> Option<i64> {
     let chat: i64 = task.output_spec.trim().parse().ok()?;
-    allowed_chats(cfg).contains(&chat).then_some(chat)
+    served_chats(cfg).contains(&chat).then_some(chat)
 }
 
 /// Completion card for a Telegram-started task: summary, diffstat, PR link and
@@ -807,10 +807,10 @@ pub(crate) fn send_task_reply_here(cfg: &Config, to: &str, text: &str) -> bool {
 /// [`send_task_reply_here`] for one Telegram chat (in the current topic).
 fn send_tg_here(cfg: &Config, chat: i64, text: &str) -> bool {
     let tg = &cfg.telegram;
-    let Some(token) = bot_token(tg) else {
+    let Some(token) = token_for_chat(tg, chat) else {
         return false;
     };
-    if !allowed_chats(tg).contains(&chat) {
+    if !served_chats(tg).contains(&chat) {
         return false;
     }
     let sent = match text.strip_prefix(HTML_MARK) {

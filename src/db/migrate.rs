@@ -24,7 +24,7 @@ fn ddl(conn: &Connection, sql: &str) -> Result<()> {
 }
 
 /// Every schema step, oldest first: `(the version it leaves the db at, step)`.
-const STEPS: [(i64, Step); 15] = [
+const STEPS: [(i64, Step); 16] = [
     (1, Db::migrate_v1),
     (2, Db::migrate_v2),
     (3, Db::migrate_v3),
@@ -40,6 +40,7 @@ const STEPS: [(i64, Step); 15] = [
     (13, Db::migrate_v13),
     (14, Db::migrate_v14),
     (15, Db::migrate_v15),
+    (16, Db::migrate_v16),
 ];
 
 impl Db {
@@ -139,6 +140,28 @@ impl Db {
             "#,
         )?;
         Ok(())
+    }
+
+    /// `tasks.bot` (#673): which assistant of the roster (`[[telegram.bot]]`)
+    /// a chat session belongs to. Chat sessions are task rows (`tg<chat>`,
+    /// `sl_<channel>`), so this is the chats' bot column; `runs.bot` is the
+    /// bot a run ran as. Every existing row
+    /// gets `''`, the default assistant ([`crate::config::DEFAULT_BOT`]), so
+    /// with no roster nothing changes. Additive and idempotent. The items and
+    /// automations tables are not schema steps: their `bot` column is added
+    /// by `ensure_bot_column` when they are written.
+    fn migrate_v16(conn: &Connection) -> Result<()> {
+        ddl(
+            conn,
+            "ALTER TABLE tasks ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
+        )?;
+        // The bot an assistant run ran as, so what its reply does (the turn
+        // log, `ATR:` memory commands) stays with that bot even when the
+        // chat moves to another one before the reply is handled.
+        ddl(
+            conn,
+            "ALTER TABLE runs ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
+        )
     }
 
     /// The per-task kill-switch (#665): `tasks.kill_switch` holds a task's

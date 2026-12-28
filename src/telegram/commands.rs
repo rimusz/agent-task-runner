@@ -450,7 +450,7 @@ pub(crate) fn run_forwarded(
         }
         None => {
             let cfg = shared.config.read().telegram.clone();
-            if !allowed_chats(&cfg).contains(&req.chat) {
+            if !served_chats(&cfg).contains(&req.chat) {
                 return Err((
                     403,
                     format!(
@@ -625,7 +625,7 @@ pub(super) fn bind_task_message(
     if message_id <= 0 || key.is_empty() || key.len() > 320 || key.chars().any(|c| c.is_control()) {
         return;
     }
-    if !allowed_chats(&config.read().telegram).contains(&chat) {
+    if !served_chats(&config.read().telegram).contains(&chat) {
         return;
     }
     db.meta_set(&task_msg_meta(chat, message_id), key)
@@ -1688,7 +1688,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
     match submitted {
         Ok(SubmitOutcome::Accepted) => {
             // telegram agent: remember the key (no-op unless memory is on).
-            crate::tgagent::note_queued(&shared.config, &key);
+            crate::tgagent::note_queued(&shared.config, &assistant_task_key(chat), &key);
             Outgoing {
                 chat_id: chat,
                 text: if report_back {
@@ -1708,7 +1708,7 @@ pub(super) fn handle_add(shared: &Shared, chat: i64, raw: &str) -> Outgoing {
             }
         }
         Ok(SubmitOutcome::Queued) => {
-            crate::tgagent::note_queued(&shared.config, &key);
+            crate::tgagent::note_queued(&shared.config, &assistant_task_key(chat), &key);
             Outgoing {
                 chat_id: chat,
                 text: format!("queued follow-up on {key} ({kind_label}){on}{item}"),

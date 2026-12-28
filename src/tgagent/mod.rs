@@ -227,18 +227,19 @@ pub fn speaker_block(cfg: &Config, speaker: &str, task_key: &str) -> String {
 /// Who wrote, the recent memory log, then live status. All belong after
 /// `VARIABLE_MARKER`; stable memory and the shared brain are in
 /// [`stable_context`].
-pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
-    let cfg = shared.config.snapshot();
+/// `cfg` is the turn's prepared config (laid out for the chat's roster bot,
+/// #673), so the tail reads the same bot's memory as the stable prefix.
+pub fn variable_tail(shared: &Shared, cfg: &Config, task_key: &str) -> String {
     if !cfg.telegram.agent.enabled {
         return String::new();
     }
     let mut out = String::new();
     if let Ok(Some(speaker)) = shared.db.meta_get(&speaker_key(task_key)) {
-        out.push_str(&speaker_block(&cfg, &speaker, task_key));
+        out.push_str(&speaker_block(cfg, &speaker, task_key));
     }
     // Facts, topics, context and the shared brain are in the stable prefix
     // ([`stable_context`]); only what changes every turn goes here.
-    let log = memory::log_block(&cfg);
+    let log = memory::log_block(cfg);
     if !log.is_empty() {
         out.push_str(&log);
         if !out.ends_with('\n') {
@@ -256,7 +257,13 @@ pub fn variable_tail(shared: &Shared, task_key: &str) -> String {
 }
 
 pub fn on_assistant_turn(config: &ConfigHandle, db: &Db, key: &str, run_id: i64, outcome: &str) {
-    let cfg = config.snapshot();
+    // #673: the turn goes into the memory folder of the bot the run ran as
+    // (`runs.bot`), even if the config moved the chat since. A bot gone from
+    // the config gets no log line.
+    let ran_as = db.run_bot(run_id).ok().flatten().unwrap_or_default();
+    let Some(cfg) = config_as(&config.snapshot(), &ran_as) else {
+        return;
+    };
     if !cfg.telegram.agent.enabled || !cfg.telegram.agent.memory.enabled {
         return;
     }
@@ -296,6 +303,10 @@ pub fn on_notify_tick(config: &ConfigHandle, db: &Db) {
     let cfg = config.snapshot();
     if cfg.telegram.agent.enabled && cfg.telegram.agent.memory.enabled {
         memory::settle(&cfg, db).or_log("memory.settle");
+        // #673: each roster bot's own memory folder too.
+        for bot in &cfg.telegram.bots {
+            memory::settle(&cfg.for_bot(Some(bot)), db).or_log("memory.settle");
+        }
     }
     brain::maybe_sync(&cfg, false);
 }
@@ -306,8 +317,11 @@ pub fn on_session_start(cfg: &Config) {
     brain::maybe_sync(cfg, true);
 }
 
-pub fn note_queued(config: &ConfigHandle, key: &str) {
-    let cfg = config.snapshot();
+/// `session` is the chat session key (`tg<chat>` / `sl_<channel>`) the task
+/// was queued from: its bot's memory remembers `key` (#673). The new task's
+/// own key names no chat, so it cannot pick the bot.
+pub fn note_queued(config: &ConfigHandle, session: &str, key: &str) {
+    let cfg = config.snapshot().with_bot_for_key(session);
     let _ = memory::note_queued(&cfg, key);
 }
 
@@ -392,13 +406,58 @@ fn one(chat: i64, text: String) -> Vec<Outgoing> {
     }]
 }
 
+/// `base` laid out for the roster bot named `bot` (#673; `''` = the default
+/// assistant, unchanged). `None` when that bot is no longer configured.
+fn config_as(base: &Config, bot: &str) -> Option<Config> {
+    if bot.is_empty() {
+        return Some(base.clone());
+    }
+    base.bot(bot).map(|b| base.for_bot(Some(b)))
+}
+
 /// Typed commands and `ATR:` lines. `None` when the agent is off or the
 /// command is not an agent command (caller keeps today's path).
 pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>> {
-    let cfg = shared.config.snapshot();
-    if !cfg.telegram.agent.enabled {
+    try_pages_as(shared, chat, raw, None)
+}
+
+/// [`try_pages`] for `ATR:` lines of a reply (#673): `ran_as` is the bot the
+/// run ran as (`runs.bot`), so a memory command in the reply acts on that
+/// bot's memory even when the chat moved to another bot meanwhile. `None` =
+/// a typed command: the chat's bot as the config says now.
+pub fn try_pages_as(
+    shared: &Shared,
+    chat: i64,
+    raw: &str,
+    ran_as: Option<&str>,
+) -> Option<Vec<Outgoing>> {
+    // #673: `/memory`, `/remember`, `/soul`, `/whoami` … act on the chat's bot.
+    let base = shared.config.snapshot();
+    if !base.telegram.agent.enabled {
         return None;
     }
+    let cfg = match ran_as {
+        None => base.with_bot_for_key(&crate::telegram::assistant_task_key(chat)),
+        Some(bot) => match config_as(&base, bot) {
+            Some(cfg) => cfg,
+            None if !matches!(
+                crate::telegram::strip_bot_mention(raw)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(""),
+                "/remember" | "/forget" | "/memory" | "/note" | "/soul" | "/whoami"
+            ) =>
+            {
+                return None
+            }
+            None => {
+                return Some(one(
+                    chat,
+                    format!("the assistant {bot:?} is no longer configured; nothing was changed"),
+                ))
+            }
+        },
+    };
     let text = crate::telegram::strip_bot_mention(raw);
     let mut parts = text.split_whitespace();
     let cmd = parts.next().unwrap_or("");
@@ -422,6 +481,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
                 }
                 match memory::accept_text(rest) {
                     Ok(clean) => Some(vec![crate::telegram::confirm_agent(
+                        &cfg.telegram.active_bot,
                         chat,
                         AgentAction::Remember {
                             text: clean.clone(),
@@ -447,6 +507,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
             }
             match memory::preview_fact(&cfg, n) {
                 Ok(fact) => Some(vec![crate::telegram::confirm_agent(
+                    &cfg.telegram.active_bot,
                     chat,
                     AgentAction::Forget { n },
                     &format!("Forget fact {n}?\n{fact}"),
@@ -472,6 +533,7 @@ pub fn try_pages(shared: &Shared, chat: i64, raw: &str) -> Option<Vec<Outgoing>>
                 }
                 return Some(match memory::accept_text(&rest) {
                     Ok(clean) => vec![crate::telegram::confirm_agent(
+                        &cfg.telegram.active_bot,
                         chat,
                         AgentAction::Note {
                             topic: topic.to_string(),
@@ -519,6 +581,7 @@ fn soul_command(chat: i64, cfg: &Config, args: Vec<&str>) -> Vec<Outgoing> {
                 format!("Add this line to SOUL.md?\n{clean}")
             };
             vec![crate::telegram::confirm_agent(
+                &cfg.telegram.active_bot,
                 chat,
                 AgentAction::Soul {
                     text: clean,
@@ -556,6 +619,7 @@ fn brain_command(chat: i64, cfg: &Config, args: Vec<&str>) -> Vec<Outgoing> {
             }
             match memory::accept_text(&rest.join(" ")) {
                 Ok(clean) => vec![crate::telegram::confirm_agent(
+                    &cfg.telegram.active_bot,
                     chat,
                     AgentAction::BrainNote {
                         file: file.to_string(),
@@ -614,6 +678,7 @@ fn label_proposal(_shared: &Shared, chat: i64, cfg: &Config, text: &str) -> Vec<
     };
     match label::proposal(cfg, repo, issue_n, label) {
         Ok(summary) => vec![crate::telegram::confirm_agent(
+            &cfg.telegram.active_bot,
             chat,
             AgentAction::Label {
                 repo: repo.to_string(),
@@ -635,8 +700,11 @@ pub fn proof_label_confirm(
     issue: i64,
     label: &str,
 ) -> Vec<Outgoing> {
+    // The chat's roster bot (#673); `cfg` is the base config here.
+    let bot = cfg.bot_name_for_key(&crate::telegram::assistant_task_key(chat));
     match label::proposal(cfg, repo, issue, label) {
         Ok(summary) => vec![crate::telegram::confirm_agent(
+            &bot,
             chat,
             AgentAction::Label {
                 repo: repo.to_string(),
@@ -649,11 +717,26 @@ pub fn proof_label_confirm(
     }
 }
 
+/// `key` is the chat's session key: a memory edit lands in the memory of
+/// that chat's roster bot (#673).
 pub fn apply_confirmed_result(
     config: &ConfigHandle,
+    key: &str,
     action: AgentAction,
 ) -> std::result::Result<String, String> {
-    let cfg = config.snapshot();
+    apply_confirmed_result_on(config, config.snapshot(), key, action)
+}
+
+/// [`apply_confirmed_result`] on `snapshot`: the same config the caller
+/// checked the chat's bot against, so a reload in between cannot move the
+/// edit to another bot's memory.
+pub fn apply_confirmed_result_on(
+    config: &ConfigHandle,
+    snapshot: Config,
+    key: &str,
+    action: AgentAction,
+) -> std::result::Result<String, String> {
+    let cfg = snapshot.with_bot_for_key(key);
     let res = match action {
         AgentAction::Remember { text } => memory::remember(&cfg, &text),
         AgentAction::Forget { n } => memory::forget(&cfg, n),
@@ -669,7 +752,8 @@ pub fn apply_confirmed_result(
 }
 
 pub fn apply_confirmed(config: &ConfigHandle, chat: i64, action: AgentAction) -> Outgoing {
-    let text = match apply_confirmed_result(config, action) {
+    let key = crate::telegram::assistant_task_key(chat);
+    let text = match apply_confirmed_result(config, &key, action) {
         Ok(s) | Err(s) => s,
     };
     Outgoing {

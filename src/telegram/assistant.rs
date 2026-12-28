@@ -413,8 +413,59 @@ pub(super) fn handle_assistant_cmd<'a>(
     }
 }
 
+/// Make a chat session row match the roster bot `cfg` was laid out for
+/// (#673): its workspace, and, when the row belonged to another bot, no
+/// session of that bot and the new bot's name. Called before a typed turn is
+/// queued and again before any assistant turn runs (so watch and
+/// suggestions turns, and turns queued before a config change, follow the
+/// config too). A no-op for the default assistant on a row that never had a
+/// bot, so with no roster nothing changes.
+///
+/// `Ok(false)` = not moved: a run of the old bot is still open (its CLI or
+/// its post-processing would write that bot's session back when it ends).
+/// The caller then leaves the row's workspace, bot and sessions as they are;
+/// the prepare of the next turn, after that run, moves it. A claimed turn
+/// has `status = running` but no open run yet, so its prepare does move it.
+pub fn reconcile_bot(db: &Db, cfg: &Config, key: &str) -> Result<bool> {
+    let stored = db.task_bot(key)?.unwrap_or_default();
+    let bot = cfg.telegram.active_bot.as_str();
+    if stored.is_empty() && bot.is_empty() {
+        return Ok(true);
+    }
+    let Some(task) = db.get_task(key)? else {
+        return Ok(true);
+    };
+    if stored != bot && db.open_run_for_task(key)?.is_some() {
+        return Ok(false);
+    }
+    let want = ensure_assistant_repo(cfg)?.display().to_string();
+    if task.repo.as_deref() != Some(want.as_str()) {
+        db.set_task_repo(key, &want)?;
+    }
+    if stored != bot {
+        tracing::info!(key, from = %stored, to = bot, "chat moved to another roster bot; starting a fresh session");
+        db.clear_task_sessions(key)?;
+        db.set_task_bot(key, bot)?;
+    }
+    Ok(true)
+}
+
+/// The workspace a submit into chat session `key` names: `fresh` (the bot's
+/// own) when [`reconcile_bot`] moved the row, else the row's own, so a
+/// message typed while the old bot's run is open does not move it early.
+pub(super) fn submit_repo(db: &Db, key: &str, ready: bool, fresh: &Path) -> String {
+    let own = (!ready)
+        .then(|| db.get_task(key).ok().flatten().and_then(|t| t.repo))
+        .flatten();
+    own.unwrap_or_else(|| fresh.display().to_string())
+}
+
 pub fn ensure_assistant_repo(cfg: &Config) -> Result<PathBuf> {
-    let path = cfg.worktree_root.join("_src").join("assistant");
+    // #673: each roster bot has its own workspace (its persona README).
+    let path = match cfg.bot(&cfg.telegram.active_bot) {
+        Some(bot) => bot.workspace(&cfg.worktree_root),
+        None => cfg.worktree_root.join("_src").join("assistant"),
+    };
     if !path.join(".git").exists() {
         crate::worktree::init_sample_repo(&path)?;
         std::fs::write(
@@ -435,12 +486,14 @@ pub(super) fn handle_assistant(
     text: &str,
     provider_override: Option<&str>,
 ) -> Outgoing {
-    let cfg = shared.config.snapshot();
+    let key = assistant_task_key(chat);
+    // #673: the chat's roster bot (its persona, memory, provider, workspace);
+    // the config as it is for a chat that matches no bot.
+    let cfg = shared.config.snapshot().with_bot_for_key(&key);
     let ast = &cfg.telegram.assistant;
     if !ast.enabled && !(is_slack_transport() && cfg.telegram.agent.enabled) {
         return help_outgoing(shared, chat);
     }
-    let key = assistant_task_key(chat);
     if ast.providers.is_empty()
         && !ast.provider.trim().is_empty()
         && cfg.provider(ast.provider.trim()).is_none()
@@ -460,8 +513,15 @@ pub(super) fn handle_assistant(
     let pin = provider_override
         .map(str::to_string)
         .or_else(|| chat_assistant_provider(&shared.db, chat))
-        .or_else(|| crate::scheduler::assistant_provider_now(shared))
+        .or_else(|| crate::scheduler::assistant_provider_now(shared, &key))
         .unwrap_or_default();
+    // #673: a session another bot started (the chat moved to another bot in
+    // the config) is never resumed by this one.
+    let bot = cfg.telegram.active_bot.as_str();
+    let ready = match reconcile_bot(&shared.db, &cfg, &key) {
+        Ok(ready) => ready,
+        Err(e) => return fail(chat, e),
+    };
     let existing_sid = if pin.is_empty() {
         None
     } else {
@@ -487,7 +547,7 @@ pub(super) fn handle_assistant(
         &key,
         text,
         source,
-        Some(&repo.display().to_string()),
+        Some(&submit_repo(&shared.db, &key, ready, &repo)),
         None,
         false,
         true,
@@ -506,13 +566,17 @@ pub(super) fn handle_assistant(
                 None => format!("telegram:{chat}"),
             };
             crate::tgagent::record_speaker(&shared.db, &key, &speaker);
-            if !pin.is_empty() {
+            // Moved later (after the open run) when not `ready`.
+            if ready {
+                shared.db.set_task_bot(&key, bot).or_log("db.set_task_bot");
+            }
+            if ready && !pin.is_empty() {
                 shared
                     .db
                     .set_provider_session(&key, Some(&pin), existing_sid.as_deref())
                     .or_log("db.set_provider_session");
             }
-            let name = configured_agent_name(&shared.config);
+            let name = agent_name_of(&cfg);
             Outgoing {
                 chat_id: chat,
                 text: match outcome {
@@ -715,6 +779,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         return outs;
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    // #673: the bot this run ran as; its reply's memory commands act on it.
+    let ran_as = shared.db.run_bot(run_id).ok().flatten().unwrap_or_default();
     // Never the run's outcome word: that once put a bare "success" in the
     // chat (#400). The scheduler already turns a run with no answer text
     // into `empty_reply`, so this is only a guard.
@@ -802,7 +868,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             .flatten()
         {
             outs.extend(routed);
-        } else if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
+        } else if let Some(pages) = crate::tgagent::try_pages_as(shared, chat, &cmd, Some(&ran_as))
+        {
             outs.extend(pages);
         } else if cmd == "/add" || cmd.starts_with("/add ") {
             outs.push(propose_add(&shared.config, &shared.db, chat, &cmd));
@@ -1010,7 +1077,7 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
             // A message that came while the answer went out put up its own
             // "thinking" message: only the one this answer ends goes.
             Some(id) if now != Some(id) => {
-                if let Some(token) = bot_token(&cfg) {
+                if let Some(token) = token_for_chat(&cfg, chat) {
                     super::client::delete_message(&cfg, &token, chat, id);
                 }
             }
@@ -1043,7 +1110,10 @@ fn deliver_assistant_result_inner(shared: &Shared, key: &str, run_id: i64, outco
                 &cfg,
                 Outgoing {
                     chat_id: chat,
-                    text: interim_working_text(Some(&configured_agent_name(&shared.config))),
+                    text: interim_working_text(Some(&agent_name_for_key(
+                        &shared.config,
+                        &assistant_task_key(chat),
+                    ))),
                     markup: None,
                     edit_message_id: None,
                     callback_toast: None,
@@ -1395,6 +1465,8 @@ pub(super) fn snapshot_secrets(cfg: &Config) -> Vec<String> {
     if let Some(t) = bot_token(&cfg.telegram) {
         s.push(t);
     }
+    // #673: each roster bot's own Telegram token.
+    s.extend(cfg.telegram.bots.iter().filter_map(|b| b.own_token()));
     if let Some(t) = crate::slack::bot_token(&cfg.slack) {
         s.push(t);
     }

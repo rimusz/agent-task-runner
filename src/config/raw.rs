@@ -556,6 +556,39 @@ pub struct RawTelegram {
     /// Optional conversational agent. Absent = off (today's bot).
     #[serde(default)]
     pub agent: RawTelegramAgent,
+    /// `[[telegram.bot]]` (#673): a roster of named assistants. Absent = the
+    /// single assistant, exactly as before.
+    #[serde(default, rename = "bot")]
+    pub bots: Vec<RawAssistantBot>,
+}
+
+/// `[[telegram.bot]]` (#673): one named assistant of the roster.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawAssistantBot {
+    /// Unique name (`a-z`, `0-9`, `_`, `-`).
+    #[serde(default)]
+    pub name: String,
+    /// Persona file. Empty = `SOUL.md` in `memory_dir`, else the built-in persona.
+    #[serde(default)]
+    pub persona_file: String,
+    /// Memory folder. Empty = `<worktree_root>/_src/assistant-bots/assistant-<name>/memory`.
+    #[serde(default)]
+    pub memory_dir: String,
+    /// Telegram chat ids this bot answers.
+    #[serde(default)]
+    pub telegram_chats: Vec<i64>,
+    /// Slack channel ids, or `channel/thread_ts` for one thread.
+    #[serde(default)]
+    pub slack_channels: Vec<String>,
+    /// Env var with this bot's own Telegram token. Empty = the shared bot.
+    #[serde(default)]
+    pub token_env: String,
+    /// File with this bot's own Telegram token. Empty = none.
+    #[serde(default)]
+    pub token_file: String,
+    /// Assistant provider for this bot. Empty = `[telegram.assistant]`.
+    #[serde(default)]
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

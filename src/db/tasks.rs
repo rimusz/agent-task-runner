@@ -621,6 +621,43 @@ impl Db {
         Ok(())
     }
 
+    /// The roster bot (#673) a chat session row belongs to; `''` is the
+    /// default assistant. Does not touch `updated`.
+    pub fn set_task_bot(&self, key: &str, bot: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET bot = ?1 WHERE key = ?2",
+            params![bot, key],
+        )?;
+        Ok(())
+    }
+
+    /// A task's source repo / workspace path. Does not touch `updated`.
+    pub fn set_task_repo(&self, key: &str, repo: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE tasks SET repo = ?1 WHERE key = ?2",
+            params![repo, key],
+        )?;
+        Ok(())
+    }
+
+    /// The roster bot a run ran as (`None` when there is no such run).
+    pub fn run_bot(&self, run_id: i64) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row("SELECT bot FROM runs WHERE id = ?1", [run_id], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The roster bot of a task row (`None` when there is no such row).
+    pub fn task_bot(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row("SELECT bot FROM tasks WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
     pub fn set_task_role(&self, key: &str, role: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute(

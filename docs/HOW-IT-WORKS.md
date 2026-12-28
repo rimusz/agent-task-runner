@@ -605,6 +605,35 @@ cache older than 5 minutes is labelled stale). Typed `/memory`, `/remember`,
 live in `queued.json` in the memory dir; a terminal status appends one log
 line. Nothing is added to the database schema.
 
+### Assistant roster
+
+Optional (#673, off by default; settings in
+[CONFIG.md](CONFIG.md#assistant-roster)). `[[telegram.bot]]` entries make a
+short roster of named assistants (for example `alpha` and `beta`) in one atr
+process. Each incoming Telegram chat or Slack thread resolves to at most one
+bot: by Telegram chat id, or by Slack channel, where a `channel/thread_ts`
+entry wins for its thread. A chat that matches no bot is answered by the
+single assistant, exactly as without a roster.
+
+The chat session stays one task per chat (`tg<chat>`, `sl_<channel>…`); its
+row records the bot (`tasks.bot`). When a turn runs, the scheduler lays the
+bot's settings over the assistant ones: its name, persona, memory folder,
+workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`) and provider (its own
+first, then `[telegram.assistant] providers`). Skills stay one shared folder.
+A chat that moves to another bot in the config starts a fresh session rather
+than resuming the other bot's: before each turn the row is moved to the bot
+the config names now, unless a run of the old bot is still open (then the
+next turn moves it). Each assistant run records the bot it ran as
+(`runs.bot`), and its turn log and the memory commands in its reply stay with
+that bot.
+
+A bot with its own Telegram token gets its own long poll (one per token per
+host, like the shared bot); its chats are answered and messaged only through
+that token, and the shared poller skips their updates. Bots on the shared
+token are told apart by chat id. Tasks a bot starts go through the normal
+create path (`/add`, `/code`, `/test`); there is no second queue, and bots do
+not message each other.
+
 ## Tincan notifications
 
 `[notify.tincan]` is a second sink beside Telegram. It reuses the same

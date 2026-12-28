@@ -253,7 +253,7 @@ pub(super) fn pick_detail_excluding(
     // wins over the list. This list is unchanged by class labels.
     let assistant_order =
         if crate::telegram::is_assistant_key(&task.key) && task.provider_hint.is_empty() {
-            cfg.assistant_order()
+            cfg.assistant_pick_order(&task.key)
         } else {
             Vec::new()
         };
@@ -642,8 +642,10 @@ pub fn listed_provider_now(shared: &Shared, names: &[String]) -> Option<String> 
 /// The provider a new Telegram assistant turn would use right now (for the
 /// "working…" message): `providers` list, else the single `provider` pin,
 /// else the default order (Grok Build first, #400).
-pub fn assistant_provider_now(shared: &Shared) -> Option<String> {
-    let cfg = shared.config.snapshot();
+///
+/// `key` is the chat's session key: a roster bot (#673) uses its own provider.
+pub fn assistant_provider_now(shared: &Shared, key: &str) -> Option<String> {
+    let cfg = shared.config.snapshot().with_bot_for_key(key);
     let ast = &cfg.telegram.assistant;
     let order = cfg.assistant_order();
     if !order.is_empty() {

@@ -37,6 +37,50 @@ pub fn canonical_usage_window(raw: &str) -> String {
         .to_string()
 }
 
+/// Add the roster `bot` column (#673) to `table` when it is missing:
+/// `TEXT NOT NULL DEFAULT ''`, so every row already there belongs to the
+/// default assistant ([`crate::config::DEFAULT_BOT`]). Idempotent; for the
+/// tables made on first write (items, automations), not a schema step. Two
+/// processes on one state db may both try to add it: the one that loses the
+/// race finds the column there and goes on.
+pub(crate) fn ensure_bot_column(conn: &Connection, table: &str) -> Result<()> {
+    // Only these tables; the name is never user input.
+    let (info, alter) = match table {
+        "items" => (
+            "PRAGMA table_info(items)",
+            "ALTER TABLE items ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
+        ),
+        "automations" => (
+            "PRAGMA table_info(automations)",
+            "ALTER TABLE automations ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
+        ),
+        other => anyhow::bail!("ensure_bot_column: unexpected table {other:?}"),
+    };
+    let have = {
+        let mut st = conn.prepare(info)?;
+        let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+        let mut found = false;
+        for name in rows {
+            found |= name? == "bot";
+        }
+        found
+    };
+    if have {
+        return Ok(());
+    }
+    match conn.execute(alter, []) {
+        Ok(_) => Ok(()),
+        Err(e)
+            if e.to_string()
+                .to_ascii_lowercase()
+                .contains("duplicate column") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn now_rfc3339() -> String {
     crate::rfc3339::millis(Timestamp::now())
 }

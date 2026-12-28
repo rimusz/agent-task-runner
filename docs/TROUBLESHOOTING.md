@@ -523,6 +523,15 @@ owner's env var, ok/warn/fail and days left without printing values.
 - Groups / channels silent: the bot only accepts private chats. A group that
   happens to share an allowed id is dropped (debug log).
 - Free text not answered: `[telegram.assistant] enabled = true`.
+- Assistant roster (`[[telegram.bot]]`, optional): `atr serve` refuses to
+  load a config where two bots share a name, a Telegram chat, a Slack entry or
+  a token source; the error names both bots. A bot's chat answered by the
+  wrong persona: that chat id is in no `telegram_chats` list (it falls back to
+  the single assistant). A bot with its own token stays silent: its
+  `token_env` is not in `shadow.env`, and `atr logs` says `roster bot has
+  token_env/token_file set but no token is there`. Messages from that chat to
+  the shared bot are skipped on purpose (one bot per chat;
+  [CONFIG.md](CONFIG.md#assistant-roster)).
 - Bot silent, and `atr logs` shows `another atr process on this host already
   receives for this bot token`: the same token is turned on in two configs
   (on a host with a hub service, usually `config.toml` and `hub.toml`). Only

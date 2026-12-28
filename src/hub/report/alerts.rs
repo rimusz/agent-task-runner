@@ -667,7 +667,7 @@ fn reply_target_ok(cfg: &Config, to: &str) -> bool {
         // `tg:<chat>` or, for a private-chat topic, `tg:<chat>/t<thread>`.
         return cfg.telegram.enabled
             && crate::telegram::parse_tg_target(to)
-                .is_some_and(|(c, _)| crate::telegram::allowed_chats(&cfg.telegram).contains(&c));
+                .is_some_and(|(c, _)| crate::telegram::served_chats(&cfg.telegram).contains(&c));
     }
     let Some(spec) = to.strip_prefix("sl:") else {
         return false;

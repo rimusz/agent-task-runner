@@ -465,6 +465,15 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[telegram.assistant] providers` — [[telegram.assistant]](#telegram)
 - `[telegram.agent] enabled` — [[telegram.agent]](#telegram)
 - `[telegram.agent] owner` — [[telegram.agent]](#telegram)
+- `[telegram] bot` — [[telegram]](#assistant-roster)
+- `[[telegram.bot]] name` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] persona_file` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] memory_dir` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] telegram_chats` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] slack_channels` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] token_env` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] token_file` — [[[telegram.bot]]](#assistant-roster)
+- `[[telegram.bot]] provider` — [[[telegram.bot]]](#assistant-roster)
 - `[telegram.items] enabled` — [[telegram.items]](#telegram)
 - `[telegram.automations] enabled` — [[telegram.automations]](#telegram)
 - `[telegram.automations] pr_check_interval` — [[telegram.automations]](#telegram)
@@ -1805,6 +1814,69 @@ A Telegram assistant task (`tg<chat>`) that hits its timeout or stall fails
 only that run. The chat is told it timed out. The provider is not marked
 degraded and other tasks are not retried or failed over. Normal tasks keep
 today's stall degrade / resume / failover behaviour.
+
+### Assistant roster
+
+Optional, off by default (#673). With no `[[telegram.bot]]` entry the
+assistant is exactly the single assistant above. Each `[[telegram.bot]]` is a
+named assistant in the same atr process, with its own persona, memory folder
+and chats:
+
+```toml
+[[telegram.bot]]
+name = "alpha"                              # unique; a-z, 0-9, _ and -
+persona_file = "~/.config/atr/bots/alpha/SOUL.md"   # empty = SOUL.md in memory_dir, else the built-in persona
+memory_dir = "~/.config/atr/bots/alpha/memory"      # empty = <worktree_root>/_src/assistant-bots/assistant-alpha/memory
+telegram_chats = [111111111]                # private chats this bot answers on the shared [telegram] bot
+slack_channels = ["D0AAAAAAA"]              # Slack DM / channel ids, or "C0CCCCCCC/1700000000.000100" for one thread
+provider = "claude"                         # empty = [telegram.assistant]; the providers list stays the fallback
+
+[[telegram.bot]]
+name = "beta"
+telegram_chats = [222222222]
+token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token itself goes in shadow.env
+# token_file = ""                           # or a file holding that token
+```
+
+- **The config is the only list of bots.** The state db only records which
+  bot a chat session, item or automation belongs to (a `bot` column; rows from
+  before the roster belong to the default assistant).
+- **One bot per chat.** The load fails with a clear error when two bots share
+  a name, a Telegram chat or a Slack channel / thread entry, or a Telegram
+  token source (or reuse the shared `[telegram]` token), when two token
+  sources hold the same secret (checked when both can be read), or when a bot with
+  its own token lists a chat that is also in `allowed_chat_ids` or
+  `chat_id_file` (that chat
+  would get the shared bot's alerts from the roster bot). A `channel/thread_ts`
+  entry is more specific than a plain channel entry and wins for that thread.
+- **Chats that match no bot** keep the single assistant (`allowed_chat_ids`,
+  `[slack]`). A bot's Telegram chats are served even when they are not in
+  `allowed_chat_ids` (private chats only; the person is the chat). Alerts and
+  the daily summary still go to `allowed_chat_ids` only. Slack still needs the
+  usual `[slack]` allow settings (`allowed_user_ids`, `mention_channels`); the
+  roster only picks which bot answers there.
+- **Own Telegram token.** A bot with `token_env` / `token_file` polls its own
+  bot; its chats are answered and messaged only through that token (an
+  update for one of its chats that reaches the shared bot is skipped). Every
+  other bot shares the `[telegram]` token and is reached by chat id.
+- **Provider** per bot is optional: it comes first, then
+  `[telegram.assistant] providers` as the fallback list. Empty = the assistant
+  default.
+- **Shared:** skills (`[telegram.skills]`), the shared brain, owners, items,
+  automations, watch and suggestions settings. Each bot has its own memory
+  folder and its own workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`).
+- Tasks a bot starts go through the same create path as `/add`, `/code`,
+  `/test`; the hub still picks the worker. Bots do not message each other.
+- Persona and memory apply while `[telegram.agent] enabled = true`, as for the
+  single assistant.
+- **With a hub**, two configs read the roster. The host whose bot receives
+  Telegram updates (often `hub.toml`) needs each bot's `name`,
+  `telegram_chats` and `token_env` / `token_file`: it decides which chats it
+  serves and polls the own tokens. The host that runs the assistant turns
+  (`[hub] assistant_worker`) needs the full entries, including
+  `persona_file`, `memory_dir` and `provider`. The simplest is the same
+  `[[telegram.bot]]` blocks in both. Keep Telegram polling on in one of them
+  only, as for the shared bot.
 
 ### Slack (`[slack]`)
 

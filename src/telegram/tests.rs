@@ -8,6 +8,7 @@ mod automations;
 mod hub_bot;
 mod hub_forward;
 mod items;
+mod roster;
 mod skills;
 mod suggestions;
 
