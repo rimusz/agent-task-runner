@@ -1039,6 +1039,9 @@ pub(super) fn settle_pending(
         }
         return out;
     }
+    if let Action::Proposed { cmd, ran_as } = &p.action {
+        return proposed_settled(shared, chat, cmd, ran_as, message_id, card_ctx, done);
+    }
     let mut queued = None;
     let outcome: std::result::Result<String, String> = match p.action {
         Action::OpenPr { .. } => unreachable!("handled above"),
@@ -1131,17 +1134,7 @@ pub(super) fn settle_pending(
             }
         }
         Action::Hub(action) => super::hub_cmds::apply(shared, action),
-        Action::Proposed { cmd, ran_as } => {
-            let outs = super::assistant::dispatch_proposed(shared, chat, &cmd, &ran_as);
-            let text = outs
-                .iter()
-                .map(|o| o.text.trim_start_matches(HTML_MARK).trim().to_string())
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            queued = outs.iter().find_map(|o| o.task_key.clone());
-            Ok(text)
-        }
+        Action::Proposed { .. } => unreachable!("handled above"),
         Action::Shared(action) => super::shared_cmds::apply(shared, action),
         Action::Agent(action, bot) => {
             let key = assistant_task_key(chat);
@@ -1193,6 +1186,40 @@ pub(super) fn settle_pending(
     };
     // A queued task: the hub notes which worker has it.
     out.task_key = queued;
+    out
+}
+
+/// Run a held proposed command (#676) as it would have run with no rule.
+/// Its reply is shown as it came (no ✅: the command reports its own
+/// failures), and its buttons (an Interrupt, a picker) are kept.
+fn proposed_settled(
+    shared: &Shared,
+    chat: i64,
+    cmd: &str,
+    ran_as: &str,
+    message_id: Option<i64>,
+    card_ctx: Option<&str>,
+    done: &str,
+) -> Outgoing {
+    let outs = super::assistant::dispatch_proposed(shared, chat, cmd, ran_as);
+    let text = outs
+        .iter()
+        .map(|o| o.text.trim_start_matches(HTML_MARK).trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let word = if done == "Confirmed" { "Ran" } else { done };
+    let mut out = settled_with_context(
+        chat,
+        message_id,
+        card_ctx,
+        &sanitize(&format!("▶️ {word} — {text}"), &[]),
+        word,
+    );
+    if let Some(m) = outs.iter().find_map(|o| o.markup.clone()) {
+        out.markup = Some(m);
+    }
+    out.task_key = outs.iter().find_map(|o| o.task_key.clone());
     out
 }
 

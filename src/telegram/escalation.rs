@@ -44,8 +44,32 @@ pub(super) fn rule_for(cfg: &Config, key: &str, ran_as: &str, cmd: &str) -> Opti
     })
 }
 
+/// `allow` where an owner's tap would not be taken from this chat (owners
+/// listed, the speaker not one of them) becomes `approve`, decided before
+/// anything runs.
+pub(super) fn for_this_chat(shared: &Shared, chat: i64, mut rule: Rule) -> Rule {
+    if rule.decision == Decision::Allow
+        && super::commands::owner_refusal(&shared.config.snapshot(), chat).is_some()
+    {
+        rule.decision = Decision::Approve;
+    }
+    rule
+}
+
+/// `cmd` as a refusal may show it: `/providers add` can carry a key, so
+/// only its name is kept; everything goes through the secret redaction.
+fn shown_command(cmd: &str) -> String {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let shown = match words.as_slice() {
+        ["/providers", "add", name, _, ..] => format!("/providers add {name} …"),
+        _ => cmd.to_string(),
+    };
+    crate::github_auth::redact_secrets(&shown)
+}
+
 /// The reply to a denied command: names the bot, the action and the rule.
 pub(super) fn denied(chat: i64, rule: &Rule, cmd: &str) -> Outgoing {
+    let cmd = shown_command(cmd);
     let text = format!(
         "⛔ Not done: {} may not {} (escalation rule {} = deny).\nProposed: {cmd}\nAsk the owner to do it, or to change the rule.",
         rule.bot,
@@ -84,7 +108,7 @@ pub(super) fn hold(chat: i64, rule: &Rule, cmd: &str, ran_as: &str) -> Outgoing 
             cmd: cmd.to_string(),
             ran_as: ran_as.to_string(),
         },
-        &format!("{} proposes:\n{cmd}", rule.bot),
+        &format!("{} proposes:\n{}", rule.bot, shown_command(cmd)),
     )
 }
 
@@ -147,6 +171,8 @@ pub(super) fn apply(shared: &Shared, chat: i64, rule: &Rule, outs: Vec<Outgoing>
             })
             .collect(),
         Decision::Allow => {
+            // `for_this_chat` already made this `approve` where only an
+            // owner may confirm; kept as a second guard.
             if super::commands::owner_refusal(&shared.config.snapshot(), chat).is_some() {
                 return outs;
             }

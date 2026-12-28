@@ -863,11 +863,16 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     // proposes goes to the workers, as when it is typed to the hub's bot.
     let hub = crate::hub_chat::routes_here(&shared.config, &shared.serve);
     for cmd in cmds {
-        // #676: the roster bot's escalation rule for this command, if any.
+        // #676: one spelling (`/drain@bot` → `/drain`) for the rule check
+        // and every dispatch arm, so a card path never misses a command the
+        // executor still runs.
+        let cmd = super::commands::strip_bot_mention(&cmd);
+        // The roster bot's escalation rule for this command, if any.
         let rule = {
             let cfg = shared.config.read();
             super::escalation::rule_for(&cfg, key, &ran_as, &cmd)
-        };
+        }
+        .map(|r| super::escalation::for_this_chat(shared, chat, r));
         if let Some(r) = rule
             .as_ref()
             .filter(|r| r.decision == crate::config::Decision::Deny)

@@ -249,7 +249,12 @@ fn a_command_that_applies_at_once_waits_for_the_owner_under_approve() {
     );
     let id = super::super::escalation::confirm_id(card).unwrap();
     let out = tap(&shared, 9, format!("y:{id}"));
-    assert!(out[0].text.contains("✅ Confirmed — "), "{}", out[0].text);
+    // The command's own reply, failure included (no hub here), no ✅.
+    assert!(
+        out[0].text.contains("▶️ Ran — pull failed"),
+        "{}",
+        out[0].text
+    );
 
     let outs = assistant_answer(&shared, "tg7", "ATR: /config pull");
     assert!(outs.iter().any(|o| o.text.contains("Not done")), "{outs:?}");
@@ -323,4 +328,98 @@ fn a_worker_card_relayed_by_the_hub_is_labelled_not_settled() {
     let out = apply(&shared, 7, &allow, vec![card()]);
     assert_eq!(out[0].text, "Queue this task?");
     assert!(out[0].markup.is_some());
+}
+
+/// A `/cmd@bot` spelling is not a command the assistant drives: it runs
+/// nothing (the rule check and every dispatch arm also see the bare word).
+#[test]
+fn a_bot_mention_spelling_runs_nothing() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(RULES);
+    for text in [
+        "ATR: /drain@somebot host-a --cancel",
+        "ATR: /config@somebot pull",
+    ] {
+        let outs = assistant_answer(&shared, "tg9", text);
+        assert!(outs.iter().all(|o| !has_confirm(o)), "{text}: {outs:?}");
+        assert!(
+            outs.iter()
+                .all(|o| !o.text.contains("drain") && !o.text.contains("pull")),
+            "{text}: {outs:?}"
+        );
+    }
+}
+
+/// With owners listed, `allow` in a chat that is not an owner's is decided
+/// as `approve` before anything runs, also for a command that would apply
+/// at once.
+#[test]
+fn allow_from_a_guest_chat_runs_nothing_before_the_tap() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(&format!(
+        "{RULES}\n[telegram.agent]\nenabled = true\n[[telegram.agent.owner]]\nname = \"owner\"\ntelegram = 42\n"
+    ));
+    let outs = assistant_answer(&shared, "tg7", "ATR: /steer demo-1 also do x");
+    let card = outs
+        .iter()
+        .find(|o| has_confirm(o))
+        .expect("a Confirm card");
+    assert!(
+        card.text
+            .contains("alpha proposes:\n/steer demo-1 also do x"),
+        "{}",
+        card.text
+    );
+    assert!(
+        outs.iter().all(|o| !o.text.contains("Done without asking")),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn a_refusal_never_repeats_a_provider_key() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(RULES);
+    let outs = assistant_answer(
+        &shared,
+        "tg7",
+        "ATR: /providers add kimi sk-test-0123456789abcdef",
+    );
+    let deny = outs
+        .iter()
+        .find(|o| o.text.contains("Not done"))
+        .expect("a refusal");
+    assert!(
+        !deny.text.contains("sk-test-0123456789abcdef"),
+        "{}",
+        deny.text
+    );
+    assert!(deny.text.contains("/providers add kimi …"), "{}", deny.text);
+}
+
+/// The reply path takes the rules of the bot recorded on the run, not the
+/// chat's bot now.
+#[test]
+fn the_reply_uses_the_rules_of_the_bot_recorded_on_the_run() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(RULES);
+    shared.db.upsert_task("tg8", "/repo", None).unwrap();
+    let run = shared
+        .db
+        .try_start_run_as("tg8", "claude", "opus", 4, "alpha")
+        .unwrap()
+        .unwrap();
+    let ev =
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":"ATR: /pause"}]}});
+    shared
+        .db
+        .insert_event(run, "assistant", &ev.to_string())
+        .unwrap();
+    shared.db.finish_run(run, "success", Some(0)).unwrap();
+    let outs = assistant_reply(&shared, "tg8", run, "success");
+    assert!(
+        outs.iter()
+            .any(|o| o.text.contains("alpha may not change atr settings")),
+        "{outs:?}"
+    );
 }
