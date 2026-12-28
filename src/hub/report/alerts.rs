@@ -70,6 +70,13 @@ pub struct ChatAlert {
     /// one, never ends the next turn's. An older hub ignores it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answer: String,
+    /// #673: on an item question, the roster bot that owns the item (`""` =
+    /// the default assistant). The hub sends it only while `reply_to` still
+    /// belongs to that bot in its own config, so a chat that moved to
+    /// another bot meanwhile never gets it through that bot's token. An
+    /// older hub ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
 }
 
 /// Longest card text a report carries. Cards are 3 to 6 short lines.
@@ -234,7 +241,7 @@ pub fn leave_reply_to_hub(
     if task.shadow || text.trim().is_empty() || !hub_sends_replies(cfg, db, to) {
         return false;
     }
-    hold_reply(db, fleet, &task.key, to, text, markup, "")
+    hold_reply(db, fleet, &task.key, to, text, markup, "", None)
 }
 
 /// Leave a message of the assistant, watch, items or automations for `to`
@@ -253,7 +260,21 @@ pub fn leave_chat_to_hub(
     text: &str,
     markup: Option<&Value>,
 ) -> bool {
-    leave_watch_to_hub_keyed(shared, cfg, key, to, text, markup, "")
+    leave_watch_to_hub_keyed(shared, cfg, key, to, text, markup, "", None)
+}
+
+/// An item question for `to`, left to the hub's bot like
+/// [`leave_chat_to_hub`] (no session), with the bot that owns the item
+/// (#673): the hub drops it if `to` has moved to another bot by then.
+pub fn leave_item_question_to_hub(
+    shared: &Shared,
+    cfg: &Config,
+    to: &str,
+    text: &str,
+    markup: Option<&Value>,
+    bot: &str,
+) -> bool {
+    leave_watch_to_hub_keyed(shared, cfg, "", to, text, markup, "", Some(bot))
 }
 
 /// A watch card for `to`, left to the hub's bot like [`leave_chat_to_hub`]
@@ -266,9 +287,10 @@ pub fn leave_watch_to_hub(
     markup: Option<&Value>,
     incident: &str,
 ) -> bool {
-    leave_watch_to_hub_keyed(shared, cfg, "", to, text, markup, incident)
+    leave_watch_to_hub_keyed(shared, cfg, "", to, text, markup, incident, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn leave_watch_to_hub_keyed(
     shared: &Shared,
     cfg: &Config,
@@ -277,13 +299,24 @@ fn leave_watch_to_hub_keyed(
     text: &str,
     markup: Option<&Value>,
     incident: &str,
+    bot: Option<&str>,
 ) -> bool {
     if text.trim().is_empty() || !hub_sends_replies(cfg, &shared.db, to) {
         return false;
     }
-    hold_reply(&shared.db, &shared.fleet, key, to, text, markup, incident)
+    hold_reply(
+        &shared.db,
+        &shared.fleet,
+        key,
+        to,
+        text,
+        markup,
+        incident,
+        bot,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hold_reply(
     db: &Db,
     fleet: &FleetState,
@@ -292,6 +325,7 @@ fn hold_reply(
     text: &str,
     markup: Option<&Value>,
     incident: &str,
+    bot: Option<&str>,
 ) -> bool {
     let markup = markup
         .filter(|m| serde_json::to_string(m).is_ok_and(|t| t.len() <= MAX_MARKUP_BYTES))
@@ -309,6 +343,7 @@ fn hold_reply(
         markup,
         incident: clip(incident),
         answer: clip(&fleet.hub_link.batch_answer()),
+        bot: bot.map(clip),
         ..ChatAlert::default()
     };
     let held = HeldAlert { at, alert };
@@ -577,6 +612,7 @@ pub(super) fn take_alerts(
                 }),
             incident: clean(&a.incident),
             answer: clean(&a.answer),
+            bot: a.bot.as_deref().map(clean),
         };
         db.meta_set(&format!("{OUTBOX}{id}"), &serde_json::to_string(&out)?)?;
         stored.push(answer);
@@ -731,6 +767,18 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
             } else {
                 if held_back.contains(&a.reply_to) {
                     kept_any = true;
+                    continue;
+                }
+                // #673: an item question whose chat has moved to another
+                // bot since the worker routed it is not sent there.
+                let moved = a.bot.as_deref().is_some_and(|bot| {
+                    !crate::telegram::target_is_bots(&shared.config.read(), &a.reply_to, bot)
+                });
+                if moved {
+                    tracing::warn!(worker = %worker, task = %a.task, "hub: item question dropped: its chat belongs to another bot now");
+                    db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339())
+                        .or_log("db.meta_set");
+                    db.meta_delete(&key).or_log("db.meta_delete");
                     continue;
                 }
                 let markup = a

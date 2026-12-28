@@ -531,7 +531,11 @@ owner's env var, ok/warn/fail and days left without printing values.
   `token_env` is not in `shadow.env`, and `atr logs` says `roster bot has
   token_env/token_file set but no token is there`. Messages from that chat to
   the shared bot are skipped on purpose (one bot per chat;
-  [CONFIG.md](CONFIG.md#assistant-roster)).
+  [CONFIG.md](CONFIG.md#assistant-roster)). `/items` misses an item, or
+  `/item 3` says `no item #3`: the item belongs to another bot (or to the
+  default assistant, as every item from before the roster does); ask in a chat
+  of that bot. `items: no chat of the item's bot to tell` in `atr logs`: that
+  bot is gone from the config or has no chat a question may go to.
 - A roster bot answers `⛔ Not done: <bot> may not …`: its `escalation` rule
   for that class is `deny`; do it yourself or change the rule. A bot with
   `start_task = "allow"` still shows a Confirm card: the chat is not an

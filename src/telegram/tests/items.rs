@@ -245,7 +245,7 @@ fn slack_items_words_need_items_on_and_a_number() {
 // --- part 3: the assistant and task events ---
 
 fn asked() -> Vec<(String, String, Option<Value>)> {
-    std::mem::take(&mut *items_cmds::ASKED.lock().unwrap_or_else(|e| e.into_inner()))
+    items_cmds::ASKED.take()
 }
 
 #[test]
@@ -433,10 +433,10 @@ fn a_chat_turn_sees_only_the_items_asked_for_in_that_chat() {
     assert_eq!(item_origin_of_session(&owner_key).as_deref(), Some("tg:42"));
     let guest_origin = item_origin_of_session(&guest_key).unwrap();
     assert_eq!(guest_origin, "tg:43");
-    let guest_block = crate::items::prompt_block(&shared.db, &guest_origin);
+    let guest_block = crate::items::prompt_block(&shared.db, "", &guest_origin);
     assert!(!guest_block.contains("Owner secret plan"), "{guest_block}");
     assert!(!guest_block.contains("private note"), "{guest_block}");
-    let owner_block = crate::items::prompt_block(&shared.db, "tg:42");
+    let owner_block = crate::items::prompt_block(&shared.db, "", "tg:42");
     assert!(owner_block.contains("Owner secret plan"), "{owner_block}");
     // A topic of the owner's chat is the same chat.
     let topic = format!("{owner_key}_t9");

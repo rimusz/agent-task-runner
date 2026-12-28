@@ -6,8 +6,10 @@
 //! only an owner may use them; otherwise the chat allow-list decides, as for
 //! every other command. Items live in this process's state db, so the bot
 //! serves them where it runs (worker or hub service) and nothing is
-//! forwarded. Nothing here labels, merges or comments on GitHub, and nothing
-//! touches tasks.
+//! forwarded. With a roster (#673) a chat sees and changes only the items of
+//! its own bot; a chat of no bot has those of the default assistant, which
+//! are all of them without a roster. Nothing here labels, merges or comments
+//! on GitHub, and nothing touches tasks.
 
 use super::*;
 use crate::app::ConfigHandle;
@@ -55,12 +57,26 @@ pub(super) fn handle(
     if super::commands::owner_refusal(&cfg, chat).is_some() {
         return reply(chat, OWNER_ONLY);
     }
-    run(db, chat, name, args, OWNER_SCOPE)
+    let bot = bot_here(&cfg, chat);
+    let scope = Scope {
+        bot: &bot,
+        origin: None,
+        author: "owner",
+    };
+    run(db, chat, name, args, scope)
+}
+
+/// The bot of the chat or Slack thread the current message came from
+/// (#673); empty = the default assistant.
+fn bot_here(cfg: &Config, chat: i64) -> String {
+    cfg.bot_name_for_key(&super::watch::Target::here(chat).assistant_key_pub())
 }
 
 /// An items command from an `ATR:` line of the assistant's reply in the
 /// chat session `session_key`. It sees and changes only the items made in
-/// that same chat or thread (their origin), and notes are by `assistant`.
+/// that same chat or thread (their origin) that belong to `ran_as`, the bot
+/// the run ran as (#673; the chat may have moved to another bot since), and
+/// notes are by `assistant`.
 /// With owners listed, it runs only in an owner's own chat: a Telegram chat
 /// whose id is an owner's, or a Slack DM whose person is an owner. A Slack
 /// channel thread is shared (anyone allowed may speak between a turn and
@@ -70,6 +86,7 @@ pub(super) fn handle_for_session(
     chat: i64,
     session_key: &str,
     cmd: &str,
+    ran_as: &str,
 ) -> Outgoing {
     let cfg = shared.config.snapshot();
     if !items::enabled(&cfg) {
@@ -81,6 +98,12 @@ pub(super) fn handle_for_session(
     let Some(origin) = super::item_origin_of_session(session_key) else {
         return reply(chat, OWNER_ONLY);
     };
+    if ran_as != crate::config::DEFAULT_BOT && cfg.bot(ran_as).is_none() {
+        return reply(
+            chat,
+            format!("the assistant {ran_as:?} is no longer configured; nothing was changed"),
+        );
+    }
     let text = strip_bot_mention(cmd);
     let mut parts = text.split_whitespace();
     let name = parts
@@ -89,6 +112,7 @@ pub(super) fn handle_for_session(
         .trim_start_matches('/')
         .replace('-', "_");
     let scope = Scope {
+        bot: ran_as,
         origin: Some(&origin),
         author: "assistant",
     };
@@ -122,25 +146,22 @@ pub(super) fn session_is_owners(shared: &Shared, cfg: &Config, session_key: &str
     }
 }
 
-/// Which items a command may see and who its notes are by: everything and
-/// the owner for a typed command, one chat's items and the assistant for
-/// an `ATR:` line.
+/// Which items a command may see and who its notes are by: every item of
+/// the chat's bot and the owner for a typed command, that bot's items from
+/// one chat and the assistant for an `ATR:` line.
 #[derive(Clone, Copy)]
 struct Scope<'a> {
+    bot: &'a str,
     origin: Option<&'a str>,
     author: &'a str,
 }
-
-const OWNER_SCOPE: Scope<'static> = Scope {
-    origin: None,
-    author: "owner",
-};
 
 impl Scope<'_> {
     /// The item, when this scope may see it.
     fn get(&self, db: &Db, id: i64) -> Result<Option<Item>> {
         Ok(db
             .item_get(id)?
+            .filter(|it| it.bot == self.bot)
             .filter(|it| self.origin.is_none_or(|o| it.origin == o)))
     }
 }
@@ -150,7 +171,7 @@ fn run(db: &Db, chat: i64, name: &str, args: &[&str], scope: Scope<'_>) -> Outgo
         "items" => list(db, chat, args, scope),
         "item" => item(db, chat, args, scope),
         // The owner closes items; never an `ATR:` line.
-        "done" if scope.origin.is_none() => done(db, chat, args),
+        "done" if scope.origin.is_none() => done(db, chat, args, scope),
         "needs_you" => needs_you(db, chat, args, scope),
         _ => Ok(reply(chat, "usage: /items [all]")),
     };
@@ -205,10 +226,13 @@ fn list(db: &Db, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing>
         _ => return Ok(reply(chat, "usage: /items [all]")),
     };
     let (rows, counts) = match scope.origin {
-        None => (db.items_list(!all, LIST_MAX)?, db.item_counts()?),
+        None => (
+            db.items_list_of(scope.bot, !all, LIST_MAX)?,
+            db.item_counts_of(scope.bot)?,
+        ),
         // One chat's open items (an `ATR:` line).
         Some(o) => {
-            let rows = db.items_open_from(o, LIST_MAX)?;
+            let rows = db.items_open_from(scope.bot, o, LIST_MAX)?;
             let mut c = items::Counts::default();
             for it in &rows {
                 c.add(it.status, 1);
@@ -260,7 +284,7 @@ fn item(db: &Db, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing>
                 return Ok(reply(chat, item_usage()));
             }
             let origin = super::watch::Target::here(chat).encode();
-            let id = db.item_create(title, done_means, &origin)?;
+            let id = db.item_create_for(scope.bot, title, done_means, &origin)?;
             detail(db, chat, id, Some("Added."))
         }
         [n] => match item_number(n) {
@@ -284,7 +308,7 @@ fn item(db: &Db, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing>
     }
 }
 
-fn done(db: &Db, chat: i64, args: &[&str]) -> Result<Outgoing> {
+fn done(db: &Db, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
     let Some(id) = args
         .first()
         .and_then(|n| item_number(n))
@@ -292,11 +316,13 @@ fn done(db: &Db, chat: i64, args: &[&str]) -> Result<Outgoing> {
     else {
         return Ok(reply(chat, "usage: /done <n>"));
     };
+    let Some(it) = scope.get(db, id)? else {
+        return Ok(reply(chat, format!("no item #{id}")));
+    };
     if !db.item_set_status(id, Status::Done)? {
         return Ok(reply(chat, format!("no item #{id}")));
     }
-    let title = db.item_get(id)?.map(|it| it.title).unwrap_or_default();
-    Ok(reply(chat, format!("✅ #{id} done: {title}")))
+    Ok(reply(chat, format!("✅ #{id} done: {}", it.title)))
 }
 
 fn needs_you(db: &Db, chat: i64, args: &[&str], scope: Scope<'_>) -> Result<Outgoing> {
@@ -432,7 +458,8 @@ pub(crate) fn answer_status(choice: &str) -> Status {
 
 /// A quick-reply button: the owner's answer is kept as a note and the item
 /// goes to [`answer_status`]. A button of a question that was answered
-/// or changed since changes nothing.
+/// or changed since, or of an item of another bot than this chat's (#673),
+/// changes nothing.
 pub(super) fn quick_reply(
     config: &ConfigHandle,
     db: &Db,
@@ -469,10 +496,16 @@ pub(super) fn quick_reply(
     ) else {
         return settle("that button is not valid".into(), "Invalid");
     };
+    let bot = bot_here(&cfg, chat);
+    let mut other_bot = false;
     let answered = (|| -> Result<Option<(Item, String, Status)>> {
         let Some(it) = db.item_get(id)? else {
             return Ok(None);
         };
+        if it.bot != bot {
+            other_bot = true;
+            return Ok(None);
+        }
         if it.status != Status::NeedsYou || question_check(&it) != check {
             return Ok(None);
         }
@@ -500,6 +533,11 @@ pub(super) fn quick_reply(
             ),
             "Answered",
         ),
+        // The title stays hidden: the item belongs to another bot (#673).
+        Ok(None) if other_bot => settle(
+            format!("#{id} belongs to another bot; answer it in that bot's chat"),
+            "Other bot",
+        ),
         Ok(None) => settle(
             format!("#{id}: that question was already answered or has changed; /item {id}"),
             "Not current",
@@ -513,7 +551,7 @@ pub(super) fn quick_reply(
 
 /// A new item for a task just started from this chat (by the owner's
 /// `/add`, `/code`, `/test`, or a Confirm of the assistant's proposal),
-/// linked to the task. None while items are off, or when it could not be
+/// linked to the task and owned by this chat's bot (#673). None while items are off, or when it could not be
 /// made: the task is queued either way, and an error is only logged.
 pub(super) fn item_for_new_task(
     config: &ConfigHandle,
@@ -522,12 +560,16 @@ pub(super) fn item_for_new_task(
     key: &str,
     title: &str,
 ) -> Option<i64> {
-    if !items::enabled(&config.read()) {
-        return None;
-    }
+    let bot = {
+        let cfg = config.read();
+        if !items::enabled(&cfg) {
+            return None;
+        }
+        bot_here(&cfg, chat)
+    };
     let origin = super::watch::Target::here(chat).encode();
     let title = if title.trim().is_empty() { key } else { title };
-    let made = db.item_create_linked(title, "", &origin, items::LinkKind::Task, key);
+    let made = db.item_create_linked(&bot, title, "", &origin, items::LinkKind::Task, key);
     match made {
         Ok(id) => Some(id),
         Err(e) => {
@@ -560,13 +602,99 @@ pub(super) fn cancel_unqueued_item(db: &Db, item: Option<i64>, key: &str) {
     }
 }
 
-/// Ask the owner about an item where its request came from (its origin
-/// chat or Slack DM/thread): the item with its quick-reply buttons. Sent on
+/// Where a notice about an item goes: its origin (the chat or thread it was
+/// asked for in) while that chat still belongs to the item's bot, which
+/// without a roster is always. A chat that has moved to another bot since
+/// (#673) must not hear of it, so the notice goes to the bot's own chat
+/// ([`home_target`]). None = nowhere: no origin, or a bot that is no longer
+/// configured (the item keeps its state).
+fn notice_target(
+    cfg: &Config,
+    it: &Item,
+    usable: impl Fn(&super::watch::Target) -> bool,
+) -> Option<super::watch::Target> {
+    let origin = super::watch::Target::decode(&it.origin)?;
+    if cfg.bot_name_for_key(&origin.assistant_key_pub()) == it.bot {
+        return Some(origin);
+    }
+    let home = home_target(cfg, &it.bot, usable);
+    if home.is_none() {
+        tracing::warn!(item = it.id, bot = %it.bot, "items: no chat of the item's bot to tell");
+    }
+    home
+}
+
+/// True when chat `to` (`tg:<chat>`, `sl:<channel>[/<thread>]`) belongs to
+/// `bot` in `cfg` (`""` = the default assistant). The hub checks it before
+/// it sends a worker's item question (#673).
+pub(crate) fn target_is_bots(cfg: &Config, to: &str, bot: &str) -> bool {
+    super::watch::Target::decode(to)
+        .is_some_and(|t| cfg.bot_name_for_key(&t.assistant_key_pub()) == bot)
+}
+
+/// The chat a bot is reached in when no request names one (#673): the first
+/// Telegram chat that is its own (for the default assistant, an owner's or
+/// allowed chat of no roster bot), else its first Slack entry. Only a chat
+/// `usable` says can be delivered to (this process or its hub sends on that
+/// front end) counts. With owners listed only an owner's Telegram chat
+/// counts, as items are the owner's.
+fn home_target(
+    cfg: &Config,
+    bot: &str,
+    usable: impl Fn(&super::watch::Target) -> bool,
+) -> Option<super::watch::Target> {
+    use super::watch::Target;
+    let agent = &cfg.telegram.agent;
+    let entry = cfg.bot(bot);
+    if entry.is_none() && bot != crate::config::DEFAULT_BOT {
+        return None;
+    }
+    if agent.enabled && !agent.owners.is_empty() {
+        return agent
+            .owners
+            .iter()
+            .map(|o| o.telegram)
+            .filter(|c| *c != 0)
+            .map(Target::Telegram)
+            .filter(|t| usable(t))
+            .find(|t| cfg.bot_name_for_key(&t.assistant_key_pub()) == bot);
+    }
+    match entry {
+        Some(b) => b
+            .telegram_chats
+            .first()
+            .map(|c| Target::Telegram(*c))
+            .filter(|t| usable(t))
+            .or_else(|| Target::decode(&format!("sl:{}", b.slack_channels.first()?)))
+            .filter(|t| usable(t)),
+        None => super::allowed_chats(&cfg.telegram)
+            .into_iter()
+            .find(|c| cfg.bot_for_telegram_chat(*c).is_none())
+            .map(Target::Telegram)
+            .filter(|t| usable(t)),
+    }
+}
+
+/// True when a notice to `t` can be delivered: this process sends on its
+/// front end, or its hub sends replies there for it (#447).
+fn deliverable(shared: &Shared, cfg: &Config, t: &super::watch::Target) -> bool {
+    let local = match t {
+        super::watch::Target::Telegram(_) => cfg.telegram.enabled,
+        super::watch::Target::Slack { .. } => cfg.slack.enabled,
+    };
+    local || crate::hub_report::hub_sends_replies(cfg, &shared.db, &t.encode())
+}
+
+/// Ask the owner about an item in its bot's chat ([`notice_target`]: where
+/// the request came from): the item with its quick-reply buttons. A chat of
+/// a bot with its own Telegram token is reached with that token. Sent on
 /// its own thread, so a slow or broken Telegram/Slack never holds the
 /// caller (a task event on the scheduler's path). An item with no origin is
-/// not sent anywhere.
-pub(crate) fn ask_owner(shared: &Shared, cfg: &Config, it: &Item) {
-    let Some(target) = super::watch::Target::decode(&it.origin) else {
+/// not sent anywhere. Routed with the live config, not the caller's copy: a
+/// task's config can predate a reload that moved its chat to another bot.
+pub(crate) fn ask_owner(shared: &Shared, it: &Item) {
+    let cfg = shared.config.snapshot();
+    let Some(target) = notice_target(&cfg, it, |t| deliverable(shared, &cfg, t)) else {
         return;
     };
     let mut text = format!("❓ #{} {}\n{}", it.id, it.title, it.question);
@@ -575,27 +703,23 @@ pub(crate) fn ask_owner(shared: &Shared, cfg: &Config, it: &Item) {
     }
     let markup = quick_reply_markup(it);
     // #447 part 3: this worker's chat comes through the hub's bot.
-    if crate::hub_report::leave_chat_to_hub(
+    if crate::hub_report::leave_item_question_to_hub(
         shared,
-        cfg,
-        "",
+        &cfg,
         &target.encode(),
         &text,
         markup.as_ref(),
+        &it.bot,
     ) {
         return;
     }
     #[cfg(test)]
     {
         let _ = cfg;
-        ASKED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((target.encode(), text, markup));
+        ASKED.with_borrow_mut(|a| a.push((target.encode(), text, markup)));
     }
     #[cfg(not(test))]
     {
-        let cfg = cfg.clone();
         let spawned = std::thread::Builder::new()
             .name("atr-items-ask".into())
             .spawn(move || send(&cfg, &target, text, markup));
@@ -644,10 +768,14 @@ pub(super) fn send(
     }
 }
 
-/// What [`ask_owner`] would have sent, in a unit test (target, text, markup).
 #[cfg(test)]
-pub(crate) static ASKED: std::sync::Mutex<Vec<(String, String, Option<Value>)>> =
-    std::sync::Mutex::new(Vec::new());
+thread_local! {
+    /// What [`ask_owner`] would have sent, in a unit test (target, text,
+    /// markup). Per thread, so tests running side by side never take each
+    /// other's.
+    pub(crate) static ASKED: std::cell::RefCell<Vec<(String, String, Option<Value>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// `ATR:` lines for items that the assistant may drive while items are on:
 /// `/items`, `/item` and `/needs_you` (never `/done`: the owner closes an
@@ -714,6 +842,7 @@ mod tests {
             created: String::new(),
             updated: String::new(),
             closed_at: None,
+            bot: String::new(),
         };
         let a = question_check(&it);
         assert_eq!(a.len(), 8);

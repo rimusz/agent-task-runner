@@ -85,8 +85,24 @@ fn items_table_present(conn: &Connection) -> Result<bool> {
     Ok(n > 0)
 }
 
-const ITEM_COLUMNS: &str =
-    "id, title, done_means, status, question, options, origin, created, updated, closed_at";
+/// The `bot` column of `items` as a read names it (#673): a table from before
+/// the roster that no write has reached yet has none, and a read never
+/// changes it, so every row there reads as the default assistant's.
+fn bot_expr(conn: &Connection) -> Result<&'static str> {
+    Ok(if has_bot_column(conn, "items")? {
+        "bot"
+    } else {
+        "''"
+    })
+}
+
+/// The columns [`row_to_item`] reads, in its order.
+fn item_columns(conn: &Connection) -> Result<String> {
+    Ok(format!(
+        "id, title, done_means, status, question, options, origin, created, updated, closed_at, {}",
+        bot_expr(conn)?
+    ))
+}
 
 fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     let status: String = r.get(3)?;
@@ -102,14 +118,16 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         created: r.get(7)?,
         updated: r.get(8)?,
         closed_at: r.get(9)?,
+        bot: r.get(10)?,
     })
 }
 
 impl Db {
-    /// A new item, `in progress`, linked to `reference`, in one transaction:
-    /// no item without its link.
+    /// A new item of `bot`, `in progress`, linked to `reference`, in one
+    /// transaction: no item without its link.
     pub fn item_create_linked(
         &self,
+        bot: &str,
         title: &str,
         done_means: &str,
         origin: &str,
@@ -127,9 +145,16 @@ impl Db {
         ensure_items_tables(&conn)?;
         let tx = conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO items (title, done_means, status, origin, created, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![title, done_means, Status::InProgress.as_str(), origin, now],
+            "INSERT INTO items (title, done_means, status, origin, created, updated, bot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            params![
+                title,
+                done_means,
+                Status::InProgress.as_str(),
+                origin,
+                now,
+                bot
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute(
@@ -140,8 +165,22 @@ impl Db {
         Ok(id)
     }
 
-    /// A new item, `in progress`. The title must not be empty.
+    /// A new item of the default assistant, `in progress`. The title must
+    /// not be empty.
     pub fn item_create(&self, title: &str, done_means: &str, origin: &str) -> Result<i64> {
+        self.item_create_for(crate::config::DEFAULT_BOT, title, done_means, origin)
+    }
+
+    /// [`Self::item_create`] for the roster bot `bot` (#673). The owner is
+    /// the caller's choice, not read from `origin`, so one bot can make an
+    /// item for another.
+    pub fn item_create_for(
+        &self,
+        bot: &str,
+        title: &str,
+        done_means: &str,
+        origin: &str,
+    ) -> Result<i64> {
         let title = items::clean(title, items::TITLE_MAX);
         anyhow::ensure!(!title.is_empty(), "an item needs a title");
         let done_means = items::clean(done_means, items::TEXT_MAX);
@@ -150,9 +189,16 @@ impl Db {
         let conn = self.lock();
         ensure_items_tables(&conn)?;
         conn.execute(
-            "INSERT INTO items (title, done_means, status, origin, created, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![title, done_means, Status::InProgress.as_str(), origin, now],
+            "INSERT INTO items (title, done_means, status, origin, created, updated, bot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            params![
+                title,
+                done_means,
+                Status::InProgress.as_str(),
+                origin,
+                now,
+                bot
+            ],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -162,50 +208,70 @@ impl Db {
         if !items_tables_exist(&conn)? {
             return Ok(None);
         }
+        let columns = item_columns(&conn)?;
         Ok(conn
             .query_row(
-                &format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = ?1"),
+                &format!("SELECT {columns} FROM items WHERE id = ?1"),
                 params![id],
                 row_to_item,
             )
             .optional()?)
     }
 
-    /// Items, newest change first: the open ones only, or every item. At
-    /// most `limit`.
+    /// Items of every bot, newest change first: the open ones only, or every
+    /// item. At most `limit`.
     pub fn items_list(&self, open_only: bool, limit: usize) -> Result<Vec<Item>> {
+        self.items_list_where(None, open_only, limit)
+    }
+
+    /// [`Self::items_list`] with the items of `bot` only (#673).
+    pub fn items_list_of(&self, bot: &str, open_only: bool, limit: usize) -> Result<Vec<Item>> {
+        self.items_list_where(Some(bot), open_only, limit)
+    }
+
+    fn items_list_where(
+        &self,
+        bot: Option<&str>,
+        open_only: bool,
+        limit: usize,
+    ) -> Result<Vec<Item>> {
         let conn = self.lock();
         if !items_tables_exist(&conn)? {
             return Ok(Vec::new());
         }
         let filter = if open_only {
-            "WHERE status NOT IN ('done', 'cancelled')"
+            "AND status NOT IN ('done', 'cancelled')"
         } else {
             ""
         };
+        let columns = item_columns(&conn)?;
+        let owner = bot_expr(&conn)?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {ITEM_COLUMNS} FROM items {filter} ORDER BY updated DESC, id DESC LIMIT ?1"
+            "SELECT {columns} FROM items WHERE (?2 IS NULL OR {owner} = ?2) {filter}
+             ORDER BY updated DESC, id DESC LIMIT ?1"
         ))?;
         let rows = stmt
-            .query_map(params![limit as i64], row_to_item)?
+            .query_map(params![limit as i64, bot], row_to_item)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// The open items made from one chat or thread (`origin`), newest change
-    /// first, at most `limit`.
-    pub fn items_open_from(&self, origin: &str, limit: usize) -> Result<Vec<Item>> {
+    /// The open items of `bot` made from one chat or thread (`origin`),
+    /// newest change first, at most `limit`.
+    pub fn items_open_from(&self, bot: &str, origin: &str, limit: usize) -> Result<Vec<Item>> {
         let conn = self.lock();
         if !items_tables_exist(&conn)? {
             return Ok(Vec::new());
         }
+        let columns = item_columns(&conn)?;
+        let owner = bot_expr(&conn)?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {ITEM_COLUMNS} FROM items
-             WHERE origin = ?1 AND status NOT IN ('done', 'cancelled')
+            "SELECT {columns} FROM items
+             WHERE origin = ?1 AND {owner} = ?3 AND status NOT IN ('done', 'cancelled')
              ORDER BY updated DESC, id DESC LIMIT ?2"
         ))?;
         let rows = stmt
-            .query_map(params![origin, limit as i64], row_to_item)?
+            .query_map(params![origin, limit as i64, bot], row_to_item)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -431,16 +497,31 @@ impl Db {
         Ok(true)
     }
 
-    /// How many items are in each status (all zero before the first item).
+    /// How many items of every bot are in each status (all zero before the
+    /// first item).
     pub fn item_counts(&self) -> Result<Counts> {
+        self.item_counts_where(None)
+    }
+
+    /// [`Self::item_counts`] with the items of `bot` only (#673).
+    pub fn item_counts_of(&self, bot: &str) -> Result<Counts> {
+        self.item_counts_where(Some(bot))
+    }
+
+    fn item_counts_where(&self, bot: Option<&str>) -> Result<Counts> {
         let conn = self.lock();
         let mut counts = Counts::default();
         if !items_tables_exist(&conn)? {
             return Ok(counts);
         }
-        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM items GROUP BY status")?;
+        let owner = bot_expr(&conn)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT status, COUNT(*) FROM items WHERE (?1 IS NULL OR {owner} = ?1) GROUP BY status"
+        ))?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .query_map(params![bot], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (s, n) in rows {
             // The same reading as `row_to_item`: a status this atr does not
@@ -536,16 +617,62 @@ mod tests {
     fn an_item_made_with_its_link_has_both_or_neither() {
         let (_d, db) = db();
         let id = db
-            .item_create_linked("Fix it", "", "tg:1", LinkKind::Task, "k1")
+            .item_create_linked("", "Fix it", "", "tg:1", LinkKind::Task, "k1")
             .unwrap();
         assert_eq!(db.items_linked_to(LinkKind::Task, "k1").unwrap(), vec![id]);
         assert!(db
-            .item_create_linked("x", "", "", LinkKind::Task, " ")
+            .item_create_linked("", "x", "", "", LinkKind::Task, " ")
             .is_err());
         assert!(db
-            .item_create_linked(" ", "", "", LinkKind::Task, "k2")
+            .item_create_linked("", " ", "", "", LinkKind::Task, "k2")
             .is_err());
         assert_eq!(db.items_list(false, 10).unwrap().len(), 1);
+    }
+
+    /// #673: each item belongs to one bot, and a list, a count or a chat's
+    /// open items of one bot never hold another's.
+    #[test]
+    fn items_of_one_bot_never_show_under_another() {
+        let (_d, db) = db();
+        let mine = db.item_create("default", "", "tg:42").unwrap();
+        let a = db.item_create_for("alpha", "a", "", "tg:7").unwrap();
+        let b = db
+            .item_create_linked("beta", "b", "", "tg:7", LinkKind::Task, "k1")
+            .unwrap();
+        let ids = |rows: Vec<Item>| rows.iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(db.items_list_of("", false, 10).unwrap()), vec![mine]);
+        assert_eq!(ids(db.items_list_of("alpha", true, 10).unwrap()), vec![a]);
+        assert_eq!(ids(db.items_list_of("beta", true, 10).unwrap()), vec![b]);
+        assert_eq!(db.items_list(false, 10).unwrap().len(), 3);
+        // The same origin, two bots: each reads its own.
+        assert_eq!(
+            ids(db.items_open_from("alpha", "tg:7", 10).unwrap()),
+            vec![a]
+        );
+        assert!(db.items_open_from("", "tg:7", 10).unwrap().is_empty());
+        assert_eq!(db.item_get(b).unwrap().unwrap().bot, "beta");
+        db.item_set_status(a, Status::Done).unwrap();
+        assert!(db.items_list_of("alpha", true, 10).unwrap().is_empty());
+        assert_eq!(db.item_counts_of("alpha").unwrap().open(), 0);
+        assert_eq!(db.item_counts_of("beta").unwrap().open(), 1);
+        assert_eq!(db.item_counts().unwrap().open(), 2);
+    }
+
+    /// #673: items from before the `bot` column read as the default
+    /// assistant's, and reading them does not change the table.
+    #[test]
+    fn items_without_the_bot_column_read_as_the_default_assistants() {
+        let (_d, db) = db();
+        db.item_create("old", "", "tg:42").unwrap();
+        db.execute_batch_for_test("ALTER TABLE items DROP COLUMN bot")
+            .unwrap();
+        assert_eq!(db.items_list_of("", true, 10).unwrap().len(), 1);
+        assert!(db.items_list_of("alpha", true, 10).unwrap().is_empty());
+        assert_eq!(db.items_open_from("", "tg:42", 10).unwrap().len(), 1);
+        assert_eq!(db.item_get(1).unwrap().unwrap().bot, "");
+        assert_eq!(db.item_counts_of("").unwrap().open(), 1);
+        assert_eq!(db.item_counts_of("alpha").unwrap().open(), 0);
+        assert!(!has_bot_column(&db.lock(), "items").unwrap());
     }
 
     #[test]

@@ -1638,6 +1638,9 @@ worker's state db, which the hub page does not read: use `/items` in chat
 While items are off, `hub.json` and `dashboard.json` have no `items` key and
 the box is hidden.
 
+With an [assistant roster](#assistant-roster) each item belongs to one bot:
+"the items" above are then those of the chat's bot (see there).
+
 Reminders and automations (`[telegram.automations]`, #402). Off by default:
 with `enabled = false` atr never creates, reads or writes the automations
 table and the notify tick does nothing for them.
@@ -1866,8 +1869,22 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
 - **Provider** per bot is optional: it comes first, then
   `[telegram.assistant] providers` as the fallback list. Empty = the assistant
   default.
-- **Shared:** skills (`[telegram.skills]`), the shared brain, owners, items,
-  automations, watch and suggestions settings. Each bot has its own memory
+- **Items belong to a bot** (with `[telegram.items]` on). An item made in a
+  bot's chat, by `/item new`, by the assistant, or for a task started there,
+  is that bot's. In a chat, `/items`, `/item`, `/done`, `/needs_you` and the
+  quick-reply buttons see and change only the items of that chat's bot; any
+  other number answers `no item #<n>`. Chats that match no bot have the
+  default assistant's items, which include every item from before the
+  roster. A task's events update the item of the bot that started it, and the
+  "Is this done?" question goes to that bot's chat through that bot's token.
+  If the chat an item was asked for in has moved to another bot, the question
+  goes to a chat of the item's own bot instead (with owners listed, only to an
+  owner's Telegram chat), or nowhere when it has none. Items of a bot removed
+  from the config stay in the state db, unseen in chat, until a bot of that
+  name is back. `atr doctor` and the dashboard's Items box still count and
+  show the items of all bots together.
+- **Shared:** skills (`[telegram.skills]`), the shared brain, owners,
+  automations, and the items, watch and suggestions settings. Each bot has its own memory
   folder and its own workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`).
 - Tasks a bot starts go through the same create path as `/add`, `/code`,
   `/test`; the hub still picks the worker. Bots do not message each other.
@@ -1881,7 +1898,9 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   serves and polls the own tokens. The host that runs the assistant turns
   (`[hub] assistant_worker`) needs the full entries, including
   `persona_file`, `memory_dir` and `provider`. The simplest is the same
-  `[[telegram.bot]]` blocks in both. Keep Telegram polling on in one of them
+  `[[telegram.bot]]` blocks in both. A worker that takes tasks from chat with
+  its own items on needs each bot's `name` and chats too, or the items it
+  makes are the default assistant's. Keep Telegram polling on in one of them
   only, as for the shared bot.
 
 #### Escalation rules

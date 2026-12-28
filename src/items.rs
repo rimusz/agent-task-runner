@@ -155,6 +155,10 @@ pub struct Item {
     pub updated: String,
     /// When it was done or cancelled.
     pub closed_at: Option<String>,
+    /// The roster bot that owns it (#673); empty = the default assistant.
+    /// The owner decides who sees the item and which chat hears about it;
+    /// `origin` only says where the request came from.
+    pub bot: String,
 }
 
 /// A task, pull request or issue an item follows.
@@ -293,7 +297,7 @@ pub fn on_task_event(
     let err = match run {
         Ok(Ok(asks)) => {
             for it in asks {
-                crate::telegram::ask_owner_about_item(shared, cfg, &it);
+                crate::telegram::ask_owner_about_item(shared, &it);
             }
             return;
         }
@@ -387,16 +391,16 @@ pub(crate) fn apply_task_event(
 }
 
 /// Open items for the assistant's turn, after `VARIABLE_MARKER` (only while
-/// items are on): the open items whose request came from this chat or
-/// thread (`origin`, as stored on the item), one line each, newest change
-/// first, at most 10. Never another chat's items: with owners listed a
+/// items are on): the open items of `bot` (the one the turn runs as) whose
+/// request came from this chat or thread (`origin`, as stored on the item),
+/// one line each, newest change first, at most 10. Never another chat's items: with owners listed a
 /// guest may talk to the assistant in another allowed chat, and the items
 /// are the owner's. Empty when there is none, or `origin` is empty.
-pub fn prompt_block(db: &crate::db::Db, origin: &str) -> String {
+pub fn prompt_block(db: &crate::db::Db, bot: &str, origin: &str) -> String {
     if origin.is_empty() {
         return String::new();
     }
-    let rows = match db.items_open_from(origin, 10) {
+    let rows = match db.items_open_from(bot, origin, 10) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("items: open items not read for the chat: {e:#}");
@@ -688,7 +692,7 @@ mod tests {
     fn the_prompt_block_lists_open_items_with_their_question_task_and_last_note() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&dir.path().join("s.db")).unwrap();
-        assert_eq!(prompt_block(&db, "tg:1"), "");
+        assert_eq!(prompt_block(&db, "", "tg:1"), "");
         let a = db.item_create("Fix login", "PR merged", "tg:1").unwrap();
         db.item_link(a, LinkKind::Task, "k1").unwrap();
         db.item_needs_you(a, "Merge?", &["Yes".to_string()])
@@ -700,7 +704,7 @@ mod tests {
         db.item_set_status(closed, Status::Done).unwrap();
         db.item_create("Guest chat item", "", "tg:2").unwrap();
         db.item_create("No origin", "", "").unwrap();
-        let block = prompt_block(&db, "tg:1");
+        let block = prompt_block(&db, "", "tg:1");
         assert!(block.starts_with("## Your items (open)\n"), "{block}");
         assert!(
             block.contains(
@@ -717,8 +721,8 @@ mod tests {
             !block.contains("output text"),
             "atr notes stay out: {block}"
         );
-        assert!(prompt_block(&db, "tg:2").contains("Guest chat item"));
-        assert_eq!(prompt_block(&db, ""), "");
+        assert!(prompt_block(&db, "", "tg:2").contains("Guest chat item"));
+        assert_eq!(prompt_block(&db, "", ""), "");
     }
 
     #[test]
@@ -746,7 +750,7 @@ mod tests {
         );
         assert_eq!(v["rows"].as_array().unwrap().len(), 0);
         let a = db
-            .item_create_linked("Fix login", "PR merged", "tg:1", LinkKind::Task, "k1")
+            .item_create_linked("", "Fix login", "PR merged", "tg:1", LinkKind::Task, "k1")
             .unwrap();
         db.item_link(a, LinkKind::Pr, "example/app-repo#7").unwrap();
         let b = db.item_create("Decide", "", "tg:1").unwrap();
