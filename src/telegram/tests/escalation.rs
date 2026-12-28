@@ -114,13 +114,13 @@ fn read_only_commands_and_unruled_classes_are_untouched() {
     let shared = harness_shared_with(RULES);
     let cfg = shared.config.snapshot();
     use super::super::escalation::rule_for;
-    assert!(rule_for(&cfg, "tg7", "/status").is_none());
-    assert!(rule_for(&cfg, "tg7", "/config get listen").is_none());
+    assert!(rule_for(&cfg, "tg7", "", "/status").is_none());
+    assert!(rule_for(&cfg, "tg7", "", "/config get listen").is_none());
     // alpha has no `open_pr` rule: today's path.
-    assert!(rule_for(&cfg, "tg7", "/pr demo-1").is_none());
+    assert!(rule_for(&cfg, "tg7", "", "/pr demo-1").is_none());
     // beta and the default assistant have no rules.
-    assert!(rule_for(&cfg, "tg8", "/pause").is_none());
-    assert!(rule_for(&cfg, "tg42", "/pause").is_none());
+    assert!(rule_for(&cfg, "tg8", "", "/pause").is_none());
+    assert!(rule_for(&cfg, "tg42", "", "/pause").is_none());
 }
 
 /// No rules configured = exactly today's behaviour: the same replies and
@@ -191,4 +191,20 @@ fn a_bad_rule_fails_the_load() {
         assert!(err.contains(want), "{err}");
         assert!(err.contains("\"alpha\""), "{err}");
     }
+}
+
+/// The rules are those of the bot that proposed the command (the bot its
+/// run ran as), also when the chat has since moved to another bot.
+#[test]
+fn the_rules_follow_the_bot_the_turn_ran_as() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(RULES);
+    let cfg = shared.config.snapshot();
+    use super::super::escalation::rule_for;
+    let r = rule_for(&cfg, "tg8", "alpha", "/pause").expect("alpha's rule");
+    assert_eq!(r.bot, "alpha");
+    assert_eq!(r.decision, crate::config::Decision::Deny);
+    assert!(rule_for(&cfg, "tg7", "beta", "/pause").is_none());
+    // No bot recorded on the run: the chat's bot.
+    assert!(rule_for(&cfg, "tg7", "", "/pause").is_some());
 }

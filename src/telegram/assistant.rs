@@ -779,6 +779,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         return outs;
     }
     let events = shared.db.events_for_run(run_id).unwrap_or_default();
+    // #673: the bot this run ran as; its reply's memory commands act on it.
+    let ran_as = shared.db.run_bot(run_id).ok().flatten().unwrap_or_default();
     // Never the run's outcome word: that once put a bare "success" in the
     // chat (#400). The scheduler already turns a run with no answer text
     // into `empty_reply`, so this is only a guard.
@@ -864,7 +866,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         // #676: the roster bot's escalation rule for this command, if any.
         let rule = {
             let cfg = shared.config.read();
-            super::escalation::rule_for(&cfg, key, &cmd)
+            super::escalation::rule_for(&cfg, key, &ran_as, &cmd)
         };
         if let Some(r) = rule
             .as_ref()
@@ -879,7 +881,8 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             .flatten()
         {
             these.extend(routed);
-        } else if let Some(pages) = crate::tgagent::try_pages(shared, chat, &cmd) {
+        } else if let Some(pages) = crate::tgagent::try_pages_as(shared, chat, &cmd, Some(&ran_as))
+        {
             these.extend(pages);
         } else if cmd == "/add" || cmd.starts_with("/add ") {
             these.push(propose_add(&shared.config, &shared.db, chat, &cmd));

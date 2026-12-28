@@ -23,10 +23,15 @@ pub(super) struct Rule {
     pub decision: Decision,
 }
 
-/// The rule of the bot that owns session `key` for `cmd`, `None` when there
-/// is no roster bot, the command has no class, or the bot has no rule for it.
-pub(super) fn rule_for(cfg: &Config, key: &str, cmd: &str) -> Option<Rule> {
-    let bot: &AssistantBot = cfg.bot_for_key(key)?;
+/// The rule for `cmd` of the bot that proposed it: `ran_as`, the bot the
+/// turn ran as (`runs.bot`), else the bot that owns session `key`. `None`
+/// when there is no roster bot, the command has no class, or the bot has
+/// no rule for it.
+pub(super) fn rule_for(cfg: &Config, key: &str, ran_as: &str, cmd: &str) -> Option<Rule> {
+    let bot: &AssistantBot = match ran_as {
+        crate::config::DEFAULT_BOT => cfg.bot_for_key(key)?,
+        name => cfg.bot(name)?,
+    };
     if bot.escalation.is_empty() {
         return None;
     }

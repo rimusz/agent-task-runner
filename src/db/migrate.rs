@@ -144,7 +144,8 @@ impl Db {
 
     /// `tasks.bot` (#673): which assistant of the roster (`[[telegram.bot]]`)
     /// a chat session belongs to. Chat sessions are task rows (`tg<chat>`,
-    /// `sl_<channel>`), so this is the chats' bot column. Every existing row
+    /// `sl_<channel>`), so this is the chats' bot column; `runs.bot` is the
+    /// bot a run ran as. Every existing row
     /// gets `''`, the default assistant ([`crate::config::DEFAULT_BOT`]), so
     /// with no roster nothing changes. Additive and idempotent. The items and
     /// automations tables are not schema steps: their `bot` column is added
@@ -153,6 +154,13 @@ impl Db {
         ddl(
             conn,
             "ALTER TABLE tasks ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
+        )?;
+        // The bot an assistant run ran as, so what its reply does (the turn
+        // log, `ATR:` memory commands) stays with that bot even when the
+        // chat moves to another one before the reply is handled.
+        ddl(
+            conn,
+            "ALTER TABLE runs ADD COLUMN bot TEXT NOT NULL DEFAULT ''",
         )
     }
 

@@ -372,3 +372,33 @@ fn a_label_confirm_belongs_to_no_bot() {
         out[0].text
     );
 }
+
+/// A memory command in a reply acts on the bot the run ran as (`runs.bot`),
+/// even when the chat belongs to another bot by the time the reply is read.
+#[test]
+fn a_reply_memory_command_stays_with_the_bot_that_ran() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(
+        "[telegram.assistant]\nenabled = true\n[telegram.agent]\nenabled = true\n[telegram.agent.memory]\nenabled = true\n\
+         [[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [7]\nmemory_dir = \"{root}/alpha-mem\"\n\
+         [[telegram.bot]]\nname = \"beta\"\ntelegram_chats = [8]\nmemory_dir = \"{root}/beta-mem\"\n",
+    );
+    let root = shared.config.read().worktree_root.clone();
+    // Chat 7 is alpha's now, but the run ran as beta.
+    crate::tgagent::try_pages_as(&shared, 7, "/remember the beta fact", Some("beta")).unwrap();
+    let beta = std::fs::read_to_string(root.join("beta-mem/MEMORY.md")).unwrap_or_default();
+    assert!(beta.contains("the beta fact"), "{beta}");
+    let alpha = std::fs::read_to_string(root.join("alpha-mem/MEMORY.md")).unwrap_or_default();
+    assert!(!alpha.contains("the beta fact"), "{alpha}");
+    // A bot gone from the config: nothing is written anywhere.
+    let out = crate::tgagent::try_pages_as(&shared, 7, "/remember lost", Some("gone")).unwrap();
+    assert!(
+        out[0].text.contains("no longer configured"),
+        "{}",
+        out[0].text
+    );
+    // A typed command acts on the chat's bot as the config says now.
+    crate::tgagent::try_pages(&shared, 7, "/remember the alpha fact").unwrap();
+    let alpha = std::fs::read_to_string(root.join("alpha-mem/MEMORY.md")).unwrap_or_default();
+    assert!(alpha.contains("the alpha fact"), "{alpha}");
+}
