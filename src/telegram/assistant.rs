@@ -429,6 +429,11 @@ pub fn reconcile_bot(db: &Db, cfg: &Config, key: &str) -> Result<()> {
     let Some(task) = db.get_task(key)? else {
         return Ok(());
     };
+    // A live run of the old bot would write its session back when it ends:
+    // move the row after it, before the next turn starts.
+    if task.status == "running" {
+        return Ok(());
+    }
     let want = ensure_assistant_repo(cfg)?.display().to_string();
     if task.repo.as_deref() != Some(want.as_str()) {
         db.set_task_repo(key, &want)?;

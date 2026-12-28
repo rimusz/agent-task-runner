@@ -1563,7 +1563,7 @@ async fn build_run_prompt(
     }
     // telegram agent: memory and live status go after VARIABLE_MARKER (no-op when off).
     if assistant && cfg.telegram.agent.enabled {
-        let tail = crate::tgagent::variable_tail(shared, &key);
+        let tail = crate::tgagent::variable_tail(shared, cfg, &key);
         if !tail.is_empty() {
             if resume_delta {
                 if !rendered.ends_with('\n') {

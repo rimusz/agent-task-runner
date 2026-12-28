@@ -31,8 +31,8 @@ pub struct AssistantBot {
     /// built-in persona with this bot's name.
     pub persona_file: PathBuf,
     /// Memory folder (`MEMORY.md`, the turn log, `SOUL.md`). Empty in config =
-    /// `<worktree_root>/_src/assistant-bots/<name>/memory`; never shared with
-    /// the default assistant.
+    /// `<worktree_root>/_src/assistant-bots/assistant-<name>/memory`; never
+    /// shared with the default assistant.
     pub memory_dir: PathBuf,
     /// Telegram chat ids this bot answers.
     pub telegram_chats: Vec<i64>,
@@ -84,14 +84,20 @@ impl AssistantBot {
     /// its own `assistant-bots` folder, so no bot name can land on another
     /// `_src` folder (such as the shared brain's `assistant-brain`).
     pub fn workspace(&self, worktree_root: &Path) -> PathBuf {
-        bots_root(worktree_root).join(&self.name)
+        workspace_of(worktree_root, &self.name)
     }
 }
 
-/// `<worktree_root>/_src/assistant-bots`: the folder of every roster bot's
-/// workspace and default memory folder.
-fn bots_root(worktree_root: &Path) -> PathBuf {
-    worktree_root.join("_src").join("assistant-bots")
+/// `<worktree_root>/_src/assistant-bots/assistant-<name>`: a roster bot's
+/// workspace. Its own parent keeps it apart from every other `_src` folder
+/// (such as the shared brain's), and its folder name differs from the
+/// default assistant's `assistant` (worktrees are named after it), whatever
+/// the bot is called.
+fn workspace_of(worktree_root: &Path, name: &str) -> PathBuf {
+    worktree_root
+        .join("_src")
+        .join("assistant-bots")
+        .join(format!("assistant-{name}"))
 }
 
 /// A token file path as one spelling of that file: `~` expanded and `.` /
@@ -137,7 +143,19 @@ pub(super) fn parse_bots(
     shared_token_env: &str,
     shared_token_file: &str,
     shared_chats: &[i64],
+    shared_chat_id_file: &str,
 ) -> Result<Vec<AssistantBot>> {
+    // `[telegram] chat_id_file` adds one shared recipient (see
+    // `telegram::allowed_chats`); it counts for the overlap check too.
+    let mut shared_chats = shared_chats.to_vec();
+    if !shared_chat_id_file.trim().is_empty() {
+        if let Some(id) = std::fs::read_to_string(expand_path(shared_chat_id_file.trim()))
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            shared_chats.push(id);
+        }
+    }
     let mut out: Vec<AssistantBot> = Vec::with_capacity(raw.len());
     for r in raw {
         let name = r.name.trim().to_string();
@@ -210,13 +228,13 @@ pub(super) fn parse_bots(
         if !token_env.is_empty() || !token_file.is_empty() {
             if let Some(id) = telegram_chats.iter().find(|c| shared_chats.contains(c)) {
                 bail!(
-                    "[[telegram.bot]] {name:?} has its own Telegram token, but chat {id} is also in [telegram] allowed_chat_ids; that chat would get the shared bot's alerts from {name:?}. List it in one place"
+                    "[[telegram.bot]] {name:?} has its own Telegram token, but chat {id} is also a shared [telegram] recipient (allowed_chat_ids or chat_id_file); that chat would get the shared bot's alerts from {name:?}. List it in one place"
                 );
             }
         }
         let escalation = super::escalation::parse_escalation(&name, r.escalation)?;
         let memory_dir = match r.memory_dir.trim() {
-            "" => bots_root(worktree_root).join(&name).join("memory"),
+            "" => workspace_of(worktree_root, &name).join("memory"),
             d => expand_path(d),
         };
         out.push(AssistantBot {
@@ -498,7 +516,7 @@ provider = "claude"
         let beta = &cfg.telegram.bots[1];
         assert_eq!(
             beta.memory_dir,
-            PathBuf::from("/home/user/atr/_src/assistant-bots/beta/memory"),
+            PathBuf::from("/home/user/atr/_src/assistant-bots/assistant-beta/memory"),
             "an unset memory folder is the bot's own, never the default assistant's"
         );
         assert!(beta.persona_file.as_os_str().is_empty());
@@ -506,7 +524,7 @@ provider = "claude"
         assert_eq!(beta.provider, "claude");
         assert_eq!(
             beta.workspace(&cfg.worktree_root),
-            PathBuf::from("/home/user/atr/_src/assistant-bots/beta")
+            PathBuf::from("/home/user/atr/_src/assistant-bots/assistant-beta")
         );
     }
 
@@ -716,10 +734,35 @@ provider = "claude"
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("chat 42 is also in [telegram] allowed_chat_ids"),
+            err.contains("chat 42 is also a shared [telegram] recipient"),
             "{err}"
         );
         // A bot on the shared token may list an allowed chat: it answers it.
         assert!(load("[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [42]\n").is_ok());
+    }
+
+    #[test]
+    fn a_bot_workspace_is_never_named_like_the_default_one() {
+        let cfg = load("[[telegram.bot]]\nname = \"assistant\"\n").unwrap();
+        let ws = cfg.telegram.bots[0].workspace(&cfg.worktree_root);
+        assert_ne!(ws.file_name().unwrap(), "assistant");
+        assert_ne!(ws, cfg.worktree_root.join("_src").join("assistant"));
+    }
+
+    #[test]
+    fn an_own_token_chat_in_the_chat_id_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chat_id");
+        std::fs::write(&file, "77\n").unwrap();
+        let err = parse_config_toml(&format!(
+            "[telegram]\nchat_id_file = \"{}\"\n[[telegram.bot]]\nname = \"beta\"\ntelegram_chats = [77]\ntoken_env = \"T_BETA\"\n{PROVIDERS}",
+            file.display()
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("chat 77 is also a shared [telegram] recipient"),
+            "{err}"
+        );
     }
 }
