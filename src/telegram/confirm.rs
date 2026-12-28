@@ -436,6 +436,9 @@ impl Action {
             Action::Agent(AgentAction::Soul { replace: true, .. }, _) => "Replace SOUL".into(),
             Action::Agent(AgentAction::Soul { replace: false, .. }, _) => "Add to SOUL".into(),
             Action::Agent(AgentAction::BrainNote { .. }, _) => "Write & push".into(),
+            Action::Proposed { cmd, .. } => {
+                format!("Run {}", cmd.split_whitespace().next().unwrap_or("command"))
+            }
         };
         clip_button_label(label)
     }
@@ -504,6 +507,7 @@ impl Action {
             Action::Agent(AgentAction::BrainNote { file, .. }, _) => {
                 format!("Write to shared brain {file}")
             }
+            Action::Proposed { cmd, .. } => cmd.clone(),
         }
     }
 }
@@ -1026,7 +1030,14 @@ pub(super) fn settle_pending(
         _ => vec![],
     };
     if let Action::OpenPr { key } = &p.action {
-        return open_pr_settled(&shared.config, &shared.db, chat, key, message_id, card_ctx);
+        let mut out = open_pr_settled(&shared.config, &shared.db, chat, key, message_id, card_ctx);
+        if done != "Confirmed" {
+            // #676: say that no one was asked.
+            out.text = out
+                .text
+                .replacen("✅ PR opened", &format!("✅ PR opened ({done})"), 1);
+        }
+        return out;
     }
     let mut queued = None;
     let outcome: std::result::Result<String, String> = match p.action {
@@ -1120,6 +1131,17 @@ pub(super) fn settle_pending(
             }
         }
         Action::Hub(action) => super::hub_cmds::apply(shared, action),
+        Action::Proposed { cmd, ran_as } => {
+            let outs = super::assistant::dispatch_proposed(shared, chat, &cmd, &ran_as);
+            let text = outs
+                .iter()
+                .map(|o| o.text.trim_start_matches(HTML_MARK).trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            queued = outs.iter().find_map(|o| o.task_key.clone());
+            Ok(text)
+        }
         Action::Shared(action) => super::shared_cmds::apply(shared, action),
         Action::Agent(action, bot) => {
             let key = assistant_task_key(chat);

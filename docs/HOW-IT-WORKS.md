@@ -641,7 +641,10 @@ proposes an `ATR:` command, `telegram::escalation` classes it before it runs:
 `deny` answers with the reason and runs nothing, `approve` heads the usual
 Confirm card with the rule, and `allow` settles that card at once through the
 same apply code a Confirm tap uses (only where an owner's tap would be taken
-from that chat). A class with no rule goes the usual way.
+from that chat). A classed command that applies at once when run (`/steer`,
+`/config pull`, `/assistant <provider>`) is first held on a card of its own
+(`Action::Proposed`), which runs it as proposed when settled. A class with no
+rule goes the usual way.
 
 ## Tincan notifications
 

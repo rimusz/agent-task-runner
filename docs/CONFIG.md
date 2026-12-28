@@ -1895,28 +1895,35 @@ escalation = { start_task = "allow", open_pr = "approve", push = "deny", setting
 
 | Class | Commands the bot proposes |
 |-------|---------------------------|
-| `start_task` | `/add`, `/code`, `/test`, `/retry`, `/label` (an intake label starts a task) |
+| `start_task` | `/add`, `/code`, `/test`, `/retry`, `/steer` (a follow-up restarts a finished task), `/label` (an intake label starts a task) |
 | `open_pr` | `/pr` (push the task branch and open a pull request) |
 | `push` | `/brain note` (commit and push to the shared brain repo) |
 | `cancel` | `/cancel` |
-| `settings` | `/config` edits, `/providers` edits, `/enable`, `/disable`, `/pause`, `/resume`, `/drain`, `/undrain` |
+| `settings` | `/config` edits and `/config pull`, `/providers` edits, `/assistant <provider>`, `/enable`, `/disable`, `/pause`, `/resume`, `/drain`, `/undrain` |
 
 - **`deny`:** atr runs nothing and answers in the bot's chat with the bot, the
   action and the rule (`⛔ Not done: alpha may not start a task (escalation
   rule start_task = deny)`), so the bot or the person can ask the owner.
 - **`approve`:** the usual Confirm card, headed with the bot and the rule
-  (`🔐 alpha needs the owner's approval to …`). Every classed command already
-  asks first today, so this mainly makes the rule visible.
+  (`🔐 alpha needs the owner's approval to …`). The few classed commands that
+  apply at once when run (`/steer`, `/config pull`, `/assistant <provider>`)
+  get a card of their own (`alpha proposes: /config pull`) and run only when
+  the owner taps it.
 - **`allow`:** atr applies the command at once, as if the owner had tapped
   Confirm, and posts the result (`✅ Done without asking (start_task = allow
   for alpha)`). Only where an owner's tap would be accepted from that chat:
-  with `[[telegram.agent.owner]]` set, a chat or Slack thread that is not an
-  owner's keeps the Confirm card, so a guest gets no more done through a bot
-  than by typing. On a hub, a task command routed to a worker keeps that
-  worker's card.
+  when `[telegram.agent] enabled = true` and `[[telegram.agent.owner]]` is
+  set, a Telegram chat that is not an owner's keeps the Confirm card, and so
+  does every Slack thread (the reply does not carry who wrote), so a guest
+  gets no more done through a bot than by typing. With the agent off or no
+  owners listed, `allow` applies in every chat of that bot. On a hub, a task
+  command routed to a worker keeps that worker's card (`approve` still heads
+  it with the rule).
 - **No rule** for a class (and no `escalation` at all) keeps today's
-  behaviour exactly. Read-only commands (`/status`, `/tasks`, `/diag` …) and
-  `/config get` have no class and always run.
+  behaviour exactly. Read-only commands (`/status`, `/tasks`, `/diag` …),
+  `/config get`, `/config shared` and `/config lists` have no class and
+  always run. Memory commands (`/remember`, `/note`, `/soul`, `/forget`) and
+  `/brain pull` are the bot's own and have no class either.
 - The rules check what a bot *proposes* (`ATR:` lines), in the same command
   path that builds today's Confirm cards; there is no second queue. A command
   someone types is theirs and is not checked. The default assistant (a chat

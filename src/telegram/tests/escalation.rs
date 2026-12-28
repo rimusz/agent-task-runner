@@ -13,6 +13,11 @@ escalation = { start_task = "allow", cancel = "approve", settings = "deny" }
 [[telegram.bot]]
 name = "beta"
 telegram_chats = [8]
+
+[[telegram.bot]]
+name = "gamma"
+telegram_chats = [9]
+escalation = { start_task = "approve", settings = "approve" }
 "#;
 
 fn has_confirm(o: &Outgoing) -> bool {
@@ -207,4 +212,115 @@ fn the_rules_follow_the_bot_the_turn_ran_as() {
     assert!(rule_for(&cfg, "tg7", "beta", "/pause").is_none());
     // No bot recorded on the run: the chat's bot.
     assert!(rule_for(&cfg, "tg7", "", "/pause").is_some());
+}
+
+fn tap(shared: &Shared, chat: i64, data: String) -> Vec<Outgoing> {
+    let tap = json!({"callback_query":{"from":{"id":chat},"data":data,"message":{"chat":{"id":chat,"type":"private"}}}});
+    handle_update(shared, &tap).unwrap()
+}
+
+/// `/config pull` applies at once when it runs, so under `approve` it waits
+/// on a card of its own and runs only on the owner's tap; `deny` runs nothing.
+#[test]
+fn a_command_that_applies_at_once_waits_for_the_owner_under_approve() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(RULES);
+    let outs = assistant_answer(&shared, "tg9", "ATR: /config pull");
+    let card = outs
+        .iter()
+        .find(|o| has_confirm(o))
+        .expect("a Confirm card");
+    assert!(
+        card.text.starts_with(
+            "🔐 gamma needs the owner's approval to change atr settings (escalation rule settings = approve)."
+        ),
+        "{}",
+        card.text
+    );
+    assert!(
+        card.text.contains("gamma proposes:\n/config pull"),
+        "{}",
+        card.text
+    );
+    assert!(
+        outs.iter()
+            .all(|o| !o.text.contains("pull failed") && !o.text.contains("shared config")),
+        "nothing pulled before the tap: {outs:?}"
+    );
+    let id = super::super::escalation::confirm_id(card).unwrap();
+    let out = tap(&shared, 9, format!("y:{id}"));
+    assert!(out[0].text.contains("✅ Confirmed — "), "{}", out[0].text);
+
+    let outs = assistant_answer(&shared, "tg7", "ATR: /config pull");
+    assert!(outs.iter().any(|o| o.text.contains("Not done")), "{outs:?}");
+    assert!(outs.iter().all(|o| !has_confirm(o)), "{outs:?}");
+}
+
+#[test]
+fn steer_is_starting_work() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(RULES);
+    // approve: a card, nothing queued for the task yet.
+    let outs = assistant_answer(&shared, "tg9", "ATR: /steer demo-1 also do x");
+    let card = outs
+        .iter()
+        .find(|o| has_confirm(o))
+        .expect("a Confirm card");
+    assert!(card.text.contains("start a task"), "{}", card.text);
+    // allow: settled at once through the same apply code.
+    let outs = assistant_answer(&shared, "tg7", "ATR: /steer demo-1 also do x");
+    assert!(outs.iter().all(|o| !has_confirm(o)), "{outs:?}");
+    assert!(
+        outs.iter()
+            .any(|o| o.text.contains("start_task = allow for alpha")),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn an_approved_card_applies_on_the_owners_tap() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(RULES);
+    let outs = assistant_answer(&shared, "tg9", "ATR: /add what is 2+2?");
+    let card = outs
+        .iter()
+        .find(|o| has_confirm(o))
+        .expect("a Confirm card");
+    assert!(card.text.starts_with("🔐 gamma"), "{}", card.text);
+    assert!(queued_non_assistant(&shared).is_empty());
+    let id = super::super::escalation::confirm_id(card).unwrap();
+    let out = tap(&shared, 9, format!("y:{id}"));
+    assert!(out[0].text.contains("✅ Confirmed — "), "{}", out[0].text);
+    assert_eq!(queued_non_assistant(&shared).len(), 1);
+}
+
+/// On a hub a worker's card comes back with its `y:` kept as `hw:<id>`:
+/// approve labels it, allow leaves it to the owner.
+#[test]
+fn a_worker_card_relayed_by_the_hub_is_labelled_not_settled() {
+    std::env::set_var("ATR_TEST_TG_TOKEN", "tok-secret");
+    let shared = harness_shared_with(RULES);
+    let yes = crate::hub_chat::keep_callback(&shared.db, "m1", "y:5");
+    let no = crate::hub_chat::keep_callback(&shared.db, "m1", "n:5");
+    let card = || Outgoing {
+        chat_id: 9,
+        text: "Queue this task?".into(),
+        markup: Some(json!({"inline_keyboard": [[
+            {"text": "Queue task", "callback_data": yes},
+            {"text": "Cancel", "callback_data": no},
+        ]]})),
+        edit_message_id: None,
+        callback_toast: None,
+        task_key: None,
+        thread_id: None,
+    };
+    let cfg = shared.config.snapshot();
+    use super::super::escalation::{apply, rule_for};
+    let approve = rule_for(&cfg, "tg9", "", "/add x").unwrap();
+    let out = apply(&shared, 9, &approve, vec![card()]);
+    assert!(out[0].text.starts_with("🔐 gamma"), "{}", out[0].text);
+    let allow = rule_for(&cfg, "tg7", "", "/add x").unwrap();
+    let out = apply(&shared, 7, &allow, vec![card()]);
+    assert_eq!(out[0].text, "Queue this task?");
+    assert!(out[0].markup.is_some());
 }

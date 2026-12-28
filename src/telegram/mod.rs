@@ -584,6 +584,13 @@ pub(super) enum Action {
     /// The second field is the roster bot (#673) whose memory the preview
     /// showed; the tap is refused when the chat has moved to another bot.
     Agent(crate::tgagent::AgentAction, String),
+    /// A command a roster bot proposed that applies at once when run
+    /// (`/steer`, `/config pull`, `/assistant <provider>`), held by its
+    /// escalation rule (#676). Runs the proposed command as `ran_as`.
+    Proposed {
+        cmd: String,
+        ran_as: String,
+    },
 }
 
 pub(super) struct Pending {

@@ -875,23 +875,13 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             outs.push(super::escalation::denied(chat, r, &cmd));
             continue;
         }
-        let mut these = Vec::new();
-        if let Some(routed) = hub
-            .then(|| super::commands::route_to_worker(shared, chat, &cmd, None))
-            .flatten()
-        {
-            these.extend(routed);
-        } else if let Some(pages) = crate::tgagent::try_pages_as(shared, chat, &cmd, Some(&ran_as))
-        {
-            these.extend(pages);
-        } else if cmd == "/add" || cmd.starts_with("/add ") {
-            these.push(propose_add(&shared.config, &shared.db, chat, &cmd));
-        } else if let Some(card) = super::hub_cmds::propose_drain(chat, &cmd) {
-            // #549: a typed `/drain` applies at once; proposed, it asks first.
-            these.push(card);
-        } else {
-            these.push(handle_command(shared, chat, &cmd));
-        }
+        let these = match &rule {
+            // A command that would apply at once waits on a card of its own.
+            Some(r) if super::escalation::applies_at_once(&cmd) => {
+                vec![super::escalation::hold(chat, r, &cmd, &ran_as)]
+            }
+            _ => dispatch_proposed_in(shared, chat, &cmd, &ran_as, hub),
+        };
         match &rule {
             Some(r) => outs.extend(super::escalation::apply(shared, chat, r, these)),
             None => outs.extend(these),
@@ -908,6 +898,42 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         ));
     }
     outs
+}
+
+/// Run one command the assistant proposed, as today: routed to a worker on a
+/// hub, an agent command, or the usual chat command (most ask first).
+pub(super) fn dispatch_proposed(
+    shared: &Shared,
+    chat: i64,
+    cmd: &str,
+    ran_as: &str,
+) -> Vec<Outgoing> {
+    let hub = crate::hub_chat::routes_here(&shared.config, &shared.serve);
+    dispatch_proposed_in(shared, chat, cmd, ran_as, hub)
+}
+
+fn dispatch_proposed_in(
+    shared: &Shared,
+    chat: i64,
+    cmd: &str,
+    ran_as: &str,
+    hub: bool,
+) -> Vec<Outgoing> {
+    if let Some(routed) = hub
+        .then(|| super::commands::route_to_worker(shared, chat, cmd, None))
+        .flatten()
+    {
+        routed
+    } else if let Some(pages) = crate::tgagent::try_pages_as(shared, chat, cmd, Some(ran_as)) {
+        pages
+    } else if cmd == "/add" || cmd.starts_with("/add ") {
+        vec![propose_add(&shared.config, &shared.db, chat, cmd)]
+    } else if let Some(card) = super::hub_cmds::propose_drain(chat, cmd) {
+        // #549: a typed `/drain` applies at once; proposed, it asks first.
+        vec![card]
+    } else {
+        vec![handle_command(shared, chat, cmd)]
+    }
 }
 
 pub fn deliver_assistant_result(shared: &Shared, key: &str, run_id: i64, outcome: &str) {

@@ -15,8 +15,9 @@ use std::collections::BTreeMap;
 /// `/tasks`, `/diag` …) have no class and are always allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ActionClass {
-    /// Start or restart work: `/add`, `/code`, `/test`, `/retry`, and
-    /// `/label` (an intake label on a hub issue starts a task).
+    /// Start or restart work: `/add`, `/code`, `/test`, `/retry`, `/steer`
+    /// (a follow-up restarts a finished task), and `/label` (an intake label
+    /// on a hub issue starts a task).
     StartTask,
     /// Push a task branch and open a pull request: `/pr`.
     OpenPr,
@@ -24,8 +25,9 @@ pub enum ActionClass {
     Push,
     /// Cancel a task: `/cancel`.
     Cancel,
-    /// Change how atr runs: `/config` edits, `/providers` edits, `/enable`,
-    /// `/disable`, `/pause`, `/resume`, `/drain`, `/undrain`.
+    /// Change how atr runs: `/config` edits and `/config pull`, `/providers`
+    /// edits, `/assistant <provider>`, `/enable`, `/disable`, `/pause`,
+    /// `/resume`, `/drain`, `/undrain`.
     Settings,
 }
 
@@ -73,12 +75,17 @@ impl ActionClass {
         let name = name.split('@').next().unwrap_or(name);
         let sub = words.next().unwrap_or("");
         match name {
-            "/add" | "/code" | "/test" | "/retry" | "/label" => Some(ActionClass::StartTask),
+            "/add" | "/code" | "/test" | "/retry" | "/steer" | "/label" => {
+                Some(ActionClass::StartTask)
+            }
             "/pr" => Some(ActionClass::OpenPr),
             "/brain" if sub == "note" => Some(ActionClass::Push),
             "/cancel" => Some(ActionClass::Cancel),
-            "/config" if !sub.is_empty() && sub != "get" => Some(ActionClass::Settings),
-            "/providers" if !sub.is_empty() => Some(ActionClass::Settings),
+            // `get`, `shared` and `lists` only show.
+            "/config" if !matches!(sub, "" | "get" | "shared" | "lists") => {
+                Some(ActionClass::Settings)
+            }
+            "/providers" | "/assistant" if !sub.is_empty() => Some(ActionClass::Settings),
             "/enable" | "/disable" | "/pause" | "/resume" | "/drain" | "/undrain" => {
                 Some(ActionClass::Settings)
             }
@@ -259,7 +266,13 @@ mod tests {
             ("/status", None),
             ("/tasks", None),
             ("/diag status", None),
-            ("/steer demo-1 also do x", None),
+            ("/steer demo-1 also do x", Some(StartTask)),
+            ("/config pull", Some(Settings)),
+            ("/config shared", None),
+            ("/config lists", None),
+            ("/assistant", None),
+            ("/assistant claude", Some(Settings)),
+            ("/assistant auto", Some(Settings)),
             ("/code@alpha_bot example/app-repo x", Some(StartTask)),
         ] {
             assert_eq!(ActionClass::of_command(cmd), want, "{cmd}");

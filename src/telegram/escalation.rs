@@ -63,6 +63,31 @@ pub(super) fn denied(chat: i64, rule: &Rule, cmd: &str) -> Outgoing {
     }
 }
 
+/// Classed commands that apply as soon as they run, with no Confirm card of
+/// their own. Under a rule they wait on [`hold`]'s card instead.
+pub(super) fn applies_at_once(cmd: &str) -> bool {
+    let mut words = cmd.split_whitespace();
+    let name = words.next().unwrap_or("");
+    let name = name.split('@').next().unwrap_or(name);
+    let sub = words.next().unwrap_or("");
+    matches!(
+        (name, sub),
+        ("/steer", _) | ("/config", "pull") | ("/assistant", _)
+    )
+}
+
+/// A Confirm card that runs `cmd` as proposed when settled.
+pub(super) fn hold(chat: i64, rule: &Rule, cmd: &str, ran_as: &str) -> Outgoing {
+    super::confirm::confirm(
+        chat,
+        Action::Proposed {
+            cmd: cmd.to_string(),
+            ran_as: ran_as.to_string(),
+        },
+        &format!("{} proposes:\n{cmd}", rule.bot),
+    )
+}
+
 /// The pending id of a Confirm card (`y:<id>` button), if `o` is one.
 pub(super) fn confirm_id(o: &Outgoing) -> Option<u64> {
     let rows = o.markup.as_ref()?.get("inline_keyboard")?.as_array()?;
@@ -71,6 +96,24 @@ pub(super) fn confirm_id(o: &Outgoing) -> Option<u64> {
         .flatten()
         .filter_map(|b| b.get("callback_data")?.as_str())
         .find_map(|d| d.strip_prefix("y:")?.parse().ok())
+}
+
+/// True when `o` is a worker's Confirm card relayed by the hub (its `y:`
+/// button kept as `hw:<id>`). It is labelled, never settled here.
+fn worker_confirm(shared: &Shared, o: &Outgoing) -> bool {
+    let Some(rows) = o
+        .markup
+        .as_ref()
+        .and_then(|m| m.get("inline_keyboard")?.as_array().cloned())
+    else {
+        return false;
+    };
+    rows.iter()
+        .filter_map(|r| r.as_array())
+        .flatten()
+        .filter_map(|b| b.get("callback_data")?.as_str())
+        .filter_map(|d| crate::hub_chat::kept_callback(&shared.db, d))
+        .any(|(_, d)| d.starts_with("y:"))
 }
 
 fn approval_line(rule: &Rule) -> String {
@@ -97,7 +140,7 @@ pub(super) fn apply(shared: &Shared, chat: i64, rule: &Rule, outs: Vec<Outgoing>
         Decision::Approve => outs
             .into_iter()
             .map(|mut o| {
-                if confirm_id(&o).is_some() {
+                if confirm_id(&o).is_some() || worker_confirm(shared, &o) {
                     prepend(&mut o, &approval_line(rule));
                 }
                 o
