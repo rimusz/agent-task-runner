@@ -532,6 +532,13 @@ owner's env var, ok/warn/fail and days left without printing values.
   token_env/token_file set but no token is there`. Messages from that chat to
   the shared bot are skipped on purpose (one bot per chat;
   [CONFIG.md](CONFIG.md#assistant-roster)).
+- A roster bot answers `⛔ Not done: <bot> may not …`: its `escalation` rule
+  for that class is `deny`; do it yourself or change the rule. A bot with
+  `start_task = "allow"` still shows a Confirm card: the chat is not an
+  owner's (`[[telegram.agent.owner]]`), or the command went to a hub worker.
+  `atr serve` refuses a config with an unknown escalation class or value and
+  names the bot ([CONFIG.md](CONFIG.md#escalation-rules)).
+
 - A roster bot answers `⛔ <name> has used its daily budget: …`: it reached
   a `daily_turns`, `daily_tokens` or `daily_tasks` limit of its
   `[[telegram.bot]]` entry. It takes work again after midnight in the display

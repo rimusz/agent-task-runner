@@ -634,6 +634,18 @@ token are told apart by chat id. Tasks a bot starts go through the normal
 create path (`/add`, `/code`, `/test`); there is no second queue, and bots do
 not message each other.
 
+Escalation rules (#676, [CONFIG.md](CONFIG.md#escalation-rules)): a bot's
+`escalation` table maps an action class (`start_task`, `open_pr`, `push`,
+`cancel`, `settings`) to `allow`, `approve` or `deny`. When the bot's reply
+proposes an `ATR:` command, `telegram::escalation` classes it before it runs:
+`deny` answers with the reason and runs nothing, `approve` heads the usual
+Confirm card with the rule, and `allow` settles that card at once through the
+same apply code a Confirm tap uses (only where an owner's tap would be taken
+from that chat). A classed command that applies at once when run (`/steer`,
+`/config pull`, `/assistant <provider>`) is first held on a card of its own
+(`Action::Proposed`), which runs it as proposed when settled. A class with no
+rule goes the usual way.
+
 Per-bot daily budgets (#675, optional; settings in
 [CONFIG.md](CONFIG.md#per-bot-daily-budgets)) are checked where a bot takes
 new work: before a chat turn is queued (a typed message, a watch incident, a

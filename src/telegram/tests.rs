@@ -5,6 +5,7 @@ use commands::update_thread_id;
 use std::sync::Arc;
 
 mod automations;
+mod escalation;
 mod hub_bot;
 mod hub_forward;
 mod items;
