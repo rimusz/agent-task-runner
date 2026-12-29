@@ -31,8 +31,7 @@ const PREVIOUS_DIR: &str = "previous";
 /// An attempt whose CLI does not report its tool calls and left no new
 /// files is taken for one that ran nothing only when it was this short.
 const UNSEEN_MIN: Duration = Duration::from_secs(120);
-/// Bounds of the walk for files an attempt left in its worktree.
-const MAX_WALK_DEPTH: u32 = 8;
+/// Bound of the walk for files an attempt left in its worktree.
 const MAX_WALK_ENTRIES: u32 = 20_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,7 +329,7 @@ fn is_log(path: &Path) -> bool {
         || path.file_name().is_some_and(|n| n == "lanes.txt")
 }
 
-/// The files `text` names that exist.
+/// The files `text` names that exist, without the runner's own in `.atr`.
 fn named_files(text: &str, wt: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || "\"'`()[]<>,;|*".contains(c)) {
@@ -339,11 +338,16 @@ fn named_files(text: &str, wt: &Path) -> Vec<PathBuf> {
             continue;
         }
         let path = wt.join(shellexpand::tilde(word).as_ref());
-        if path.is_file() && !out.contains(&path) {
+        if path.is_file() && !in_atr_dir(&path, wt) && !out.contains(&path) {
             out.push(path);
         }
     }
     out
+}
+
+fn in_atr_dir(path: &Path, wt: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(path).starts_with(real(&wt.join(".atr")))
 }
 
 fn fresh_log_beside(log: &Path, since: SystemTime) -> bool {
@@ -356,26 +360,27 @@ fn fresh_log_beside(log: &Path, since: SystemTime) -> bool {
 }
 
 /// Whether the attempt left a new file in its worktree. `.git` and `.atr`
-/// are the runner's own and do not count.
+/// are the runner's own and do not count. A tree too large to walk may hold
+/// one, so it counts as yes: a refused real proof costs more.
 fn new_file_in(wt: &Path, since: SystemTime) -> bool {
-    let mut dirs = vec![(wt.to_path_buf(), 0)];
+    let mut dirs = vec![wt.to_path_buf()];
     let mut left = MAX_WALK_ENTRIES;
-    while let Some((dir, depth)) = dirs.pop() {
+    while let Some(dir) = dirs.pop() {
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             left = left.saturating_sub(1);
             if left == 0 {
-                return false;
+                return true;
             }
             let Ok(kind) = e.file_type() else { continue };
-            let own = depth == 0 && (e.file_name() == ".git" || e.file_name() == ".atr");
+            let own = dir == wt && (e.file_name() == ".git" || e.file_name() == ".atr");
             if own {
                 continue;
             }
             if kind.is_file() && written_since(&e.path(), since) {
                 return true;
             }
-            if kind.is_dir() && depth < MAX_WALK_DEPTH {
-                dirs.push((e.path(), depth + 1));
+            if kind.is_dir() {
+                dirs.push(e.path());
             }
         }
     }
@@ -641,6 +646,7 @@ pub(crate) fn may_run_a_suite(cmd: &str) -> bool {
                 "wait-for-device",
                 "start-server",
                 "dumpsys",
+                "logcat",
             ]),
             "xcrun" => {
                 !(has(&["simctl"]) && has(&["list", "boot", "bootstatus", "shutdown", "getenv"]))
@@ -696,15 +702,22 @@ fn split_nested(cmd: &str, level: u32) -> Vec<Vec<String>> {
         if quote != Some('\'') && ch == '$' && next == Some('(') {
             let from = i + 2;
             let mut depth = 1;
+            let mut inner_quote: Option<char> = None;
             i = from;
             while i < c.len() && depth > 0 {
-                depth += match c[i] {
-                    '(' => 1,
-                    ')' => -1,
-                    _ => 0,
-                };
+                match (inner_quote, c[i]) {
+                    (Some('\''), '\'') => inner_quote = None,
+                    (Some('\''), _) => {}
+                    (_, '\\') => i += 1,
+                    (Some(q), ch) if ch == q => inner_quote = None,
+                    (None, ch @ ('\'' | '"')) => inner_quote = Some(ch),
+                    (None, '(') => depth += 1,
+                    (None, ')') => depth -= 1,
+                    _ => {}
+                }
                 i += 1;
             }
+            i = i.min(c.len());
             let end = if depth == 0 { i - 1 } else { i };
             let inner: String = c[from..end].iter().collect();
             out.extend(split_nested(&inner, level + 1));
@@ -840,6 +853,7 @@ mod tests {
             "bash -lc 'cd app && ./scripts/proof.sh full'",
             "OUT=$(cargo test 2>&1); echo \"$OUT\"",
             "echo \"$(maestro test flows/)\"",
+            "echo \"$(printf ')' ; maestro test flows/)\"",
             "FOO=1 nohup ./run-lane.sh > qa/full.log 2>&1 &",
             "if ! make test; then echo no; fi",
             "bash scripts/proof.sh",
@@ -886,6 +900,29 @@ mod tests {
         assert_eq!(
             activity(&[ev(serde_json::json!({"type": "tool_call"}))], "claude"),
             Activity::Unseen
+        );
+    }
+
+    #[test]
+    fn only_new_files_of_the_agent_count() {
+        let dir = tempfile::tempdir().unwrap();
+        // A pool worktree lives under an `.atr` folder itself.
+        let wt = dir.path().join(".atr/wt/claude-0");
+        std::fs::create_dir_all(wt.join(".atr")).unwrap();
+        std::fs::write(wt.join(".atr/prompt.md"), "x").unwrap();
+        let since = SystemTime::now() - Duration::from_secs(60);
+        assert!(named_files("See .atr/prompt.md", &wt).is_empty());
+        assert!(!new_file_in(&wt, since));
+        std::fs::create_dir_all(wt.join("a/b/c/d/e/f/g/h/i/j")).unwrap();
+        std::fs::write(wt.join("a/b/c/d/e/f/g/h/i/j/junit.xml"), "x").unwrap();
+        assert!(new_file_in(&wt, since));
+        assert!(!new_file_in(
+            &wt,
+            SystemTime::now() + Duration::from_secs(60)
+        ));
+        assert_eq!(
+            named_files("`a/b/c/d/e/f/g/h/i/j/junit.xml`.", &wt).len(),
+            1
         );
     }
 
