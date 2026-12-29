@@ -726,8 +726,8 @@ never read, so a setup without budgets does exactly what it did before.
 
 The roster page (part 5, [CONFIG.md](CONFIG.md#roster-page)) is HTML built on
 the server (`src/roster_page.rs`), with no script, no form and no JSON route.
-`GET /roster` reads each bot's rows from the state db (`Db::bot_sessions`,
-`items_list_of`, `automations_list_of`, `bot_recent_tasks`, and the
+`GET /roster` reads each bot's rows from the state db (`Db::bot_task_rows`,
+`items_list_of`, `automations_list_of`, and the
 `roster_budgets` numbers) and the thread list; `GET /roster/thread/<n>` reads
 one thread. `dashboard::roster` answers for the same requests as
 `dashboard.json`. A list that cannot be read says so instead of showing as

@@ -193,7 +193,8 @@ fn a_long_list_is_cut_and_counted_and_an_off_feature_says_so() {
     assert_eq!(items.len(), ROWS + 1);
     assert_eq!(items[ROWS], "+3");
     assert!(f.html().contains("and 3 more"));
-    assert_eq!(f.list("alpha", "Recent tasks").len(), ROWS);
+    let tasks = f.list("alpha", "Recent tasks");
+    assert_eq!((tasks.len(), tasks[ROWS].as_str()), (ROWS + 1, "+3"));
 
     let f = Fix::new(ROSTER);
     assert_eq!(f.list("alpha", "Open items"), ["Items are off."]);
@@ -291,6 +292,7 @@ fn text_is_escaped_and_secrets_are_blanked() {
     f.db.item_create_for("alpha", "<script>alert(1)</script> s3cret-value", "", "")
         .unwrap();
     f.task("demo-1", "alpha", "title s3cret-value");
+    f.task("demo-s3cret-value", "alpha", "");
     let q = f.send(
         Kind::Question,
         "alpha",
@@ -319,6 +321,16 @@ fn a_list_that_cannot_be_read_is_not_shown_as_empty() {
     assert_eq!(
         f.list("alpha", "Open items"),
         ["The items cannot be read right now; see atr doctor."]
+    );
+    f.db.execute_batch_for_test("ALTER TABLE tasks RENAME COLUMN updated TO gone")
+        .unwrap();
+    // The chats are the config's; only their activity is unknown.
+    let chats = f.list("beta", "Chats");
+    assert_eq!(chats[0], "Telegram 8 | ");
+    assert!(chats[1].contains("cannot be read"), "{chats:?}");
+    assert_eq!(
+        f.list("beta", "Recent tasks"),
+        ["The tasks cannot be read right now; see atr doctor."]
     );
 }
 

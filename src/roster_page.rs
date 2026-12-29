@@ -27,6 +27,9 @@ use std::sync::Arc;
 
 /// Rows of a list on a card; the rest is a count.
 const ROWS: usize = 8;
+/// No limit on a read: "needs you" is sorted first and the rest is counted
+/// over every open row.
+const ALL: usize = i64::MAX as usize;
 /// Threads listed, newest change first.
 const THREADS: usize = 30;
 /// Longest one-line text (a title, a reminder), in characters.
@@ -175,35 +178,34 @@ fn joined(parts: &[String]) -> String {
     parts.join(" · ")
 }
 
-/// The configured chats, each with when it was last active.
-fn chats(i: &Input<'_>, bot: &AssistantBot) -> Section {
+/// A bot's rows in `tasks` ([`Db::bot_task_rows`]).
+type TaskRows = Vec<(String, String, String)>;
+
+/// The configured chats, each with when it was last active. `sessions` is
+/// `None` when they could not be read: then nothing is said of a chat.
+fn chats(i: &Input<'_>, bot: &AssistantBot, sessions: Option<&TaskRows>) -> Section {
     let mut s = Section {
         title: "Chats",
         ..Section::default()
     };
-    let sessions = match i.db.bot_sessions(&bot.name) {
-        Ok(v) => v,
-        Err(e) => {
-            s.note = unread("chat sessions", &e);
-            Vec::new()
-        }
-    };
     let row = |text: String, mine: &dyn Fn(&str) -> bool| {
+        let mut row = Row {
+            text,
+            ..Row::default()
+        };
+        let Some(sessions) = sessions else {
+            return row;
+        };
         let mine: Vec<_> = sessions.iter().filter(|(k, _, _)| mine(k)).collect();
         let is = |want: &str| mine.iter().any(|(_, status, _)| status == want);
         let last = mine.iter().map(|(_, _, t)| t.as_str()).max();
-        let (sub, level) = match last {
+        (row.sub, row.level) = match last {
             _ if is("running") => ("answering now".into(), "info"),
             _ if is("queued") => ("a turn waits to start".into(), "info"),
             Some(t) => (format!("last active {}", i.ago(t)), ""),
             None => ("no messages yet".into(), ""),
         };
-        Row {
-            text,
-            sub,
-            level,
-            url: String::new(),
-        }
+        row
     };
     for id in &bot.telegram_chats {
         s.rows.push(row(format!("Telegram {id}"), &|k| {
@@ -225,8 +227,10 @@ fn chats(i: &Input<'_>, bot: &AssistantBot) -> Section {
                     || crate::slack::thread_from_assistant_key(k).as_deref() == thread)
         }));
     }
-    if s.rows.is_empty() && s.note.is_empty() {
+    if s.rows.is_empty() {
         s.note = "No chat is set for it.".into();
+    } else if sessions.is_none() {
+        s.note = "When they were last active cannot be read right now; see atr doctor.".into();
     }
     s
 }
@@ -241,7 +245,7 @@ fn items(i: &Input<'_>, bot: &str) -> Section {
         s.note = "Items are off.".into();
         return s;
     }
-    let mut open = match i.db.items_list_of(bot, true, 1000) {
+    let mut open = match i.db.items_list_of(bot, true, ALL) {
         Ok(v) => v,
         Err(e) => {
             s.note = unread("items", &e);
@@ -284,7 +288,7 @@ fn automations(i: &Input<'_>, bot: &str) -> Section {
         s.note = "Automations are off.".into();
         return s;
     }
-    let rows = match i.db.automations_list_of(bot, false, 1000) {
+    let rows = match i.db.automations_list_of(bot, false, ALL) {
         Ok(v) => v,
         Err(e) => {
             s.note = unread("automations", &e);
@@ -336,30 +340,44 @@ fn task_state(status: &str) -> (String, &'static str) {
     }
 }
 
-fn tasks(i: &Input<'_>, bot: &str) -> Section {
+fn tasks(i: &Input<'_>, rows: anyhow::Result<TaskRows>) -> Section {
     let mut s = Section {
         title: "Recent tasks",
         ..Section::default()
     };
-    let rows = match i.db.bot_recent_tasks(bot, ROWS) {
-        Ok(v) => v,
+    // The chat sessions are rows too; they are not tasks.
+    let read = rows.and_then(|mut rows| {
+        rows.retain(|(key, _, _)| !crate::telegram::is_assistant_key(key));
+        let more = rows.len().saturating_sub(ROWS);
+        let tasks = rows
+            .iter()
+            .take(ROWS)
+            .filter_map(|(key, _, _)| i.db.get_task(key).transpose())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok((tasks, more))
+    });
+    let tasks = match read {
+        Ok((tasks, more)) => {
+            s.more = more;
+            tasks
+        }
         Err(e) => {
             s.note = unread("tasks", &e);
             return s;
         }
     };
-    for t in &rows {
+    for t in &tasks {
         let title = i.line(&t.title);
         let (state, level) = task_state(&t.status);
         s.rows.push(Row {
             text: if title.is_empty() {
-                t.key.clone()
+                i.line(&t.key)
             } else {
                 title
             },
             sub: joined(&[
                 state,
-                t.provider.clone().unwrap_or_default(),
+                i.line(t.provider.as_deref().unwrap_or("")),
                 i.ago(t.finished_time().unwrap_or(&t.updated)),
             ]),
             level,
@@ -472,15 +490,18 @@ pub fn cards(i: &Input<'_>) -> Option<Page> {
             .telegram
             .bots
             .iter()
-            .map(|b| Card {
-                name: b.name.clone(),
-                today: today(&budgets, &b.name),
-                sections: vec![
-                    chats(i, b),
-                    items(i, &b.name),
-                    automations(i, &b.name),
-                    tasks(i, &b.name),
-                ],
+            .map(|b| {
+                let rows = i.db.bot_task_rows(&b.name);
+                Card {
+                    name: b.name.clone(),
+                    today: today(&budgets, &b.name),
+                    sections: vec![
+                        chats(i, b, rows.as_ref().ok()),
+                        items(i, &b.name),
+                        automations(i, &b.name),
+                        tasks(i, rows),
+                    ],
+                }
             })
             .collect(),
         threads: threads(i),
@@ -762,7 +783,7 @@ pub fn with_link<'a>(page: &'a str, marker: &str, roster: bool) -> Cow<'a, str> 
     }
     Cow::Owned(page.replacen(
         marker,
-        &format!("<a href=\"roster\" style=\"display:inline-flex;align-items:center;min-height:32px\">Assistants</a>\n{marker}"),
+        &format!("<a href=\"roster\" style=\"display:inline-flex;align-items:center;min-height:44px\">Assistants</a>\n{marker}"),
         1,
     ))
 }
@@ -772,28 +793,32 @@ const NO_ROSTER: &str = "no assistant roster: [[telegram.bot]] entries in the co
 /// The roster page, or thread `id` on its own. 404 without a roster.
 pub async fn response(shared: Arc<Shared>, id: Option<i64>) -> Response {
     // State db and secret file reads are blocking work.
-    let built = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
-        let cfg = shared.config.snapshot();
-        if !cfg.has_bots() {
-            return Ok(None);
-        }
-        let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
-        let input = Input {
-            cfg: &cfg,
-            db: &shared.db,
-            now: Timestamp::now(),
-            secrets: &secrets,
-        };
-        Ok(match id {
-            None => cards(&input).map(|p| render_roster(&p)),
-            Some(id) => thread(&input, id)?.map(|p| render_thread(&p)),
+    let built =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Result<String, &'static str>> {
+            let cfg = shared.config.snapshot();
+            if !cfg.has_bots() {
+                return Ok(Err(NO_ROSTER));
+            }
+            let secrets =
+                crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
+            let input = Input {
+                cfg: &cfg,
+                db: &shared.db,
+                now: Timestamp::now(),
+                secrets: &secrets,
+            };
+            Ok(match id {
+                None => cards(&input).map(|p| render_roster(&p)).ok_or(NO_ROSTER),
+                Some(id) => thread(&input, id)?
+                    .map(|p| render_thread(&p))
+                    .ok_or("no such thread"),
+            })
         })
-    })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|r| r);
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
     match built {
-        Ok(Some(page)) => (
+        Ok(Ok(page)) => (
             StatusCode::OK,
             [
                 (header::CACHE_CONTROL, "no-store"),
@@ -808,15 +833,7 @@ pub async fn response(shared: Arc<Shared>, id: Option<i64>) -> Response {
             Html(page),
         )
             .into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            if id.is_some() {
-                "no such thread"
-            } else {
-                NO_ROSTER
-            },
-        )
-            .into_response(),
+        Ok(Err(why)) => (StatusCode::NOT_FOUND, why).into_response(),
         Err(e) => {
             tracing::warn!("roster page: {e:#}");
             (

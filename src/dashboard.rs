@@ -1243,6 +1243,13 @@ pub(crate) fn collect_secrets_with_path(
         "MOONSHOT_API_KEY",
         "DASHSCOPE_API_KEY",
         "MIMO_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "CURSOR_API_KEY",
+        "ZAI_API_KEY",
+        "MINIMAX_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
     ];
     for env_name in cfg.github.tokens.values() {
         names.push(env_name.as_str());

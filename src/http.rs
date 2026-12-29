@@ -342,10 +342,11 @@ async fn roster_thread(
     Path(id): Path<String>,
     peer: Peer,
     headers: HeaderMap,
+    req: axum::extract::Request,
 ) -> Response {
-    // Not a number: 404 like a number no thread has.
+    // Not a number: no such page.
     let Ok(id) = id.parse::<i64>() else {
-        return StatusCode::NOT_FOUND.into_response();
+        return drain_not_found(req).await;
     };
     crate::dashboard::roster(shared, Some(id), is_local(&headers, peer)).await
 }
@@ -2061,13 +2062,13 @@ token_file = "{token}"
     /// A hub whose one worker nothing answers for (port 1).
     const HUB: &str = "[hub]\nenabled = true\n[[worker]]\nname = \"gone\"\nstatus_url = \"http://127.0.0.1:1/status\"\n";
 
-    fn ask_beta(s: &Shared) {
+    fn send_to_beta(s: &Shared, body: &str) {
         s.db.bot_message_send(
             &crate::db::NewBotMessage {
                 kind: crate::bot_mail::Kind::Question,
                 from: "alpha",
                 to: "beta",
-                body: "Is it up?",
+                body,
                 from_session: "tg7",
                 to_session: "tg8",
                 reply_to: None,
@@ -2100,7 +2101,9 @@ token_file = "{token}"
                 assert!(get_text(&format!("{b}/")) == front, "{extra}: / changed");
                 for path in ["roster", "roster/thread/1"] {
                     let err = ureq::get(&format!("{b}/{path}")).call().unwrap_err();
-                    assert_eq!(status(err), 404, "{extra} {path}");
+                    let (code, body) = status_body(err);
+                    assert_eq!(code, 404, "{extra} {path}");
+                    assert!(body.contains("no assistant roster"), "{path}: {body}");
                 }
             }
             assert!(get_text(&format!("{base}/machine")) == machine);
@@ -2118,7 +2121,7 @@ token_file = "{token}"
         for extra in [ROSTER.to_string(), format!("{ROSTER}{HUB}")] {
             let dir = tempfile::tempdir().unwrap();
             let s = shared(dir.path(), &extra);
-            ask_beta(&s);
+            send_to_beta(&s, "Is it up?");
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let bind = format!("http://{}", l.local_addr().unwrap());
             let dash = s.clone();
@@ -2158,6 +2161,27 @@ token_file = "{token}"
             s.config.write().dashboard.enabled = false;
             let err = ureq::get(&format!("{base}/roster")).call().unwrap_err();
             assert_eq!(status(err), 404);
+        }
+    }
+
+    /// A vendor key from `shadow.env` that a bot wrote out, bare, is on
+    /// neither page.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_roster_pages_blank_a_vendor_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), ROSTER);
+        let value = "disposable-roster-value";
+        std::fs::write(
+            crate::telegram_setup::shadow_env_path(&s.config.path),
+            format!("GEMINI_API_KEY={value}\n"),
+        )
+        .unwrap();
+        send_to_beta(&s, &format!("It is {value} here"));
+        let base = listen(s).await;
+        for path in ["roster", "roster/thread/1"] {
+            let page = get_text(&format!("{base}/{path}"));
+            assert!(page.contains("It is *** here"), "{path}: {page}");
+            assert!(!page.contains(value), "{path}");
         }
     }
 

@@ -2105,7 +2105,7 @@ roster it is 404, there is no link, and the other pages are unchanged.
   [budget](#per-bot-daily-budgets) when it has one), its chats with when each
   was last active, its open items (those that need you first), its active
   automations and the last tasks started from its chats. At most 8 items,
-  automations and tasks are listed. The default assistant has no card; its
+  automations and tasks are listed, then how many more. The default assistant has no card; its
   items stay in the dashboard's Items box.
 - **Messages between assistants** (while [they can message each
   other](#messages-between-bots)): the 30 threads that changed last. Each opens
@@ -2120,8 +2120,9 @@ roster it is 404, there is no link, and the other pages are unchanged.
 - **Who can read it:** whoever can read the dashboard. It has no login of its
   own, and it answers on the same listeners (`listen`, `[dashboard] bind`) with
   the same `Host` check. It shows chat ids and the full text the bots write to
-  each other, with secret values blanked, so keep the dashboard on your tailnet
-  ([REMOTE-ACCESS.md](REMOTE-ACCESS.md)). `[dashboard] enabled = false` turns it
+  each other. Secret values atr knows and token-shaped text are blanked, but a
+  bot can write something private that looks like neither, so keep the
+  dashboard on your tailnet ([REMOTE-ACCESS.md](REMOTE-ACCESS.md)). `[dashboard] enabled = false` turns it
   off with the rest.
 - **Where:** on the process that runs the bots, since it reads that process's
   state db. With the bots in the hub service or in a single process that is
