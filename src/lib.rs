@@ -129,8 +129,8 @@ pub(crate) use lane::review as review_lane;
 pub use lane::{result as lane_result, verdict as lane_verdict};
 pub use proof::target as proof_target;
 pub(crate) use proof::{
-    credit as proof_credit, evidence as proof_evidence, preflight as proof_preflight,
-    scope as proof_scope,
+    attempt as proof_attempt, credit as proof_credit, evidence as proof_evidence,
+    preflight as proof_preflight, scope as proof_scope,
 };
 pub(crate) use telegram::health as telegram_health;
 pub use telegram::setup as telegram_setup;

@@ -151,6 +151,14 @@ async fn run_phases(
         return Ok(());
     };
     drop(t);
+    refuse_restated_verdict(
+        &shared.db,
+        &prep,
+        &ws,
+        &sess,
+        exec.credit_record.as_deref(),
+        &mut result,
+    );
     let t = metrics.phase(Phase::Usage);
     record_usage_and_cache(
         &shared,
@@ -240,6 +248,8 @@ struct PreparedWorkspace {
 }
 
 struct StartedSession {
+    /// A proof lane's current attempt (#686); `None` for another task.
+    attempt: Option<crate::proof_attempt::Attempt>,
     prefix: String,
     assistant_fresh: bool,
     run_id: i64,
@@ -264,6 +274,8 @@ struct BuiltPrompt {
 }
 
 struct RunExecution {
+    /// The credit record this run added to (`proof_credit`).
+    credit_record: Option<String>,
     result: Result<runner::RunResult>,
     pid_slot: Arc<Mutex<Option<u32>>>,
     _own_entry: Option<InflightSlot>,
@@ -1269,6 +1281,12 @@ fn start_run_session(
         }
     };
     let turn_id = db.start_turn(run_id, &key)?;
+    let tested = resolved.pr_head.as_deref().or_else(|| {
+        crate::hub::proof_lane_sha_token(&key)
+            .is_some_and(|_| resolved.start_rev != resolved.base_branch)
+            .then_some(resolved.start_rev.as_str())
+    });
+    let attempt = crate::proof_attempt::on_start(db, cfg, task, &provider.name, tested, run_id)?;
     let (mut session, new_session) = ensure_session(db, &key, provider)?;
     let fork_from = grok_fork_from(db, &key, provider, new_session, pending, session.as_deref())?;
     if let Some(old) = &fork_from {
@@ -1343,6 +1361,7 @@ fn start_run_session(
     });
 
     Ok(Some(StartedSession {
+        attempt,
         prefix,
         assistant_fresh,
         run_id,
@@ -1404,7 +1423,23 @@ async fn build_run_prompt(
         .map(|r| r.provider != provider.name)
         .unwrap_or(false);
     let cannot_resume = !prior.is_empty() && (new_session || session.is_none());
-    let pending_h = task.handoff.as_deref().filter(|s| !s.is_empty());
+    // #686: a proof lane that starts over. A brief written for its earlier
+    // attempt is not used, and neither are that attempt's notes.
+    let starts_over = sess
+        .attempt
+        .as_ref()
+        .filter(|a| a.is_rerun() && prior.last().is_some_and(|r| r.id <= a.after_run));
+    let old_notes = sess.attempt.as_ref().is_some_and(|a| {
+        a.notes_left
+            && (ws_kind == crate::task::WorkspaceKind::Dir
+                || crate::proof_attempt::set_notes_aside(&shared.db, &key, a, wt)
+                    .inspect_err(|e| tracing::warn!("proof lane: old notes not moved: {e:#}"))
+                    .is_err())
+    });
+    let pending_h = task
+        .handoff
+        .as_deref()
+        .filter(|s| !s.is_empty() && starts_over.is_none());
     let handoff_text = if assistant {
         // A chat starting a fresh CLI session (stale session, provider
         // switch, lost session) gets a short summary of the chat, not a
@@ -1446,7 +1481,7 @@ async fn build_run_prompt(
     }
     let dir_workspace = ws_kind == crate::task::WorkspaceKind::Dir;
     let files_dir = runner::runtime_files_dir(&cfg.state_db, &key, wt, dir_workspace);
-    let checklist = if cfg.checklist.enabled && !dir_workspace {
+    let checklist = if cfg.checklist.enabled && !dir_workspace && !old_notes {
         crate::checklist::load(wt, cfg.checklist.max_bytes)
     } else {
         None
@@ -1791,6 +1826,7 @@ async fn launch_and_run_cli(
         Err(stopped) => {
             tracing::warn!(task = %key, run_id, "kill-switch: {}; the CLI is not started", stopped.snippet);
             return Ok(RunExecution {
+                credit_record: None,
                 result: Ok(*stopped),
                 pid_slot,
                 _own_entry: own_entry,
@@ -1947,6 +1983,7 @@ async fn launch_and_run_cli(
     }
     crate::simidle::lane_end(shared, sim_lane).await;
     crate::emuidle::lane_end(shared, emu_lane).await;
+    let credit_record = run_credit.as_ref().map(|rc| rc.record_key.clone());
     if let Some(rc) = run_credit {
         // Whatever the outcome: a stalled or failed run keeps what passed.
         let lane = crate::proof_preflight::lane_for(task);
@@ -1967,6 +2004,7 @@ async fn launch_and_run_cli(
     }
 
     Ok(RunExecution {
+        credit_record,
         result,
         pid_slot,
         _own_entry: own_entry,
@@ -2153,6 +2191,44 @@ async fn handle_early_run_end(
     };
 
     Ok(Some(result))
+}
+
+/// #686: a proof lane that was to run again and only repeated a verdict did
+/// not succeed. The run ends `proof_not_rerun` with the reason as its text,
+/// and carried credit is dropped, so the next try runs every flow.
+fn refuse_restated_verdict(
+    db: &Db,
+    prep: &PreparedTask,
+    ws: &PreparedWorkspace,
+    sess: &StartedSession,
+    credit_record: Option<&str>,
+    result: &mut runner::RunResult,
+) {
+    let Some(attempt) = sess
+        .attempt
+        .as_ref()
+        .filter(|_| result.outcome == "success")
+    else {
+        return;
+    };
+    let (cfg, task) = (&prep.cfg, &prep.task);
+    let why = crate::util::blocking_here(|| {
+        let text = crate::output::last_text(db, &task.key);
+        crate::proof_attempt::missing_suite(db, cfg, task, attempt, &ws.wt, &text)
+    });
+    if let Some(why) = why {
+        tracing::warn!(
+            run = sess.run_id,
+            "{}",
+            crate::status::first_line(&why, 300)
+        );
+        if let Some(record) = credit_record {
+            crate::proof_credit::drop_record(db, record);
+        }
+        crate::lane_result::forget(db, &task.key);
+        result.outcome = crate::config::PROOF_NOT_RERUN_OUTCOME.into();
+        result.snippet = why;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2847,7 +2923,7 @@ async fn dispatch_outcome(
                 shared.db.set_status(&key, "failed")?;
             }
         }
-        o if o == crate::config::PROOF_HARD_FAIL_OUTCOME => {
+        crate::config::PROOF_HARD_FAIL_OUTCOME | crate::config::PROOF_NOT_RERUN_OUTCOME => {
             settle_proof_hard_fail_outcome(shared, &key, cfg, provider, task, output_kind, result)?;
         }
         _ => {
@@ -2905,6 +2981,8 @@ fn kill_switch_stopped(
     Ok(true)
 }
 
+/// A proof lane that ends `failed` with the run's snippet as its report: a
+/// hard flow failure, or a verdict with no suite run behind it (#686).
 fn settle_proof_hard_fail_outcome(
     shared: &Arc<Shared>,
     key: &str,
@@ -3317,6 +3395,7 @@ async fn finalize_after_outcome(
     if final_outcome != "success"
         && !not_passed
         && final_outcome != crate::config::PROOF_HARD_FAIL_OUTCOME
+        && final_outcome != crate::config::PROOF_NOT_RERUN_OUTCOME
         && noop.is_none()
         && !task.check_only
         && !kill_stop
@@ -4086,6 +4165,7 @@ mod tests {
             records_shadow: false,
         };
         let sess = StartedSession {
+            attempt: None,
             prefix: String::new(),
             assistant_fresh: false,
             run_id,

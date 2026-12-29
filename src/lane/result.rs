@@ -43,6 +43,13 @@ pub fn record(db: &Db, key: &str, v: &LaneVerdict) {
     }
 }
 
+/// Drop `key`'s verdict: its latest run has none of its own (#686).
+pub fn forget(db: &Db, key: &str) {
+    if let Err(e) = db.meta_delete(&format!("{META}{key}")) {
+        tracing::warn!(task = %key, "lane verdict: {e:#}");
+    }
+}
+
 /// Every recorded verdict by task key, as `/status` shows it
 /// (`tasks[].lane_result`; `tasks[].verdict` is a proof lane's own
 /// `VERDICT:` word, #362).
@@ -117,6 +124,13 @@ pub fn note_proof(config: &ConfigHandle, db: &Db, task: &Task, text: &str) {
     let Some(lane) = proof_lane_of(&task.key) else {
         return;
     };
+    // A run refused as not rerun (#686) has no verdict; its report names the
+    // task key, which may hold a verdict word.
+    if db.last_run_outcome(&task.key).ok().flatten().as_deref()
+        == Some(crate::config::PROOF_NOT_RERUN_OUTCOME)
+    {
+        return;
+    }
     let Some(wt) = task.worktree.as_deref().filter(|w| !w.is_empty()) else {
         return;
     };

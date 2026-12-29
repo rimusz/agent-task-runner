@@ -122,6 +122,7 @@ esac
 cat >/dev/null
 echo run >> '{runs}'
 echo '{{"type":"system","subtype":"init","session_id":"sess-proof-1"}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"maestro test flows/"}}}}]}}}}'
 echo '{{"type":"result","subtype":"success","result":"VERDICT: PASS proof done","usage":{{"input_tokens":10,"output_tokens":5}}}}'
 "#,
                 runs = root.join("claude-runs").display()
@@ -1112,4 +1113,301 @@ fn item_for_says_why_a_proof_lane_cannot_be_looked_up() {
         None,
         "a coding task is never looked up"
     );
+}
+
+// --- #686: a finished proof lane that is proved again starts over.
+
+const FLAKY: &str = "The Android proof is complete, all flows done.\\nVERDICT: FLAKY 4/5";
+
+impl Fixture {
+    /// The next runs of the fake agent: it keeps its arguments and prompt,
+    /// runs `sh` in the worktree, says it called `command` and ends with
+    /// `answer` (JSON-escaped).
+    fn agent(&self, sh: &str, command: &str, answer: &str) {
+        let root = self.dir.path().display();
+        script(
+            &self.dir.path().join("fake-claude"),
+            &format!(
+                r#"#!/bin/sh
+echo "$*" > '{root}/args.txt'
+cat > '{root}/prompt.txt'
+{sh}
+cat <<'EOF'
+{{"type":"system","subtype":"init","session_id":"sess-proof-1"}}
+{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"{command}"}}}}]}}}}
+{{"type":"result","subtype":"success","result":"{answer}","usage":{{"input_tokens":10,"output_tokens":5}}}}
+EOF
+"#
+            ),
+        );
+    }
+
+    /// Everything the agent was sent: its arguments and its prompt.
+    fn sent(&self) -> String {
+        ["args.txt", "prompt.txt"]
+            .map(|f| std::fs::read_to_string(self.dir.path().join(f)).unwrap())
+            .join("\n")
+    }
+
+    /// `atr retry`, then the run the scheduler starts for it.
+    async fn retry(&self) -> crate::db::Task {
+        self.shared.retry(KEY).unwrap();
+        let db = &self.shared.db;
+        assert!(!db.pending_messages(KEY).unwrap().is_empty());
+        db.set_status(KEY, "running").unwrap();
+        let provider = self.cfg.provider("claude").unwrap().clone();
+        run_claimed(self.shared.clone(), KEY.into(), provider)
+            .await
+            .unwrap();
+        db.get_task(KEY).unwrap().unwrap()
+    }
+
+    fn outcome(&self) -> String {
+        self.shared.db.last_run_outcome(KEY).unwrap().unwrap()
+    }
+}
+
+/// The report of #686, on a new head and on the same one: the retry is told
+/// nothing of the earlier verdict, an agent that repeats it anyway does not
+/// succeed, and one that runs the suite does.
+#[tokio::test]
+async fn retried_proof_lane_starts_over_and_a_repeated_verdict_is_not_a_result() {
+    for moved in [true, false] {
+        let fx = Fixture::new(true, "PR");
+        fx.github_says(OPEN_PR);
+        fx.agent(
+            "mkdir -p .atr; echo '- [x] full suite, 41 minutes' > .atr/checklist.md",
+            "maestro test flows/",
+            FLAKY,
+        );
+        let first = fx.run("prove pull request 7").await;
+        assert_eq!(first.status, "waiting", "moved={moved}: {first:?}");
+        assert_eq!(
+            fx.outcome(),
+            "proof_flaky",
+            "#685: the outcome follows the verdict"
+        );
+        let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
+        let head = if moved {
+            fx.push_to_pull_request()
+        } else {
+            fx.pr_head.clone()
+        };
+
+        fx.agent(":", "git log -1; tail qa/full.log", FLAKY);
+        let t = fx.retry().await;
+        let sent = fx.sent();
+        for gone in [
+            "Previous run summary",
+            "VERDICT: FLAKY 4/5",
+            "all flows done",
+            "maestro test flows/",
+            "41 minutes",
+            "sess-proof-1",
+        ] {
+            assert!(!sent.contains(gone), "moved={moved} {gone}: {sent}");
+        }
+        for there in [
+            "prove pull request 7".to_string(),
+            format!(
+                "ran on head {}; its result does not apply",
+                &fx.pr_head[..12]
+            ),
+            format!(
+                "Run the full suite again on the current head {}",
+                &head[..12]
+            ),
+        ] {
+            assert!(sent.contains(&there), "moved={moved} {there}: {sent}");
+        }
+        assert_eq!(rev(&wt, "HEAD"), head, "moved={moved}");
+        assert_eq!(fx.outcome(), crate::config::PROOF_NOT_RERUN_OUTCOME);
+        assert_eq!(t.status, "failed", "moved={moved}: {t:?}");
+        assert!(
+            t.result_text
+                .starts_with("proof not rerun: atr saw no suite run in this attempt"),
+            "{}",
+            t.result_text
+        );
+        // The refusal quotes the verdict and is not taken for one.
+        assert_eq!(crate::lane_verdict::parse(&t.result_text), None);
+        assert_eq!(crate::lane_result::parse_proof(&t.result_text), None);
+        assert!(!crate::lane_result::all(&fx.shared.db).contains_key(KEY));
+        // Nor is the report taken for one when it is delivered again.
+        let task = fx.shared.db.get_task(KEY).unwrap().unwrap();
+        crate::lane_result::note_proof(&fx.shared.config, &fx.shared.db, &task, "PASS 5/5");
+        assert!(!crate::lane_result::all(&fx.shared.db).contains_key(KEY));
+
+        fx.agent(":", "maestro test flows/", FLAKY);
+        let t = fx.retry().await;
+        assert_eq!(t.status, "waiting", "moved={moved}: {t:?}");
+        assert_eq!(fx.outcome(), "proof_flaky", "moved={moved}");
+        assert!(t.result_text.ends_with("VERDICT: FLAKY 4/5"));
+
+        // A question about this result, on the same head, is no new attempt.
+        fx.agent(":", "tail qa/full.log", FLAKY);
+        let t = fx.run("which flow was flaky?").await;
+        assert!(fx.sent().contains("sess-proof-1"), "the session goes on");
+        assert_eq!(t.status, "waiting", "moved={moved}: {t:?}");
+        assert_eq!(fx.outcome(), "proof_flaky", "moved={moved}");
+    }
+}
+
+/// #686: phase logs of an older head are not the new head's result, whatever
+/// else the agent ran.
+#[tokio::test]
+async fn verdict_that_names_only_logs_of_an_earlier_attempt_is_not_recorded() {
+    let fx = Fixture::new(true, "PR");
+    fx.github_says(OPEN_PR);
+    let logs = fx.dir.path().join("lane");
+    std::fs::create_dir_all(&logs).unwrap();
+    let old = logs.join("full.log");
+    std::fs::write(&old, "48/48\n").unwrap();
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(hour_ago)
+        .unwrap();
+    let answer = format!("Log: `{}`.\\nVERDICT: PASS 48/48", old.display());
+    fx.agent(":", "maestro test flows/", &answer);
+    let first = fx.run("prove pull request 7").await;
+    assert_eq!(first.status, "waiting", "{first:?}");
+    fx.push_to_pull_request();
+
+    let t = fx.retry().await;
+    assert_eq!(fx.outcome(), crate::config::PROOF_NOT_RERUN_OUTCOME);
+    assert_eq!(t.status, "failed", "{t:?}");
+    assert!(
+        t.result_text
+            .contains("every log its message names was written before"),
+        "{}",
+        t.result_text
+    );
+
+    // The same message with a log of this attempt beside the old one.
+    let sh = format!("echo ok > '{}'", logs.join("full-2.log").display());
+    fx.agent(&sh, "maestro test flows/", &answer);
+    let t = fx.retry().await;
+    assert_eq!(t.status, "waiting", "{t:?}");
+    assert_eq!(fx.outcome(), "success");
+}
+
+/// #686: half way through the new attempt another provider takes over. It
+/// gets that attempt's summary and commands, and nothing of the earlier one.
+#[tokio::test]
+async fn provider_switch_inside_the_new_attempt_keeps_its_handoff() {
+    let fx = Fixture::new(true, "PR");
+    fx.github_says(OPEN_PR);
+    fx.agent(":", "maestro test old-flow", FLAKY);
+    fx.run("prove pull request 7").await;
+    fx.shared.retry(KEY).unwrap();
+    let db = &fx.shared.db;
+    let run = db.start_run(KEY, "claude", "m").unwrap();
+    for raw in [
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"maestro test new-flow"}}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"two flows passed so far"}]}}"#,
+    ] {
+        db.insert_event(run, "assistant", raw).unwrap();
+    }
+    db.finish_run(run, "limit", Some(1)).unwrap();
+    let task = db.get_task(KEY).unwrap().unwrap();
+    let wt = PathBuf::from(task.worktree.clone().unwrap());
+    // Notes of the earlier attempt that could not be moved stay out.
+    std::fs::create_dir_all(wt.join(".atr")).unwrap();
+    std::fs::write(wt.join(".atr/handoff.md"), "old notes\n").unwrap();
+    let brief = crate::handoff::build_for_switch(
+        &fx.cfg,
+        db,
+        KEY,
+        &task,
+        &wt,
+        "claude",
+        "limit",
+        None,
+        Some(run),
+    )
+    .unwrap();
+    assert!(
+        brief.contains("### Previous run summary\ntwo flows passed so far"),
+        "{brief}"
+    );
+    assert!(brief.contains("maestro test new-flow"), "{brief}");
+    assert!(brief.contains("its result does not apply"), "{brief}");
+    assert!(!brief.contains("old-flow"), "{brief}");
+    assert!(!brief.contains("old notes"), "{brief}");
+    // Logs from before the switch are this attempt's: the cutoff is its start.
+    let started = db.run_by_id(run).unwrap().unwrap().started;
+    assert!(
+        brief.contains(&format!("written before {started}")),
+        "{brief}"
+    );
+    assert!(!brief.contains("VERDICT: FLAKY 4/5"), "{brief}");
+}
+
+/// #686: a pull request's own commits are not work the lane left, so a
+/// finished lane does not keep its slot for them; a commit of its own does.
+#[tokio::test]
+async fn finished_proof_lane_holds_no_slot_for_the_pull_request_s_own_commits() {
+    let fx = Fixture::new(true, "PR");
+    fx.github_says(OPEN_PR);
+    let t = fx.run("prove pull request 7").await;
+    let wt = PathBuf::from(t.worktree.expect("worktree"));
+    assert_eq!(rev(&wt, "HEAD"), fx.pr_head);
+    assert_eq!(worktree::undelivered(&wt, KEY), None);
+    git(&wt, &["commit", "--allow-empty", "-m", "the lane's own"]);
+    assert_eq!(worktree::undelivered(&wt, KEY).unwrap().unpushed, 1);
+
+    // The same for a lane whose key names the commit.
+    let fx = Fixture::new(true, "PR");
+    fx.github_says(OPEN_PR);
+    git(
+        &fx.repo,
+        &["fetch", "--quiet", "origin", "refs/pull/7/head"],
+    );
+    let key = format!("app-7-{}-ios", &fx.pr_head[..8]);
+    let t = fx.run_other(&key, "prove pull request 7").await;
+    let wt = PathBuf::from(t.worktree.expect("worktree"));
+    assert_eq!(rev(&wt, "HEAD"), fx.pr_head);
+    assert_eq!(worktree::undelivered(&wt, &key), None);
+    git(&wt, &["commit", "--allow-empty", "-m", "the lane's own"]);
+    assert_eq!(worktree::undelivered(&wt, &key).unwrap().unpushed, 1);
+    // A commit this repo does not have changes nothing.
+    let gone = "app-7-deadbeef-ios";
+    let branch = worktree::current_branch(&wt).unwrap();
+    git(&wt, &["checkout", "--quiet", "--detach"]);
+    git(&wt, &["branch", "--quiet", "-D", &branch]);
+    assert!(worktree::undelivered(&wt, gone).unwrap().unpushed > 0);
+}
+
+/// #686: a new attempt without `atr retry`: the pull request moved on, or
+/// the lane has its result and no session is left. New files (a note, a
+/// `LOOPS` line, a copied log) do not make a repeated verdict a result.
+#[tokio::test]
+async fn follow_up_on_a_new_head_or_without_a_session_is_a_new_attempt() {
+    for moved in [true, false] {
+        let fx = Fixture::new(true, "PR");
+        fx.github_says(OPEN_PR);
+        fx.agent(":", "maestro test flows/", FLAKY);
+        fx.run("prove pull request 7").await;
+        if moved {
+            fx.push_to_pull_request();
+        } else {
+            fx.shared.db.clear_task_sessions(KEY).unwrap();
+        }
+        let answer = "Log: qa/full.log\\nVERDICT: FLAKY 4/5";
+        fx.agent(
+            "mkdir -p qa .atr; echo x > qa/full.log; echo LOOPS 3 4 >> .atr/proof-credit.txt",
+            "echo x > qa/full.log",
+            answer,
+        );
+        let t = fx.run("one more round").await;
+        let sent = fx.sent();
+        assert!(sent.contains("its result does not apply"), "{sent}");
+        assert!(!sent.contains("VERDICT: FLAKY 4/5"), "{sent}");
+        assert!(!sent.contains("sess-proof-1"), "moved={moved}: {sent}");
+        assert_eq!(t.status, "failed", "moved={moved}: {t:?}");
+        assert_eq!(fx.outcome(), crate::config::PROOF_NOT_RERUN_OUTCOME);
+    }
 }

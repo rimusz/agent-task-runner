@@ -1037,6 +1037,10 @@ fn undelivered_within(
 /// `git rev-list` arguments that count the commits on HEAD no
 /// remote-tracking ref and no other local branch has. `own` is the task's
 /// named branch ([`record_task_branch`]), which does not count either.
+///
+/// The commit a proof lane started at ([`record_proof_start`]) came from the
+/// remote, whether or not a remote-tracking ref has it: a pull request's own
+/// commits are not work the lane left, so they hold no slot (#686).
 fn unpushed_args(key: &str, own: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "rev-list".into(),
@@ -1062,6 +1066,18 @@ fn unpushed_args(key: &str, own: Option<&str>) -> Vec<String> {
         args.push(format!("--exclude={}", escape(own)));
     }
     args.push("--branches".into());
+    // `--glob` with no wildcard means `<ref>/*`, and a ref that may not exist
+    // cannot be named: the last character as a set matches just that ref.
+    let mut start = proof_start_ref(key);
+    if let Some(last) = start.pop() {
+        args.push(format!("--glob={start}[{last}]"));
+    }
+    // A key that names the commit under test has no such ref. The commit may
+    // be missing here; HEAD came before the flag and must still resolve.
+    if let Some(sha) = crate::hub::proof_lane_sha_token(key) {
+        args.push("--ignore-missing".into());
+        args.push(sha.to_string());
+    }
     args
 }
 

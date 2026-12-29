@@ -816,12 +816,13 @@ pub(super) fn verdict_outcome(t: &Value) -> LaneOutcome {
 /// line of the task's result) and on the hub (the lane's reason) (#299).
 pub const NOTHING_DELIVERED: &str = "passed with nothing delivered";
 
-pub(super) const FAIL_OUTCOMES: [&str; 9] = [
+pub(super) const FAIL_OUTCOMES: [&str; 10] = [
     "failed",
     "stalled",
     "error",
     "task_timeout",
     crate::config::PROOF_HARD_FAIL_OUTCOME,
+    crate::config::PROOF_NOT_RERUN_OUTCOME,
     "unavailable",
     "interrupted",
     "reaped",

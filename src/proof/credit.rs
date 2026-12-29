@@ -290,6 +290,11 @@ fn store(db: &crate::db::Db, key: &str, credit: Option<&Credit>) {
     }
 }
 
+/// Drop a repo and lane's record: its next run runs every flow again.
+pub fn drop_record(db: &crate::db::Db, record_key: &str) {
+    store(db, record_key, None);
+}
+
 /// What `task` carried over, for `/status`.
 pub fn used(db: &crate::db::Db, task: &str) -> Option<Used> {
     db.meta_get(&used_key(task))

@@ -1506,6 +1506,10 @@ pub(super) fn delete_task_rows_conn(conn: &Connection, key: &str) -> Result<()> 
     )?;
     conn.execute(
         "DELETE FROM meta WHERE key = ?1",
+        params![crate::proof_attempt::meta_key(key)],
+    )?;
+    conn.execute(
+        "DELETE FROM meta WHERE key = ?1",
         params![super::pool::slot_released_key(key)],
     )?;
     conn.execute(

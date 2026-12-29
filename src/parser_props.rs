@@ -12,6 +12,7 @@
 
 use crate::lane_result::parse_proof;
 use crate::lane_verdict::{self, Verdict as ProofVerdict};
+use crate::proof_attempt::may_run_a_suite;
 use crate::providers::{self, ParsedEvent};
 use crate::review::{self, Verdict as ReviewVerdict};
 use crate::review_lane::{self, Verdict as LaneVerdict};
@@ -179,7 +180,41 @@ fn verdict_line() -> impl Strategy<Value = (ProofVerdict, String)> {
         })
 }
 
+/// Text that is one shell word inside single quotes.
+fn quotable() -> impl Strategy<Value = String> {
+    "[a-zA-Z0-9 |;&()$<>#\"\\\\\n]{0,40}"
+}
+
 proptest! {
+    #[test]
+    fn shell_commands_never_panic(
+        cmd in "([a-z ]|\\$\\(|\\)|<<|['\"`\\\\\n;|&#(]|\\PC){0,120}"
+    ) {
+        let _ = may_run_a_suite(&cmd);
+    }
+
+    #[test]
+    fn shell_quoted_text_and_here_documents_are_not_commands(text in quotable()) {
+        prop_assert!(!may_run_a_suite(&format!("echo '{text}'")), "{text:?}");
+        let doc = format!("cat > n.md <<'END_OF_NOTE'\n{text}\nEND_OF_NOTE\nls");
+        prop_assert!(!may_run_a_suite(&doc), "{doc:?}");
+    }
+
+    #[test]
+    fn shell_wrappers_keep_what_the_command_does(
+        text in quotable(),
+        (cmd, runs) in prop_oneof![Just(("maestro test", true)), Just(("cat", false))],
+        (open, close) in prop_oneof![
+            Just(("", "")), Just(("command ", "")), Just(("A=1 sudo ", "")),
+            Just(("cd x && ", " | tail")), Just(("echo \"$(", ")\"")),
+            Just(("if ", "; then ls; fi")), Just(("cat <<E\nx\nE\n", "")),
+        ],
+    ) {
+        let text = text.replace(['(', ')'], "");
+        let line = format!("{open}{cmd} '{text}'{close}");
+        prop_assert_eq!(may_run_a_suite(&line), runs, "{:?}", line);
+    }
+
     #[test]
     fn lane_verdict_never_panics_and_keeps_the_line_short(text in answer_text()) {
         if let Some((_, line)) = lane_verdict::parse(&text) {
