@@ -1818,6 +1818,251 @@ fn codex_operator_reviewer_choice_wins() {
 }
 
 #[test]
+fn codex_non_openai_base_url_defaults_web_search_disabled() {
+    // #689: codex-kind providers pointing at a non-OpenAI endpoint get
+    // `-c web_search="disabled"` by default on new and resumed runs.
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "override",
+            &[
+                "model_provider=\"spark\"",
+                "model_providers.spark.base_url=\"http://127.0.0.1:8091/v1\"",
+            ],
+        ),
+        (
+            "override",
+            &["model_providers.local.base_url = \"http://host-a:8000/v1\""],
+        ),
+        ("override", &["openai_base_url=\"http://host-a:8000/v1\""]),
+        ("override", &["base_url=\"https://api.example.com/v1\""]),
+        (
+            "override",
+            &["openai_base_url=\"https://not-openai.com/v1\""],
+        ),
+        (
+            "override",
+            &["openai_base_url=\"https://api.openai.com.example.com/v1\""],
+        ),
+        (
+            "override",
+            &["openai_base_url=\"https://api.openai.com@example.com/v1\""],
+        ),
+        ("override", &["openai_base_url=\"http://[::1]:8000/v1\""]),
+        ("args", &["-c", "openai_base_url=\"http://host-a:8000/v1\""]),
+        (
+            "extra_args",
+            &["--config=model_providers.local.base_url=\"http://host-a:8000/v1\""],
+        ),
+    ];
+    for (i, (slot, tokens)) in cases.iter().enumerate() {
+        let mut p = stub("codex");
+        match *slot {
+            "override" => {
+                p.config_overrides = tokens.iter().map(|s| (*s).to_string()).collect();
+            }
+            "args" => {
+                p.args = tokens.iter().map(|s| (*s).to_string()).collect();
+            }
+            _ => {
+                p.extra_args = tokens.iter().map(|s| (*s).to_string()).collect();
+            }
+        }
+        for session in [None, Some("thr-1")] {
+            let spec = build_command(
+                &p,
+                Path::new("/wt"),
+                Path::new("/wt/.atr/prompt.md"),
+                "hi",
+                session,
+                false,
+            );
+            let ws: Vec<_> = spec
+                .args
+                .windows(2)
+                .filter(|w| w[0] == "-c" && w[1].starts_with("web_search"))
+                .collect();
+            assert_eq!(
+                ws,
+                vec![["-c".to_string(), "web_search=\"disabled\"".to_string()]],
+                "case {i} session={session:?} args={:?}",
+                spec.args
+            );
+        }
+    }
+
+    // Non-codex providers are never touched.
+    let mut claude = stub("claude");
+    claude.config_overrides = vec!["base_url=\"http://host-a:8000/v1\"".into()];
+    let spec = build_command(
+        &claude,
+        Path::new("/wt"),
+        Path::new("/wt/.atr/prompt.md"),
+        "hi",
+        None,
+        true,
+    );
+    assert!(!spec.args.iter().any(|a| a.contains("web_search")));
+}
+
+#[test]
+fn codex_openai_or_unset_base_url_leaves_web_search_unchanged() {
+    let cases: &[&[&str]] = &[
+        // No base_url at all (default codex override).
+        &["model_provider=\"openai\""],
+        &[],
+        // OpenAI endpoints.
+        &["openai_base_url=\"https://api.openai.com/v1\""],
+        &["openai_base_url=\"https://API.OPENAI.COM:443/v1\""],
+        &["openai_base_url=\"https://api.openai.com./v1\""],
+        &["openai_base_url=\"https://us.api.openai.com/v1\""],
+        &["openai_base_url=\"https://openai.com/v1\""],
+        // Azure OpenAI endpoints.
+        &[
+            "model_provider=\"azure\"",
+            "model_providers.azure.base_url=\"https://my-resource.openai.azure.com/openai/v1\"",
+        ],
+        // Active model_provider selects the OpenAI base_url even when another
+        // provider block has a local URL.
+        &[
+            "model_provider=\"openai\"",
+            "model_providers.spark.base_url=\"http://host-a:8000/v1\"",
+            "model_providers.openai.base_url=\"https://api.openai.com/v1\"",
+        ],
+    ];
+    for (i, overrides) in cases.iter().enumerate() {
+        let mut p = stub("codex");
+        p.config_overrides = overrides.iter().map(|s| (*s).to_string()).collect();
+        for session in [None, Some("thr-1")] {
+            let spec = build_command(
+                &p,
+                Path::new("/wt"),
+                Path::new("/wt/.atr/prompt.md"),
+                "hi",
+                session,
+                false,
+            );
+            assert!(
+                !spec.args.iter().any(|a| a.contains("web_search")),
+                "case {i} session={session:?} args={:?}",
+                spec.args
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_explicit_web_search_override_wins_both_ways() {
+    // Non-OpenAI base_url with explicit web_search enabled or disabled:
+    // operator choice wins, atr adds no extra web_search override.
+    let non_openai_cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "override",
+            &["web_search = \"live\""],
+            &["-c", "web_search = \"live\""],
+        ),
+        (
+            "override",
+            &["web_search=\"cached\""],
+            &["-c", "web_search=\"cached\""],
+        ),
+        (
+            "override",
+            &["web_search=\"disabled\""],
+            &["-c", "web_search=\"disabled\""],
+        ),
+        (
+            "args",
+            &["-c", "web_search=\"live\""],
+            &["-c", "web_search=\"live\""],
+        ),
+        (
+            "extra_args",
+            &["--config", "web_search=\"live\""],
+            &["--config", "web_search=\"live\""],
+        ),
+        (
+            "extra_args",
+            &["--config=web_search=\"live\""],
+            &["--config=web_search=\"live\""],
+        ),
+        ("args", &["--search"], &["--search"]),
+    ];
+    for (i, (slot, tokens, want)) in non_openai_cases.iter().enumerate() {
+        let mut p = stub("codex");
+        p.config_overrides = vec![
+            "model_provider=\"spark\"".into(),
+            "model_providers.spark.base_url=\"http://host-a:8000/v1\"".into(),
+        ];
+        match *slot {
+            "override" => {
+                p.config_overrides
+                    .extend(tokens.iter().map(|s| (*s).to_string()));
+            }
+            "args" => {
+                p.args.extend(tokens.iter().map(|s| (*s).to_string()));
+            }
+            _ => {
+                p.extra_args.extend(tokens.iter().map(|s| (*s).to_string()));
+            }
+        }
+        let want: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+        for session in [None, Some("thr-1")] {
+            let spec = build_command(
+                &p,
+                Path::new("/wt"),
+                Path::new("/wt/.atr/prompt.md"),
+                "hi",
+                session,
+                false,
+            );
+            assert!(
+                spec.args.windows(want.len()).any(|w| w == want.as_slice()),
+                "case {i} session={session:?} missing operator choice: {:?}",
+                spec.args
+            );
+            let ws_count = spec
+                .args
+                .iter()
+                .filter(|a| a.contains("web_search") || a.as_str() == "--search")
+                .count();
+            assert_eq!(
+                ws_count, 1,
+                "case {i} session={session:?} should not add a second web_search: {:?}",
+                spec.args
+            );
+        }
+    }
+
+    // OpenAI / unset base_url with explicit web_search="disabled" also wins.
+    for base in [None, Some("openai_base_url=\"https://api.openai.com/v1\"")] {
+        let mut p = stub("codex");
+        p.config_overrides = vec!["web_search=\"disabled\"".into()];
+        if let Some(b) = base {
+            p.config_overrides.push(b.into());
+        }
+        let spec = build_command(
+            &p,
+            Path::new("/wt"),
+            Path::new("/wt/.atr/prompt.md"),
+            "hi",
+            None,
+            false,
+        );
+        let ws: Vec<_> = spec
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "-c" && w[1].contains("web_search"))
+            .collect();
+        assert_eq!(
+            ws,
+            vec![["-c".to_string(), "web_search=\"disabled\"".to_string()]],
+            "base={base:?} args={:?}",
+            spec.args
+        );
+    }
+}
+
+#[test]
 fn grok_usage_cost_is_ticks_not_dollars() {
     // Regression: costUsdTicks is 1e-10 USD; reading it as dollars made
     // ~19k tokens show as $126.
