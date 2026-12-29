@@ -502,9 +502,13 @@ pub fn backfill_lane_outcomes(shared: &Shared) -> Result<usize> {
         let Some(stored) = run.outcome.as_deref() else {
             continue;
         };
-        let own = crate::handoff::last_assistant_text(&shared.db.events_for_run(run.id)?);
+        let events = shared.db.events_for_run(run.id)?;
+        let own = crate::handoff::last_assistant_text(&events);
         let text = own.unwrap_or_else(|| t.result_text.clone());
-        if crate::lane_verdict::parse(&text).is_none() && crate::review::is_answer(&text) {
+        // A review's structured output is in the raw event only.
+        let reviewed = crate::review::is_answer(&text)
+            || events.iter().any(|e| crate::review::is_answer(&e.raw));
+        if reviewed && crate::lane_verdict::parse(&text).is_none() {
             continue;
         }
         let shown = crate::lane_verdict::lane_outcome(stored, &text);

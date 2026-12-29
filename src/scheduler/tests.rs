@@ -5742,6 +5742,10 @@ fn old_proof_lane_rows_get_their_verdict_outcome_once() {
     // An older atr's built-in review of a proof lane is not the proof.
     let review = r#"{"verdict":"approve"}"#;
     add("demo-8-ios", "waiting", "success", review);
+    add("demo-11-ios", "waiting", "success", "");
+    let run = shared.db.list_runs(Some("demo-11-ios")).unwrap()[0].id;
+    let raw = r#"{"structuredOutput":{"verdict":"approve"},"sessionId":"s"}"#;
+    shared.db.insert_event(run, "result", raw).unwrap();
     // The run's own message wins over a result text of another run.
     add("demo-9-ios", "waiting", "success", "VERDICT: FLAKY");
     let run = shared.db.list_runs(Some("demo-9-ios")).unwrap()[0].id;
@@ -5753,7 +5757,7 @@ fn old_proof_lane_rows_get_their_verdict_outcome_once() {
         .unwrap();
 
     assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 4);
-    for key in ["demo-8-ios", "demo-9-ios"] {
+    for key in ["demo-8-ios", "demo-9-ios", "demo-11-ios"] {
         let got = shared.db.last_run_outcome(key).unwrap();
         assert_eq!(got.as_deref(), Some("success"), "{key}");
     }
