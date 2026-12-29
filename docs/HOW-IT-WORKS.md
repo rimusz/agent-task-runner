@@ -686,7 +686,8 @@ That turn is an ordinary chat turn, so persona, memory, items, provider and
 budget are the recipient's. While its chat is busy or its budget is used the
 row stays `queued`, and the notify tick (`bot_mail_cmds::on_tick`) delivers
 it: one message per turn, claimed (`sending`) before the turn is queued, so
-never twice. If the process dies in between, a later tick looks whether the
+never twice. One lock holds from the free and budget check until the turn is
+queued, so two senders never both find a bot free. If the process dies in between, a later tick looks whether the
 turn's chat message was stored and settles the row (`Db::bot_messages_recover`).
 The turn's first line names the message (`## Bot message #3`). From it the
 reply path knows which message a run handled (`handled_by`, also through the

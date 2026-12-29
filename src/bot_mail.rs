@@ -163,7 +163,10 @@ fn fenced(text: &str) -> String {
     format!("~~~text\n{}\n~~~", text.replace("~~~", "~ ~ ~"))
 }
 
-/// The turn the recipient gets for `m`. `parent` is the message it follows.
+/// The turn the recipient gets for `m`. `parent` is the message it follows;
+/// its text is shown only to the bot that wrote it (a reply come back). A
+/// third bot gets what the sender wrote to it and nothing else: each bot's
+/// memory and chat are its own.
 /// `last`: the thread is stopped, so no answer can go.
 pub fn turn_body(m: &BotMessage, parent: Option<&BotMessage>, last: bool) -> String {
     let (id, from) = (m.id, &m.from);
@@ -176,7 +179,7 @@ The owner reads this chat and sees your answer here.\n{}\n",
         m.to,
         fenced(&m.body),
     );
-    if let Some(p) = parent {
+    if let Some(p) = parent.filter(|p| p.from == m.to) {
         out.push_str(&format!(
             "It follows {} #{} ({} → {}):\n{}\n",
             p.kind.as_str(),

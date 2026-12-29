@@ -22,6 +22,11 @@ use crate::util::ResultLogExt;
 /// A message still being sent after this long was left by a dead process.
 const SENDING_MAX: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 
+/// Held from the check that a recipient is free and under its budget until its
+/// turn is queued, so two messages never both see it free. All bots run in
+/// this one process.
+static DELIVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The `ATR:` lines a roster bot may write to another with.
 pub(super) fn extra_commands(text: &str) -> Vec<String> {
     super::items_cmds::atr_lines(text, &["/ask", "/handoff", "/reply"])
@@ -403,15 +408,37 @@ fn turn_opts(shared: &Shared, cfg: &Config, key: &str) -> crate::app::SubmitOpts
 }
 
 /// Queue the recipient's turn for `m`. `Ok(Some(why))` = not yet; the tick
-/// tries again. An error is final: the message is marked failed, so the tick
-/// never repeats it.
-fn deliver(shared: &Shared, cfg: &Config, m: &BotMessage) -> Result<Option<String>> {
+/// tries again. `Ok(None)` = queued, by this call or by another one before
+/// it. An error is final: the message is marked failed, so the tick never
+/// repeats it, and the recipient's chat, which has seen it, is told.
+pub(super) fn deliver(shared: &Shared, cfg: &Config, m: &BotMessage) -> Result<Option<String>> {
+    let _one = DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+    // The caller may have read it before another delivery took it.
+    if shared
+        .db
+        .bot_message_get(m.id)?
+        .is_none_or(|m| m.state != bot_mail::State::Queued)
+    {
+        return Ok(None);
+    }
     let done = try_deliver(shared, cfg, m);
-    if done.is_err() {
-        shared
-            .db
-            .bot_message_settle(m.id, false)
-            .or_log("db.bot_message_settle");
+    if let Err(e) = &done {
+        match shared.db.bot_message_settle(m.id, false) {
+            Ok(true) => {}
+            // Its turn is queued all the same.
+            Ok(false) => return Ok(None),
+            Err(e) => tracing::warn!(message = m.id, "db.bot_message_settle: {e:#}"),
+        }
+        if let Some(s) = session_for(shared, cfg, &m.to, Some(&m.to_session)) {
+            let text = format!("✉️ {}\nnot delivered: {e:#}", m.label());
+            super::send_as_bot(shared, cfg, &m.to, &s, text);
+        }
+        if let Some(id) = m.item {
+            shared
+                .db
+                .item_comment(id, "atr", &format!("message #{} was not delivered", m.id))
+                .or_log("db.item_comment");
+        }
     }
     done
 }
@@ -432,6 +459,12 @@ fn try_deliver(shared: &Shared, cfg: &Config, m: &BotMessage) -> Result<Option<S
     // #675: its own daily budget, as for a typed message.
     if let Some(why) = super::budget::refusal_for_key(shared, &key, super::budget::Gate::Turn) {
         return Ok(Some(why));
+    }
+    // A turn that waits in another chat of the bot is not in that count yet.
+    if cfg.bot(&m.to).is_some_and(|b| !b.budget.is_unlimited())
+        && shared.db.bot_turn_waits(&m.to)?
+    {
+        return later("it is busy");
     }
     let bot_cfg = cfg.for_key(&key);
     let repo = super::assistant::ensure_assistant_repo(&bot_cfg)?;

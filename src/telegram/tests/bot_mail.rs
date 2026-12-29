@@ -458,8 +458,124 @@ fn a_message_waits_for_a_free_chat_and_for_the_budget() {
     assert!(idle(&shared, "tg8"), "delivered once");
 }
 
-/// A turn that cannot be queued fails its message for good: both the chat
-/// that wrote it and the state say so, and the tick does not try again.
+/// A question of `from` to beta that waits, as if its chat was busy.
+fn queued(shared: &Shared, from: &str, session: &str, to_session: &str) -> BotMessage {
+    let new = crate::db::NewBotMessage {
+        reply_to: None,
+        from,
+        to: "beta",
+        kind: Kind::Question,
+        body: "hi",
+        from_session: session,
+        to_session,
+        item: None,
+    };
+    match shared.db.bot_message_send(&new, 4, 8).unwrap() {
+        crate::db::BotSend::Stored { message, .. } => *message,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Senders and the tick that deliver to one bot at the same moment queue one
+/// turn: the others see it busy, and a message is never delivered twice nor
+/// marked failed by the one that came late.
+#[test]
+fn deliveries_at_the_same_time_queue_one_turn() {
+    for _ in 0..5 {
+        let shared = roster();
+        let one = queued(&shared, "alpha", "tg7", "tg8");
+        let two = queued(&shared, "alpha", "tg7_t5", "tg8");
+        let cfg = shared.config.snapshot();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for m in [&one, &one, &two, &two] {
+                let (shared, cfg, start) = (&shared, &cfg, &start);
+                s.spawn(move || {
+                    start.wait();
+                    bot_mail_cmds::deliver(shared, cfg, m).unwrap();
+                });
+            }
+        });
+        waiting(&shared, "tg8");
+        let mut states = [msg(&shared, one.id).state, msg(&shared, two.id).state];
+        states.sort_by_key(|s| s.as_str());
+        assert_eq!(states, [State::Delivered, State::Queued]);
+    }
+}
+
+/// The budget is the bot's, not the chat's: with one turn left, a message in
+/// its second chat waits while the first one's turn has not started.
+#[test]
+fn a_waiting_turn_in_another_chat_counts_for_the_budget() {
+    let two_chats = ROSTER.replace(
+        "telegram_chats = [8]",
+        "telegram_chats = [8, 9]\ndaily_turns = 1",
+    );
+    let shared = with(&two_chats);
+    let one = queued(&shared, "alpha", "tg7", "tg8");
+    let two = queued(&shared, "alpha", "tg7", "tg9");
+    let cfg = shared.config.snapshot();
+    assert_eq!(bot_mail_cmds::deliver(&shared, &cfg, &one).unwrap(), None);
+    let why = bot_mail_cmds::deliver(&shared, &cfg, &two).unwrap();
+    assert_eq!(why.as_deref(), Some("it is busy"));
+    turn(&shared, "tg8", "beta", "Yes.");
+    let why = bot_mail_cmds::deliver(&shared, &cfg, &two).unwrap();
+    assert!(why.is_some(), "the one turn is used");
+    assert!(idle(&shared, "tg9"));
+}
+
+/// A third bot gets only what the bot in the middle wrote to it; the one
+/// that asked sees its own question with the answer.
+#[test]
+fn a_third_bot_does_not_get_the_first_ones_text() {
+    let shared = with(&format!(
+        "{ROSTER}[[telegram.bot]]\nname = \"gamma\"\ntelegram_chats = [9]\n"
+    ));
+    turn(&shared, "tg7", "alpha", "ATR: /ask beta private-to-beta?");
+    turn(
+        &shared,
+        "tg8",
+        "beta",
+        "ATR: /ask gamma only this?\nATR: /reply 1 I asked gamma",
+    );
+    let body = waiting(&shared, "tg9");
+    assert!(body.contains("only this?"), "{body}");
+    assert!(!body.contains("private-to-beta"), "{body}");
+    assert!(!sent()
+        .iter()
+        .any(|s| s.target == "tg:9" && s.text.contains("private-to-beta")));
+    assert!(waiting(&shared, "tg7").contains("private-to-beta"));
+    // A handoff neither.
+    turn(&shared, "tg9", "gamma", "ATR: /handoff alpha Look | please");
+    turn(&shared, "tg7", "alpha", "Fine.");
+    bot_mail_cmds::on_tick(&shared);
+    assert!(!waiting(&shared, "tg7").contains("only this?"));
+}
+
+/// Slack: a bot with only a Slack entry takes the question there, and its
+/// answer comes back.
+#[test]
+fn a_slack_bot_takes_part() {
+    let shared = with(
+        "[slack]\nenabled = true\n[telegram.assistant]\nenabled = true\n\
+         [[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [7]\n\
+         [[telegram.bot]]\nname = \"beta\"\nslack_channels = [\"D0BETA001\"]\n",
+    );
+    turn(&shared, "tg7", "alpha", "ATR: /ask beta there?");
+    let told = sent();
+    assert_eq!(
+        (told[0].target.as_str(), told[0].bot.as_str()),
+        ("sl:D0BETA001", "beta")
+    );
+    let key = msg(&shared, 1).to_session;
+    assert!(key.starts_with("sl_D0BETA001"), "{key}");
+    assert!(waiting(&shared, &key).contains("there?"));
+    turn(&shared, &key, "beta", "ATR: /reply 1 yes");
+    assert!(waiting(&shared, "tg7").contains("yes"));
+}
+
+/// A turn that cannot be queued fails its message for good: both chats and
+/// the state say so, and the tick does not try again.
 #[test]
 fn a_message_that_cannot_be_delivered_fails_once() {
     let shared = roster();
@@ -470,7 +586,9 @@ fn a_message_that_cannot_be_delivered_fails_once() {
     let outs = turn(&shared, "tg7", "alpha", "ATR: /ask beta hi");
     assert!(outs[1].text.contains("\n(not delivered: "), "{outs:?}");
     assert_eq!(msg(&shared, 1).state, State::Failed);
-    sent();
+    let told = sent();
+    assert_eq!(told.len(), 2, "the message, then that it failed: {told:?}");
+    assert!(told[1].target == "tg:8" && told[1].text.contains("not delivered: "));
     bot_mail_cmds::on_tick(&shared);
     assert!(sent().is_empty() && idle(&shared, "tg8"));
 }

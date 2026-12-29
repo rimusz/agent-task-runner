@@ -2015,7 +2015,9 @@ max_messages = 8     # most messages in one thread, whoever sent them (2-50)
   provider, escalation rules and daily budget. If that chat has a turn queued
   or running, or the bot is over its budget, the message waits and the notify
   tick tries again. A reply goes back to the chat, topic or thread the message
-  was written in, as a turn of the bot that asked.
+  was written in, as a turn of the bot that asked. A bot gets only what was
+  written to it: when beta asks gamma about alpha's question, gamma does not
+  see alpha's text.
 - **You see it all.** Each message shows in both chats, sent with each bot's
   own token: `✉️ alpha → beta · question #1`, then `✉️ beta → alpha · reply #2
   to #1`. Write in either chat to step in.

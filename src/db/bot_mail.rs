@@ -281,20 +281,38 @@ impl Db {
     }
 
     /// The turn of a message was queued (`delivered`), or cannot be
-    /// (`failed`; the time is then cleared).
-    pub fn bot_message_settle(&self, id: i64, delivered: bool) -> Result<()> {
+    /// (`failed`; the time is then cleared). False when it was settled
+    /// before: a delivered message never becomes a failed one.
+    pub fn bot_message_settle(&self, id: i64, delivered: bool) -> Result<bool> {
         let state = if delivered {
             State::Delivered
         } else {
             State::Failed
         };
         let conn = self.lock();
-        conn.execute(
+        let n = conn.execute(
             "UPDATE bot_messages SET state = ?1,
-                    delivered_at = CASE WHEN ?2 THEN delivered_at END WHERE id = ?3",
+                    delivered_at = CASE WHEN ?2 THEN delivered_at END
+             WHERE id = ?3 AND state IN ('queued', 'sending')",
             params![state.as_str(), delivered, id],
         )?;
-        Ok(())
+        Ok(n > 0)
+    }
+
+    /// Whether a bot message's turn waits to start in any chat of `bot`: its
+    /// daily budget does not count that turn yet.
+    pub fn bot_turn_waits(&self, bot: &str) -> Result<bool> {
+        let conn = self.lock();
+        if !tables_exist(&conn)? {
+            return Ok(false);
+        }
+        Ok(conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM messages m JOIN bot_messages b ON b.to_session = m.task_key
+                 WHERE b.to_bot = ?1 AND m.source = ?2 AND m.consumed_by_run IS NULL)",
+            params![bot, bot_mail::SOURCE],
+            |r| r.get(0),
+        )?)
     }
 
     /// Settle messages taken before `before` (RFC 3339) whose process died
@@ -515,6 +533,8 @@ mod tests {
         let state = |id| db.bot_message_get(id).unwrap().unwrap().state;
         assert_eq!(state(lost.id), State::Queued);
         assert_eq!(state(gone.id), State::Delivered);
+        assert!(!db.bot_message_settle(gone.id, false).unwrap());
+        assert_eq!(state(gone.id), State::Delivered, "not failed afterwards");
     }
 
     #[test]
