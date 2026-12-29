@@ -2026,11 +2026,12 @@ max_messages = 8     # most messages in one thread, whoever sent them (2-50)
   (`start_task = "deny"`) can be handed to one that may.
 - **Loop guard.** Messages are threaded by number; a thread has the number of
   its first message. Everything a bot sends while it handles a bot message
-  stays in that thread, also when it opens a new question. A message past
-  `max_hops` or `max_messages` is not sent: the thread stops for good, its
-  unread messages are dropped and both chats get one `🛑 Thread #1 between
-  assistants stopped …` line. A thread starts only from a turn no bot message
-  set off, so write to a bot to start a new one. The limits cannot be 0.
+  stays in that thread, also when it opens a new question. The message that
+  reaches `max_hops` or `max_messages` is the thread's last: it is still
+  delivered, the thread stops for good, and both chats get one `🛑 Thread #1
+  between assistants reached …` line with it. A raised limit counts for new
+  threads only. A thread starts only from a turn no bot message set off, so
+  write to a bot to start a new one. The limits cannot be 0.
 - **Who can be reached.** Only another bot of the same roster, never the bot
   itself or the default assistant. A bot reads messages in its first
   Telegram chat, else its first Slack entry. With `[telegram.agent] enabled`

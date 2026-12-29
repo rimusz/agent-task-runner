@@ -543,10 +543,12 @@ owner's env var, ok/warn/fail and days left without printing values.
   `atr logs`: its chat moved to another bot and its own bot has no chat a
   notice may go to.
 - Messages between roster bots ([CONFIG.md](CONFIG.md#messages-between-bots)):
-  `🛑 Thread #<n> between assistants stopped` means the thread reached
-  `max_hops` or `max_messages`; write to either bot to start a new one, or
-  raise the limit under `[telegram.bot_messages]`. `✉️ Not sent: …` says why:
-  no such bot in the roster, the bot itself, a stopped thread, or `has no chat
+  `🛑 Thread #<n> between assistants reached …` means the thread hit
+  `max_hops` or `max_messages` and is stopped for good. Write to either bot to
+  start a new one. Raising a limit under `[telegram.bot_messages]` gives new
+  threads more room; it does not open a stopped one. `✉️ Not sent: …` says why:
+  no such bot in the roster, the bot itself, a stopped thread, a message
+  of another thread than the one the turn handles, or `has no chat
   to read it in` (its front end is off here, or owners are listed and none of
   its chats is an owner's; an owner's Slack DM counts once the owner has
   written there). `reads it later` means the other bot is busy or over its

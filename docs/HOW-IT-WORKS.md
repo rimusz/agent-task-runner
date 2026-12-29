@@ -685,13 +685,15 @@ first message), shows it in the recipient's chat through that bot's token
 That turn is an ordinary chat turn, so persona, memory, items, provider and
 budget are the recipient's. While its chat is busy or its budget is used the
 row stays `queued`, and the notify tick (`bot_mail_cmds::on_tick`) delivers
-it: one message per turn, claimed before the turn is queued, so at most once.
+it: one message per turn, claimed (`sending`) before the turn is queued, so
+never twice. If the process dies in between, a later tick looks whether the
+turn's chat message was stored and settles the row (`Db::bot_messages_recover`).
 The turn's first line names the message (`## Bot message #3`). From it the
 reply path knows which message a run handled (`handled_by`, also through the
 `/diag` rounds of that turn), and anything the run sends is stored as a
 follow-up in that thread, one hop further. `max_hops` and `max_messages` are
-checked in the same transaction; a message past one stops the thread, and
-each bot of it is told in its own chat. `Db::bot_threads` and
+checked in the same transaction; the message that reaches one is the thread's
+last, and each bot of the thread is told in its own chat. `Db::bot_threads` and
 `Db::bot_thread_messages` read the threads for a list.
 
 Escalation rules (#676, [CONFIG.md](CONFIG.md#escalation-rules)): a bot's

@@ -11,12 +11,16 @@
 //!   after `/diag` rounds of that turn) stays in that message's thread.
 //! - **Delivery** waits until the recipient's chat has no turn queued or
 //!   running and its bot is under its daily budget; the notify tick tries
-//!   again. A message is taken before its turn is queued, so at most once.
+//!   again. A message is taken before its turn is queued, so it comes once;
+//!   one whose process died in between is settled by the tick.
 
 use super::*;
 use crate::bot_mail::{self, BotMessage, Kind};
 use crate::db::{BotSend, NewBotMessage};
 use crate::util::ResultLogExt;
+
+/// A message still being sent after this long was left by a dead process.
+const SENDING_MAX: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 
 /// The `ATR:` lines a roster bot may write to another with.
 pub(super) fn extra_commands(text: &str) -> Vec<String> {
@@ -230,6 +234,18 @@ fn send(shared: &Shared, cfg: &Config, from: &Sender<'_>, cmd: &str) -> Result<S
         ),
         None => from.handling.cloned(),
     };
+    // A turn that handles a bot message sends only in that thread, whatever
+    // number it names, so its limits hold.
+    if let (Some(h), Some(m)) = (from.handling, &follows) {
+        if m.thread != h.thread {
+            anyhow::bail!(
+                "message #{} is of thread #{}; this turn handles thread #{}",
+                m.id,
+                m.thread,
+                h.thread
+            );
+        }
+    }
     let to = match (line.answers, &follows) {
         (Some(_), Some(m)) => m.from.clone(),
         _ => line.to.clone(),
@@ -290,21 +306,9 @@ fn send(shared: &Shared, cfg: &Config, from: &Sender<'_>, cmd: &str) -> Result<S
         limits.max_hops,
         limits.max_messages,
     )?;
-    let m = match sent {
-        BotSend::Stored(m) => m,
-        BotSend::Stopped { thread, why, now } => {
-            if !now {
-                anyhow::bail!("thread #{thread} is stopped ({why})");
-            }
-            let text = format!(
-                "🛑 Thread #{thread} between assistants stopped: it reached [telegram.bot_messages] {why}. \
-Not sent: {} → {to}: {}\nWrite to either assistant to go on; that starts a new thread.",
-                from.bot,
-                crate::items::clean(&body, 500)
-            );
-            tell_the_others(shared, cfg, from.bot, thread, (&to, &to_session), &text);
-            return Ok(text);
-        }
+    let (m, stopped) = match sent {
+        BotSend::Stored { message, stopped } => (*message, stopped),
+        BotSend::Stopped { thread, why } => anyhow::bail!("thread #{thread} is stopped ({why})"),
     };
     if let Some(id) = m.item {
         shared
@@ -317,7 +321,16 @@ Not sent: {} → {to}: {}\nWrite to either assistant to go on; that starts a new
             .or_log("db.item_comment");
     }
     tracing::info!(message = m.id, thread = m.thread, from = %m.from, to = %m.to, kind = m.kind.as_str(), "bot message");
-    let shown = format!("✉️ {}\n{}", m.label(), m.body);
+    let mut shown = format!("✉️ {}\n{}", m.label(), m.body);
+    if let Some(why) = stopped {
+        let stop = format!(
+            "🛑 Thread #{} between assistants reached [telegram.bot_messages] {why} and is stopped after message #{}. \
+Write to either assistant to go on; that starts a new thread.",
+            m.thread, m.id
+        );
+        tell_the_others(shared, cfg, &m, &stop);
+        shown = format!("{stop}\n\n{shown}");
+    }
     // The recipient's chat sees it now, also when its turn comes later.
     super::send_as_bot(shared, cfg, &m.to, &m.to_session, shown.clone());
     Ok(match deliver(shared, cfg, &m) {
@@ -327,33 +340,65 @@ Not sent: {} → {to}: {}\nWrite to either assistant to go on; that starts a new
     })
 }
 
-/// Tell every bot of a stopped thread but `sender` (whose chat gets the line
-/// as its answer), and the bot the refused message was for, in its own chat.
-fn tell_the_others(
-    shared: &Shared,
-    cfg: &Config,
-    sender: &str,
-    thread: i64,
-    meant_for: (&str, &str),
-    text: &str,
-) {
-    let msgs = shared.db.bot_thread_messages(thread).unwrap_or_default();
-    let mut told = vec![sender.to_string()];
-    // Newest first: the chat each bot used last.
+/// Tell the bots of a stopped thread that are in neither chat of its last
+/// message `m` (those two get the line with the message itself).
+fn tell_the_others(shared: &Shared, cfg: &Config, m: &BotMessage, text: &str) {
+    let msgs = shared.db.bot_thread_messages(m.thread).unwrap_or_default();
+    let mut told = vec![m.from.as_str(), m.to.as_str()];
+    // Newest first: the chat each bot used last. Every bot of a thread but
+    // the first message's sender got into it as a recipient.
     let places = msgs.iter().rev().flat_map(|m| {
         [
             (m.from.as_str(), m.from_session.as_str()),
             (m.to.as_str(), m.to_session.as_str()),
         ]
     });
-    for (bot, session) in std::iter::once(meant_for).chain(places) {
-        if told.iter().any(|b| b == bot) {
+    for (bot, session) in places {
+        if told.contains(&bot) {
             continue;
         }
-        told.push(bot.to_string());
+        told.push(bot);
         if let Some(s) = session_for(shared, cfg, bot, Some(session)) {
             super::send_as_bot(shared, cfg, bot, &s, text.to_string());
         }
+    }
+}
+
+/// The provider and model settings of a turn nobody typed in chat session
+/// `key`, as for a typed one without `@provider`: the chat's own `/assistant`
+/// and `/model` choice, else none, so a one-off `@provider` of an earlier
+/// message is gone and the bot's own provider comes first.
+fn turn_opts(shared: &Shared, cfg: &Config, key: &str) -> crate::app::SubmitOpts {
+    let read = |chat: i64| {
+        let hint = super::assistant::chat_assistant_provider(&shared.db, chat);
+        let model = cfg
+            .telegram
+            .model_commands
+            .then(|| super::model_cmd::chat_model(&shared.db, chat))
+            .flatten();
+        (hint, model)
+    };
+    let (source, (hint, model)) = match crate::slack::channel_from_assistant_key(key) {
+        Some(channel) => {
+            let chat = crate::slack::slack_chat_id(&channel);
+            let transport = Transport::Slack {
+                channel,
+                thread: crate::slack::thread_from_assistant_key(key),
+                user: String::new(),
+            };
+            ("slack", with_transport(transport, || read(chat)))
+        }
+        None => (
+            "telegram",
+            read(chat_from_assistant_key(key).unwrap_or_default()),
+        ),
+    };
+    crate::app::SubmitOpts {
+        source_kind: Some(source.into()),
+        clear_provider_hint: hint.is_none(),
+        provider_hint: hint,
+        soft_model: Some(model.unwrap_or_default()),
+        ..Default::default()
     }
 }
 
@@ -365,8 +410,8 @@ fn deliver(shared: &Shared, cfg: &Config, m: &BotMessage) -> Result<Option<Strin
     if done.is_err() {
         shared
             .db
-            .bot_message_failed(m.id)
-            .or_log("db.bot_message_failed");
+            .bot_message_settle(m.id, false)
+            .or_log("db.bot_message_settle");
     }
     done
 }
@@ -400,8 +445,10 @@ fn try_deliver(shared: &Shared, cfg: &Config, m: &BotMessage) -> Result<Option<S
         Some(id) => shared.db.bot_message_get(id)?,
         None => None,
     };
-    let count = shared.db.bot_thread_messages(m.thread)?.len();
-    let last = m.hop >= t.bot_messages.max_hops || count >= t.bot_messages.max_messages as usize;
+    let last = shared
+        .db
+        .bot_thread_get(m.thread)?
+        .is_some_and(|t| t.stopped.is_some());
     shared.submit_with(
         &key,
         &bot_mail::turn_body(m, parent.as_ref(), last),
@@ -410,11 +457,12 @@ fn try_deliver(shared: &Shared, cfg: &Config, m: &BotMessage) -> Result<Option<S
         None,
         false,
         true,
-        crate::app::SubmitOpts {
-            source_kind: Some(if slack { "slack" } else { "telegram" }.into()),
-            ..Default::default()
-        },
+        turn_opts(shared, cfg, &key),
     )?;
+    shared
+        .db
+        .bot_message_settle(m.id, true)
+        .or_log("db.bot_message_settle");
     // The turn is queued; its prepare sets the bot again.
     shared
         .db
@@ -432,6 +480,11 @@ pub(super) fn on_tick(shared: &Shared) {
     {
         return;
     }
+    let before = crate::rfc3339::millis(jiff::Timestamp::now() - SENDING_MAX);
+    shared
+        .db
+        .bot_messages_recover(&before)
+        .or_log("db.bot_messages_recover");
     let queued = match shared.db.bot_messages_queued() {
         Ok(q) if q.is_empty() => return,
         Ok(q) => q,

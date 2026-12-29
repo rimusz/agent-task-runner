@@ -10,8 +10,9 @@
 //! message. A reply names the message it answers, one hop further. Whatever
 //! a bot sends from a turn that handles a bot message stays in that thread
 //! (`telegram::bot_mail_cmds`), so two bots cannot get round the limits
-//! (`max_hops`, `max_messages`) by opening new ones. A thread that hits a
-//! limit is stopped for good and the owner is told in both chats.
+//! (`max_hops`, `max_messages`) by opening new ones. The message that reaches
+//! a limit is the thread's last: it is still delivered, the thread is stopped
+//! for good and the owner is told in both chats.
 
 use crate::config::Config;
 
@@ -52,10 +53,11 @@ impl Kind {
 pub enum State {
     /// Waits for the recipient's chat to be free.
     Queued,
+    /// Taken; its turn is being queued. Left so by a process that died, it
+    /// is settled by `Db::bot_messages_recover`.
+    Sending,
     /// The recipient's turn was queued.
     Delivered,
-    /// Dropped unread: its thread was stopped.
-    Stopped,
     /// The recipient's turn could not be queued.
     Failed,
 }
@@ -64,8 +66,8 @@ impl State {
     pub fn as_str(self) -> &'static str {
         match self {
             State::Queued => "queued",
+            State::Sending => "sending",
             State::Delivered => "delivered",
-            State::Stopped => "stopped",
             State::Failed => "failed",
         }
     }
@@ -73,8 +75,8 @@ impl State {
     pub fn parse(s: &str) -> Option<State> {
         [
             State::Queued,
+            State::Sending,
             State::Delivered,
-            State::Stopped,
             State::Failed,
         ]
         .into_iter()
@@ -143,7 +145,7 @@ pub struct BotThread {
 }
 
 /// First line of the turn that handles message `id`.
-fn head_line(id: i64) -> String {
+pub fn head_line(id: i64) -> String {
     format!("## Bot message #{id}")
 }
 
@@ -162,7 +164,7 @@ fn fenced(text: &str) -> String {
 }
 
 /// The turn the recipient gets for `m`. `parent` is the message it follows.
-/// `last`: the thread is at a limit, so an answer would only stop it.
+/// `last`: the thread is stopped, so no answer can go.
 pub fn turn_body(m: &BotMessage, parent: Option<&BotMessage>, last: bool) -> String {
     let (id, from) = (m.id, &m.from);
     let mut out = format!(
@@ -206,7 +208,7 @@ Do not thank or confirm.",
     }
     if last {
         out.push_str(
-            " This thread is at its limit: do not message another assistant from this turn.",
+            " This thread reached its limit and is stopped: a message to another assistant from this turn is not sent. If something is still open, tell the owner.",
         );
     } else {
         out.push_str(&match m.kind {
@@ -283,7 +285,7 @@ mod tests {
         assert!(body.contains("ATR: /reply 5 <answer>"), "{body}");
         let body = turn_body(&m, None, true);
         assert!(!body.contains("ATR: /reply"), "{body}");
-        assert!(body.contains("at its limit"), "{body}");
+        assert!(body.contains("is stopped"), "{body}");
     }
 
     #[test]
@@ -303,8 +305,8 @@ mod tests {
         }
         for s in [
             State::Queued,
+            State::Sending,
             State::Delivered,
-            State::Stopped,
             State::Failed,
         ] {
             assert_eq!(State::parse(s.as_str()), Some(s));

@@ -188,9 +188,11 @@ every message in both chats (`alpha → beta · question #1`).
   on. Start its task the usual way (`ATR: /add`, `/code`, `/test`).
 - The answer to your own message comes later as a new turn. Do not wait for
   it, guess it, or send a message only to thank or confirm.
-- A thread has a limit on hops and messages (`[telegram.bot_messages]`). At
-  the limit it stops and the owner is told in both chats; the owner's next
-  message to either of you can start a new one.
+- A thread has a limit on hops and messages (`[telegram.bot_messages]`). The
+  message that reaches it still arrives, then the thread is stopped and the
+  owner is told in both chats. A turn the owner starts can open a new one.
+- From a turn that handles a bot message you can write only in that message's
+  thread.
 
 ## Actions (owner confirms)
 

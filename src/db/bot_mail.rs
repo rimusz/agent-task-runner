@@ -60,14 +60,14 @@ pub struct NewBotMessage<'a> {
 /// What became of a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotSend {
-    Stored(BotMessage),
-    /// Not stored: this message hit a limit and stopped the thread, or
-    /// (`now` false) the thread was stopped before.
-    Stopped {
-        thread: i64,
-        why: String,
-        now: bool,
+    /// Stored. `stopped`: it reached this limit, so it is the thread's last
+    /// message (it is still delivered).
+    Stored {
+        message: Box<BotMessage>,
+        stopped: Option<String>,
     },
+    /// Not stored: the thread is stopped, for this reason.
+    Stopped { thread: i64, why: String },
 }
 
 fn tables_exist(conn: &Connection) -> Result<bool> {
@@ -122,10 +122,10 @@ fn message(conn: &Connection, id: i64) -> Result<Option<BotMessage>> {
 }
 
 impl Db {
-    /// Store a bot's message, its thread and a handoff's item, or stop the
-    /// thread, in one transaction, so two turns that answer at the same time
-    /// never pass a limit together. A stopped thread takes no message again,
-    /// and its messages nobody has read yet are dropped.
+    /// Store a bot's message, its thread and a handoff's item in one
+    /// transaction, so two turns that answer at the same time never pass a
+    /// limit together. The message that reaches a limit stops its thread:
+    /// a stopped thread takes no message again, whatever the limits are later.
     pub fn bot_message_send(
         &self,
         m: &NewBotMessage<'_>,
@@ -141,7 +141,7 @@ impl Db {
             super::items::ensure_items_tables(&conn)?;
         }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut hop = 0u32;
+        let (mut hop, mut count) = (0u32, 0u32);
         let mut thread = None;
         if let Some(parent) = m.reply_to {
             let Some(p) = message(&tx, parent)? else {
@@ -156,38 +156,14 @@ impl Db {
                 return Ok(BotSend::Stopped {
                     thread: p.thread,
                     why,
-                    now: false,
                 });
             }
-            let count: u32 = tx.query_row(
+            count = tx.query_row(
                 "SELECT COUNT(*) FROM bot_messages WHERE thread_id = ?1",
                 params![p.thread],
                 |r| r.get(0),
             )?;
             hop = p.hop + 1;
-            let why = if count >= max_messages {
-                Some(format!("max_messages = {max_messages}"))
-            } else if hop > max_hops {
-                Some(format!("max_hops = {max_hops}"))
-            } else {
-                None
-            };
-            if let Some(why) = why {
-                tx.execute(
-                    "UPDATE bot_threads SET stopped = ?1, updated = ?2 WHERE id = ?3",
-                    params![why, now, p.thread],
-                )?;
-                tx.execute(
-                    "UPDATE bot_messages SET state = 'stopped' WHERE thread_id = ?1 AND state = 'queued'",
-                    params![p.thread],
-                )?;
-                tx.commit()?;
-                return Ok(BotSend::Stopped {
-                    thread: p.thread,
-                    why,
-                    now: true,
-                });
-            }
             thread = Some(p.thread);
         }
         let item = match m.item {
@@ -234,9 +210,25 @@ impl Db {
                 )?;
             }
         }
-        let stored = message(&tx, id)?.context("the message just stored")?;
+        let message = message(&tx, id)?.context("the message just stored")?;
+        let stopped = if count + 1 >= max_messages {
+            Some(format!("max_messages = {max_messages}"))
+        } else if hop >= max_hops {
+            Some(format!("max_hops = {max_hops}"))
+        } else {
+            None
+        };
+        if stopped.is_some() {
+            tx.execute(
+                "UPDATE bot_threads SET stopped = ?1 WHERE id = ?2",
+                params![stopped, message.thread],
+            )?;
+        }
         tx.commit()?;
-        Ok(BotSend::Stored(stored))
+        Ok(BotSend::Stored {
+            message: Box::new(message),
+            stopped,
+        })
     }
 
     pub fn bot_message_get(&self, id: i64) -> Result<Option<BotMessage>> {
@@ -272,7 +264,8 @@ impl Db {
     }
 
     /// Take a queued message for a turn in `session`. False when another
-    /// tick took it or its thread was stopped: exactly one caller delivers.
+    /// tick took it: exactly one caller delivers. It is `sending` until
+    /// [`Self::bot_message_settle`].
     pub fn bot_message_claim(&self, id: i64, session: &str) -> Result<bool> {
         let now = now_rfc3339();
         let conn = self.lock();
@@ -280,21 +273,58 @@ impl Db {
             return Ok(false);
         }
         let n = conn.execute(
-            "UPDATE bot_messages SET state = 'delivered', delivered_at = ?1, to_session = ?2
+            "UPDATE bot_messages SET state = 'sending', delivered_at = ?1, to_session = ?2
              WHERE id = ?3 AND state = 'queued'",
             params![now, session, id],
         )?;
         Ok(n > 0)
     }
 
-    /// The turn of a claimed message could not be queued.
-    pub fn bot_message_failed(&self, id: i64) -> Result<()> {
+    /// The turn of a message was queued (`delivered`), or cannot be
+    /// (`failed`; the time is then cleared).
+    pub fn bot_message_settle(&self, id: i64, delivered: bool) -> Result<()> {
+        let state = if delivered {
+            State::Delivered
+        } else {
+            State::Failed
+        };
         let conn = self.lock();
         conn.execute(
-            "UPDATE bot_messages SET state = 'failed', delivered_at = NULL WHERE id = ?1",
-            params![id],
+            "UPDATE bot_messages SET state = ?1,
+                    delivered_at = CASE WHEN ?2 THEN delivered_at END WHERE id = ?3",
+            params![state.as_str(), delivered, id],
         )?;
         Ok(())
+    }
+
+    /// Settle messages taken before `before` (RFC 3339) whose process died
+    /// while it queued their turn: `delivered` when that turn's chat message
+    /// was stored, else `queued` again. So none is lost and none comes twice.
+    pub fn bot_messages_recover(&self, before: &str) -> Result<usize> {
+        let mut conn = self.lock();
+        if !tables_exist(&conn)? {
+            return Ok(0);
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM bot_messages WHERE state = 'sending' AND delivered_at < ?1",
+            )?;
+            let rows = stmt.query_map(params![before], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            let head = format!("{}\n", bot_mail::head_line(*id));
+            tx.execute(
+                "UPDATE bot_messages SET state = CASE WHEN EXISTS (
+                     SELECT 1 FROM messages
+                     WHERE source = ?1 AND substr(body, 1, length(?2)) = ?2
+                 ) THEN 'delivered' ELSE 'queued' END WHERE id = ?3",
+                params![bot_mail::SOURCE, head, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ids.len())
     }
 
     pub fn bot_thread_get(&self, id: i64) -> Result<Option<BotThread>> {
@@ -370,7 +400,7 @@ mod tests {
 
     fn stored(s: BotSend) -> BotMessage {
         match s {
-            BotSend::Stored(m) => m,
+            BotSend::Stored { message, .. } => *message,
             other => panic!("{other:?}"),
         }
     }
@@ -428,32 +458,63 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_stops_the_thread_once_and_drops_what_waits() {
-        for (hops, messages, why) in [(1, 50, "max_hops = 1"), (50, 2, "max_messages = 2")] {
+    fn the_message_that_reaches_a_limit_is_the_last_and_still_goes() {
+        for (hops, messages, why) in [(2, 50, "max_hops = 2"), (50, 3, "max_messages = 3")] {
             let (_d, db) = db();
             let send = |m: &NewBotMessage<'_>| db.bot_message_send(m, hops, messages).unwrap();
             let a = stored(send(&new("alpha", "beta", None)));
-            assert!(db.bot_message_claim(a.id, "tg8").unwrap());
-            assert!(!db.bot_message_claim(a.id, "tg8").unwrap(), "taken once");
             let b = stored(send(&new("beta", "alpha", Some(a.id))));
-            let stop = |now| BotSend::Stopped {
+            assert_eq!(db.bot_thread_get(a.id).unwrap().unwrap().stopped, None);
+            let BotSend::Stored { message, stopped } = send(&new("alpha", "beta", Some(b.id)))
+            else {
+                panic!("the last one is stored");
+            };
+            assert_eq!(stopped.as_deref(), Some(why));
+            assert_eq!(message.state, State::Queued);
+            let refused = BotSend::Stopped {
                 thread: a.id,
                 why: why.into(),
-                now,
             };
-            assert_eq!(send(&new("alpha", "beta", Some(b.id))), stop(true));
-            assert_eq!(send(&new("beta", "alpha", Some(a.id))), stop(false));
-            assert_eq!(db.bot_thread_messages(a.id).unwrap().len(), 2);
-            assert_eq!(
-                db.bot_message_get(b.id).unwrap().unwrap().state,
-                State::Stopped
-            );
-            assert!(!db.bot_message_claim(b.id, "tg7").unwrap());
-            assert_eq!(
-                db.bot_thread_get(a.id).unwrap().unwrap().stopped.as_deref(),
-                Some(why)
-            );
+            assert_eq!(send(&new("beta", "alpha", Some(message.id))), refused);
+            // A higher limit does not open it again.
+            let later = db.bot_message_send(&new("beta", "alpha", Some(a.id)), 50, 50);
+            assert_eq!(later.unwrap(), refused);
+            assert_eq!(db.bot_thread_messages(a.id).unwrap().len(), 3);
+            assert!(db.bot_message_claim(message.id, "tg8").unwrap());
+            assert!(!db.bot_message_claim(message.id, "tg8").unwrap(), "once");
         }
+    }
+
+    #[test]
+    fn a_message_taken_by_a_process_that_died_is_neither_lost_nor_doubled() {
+        let (_d, db) = db();
+        let lost = stored(
+            db.bot_message_send(&new("alpha", "beta", None), 4, 8)
+                .unwrap(),
+        );
+        let gone = stored(
+            db.bot_message_send(&new("alpha", "beta", None), 4, 8)
+                .unwrap(),
+        );
+        for m in [&lost, &gone] {
+            assert!(db.bot_message_claim(m.id, "tg8").unwrap());
+        }
+        // The second one's turn was stored before the process died.
+        db.upsert_task("tg8", "/r", None).unwrap();
+        let body = bot_mail::turn_body(&gone, None, false);
+        db.enqueue_message("tg8", &body, bot_mail::SOURCE).unwrap();
+        // Not while it may still be at work.
+        assert_eq!(
+            db.bot_messages_recover("2000-01-01T00:00:00.000Z").unwrap(),
+            0
+        );
+        assert_eq!(
+            db.bot_messages_recover("2999-01-01T00:00:00.000Z").unwrap(),
+            2
+        );
+        let state = |id| db.bot_message_get(id).unwrap().unwrap().state;
+        assert_eq!(state(lost.id), State::Queued);
+        assert_eq!(state(gone.id), State::Delivered);
     }
 
     #[test]
@@ -462,18 +523,18 @@ mod tests {
         let mut m = new("alpha", "beta", None);
         m.kind = Kind::Handoff;
         m.item = Some(("Fix login", "PR merged", "tg:8"));
-        let a = stored(db.bot_message_send(&m, 1, 2).unwrap());
+        let a = stored(db.bot_message_send(&m, 4, 2).unwrap());
         let it = db.item_get(a.item.unwrap()).unwrap().unwrap();
         assert_eq!((it.bot.as_str(), it.title.as_str()), ("beta", "Fix login"));
         assert_eq!(it.origin, "tg:8");
         // Refused by the limit: no second item.
         stored(
-            db.bot_message_send(&new("beta", "alpha", Some(a.id)), 1, 2)
+            db.bot_message_send(&new("beta", "alpha", Some(a.id)), 4, 2)
                 .unwrap(),
         );
         m.reply_to = Some(a.id);
         assert!(matches!(
-            db.bot_message_send(&m, 1, 2).unwrap(),
+            db.bot_message_send(&m, 4, 2).unwrap(),
             BotSend::Stopped { .. }
         ));
         assert_eq!(db.items_list(false, 10).unwrap().len(), 1);

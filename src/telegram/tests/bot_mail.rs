@@ -204,6 +204,10 @@ fn a_reply_comes_back_to_the_asking_chat_in_the_same_thread() {
     assert_eq!(shared.db.bot_thread_messages(1).unwrap().len(), 2);
 
     // Only a message written to this bot can be answered.
+    shared
+        .db
+        .enqueue_message("tg8", "hello", "telegram")
+        .unwrap();
     for id in [3, 99] {
         let outs = turn(&shared, "tg8", "beta", &format!("ATR: /reply {id} hm"));
         assert_eq!(
@@ -275,8 +279,8 @@ fn only_another_bot_of_the_roster_can_be_written_to() {
     assert!(idle(&shared, "tg8"));
 }
 
-/// Two bots that always answer each other stop at the cap, both chats are
-/// told once, and no turn is left.
+/// Two bots that always answer each other stop at the cap: the last message
+/// still arrives, both chats are told once, and nothing more is sent.
 #[test]
 fn a_ping_pong_stops_at_the_cap_and_tells_both_chats() {
     for (limits, why, stored) in [
@@ -286,7 +290,7 @@ fn a_ping_pong_stops_at_the_cap_and_tells_both_chats() {
     ] {
         let shared = with(&format!("{ROSTER}[telegram.bot_messages]\n{limits}\n"));
         turn(&shared, "tg7", "alpha", "ATR: /ask beta ping?");
-        let mut stops = Vec::new();
+        let (mut stops, mut refused) = (Vec::new(), 0);
         let mut turns = 0;
         for _ in 0..60 {
             let (key, bot, other) = match (idle(&shared, "tg7"), idle(&shared, "tg8")) {
@@ -296,12 +300,19 @@ fn a_ping_pong_stops_at_the_cap_and_tells_both_chats() {
                 (false, false) => panic!("two turns at once"),
             };
             turns += 1;
+            let last = waiting(&shared, key).contains("reached its limit and is stopped");
+            assert_eq!(last, turns == stored, "{why}");
             // A bot that opens a new question instead of a reply gets no
             // new thread either.
-            let outs = turn(&shared, key, bot, &format!("ATR: /ask {other} again?"));
-            stops.extend(outs.into_iter().filter(|o| o.text.starts_with("🛑")));
+            for o in turn(&shared, key, bot, &format!("ATR: /ask {other} again?")) {
+                refused +=
+                    usize::from(o.text == format!("✉️ Not sent: thread #1 is stopped ({why})"));
+                if o.text.starts_with("🛑") {
+                    stops.push(o);
+                }
+            }
         }
-        assert_eq!(turns, stored, "{why}");
+        assert_eq!((turns, refused), (stored, 1), "{why}");
         assert_eq!(shared.db.bot_threads(10).unwrap().len(), 1, "one thread");
         assert_eq!(shared.db.bot_thread_messages(1).unwrap().len(), stored);
         let thread = shared.db.bot_thread_get(1).unwrap().unwrap();
@@ -315,16 +326,12 @@ fn a_ping_pong_stops_at_the_cap_and_tells_both_chats() {
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(told[0].text, stops[0].text);
         assert!(told[0].text.contains(why), "{}", told[0].text);
+        assert!(told[0].text.ends_with("again?"), "with the last message");
         let mut chats = vec![format!("tg:{}", stops[0].chat_id), told[0].target.clone()];
         chats.sort();
         assert_eq!(chats, vec!["tg:7", "tg:8"]);
 
-        // The thread stays stopped; a person can start a new one.
-        let outs = turn(&shared, "tg8", "beta", "ATR: /reply 1 more");
-        assert_eq!(
-            outs[1].text,
-            format!("✉️ Not sent: thread #1 is stopped ({why})")
-        );
+        // A person can start a new one.
         shared
             .db
             .enqueue_message("tg7", "ask again", "telegram")
@@ -332,6 +339,65 @@ fn a_ping_pong_stops_at_the_cap_and_tells_both_chats() {
         turn(&shared, "tg7", "alpha", "ATR: /ask beta fresh?");
         assert_eq!(shared.db.bot_threads(10).unwrap().len(), 2);
     }
+}
+
+/// A third bot of the thread, in neither chat of the last message, is told.
+#[test]
+fn every_bot_of_a_stopped_thread_is_told() {
+    let shared = with(&format!(
+        "{ROSTER}[[telegram.bot]]\nname = \"gamma\"\ntelegram_chats = [9]\n\
+         [telegram.bot_messages]\nmax_messages = 3\n"
+    ));
+    turn(&shared, "tg7", "alpha", "ATR: /ask beta who knows?");
+    turn(&shared, "tg8", "beta", "ATR: /ask gamma do you know?");
+    sent();
+    turn(&shared, "tg9", "gamma", "ATR: /reply 2 no");
+    let mut chats: Vec<String> = sent()
+        .into_iter()
+        .filter(|s| s.text.starts_with("🛑"))
+        .map(|s| s.target)
+        .collect();
+    chats.sort();
+    // gamma's own chat has it as the answer of its turn.
+    assert_eq!(chats, vec!["tg:7", "tg:8"]);
+}
+
+/// A turn that handles one thread cannot write into another one, so the
+/// limits of its own thread hold. A person's turn may answer any.
+#[test]
+fn a_reply_to_another_thread_waits_for_a_turn_of_a_person() {
+    let shared = roster();
+    turn(&shared, "tg7", "alpha", "ATR: /ask beta one?");
+    turn(&shared, "tg8", "beta", "Later.");
+    turn(&shared, "tg7", "alpha", "ATR: /ask beta two?");
+    let outs = turn(&shared, "tg8", "beta", "ATR: /reply 1 yes");
+    assert_eq!(
+        outs[1].text,
+        "✉️ Not sent: message #1 is of thread #1; this turn handles thread #2"
+    );
+    shared
+        .db
+        .enqueue_message("tg8", "answer the first too", "telegram")
+        .unwrap();
+    let outs = turn(&shared, "tg8", "beta", "ATR: /reply 1 yes");
+    assert!(outs[1].text.contains("reply #3 to #1"), "{outs:?}");
+}
+
+/// A one-off `@provider` of an earlier message is gone; the chat's own
+/// `/assistant` choice stays.
+#[test]
+fn a_bot_message_turn_uses_the_chats_provider_not_a_one_off() {
+    let shared = roster();
+    let hint = || shared.db.get_task("tg8").unwrap().unwrap().provider_hint;
+    shared.db.upsert_task("tg8", "/repo", None).unwrap();
+    shared.db.set_provider_hint("tg8", "one-off").unwrap();
+    turn(&shared, "tg7", "alpha", "ATR: /ask beta one?");
+    assert!(!idle(&shared, "tg8"));
+    assert_eq!(hint(), "");
+    turn(&shared, "tg8", "beta", "Yes.");
+    crate::telegram::assistant::set_assistant_pin(&shared.config, &shared.db, 8, "claude");
+    turn(&shared, "tg7", "alpha", "ATR: /ask beta two?");
+    assert_eq!(hint(), "claude");
 }
 
 /// The turn after a bot message's `/diag` is still that message's turn.
