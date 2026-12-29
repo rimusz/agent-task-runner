@@ -31,8 +31,9 @@ const PREVIOUS_DIR: &str = "previous";
 /// An attempt whose CLI does not report its tool calls and left no new
 /// files is taken for one that ran nothing only when it was this short.
 const UNSEEN_MIN: Duration = Duration::from_secs(120);
-/// File times and run times are not read from the same clock tick.
-const CLOCK_SLACK: Duration = Duration::from_secs(2);
+/// Bounds of the walk for files an attempt left in its worktree.
+const MAX_WALK_DEPTH: u32 = 8;
+const MAX_WALK_ENTRIES: u32 = 20_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attempt {
@@ -172,7 +173,7 @@ pub fn on_start(
 }
 
 /// Move the checklist and notes an earlier attempt left in `wt/.atr` out of
-/// the way, once per new attempt: their ticked boxes and timings are about
+/// the way, once per new attempt (tried again while `notes_left`): their ticked boxes and timings are about
 /// the earlier one. They are kept in `.atr/previous/<run>/`.
 pub fn set_notes_aside(db: &Db, task: &str, a: &Attempt, wt: &Path) -> Result<()> {
     if !a.notes_left {
@@ -194,8 +195,18 @@ pub fn set_notes_aside(db: &Db, task: &str, a: &Attempt, wt: &Path) -> Result<()
     store(db, task, &done)
 }
 
-/// What the prompt says in place of the earlier attempt's summary.
-pub fn note(a: &Attempt) -> String {
+/// When the attempt's first run started, or now when it has none yet.
+pub fn started(db: &Db, task: &str, a: &Attempt) -> String {
+    db.list_runs(Some(task))
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.id > a.after_run)
+        .map_or_else(crate::db::now_rfc3339, |r| r.started)
+}
+
+/// What the prompt says in place of the earlier attempt's summary. `since`
+/// is [`started`]: what this attempt wrote before a provider switch counts.
+pub fn note(a: &Attempt, since: &str) -> String {
     let short = |s: &str| s.chars().take(12).collect::<String>();
     let old = if a.old_head.is_empty() {
         "an earlier commit".to_string()
@@ -210,10 +221,9 @@ pub fn note(a: &Attempt) -> String {
     format!(
         "A previous attempt of this proof lane ran on {old}; its result does not apply. \
          Run the full suite again on {new} in this attempt. Do not restate an earlier verdict, \
-         and do not use logs, timings or other artifacts written before {} as results. \
+         and do not use logs, timings or other artifacts written before {since} as results. \
          The only exception is a flow run that a `## Proof credit` section below lists as carried over. \
-         atr does not accept a verdict from an attempt that ran nothing.",
-        crate::rfc3339::secs(jiff::Timestamp::now())
+         atr does not accept a verdict from an attempt that ran nothing."
     )
 }
 
@@ -229,9 +239,12 @@ enum Activity {
 }
 
 /// Why the verdict in `text` is not one of this attempt, or `None` when it
-/// may be: nothing the attempt did can be a suite run, or every log `text`
-/// names was written before it started. It leans to accepting: an unknown
-/// command counts as a suite run.
+/// may be. What the agent called decides first: an attempt that only looked
+/// at things is refused whatever files are new, since a note or a copied log
+/// is new too. One that ran something is refused when every log `text` names
+/// is older than the attempt. Files and time decide only for a CLI that does
+/// not report its tool calls. It leans to accepting: an unknown command
+/// counts as a suite run.
 pub fn missing_suite(
     db: &Db,
     cfg: &Config,
@@ -252,44 +265,58 @@ pub fn missing_suite(
         .filter(|r| r.id > a.after_run)
         .collect();
     let started = crate::rfc3339::parse(&runs.first()?.started)?;
-    let since_epoch = Duration::from_millis(u64::try_from(started.as_millisecond()).ok()?);
-    let since = SystemTime::UNIX_EPOCH + since_epoch.saturating_sub(CLOCK_SLACK);
-    let logs = named_logs(text, wt);
-    let fresh = logs
-        .iter()
-        .any(|p| written_since(p, since) || fresh_log_beside(p, since))
-        || credit_noted(wt, since)
-        || crate::proof_evidence::fresh_lanes(&cfg.liveness_paths_for(task), task, since);
-    let why = if fresh {
-        return None;
-    } else if !logs.is_empty() {
-        "every log its message names was written before this attempt started"
-    } else {
-        let activity = runs
+    let since = SystemTime::UNIX_EPOCH
+        + Duration::from_millis(u64::try_from(started.as_millisecond()).ok()?);
+    let mut ran = false;
+    let mut unseen: Option<Duration> = None;
+    for r in &runs {
+        let kind = cfg.provider(&r.provider).map_or("", |p| p.kind.as_str());
+        match activity(&db.events_for_run(r.id).ok()?, kind) {
+            Activity::Ran => ran = true,
+            Activity::OnlyLooked => {}
+            Activity::Unseen => *unseen.get_or_insert_default() += took(r),
+        }
+    }
+    let named = named_files(text, wt);
+    let logs: Vec<&PathBuf> = named.iter().filter(|p| is_log(p)).collect();
+    let old_logs = !logs.is_empty()
+        && !logs
             .iter()
-            .map(|r| {
-                let kind = cfg.provider(&r.provider).map_or("", |p| p.kind.as_str());
-                Some(activity(&db.events_for_run(r.id).ok()?, kind))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        if activity.contains(&Activity::Ran) {
-            return None;
+            .any(|p| written_since(p, since) || fresh_log_beside(p, since));
+    let why = match unseen {
+        _ if old_logs && (ran || unseen.is_some()) => {
+            "every log its message names was written before this attempt started"
         }
-        let took = jiff::Timestamp::now().duration_since(started);
-        let long = Duration::try_from(took).is_ok_and(|d| d >= UNSEEN_MIN);
-        if activity.contains(&Activity::Unseen) && long {
-            return None;
+        _ if ran => return None,
+        Some(took)
+            if took >= UNSEEN_MIN
+                || named.iter().any(|p| written_since(p, since))
+                || new_file_in(wt, since) =>
+        {
+            return None
         }
-        "this attempt ran no suite"
+        _ => "atr saw no suite run in this attempt",
     };
     // Lower case: `lane_result::parse_proof` takes an upper-case `PASS`
     // anywhere in a result for the lane's verdict.
     let line = line.to_lowercase();
     Some(format!(
-        "proof not rerun: {why}, so its verdict is from an earlier attempt and is not recorded. \
+        "proof not rerun: {why}, so its verdict is not recorded. \
          Run it again: `atr retry {}`.\nThe agent's last line was \"{line}\".",
         task.key
     ))
+}
+
+/// How long a run took, up to now for the one that just ended.
+fn took(run: &RunRow) -> Duration {
+    let end = run
+        .ended
+        .as_deref()
+        .and_then(crate::rfc3339::parse)
+        .unwrap_or_else(jiff::Timestamp::now);
+    crate::rfc3339::parse(&run.started)
+        .and_then(|s| Duration::try_from(end.duration_since(s)).ok())
+        .unwrap_or_default()
 }
 
 fn written_since(path: &Path, since: SystemTime) -> bool {
@@ -303,13 +330,16 @@ fn is_log(path: &Path) -> bool {
         || path.file_name().is_some_and(|n| n == "lanes.txt")
 }
 
-/// The `.log` and `lanes.txt` files `text` names that exist.
-fn named_logs(text: &str, wt: &Path) -> Vec<PathBuf> {
+/// The files `text` names that exist.
+fn named_files(text: &str, wt: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || "\"'`()[]<>,;|*".contains(c)) {
         let word = word.trim_end_matches(['.', ':']);
+        if word.is_empty() {
+            continue;
+        }
         let path = wt.join(shellexpand::tilde(word).as_ref());
-        if is_log(&path) && path.is_file() && !out.contains(&path) {
+        if path.is_file() && !out.contains(&path) {
             out.push(path);
         }
     }
@@ -325,12 +355,31 @@ fn fresh_log_beside(log: &Path, since: SystemTime) -> bool {
         .any(|e| is_log(&e.path()) && written_since(&e.path(), since))
 }
 
-/// The agent reported a flow run to the credit file in this attempt (the
-/// file is emptied when an attempt starts).
-fn credit_noted(wt: &Path, since: SystemTime) -> bool {
-    let file = wt.join(".atr").join(crate::proof_credit::FILE_NAME);
-    written_since(&file, since)
-        && std::fs::read_to_string(&file).is_ok_and(|t| !t.trim().is_empty())
+/// Whether the attempt left a new file in its worktree. `.git` and `.atr`
+/// are the runner's own and do not count.
+fn new_file_in(wt: &Path, since: SystemTime) -> bool {
+    let mut dirs = vec![(wt.to_path_buf(), 0)];
+    let mut left = MAX_WALK_ENTRIES;
+    while let Some((dir, depth)) = dirs.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            left = left.saturating_sub(1);
+            if left == 0 {
+                return false;
+            }
+            let Ok(kind) = e.file_type() else { continue };
+            let own = depth == 0 && (e.file_name() == ".git" || e.file_name() == ".atr");
+            if own {
+                continue;
+            }
+            if kind.is_file() && written_since(&e.path(), since) {
+                return true;
+            }
+            if kind.is_dir() && depth < MAX_WALK_DEPTH {
+                dirs.push((e.path(), depth + 1));
+            }
+        }
+    }
+    false
 }
 
 /// Tools that look at things, plan, or edit files. Lower case, no `_`/`-`.
@@ -495,7 +544,6 @@ const LOOKING: &[&str] = &[
     "readlink",
     "which",
     "type",
-    "command",
     "printenv",
     "uname",
     "hostname",
@@ -550,15 +598,23 @@ const LOOKING: &[&str] = &[
 /// Words in front of the command they start.
 const PREFIXES: &[&str] = &[
     "if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "nohup", "sudo", "env",
-    "exec", "builtin",
+    "exec", "builtin", "command",
 ];
 
 /// False when every command in the shell text `cmd` is known not to start a
 /// suite.
-fn may_run_a_suite(cmd: &str) -> bool {
+pub(crate) fn may_run_a_suite(cmd: &str) -> bool {
     split_commands(cmd).iter().any(|words| {
         let mut words = words.as_slice();
         while let Some(w) = words.first() {
+            // `command -v x` looks x up, `command x` runs it.
+            let looks_up = w == "command"
+                && words
+                    .get(1)
+                    .is_some_and(|f| f.starts_with('-') && f.to_ascii_lowercase().contains('v'));
+            if looks_up {
+                return false;
+            }
             if PREFIXES.contains(&w.as_str()) || is_assignment(w) {
                 words = &words[1..];
             } else {
@@ -590,12 +646,6 @@ fn may_run_a_suite(cmd: &str) -> bool {
                 !(has(&["simctl"]) && has(&["list", "boot", "bootstatus", "shutdown", "getenv"]))
             }
             "emulator" => !has(&["-list-avds"]),
-            // An inline script that starts no process edits notes or reads.
-            "python" | "python3" | "node" | "perl" | "ruby" => {
-                let inline = has(&["-c", "-e", "-"]) || args.is_empty();
-                let starts = ["subprocess", "system", "spawn", "exec", "popen"];
-                !inline || starts.iter().any(|s| cmd.to_ascii_lowercase().contains(s))
-            }
             _ => true,
         }
     })
@@ -622,6 +672,16 @@ fn is_assignment(word: &str) -> bool {
 /// lines and parentheses outside quotes. `$(…)` counts as commands of its
 /// own, a here-document's body and comments as nothing.
 fn split_commands(cmd: &str) -> Vec<Vec<String>> {
+    split_nested(cmd, 0)
+}
+
+/// `$(…)` deeper than this is taken for an unknown command.
+const MAX_NESTING: u32 = 16;
+
+fn split_nested(cmd: &str, level: u32) -> Vec<Vec<String>> {
+    if level > MAX_NESTING {
+        return vec![vec!["$(".into()]];
+    }
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -647,7 +707,7 @@ fn split_commands(cmd: &str) -> Vec<Vec<String>> {
             }
             let end = if depth == 0 { i - 1 } else { i };
             let inner: String = c[from..end].iter().collect();
-            out.extend(split_commands(&inner));
+            out.extend(split_nested(&inner, level + 1));
             in_word = true;
             continue;
         }
@@ -766,7 +826,7 @@ mod tests {
             "adb devices -l; xcrun simctl list devices booted",
             "maestro --version # maestro test",
             "if [ -f a ]; then cat a; fi",
-            "python3 - <<'EOF'\nprint('PASS')\nEOF",
+            "command -v maestro",
         ] {
             assert!(!may_run_a_suite(cmd), "{cmd}");
         }
@@ -786,6 +846,8 @@ mod tests {
             "adb shell am instrument -w com.example.test",
             "cat <<EOF\nx\nEOF\nmaestro test a",
             "python3 run_suite.py",
+            "command python3 suite.py",
+            "python3 -c 'import unittest; unittest.main(module=\"t\")'",
             "python3 -c 'import subprocess; subprocess.run([\"maestro\"])'",
         ] {
             assert!(may_run_a_suite(cmd), "{cmd}");
@@ -835,7 +897,7 @@ mod tests {
             old_head: "a".repeat(40),
             notes_left: false,
         };
-        let n = note(&a);
+        let n = note(&a, "2026-01-02T03:04:05.000Z");
         assert!(
             n.contains("ran on head aaaaaaaaaaaa; its result does not apply"),
             "{n}"

@@ -43,6 +43,13 @@ pub fn record(db: &Db, key: &str, v: &LaneVerdict) {
     }
 }
 
+/// Drop `key`'s verdict: its latest run has none of its own (#686).
+pub fn forget(db: &Db, key: &str) {
+    if let Err(e) = db.meta_delete(&format!("{META}{key}")) {
+        tracing::warn!(task = %key, "lane verdict: {e:#}");
+    }
+}
+
 /// Every recorded verdict by task key, as `/status` shows it
 /// (`tasks[].lane_result`; `tasks[].verdict` is a proof lane's own
 /// `VERDICT:` word, #362).

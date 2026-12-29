@@ -714,9 +714,11 @@ pub fn build_for_switch(
     let attempt = crate::proof_attempt::load(db, key);
     let current_run = outgoing_run_id.filter(|id| *id > attempt.after_run);
     let all_over = attempt.is_rerun() && current_run.is_none();
-    let rerun_note = attempt
-        .is_rerun()
-        .then(|| crate::proof_attempt::note(&attempt));
+    // Notes that could not be moved away are still the earlier attempt's.
+    let old_notes = all_over || attempt.notes_left;
+    let rerun_note = attempt.is_rerun().then(|| {
+        crate::proof_attempt::note(&attempt, &crate::proof_attempt::started(db, key, &attempt))
+    });
     let mut all_events = db.events_for_task(key).unwrap_or_default();
     all_events.retain(|e| e.run_id > attempt.after_run);
     let events = match outgoing_run_id {
@@ -731,7 +733,7 @@ pub fn build_for_switch(
         commands = commands.split_off(commands.len() - 20);
     }
     let test_output = test_output_from_events(&all_events);
-    let notes = provider_written_notes(worktree).filter(|_| !all_over);
+    let notes = provider_written_notes(worktree).filter(|_| !old_notes);
     let base = crate::output::base_branch(cfg, task);
     let (git_status, git_stat, git_diff) = git_snapshot(worktree, &base);
     // Verify output can be far larger than the whole block; uncapped, it would
@@ -740,7 +742,7 @@ pub fn build_for_switch(
         .and_then(|id| db.verify_checks_for_run(id).ok())
         .map(|c| crate::verify::format_checks_capped(&c, HANDOFF_VERIFY_OUTPUT_BYTES))
         .filter(|s| !s.is_empty());
-    let checklist = if cfg.checklist.enabled && !all_over {
+    let checklist = if cfg.checklist.enabled && !old_notes {
         crate::checklist::load(worktree, cfg.checklist.max_bytes)
     } else {
         None

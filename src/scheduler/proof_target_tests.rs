@@ -1220,13 +1220,14 @@ async fn retried_proof_lane_starts_over_and_a_repeated_verdict_is_not_a_result()
         assert_eq!(t.status, "failed", "moved={moved}: {t:?}");
         assert!(
             t.result_text
-                .starts_with("proof not rerun: this attempt ran no suite"),
+                .starts_with("proof not rerun: atr saw no suite run in this attempt"),
             "{}",
             t.result_text
         );
         // The refusal quotes the verdict and is not taken for one.
         assert_eq!(crate::lane_verdict::parse(&t.result_text), None);
         assert_eq!(crate::lane_result::parse_proof(&t.result_text), None);
+        assert!(!crate::lane_result::all(&fx.shared.db).contains_key(KEY));
 
         fx.agent(":", "maestro test flows/", FLAKY);
         let t = fx.retry().await;
@@ -1304,6 +1305,9 @@ async fn provider_switch_inside_the_new_attempt_keeps_its_handoff() {
     db.finish_run(run, "limit", Some(1)).unwrap();
     let task = db.get_task(KEY).unwrap().unwrap();
     let wt = PathBuf::from(task.worktree.clone().unwrap());
+    // Notes of the earlier attempt that could not be moved stay out.
+    std::fs::create_dir_all(wt.join(".atr")).unwrap();
+    std::fs::write(wt.join(".atr/handoff.md"), "old notes\n").unwrap();
     let brief = crate::handoff::build_for_switch(
         &fx.cfg,
         db,
@@ -1323,6 +1327,13 @@ async fn provider_switch_inside_the_new_attempt_keeps_its_handoff() {
     assert!(brief.contains("maestro test new-flow"), "{brief}");
     assert!(brief.contains("its result does not apply"), "{brief}");
     assert!(!brief.contains("old-flow"), "{brief}");
+    assert!(!brief.contains("old notes"), "{brief}");
+    // Logs from before the switch are this attempt's: the cutoff is its start.
+    let started = db.run_by_id(run).unwrap().unwrap().started;
+    assert!(
+        brief.contains(&format!("written before {started}")),
+        "{brief}"
+    );
     assert!(!brief.contains("VERDICT: FLAKY 4/5"), "{brief}");
 }
 
@@ -1359,4 +1370,35 @@ async fn finished_proof_lane_holds_no_slot_for_the_pull_request_s_own_commits() 
     git(&wt, &["checkout", "--quiet", "--detach"]);
     git(&wt, &["branch", "--quiet", "-D", &branch]);
     assert!(worktree::undelivered(&wt, gone).unwrap().unpushed > 0);
+}
+
+/// #686: a new attempt without `atr retry`: the pull request moved on, or
+/// the lane has its result and no session is left. New files (a note, a
+/// `LOOPS` line, a copied log) do not make a repeated verdict a result.
+#[tokio::test]
+async fn follow_up_on_a_new_head_or_without_a_session_is_a_new_attempt() {
+    for moved in [true, false] {
+        let fx = Fixture::new(true, "PR");
+        fx.github_says(OPEN_PR);
+        fx.agent(":", "maestro test flows/", FLAKY);
+        fx.run("prove pull request 7").await;
+        if moved {
+            fx.push_to_pull_request();
+        } else {
+            fx.shared.db.clear_task_sessions(KEY).unwrap();
+        }
+        let answer = "Log: qa/full.log\\nVERDICT: FLAKY 4/5";
+        fx.agent(
+            "mkdir -p qa .atr; echo x > qa/full.log; echo LOOPS 3 4 >> .atr/proof-credit.txt",
+            "echo x > qa/full.log",
+            answer,
+        );
+        let t = fx.run("one more round").await;
+        let sent = fx.sent();
+        assert!(sent.contains("its result does not apply"), "{sent}");
+        assert!(!sent.contains("VERDICT: FLAKY 4/5"), "{sent}");
+        assert!(!sent.contains("sess-proof-1"), "moved={moved}: {sent}");
+        assert_eq!(t.status, "failed", "moved={moved}: {t:?}");
+        assert_eq!(fx.outcome(), crate::config::PROOF_NOT_RERUN_OUTCOME);
+    }
 }

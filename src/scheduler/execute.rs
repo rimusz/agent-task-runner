@@ -1429,10 +1429,13 @@ async fn build_run_prompt(
         .attempt
         .as_ref()
         .filter(|a| a.is_rerun() && prior.last().is_some_and(|r| r.id <= a.after_run));
-    if let Some(a) = starts_over.filter(|_| ws_kind == crate::task::WorkspaceKind::Git) {
-        crate::proof_attempt::set_notes_aside(&shared.db, &key, a, wt)
-            .or_log("proof_attempt.set_notes_aside");
-    }
+    let old_notes = sess.attempt.as_ref().is_some_and(|a| {
+        a.notes_left
+            && (ws_kind == crate::task::WorkspaceKind::Dir
+                || crate::proof_attempt::set_notes_aside(&shared.db, &key, a, wt)
+                    .inspect_err(|e| tracing::warn!("proof lane: old notes not moved: {e:#}"))
+                    .is_err())
+    });
     let pending_h = task
         .handoff
         .as_deref()
@@ -1478,7 +1481,7 @@ async fn build_run_prompt(
     }
     let dir_workspace = ws_kind == crate::task::WorkspaceKind::Dir;
     let files_dir = runner::runtime_files_dir(&cfg.state_db, &key, wt, dir_workspace);
-    let checklist = if cfg.checklist.enabled && !dir_workspace && starts_over.is_none() {
+    let checklist = if cfg.checklist.enabled && !dir_workspace && !old_notes {
         crate::checklist::load(wt, cfg.checklist.max_bytes)
     } else {
         None
@@ -2222,6 +2225,7 @@ fn refuse_restated_verdict(
         if let Some(record) = credit_record {
             crate::proof_credit::drop_record(db, record);
         }
+        crate::lane_result::forget(db, &task.key);
         result.outcome = crate::config::PROOF_NOT_RERUN_OUTCOME.into();
         result.snippet = why;
     }
