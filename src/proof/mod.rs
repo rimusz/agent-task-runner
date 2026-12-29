@@ -4,6 +4,7 @@
 //! The crate root re-exports each part under its old name (`proof_target`,
 //! `proof_scope`, ...), so existing paths still work.
 
+pub(crate) mod attempt;
 pub(crate) mod credit;
 pub(crate) mod evidence;
 pub(crate) mod preflight;

@@ -1156,6 +1156,9 @@ pub const RUN_TIMEOUT_OUTCOME: &str = "run_timeout";
 /// Run outcome when a proof lane's evidence records a hard flow failure
 /// (e.g. `lanes.txt` `stopped on <flow>`) and atr stops the run early.
 pub const PROOF_HARD_FAIL_OUTCOME: &str = "proof_hard_fail";
+/// Run outcome when a proof lane that was to run again reported a verdict
+/// without a suite run of its own (#686, `src/proof/attempt.rs`).
+pub const PROOF_NOT_RERUN_OUTCOME: &str = "proof_not_rerun";
 /// Default `[github] label`. Existing configs keep whatever they already set.
 pub const DEFAULT_GITHUB_LABEL: &str = "for:atr";
 

@@ -635,6 +635,8 @@ impl Shared {
         if (no_shell || t.role == "plan") && !crate::telegram::is_assistant_key(key) {
             self.db.clear_task_sessions(key)?;
         }
+        // A proof lane that has its result is proved again from the start (#686).
+        crate::proof_attempt::on_retry(&self.db, &self.config.snapshot(), &t)?;
         if t.status == "held" {
             self.db.clear_hold(key)?;
             self.db.set_task_deps(key, "")?;

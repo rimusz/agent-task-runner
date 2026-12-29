@@ -230,6 +230,21 @@ impl ProofEvidenceWatch {
     }
 }
 
+/// True when a `lanes.txt` of this task's lane under `roots` was written at
+/// or after `since`.
+pub fn fresh_lanes(roots: &[PathBuf], task: &Task, since: SystemTime) -> bool {
+    let (lane, issue) = task_lane_and_issue(task);
+    roots
+        .iter()
+        .filter(|r| is_safe_evidence_root(r))
+        .flat_map(|r| collect_lanes_files(r, false, lane.as_deref(), issue))
+        .any(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m >= since)
+        })
+}
+
 fn task_lane_and_issue(task: &Task) -> (Option<String>, Option<i64>) {
     if let Some(parsed) = crate::hub::parse_proof_lane_key(&task.key) {
         return (Some(parsed.lane.to_string()), Some(parsed.issue));

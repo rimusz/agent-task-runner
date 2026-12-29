@@ -185,7 +185,7 @@ pub fn last_assistant_text(events: &[EventRow]) -> Option<String> {
 /// is read line by line (agy stream-json has no `type`, so the runner saves
 /// its whole stdout as one `stdout` row, #618); blank and non-JSON lines are
 /// skipped.
-fn event_values(events: &[EventRow]) -> Vec<Value> {
+pub(crate) fn event_values(events: &[EventRow]) -> Vec<Value> {
     let mut out = Vec::new();
     for ev in events {
         if let Ok(v) = serde_json::from_str::<Value>(&ev.raw) {
@@ -360,7 +360,7 @@ fn assistant_text(value: &Value) -> Option<String> {
     None
 }
 
-fn commands_in_value(value: &Value) -> Vec<String> {
+pub(crate) fn commands_in_value(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
     collect_commands(value, &mut out);
     out
@@ -554,14 +554,27 @@ pub struct HandoffParts<'a> {
     pub git_diff: &'a str,
     pub verify: Option<&'a str>,
     pub checklist: Option<&'a str>,
+    /// A proof lane that runs again (#686): the note about its earlier
+    /// attempt, and whether that attempt is all there is before this run.
+    pub rerun: Option<(&'a str, bool)>,
 }
 
 pub fn render_block(cfg: &HandoffConfig, p: &HandoffParts<'_>) -> String {
     let mut sections: Vec<(u8, String)> = Vec::new();
-    let mut head = format!(
-        "Previous provider {} ended ({}). Continue in the same worktree.\nTask key: {}",
-        p.from_provider, p.outcome, p.task_key
-    );
+    let mut head = match p.rerun {
+        Some((note, true)) => note.to_string(),
+        other => {
+            let ended = format!(
+                "Previous provider {} ended ({}). Continue in the same worktree.",
+                p.from_provider, p.outcome
+            );
+            match other {
+                Some((note, _)) => format!("{note}\n{ended}"),
+                None => ended,
+            }
+        }
+    };
+    head.push_str(&format!("\nTask key: {}", p.task_key));
     if let Some(n) = p.issue {
         head.push_str(&format!("\nIssue: {n}"));
     }
@@ -696,12 +709,21 @@ pub fn build_for_switch(
         .next()
         .map(|m| crate::prompt::message_body(&m.source, m.body));
 
-    let events = if let Some(id) = outgoing_run_id {
-        db.events_for_run(id).unwrap_or_default()
-    } else {
-        db.events_for_task(key).unwrap_or_default()
+    // #686: a proof lane that is proved again gets nothing of what its
+    // earlier attempt said or ran, only a note that it does not apply.
+    let attempt = crate::proof_attempt::load(db, key);
+    let current_run = outgoing_run_id.filter(|id| *id > attempt.after_run);
+    let all_over = attempt.is_rerun() && current_run.is_none();
+    let rerun_note = attempt
+        .is_rerun()
+        .then(|| crate::proof_attempt::note(&attempt));
+    let mut all_events = db.events_for_task(key).unwrap_or_default();
+    all_events.retain(|e| e.run_id > attempt.after_run);
+    let events = match outgoing_run_id {
+        _ if all_over => Vec::new(),
+        Some(id) => db.events_for_run(id).unwrap_or_default(),
+        None => db.events_for_task(key).unwrap_or_default(),
     };
-    let all_events = db.events_for_task(key).unwrap_or_default();
     let summary = last_assistant_text(&events)
         .or_else(|| result.and_then(|r| (!r.snippet.is_empty()).then(|| r.snippet.clone())));
     let mut commands = commands_from_events(&all_events);
@@ -709,16 +731,16 @@ pub fn build_for_switch(
         commands = commands.split_off(commands.len() - 20);
     }
     let test_output = test_output_from_events(&all_events);
-    let notes = provider_written_notes(worktree);
+    let notes = provider_written_notes(worktree).filter(|_| !all_over);
     let base = crate::output::base_branch(cfg, task);
     let (git_status, git_stat, git_diff) = git_snapshot(worktree, &base);
     // Verify output can be far larger than the whole block; uncapped, it would
     // push this section and everything after it out in `pack_sections`.
-    let verify = outgoing_run_id
+    let verify = current_run
         .and_then(|id| db.verify_checks_for_run(id).ok())
         .map(|c| crate::verify::format_checks_capped(&c, HANDOFF_VERIFY_OUTPUT_BYTES))
         .filter(|s| !s.is_empty());
-    let checklist = if cfg.checklist.enabled {
+    let checklist = if cfg.checklist.enabled && !all_over {
         crate::checklist::load(worktree, cfg.checklist.max_bytes)
     } else {
         None
@@ -742,6 +764,7 @@ pub fn build_for_switch(
             git_diff: &git_diff,
             verify: verify.as_deref(),
             checklist: checklist.as_deref(),
+            rerun: rerun_note.as_deref().map(|n| (n, all_over)),
         },
     ))
 }
@@ -853,6 +876,7 @@ mod tests {
                 git_diff: &big_diff,
                 verify: None,
                 checklist: None,
+                rerun: None,
             },
         );
         assert!(out.len() <= 280, "{}", out.len());
@@ -885,6 +909,7 @@ mod tests {
                 git_diff: "+hello unique-patch-line",
                 verify: None,
                 checklist: None,
+                rerun: None,
             },
         );
         assert!(out.contains("M f"));
@@ -915,6 +940,7 @@ mod tests {
                 git_diff: "",
                 verify: None,
                 checklist: Some("- [x] one\n- [ ] two"),
+                rerun: None,
             },
         );
         assert!(out.contains("### Checklist"), "{out}");
@@ -941,6 +967,7 @@ mod tests {
                 git_diff: &"y".repeat(400),
                 verify: None,
                 checklist: Some("- [x] keep-me"),
+                rerun: None,
             },
         );
         assert!(small.len() <= 80, "{}", small.len());
