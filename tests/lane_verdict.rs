@@ -39,8 +39,24 @@ fn status_row(h: &Harness, key: &str) -> serde_json::Value {
         .unwrap_or_else(|| panic!("no {key} in /status"))
 }
 
+/// The outcome the last run of `key` is stored under, checked against the
+/// grouped `/status` row the listings are drawn from.
+fn shown_outcome(h: &Harness, key: &str) -> String {
+    let runs = h.shared.db.list_runs(Some(key)).unwrap();
+    let stored = runs.last().unwrap().outcome.clone().unwrap();
+    let status = h.shared.status_json();
+    let done = status["groups"]["done"].as_array().unwrap();
+    let row = done.iter().find(|t| t["key"] == key).unwrap();
+    assert_eq!(row["last_outcome"], stored.as_str(), "{row}");
+    stored
+}
+
 /// One iOS proof lane of `issue` that ends its turn with `text`.
 async fn run_lane(h: &Harness, issue: i64, text: &str) -> String {
+    run_lane_as(h, issue, text, false).await
+}
+
+async fn run_lane_as(h: &Harness, issue: i64, text: &str, check_only: bool) -> String {
     std::fs::write(h.fake_dir.join("assistant.txt"), text).unwrap();
     let key = format!("demo-{issue}-ios");
     let repo = h.repo.display().to_string();
@@ -58,6 +74,7 @@ async fn run_lane(h: &Harness, issue: i64, text: &str) -> String {
                 output_kind: Some("reply".into()),
                 source_kind: Some("cli".into()),
                 title: Some("Prove the iOS flow".into()),
+                check_only,
                 ..Default::default()
             },
         )
@@ -167,4 +184,73 @@ async fn a_green_proof_lane_is_read_by_its_verdict() {
     )
     .1;
     assert!(matches!(research, LaneOutcome::Passed(_)), "{research:?}");
+}
+
+/// #685: the run outcome of a proof lane says what it proved, not that the
+/// CLI exited 0; any other task keeps `success`.
+#[tokio::test]
+async fn a_proof_lane_run_is_stored_under_its_verdict() {
+    let h = Harness::with_providers(&[("claude", true, "assistant")], "127.0.0.1:0").await;
+    h.patient(common::Stall::Never);
+    for (issue, text, want) in [
+        (501, "VERDICT: PASS 5/5", "success"),
+        (
+            502,
+            "one flow failed in loop 3\nVERDICT: FLAKY 2/3",
+            "proof_flaky",
+        ),
+        (503, "VERDICT: FAIL", "proof_failed"),
+        (504, "VERDICT: NOT PROVEN - no simulator", "not_proven"),
+        (505, "the suite is done", "not_proven"),
+    ] {
+        let key = run_lane(&h, issue, text).await;
+        assert_eq!(shown_outcome(&h, &key), want, "{text}");
+        assert_eq!(
+            matches!(hub_outcome(&h, issue), LaneOutcome::Passed(_)),
+            want == "success",
+            "the hub agrees: {text}"
+        );
+    }
+
+    // Check-only: `checked` only with a PASS.
+    let key = run_lane_as(&h, 506, "VERDICT: PASS", true).await;
+    assert_eq!(shown_outcome(&h, &key), "checked");
+    let key = run_lane_as(&h, 507, "VERDICT: FLAKY 4/5", true).await;
+    assert_eq!(shown_outcome(&h, &key), "proof_flaky");
+
+    // Not a proof lane: exit 0 is a success, whatever the text says.
+    std::fs::write(h.fake_dir.join("assistant.txt"), "VERDICT: FLAKY 2/3").unwrap();
+    h.submit("demo-508", "answer a question");
+    settled(&h, "demo-508").await;
+    assert_eq!(shown_outcome(&h, "demo-508"), "success");
+}
+
+/// #685: a retry that exits 0 and only repeats the earlier attempt's verdict
+/// line is judged by that line; a later PASS makes it a success.
+#[tokio::test]
+async fn a_retry_that_repeats_a_verdict_is_judged_by_it() {
+    let h = Harness::with_providers(&[("claude", true, "assistant")], "127.0.0.1:0").await;
+    h.patient(common::Stall::Never);
+    let key = run_lane(&h, 511, "VERDICT: FLAKY 2/3").await;
+    for (n, text, want) in [
+        (2, "Nothing new to run.\nVERDICT: FLAKY 2/3", "proof_flaky"),
+        (3, "VERDICT: PASS 3/3", "success"),
+    ] {
+        std::fs::write(h.fake_dir.join("assistant.txt"), text).unwrap();
+        h.shared
+            .db
+            .enqueue_message(&key, "try again", "cli")
+            .unwrap();
+        h.shared.db.set_status(&key, "queued").unwrap();
+        h.shared.run.kick.notify_waiters();
+        h.wait_until(&key, common::PATIENT_MS, |h| {
+            h.shared.db.list_runs(Some(&key)).unwrap().len() == n
+        })
+        .await;
+        settled(&h, &key).await;
+        assert_eq!(shown_outcome(&h, &key), want);
+    }
+    let runs = h.shared.db.list_runs(Some(&key)).unwrap();
+    let all: Vec<_> = runs.iter().map(|r| r.outcome.as_deref().unwrap()).collect();
+    assert_eq!(all, ["proof_flaky", "proof_flaky", "success"]);
 }

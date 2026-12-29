@@ -356,6 +356,11 @@ pub fn signal_after_run(
     verify_retries_before: i64,
     review_rounds_before: i64,
 ) -> Option<&'static str> {
+    // A proof lane without a PASS (#685) is still a run that ended green.
+    let final_outcome = match crate::lane_verdict::Verdict::from_outcome(final_outcome) {
+        Some(_) => "success",
+        None => final_outcome,
+    };
     match status {
         "needs_attention" => Some(match final_outcome {
             "verify_failed" => "verify_failed",

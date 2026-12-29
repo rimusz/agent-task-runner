@@ -200,7 +200,7 @@ fn task_card_with(
         Some(v) => format!(
             "{} <b>Proof {}</b> · <code>{}</code>",
             if v.pass { "🧪" } else { "❌" },
-            if v.pass { "PASS" } else { "FAIL" },
+            v.head(),
             html_escape(key)
         ),
         None => format!(
@@ -331,6 +331,18 @@ pub(super) struct ProofVerdict {
     pub summary: Option<String>,
 }
 
+impl ProofVerdict {
+    /// The card's headline word: `FLAKY` and `NOT PROVEN` by name (#685).
+    fn head(&self) -> &'static str {
+        use crate::lane_verdict::Verdict;
+        match Verdict::from_word(&self.verdict) {
+            _ if self.pass => "PASS",
+            Some(v @ (Verdict::Flaky | Verdict::NotProven)) => v.as_str(),
+            _ => "FAIL",
+        }
+    }
+}
+
 /// Whether `t` is a proof run (check-only, or carrying the proof class label)
 /// that has finished; `None` for everything else (incl. still running).
 pub(super) fn proof_verdict(
@@ -362,6 +374,23 @@ pub(super) fn proof_verdict(
         }
     }
     let failed = is_failed_status(&t.status);
+    // #685: a verdict line is read by the one parser `/status` and the hub
+    // use, so FLAKY and NOT PROVEN are not a pass. A proof lane that wrote
+    // none proved nothing; another check-only task needs no verdict.
+    use crate::lane_verdict::Verdict;
+    let parsed = crate::lane_verdict::parse(result);
+    let lane = crate::slots::is_proof_lane(cfg, t);
+    if parsed.is_some() || (lane && !failed) {
+        let (v, line) = parsed.unwrap_or((Verdict::NotProven, "NOT PROVEN".into()));
+        let said = line
+            .split_once([':', '='])
+            .map_or(line.as_str(), |(_, rest)| rest.trim());
+        return Some(ProofVerdict {
+            pass: v == Verdict::Pass && !failed,
+            verdict: truncate_chars(said, 80),
+            summary,
+        });
+    }
     let pass = match word.as_deref().map(str::to_ascii_lowercase) {
         Some(w) if w.starts_with("pass") || w.starts_with("ok") => !failed,
         Some(w) if w.starts_with("fail") || w.starts_with("needs") => false,

@@ -370,7 +370,14 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
             "retry".to_string(),
             format!("🔁 {key}: Retrying after temporary error"),
         ),
-        Event::Finished => ("finished".to_string(), format!("✅ {key}: Finished")),
+        // #685: a proof lane that ended without a PASS is not a ✅.
+        Event::Finished => (
+            "finished".to_string(),
+            match crate::lane_verdict::noted_in(&ctx.raw_body) {
+                Some(v) => format!("⚠️ {key}: Finished: proof {}", v.as_str()),
+                None => format!("✅ {key}: Finished"),
+            },
+        ),
         Event::Start => ("start".to_string(), format!("▶️ {key}: Started")),
         Event::Planned => (
             "planned".to_string(),

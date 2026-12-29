@@ -1073,6 +1073,8 @@ Every proof/test lane, on any repo (a proof label: `atr:test`, `proof`, `[hub] p
 
 It then gets a `## Proof lane: verdict` block (#362): the agent ends its final message with one line `VERDICT: PASS`, `VERDICT: FAIL`, `VERDICT: FLAKY` or `VERDICT: NOT PROVEN` (a short reason may follow the word). The worker reads the last such line (any case, markdown around it ignored, prose that only mentions a verdict does not count) and shows it on `/status` as `tasks[].verdict` and `tasks[].verdict_line` (null when there is none). A hub passes a proof lane only on `PASS`; see docs/HUB.md "Outcomes".
 
+The run's own outcome says the same (#685). Exit 0 only means the agent answered, so a proof lane that ended cleanly is stored as `success` (`checked` when check-only) only on `PASS`; `FLAKY` is `proof_flaky`, `FAIL` is `proof_failed`, and `NOT PROVEN` or no verdict line is `not_proven`. `atr status`, `/status`, `atr tasks`, the dashboard and `last_outcome` show it, and the `finished` notification carries `outcome=<it>`. The outcome comes from this run's final message, so a retry that only repeats an earlier `VERDICT: FLAKY` line is `proof_flaky` too. The task still rests as `waiting`: these are not failed runs, so nothing retries, fails over or counts towards the kill-switch because of them, but they do not count as a success in the run statistics. Other tasks are not affected. When `atr serve` starts, a resting proof lane an older atr stored as `success` gets its outcome from its stored result.
+
 | Changed paths | Flow |
 |---|---|
 | create-request empty field, field picker | `customer.create-request-empty-field` |

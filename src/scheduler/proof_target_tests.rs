@@ -122,7 +122,7 @@ esac
 cat >/dev/null
 echo run >> '{runs}'
 echo '{{"type":"system","subtype":"init","session_id":"sess-proof-1"}}'
-echo '{{"type":"result","subtype":"success","result":"proof done","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+echo '{{"type":"result","subtype":"success","result":"VERDICT: PASS proof done","usage":{{"input_tokens":10,"output_tokens":5}}}}'
 "#,
                 runs = root.join("claude-runs").display()
             ),

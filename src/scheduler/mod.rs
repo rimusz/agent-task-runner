@@ -54,8 +54,8 @@ pub use pick::{
 pub(crate) use reconcile::backfill_inflight_pid_tokens;
 pub(crate) use reconcile::counts_as_auto_requeue;
 pub use reconcile::{
-    reap_orphans_at_start, reclaim_dead_open_run, reconcile, reconcile_loop,
-    recover_restart_orphans, requeue_if_pending, DIED_EXIT_CODE, STOP_EXIT_CODE,
+    backfill_lane_outcomes, reap_orphans_at_start, reclaim_dead_open_run, reconcile,
+    reconcile_loop, recover_restart_orphans, requeue_if_pending, DIED_EXIT_CODE, STOP_EXIT_CODE,
 };
 pub use stop::{stop_runs, stop_runs_begin, stop_runs_finish, StoppedRun};
 
@@ -622,7 +622,10 @@ pub(super) fn finish_waiting(
         shared,
         cfg,
         notify::Event::Finished,
-        &format!("finished {key} provider={provider}"),
+        &format!(
+            "finished {key} provider={provider}{}",
+            crate::lane_verdict::finish_note(shared.db.last_run_outcome(key)?.as_deref())
+        ),
         key,
         shadow,
     );

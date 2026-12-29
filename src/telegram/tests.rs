@@ -3224,6 +3224,13 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
         "must not offer /pr when diff was unavailable: {}",
         card.text
     );
+    assert!(card.text.starts_with("✅ df-retry: Finished"));
+    // #685: a proof lane that did not pass is not announced with a ✅.
+    let body = "finished df-retry provider=p outcome=proof_flaky";
+    let event = crate::notify::Event::Finished;
+    let flaky = alert::build_task_alert(&shared.db, &cfg, event, body, &task);
+    let head = "⚠️ df-retry: Finished: proof FLAKY";
+    assert!(flaky.text.starts_with(head), "{}", flaky.text);
     let mut with_sentinel = task.clone();
     with_sentinel.result_diff = crate::output::GIT_DIFF_UNAVAILABLE.into();
     let card2 = alert::build_task_alert(
@@ -3450,6 +3457,14 @@ fn test_result_card_formats_pass_and_fail_verdicts_with_rerun_button() {
         "{}",
         o.text
     );
+
+    // #685: FLAKY and NOT PROVEN are not a pass either.
+    for word in ["FLAKY", "NOT PROVEN"] {
+        let text = format!("**VERDICT: {word}** 2/3");
+        let o = task_card::task_reply_outgoing(&shared.config, &shared.db, &task, &text).unwrap();
+        let head = format!("❌ <b>Proof {word}</b>");
+        assert!(o.text.contains(&head), "{}", o.text);
+    }
 
     // A failed task without a verdict line is still a FAIL.
     shared.db.set_task_result(&key, "boom", "", None).unwrap();

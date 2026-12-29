@@ -133,11 +133,13 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Latest successful run end per provider.
+    /// Latest clean run end per provider. A proof lane that did not pass (#685)
+    /// still shows its provider works.
     pub fn last_success_by_provider(&self) -> Result<HashMap<String, String>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT provider, MAX(ended) FROM runs WHERE outcome = 'success' AND ended IS NOT NULL GROUP BY provider",
+            "SELECT provider, MAX(ended) FROM runs WHERE outcome IN ('success', 'proof_failed', 'proof_flaky', 'not_proven')
+             AND ended IS NOT NULL GROUP BY provider",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect::<Result<HashMap<_, _>, _>>()

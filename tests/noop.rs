@@ -214,7 +214,8 @@ async fn check_only_success_with_file_changes_needs_attention() {
 
 #[tokio::test]
 async fn check_only_pr_tip_checkout_with_no_edits_is_checked() {
-    let h = Harness::with_providers(&[("grok", true, "success")], "127.0.0.1:0").await;
+    let h = Harness::with_providers(&[("claude", true, "assistant")], "127.0.0.1:0").await;
+    std::fs::write(h.fake_dir.join("assistant.txt"), "VERDICT: PASS").unwrap();
     h.install_gh_stub();
     // Create a PR-tip commit ahead of `main`, then return h.repo to `main`.
     let git = |args: &[&str]| {

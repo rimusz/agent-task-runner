@@ -306,7 +306,8 @@ pub fn exempt(key: &str) -> bool {
 }
 
 /// A run outcome that counts towards the loop cutoff. Delivered work, quota
-/// and login ends, cancels and kill-switch stops do not.
+/// and login ends, cancels and kill-switch stops do not, nor does a proof lane
+/// whose agent answered without a PASS (#685).
 pub fn is_failure_outcome(outcome: &str) -> bool {
     !matches!(
         outcome,
@@ -321,7 +322,8 @@ pub fn is_failure_outcome(outcome: &str) -> bool {
             | "restarted"
             | BUDGET_OUTCOME
             | LOOP_OUTCOME
-    ) && !outcome.trim().is_empty()
+    ) && crate::lane_verdict::Verdict::from_outcome(outcome).is_none()
+        && !outcome.trim().is_empty()
 }
 
 /// A failure, made comparable across runs: the outcome plus the first line

@@ -39,7 +39,10 @@ setting, then offer details.
 - A **run** is one CLI invocation of a task on one provider. Its outcome is
   `success`, `failed`, `limit`, `auth`, `unavailable`, `stalled`,
   `run_timeout`, `no_op`, `verify_failed`, `tests_modified`, `empty_reply`
-  (a chat turn with no answer), and a few more.
+  (a chat turn with no answer), and a few more. A proof lane is `success`
+  (or `checked`) only when its agent ended with `VERDICT: PASS`; otherwise its
+  clean run is `proof_flaky`, `proof_failed` or `not_proven` (`NOT PROVEN` or no
+  verdict line). Those are answers about the change, not broken runs.
 - **Provider pick**: strict model pin, then the chat list (for this chat),
   then driver role / task provider / soft hint, then the task's class label
   list (`[labels."atr:code"] providers`, `strict`), then the global

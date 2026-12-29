@@ -1018,14 +1018,16 @@ impl Db {
         Ok(n)
     }
 
-    /// Successful finished runs for this task+session. Used so a session's
+    /// Finished runs that ended cleanly for this task+session (a proof lane's
+    /// verdict outcome, #685, is a clean end too). Used so a session's
     /// cold first run (including after stalls) does not trip the low-cache warn.
     pub fn successful_session_runs(&self, key: &str, session: &str) -> Result<i64> {
         let conn = self.lock();
         let n: i64 = conn.query_row(
             r#"SELECT COUNT(*) FROM runs
                WHERE task_key = ?1 AND session_id = ?2
-                 AND ended IS NOT NULL AND outcome = 'success'"#,
+                 AND ended IS NOT NULL
+                 AND outcome IN ('success', 'proof_failed', 'proof_flaky', 'not_proven')"#,
             params![key, session],
             |r| r.get(0),
         )?;

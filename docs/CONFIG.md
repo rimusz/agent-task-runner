@@ -2557,7 +2557,8 @@ spend that cannot be read, or a Grok turn charge that cannot be stored (a
 database error), before a start or as the run is readied, fails closed: the run is not started and the task ends
 `budget_exceeded`, like any other kill-switch stop. A failure signature is the run outcome plus the
 first line of its message (else the last stderr line) with numbers and long
-hex ids blanked; delivered work (`success`, `checked`), `limit`, `auth` and
+hex ids blanked; delivered work (`success`, `checked`), a proof lane's verdict
+(`proof_flaky`, `proof_failed`, `not_proven`), `limit`, `auth` and
 cancels never count. A run that delivered is settled as usual even past a
 limit: the limit then refuses the next start. The built-in `[review]` run is
 a start too, under the worker's limits (task, label, the worker's

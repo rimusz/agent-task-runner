@@ -3552,7 +3552,7 @@ async fn run_claimed_cap_retry_does_not_fail_with_false_tests_modified() {
         r#"#!/bin/sh
 cat >/dev/null
 echo '{"type":"system","subtype":"init","session_id":"sess-cap-1"}'
-echo '{"type":"result","subtype":"success","result":"finished retry","usage":{"input_tokens":10,"output_tokens":5}}'
+echo '{"type":"result","subtype":"success","result":"VERDICT: PASS finished retry","usage":{"input_tokens":10,"output_tokens":5}}'
 "#,
     );
 
@@ -5668,4 +5668,74 @@ cli = "{cli}"
         assert!(matches!(after, ReviewAfter::Skip), "{key}");
         assert_eq!(db.list_runs(Some(key)).unwrap().len(), runs, "{key}");
     }
+}
+
+/// #685: rows an older atr stored as `success` take the outcome of their
+/// verdict at the next start; everything else is left alone.
+#[test]
+fn old_proof_lane_rows_get_their_verdict_outcome_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let add = |key: &str, status: &str, outcome: &str, text: &str| {
+        let db = &shared.db;
+        db.upsert_task(key, "/nonexistent", Some(7)).unwrap();
+        let run = db.start_run(key, "claude", "m").unwrap();
+        db.finish_run(run, outcome, Some(0)).unwrap();
+        db.set_task_result(key, text, "", None).unwrap();
+        db.set_status(key, status).unwrap();
+    };
+    let rows = [
+        (
+            "demo-1-ios",
+            "waiting",
+            "success",
+            "VERDICT: FLAKY 2/3",
+            "proof_flaky",
+        ),
+        (
+            "demo-2-ios",
+            "done",
+            "checked",
+            "VERDICT: FAIL",
+            "proof_failed",
+        ),
+        (
+            "demo-3-android",
+            "waiting",
+            "success",
+            "no line",
+            "not_proven",
+        ),
+        (
+            "demo-4-ios",
+            "waiting",
+            "success",
+            "VERDICT: PASS",
+            "success",
+        ),
+        (
+            "demo-5-ios",
+            "waiting",
+            "stalled",
+            "VERDICT: FAIL",
+            "stalled",
+        ),
+        (
+            "demo-6-ios",
+            "queued",
+            "success",
+            "VERDICT: FAIL",
+            "success",
+        ),
+        ("demo-7", "waiting", "success", "VERDICT: FAIL", "success"),
+    ];
+    for (key, status, outcome, text, _) in rows {
+        add(key, status, outcome, text);
+    }
+    assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 3);
+    for (key, .., want) in rows {
+        let got = shared.db.last_run_outcome(key).unwrap();
+        assert_eq!(got.as_deref(), Some(want), "{key}");
+    }
+    assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 0);
 }

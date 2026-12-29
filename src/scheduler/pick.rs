@@ -451,7 +451,13 @@ fn task_retry_count(db: &Db, task: &crate::db::Task, tried: &[&str]) -> u32 {
         .list_runs(Some(&task.key))
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| r.ended.is_some() && r.outcome.as_deref() != Some("success"))
+        .filter(|r| r.ended.is_some())
+        // A proof verdict other than PASS (#685) is not a failed run.
+        .filter(|r| {
+            r.outcome.as_deref().is_none_or(|o| {
+                o != "success" && crate::lane_verdict::Verdict::from_outcome(o).is_none()
+            })
+        })
         .count() as u32;
     let counters =
         (task.retry_attempt.max(0) + task.stall_retries.max(0) + task.verify_retries.max(0)) as u32;
