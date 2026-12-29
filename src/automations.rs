@@ -117,6 +117,14 @@ pub fn sending_bots(cfg: &Config) -> Vec<&str> {
         .collect()
 }
 
+/// Whether `bot` is configured in the live config right now (#673; always
+/// for the default assistant). Checked just before a due row is marked
+/// fired: a reload during a tick may have removed the bot, and its row must
+/// then stay unsent rather than be used up.
+fn bot_still_there(shared: &crate::app::Shared, bot: &str) -> bool {
+    bot == crate::config::DEFAULT_BOT || shared.config.read().bot(bot).is_some()
+}
+
 /// Text as it is stored: trimmed, token-shaped strings replaced, cut.
 pub fn clean(text: &str, max: usize) -> String {
     crate::items::clean(text, max)
@@ -306,9 +314,10 @@ fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         &sending_bots(cfg),
     )? {
         // Marked first: a send never repeats, even when it fails.
-        if !shared
-            .db
-            .automation_fired(a.id, a.next_at.as_deref(), None)?
+        if !bot_still_there(shared, &a.bot)
+            || !shared
+                .db
+                .automation_fired(a.id, a.next_at.as_deref(), None)?
         {
             continue;
         }
@@ -522,9 +531,10 @@ fn fire_every(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         let next = Schedule::from_spec(&a.spec)
             .and_then(|s| s.next_after(&cfg.display_timezone, now).ok())
             .map(crate::rfc3339::millis);
-        if !shared
-            .db
-            .automation_fired(a.id, a.next_at.as_deref(), next.as_deref())?
+        if !bot_still_there(shared, &a.bot)
+            || !shared
+                .db
+                .automation_fired(a.id, a.next_at.as_deref(), next.as_deref())?
         {
             continue;
         }
@@ -768,9 +778,10 @@ fn check_prs(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         };
         match msg {
             Some(text) => {
-                if shared
-                    .db
-                    .automation_fired(a.id, a.next_at.as_deref(), None)?
+                if bot_still_there(shared, &a.bot)
+                    && shared
+                        .db
+                        .automation_fired(a.id, a.next_at.as_deref(), None)?
                 {
                     crate::telegram::send_automation(shared, cfg, &a, &text);
                 }
@@ -842,9 +853,10 @@ fn catch_up_task_waits(shared: &crate::app::Shared, cfg: &Config) -> Result<()> 
     {
         let key = missed_key(a.id);
         let text = shared.db.meta_get(&key)?;
-        if !shared
-            .db
-            .automation_fired(a.id, a.next_at.as_deref(), None)?
+        if !bot_still_there(shared, &a.bot)
+            || !shared
+                .db
+                .automation_fired(a.id, a.next_at.as_deref(), None)?
         {
             continue;
         }
@@ -871,8 +883,11 @@ pub fn on_task_event(
     }
     // #673: the bots and their chats as they are now, not as the task's
     // config had them (a reload may have moved a chat to another bot).
+    // Its own statement: the read guard must be gone before `snapshot()`
+    // takes the same lock again.
+    let live_has_bots = shared.config.read().has_bots();
     let live;
-    let route = if cfg.has_bots() || shared.config.read().has_bots() {
+    let route = if cfg.has_bots() || live_has_bots {
         live = shared.config.snapshot();
         &live
     } else {
@@ -888,12 +903,20 @@ pub fn on_task_event(
                 continue;
             };
             if !sending.contains(&a.bot.as_str()) {
-                // #673: its bot is gone from the config. Keep the end and
-                // its text; the tick tells it once the bot is back.
-                shared.db.meta_set(&missed_key(a.id), &text)?;
-                shared
-                    .db
-                    .automation_reschedule(a.id, &crate::db::now_rfc3339())?;
+                // #673: its bot is gone from the config. Keep the first end
+                // and its text (as the first end would have used the wait
+                // up); the tick tells it once the bot is back.
+                if a.next_at.is_none() {
+                    let key = missed_key(a.id);
+                    shared.db.meta_set(&key, &text)?;
+                    // Cancelled meanwhile: keep nothing.
+                    if !shared
+                        .db
+                        .automation_reschedule(a.id, &crate::db::now_rfc3339())?
+                    {
+                        shared.db.meta_delete(&key)?;
+                    }
+                }
                 continue;
             }
             if shared

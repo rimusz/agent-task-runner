@@ -1901,10 +1901,12 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   first Telegram chat, else its first Slack entry (with owners listed, only
   an owner's Telegram chat of that bot), as an item question does. When the
   bot has no such chat it is not sent and counts as sent all the same (a
-  reminder ends, a repeating one moves to its next time; `automations: no
-  chat of its bot to tell` in the log). One of a bot removed from the config
+  reminder or wait ends, a repeating one moves to its next time; adding a
+  chat later does not send it again; `automations: no chat of its bot to
+  tell` in the log). One of a bot removed from the config
   stays active and unsent until a bot of that name is back; a `/when task`
-  wait whose task ended in the meantime is told then, once. A command typed
+  wait whose task ended in the meantime is told then, once, with the first
+  end it missed. A command typed
   in a chat acts for the chat's bot; an `ATR:` line acts for the bot the
   reply's run ran as, so if the chat moved to another bot during that run,
   the automation is the old bot's and the chat's typed `/automations` does

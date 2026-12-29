@@ -660,7 +660,9 @@ holding up the others. A `/when task` wait whose end event came while its
 bot was gone is kept by the event hook: it sets the row's `next_at` (a task
 wait has none otherwise) and stores the text it would have sent in `meta`
 (`automations::missed_key`). Once the bot is back the tick sends that text,
-once (`automations::catch_up_task_waits`). A task's status alone is never
+once (`automations::catch_up_task_waits`); only the first missed end is
+kept. Just before a due row is marked fired the live config is read again,
+so a bot removed during a tick keeps its row. A task's status alone is never
 read as an end, so a task parked in `waiting` (a plan parent, an empty
 inbox) does not set a wait off. Each is sent by
 `telegram::send_automation`, routed with the config as it is at that send:

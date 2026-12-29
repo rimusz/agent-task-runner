@@ -432,3 +432,92 @@ fn a_cancelled_wait_drops_its_kept_end() {
     crate::automations::on_tick(&shared);
     assert!(sent().is_empty());
 }
+
+/// The caller's config predates the roster (a run that started before the
+/// first `[[telegram.bot]]` was loaded): the hook and the send still route
+/// with the live roster, and return.
+#[test]
+fn a_config_from_before_the_roster_routes_with_the_live_one() {
+    let shared = roster();
+    let mut stale = shared.config.snapshot();
+    stale.telegram.bots.clear();
+    assert!(!stale.has_bots());
+    shared.db.upsert_task("stale-k1", "/r", None).unwrap();
+    shared.db.set_status("stale-k1", "running").unwrap();
+    say(&shared, 8, "/when task stale-k1");
+    let mut task = shared.db.get_task("stale-k1").unwrap().unwrap();
+    task.status = "waiting".into();
+    crate::automations::on_task_event(&shared, &stale, crate::notify::Event::Finished, "", &task);
+    let out = sent();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        (out[0].bot.as_str(), out[0].target.as_str()),
+        ("beta", "tg:8")
+    );
+    let id = due_reminder(&shared, "alpha", "tg:7", "stale-send");
+    let a = automation(&shared, id);
+    crate::telegram::send_automation(&shared, &stale, &a, "stale-send");
+    let out = sent();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        (out[0].bot.as_str(), out[0].target.as_str()),
+        ("alpha", "tg:7")
+    );
+}
+
+/// While its bot is away the first end is kept, as it would have used the
+/// wait up; a later end of the same task does not replace it.
+#[test]
+fn the_first_end_while_the_bot_is_away_is_the_one_told() {
+    let shared = roster();
+    shared.db.upsert_task("first-k1", "/r", None).unwrap();
+    shared.db.set_status("first-k1", "running").unwrap();
+    say(&shared, 8, "/when task first-k1");
+    let beta = shared.config.write().telegram.bots.remove(1);
+    let cfg = shared.config.snapshot();
+    let mut task = shared.db.get_task("first-k1").unwrap().unwrap();
+    task.status = "failed".into();
+    crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Failed, "boom", &task);
+    task.status = "waiting".into();
+    crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "", &task);
+    shared.config.write().telegram.bots.push(beta);
+    crate::automations::on_tick(&shared);
+    let out = sent();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(
+        out[0].text.contains("task first-k1 failed: boom"),
+        "{out:?}"
+    );
+    assert!(shared
+        .db
+        .meta_get(&crate::automations::missed_key(1))
+        .unwrap()
+        .is_none());
+}
+
+/// A pull request wait of a removed bot is not checked (no `gh` call) and
+/// keeps its next time until the bot is back.
+#[test]
+fn a_removed_bots_pr_wait_is_not_checked() {
+    let shared = roster();
+    let at = past();
+    let id = shared
+        .db
+        .automation_create_for(
+            "alpha",
+            Kind::WhenPr,
+            "https://github.com/example/app-repo/pull/3",
+            "https://github.com/example/app-repo/pull/3",
+            "tg:7",
+            Some(&at),
+        )
+        .unwrap();
+    shared.config.write().telegram.bots.remove(0);
+    crate::automations::on_tick(&shared);
+    assert!(sent().is_empty());
+    let a = automation(&shared, id);
+    assert_eq!(
+        (a.state, a.next_at.as_deref()),
+        (State::Active, Some(at.as_str()))
+    );
+}

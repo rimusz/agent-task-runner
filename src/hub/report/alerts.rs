@@ -70,8 +70,8 @@ pub struct ChatAlert {
     /// one, never ends the next turn's. An older hub ignores it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answer: String,
-    /// #673: on an item question, the roster bot that owns the item (`""` =
-    /// the default assistant). The hub sends it only while `reply_to` still
+    /// #673: on an item question, reminder or wait, the roster bot that owns
+    /// it (`""` = the default assistant). The hub sends it only while `reply_to` still
     /// belongs to that bot in its own config, so a chat that moved to
     /// another bot meanwhile never gets it through that bot's token. An
     /// older hub ignores it.

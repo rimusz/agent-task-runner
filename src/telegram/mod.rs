@@ -159,8 +159,11 @@ fn automation_route(
     // With a roster, the bots and chats as they are at this send, not as
     // the caller's copy had them: a reload during a tick may have moved a
     // chat. Without one, the caller's config as before.
+    // Its own statement: the read guard must be gone before `snapshot()`
+    // takes the same lock again.
+    let live_has_bots = shared.config.read().has_bots();
     let live;
-    let cfg = if cfg.has_bots() || shared.config.read().has_bots() {
+    let cfg = if cfg.has_bots() || live_has_bots {
         live = shared.config.snapshot();
         &live
     } else {
