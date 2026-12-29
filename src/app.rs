@@ -1541,6 +1541,11 @@ pub async fn serve(shared: Arc<Shared>, role: Role) -> Result<()> {
     if resumed > 0 {
         tracing::info!(resumed, "resumed tasks interrupted by atr restart");
     }
+    match scheduler::backfill_lane_outcomes(&shared) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(n, "proof lane outcomes set from their verdicts"),
+        Err(e) => tracing::warn!("proof lane outcomes: {e:#}"),
+    }
     let (cfg, listener, addr) = prepare_serve(&shared, true).await?;
     tracing::info!(%addr, "atr listening");
     let _ = shared.serve.role.set(role);

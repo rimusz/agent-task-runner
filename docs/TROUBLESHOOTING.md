@@ -93,6 +93,13 @@ emits `status: "waiting"` for those rows. Plus a
 `github auth:` line (`ok`, `warn`, `FAIL`) when GitHub intake or shadow is
 on. That line is omitted when GitHub is not configured.
 
+**A finished proof lane shows `proof_flaky`, `proof_failed` or `not_proven`.**
+The run itself ended cleanly; its agent did not end with `VERDICT: PASS`
+(`not_proven` also means it wrote no verdict line). Read the reason in
+`tasks[].verdict_line` of `atr status --json`, or the whole answer from the
+task's result link on the dashboard, fix what it names, then run the lane
+again. See [HOW-IT-WORKS.md](HOW-IT-WORKS.md#a-proof-lane-is-pre-authorized).
+
 The first line of `atr status` ends with `intake=on|paused  github=on|off|paused`.
 `intake=` is only the pause switch (`atr pause` / `atr resume`). `github=` is the
 label poller: `off` means GitHub intake is off in the config, and a second line
@@ -917,6 +924,16 @@ signature in the result before retrying.
 ## Tasks that set a model
 
 - **Task failed with `model override X pins provider P: …`:** setting a model pins the task strictly to the named provider, so atr fails it rather than running elsewhere. Fix what the reason names (enable the provider, install its CLI, add the capability), then `atr retry KEY`. To allow other providers, re-add the task with `--provider` alone. A queued task with a model is waiting for that provider (busy, cooling, degraded or over quota).
+
+## Codex on a non-OpenAI endpoint returns HTTP 400 on `web_search`
+
+For `kind = "codex"` providers whose effective `base_url` points at a
+non-OpenAI host (not `openai.com`, `*.openai.com`, or `*.openai.azure.com`),
+atr automatically passes `-c web_search="disabled"` on headless runs (#689).
+If a custom endpoint is configured only in `~/.codex/config.toml` rather than
+in the provider's `config_overrides` (or if you need to force `web_search` on
+or off), set `web_search = "disabled"` (or `"live"` / `"cached"`) explicitly
+in `[[provider]] config_overrides` — an explicit override always wins.
 
 ## Compare tasks
 

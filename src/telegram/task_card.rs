@@ -111,8 +111,14 @@ fn redact_all(config: &ConfigHandle, text: &str) -> String {
     crate::dashboard::redact_secret_values(text, &secrets_for(config))
 }
 
-fn status_icon(t: &Task) -> &'static str {
+/// `outcome` is the last run's: a resting proof lane without a PASS (#685)
+/// gets no ✅.
+fn status_icon(t: &Task, outcome: Option<&str>) -> &'static str {
+    let not_passed = outcome
+        .and_then(crate::lane_verdict::Verdict::from_outcome)
+        .is_some();
     match t.status.as_str() {
+        "waiting" | "done" if not_passed => "⚠️",
         "running" => "🟡",
         "queued" | "held" => "⏳",
         "failed" | "needs_attention" | "stalled" => "⚠️",
@@ -200,12 +206,12 @@ fn task_card_with(
         Some(v) => format!(
             "{} <b>Proof {}</b> · <code>{}</code>",
             if v.pass { "🧪" } else { "❌" },
-            if v.pass { "PASS" } else { "FAIL" },
+            v.head(),
             html_escape(key)
         ),
         None => format!(
             "{} <code>{}</code> — {}",
-            status_icon(&t),
+            status_icon(&t, last.as_ref().and_then(|r| r.outcome.as_deref())),
             html_escape(key),
             html_escape(&status)
         ),
@@ -328,7 +334,21 @@ pub(super) struct ProofVerdict {
     pub pass: bool,
     /// `PASS`, `FAIL`, or the agent's own verdict word (`needs_attention`).
     pub verdict: String,
+    /// The verdict line as parsed, for the headline (#685).
+    pub parsed: Option<crate::lane_verdict::Verdict>,
     pub summary: Option<String>,
+}
+
+impl ProofVerdict {
+    /// The card's headline word: `FLAKY` and `NOT PROVEN` by name (#685).
+    fn head(&self) -> &'static str {
+        use crate::lane_verdict::Verdict;
+        match self.parsed {
+            _ if self.pass => "PASS",
+            Some(v @ (Verdict::Flaky | Verdict::NotProven)) => v.as_str(),
+            _ => "FAIL",
+        }
+    }
 }
 
 /// Whether `t` is a proof run (check-only, or carrying the proof class label)
@@ -362,6 +382,25 @@ pub(super) fn proof_verdict(
         }
     }
     let failed = is_failed_status(&t.status);
+    // #685: a verdict line is read by the one parser `/status` and the hub
+    // use, so FLAKY and NOT PROVEN are not a pass. A proof lane that wrote
+    // none proved nothing; another check-only task needs no verdict.
+    use crate::lane_verdict::Verdict;
+    let parsed = crate::lane_verdict::parse(result);
+    let lane = crate::slots::is_proof_lane(cfg, t);
+    if parsed.is_some() || (lane && !failed) {
+        let (v, line) = parsed.unwrap_or((Verdict::NotProven, "NOT PROVEN".into()));
+        let said = line
+            .split_once([':', '='])
+            .map_or(line.as_str(), |(_, rest)| rest)
+            .trim_matches(['_', ' ']);
+        return Some(ProofVerdict {
+            pass: v == Verdict::Pass && !failed,
+            verdict: truncate_chars(said, 80),
+            parsed: Some(v),
+            summary,
+        });
+    }
     let pass = match word.as_deref().map(str::to_ascii_lowercase) {
         Some(w) if w.starts_with("pass") || w.starts_with("ok") => !failed,
         Some(w) if w.starts_with("fail") || w.starts_with("needs") => false,
@@ -377,6 +416,7 @@ pub(super) fn proof_verdict(
     Some(ProofVerdict {
         pass,
         verdict,
+        parsed: None,
         summary,
     })
 }

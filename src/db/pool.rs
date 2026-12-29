@@ -783,7 +783,8 @@ const HELD_WORKTREE: &str = "CASE WHEN EXISTS (SELECT 1 FROM meta m
 /// A finished (`waiting`) or `needs_attention` task keeps `path` while its
 /// tree there still has undelivered git work (#183): uncommitted edits or
 /// unpushed commits. Delivered, done, cancelled, failed, clean trees, and
-/// passed (`waiting` with latest run outcome `checked`) check-only tasks do not.
+/// ended (`waiting` with latest run outcome `checked`, or a proof lane's
+/// verdict outcome) check-only tasks do not.
 fn holds_undelivered(
     status: &str,
     worktree: Option<&str>,
@@ -813,7 +814,11 @@ fn holds_undelivered_with(
     path: &Path,
     undelivered: &dyn Fn(&Path, &str) -> bool,
 ) -> bool {
-    if check_only && status == "waiting" && last_outcome == Some("checked") {
+    // A check-only proof lane without a PASS (#685) changed no files either:
+    // that would be `check_only_modified`.
+    let checked = last_outcome
+        .is_some_and(|o| o == "checked" || crate::lane_verdict::Verdict::from_outcome(o).is_some());
+    if check_only && status == "waiting" && checked {
         return false;
     }
     status_may_hold_work(status)
@@ -1130,4 +1135,33 @@ fn reconcile_pool_slots(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #685: a check-only proof lane without a PASS frees its slot like a
+    /// `checked` one; the same outcome on a task that may hold work does not.
+    #[test]
+    fn a_check_only_proof_verdict_frees_the_slot() {
+        let holds = |check_only: bool, outcome: &str| {
+            let path = Path::new("/w/slot-1");
+            let out = Some(outcome);
+            holds_undelivered_with(
+                "waiting",
+                Some("/w/slot-1"),
+                check_only,
+                out,
+                "k",
+                path,
+                &|_, _| true,
+            )
+        };
+        for o in ["checked", "proof_failed", "proof_flaky", "not_proven"] {
+            assert!(!holds(true, o), "{o}");
+            assert!(holds(false, o), "{o}");
+        }
+        assert!(holds(true, "check_only_modified"));
+    }
 }

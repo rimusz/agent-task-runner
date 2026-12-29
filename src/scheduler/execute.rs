@@ -2586,6 +2586,20 @@ async fn evaluate_post_run_checks(
             db.finish_turn(turn_id, "verify_failed")?;
         }
     }
+    // #685: a proof lane that ended cleanly is stored under what it proved,
+    // read from the text `/status` and the hub read its verdict from. Set
+    // before the task rests, so no reader sees `waiting` with `success`.
+    // `match_on` stays: the run itself was green and is settled as such.
+    if crate::slots::is_proof_lane(cfg, task) {
+        let shown =
+            crate::lane_verdict::lane_outcome(&final_outcome, &crate::output::last_text(db, &key))
+                .to_string();
+        if shown != final_outcome {
+            db.set_run_outcome(run_id, &shown)?;
+            db.finish_turn(turn_id, &shown)?;
+            final_outcome = shown;
+        }
+    }
     if cfg.checklist.enabled {
         if let Some(text) = crate::checklist::load(wt, cfg.checklist.max_bytes) {
             db.set_run_checklist(run_id, &text)
@@ -2666,8 +2680,9 @@ async fn dispatch_outcome(
     }
     match match_on {
         "checked" => {
-            shared.db.set_run_outcome(run_id, "checked")?;
-            shared.db.finish_turn(turn_id, "checked")?;
+            // `checked`, or what a proof lane's verdict made of it (#685).
+            shared.db.set_run_outcome(run_id, &eval.final_outcome)?;
+            shared.db.finish_turn(turn_id, &eval.final_outcome)?;
             shared.db.set_stall_retries(&key, 0)?;
             shared.db.clear_retry(&key)?;
             shared.db.set_tried(&key, None)?;
@@ -3374,7 +3389,11 @@ async fn finalize_after_outcome(
         shared.db.run_outcome(run_id).ok().flatten().as_deref(),
         Some(crate::kill_switch::BUDGET_OUTCOME | crate::kill_switch::LOOP_OUTCOME)
     );
+    // A proof lane without a PASS (#685) was settled like a green run, which
+    // stored its result already.
+    let not_passed = crate::lane_verdict::Verdict::from_outcome(final_outcome).is_some();
     if final_outcome != "success"
+        && !not_passed
         && final_outcome != crate::config::PROOF_HARD_FAIL_OUTCOME
         && final_outcome != crate::config::PROOF_NOT_RERUN_OUTCOME
         && noop.is_none()

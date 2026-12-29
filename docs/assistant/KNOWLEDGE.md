@@ -39,7 +39,10 @@ setting, then offer details.
 - A **run** is one CLI invocation of a task on one provider. Its outcome is
   `success`, `failed`, `limit`, `auth`, `unavailable`, `stalled`,
   `run_timeout`, `no_op`, `verify_failed`, `tests_modified`, `empty_reply`
-  (a chat turn with no answer), and a few more.
+  (a chat turn with no answer), and a few more. A proof lane is `success`
+  (or `checked`) only when its agent ended with `VERDICT: PASS`; otherwise its
+  clean run is `proof_flaky`, `proof_failed` or `not_proven` (`NOT PROVEN` or no
+  verdict line). Those are answers about the change, not broken runs.
 - **Provider pick**: strict model pin, then the chat list (for this chat),
   then driver role / task provider / soft hint, then the task's class label
   list (`[labels."atr:code"] providers`, `strict`), then the global
@@ -94,6 +97,7 @@ or custom dates. Say "in the last 24 hours", never "today"; there is no
 | Which hosts are behind the hub? | `worker list`, `doctor` | `atr <version> (behind the hub)` per worker, `hub version <worker>` warnings |
 | Why did a worker not follow the hub's version? | `status`, `doctor` on that worker | `follow hub:` line (busy, waiting for the slot, `upgrade_hold`, held by release notes, failed and backing off 6 h) |
 | Is GitHub intake off? | `status`, `doctor` | `github=off` / `paused`, token expiry |
+| Codex non-OpenAI endpoint returns HTTP 400 on `web_search`? | `providers`, `logs --task <key>` | `knowledge/docs/TROUBLESHOOTING.md` ("Codex on a non-OpenAI endpoint returns HTTP 400 on `web_search`"): atr defaults `-c web_search="disabled"` when `config_overrides` sets a non-OpenAI `base_url`; set `web_search = "disabled"` explicitly if the endpoint lives only in `~/.codex/config.toml` |
 
 ## Chat commands
 

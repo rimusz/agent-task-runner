@@ -806,9 +806,13 @@ pub fn task_message(
     let key = &task.key;
     let line = match event {
         Event::Finished if matches!(task.status.as_str(), "waiting" | "done") => {
-            match Some(task.result_pr_url.as_str()).filter(|u| !u.is_empty()) {
-                Some(pr) => format!("✅ task {key} finished: {pr}"),
+            let head = match crate::lane_verdict::noted_in(body) {
+                Some(v) => format!("⚠️ task {key} finished, proof {}", v.as_str()),
                 None => format!("✅ task {key} finished"),
+            };
+            match Some(task.result_pr_url.as_str()).filter(|u| !u.is_empty()) {
+                Some(pr) => format!("{head}: {pr}"),
+                None => head,
             }
         }
         Event::Failed => format!(
@@ -1200,6 +1204,11 @@ mod tests {
         assert_eq!(
             task_message(&t, Event::Finished, "", &task("waiting")).unwrap(),
             "🔔 #4 ✅ task k1 finished\n/task k1"
+        );
+        let flaky = "finished k1 provider=p outcome=proof_flaky";
+        assert_eq!(
+            task_message(&t, Event::Finished, flaky, &task("waiting")).unwrap(),
+            "🔔 #4 ⚠️ task k1 finished, proof FLAKY\n/task k1"
         );
         assert!(task_message(
             &t,

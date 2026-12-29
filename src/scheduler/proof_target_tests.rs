@@ -122,7 +122,8 @@ esac
 cat >/dev/null
 echo run >> '{runs}'
 echo '{{"type":"system","subtype":"init","session_id":"sess-proof-1"}}'
-echo '{{"type":"result","subtype":"success","result":"proof done","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"maestro test flows/"}}}}]}}}}'
+echo '{{"type":"result","subtype":"success","result":"VERDICT: PASS proof done","usage":{{"input_tokens":10,"output_tokens":5}}}}'
 "#,
                 runs = root.join("claude-runs").display()
             ),
@@ -1181,7 +1182,11 @@ async fn retried_proof_lane_starts_over_and_a_repeated_verdict_is_not_a_result()
         );
         let first = fx.run("prove pull request 7").await;
         assert_eq!(first.status, "waiting", "moved={moved}: {first:?}");
-        assert_eq!(fx.outcome(), "success");
+        assert_eq!(
+            fx.outcome(),
+            "proof_flaky",
+            "#685: the outcome follows the verdict"
+        );
         let wt = PathBuf::from(first.worktree.clone().expect("worktree"));
         let head = if moved {
             fx.push_to_pull_request()
@@ -1232,7 +1237,7 @@ async fn retried_proof_lane_starts_over_and_a_repeated_verdict_is_not_a_result()
         fx.agent(":", "maestro test flows/", FLAKY);
         let t = fx.retry().await;
         assert_eq!(t.status, "waiting", "moved={moved}: {t:?}");
-        assert_eq!(fx.outcome(), "success", "moved={moved}");
+        assert_eq!(fx.outcome(), "proof_flaky", "moved={moved}");
         assert!(t.result_text.ends_with("VERDICT: FLAKY 4/5"));
 
         // A question about this result, on the same head, is no new attempt.
@@ -1240,7 +1245,7 @@ async fn retried_proof_lane_starts_over_and_a_repeated_verdict_is_not_a_result()
         let t = fx.run("which flow was flaky?").await;
         assert!(fx.sent().contains("sess-proof-1"), "the session goes on");
         assert_eq!(t.status, "waiting", "moved={moved}: {t:?}");
-        assert_eq!(fx.outcome(), "success", "moved={moved}");
+        assert_eq!(fx.outcome(), "proof_flaky", "moved={moved}");
     }
 }
 

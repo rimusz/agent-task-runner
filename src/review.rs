@@ -69,6 +69,22 @@ pub fn parse_verdict(text: &str) -> Result<Verdict> {
     anyhow::bail!("review result was not approve/request_changes")
 }
 
+/// Whether `text` is a built-in review's answer: JSON with one of the
+/// schema's two verdicts. Stricter than [`parse_verdict`], which reads any
+/// answer of a run already known to be a review.
+pub fn is_answer(text: &str) -> bool {
+    let named = |v: &Value| {
+        let word = v.get("verdict").and_then(Value::as_str);
+        matches!(word, Some("approve" | "request_changes"))
+    };
+    crate::plan::first_json_value(text).is_ok_and(|v| {
+        named(&v)
+            || ["structuredOutput", "structured_output"]
+                .iter()
+                .any(|k| v.get(k).is_some_and(named))
+    })
+}
+
 fn from_value(v: &Value) -> Option<Verdict> {
     if let Ok(raw) = serde_json::from_value::<RawVerdict>(v.clone()) {
         return Some(normalize(&raw.verdict, &raw.comments));
@@ -118,6 +134,23 @@ mod tests {
         {
             Verdict::RequestChanges(c) => assert!(c.contains("fix tests")),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_schema_s_verdicts_are_a_review_answer() {
+        assert!(is_answer(r#"{"verdict":"approve"}"#));
+        assert!(is_answer(
+            "```json\n{\"verdict\":\"request_changes\",\"comments\":\"x\"}\n```"
+        ));
+        assert!(is_answer(r#"{"structuredOutput":{"verdict":"approve"}}"#));
+        for text in [
+            r#"{"result":"No simulator available"}"#,
+            r#"{"verdict":"FLAKY"}"#,
+            "VERDICT: approve",
+            "",
+        ] {
+            assert!(!is_answer(text), "{text}");
         }
     }
 

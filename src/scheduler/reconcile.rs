@@ -478,6 +478,47 @@ pub(crate) fn backfill_inflight_pid_tokens(db: &Db, run_state: &RunState) -> usi
     n
 }
 
+/// Startup only: a resting proof lane whose last run was stored as `success`
+/// or `checked` takes its outcome from its verdict (#685). Runs stored by an
+/// older atr did not, and neither did one cut off between the two writes.
+/// Every view reads the stored outcome, so this is the one place that needs
+/// to know old rows. The verdict is read from the run's own final message;
+/// the task's stored result stands in only once those events are pruned. An
+/// older atr could end a proof lane with a built-in review: that run is not
+/// the proof and is left alone. Changes nothing on a second pass.
+pub fn backfill_lane_outcomes(shared: &Shared) -> Result<usize> {
+    let cfg = shared.config.snapshot();
+    let last = shared.db.latest_runs_by_task()?;
+    let mut n = 0;
+    for t in shared.db.list_tasks()? {
+        if !matches!(t.status.as_str(), "waiting" | "done")
+            || !crate::slots::is_proof_lane(&cfg, &t)
+        {
+            continue;
+        }
+        let Some(run) = last.get(&t.key).filter(|r| r.ended.is_some()) else {
+            continue;
+        };
+        let Some(stored) = run.outcome.as_deref() else {
+            continue;
+        };
+        let events = shared.db.events_for_run(run.id)?;
+        let own = crate::handoff::last_assistant_text(&events);
+        let text = own.unwrap_or_else(|| t.result_text.clone());
+        // A review's structured output is in the raw event only.
+        let reviewed = crate::review::is_answer(&text)
+            || events.iter().any(|e| crate::review::is_answer(&e.raw));
+        if reviewed && crate::lane_verdict::parse(&text).is_none() {
+            continue;
+        }
+        let shown = crate::lane_verdict::lane_outcome(stored, &text);
+        if shown != stored && shared.db.set_latest_run_outcome(run.id, shown)? {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 pub fn reconcile(shared: &Shared) -> Result<usize> {
     backfill_inflight_pid_tokens(&shared.db, &shared.run);
     let runs = shared.db.open_runs()?;

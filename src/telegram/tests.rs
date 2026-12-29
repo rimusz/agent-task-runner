@@ -3224,6 +3224,13 @@ fn diff_reply_retries_live_after_unavailable_capture_and_alert_hides_pr() {
         "must not offer /pr when diff was unavailable: {}",
         card.text
     );
+    assert!(card.text.starts_with("✅ df-retry: Finished"));
+    // #685: a proof lane that did not pass is not announced with a ✅.
+    let body = "finished df-retry provider=p outcome=proof_flaky";
+    let event = crate::notify::Event::Finished;
+    let flaky = alert::build_task_alert(&shared.db, &cfg, event, body, &task);
+    let head = "⚠️ df-retry: Finished: proof FLAKY";
+    assert!(flaky.text.starts_with(head), "{}", flaky.text);
     let mut with_sentinel = task.clone();
     with_sentinel.result_diff = crate::output::GIT_DIFF_UNAVAILABLE.into();
     let card2 = alert::build_task_alert(
@@ -3450,6 +3457,37 @@ fn test_result_card_formats_pass_and_fail_verdicts_with_rerun_button() {
         "{}",
         o.text
     );
+
+    // #685: FLAKY and NOT PROVEN are not a pass either.
+    for word in ["FLAKY", "NOT PROVEN"] {
+        for text in [
+            format!("**VERDICT: {word}** 2/3"),
+            format!("VERDICT: _{word}_"),
+        ] {
+            let o =
+                task_card::task_reply_outgoing(&shared.config, &shared.db, &task, &text).unwrap();
+            let head = format!("❌ <b>Proof {word}</b>");
+            assert!(o.text.contains(&head), "{}", o.text);
+            assert!(
+                o.text.contains(&format!("<b>Verdict:</b> {word}")),
+                "{}",
+                o.text
+            );
+        }
+    }
+
+    // A proof lane by its key alone keeps the ordinary card, without the ✅.
+    let db = &shared.db;
+    db.upsert_task("demo-1-ios", "/r", Some(1)).unwrap();
+    for (outcome, icon) in [("success", "✅"), ("proof_flaky", "⚠️")] {
+        let run = db.start_run("demo-1-ios", "claude", "m").unwrap();
+        db.finish_run(run, outcome, Some(0)).unwrap();
+        db.set_status("demo-1-ios", "waiting").unwrap();
+        let (card, _) = task_card::task_card(&shared.config, db, "demo-1-ios").unwrap();
+        let head = format!("{icon} <code>demo-1-ios</code>");
+        assert!(card.contains(&head), "{card}");
+        assert!(card.contains(outcome), "{card}");
+    }
 
     // A failed task without a verdict line is still a FAIL.
     shared.db.set_task_result(&key, "boom", "", None).unwrap();
