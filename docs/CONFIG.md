@@ -833,6 +833,19 @@ is overridden by atr's `-c` pin, so atr runs behave the same on every host.
 The pin covers atr's headless runs only. A native `/cli` handoff starts Codex
 without it, so Codex's own default applies there.
 
+**Codex web search on non-OpenAI endpoints.** For `kind = "codex"` providers
+whose effective `base_url` (from `model_providers.<name>.base_url` or an
+inline `model_providers.<name> = { base_url = "…" }` table for the active
+`model_provider`, or `openai_base_url` when the built-in `openai` provider is
+active, in `config_overrides` or `-c`/`--config` args) points at a
+non-OpenAI host, atr defaults `-c web_search="disabled"` on headless runs
+(new and resumed), because OpenAI-compatible servers often reject Codex's
+built-in `web_search` tool with HTTP 400 (#689). Providers with no `base_url`
+or with an OpenAI (`openai.com`, `*.openai.com`) or Azure OpenAI
+(`*.openai.azure.com`) `base_url` keep Codex's default. An explicit
+`web_search` override in `config_overrides` (or `-c`/`--config web_search=…`
+or `--search` in `args`/`extra_args`) always wins in either direction.
+
 **Grok rules.** For `kind = "grok"` providers atr passes that same stable
 prefix as the `--rules` value. Grok Build 1.0.89 `--help` defines
 `--rules <RULES>` as "Extra rules to append to the system prompt".
