@@ -18,6 +18,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/machine", get(machine_page))
         .route("/hub.json", get(hub_json))
         .route("/dashboard.json", get(dashboard_json))
+        .route("/roster", get(roster_page))
+        .route("/roster/thread/{id}", get(roster_thread))
         .route("/health", get(health))
         .route("/status", get(status))
         .route("/usage/daily", get(usage_daily))
@@ -325,6 +327,27 @@ async fn machine_page(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     crate::dashboard::machine(&shared, is_local(&headers, peer)).await
+}
+
+async fn roster_page(
+    State(shared): State<Arc<Shared>>,
+    peer: Peer,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    crate::dashboard::roster(shared, None, is_local(&headers, peer)).await
+}
+
+async fn roster_thread(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    peer: Peer,
+    headers: HeaderMap,
+) -> Response {
+    // Not a number: 404 like a number no thread has.
+    let Ok(id) = id.parse::<i64>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    crate::dashboard::roster(shared, Some(id), is_local(&headers, peer)).await
 }
 
 async fn hub_json(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) -> impl IntoResponse {
@@ -1245,6 +1268,8 @@ pub fn dashboard_only(shared: Arc<Shared>) -> Router {
         .route("/", get(dashboard_page))
         .route("/hub.json", get(hub_json))
         .route("/dashboard.json", get(dashboard_json))
+        .route("/roster", get(roster_page))
+        .route("/roster/thread/{id}", get(roster_thread))
         .route("/health", get(health))
         .route("/tasks/{key}/result", get(get_result))
         .method_not_allowed_fallback(drain_method_not_allowed)
@@ -2029,6 +2054,126 @@ token_file = "{token}"
         }
         let err = ureq::get(&format!("{base}/hub.json")).call().unwrap_err();
         assert_eq!(status(err), 404);
+    }
+
+    const ROSTER: &str = "[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [7]\n[[telegram.bot]]\nname = \"beta\"\ntelegram_chats = [8]\n";
+
+    /// A hub whose one worker nothing answers for (port 1).
+    const HUB: &str = "[hub]\nenabled = true\n[[worker]]\nname = \"gone\"\nstatus_url = \"http://127.0.0.1:1/status\"\n";
+
+    fn ask_beta(s: &Shared) {
+        s.db.bot_message_send(
+            &crate::db::NewBotMessage {
+                kind: crate::bot_mail::Kind::Question,
+                from: "alpha",
+                to: "beta",
+                body: "Is it up?",
+                from_session: "tg7",
+                to_session: "tg8",
+                reply_to: None,
+                item: None,
+            },
+            4,
+            8,
+        )
+        .unwrap();
+    }
+
+    /// #673, the off-by-default lock: with no roster there is no roster page
+    /// on any listener, and the pages of every role are the built-in files,
+    /// byte for byte.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_roster_there_is_no_roster_page_and_the_rest_is_unchanged() {
+        let machine = include_str!("dashboard.html");
+        let hub = include_str!("hub_dashboard.html");
+        for (extra, front) in [("", machine), (HUB, hub)] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = shared(dir.path(), extra);
+            let extra_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let extra_base = format!("http://{}", extra_l.local_addr().unwrap());
+            let dash = s.clone();
+            tokio::spawn(async move {
+                serve_app(extra_l, dashboard_only(dash)).await.ok();
+            });
+            let base = listen(s.clone()).await;
+            for b in [&base, &extra_base] {
+                assert!(get_text(&format!("{b}/")) == front, "{extra}: / changed");
+                for path in ["roster", "roster/thread/1"] {
+                    let err = ureq::get(&format!("{b}/{path}")).call().unwrap_err();
+                    assert_eq!(status(err), 404, "{extra} {path}");
+                }
+            }
+            assert!(get_text(&format!("{base}/machine")) == machine);
+            let data = get_text(&format!("{base}/dashboard.json"));
+            assert!(!data.contains("\"roster"), "{data}");
+            assert!(!s.db.bot_mail_tables_exist());
+        }
+    }
+
+    /// With a roster: the page and its threads answer on the main listener
+    /// and the `[dashboard] bind` one, through a proxy too (as `/` does), and
+    /// both dashboards link to it. Nothing there takes a write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_roster_page_follows_the_dashboard() {
+        for extra in [ROSTER.to_string(), format!("{ROSTER}{HUB}")] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = shared(dir.path(), &extra);
+            ask_beta(&s);
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bind = format!("http://{}", l.local_addr().unwrap());
+            let dash = s.clone();
+            tokio::spawn(async move {
+                serve_app(l, dashboard_only(dash)).await.ok();
+            });
+            let base = listen(s.clone()).await;
+            for b in [&base, &bind] {
+                assert!(get_text(&format!("{b}/")).contains("<a href=\"roster\""));
+                let r = ureq::get(&format!("{b}/roster")).call().unwrap();
+                assert_eq!(r.header("cache-control"), Some("no-store"));
+                let csp = r.header("content-security-policy").unwrap().to_string();
+                assert!(csp.starts_with("default-src 'none'"), "{csp}");
+                let page = r.into_string().unwrap();
+                assert!(page.contains("<h2>alpha</h2>") && page.contains("<h2>beta</h2>"));
+                assert!(page.contains("href=\"roster/thread/1\""), "{page}");
+                let thread = get_text(&format!("{b}/roster/thread/1"));
+                assert!(thread.contains("Is it up?"), "{thread}");
+                assert_eq!(proxied(&format!("{b}/roster")), 200);
+                for path in ["roster/thread/2", "roster/thread/x"] {
+                    let err = ureq::get(&format!("{b}/{path}")).call().unwrap_err();
+                    assert_eq!(status(err), 404, "{path}");
+                }
+                for path in ["roster", "roster/thread/1"] {
+                    let err = ureq::post(&format!("{b}/{path}"))
+                        .send_string("{}")
+                        .unwrap_err();
+                    assert_eq!(status(err), 405, "{path}");
+                }
+            }
+            // The same Host guard as every page.
+            let err = ureq::get(&format!("{base}/roster"))
+                .set("Host", "evil.example")
+                .call()
+                .unwrap_err();
+            assert_eq!(status(err), 403);
+            s.config.write().dashboard.enabled = false;
+            let err = ureq::get(&format!("{base}/roster")).call().unwrap_err();
+            assert_eq!(status(err), 404);
+        }
+    }
+
+    /// A worker shows its roster only as it shows its full page: opted in,
+    /// and on the machine itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_keeps_its_roster_page_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = shared(dir.path(), ROSTER);
+        s.serve.role.set(crate::app::Role::Worker).unwrap();
+        let base = listen(s.clone()).await;
+        let url = format!("{base}/roster");
+        assert_eq!(status(ureq::get(&url).call().unwrap_err()), 404);
+        s.config.write().dashboard.worker_page = true;
+        assert_eq!(ureq::get(&url).call().unwrap().status(), 200);
+        assert_eq!(proxied(&url), 404);
     }
 
     #[tokio::test(flavor = "multi_thread")]

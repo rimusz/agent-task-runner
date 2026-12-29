@@ -10,6 +10,7 @@ atr serves one HTTP listener (`listen`, default `127.0.0.1:7420`):
 |---|---|
 | `GET /`, `/dashboard.json`, `/health` (dashboard) | **None** (read-only) |
 | `GET /hub.json` (hub dashboard data; hubs only), `GET /machine` (this machine's page) | **None** (read-only) |
+| `GET /roster`, `/roster/thread/<n>` (the [assistant roster's page](CONFIG.md#roster-page); 404 without a roster) | **None** (read-only); shows the text the bots write to each other. On a worker only with `[dashboard] worker_page = true`, and only on the machine itself |
 | `GET /` on a worker (`--role worker`): the worker's own small page | **None** (read-only); answered only on the machine itself |
 | `GET /status`, `/usage/daily`, `/tasks/<key>` | **None** (read-only) |
 | `GET /tasks/<key>/result` (the task's answer and diff) | Bearer token, unless the request is made on the machine itself (#555) |
@@ -96,7 +97,7 @@ enabled = true
 bind = "<tailscale-ip>"
 ```
 
-Or keep `listen` on loopback and set only `[dashboard] bind = "<tailscale-ip>"`: atr then adds a second, read-only listener on `<tailscale-ip>:7420` serving just `/`, `/dashboard.json`, `/health` and the `/tasks/<key>/result` view (which needs the bearer token there), so task submit/cancel and `/mcp` stay on loopback. That listener checks `Host` too (#555): it takes the bind address or name itself, loopback, an exact `allowed_hosts` entry and the machine's MagicDNS name, and answers 403 to any other name (a page on another site whose name was rebound to the address).
+Or keep `listen` on loopback and set only `[dashboard] bind = "<tailscale-ip>"`: atr then adds a second, read-only listener on `<tailscale-ip>:7420` serving just `/`, `/dashboard.json`, `/roster` (with its threads), `/health` and the `/tasks/<key>/result` view (which needs the bearer token there), so task submit/cancel and `/mcp` stay on loopback. That listener checks `Host` too (#555): it takes the bind address or name itself, loopback, an exact `allowed_hosts` entry and the machine's MagicDNS name, and answers 403 to any other name (a page on another site whose name was rebound to the address).
 
 Restart with `atr service restart`. Trade-offs versus Serve:
 

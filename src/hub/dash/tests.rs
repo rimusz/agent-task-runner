@@ -3005,12 +3005,23 @@ fn chrome() -> Option<std::path::PathBuf> {
     })
 }
 
-/// Runs the real page in headless Chrome over `v` (the `/hub.json` it gets)
-/// in a `width` x `height` frame, with `script` added at the end of the page.
-/// `script` has a `measure()` that lists what sticks out sideways, and ends by
-/// writing its result with `report(obj)`. `None` where no Chrome is installed
-/// outside CI; a Chrome that does not run the probe fails.
+/// [`probe_page`] on the real hub page over `v` (the `/hub.json` it gets).
 fn chrome_probe(v: &Value, script: &str, width: u32, height: u32) -> Option<Value> {
+    let page = PAGE.replacen(
+        "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
+        &format!("const r = {{ok: true, json: async () => ({v})}};"),
+        1,
+    );
+    assert_ne!(page, PAGE, "the fetch line moved; update this test");
+    probe_page(&page, script, width, height)
+}
+
+/// Runs `page` in headless Chrome in a `width` x `height` frame, with
+/// `script` added at its end. `script` has a `measure()` that lists what
+/// sticks out sideways, and ends by writing its result with `report(obj)`.
+/// `None` where no Chrome is installed outside CI; a Chrome that does not run
+/// the probe fails.
+pub(crate) fn probe_page(page: &str, script: &str, width: u32, height: u32) -> Option<Value> {
     let Some(chrome) = chrome() else {
         // CI runners have one: there a missing Chrome is a failure, not a skip.
         assert!(
@@ -3020,12 +3031,6 @@ fn chrome_probe(v: &Value, script: &str, width: u32, height: u32) -> Option<Valu
         eprintln!("no Chrome or Chromium: skipping");
         return None;
     };
-    let page = PAGE.replacen(
-        "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
-        &format!("const r = {{ok: true, json: async () => ({v})}};"),
-        1,
-    );
-    assert_ne!(page, PAGE, "the fetch line moved; update this test");
     let probe = format!(
         r#"<script>
 function measure() {{

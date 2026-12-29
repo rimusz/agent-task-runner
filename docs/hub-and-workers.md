@@ -318,6 +318,8 @@ The data is `GET /hub.json` on the hub (404 anywhere else). The page and that UR
 | Worker with `[dashboard] worker_page = true` | the worker's own small page, only on the machine itself | this machine's full page, only on the machine itself | only on the machine itself | yes |
 | Plain atr (no hub, role `both`) | this machine's page, as before | same page | yes | yes |
 
+With an [assistant roster](CONFIG.md#roster-page) in its config, a process also serves `/roster` to whoever may read its `/dashboard.json` (the table's column). Each process shows its own bots only.
+
 "On the machine itself" means a request to `127.0.0.1`, made from that machine, that did not come through a proxy: a request that arrives through Tailscale Serve (it carries `X-Forwarded-For` and the tailnet `Host`) gets 404, so does a connection from another machine whatever `Host` it sends, and a worker never opens the extra `[dashboard] bind` listener. That is a guard against showing the page by accident, not a login; the tailnet and the `--set-path /status` rule are what limit who can reach a worker.
 
 `POST /hub/report` (a worker's pushed report) is answered only by an atr with `[hub] enabled`; any other atr answers 404. Workers on other hosts reach it at the same tailnet address as the hub dashboard.

@@ -634,6 +634,39 @@ impl Db {
         Ok(())
     }
 
+    /// The chat sessions of roster bot `bot` (#673): key, status and last
+    /// change of each.
+    pub fn bot_sessions(&self, bot: &str) -> Result<Vec<(String, String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT key, status, updated FROM tasks WHERE bot = ?1")?;
+        let rows = stmt.query_map(params![bot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut out: Vec<(String, String, String)> = rows.collect::<rusqlite::Result<_>>()?;
+        out.retain(|(key, _, _)| crate::telegram::is_assistant_key(key));
+        Ok(out)
+    }
+
+    /// The tasks started from the chats of roster bot `bot` (#673), newest
+    /// change first, at most `limit`. Its chat sessions are not tasks.
+    pub fn bot_recent_tasks(&self, bot: &str, limit: usize) -> Result<Vec<Task>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_SELECT} FROM tasks WHERE bot = ?1 AND role != '{REFLECT_ROLE}'
+             ORDER BY updated DESC"
+        ))?;
+        let mut out = Vec::new();
+        for t in stmt.query_map(params![bot], row_to_task)? {
+            let t = t?;
+            if crate::telegram::is_assistant_key(&t.key) {
+                continue;
+            }
+            out.push(t);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// A task's source repo / workspace path. Does not touch `updated`.
     pub fn set_task_repo(&self, key: &str, repo: &str) -> Result<()> {
         let conn = self.lock();

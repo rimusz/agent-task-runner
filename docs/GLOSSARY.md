@@ -6,6 +6,7 @@ Short names used in the docs. Each line says where to read more.
 - **Worker.** A machine that runs tasks. A host can be a worker only, or a hub and a worker. [Who serves what](hub-and-workers.md#who-serves-what).
 - **Dashboard.** The read-only web page. On a hub, `/` is the hub dashboard. A worker's own small page is on that machine only. [Dashboard](CONFIG.md#dashboard).
 - **Machine page.** This host's own dashboard (`/` when there is no hub, `/machine` on a hub). Filters and click-to-sort columns change only the view.
+- **Roster page.** `/roster` on the dashboard, only with an assistant roster: a card per bot and the messages between them. [Roster page](CONFIG.md#roster-page).
 - **Confirm.** A chat card with Confirm and Cancel. The command runs only after Confirm. A pending confirm lasts 10 minutes, then it is dropped. It is also dropped on restart. [Telegram](CONFIG.md#telegram).
 - **Provider.** One coding CLI (Claude, Grok, Codex, and the others you configure). [Providers](HOW-IT-WORKS.md#providers).
 - **Class label.** The label the hub copies onto the task, such as the coding or proof class. A task has one. The worker's `[labels.<name>] providers` list for that label is what picks the providers. [Labels](HUB.md#labels).
