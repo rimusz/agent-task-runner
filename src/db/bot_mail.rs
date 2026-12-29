@@ -1,0 +1,481 @@
+//! The mailbox between roster bots (#673, part 4): `bot_messages` and
+//! `bot_threads`. Like the items and automations tables they are not a schema
+//! step: the first message makes them (`CREATE TABLE IF NOT EXISTS`),
+//! `user_version` stays as it is, and a read before then answers empty and
+//! makes nothing. A config with fewer than two bots never gets here.
+//!
+//! A column added later goes into [`ensure_tables`] as an idempotent
+//! `ALTER TABLE … ADD COLUMN` with a default.
+
+use super::*;
+use crate::bot_mail::{self, BotMessage, BotThread, Kind, State};
+
+const TABLES: &str = r#"
+    CREATE TABLE IF NOT EXISTS bot_threads (
+        id INTEGER PRIMARY KEY,
+        started_by TEXT NOT NULL,
+        started_with TEXT NOT NULL,
+        stopped TEXT,
+        created TEXT NOT NULL,
+        updated TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS bot_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_id INTEGER NOT NULL,
+        reply_to INTEGER,
+        hop INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL,
+        from_bot TEXT NOT NULL,
+        to_bot TEXT NOT NULL,
+        body TEXT NOT NULL,
+        from_session TEXT NOT NULL DEFAULT '',
+        to_session TEXT NOT NULL DEFAULT '',
+        item_id INTEGER,
+        state TEXT NOT NULL DEFAULT 'queued',
+        created TEXT NOT NULL,
+        delivered_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_messages_thread ON bot_messages(thread_id, id);
+    CREATE INDEX IF NOT EXISTS idx_bot_messages_state ON bot_messages(state, id);
+"#;
+
+const COLUMNS: &str = "id, thread_id, reply_to, hop, kind, from_bot, to_bot, body, \
+from_session, to_session, item_id, state, created, delivered_at";
+
+/// A message to store ([`Db::bot_message_send`]).
+#[derive(Debug, Clone)]
+pub struct NewBotMessage<'a> {
+    pub kind: Kind,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub body: &'a str,
+    pub from_session: &'a str,
+    pub to_session: &'a str,
+    /// The message it follows; none starts a thread.
+    pub reply_to: Option<i64>,
+    /// A handoff's item for the recipient: title, what done means, origin.
+    pub item: Option<(&'a str, &'a str, &'a str)>,
+}
+
+/// What became of a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotSend {
+    Stored(BotMessage),
+    /// Not stored: this message hit a limit and stopped the thread, or
+    /// (`now` false) the thread was stopped before.
+    Stopped {
+        thread: i64,
+        why: String,
+        now: bool,
+    },
+}
+
+fn tables_exist(conn: &Connection) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+         AND name IN ('bot_messages', 'bot_threads')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n == 2)
+}
+
+/// Both tables in one transaction. Only the write path calls it.
+fn ensure_tables(conn: &Connection) -> Result<()> {
+    if !tables_exist(conn)? {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(TABLES)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotMessage> {
+    let kind: String = r.get(4)?;
+    let state: String = r.get(11)?;
+    Ok(BotMessage {
+        id: r.get(0)?,
+        thread: r.get(1)?,
+        reply_to: r.get(2)?,
+        hop: r.get(3)?,
+        kind: Kind::parse(&kind).unwrap_or(Kind::Question),
+        from: r.get(5)?,
+        to: r.get(6)?,
+        body: r.get(7)?,
+        from_session: r.get(8)?,
+        to_session: r.get(9)?,
+        item: r.get(10)?,
+        state: State::parse(&state).unwrap_or(State::Failed),
+        created: r.get(12)?,
+        delivered: r.get(13)?,
+    })
+}
+
+fn message(conn: &Connection, id: i64) -> Result<Option<BotMessage>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM bot_messages WHERE id = ?1"),
+            params![id],
+            row_to_message,
+        )
+        .optional()?)
+}
+
+impl Db {
+    /// Store a bot's message, its thread and a handoff's item, or stop the
+    /// thread, in one transaction, so two turns that answer at the same time
+    /// never pass a limit together. A stopped thread takes no message again,
+    /// and its messages nobody has read yet are dropped.
+    pub fn bot_message_send(
+        &self,
+        m: &NewBotMessage<'_>,
+        max_hops: u32,
+        max_messages: u32,
+    ) -> Result<BotSend> {
+        let body = crate::items::clean(m.body, bot_mail::BODY_MAX);
+        anyhow::ensure!(!body.is_empty(), "a message needs text");
+        let now = now_rfc3339();
+        let mut conn = self.lock();
+        ensure_tables(&conn)?;
+        if m.item.is_some() {
+            super::items::ensure_items_tables(&conn)?;
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut hop = 0u32;
+        let mut thread = None;
+        if let Some(parent) = m.reply_to {
+            let Some(p) = message(&tx, parent)? else {
+                anyhow::bail!("no bot message #{parent}");
+            };
+            let stopped: Option<String> = tx.query_row(
+                "SELECT stopped FROM bot_threads WHERE id = ?1",
+                params![p.thread],
+                |r| r.get(0),
+            )?;
+            if let Some(why) = stopped {
+                return Ok(BotSend::Stopped {
+                    thread: p.thread,
+                    why,
+                    now: false,
+                });
+            }
+            let count: u32 = tx.query_row(
+                "SELECT COUNT(*) FROM bot_messages WHERE thread_id = ?1",
+                params![p.thread],
+                |r| r.get(0),
+            )?;
+            hop = p.hop + 1;
+            let why = if count >= max_messages {
+                Some(format!("max_messages = {max_messages}"))
+            } else if hop > max_hops {
+                Some(format!("max_hops = {max_hops}"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                tx.execute(
+                    "UPDATE bot_threads SET stopped = ?1, updated = ?2 WHERE id = ?3",
+                    params![why, now, p.thread],
+                )?;
+                tx.execute(
+                    "UPDATE bot_messages SET state = 'stopped' WHERE thread_id = ?1 AND state = 'queued'",
+                    params![p.thread],
+                )?;
+                tx.commit()?;
+                return Ok(BotSend::Stopped {
+                    thread: p.thread,
+                    why,
+                    now: true,
+                });
+            }
+            thread = Some(p.thread);
+        }
+        let item = match m.item {
+            Some((title, done_means, origin)) => Some(super::items::insert_item(
+                &tx, m.to, title, done_means, origin,
+            )?),
+            None => None,
+        };
+        tx.execute(
+            "INSERT INTO bot_messages (thread_id, reply_to, hop, kind, from_bot, to_bot, body,
+                                       from_session, to_session, item_id, state, created)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11)",
+            params![
+                thread.unwrap_or(0),
+                m.reply_to,
+                hop,
+                m.kind.as_str(),
+                m.from,
+                m.to,
+                body,
+                m.from_session,
+                m.to_session,
+                item,
+                now
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        match thread {
+            Some(t) => {
+                tx.execute(
+                    "UPDATE bot_threads SET updated = ?1 WHERE id = ?2",
+                    params![now, t],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE bot_messages SET thread_id = id WHERE id = ?1",
+                    params![id],
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_threads (id, started_by, started_with, created, updated)
+                     VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![id, m.from, m.to, now],
+                )?;
+            }
+        }
+        let stored = message(&tx, id)?.context("the message just stored")?;
+        tx.commit()?;
+        Ok(BotSend::Stored(stored))
+    }
+
+    pub fn bot_message_get(&self, id: i64) -> Result<Option<BotMessage>> {
+        let conn = self.lock();
+        if !tables_exist(&conn)? {
+            return Ok(None);
+        }
+        message(&conn, id)
+    }
+
+    /// Messages that wait for their recipient, oldest first.
+    pub fn bot_messages_queued(&self) -> Result<Vec<BotMessage>> {
+        self.bot_messages_where("state = 'queued' OR ?1 < 0", 0)
+    }
+
+    /// The messages of one thread, oldest first.
+    pub fn bot_thread_messages(&self, thread: i64) -> Result<Vec<BotMessage>> {
+        self.bot_messages_where("thread_id = ?1", thread)
+    }
+
+    fn bot_messages_where(&self, filter: &str, arg: i64) -> Result<Vec<BotMessage>> {
+        let conn = self.lock();
+        if !tables_exist(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM bot_messages WHERE {filter} ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map(params![arg], row_to_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Take a queued message for a turn in `session`. False when another
+    /// tick took it or its thread was stopped: exactly one caller delivers.
+    pub fn bot_message_claim(&self, id: i64, session: &str) -> Result<bool> {
+        let now = now_rfc3339();
+        let conn = self.lock();
+        if !tables_exist(&conn)? {
+            return Ok(false);
+        }
+        let n = conn.execute(
+            "UPDATE bot_messages SET state = 'delivered', delivered_at = ?1, to_session = ?2
+             WHERE id = ?3 AND state = 'queued'",
+            params![now, session, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The turn of a claimed message could not be queued.
+    pub fn bot_message_failed(&self, id: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE bot_messages SET state = 'failed', delivered_at = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn bot_thread_get(&self, id: i64) -> Result<Option<BotThread>> {
+        Ok(self.bot_threads_where(Some(id), 1)?.pop())
+    }
+
+    /// The threads, newest change first, at most `limit` (for a read-only
+    /// list; [`Self::bot_thread_messages`] reads one).
+    pub fn bot_threads(&self, limit: usize) -> Result<Vec<BotThread>> {
+        self.bot_threads_where(None, limit)
+    }
+
+    fn bot_threads_where(&self, id: Option<i64>, limit: usize) -> Result<Vec<BotThread>> {
+        let conn = self.lock();
+        if !tables_exist(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, started_by, started_with, stopped, created, updated,
+                    (SELECT COUNT(*) FROM bot_messages m WHERE m.thread_id = t.id)
+             FROM bot_threads t WHERE ?1 IS NULL OR id = ?1
+             ORDER BY updated DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![id, limit as i64], |r| {
+                Ok(BotThread {
+                    id: r.get(0)?,
+                    started_by: r.get(1)?,
+                    started_with: r.get(2)?,
+                    stopped: r.get(3)?,
+                    created: r.get(4)?,
+                    updated: r.get(5)?,
+                    messages: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Whether the mailbox tables exist, for the off-by-default tests.
+    #[cfg(test)]
+    pub(crate) fn bot_mail_tables_exist(&self) -> bool {
+        tables_exist(&self.lock()).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        (dir, db)
+    }
+
+    fn new(from: &'static str, to: &'static str, reply_to: Option<i64>) -> NewBotMessage<'static> {
+        NewBotMessage {
+            kind: if reply_to.is_some() {
+                Kind::Reply
+            } else {
+                Kind::Question
+            },
+            from,
+            to,
+            body: "text",
+            from_session: "tg7",
+            to_session: "tg8",
+            reply_to,
+            item: None,
+        }
+    }
+
+    fn stored(s: BotSend) -> BotMessage {
+        match s {
+            BotSend::Stored(m) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_make_no_table_and_the_schema_version_stays() {
+        let (_d, db) = db();
+        assert!(db.bot_messages_queued().unwrap().is_empty());
+        assert!(db.bot_threads(10).unwrap().is_empty());
+        assert!(db.bot_message_get(1).unwrap().is_none());
+        assert!(!db.bot_message_claim(1, "tg8").unwrap());
+        assert!(!db.bot_mail_tables_exist());
+        stored(
+            db.bot_message_send(&new("alpha", "beta", None), 4, 8)
+                .unwrap(),
+        );
+        assert!(db.bot_mail_tables_exist());
+        let v: i32 = db
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, CURRENT_SCHEMA_VERSION as i32);
+    }
+
+    #[test]
+    fn replies_stay_in_the_thread_and_count_hops() {
+        let (_d, db) = db();
+        let a = stored(
+            db.bot_message_send(&new("alpha", "beta", None), 4, 8)
+                .unwrap(),
+        );
+        let other = stored(
+            db.bot_message_send(&new("alpha", "beta", None), 4, 8)
+                .unwrap(),
+        );
+        let b = stored(
+            db.bot_message_send(&new("beta", "alpha", Some(a.id)), 4, 8)
+                .unwrap(),
+        );
+        assert_eq!((a.thread, a.hop, a.reply_to), (a.id, 0, None));
+        assert_eq!((b.thread, b.hop, b.reply_to), (a.id, 1, Some(a.id)));
+        assert_eq!(other.thread, other.id);
+        let ids: Vec<i64> = db
+            .bot_thread_messages(a.id)
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![a.id, b.id]);
+        assert_eq!(db.bot_thread_get(a.id).unwrap().unwrap().messages, 2);
+        assert_eq!(db.bot_threads(10).unwrap().len(), 2);
+        assert!(db
+            .bot_message_send(&new("beta", "alpha", Some(99)), 4, 8)
+            .is_err());
+    }
+
+    #[test]
+    fn a_limit_stops_the_thread_once_and_drops_what_waits() {
+        for (hops, messages, why) in [(1, 50, "max_hops = 1"), (50, 2, "max_messages = 2")] {
+            let (_d, db) = db();
+            let send = |m: &NewBotMessage<'_>| db.bot_message_send(m, hops, messages).unwrap();
+            let a = stored(send(&new("alpha", "beta", None)));
+            assert!(db.bot_message_claim(a.id, "tg8").unwrap());
+            assert!(!db.bot_message_claim(a.id, "tg8").unwrap(), "taken once");
+            let b = stored(send(&new("beta", "alpha", Some(a.id))));
+            let stop = |now| BotSend::Stopped {
+                thread: a.id,
+                why: why.into(),
+                now,
+            };
+            assert_eq!(send(&new("alpha", "beta", Some(b.id))), stop(true));
+            assert_eq!(send(&new("beta", "alpha", Some(a.id))), stop(false));
+            assert_eq!(db.bot_thread_messages(a.id).unwrap().len(), 2);
+            assert_eq!(
+                db.bot_message_get(b.id).unwrap().unwrap().state,
+                State::Stopped
+            );
+            assert!(!db.bot_message_claim(b.id, "tg7").unwrap());
+            assert_eq!(
+                db.bot_thread_get(a.id).unwrap().unwrap().stopped.as_deref(),
+                Some(why)
+            );
+        }
+    }
+
+    #[test]
+    fn a_handoff_makes_the_recipients_item_with_the_message_or_not_at_all() {
+        let (_d, db) = db();
+        let mut m = new("alpha", "beta", None);
+        m.kind = Kind::Handoff;
+        m.item = Some(("Fix login", "PR merged", "tg:8"));
+        let a = stored(db.bot_message_send(&m, 1, 2).unwrap());
+        let it = db.item_get(a.item.unwrap()).unwrap().unwrap();
+        assert_eq!((it.bot.as_str(), it.title.as_str()), ("beta", "Fix login"));
+        assert_eq!(it.origin, "tg:8");
+        // Refused by the limit: no second item.
+        stored(
+            db.bot_message_send(&new("beta", "alpha", Some(a.id)), 1, 2)
+                .unwrap(),
+        );
+        m.reply_to = Some(a.id);
+        assert!(matches!(
+            db.bot_message_send(&m, 1, 2).unwrap(),
+            BotSend::Stopped { .. }
+        ));
+        assert_eq!(db.items_list(false, 10).unwrap().len(), 1);
+    }
+}

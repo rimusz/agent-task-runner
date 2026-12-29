@@ -4,6 +4,7 @@ pub(crate) mod auth_probe;
 pub mod automations;
 pub mod bootlog;
 pub(crate) mod bot_lock;
+pub mod bot_mail;
 pub mod bot_move;
 pub(crate) mod bounded_lines;
 pub(crate) mod cache_miss;

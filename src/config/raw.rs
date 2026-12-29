@@ -1,6 +1,6 @@
 use super::defaults::{
-    default_emulator_idle_shutdown_minutes, default_loop_count_slow, default_loop_minutes,
-    default_simulator_idle_shutdown_minutes,
+    default_bot_max_hops, default_bot_max_messages, default_emulator_idle_shutdown_minutes,
+    default_loop_count_slow, default_loop_minutes, default_simulator_idle_shutdown_minutes,
 };
 use super::*;
 
@@ -539,6 +539,9 @@ pub struct RawTelegram {
     /// Reminders and other automations (#402). Absent = off.
     #[serde(default)]
     pub automations: RawAutomations,
+    /// Messages between roster bots (#673). Only with two or more bots.
+    #[serde(default)]
+    pub bot_messages: RawBotMessages,
     /// The assistant's local skills folder (#402). Absent = off.
     #[serde(default)]
     pub skills: RawSkills,
@@ -705,6 +708,30 @@ pub struct RawAutomations {
     /// How often a "tell me when PR … is green" wait checks the pull request. Empty = 5m.
     #[serde(default)]
     pub pr_check_interval: String,
+}
+
+/// `[telegram.bot_messages]` (#673): messages between the roster's bots.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawBotMessages {
+    /// On by default, but only with two or more `[[telegram.bot]]`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Longest chain of answers in one thread after its first message (1-50).
+    #[serde(default = "default_bot_max_hops")]
+    pub max_hops: u32,
+    /// Most messages in one thread (2-50).
+    #[serde(default = "default_bot_max_messages")]
+    pub max_messages: u32,
+}
+
+impl Default for RawBotMessages {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_hops: default_bot_max_hops(),
+            max_messages: default_bot_max_messages(),
+        }
+    }
 }
 
 /// `[telegram.items]` (#402): the durable list of what the assistant took on.

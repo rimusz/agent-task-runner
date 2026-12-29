@@ -635,11 +635,13 @@ pub(super) fn notice_target_of(
     home_target(cfg, bot, usable)
 }
 
-/// True when chat `to` (`tg:<chat>`, `sl:<channel>[/<thread>]`) belongs to
+/// True when chat `to` (`tg:<chat>[/t<topic>]`, `sl:<channel>[/<thread>]`) belongs to
 /// `bot` in `cfg` (`""` = the default assistant). The hub checks it before
 /// it sends a worker's item question (#673).
 pub(crate) fn target_is_bots(cfg: &Config, to: &str, bot: &str) -> bool {
-    super::watch::Target::decode(to)
+    super::parse_tg_target(to)
+        .map(|(chat, _)| super::watch::Target::Telegram(chat))
+        .or_else(|| super::watch::Target::decode(to))
         .is_some_and(|t| cfg.bot_name_for_key(&t.assistant_key_pub()) == bot)
 }
 

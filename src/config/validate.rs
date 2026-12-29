@@ -240,6 +240,7 @@ pub fn serde_tables() -> Vec<SerdeTable> {
         st::<RawWatch>("telegram.watch", false),
         st::<RawItems>("telegram.items", false),
         st::<RawAutomations>("telegram.automations", false),
+        st::<super::raw::RawBotMessages>("telegram.bot_messages", false),
         st::<RawSkills>("telegram.skills", false),
         st::<RawSuggestions>("telegram.suggestions", false),
         st::<RawTelegramAgent>("telegram.agent", false),

@@ -132,6 +132,16 @@ pub(super) fn default_assistant_timeout() -> String {
 pub(super) fn default_assistant_session_max_idle() -> String {
     "1h".into()
 }
+/// `[telegram.bot_messages] max_hops` (#673).
+pub(super) fn default_bot_max_hops() -> u32 {
+    4
+}
+
+/// `[telegram.bot_messages] max_messages` (#673).
+pub(super) fn default_bot_max_messages() -> u32 {
+    8
+}
+
 pub(super) fn default_true() -> bool {
     true
 }

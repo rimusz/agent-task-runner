@@ -631,8 +631,7 @@ A bot with its own Telegram token gets its own long poll (one per token per
 host, like the shared bot); its chats are answered and messaged only through
 that token, and the shared poller skips their updates. Bots on the shared
 token are told apart by chat id. Tasks a bot starts go through the normal
-create path (`/add`, `/code`, `/test`); there is no second queue, and bots do
-not message each other.
+create path (`/add`, `/code`, `/test`); there is no second queue.
 
 Each item records its owner in `items.bot` (`''` = the default assistant). The
 commands take the bot of the chat they came from (`items_cmds::bot_here`); the
@@ -675,6 +674,25 @@ A worker whose chat comes through the hub leaves it to the hub with the bot
 moved. A fired automation is plain text: no turn, no budget, no escalation
 class, no item. With no roster every row is the default assistant's and the
 path is the one from before.
+
+Messages between bots (part 4, only with two or more;
+[CONFIG.md](CONFIG.md#messages-between-bots)): the `ATR: /ask`, `/handoff` and
+`/reply` lines of a roster bot's answer go to `telegram::bot_mail_cmds`. It
+stores the message, its thread and a handoff's item in one transaction
+(`Db::bot_message_send`; tables `bot_messages` and `bot_threads`, made on the
+first message), shows it in the recipient's chat through that bot's token
+(`telegram::send_as_bot`) and queues a turn there with message source `bot`.
+That turn is an ordinary chat turn, so persona, memory, items, provider and
+budget are the recipient's. While its chat is busy or its budget is used the
+row stays `queued`, and the notify tick (`bot_mail_cmds::on_tick`) delivers
+it: one message per turn, claimed before the turn is queued, so at most once.
+The turn's first line names the message (`## Bot message #3`). From it the
+reply path knows which message a run handled (`handled_by`, also through the
+`/diag` rounds of that turn), and anything the run sends is stored as a
+follow-up in that thread, one hop further. `max_hops` and `max_messages` are
+checked in the same transaction; a message past one stops the thread, and
+each bot of it is told in its own chat. `Db::bot_threads` and
+`Db::bot_thread_messages` read the threads for a list.
 
 Escalation rules (#676, [CONFIG.md](CONFIG.md#escalation-rules)): a bot's
 `escalation` table maps an action class (`start_task`, `open_pr`, `push`,

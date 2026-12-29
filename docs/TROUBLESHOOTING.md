@@ -542,6 +542,16 @@ owner's env var, ok/warn/fail and days left without printing values.
   a bot of that name is back. `automations: no chat of its bot to tell` in
   `atr logs`: its chat moved to another bot and its own bot has no chat a
   notice may go to.
+- Messages between roster bots ([CONFIG.md](CONFIG.md#messages-between-bots)):
+  `🛑 Thread #<n> between assistants stopped` means the thread reached
+  `max_hops` or `max_messages`; write to either bot to start a new one, or
+  raise the limit under `[telegram.bot_messages]`. `✉️ Not sent: …` says why:
+  no such bot in the roster, the bot itself, a stopped thread, or `has no chat
+  to read it in` (its front end is off here, or owners are listed and none of
+  its chats is an owner's; an owner's Slack DM counts once the owner has
+  written there). `reads it later` means the other bot is busy or over its
+  daily budget; it gets the message when it is free. A bot that never writes
+  to another: the roster has one bot, or `enabled = false`.
 - A roster bot answers `⛔ Not done: <bot> may not …`: its `escalation` rule
   for that class is `deny`; do it yourself or change the rule. A bot with
   `start_task = "allow"` still shows a Confirm card: the chat is not an

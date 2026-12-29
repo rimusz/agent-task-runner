@@ -47,7 +47,7 @@ const ITEMS_TABLES: &str = r#"
 /// Create the items tables when they are missing, all three in one
 /// transaction: a crash part way leaves none of them, never `items` alone.
 /// Only the write paths call it.
-fn ensure_items_tables(conn: &Connection) -> Result<()> {
+pub(super) fn ensure_items_tables(conn: &Connection) -> Result<()> {
     // All three, so a set left partial by an older build is completed.
     if items_table_count(conn)? != 3 {
         let tx = conn.unchecked_transaction()?;
@@ -122,6 +122,36 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     })
 }
 
+/// One new item row of `bot`, `in progress`; the tables exist already. On
+/// its own so a handoff between bots (#673) can make it in the transaction
+/// that stores the message.
+pub(super) fn insert_item(
+    conn: &Connection,
+    bot: &str,
+    title: &str,
+    done_means: &str,
+    origin: &str,
+) -> Result<i64> {
+    let title = items::clean(title, items::TITLE_MAX);
+    anyhow::ensure!(!title.is_empty(), "an item needs a title");
+    let done_means = items::clean(done_means, items::TEXT_MAX);
+    let origin = items::clean(origin, items::REF_MAX);
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO items (title, done_means, status, origin, created, updated, bot)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+        params![
+            title,
+            done_means,
+            Status::InProgress.as_str(),
+            origin,
+            now,
+            bot
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
 impl Db {
     /// A new item of `bot`, `in progress`, linked to `reference`, in one
     /// transaction: no item without its link.
@@ -181,26 +211,9 @@ impl Db {
         done_means: &str,
         origin: &str,
     ) -> Result<i64> {
-        let title = items::clean(title, items::TITLE_MAX);
-        anyhow::ensure!(!title.is_empty(), "an item needs a title");
-        let done_means = items::clean(done_means, items::TEXT_MAX);
-        let origin = items::clean(origin, items::REF_MAX);
-        let now = now_rfc3339();
         let conn = self.lock();
         ensure_items_tables(&conn)?;
-        conn.execute(
-            "INSERT INTO items (title, done_means, status, origin, created, updated, bot)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-            params![
-                title,
-                done_means,
-                Status::InProgress.as_str(),
-                origin,
-                now,
-                bot
-            ],
-        )?;
-        Ok(conn.last_insert_rowid())
+        insert_item(&conn, bot, title, done_means, origin)
     }
 
     pub fn item_get(&self, id: i64) -> Result<Option<Item>> {
