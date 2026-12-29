@@ -156,6 +156,16 @@ fn automation_route(
     cfg: &Config,
     a: &crate::automations::Automation,
 ) -> Option<(watch::Target, Config)> {
+    // With a roster, the bots and chats as they are at this send, not as
+    // the caller's copy had them: a reload during a tick may have moved a
+    // chat. Without one, the caller's config as before.
+    let live;
+    let cfg = if cfg.has_bots() || shared.config.read().has_bots() {
+        live = shared.config.snapshot();
+        &live
+    } else {
+        cfg
+    };
     let target = items_cmds::notice_target_of(cfg, &a.origin, &a.bot, |t| {
         items_cmds::deliverable(shared, cfg, t)
     });
@@ -197,7 +207,7 @@ pub(crate) fn send_automation(
     let Some((target, as_bot)) = automation_route(shared, cfg, a) else {
         return;
     };
-    if leave_automation_to_hub(shared, cfg, a, &target, text) {
+    if leave_automation_to_hub(shared, &as_bot, a, &target, text) {
         return;
     }
     #[cfg(test)]
@@ -222,7 +232,7 @@ pub(crate) fn send_automation_async(
             return;
         };
         // Held for the hub's bot here (a db write), not on the thread.
-        if leave_automation_to_hub(shared, cfg, a, &target, text) {
+        if leave_automation_to_hub(shared, &as_bot, a, &target, text) {
             return;
         }
         let text = text.to_string();

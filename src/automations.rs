@@ -279,7 +279,8 @@ pub fn on_tick(shared: &crate::app::Shared) {
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         fire_due(shared, &cfg)?;
         fire_every(shared, &cfg)?;
-        check_prs(shared, &cfg)
+        check_prs(shared, &cfg)?;
+        catch_up_task_waits(shared, &cfg)
     }));
     let err = match run {
         Ok(Ok(())) => return,
@@ -818,6 +819,61 @@ pub fn task_message(
     Some(format!("🔔 #{} {line}{note}\n/task {key}", a.id))
 }
 
+/// The roster bots' `/when task` waits whose task has already ended (#673):
+/// its end event came while the wait's bot was gone from the config, so the
+/// event hook skipped it, and the event is not sent again. Told now, once,
+/// from the task's state. The default assistant's waits are left to the
+/// event hook as before, so without a roster this reads nothing.
+fn catch_up_task_waits(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
+    let bots: Vec<&str> = cfg.telegram.bots.iter().map(|b| b.name.as_str()).collect();
+    if bots.is_empty() {
+        return Ok(());
+    }
+    for a in shared
+        .db
+        .automations_waiting(Kind::WhenTask, None, &bots)?
+        .into_iter()
+        .take(FIRE_PER_TICK)
+    {
+        let Some(task) = shared.db.get_task(&a.spec)? else {
+            continue;
+        };
+        let Some((event, body)) = ended_event(&task) else {
+            continue;
+        };
+        let Some(text) = task_message(&a, event, &body, &task) else {
+            continue;
+        };
+        if shared
+            .db
+            .automation_fired(a.id, a.next_at.as_deref(), None)?
+        {
+            crate::telegram::send_automation(shared, cfg, &a, &text);
+        }
+    }
+    Ok(())
+}
+
+/// The end event a resting task sent, read back from its state, with a
+/// one-line body; `None` while it has not ended.
+fn ended_event(task: &crate::db::Task) -> Option<(crate::notify::Event, String)> {
+    use crate::notify::Event;
+    let event = match task.status.as_str() {
+        "waiting" | "done" => Event::Finished,
+        "failed" => Event::Failed,
+        "needs_attention" => Event::NeedsAttention,
+        "cancelled" => Event::Cancelled,
+        _ => return None,
+    };
+    let body = [&task.hold_reason, &task.retry_reason, &task.result_text]
+        .into_iter()
+        .filter_map(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+        .next()
+        .map(|l| clean(l, 200))
+        .unwrap_or_else(|| format!("see /task {}", task.key));
+    Some((event, body))
+}
+
 /// Task events for `/when task` waits (called from `scheduler::notify_run`,
 /// after items). Off, this returns at once. On, it never fails or panics
 /// into the scheduler, and sends on its own thread.
@@ -841,9 +897,10 @@ pub fn on_task_event(
         cfg
     };
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-        for a in shared
-            .db
-            .automations_waiting(Kind::WhenTask, &task.key, &sending_bots(route))?
+        for a in
+            shared
+                .db
+                .automations_waiting(Kind::WhenTask, Some(&task.key), &sending_bots(route))?
         {
             let Some(text) = task_message(&a, event, body, task) else {
                 continue;

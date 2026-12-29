@@ -332,3 +332,43 @@ fn a_removed_bots_automation_waits_for_the_bot_to_come_back() {
         ("tg:7", "alpha")
     );
 }
+
+/// A task that ends while its wait's bot is gone from the config: the event
+/// hook skips the wait, and once the bot is back the tick tells it once,
+/// from the task's state.
+#[test]
+fn a_task_wait_whose_bot_was_away_at_the_end_is_told_when_it_is_back() {
+    let shared = roster();
+    shared.db.upsert_task("away-k1", "/r", None).unwrap();
+    shared.db.set_status("away-k1", "running").unwrap();
+    say(&shared, 8, "/when task away-k1");
+    let beta = shared.config.write().telegram.bots.remove(1);
+    let mut task = shared.db.get_task("away-k1").unwrap().unwrap();
+    task.status = "waiting".into();
+    shared.db.set_status("away-k1", "waiting").unwrap();
+    let cfg = shared.config.snapshot();
+    crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Finished, "", &task);
+    crate::automations::on_tick(&shared);
+    assert!(sent().is_empty());
+    assert_eq!(automation(&shared, 1).state, State::Active);
+    shared.config.write().telegram.bots.push(beta);
+    crate::automations::on_tick(&shared);
+    let out = sent();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        (out[0].target.as_str(), out[0].bot.as_str()),
+        ("tg:8", "beta")
+    );
+    assert_eq!(out[0].token.as_deref(), Some("tok-beta-auto"));
+    assert_eq!(out[0].text, "🔔 #1 ✅ task away-k1 finished\n/task away-k1");
+    crate::automations::on_tick(&shared);
+    assert!(sent().is_empty(), "told once");
+    assert_eq!(automation(&shared, 1).state, State::Done);
+    // A wait on a task that is still running is left alone.
+    shared.db.upsert_task("away-k2", "/r", None).unwrap();
+    shared.db.set_status("away-k2", "running").unwrap();
+    say(&shared, 8, "/when task away-k2");
+    crate::automations::on_tick(&shared);
+    assert!(sent().is_empty());
+    assert_eq!(automation(&shared, 2).state, State::Active);
+}

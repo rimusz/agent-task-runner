@@ -1897,11 +1897,19 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   it has one, with the config as that bot sees it (persona, memory folder,
   provider). It is still plain text with no LLM turn, so it uses none of the
   bot's daily budget, has no escalation class and touches no item. If its
-  chat has moved to another bot since, it goes to a chat of its own bot (as
-  an item question does), or nowhere when it has none (`automations: no chat
-  of its bot to tell` in the log). One of a bot removed from the config stays
-  active and unsent until a bot of that name is back. `atr doctor` still
-  counts the automations of all bots together.
+  chat has moved to another bot since, it goes to a chat of its own bot: its
+  first Telegram chat, else its first Slack entry (with owners listed, only
+  an owner's Telegram chat of that bot), as an item question does. When the
+  bot has no such chat it is not sent and counts as sent all the same (a
+  reminder ends, a repeating one moves to its next time; `automations: no
+  chat of its bot to tell` in the log). One of a bot removed from the config
+  stays active and unsent until a bot of that name is back; a `/when task`
+  wait whose task ended in the meantime is told then, once. A command typed
+  in a chat acts for the chat's bot; an `ATR:` line acts for the bot the
+  reply's run ran as, so if the chat moved to another bot during that run,
+  the automation is the old bot's and the chat's typed `/automations` does
+  not list it. `atr doctor` still counts the automations of all bots
+  together.
 - **Shared:** skills (`[telegram.skills]`), the shared brain, owners, the
   automations settings, and the items, watch and suggestions settings. Each bot has its own memory
   folder and its own workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`).

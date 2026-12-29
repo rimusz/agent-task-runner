@@ -535,14 +535,14 @@ Assistant turn rules (#400, `src/telegram/turn.rs`):
   runs from `notify_batch::flush_due`, the bot's notify tick: off it
   returns before any read; on it takes the due rows (`next_at` passed),
   marks each fired (`Db::automation_fired`, only an active row) and then
-  sends `⏰ Reminder #n: …` with `telegram::send_to_origin`. It runs under
+  sends `⏰ Reminder #n: …` with `telegram::send_automation`. It runs under
   `catch_unwind`; an error goes to the log and `meta`
   (`automations.last_error`) for doctor. `parse_when` reads the time in
   the display zone (`DisplayTz::instant`). Waits: `/when task` rows
   (`kind = when_task`, `spec` = the key) are ended by
   `automations::on_task_event`, called from `scheduler::notify_run` after
   the items hook (off: returns at once; on: `catch_unwind`, sends through
-  `send_to_origin_async` on its own thread). `/when pr` rows (`when_pr`,
+  `send_automation_async` on its own thread). `/when pr` rows (`when_pr`,
   `spec` = the URL, `next_at` = the next check) are checked by the tick
   (`check_prs`: `gh pr view --json state,headRefOid,statusCheckRollup`,
   `pr_outcome_from_json`), at most 3 a tick, and rescheduled by
@@ -656,10 +656,15 @@ the run ran as (`ATR:` lines), and `/automations` / `/automation` read only
 that bot's (`Db::automations_list_of`, `automations_list_from`). The notify
 tick and the task-event hook read due rows only of the bots in the config
 (`automations::sending_bots`), so one of a removed bot waits, unsent, without
-holding up the others. Each is sent by `telegram::send_automation`: to its
-origin while that chat still belongs to its bot, else to a chat of that bot
-(`items_cmds::notice_target_of`), with the config as the bot sees it
-(`Config::for_bot`), so an own-token bot's chat hears it through that token.
+holding up the others. A `/when task` wait whose end event came while its
+bot was gone is told by the tick once the bot is back
+(`automations::catch_up_task_waits`: roster bots' waits on a resting task,
+the event read back from the task's status). Each is sent by
+`telegram::send_automation`, routed with the config as it is at that send:
+to its origin while that chat still belongs to its bot, else to a chat of
+that bot (`items_cmds::notice_target_of`), with the config as the bot sees
+it (`Config::for_bot`), so an own-token bot's chat hears it through that
+token.
 A worker whose chat comes through the hub leaves it to the hub with the bot
 (`hub_report::leave_bot_notice_to_hub`), and the hub drops it if the chat has
 moved. A fired automation is plain text: no turn, no budget, no escalation
