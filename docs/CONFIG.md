@@ -2094,6 +2094,42 @@ daily_tasks = 5           # tasks started from its chats a day (/add, /code, /te
   `turns`, `tokens` and `tasks` as `{used, limit, percent, warn}` (`limit` is
   `null` for no limit) plus `stopped` (the limits at 100%).
 
+### Roster page
+
+With at least one `[[telegram.bot]]` the [dashboard](#dashboard) has one more
+read-only page, `/roster` (#673), linked as **Assistants** at the top of the
+hub dashboard and of this machine's page. No setting of its own: without a
+roster it is 404, there is no link, and the other pages are unchanged.
+
+- **One card per bot:** its name, what it used today (against its
+  [budget](#per-bot-daily-budgets) when it has one), its chats with when each
+  was last active, its open items (those that need you first), its active
+  automations and the last tasks started from its chats. At most 8 items,
+  automations and tasks are listed, then how many more. The default assistant has no card; its
+  items stay in the dashboard's Items box.
+- **Messages between assistants** (while [they can message each
+  other](#messages-between-bots)): the 30 threads that changed last. Each opens
+  on a page of its own, `/roster/thread/<n>`: every message in full with who
+  wrote to whom, its type (question, handoff, reply), whether it was delivered,
+  and how far the thread is from `max_hops` and `max_messages`, or which limit
+  stopped it.
+- **On a phone** it is one column with no sideways scroll. Open it in the
+  phone's browser and use "Add to Home Screen"; it then opens like an app.
+  `/roster` reloads every 30 seconds. A thread page does not, so it keeps your
+  place; tap Refresh.
+- **Who can read it:** whoever can read the dashboard. It has no login of its
+  own, and it answers on the same listeners (`listen`, `[dashboard] bind`) with
+  the same `Host` check. It shows chat ids and the full text the bots write to
+  each other. Secret values atr knows and token-shaped text are blanked, but a
+  bot can write something private that looks like neither, so keep the
+  dashboard on your tailnet ([REMOTE-ACCESS.md](REMOTE-ACCESS.md)). `[dashboard] enabled = false` turns it
+  off with the rest.
+- **Where:** on the process that runs the bots, since it reads that process's
+  state db. With the bots in the hub service or in a single process that is
+  `/roster` beside its dashboard. With the bots in the worker service of a
+  split host it needs `[dashboard] worker_page = true` and answers only on that
+  machine, like `/machine`.
+
 ### Slack (`[slack]`)
 
 Optional Slack transport for the same atr assistant agent (`[telegram.agent]` / `[telegram.assistant]`) plus a Slack alert sink beside Telegram and `[notify.tincan]`. Off by default (`enabled = false`).

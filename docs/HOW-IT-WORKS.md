@@ -724,6 +724,17 @@ checked after every run of a bot's chat or task ends. A bot with no limit is
 never read, so a setup without budgets does exactly what it did before.
 `dashboard.json` `roster_budgets` shows each bot's usage against its budget.
 
+The roster page (part 5, [CONFIG.md](CONFIG.md#roster-page)) is HTML built on
+the server (`src/roster_page.rs`), with no script, no form and no JSON route.
+`GET /roster` reads each bot's rows from the state db (`Db::bot_task_rows`,
+`items_list_of`, `automations_list_of`, and the
+`roster_budgets` numbers) and the thread list; `GET /roster/thread/<n>` reads
+one thread. `dashboard::roster` answers for the same requests as
+`dashboard.json`. A list that cannot be read says so instead of showing as
+empty. The link on the hub and machine pages is put in when the page is served
+(`roster_page::with_link`), so with no roster those pages are the built-in
+files byte for byte.
+
 ## Tincan notifications
 
 `[notify.tincan]` is a second sink beside Telegram. It reuses the same

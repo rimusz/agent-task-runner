@@ -634,6 +634,19 @@ impl Db {
         Ok(())
     }
 
+    /// Every task row of roster bot `bot` (#673), its chat sessions and the
+    /// tasks started from its chats, newest change first: key, status and last
+    /// change only, so a long history stays cheap to read.
+    pub fn bot_task_rows(&self, bot: &str) -> Result<Vec<(String, String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT key, status, updated FROM tasks
+             WHERE bot = ?1 AND role != '{REFLECT_ROLE}' ORDER BY updated DESC"
+        ))?;
+        let rows = stmt.query_map(params![bot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// A task's source repo / workspace path. Does not touch `updated`.
     pub fn set_task_repo(&self, key: &str, repo: &str) -> Result<()> {
         let conn = self.lock();

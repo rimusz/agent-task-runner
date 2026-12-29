@@ -569,6 +569,14 @@ owner's env var, ok/warn/fail and days left without printing values.
   shows each bot's usage; the owner got an alert at 80% and at 100%
   ([CONFIG.md](CONFIG.md#per-bot-daily-budgets)). A bot whose provider
   reports no usage never reaches a token limit.
+- `/roster` answers 404 or the dashboard has no **Assistants** link: that
+  process has no `[[telegram.bot]]` in its config. On a split host the page is
+  on the service that runs the bots; when that is the worker, set `[dashboard]
+  worker_page = true` and open `http://127.0.0.1:<port>/roster` on that machine
+  ([CONFIG.md](CONFIG.md#roster-page)); the worker's small page at `/` never
+  has the link, its `/machine` page does. Reload an open dashboard after adding
+  the first bot. No "Messages between assistants" part: the roster has one bot,
+  or `[telegram.bot_messages] enabled = false`.
 - Bot silent, and `atr logs` shows `another atr process on this host already
   receives for this bot token`: the same token is turned on in two configs
   (on a host with a hub service, usually `config.toml` and `hub.toml`). Only

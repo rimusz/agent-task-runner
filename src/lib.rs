@@ -80,6 +80,7 @@ pub mod reset;
 pub(crate) mod retry;
 pub(crate) mod review;
 pub mod rfc3339;
+pub(crate) mod roster_page;
 pub(crate) mod runner;
 pub(crate) mod runnerlock;
 pub mod scheduler;

@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PAGE: &str = include_str!("../hub_dashboard.html");
+/// The roster link goes in front of this, first in the top bar's tools.
+const ROSTER_LINK_BEFORE: &str = "<span class=\"rangepick\" id=\"range\">";
 /// A worker read older than this is fetched again when the page asks.
 pub const REFRESH: Duration = Duration::from_secs(10);
 /// How long a page waits for its worker reads before it answers with what
@@ -267,7 +269,9 @@ pub fn settle(snaps: &mut HashMap<String, Snap>, now: Timestamp, down_after: Dur
     }
 }
 
-pub async fn page() -> Response {
+/// The hub dashboard; `roster` adds the link to the assistant roster (#673).
+pub fn page(roster: bool) -> Response {
+    let page = crate::roster_page::with_link(PAGE, ROSTER_LINK_BEFORE, roster).into_owned();
     (
         StatusCode::OK,
         [
@@ -280,7 +284,7 @@ pub async fn page() -> Response {
                 "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
             ),
         ],
-        Html(PAGE),
+        Html(page),
     )
         .into_response()
 }
@@ -3215,7 +3219,7 @@ fn no_meter_reason(cfg: &Config, name: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// `sent back to app-bot (2), other-bot (1)` over the rows' `sent_back`
 /// owners; `None` when there are none (#424).

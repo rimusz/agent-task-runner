@@ -137,7 +137,10 @@ const NO_FULL_PAGE_WORKER: &str = "no full dashboard on a worker: open the hub d
 const WORKER_LOCAL_ONLY: &str = "a worker's page answers on the machine itself only (http://127.0.0.1:<port>/); open the hub dashboard (this machine still answers /status)";
 const LOCAL_ONLY: &str = "this machine's page answers on the machine itself only (http://127.0.0.1:<port>/machine); the hub dashboard shows every machine";
 
-fn machine_page() -> Response {
+/// This machine's full page; with an assistant roster (#673) it links to it.
+fn machine_page(shared: &Shared) -> Response {
+    let roster = shared.config.read().has_bots();
+    let page = crate::roster_page::with_link(PAGE, "</header>", roster).into_owned();
     (
         StatusCode::OK,
         [
@@ -150,7 +153,7 @@ fn machine_page() -> Response {
                 "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
             ),
         ],
-        Html(PAGE),
+        Html(page),
     )
         .into_response()
 }
@@ -166,8 +169,8 @@ const OFF: &str = "dashboard disabled";
 /// [`is_local`] for the request.
 pub async fn page(shared: std::sync::Arc<Shared>, local: bool) -> Response {
     match surface_of(&shared) {
-        Surface::Hub => crate::hub::dash::page().await,
-        Surface::Machine => machine_page(),
+        Surface::Hub => crate::hub::dash::page(shared.config.read().has_bots()),
+        Surface::Machine => machine_page(&shared),
         Surface::Worker { full } if local => crate::worker_page::response(shared, full).await,
         Surface::Worker { .. } => not_here(WORKER_LOCAL_ONLY),
         Surface::Off => not_here(OFF),
@@ -178,12 +181,26 @@ pub async fn page(shared: std::sync::Arc<Shared>, local: bool) -> Response {
 /// that keeps it (`[dashboard] worker_page`), it answers local requests only.
 pub async fn machine(shared: &Shared, local: bool) -> Response {
     match surface_of(shared) {
-        Surface::Machine => machine_page(),
+        Surface::Machine => machine_page(shared),
         Surface::Worker { full: false } => not_here(NO_FULL_PAGE_WORKER),
-        Surface::Hub | Surface::Worker { full: true } if local => machine_page(),
+        Surface::Hub | Surface::Worker { full: true } if local => machine_page(shared),
         Surface::Hub | Surface::Worker { full: true } => not_here(LOCAL_ONLY),
         Surface::Off => not_here(OFF),
     }
+}
+
+/// `GET /roster` and `GET /roster/thread/<id>` (#673): the assistant roster
+/// of this process, for whoever may read its `dashboard.json`. 404 without a
+/// roster.
+pub async fn roster(shared: std::sync::Arc<Shared>, thread: Option<i64>, local: bool) -> Response {
+    match surface_of(&shared) {
+        Surface::Hub | Surface::Machine => {}
+        Surface::Worker { full: true } if local => {}
+        Surface::Worker { full: true } => return not_here(LOCAL_ONLY),
+        Surface::Worker { full: false } => return not_here(NO_FULL_PAGE_WORKER),
+        Surface::Off => return not_here(OFF),
+    }
+    crate::roster_page::response(shared, thread).await
 }
 
 /// `GET /hub.json`: the hub dashboard's data. Hubs only.
@@ -1226,6 +1243,13 @@ pub(crate) fn collect_secrets_with_path(
         "MOONSHOT_API_KEY",
         "DASHSCOPE_API_KEY",
         "MIMO_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "CURSOR_API_KEY",
+        "ZAI_API_KEY",
+        "MINIMAX_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
     ];
     for env_name in cfg.github.tokens.values() {
         names.push(env_name.as_str());
