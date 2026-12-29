@@ -94,6 +94,7 @@ or custom dates. Say "in the last 24 hours", never "today"; there is no
 | Which hosts are behind the hub? | `worker list`, `doctor` | `atr <version> (behind the hub)` per worker, `hub version <worker>` warnings |
 | Why did a worker not follow the hub's version? | `status`, `doctor` on that worker | `follow hub:` line (busy, waiting for the slot, `upgrade_hold`, held by release notes, failed and backing off 6 h) |
 | Is GitHub intake off? | `status`, `doctor` | `github=off` / `paused`, token expiry |
+| Codex non-OpenAI endpoint returns HTTP 400 on `web_search`? | `providers`, `logs --task <key>` | `knowledge/docs/TROUBLESHOOTING.md` ("Codex on a non-OpenAI endpoint returns HTTP 400 on `web_search`"): atr defaults `-c web_search="disabled"` when `config_overrides` sets a non-OpenAI `base_url`; set `web_search = "disabled"` explicitly if the endpoint lives only in `~/.codex/config.toml` |
 
 ## Chat commands
 

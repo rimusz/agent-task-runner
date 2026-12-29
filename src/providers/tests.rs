@@ -1831,7 +1831,23 @@ fn codex_non_openai_base_url_defaults_web_search_disabled() {
         ),
         (
             "override",
-            &["model_providers.local.base_url = \"http://host-a:8000/v1\""],
+            &[
+                "model_provider=\"local\"",
+                "model_providers.local.base_url = \"http://host-a:8000/v1\"",
+            ],
+        ),
+        (
+            "override",
+            &["model_providers.openai.base_url = \"http://host-a:8000/v1\""],
+        ),
+        // A newline-separated trailing assignment inside a single override
+        // must not be treated as an explicit web_search choice.
+        (
+            "override",
+            &[
+                "model_provider=\"local\"",
+                "model_providers.local={name=\"local\",base_url=\"http://127.0.0.1:8091/v1\",wire_api=\"responses\"}\nweb_search=\"live\"",
+            ],
         ),
         ("override", &["openai_base_url=\"http://host-a:8000/v1\""]),
         ("override", &["base_url=\"https://api.example.com/v1\""]),
@@ -1951,6 +1967,16 @@ fn codex_openai_or_unset_base_url_leaves_web_search_unchanged() {
         &[
             "model_provider=\"spark\"",
             "openai_base_url=\"http://127.0.0.1:8091/v1\"",
+        ],
+        // Spare local provider URL with no model_provider selected (default
+        // remains built-in openai) leaves web_search unchanged.
+        &["model_providers.local.base_url=\"http://127.0.0.1:8091/v1\""],
+        // Whole-table replacement without base_url invalidates an earlier
+        // local base_url for that provider.
+        &[
+            "model_provider=\"local\"",
+            "model_providers.local.base_url=\"http://127.0.0.1:8091/v1\"",
+            "model_providers.local={name=\"local\",wire_api=\"responses\"}",
         ],
         // Later dotted override overrides an earlier inline-table local URL.
         &[

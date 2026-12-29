@@ -277,14 +277,9 @@ fn codex_override_strings<'a>(p: &'a Provider) -> Vec<&'a str> {
 }
 
 fn codex_override_has_key(p: &Provider, key: &str) -> bool {
-    codex_override_strings(p).into_iter().any(|ov| {
-        if let Ok(table) = toml::from_str::<toml::Table>(ov) {
-            if table.contains_key(key) {
-                return true;
-            }
-        }
-        ov.split_once('=').is_some_and(|(k, _)| k.trim() == key)
-    })
+    codex_override_strings(p)
+        .into_iter()
+        .any(|ov| ov.split_once('=').is_some_and(|(k, _)| k.trim() == key))
 }
 
 fn unquote_toml_str(v: &str) -> &str {
@@ -298,97 +293,125 @@ fn unquote_toml_str(v: &str) -> &str {
     }
 }
 
-fn model_provider_base_url_id(key: &str) -> Option<&str> {
+/// Parse a single `-c` override value as TOML (handling escaped strings and
+/// inline tables), falling back to unquoted Codex CLI shorthand. Only the
+/// single assigned value is read; any trailing newline-separated assignment is
+/// never interpreted as another key.
+fn parse_codex_override_value(raw_val: &str) -> toml::Value {
+    let trimmed = raw_val.trim();
+    if let Ok(mut table) = toml::from_str::<toml::Table>(&format!("v = {trimmed}")) {
+        if let Some(v) = table.remove("v") {
+            return v;
+        }
+    }
+    toml::Value::String(unquote_toml_str(trimmed).to_string())
+}
+
+fn parse_single_toml_key_segment(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+        if let toml::Value::String(decoded) = parse_codex_override_value(s) {
+            return (!decoded.is_empty()).then_some(decoded);
+        }
+        return None;
+    }
+    if s.contains('.') || s.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn model_provider_base_url_id(key: &str) -> Option<String> {
     let rest = key
         .strip_prefix("model_providers.")?
         .strip_suffix(".base_url")?;
-    let id = unquote_toml_str(rest);
-    (!id.is_empty()).then_some(id)
+    parse_single_toml_key_segment(rest)
+}
+
+fn model_provider_table_id(key: &str) -> Option<String> {
+    let rest = key.strip_prefix("model_providers.")?;
+    parse_single_toml_key_segment(rest)
 }
 
 enum CodexBaseUrlEntry {
-    Provider { id: String, url: String },
-    OpenAiAlias(String),
-    Bare(String),
+    /// `url = None` means the provider table was replaced without a `base_url`,
+    /// invalidating any earlier URL for that provider.
+    Provider {
+        id: String,
+        url: Option<String>,
+    },
+    OpenAiAlias(Option<String>),
+    Bare(Option<String>),
 }
 
 /// Effective `base_url` configured on a Codex provider via `config_overrides`
 /// (or `-c`/`--config` in `args`/`extra_args`), if any.
 ///
-/// Parses each override as TOML first (handling escaped strings and inline
+/// Parses each override's value as TOML (handling escaped strings and inline
 /// tables such as `model_providers.local={base_url="..."}`), falling back to
-/// `key=value` splitting for unquoted Codex CLI shorthand.
+/// unquoted Codex CLI shorthand.
 ///
-/// When `model_provider` is explicitly selected, only URLs that apply to that
-/// provider are considered (`openai_base_url` applies only to the built-in
-/// `openai` provider).
+/// When `model_provider` is omitted, Codex defaults to the built-in `openai`
+/// provider, so only URLs that apply to the active provider are considered
+/// (`openai_base_url` applies only to `openai`).
 fn codex_base_url(p: &Provider) -> Option<String> {
     let mut active_provider: Option<String> = None;
     let mut entries: Vec<CodexBaseUrlEntry> = Vec::new();
 
     for ov in codex_override_strings(p) {
-        if let Ok(table) = toml::from_str::<toml::Table>(ov) {
-            if let Some(s) = table.get("model_provider").and_then(|v| v.as_str()) {
+        let Some((raw_key, raw_val)) = ov.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = parse_codex_override_value(raw_val);
+        if key == "model_provider" {
+            if let Some(s) = val.as_str() {
                 active_provider = Some(s.to_string());
             }
-            if let Some(s) = table.get("openai_base_url").and_then(|v| v.as_str()) {
-                entries.push(CodexBaseUrlEntry::OpenAiAlias(s.to_string()));
-            }
-            if let Some(s) = table.get("base_url").and_then(|v| v.as_str()) {
-                entries.push(CodexBaseUrlEntry::Bare(s.to_string()));
-            }
-            if let Some(providers) = table.get("model_providers").and_then(|v| v.as_table()) {
-                for (id, val) in providers {
-                    if let Some(url) = val
-                        .as_table()
-                        .and_then(|t| t.get("base_url"))
-                        .and_then(|v| v.as_str())
-                    {
-                        entries.push(CodexBaseUrlEntry::Provider {
-                            id: id.clone(),
-                            url: url.to_string(),
-                        });
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some((k, v)) = ov.split_once('=') {
-            let k = k.trim();
-            let v = unquote_toml_str(v);
-            if k == "model_provider" {
-                active_provider = Some(v.to_string());
-            } else if k == "openai_base_url" {
-                entries.push(CodexBaseUrlEntry::OpenAiAlias(v.to_string()));
-            } else if k == "base_url" {
-                entries.push(CodexBaseUrlEntry::Bare(v.to_string()));
-            } else if let Some(id) = model_provider_base_url_id(k) {
-                entries.push(CodexBaseUrlEntry::Provider {
-                    id: id.to_string(),
-                    url: v.to_string(),
-                });
+        } else if key == "openai_base_url" {
+            entries.push(CodexBaseUrlEntry::OpenAiAlias(
+                val.as_str().map(str::to_string),
+            ));
+        } else if key == "base_url" {
+            entries.push(CodexBaseUrlEntry::Bare(val.as_str().map(str::to_string)));
+        } else if let Some(id) = model_provider_base_url_id(key) {
+            entries.push(CodexBaseUrlEntry::Provider {
+                id,
+                url: val.as_str().map(str::to_string),
+            });
+        } else if let Some(id) = model_provider_table_id(key) {
+            if let Some(tbl) = val.as_table() {
+                let url = tbl
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                entries.push(CodexBaseUrlEntry::Provider { id, url });
             }
         }
     }
 
-    let url = match active_provider.as_deref() {
-        Some("openai") => entries.iter().rev().find_map(|e| match e {
-            CodexBaseUrlEntry::Provider { id, url } if id == "openai" => Some(url.as_str()),
-            CodexBaseUrlEntry::OpenAiAlias(url) | CodexBaseUrlEntry::Bare(url) => {
-                Some(url.as_str())
-            }
-            _ => None,
+    let latest = match active_provider.as_deref().unwrap_or("openai") {
+        "openai" => entries.iter().rev().find(|e| match e {
+            CodexBaseUrlEntry::Provider { id, .. } => id == "openai",
+            CodexBaseUrlEntry::OpenAiAlias(_) | CodexBaseUrlEntry::Bare(_) => true,
         }),
-        Some(active) => entries.iter().rev().find_map(|e| match e {
-            CodexBaseUrlEntry::Provider { id, url } if id == active => Some(url.as_str()),
-            CodexBaseUrlEntry::Bare(url) => Some(url.as_str()),
-            _ => None,
+        active => entries.iter().rev().find(|e| match e {
+            CodexBaseUrlEntry::Provider { id, .. } => id == active,
+            CodexBaseUrlEntry::Bare(_) => true,
+            CodexBaseUrlEntry::OpenAiAlias(_) => false,
         }),
-        None => entries.last().map(|e| match e {
+    };
+
+    let url = match latest {
+        Some(
             CodexBaseUrlEntry::Provider { url, .. }
             | CodexBaseUrlEntry::OpenAiAlias(url)
-            | CodexBaseUrlEntry::Bare(url) => url.as_str(),
-        }),
+            | CodexBaseUrlEntry::Bare(url),
+        ) => url.as_deref(),
+        None => None,
     };
 
     url.map(str::trim)
