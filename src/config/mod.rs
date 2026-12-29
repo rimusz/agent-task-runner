@@ -21,37 +21,37 @@ use std::time::Duration;
 pub use bots::{valid_bot_name, AssistantBot, BotBudget, DEFAULT_BOT};
 use defaults::{
     default_agent_name, default_assistant_session_max_idle, default_assistant_timeout, default_at,
-    default_avoidable_miss_warn_rate, default_branch, default_branch_prefix, default_cache_warn,
-    default_checklist_bytes, default_cooldown, default_dashboard_bind, default_degraded_stall,
-    default_gc_daily, default_gc_events, default_gc_on_task_end, default_gc_pool_clean,
-    default_gc_pool_idle_days, default_gc_runs, default_gc_shadow, default_gc_warn_size_gb,
-    default_gc_worktree, default_gh, default_gh_coding_labels, default_gh_coding_output,
-    default_gh_label, default_handoff_bytes, default_headline_min_input, default_heartbeat,
-    default_host_adaptive_avail_pct, default_host_adaptive_load, default_host_build_jobs_load,
-    default_host_cooldown, default_host_dir, default_host_external_ttl, default_host_load,
-    default_host_mem, default_host_pressure, default_host_settle, default_host_verify_wait,
-    default_kill_grace, default_lessons_bytes, default_lessons_entries, default_lessons_ttl,
-    default_listen, default_log_bytes, default_log_keep, default_max_prompt_bytes,
-    default_mcp_token_env, default_mcp_token_file, default_memory_inject_chars,
-    default_memory_log_days, default_no_shell_extra_retries, default_parallel,
-    default_permission_mode_flag, default_planner_chars, default_planner_mode,
-    default_planner_subtasks, default_planner_turns, default_poll, default_prompt_mode,
-    default_protect_skip_label, default_quota_threshold, default_quota_unit,
-    default_reported_interval, default_reported_timeout, default_retry_attempts,
-    default_retry_backoff, default_review_rounds, default_review_turns, default_run_timeout,
-    default_selfcheck_assign_after, default_selfcheck_held_after, default_selfcheck_interval,
-    default_selfcheck_slot_idle, default_selfcheck_stall_after, default_selfheal_artifact,
-    default_selfheal_check_interval, default_selfheal_disk, default_selfheal_health_dir,
-    default_selfheal_interval, default_selfheal_locks, default_selfheal_slot_grace,
-    default_selfheal_stuck, default_selfheal_summaries, default_shadow_parallel,
-    default_shadow_token_env, default_shadow_verify_mode, default_shell_timeout, default_skip_at,
-    default_slack_app_token_env, default_slack_bot_token_env, default_state_db,
-    default_status_inject_chars, default_swarm_check_interval, default_swarm_max_notes,
-    default_swarm_opt_out_label, default_swarm_rate_limit, default_system_prompt,
-    default_task_prefix, default_task_timeout, default_tg_notify, default_tg_prefix,
-    default_tg_token_env, default_tincan_bin, default_true, default_update_repo,
-    default_verify_output, default_verify_retries, default_verify_timeout, default_version_args,
-    default_worktree_root, resolve_host_dir,
+    default_avoidable_miss_warn_rate, default_bot_max_hops, default_bot_max_messages,
+    default_branch, default_branch_prefix, default_cache_warn, default_checklist_bytes,
+    default_cooldown, default_dashboard_bind, default_degraded_stall, default_gc_daily,
+    default_gc_events, default_gc_on_task_end, default_gc_pool_clean, default_gc_pool_idle_days,
+    default_gc_runs, default_gc_shadow, default_gc_warn_size_gb, default_gc_worktree, default_gh,
+    default_gh_coding_labels, default_gh_coding_output, default_gh_label, default_handoff_bytes,
+    default_headline_min_input, default_heartbeat, default_host_adaptive_avail_pct,
+    default_host_adaptive_load, default_host_build_jobs_load, default_host_cooldown,
+    default_host_dir, default_host_external_ttl, default_host_load, default_host_mem,
+    default_host_pressure, default_host_settle, default_host_verify_wait, default_kill_grace,
+    default_lessons_bytes, default_lessons_entries, default_lessons_ttl, default_listen,
+    default_log_bytes, default_log_keep, default_max_prompt_bytes, default_mcp_token_env,
+    default_mcp_token_file, default_memory_inject_chars, default_memory_log_days,
+    default_no_shell_extra_retries, default_parallel, default_permission_mode_flag,
+    default_planner_chars, default_planner_mode, default_planner_subtasks, default_planner_turns,
+    default_poll, default_prompt_mode, default_protect_skip_label, default_quota_threshold,
+    default_quota_unit, default_reported_interval, default_reported_timeout,
+    default_retry_attempts, default_retry_backoff, default_review_rounds, default_review_turns,
+    default_run_timeout, default_selfcheck_assign_after, default_selfcheck_held_after,
+    default_selfcheck_interval, default_selfcheck_slot_idle, default_selfcheck_stall_after,
+    default_selfheal_artifact, default_selfheal_check_interval, default_selfheal_disk,
+    default_selfheal_health_dir, default_selfheal_interval, default_selfheal_locks,
+    default_selfheal_slot_grace, default_selfheal_stuck, default_selfheal_summaries,
+    default_shadow_parallel, default_shadow_token_env, default_shadow_verify_mode,
+    default_shell_timeout, default_skip_at, default_slack_app_token_env,
+    default_slack_bot_token_env, default_state_db, default_status_inject_chars,
+    default_swarm_check_interval, default_swarm_max_notes, default_swarm_opt_out_label,
+    default_swarm_rate_limit, default_system_prompt, default_task_prefix, default_task_timeout,
+    default_tg_notify, default_tg_prefix, default_tg_token_env, default_tincan_bin, default_true,
+    default_update_repo, default_verify_output, default_verify_retries, default_verify_timeout,
+    default_version_args, default_worktree_root, resolve_host_dir,
 };
 pub use defaults::{
     default_atr_dir, default_cache_window, default_config_path, default_keep_alive,
@@ -241,6 +241,28 @@ pub struct AutomationsConfig {
     pub enabled: bool,
     /// How often a pull request wait (`/when pr`) checks it (default 5m, at least 1m).
     pub pr_check_interval: Duration,
+}
+
+/// `[telegram.bot_messages]` (#673, part 4): questions and handoffs between
+/// the bots of the roster. In effect only with two or more bots
+/// ([`Config::bot_messages_on`]). A thread that reaches a limit stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotMessagesConfig {
+    pub enabled: bool,
+    /// Longest chain of answers after a thread's first message.
+    pub max_hops: u32,
+    /// Most messages in one thread, whoever sent them.
+    pub max_messages: u32,
+}
+
+impl Default for BotMessagesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_hops: default_bot_max_hops(),
+            max_messages: default_bot_max_messages(),
+        }
+    }
 }
 
 /// `[telegram.skills]` (#402): a folder of small markdown how-tos (release
@@ -521,6 +543,8 @@ pub struct TelegramConfig {
     pub items: ItemsConfig,
     /// `[telegram.automations]`: reminders (#402).
     pub automations: AutomationsConfig,
+    /// `[telegram.bot_messages]`: messages between roster bots (#673).
+    pub bot_messages: BotMessagesConfig,
     /// `[telegram.skills]`: the assistant's local skills folder (#402).
     pub skills: SkillsConfig,
     /// `[telegram.suggestions]`: the periodic suggestions pass (#402).
@@ -559,6 +583,7 @@ impl Default for TelegramConfig {
             watch: WatchConfig::default(),
             items: ItemsConfig::default(),
             automations: AutomationsConfig::default(),
+            bot_messages: BotMessagesConfig::default(),
             skills: SkillsConfig::default(),
             suggestions: SuggestionsConfig::default(),
             host_dir: default_host_dir(),
@@ -1958,6 +1983,7 @@ impl Config {
                             t.skills.dir.trim()
                         }),
                     },
+                    bot_messages: bots::parse_bot_messages(&t.bot_messages)?,
                     automations: AutomationsConfig {
                         enabled: t.automations.enabled,
                         pr_check_interval: parse_duration(t.automations.pr_check_interval.trim())

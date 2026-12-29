@@ -62,6 +62,9 @@ pub fn extend_assistant_prefix(cfg: &crate::config::Config, prefix: &mut String)
     if cfg.telegram.automations.enabled {
         prefix.push_str(crate::automations::PROMPT_INSTRUCTIONS);
     }
+    // Messages between roster bots (#673): names the other bots; with fewer
+    // than two bots, or for the default assistant, the prefix is unchanged.
+    prefix.push_str(&crate::bot_mail::prompt_lines(cfg));
     // Local skills (#402): listed only while on; changes when the folder does.
     prefix.push_str(&crate::assistant_skills::prompt_lines(cfg));
 }
@@ -821,6 +824,12 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     } else {
         Vec::new()
     };
+    // Messages to other roster bots (#673), only with two or more bots.
+    let mut mail_cmds = if shared.config.read().bot_messages_on() {
+        super::bot_mail_cmds::extra_commands(&raw)
+    } else {
+        Vec::new()
+    };
     // A turn that holds an incident reads untrusted task output: it drives
     // no command at all (`ATR:` lines and agent extras alike, after both are
     // merged), also when a user message shares the turn.
@@ -831,6 +840,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
         cmds.clear();
         item_cmds.clear();
         automation_cmds.clear();
+        mail_cmds.clear();
     }
     // `/diag` requests run after delivery (`diag::after_turn`), never as chat commands.
     let diags = super::diag::requested(&cmds);
@@ -848,6 +858,12 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
                 })
                 .collect();
             format!("Checking: {}…", what.join(", "))
+        } else if !mail_cmds.is_empty()
+            && cmds.is_empty()
+            && item_cmds.is_empty()
+            && automation_cmds.is_empty()
+        {
+            "Message to another assistant:".into()
         } else if cmds.is_empty() && item_cmds.is_empty() && automation_cmds.is_empty() {
             "(no assistant text)".into()
         } else if cmds.is_empty() && automation_cmds.is_empty() {
@@ -915,6 +931,9 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
             shared, chat, key, &cmd, &ran_as,
         ));
     }
+    outs.extend(super::bot_mail_cmds::handle_turn(
+        shared, chat, key, run_id, &mail_cmds, &ran_as,
+    ));
     outs
 }
 

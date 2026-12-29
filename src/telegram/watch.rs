@@ -578,10 +578,14 @@ pub fn run_has_watch(db: &Db, run_id: i64) -> bool {
 /// One incident per diagnosis turn: while the watch chat has a turn queued
 /// or running, a new incident gets its own plain card instead of joining it.
 pub(super) fn can_ask(db: &Db, run_state: &RunState, target: &Target) -> bool {
-    let key = target.assistant_key();
-    !in_flight(run_state, &key)
+    session_is_free(db, run_state, &target.assistant_key())
+}
+
+/// No turn of chat session `key` is queued or running.
+pub(super) fn session_is_free(db: &Db, run_state: &RunState, key: &str) -> bool {
+    !in_flight(run_state, key)
         && db
-            .pending_messages(&key)
+            .pending_messages(key)
             .map(|m| m.is_empty())
             .unwrap_or(false)
 }

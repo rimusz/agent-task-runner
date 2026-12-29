@@ -11,8 +11,9 @@
 //! Routing: a Telegram chat id or a Slack channel / thread resolves to at
 //! most one bot ([`Config::bot_for_telegram_chat`],
 //! [`Config::bot_for_slack`], [`Config::bot_for_key`]). A chat that matches
-//! no bot keeps the single-assistant behaviour. Bots never message each
-//! other and start tasks only through the existing create path.
+//! no bot keeps the single-assistant behaviour. Bots start tasks only through
+//! the existing create path; with two or more of them they may message each
+//! other inside this process ([`Config::bot_messages_on`], `crate::bot_mail`).
 
 use super::raw::RawAssistantBot;
 use super::*;
@@ -331,6 +332,28 @@ fn reject_shared_token_values(
     Ok(())
 }
 
+/// Parse `[telegram.bot_messages]`. The limits are the loop guard, so neither
+/// can be switched off: 0 or a very large number fails the load.
+pub(super) fn parse_bot_messages(raw: &super::raw::RawBotMessages) -> Result<BotMessagesConfig> {
+    if !(1..=50).contains(&raw.max_hops) {
+        bail!(
+            "[telegram.bot_messages] max_hops = {} is not valid: use 1 to 50",
+            raw.max_hops
+        );
+    }
+    if !(2..=50).contains(&raw.max_messages) {
+        bail!(
+            "[telegram.bot_messages] max_messages = {} is not valid: use 2 to 50 (a question and its answer are two)",
+            raw.max_messages
+        );
+    }
+    Ok(BotMessagesConfig {
+        enabled: raw.enabled,
+        max_hops: raw.max_hops,
+        max_messages: raw.max_messages,
+    })
+}
+
 /// A bot's provider comes first; `[telegram.assistant] providers` stays the
 /// fallback list behind it. Idempotent.
 fn apply_bot_provider(ast: &mut TelegramAssistant, provider: &str) {
@@ -371,6 +394,13 @@ impl Config {
     /// True when at least one `[[telegram.bot]]` is configured.
     pub fn has_bots(&self) -> bool {
         !self.telegram.bots.is_empty()
+    }
+
+    /// True when the roster's bots may message each other (#673): two or more
+    /// bots, and `[telegram.bot_messages] enabled` not set to false. With no
+    /// roster or one bot nothing of it exists.
+    pub fn bot_messages_on(&self) -> bool {
+        self.telegram.bot_messages.enabled && self.telegram.bots.len() >= 2
     }
 
     /// The bot named `name` (`None` for [`DEFAULT_BOT`] or an unknown name).
@@ -902,5 +932,33 @@ provider = "claude"
             err.contains("chat 77 is also a shared [telegram] recipient"),
             "{err}"
         );
+    }
+
+    /// Part 4: messages between bots need two bots, and the loop limits
+    /// cannot be switched off.
+    #[test]
+    fn bot_messages_need_two_bots_and_keep_their_limits() {
+        const ONE: &str = "[[telegram.bot]]\nname = \"alpha\"\ntelegram_chats = [7]\n";
+        const TWO: &str = "[[telegram.bot]]\nname = \"beta\"\ntelegram_chats = [8]\n";
+        assert!(!load("").unwrap().bot_messages_on());
+        assert!(!load(ONE).unwrap().bot_messages_on());
+        let cfg = load(&format!("{ONE}{TWO}")).unwrap();
+        assert!(cfg.bot_messages_on());
+        assert_eq!(cfg.telegram.bot_messages, BotMessagesConfig::default());
+        let with = |t: &str| load(&format!("[telegram.bot_messages]\n{t}\n{ONE}{TWO}"));
+        assert!(!with("enabled = false").unwrap().bot_messages_on());
+        let cfg = with("max_hops = 2\nmax_messages = 3").unwrap();
+        assert!(cfg.bot_messages_on());
+        assert_eq!(cfg.telegram.bot_messages.max_hops, 2);
+        assert_eq!(cfg.telegram.bot_messages.max_messages, 3);
+        for bad in [
+            "max_hops = 0",
+            "max_messages = 0",
+            "max_messages = 1",
+            "max_hops = 51",
+        ] {
+            let e = format!("{:#}", with(bad).unwrap_err());
+            assert!(e.contains("[telegram.bot_messages]"), "{bad}: {e}");
+        }
     }
 }

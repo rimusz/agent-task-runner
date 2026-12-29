@@ -2,6 +2,7 @@ use crate::util::ResultLogExt;
 pub(crate) mod alert;
 mod assistant;
 mod automations_cmds;
+mod bot_mail_cmds;
 pub mod budget;
 mod chat_md;
 mod client;
@@ -244,6 +245,40 @@ pub(crate) fn send_automation_async(
             .spawn(move || items_cmds::send(&as_bot, &target, text, None));
         if let Err(e) = spawned {
             tracing::warn!("automations: message not sent: {e}");
+        }
+    }
+}
+
+/// Send `text` as roster bot `bot` to its chat session `session` (#673, a
+/// message between bots): with the config as that bot sees it, so through its
+/// own Telegram token when it has one, in the session's topic or thread. Left
+/// to the hub with the bot when the hub's bot sends this chat. Off the
+/// caller's thread: a slow Telegram or Slack never holds a turn.
+pub(super) fn send_as_bot(shared: &Shared, cfg: &Config, bot: &str, session: &str, text: String) {
+    let Some(target) = item_origin_of_session(session).and_then(|o| watch::Target::decode(&o))
+    else {
+        return;
+    };
+    let as_bot = cfg.for_bot(cfg.bot(bot));
+    let topic = thread_from_assistant_key(session);
+    let to = match &target {
+        watch::Target::Telegram(chat) => tg_target(*chat, topic),
+        t => t.encode(),
+    };
+    if crate::hub_report::leave_bot_notice_to_hub(shared, &as_bot, &to, &text, bot) {
+        return;
+    }
+    #[cfg(test)]
+    record_automation_send(&as_bot, &target, &text);
+    #[cfg(not(test))]
+    {
+        let spawned = std::thread::Builder::new()
+            .name("atr-bot-message".into())
+            .spawn(move || {
+                with_thread(topic, || items_cmds::send(&as_bot, &target, text, None));
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("bot messages: notice not sent: {e}");
         }
     }
 }

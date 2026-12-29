@@ -1,4 +1,5 @@
 mod automations;
+mod bot_mail;
 mod hub;
 mod items;
 mod lessons;
@@ -13,6 +14,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
+pub use bot_mail::{BotSend, NewBotMessage};
 pub use hub::{QUOTA_SAMPLE_EVERY_SECS, QUOTA_SAMPLE_KEEP_DAYS};
 use owners::{count_live_provider_runs_locked, has_open_run_conn, task_open_run_live};
 pub use pool::SlotHolder;

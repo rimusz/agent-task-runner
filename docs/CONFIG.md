@@ -478,6 +478,9 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[[telegram.bot]] daily_turns` — [[[telegram.bot]]](#per-bot-daily-budgets)
 - `[[telegram.bot]] daily_tokens` — [[[telegram.bot]]](#per-bot-daily-budgets)
 - `[[telegram.bot]] daily_tasks` — [[[telegram.bot]]](#per-bot-daily-budgets)
+- `[telegram.bot_messages] enabled` — [[telegram.bot_messages]](#messages-between-bots)
+- `[telegram.bot_messages] max_hops` — [[telegram.bot_messages]](#messages-between-bots)
+- `[telegram.bot_messages] max_messages` — [[telegram.bot_messages]](#messages-between-bots)
 - `[telegram.items] enabled` — [[telegram.items]](#telegram)
 - `[telegram.automations] enabled` — [[telegram.automations]](#telegram)
 - `[telegram.automations] pr_check_interval` — [[telegram.automations]](#telegram)
@@ -1916,7 +1919,9 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   automations settings, and the items, watch and suggestions settings. Each bot has its own memory
   folder and its own workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`).
 - Tasks a bot starts go through the same create path as `/add`, `/code`,
-  `/test`; the hub still picks the worker. Bots do not message each other.
+  `/test`; the hub still picks the worker.
+- **Bots may message each other** when the roster has two or more; see
+  [Messages between bots](#messages-between-bots).
 - **Daily budgets** per bot (turns, tokens, tasks started) are optional; see
   [Per-bot daily budgets](#per-bot-daily-budgets).
 - Persona and memory apply while `[telegram.agent] enabled = true`, as for the
@@ -1985,6 +1990,59 @@ escalation = { start_task = "allow", open_pr = "approve", push = "deny", setting
 - An unknown class or value fails the config load with an error that names
   the bot and the accepted values. Merging, opening issues or comments and
   spending have no chat command in atr, so they are not classes yet.
+
+### Messages between bots
+
+With two or more `[[telegram.bot]]` entries a bot can ask another one a
+question or hand work over to it (#673). With no roster or one bot nothing
+of this exists: no table, no prompt text, no command. The defaults:
+
+```toml
+[telegram.bot_messages]
+enabled = true       # false = the bots never message each other
+max_hops = 4         # longest chain of answers after a thread's first message (1-50)
+max_messages = 8     # most messages in one thread, whoever sent them (2-50)
+```
+
+- **What a bot writes** in its answer, one line each, at most 3 in one answer:
+  `ATR: /ask <bot> <question>`, `ATR: /handoff <bot> <title> | <what is needed
+  and what done means>` and `ATR: /reply <message number> <text>`. These are
+  the bot's own lines, not chat commands to type: a person writes to a bot in
+  that bot's chat.
+- **How it arrives.** The message is a row in the state db of the atr process
+  that runs the bots: no network hop and no other service. The other bot takes
+  it as a normal turn in its own chat, with its own persona, memory, items,
+  provider, escalation rules and daily budget. If that chat has a turn queued
+  or running, or the bot is over its budget, the message waits and the notify
+  tick tries again. A reply goes back to the chat, topic or thread the message
+  was written in, as a turn of the bot that asked. A bot gets only what was
+  written to it: when beta asks gamma about alpha's question, gamma does not
+  see alpha's text.
+- **You see it all.** Each message shows in both chats, sent with each bot's
+  own token: `✉️ alpha → beta · question #1`, then `✉️ beta → alpha · reply #2
+  to #1`. Write in either chat to step in.
+- **A handoff** makes an item owned by the recipient (with `[telegram.items]`
+  on; without it only the message is sent). It starts no task itself: the
+  recipient starts one through `/add`, `/code` or `/test` as for any request,
+  with its own Confirm cards or `start_task` rule. So work a bot may not start
+  (`start_task = "deny"`) can be handed to one that may.
+- **Loop guard.** Messages are threaded by number; a thread has the number of
+  its first message. Everything a bot sends while it handles a bot message
+  stays in that thread, also when it opens a new question. The message that
+  reaches `max_hops` or `max_messages` is the thread's last: it is still
+  delivered, the thread stops for good, and both chats get one `🛑 Thread #1
+  between assistants reached …` line with it. A raised limit counts for new
+  threads only. A thread starts only from a turn no bot message set off, so
+  write to a bot to start a new one. The limits cannot be 0.
+- **Who can be reached.** Only another bot of the same roster, never the bot
+  itself or the default assistant. A bot reads messages in its first
+  Telegram chat, else its first Slack entry. With `[telegram.agent] enabled`
+  and owners listed, only owners' chats take part on both sides (a Telegram
+  chat of an owner, or a Slack DM an owner has written in), so a guest cannot
+  reach another bot through theirs.
+- A message to a bot that is gone from the config waits until a bot of that
+  name is back. Threads and messages stay in the state db (`bot_threads`,
+  `bot_messages`; made by the first message, not a schema step).
 
 ### Per-bot daily budgets
 
