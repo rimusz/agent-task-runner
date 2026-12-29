@@ -657,9 +657,12 @@ that bot's (`Db::automations_list_of`, `automations_list_from`). The notify
 tick and the task-event hook read due rows only of the bots in the config
 (`automations::sending_bots`), so one of a removed bot waits, unsent, without
 holding up the others. A `/when task` wait whose end event came while its
-bot was gone is told by the tick once the bot is back
-(`automations::catch_up_task_waits`: roster bots' waits on a resting task,
-the event read back from the task's status). Each is sent by
+bot was gone is kept by the event hook: it sets the row's `next_at` (a task
+wait has none otherwise) and stores the text it would have sent in `meta`
+(`automations::missed_key`). Once the bot is back the tick sends that text,
+once (`automations::catch_up_task_waits`). A task's status alone is never
+read as an end, so a task parked in `waiting` (a plan parent, an empty
+inbox) does not set a wait off. Each is sent by
 `telegram::send_automation`, routed with the config as it is at that send:
 to its origin while that chat still belongs to its bot, else to a chat of
 that bot (`items_cmds::notice_target_of`), with the config as the bot sees

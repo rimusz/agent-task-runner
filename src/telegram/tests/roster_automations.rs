@@ -334,8 +334,8 @@ fn a_removed_bots_automation_waits_for_the_bot_to_come_back() {
 }
 
 /// A task that ends while its wait's bot is gone from the config: the event
-/// hook skips the wait, and once the bot is back the tick tells it once,
-/// from the task's state.
+/// hook keeps the end and its text, and once the bot is back the tick tells
+/// it once.
 #[test]
 fn a_task_wait_whose_bot_was_away_at_the_end_is_told_when_it_is_back() {
     let shared = roster();
@@ -371,4 +371,64 @@ fn a_task_wait_whose_bot_was_away_at_the_end_is_told_when_it_is_back() {
     crate::automations::on_tick(&shared);
     assert!(sent().is_empty());
     assert_eq!(automation(&shared, 2).state, State::Active);
+}
+
+/// A task parked in `waiting` that has not ended (a plan parent waiting for
+/// its parts, an empty-inbox park) sends no end event, and the tick never
+/// reads one into its status: the wait stays active, with its bot there or
+/// away.
+#[test]
+fn a_parked_task_is_not_an_end_for_a_wait() {
+    let shared = roster();
+    for key in ["park-k1", "park-k2"] {
+        shared.db.upsert_task(key, "/r", None).unwrap();
+        shared.db.set_status(key, "running").unwrap();
+    }
+    say(&shared, 8, "/when task park-k1");
+    say(&shared, 7, "/when task park-k2");
+    let beta = shared.config.write().telegram.bots.remove(1);
+    for key in ["park-k1", "park-k2"] {
+        shared.db.set_status(key, "waiting").unwrap();
+        let task = shared.db.get_task(key).unwrap().unwrap();
+        let cfg = shared.config.snapshot();
+        crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Planned, "", &task);
+    }
+    crate::automations::on_tick(&shared);
+    shared.config.write().telegram.bots.push(beta);
+    crate::automations::on_tick(&shared);
+    assert!(sent().is_empty());
+    for id in [1, 2] {
+        let a = automation(&shared, id);
+        assert_eq!((a.state, a.next_at), (State::Active, None), "#{id}");
+    }
+}
+
+/// Cancelling a wait whose end was kept while its bot was away drops that
+/// end: nothing is sent when the bot is back.
+#[test]
+fn a_cancelled_wait_drops_its_kept_end() {
+    let shared = roster();
+    shared.db.upsert_task("drop-k1", "/r", None).unwrap();
+    shared.db.set_status("drop-k1", "running").unwrap();
+    say(&shared, 8, "/when task drop-k1");
+    let beta = shared.config.write().telegram.bots.remove(1);
+    let mut task = shared.db.get_task("drop-k1").unwrap().unwrap();
+    task.status = "failed".into();
+    let cfg = shared.config.snapshot();
+    crate::automations::on_task_event(&shared, &cfg, crate::notify::Event::Failed, "boom", &task);
+    let key = crate::automations::missed_key(1);
+    assert!(shared
+        .db
+        .meta_get(&key)
+        .unwrap()
+        .unwrap()
+        .contains("failed: boom"));
+    shared.config.write().telegram.bots.push(beta);
+    assert_eq!(
+        say(&shared, 8, "/automation 1 cancel").text,
+        "✖ automation #1 cancelled: drop-k1"
+    );
+    assert!(shared.db.meta_get(&key).unwrap().is_none());
+    crate::automations::on_tick(&shared);
+    assert!(sent().is_empty());
 }

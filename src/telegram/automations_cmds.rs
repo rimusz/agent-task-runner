@@ -415,6 +415,10 @@ fn one(db: &Db, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -> Result
         )),
         Some(["cancel"]) => {
             if db.automation_cancel(id)? {
+                // A kept end of a wait whose bot was away (#673) goes too.
+                if a.kind == automations::Kind::WhenTask {
+                    db.meta_delete(&automations::missed_key(id))?;
+                }
                 Ok(reply(
                     chat,
                     format!("✖ automation #{id} cancelled: {}", a.text),

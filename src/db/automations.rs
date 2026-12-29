@@ -245,25 +245,28 @@ impl Db {
         Ok(rows)
     }
 
-    /// Active automations of `kind` of one of `bots` whose `spec` is `spec`
-    /// (the waits on one task), or of any spec with `None`, oldest first.
+    /// Active automations of `kind` whose `spec` is `spec` (the waits on one
+    /// task), oldest first: of one of `bots`, or of every bot with `None`.
     pub fn automations_waiting(
         &self,
         kind: Kind,
-        spec: Option<&str>,
-        bots: &[&str],
+        spec: &str,
+        bots: Option<&[&str]>,
     ) -> Result<Vec<Automation>> {
         let conn = self.lock();
         if !automations_table_exists(&conn)? {
             return Ok(Vec::new());
         }
         let columns = columns(&conn)?;
-        let mine = bot_in(bot_expr(&conn)?, bots, 3);
+        let mine = match bots {
+            Some(bots) => bot_in(bot_expr(&conn)?, bots, 3),
+            None => "1".to_string(),
+        };
         let mut stmt = conn.prepare(&format!(
             "SELECT {columns} FROM automations
-             WHERE kind = ?1 AND (?2 IS NULL OR spec = ?2) AND state = 'active' AND {mine}
-             ORDER BY id"
+             WHERE kind = ?1 AND spec = ?2 AND state = 'active' AND {mine} ORDER BY id"
         ))?;
+        let bots = bots.unwrap_or_default();
         let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + bots.len());
         let kind = kind.as_str();
         args.extend([&kind as &dyn rusqlite::ToSql, &spec]);
@@ -528,12 +531,12 @@ mod tests {
             .is_empty());
         assert_eq!(
             ids(db
-                .automations_waiting(Kind::WhenTask, Some("k1"), &["", "beta"])
+                .automations_waiting(Kind::WhenTask, "k1", Some(&["", "beta"]))
                 .unwrap()),
             vec![b]
         );
         assert!(db
-            .automations_waiting(Kind::WhenTask, Some("k1"), &[""])
+            .automations_waiting(Kind::WhenTask, "k1", Some(&[""]))
             .unwrap()
             .is_empty());
         assert_eq!(db.automations_active().unwrap(), 3, "doctor counts all");
