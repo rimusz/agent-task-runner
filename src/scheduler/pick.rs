@@ -871,3 +871,27 @@ pub(crate) fn pick_driver_fallback(cfg: &Config, db: &Db) -> Option<Provider> {
         .ok()
         .flatten()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #685: a proof verdict is an answer, not a failed run the router
+    /// should count.
+    #[test]
+    fn a_proof_verdict_is_not_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task("demo-1-ios", "/r", Some(1)).unwrap();
+        let retries = |outcome: &str| {
+            let run = db.start_run("demo-1-ios", "claude", "m").unwrap();
+            db.finish_run(run, outcome, Some(0)).unwrap();
+            let task = db.get_task("demo-1-ios").unwrap().unwrap();
+            task_retry_count(&db, &task, &[])
+        };
+        for o in ["success", "proof_failed", "proof_flaky", "not_proven"] {
+            assert_eq!(retries(o), 0, "{o}");
+        }
+        assert_eq!(retries("failed"), 1);
+    }
+}

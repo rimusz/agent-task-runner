@@ -5728,6 +5728,13 @@ fn old_proof_lane_rows_get_their_verdict_outcome_once() {
             "success",
         ),
         ("demo-7", "waiting", "success", "VERDICT: FAIL", "success"),
+        (
+            "demo-10-ios",
+            "waiting",
+            "success",
+            r#"{"result":"No simulator available"}"#,
+            "not_proven",
+        ),
     ];
     for (key, status, outcome, text, _) in rows {
         add(key, status, outcome, text);
@@ -5745,7 +5752,7 @@ fn old_proof_lane_rows_get_their_verdict_outcome_once() {
         .insert_event(run, "result", &own.to_string())
         .unwrap();
 
-    assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 3);
+    assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 4);
     for key in ["demo-8-ios", "demo-9-ios"] {
         let got = shared.db.last_run_outcome(key).unwrap();
         assert_eq!(got.as_deref(), Some("success"), "{key}");
@@ -5755,4 +5762,13 @@ fn old_proof_lane_rows_get_their_verdict_outcome_once() {
         assert_eq!(got.as_deref(), Some(want), "{key}");
     }
     assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 0);
+
+    // A run another process started since is the newest: the older one, read
+    // before it, keeps its outcome.
+    let db = &shared.db;
+    let old = db.list_runs(Some("demo-4-ios")).unwrap()[0].id;
+    let newer = db.start_run("demo-4-ios", "claude", "m").unwrap();
+    assert!(!db.set_latest_run_outcome(old, "proof_flaky").unwrap());
+    assert_eq!(db.run_outcome(old).unwrap().as_deref(), Some("success"));
+    assert!(db.set_latest_run_outcome(newer, "proof_flaky").unwrap());
 }

@@ -1136,3 +1136,32 @@ fn reconcile_pool_slots(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #685: a check-only proof lane without a PASS frees its slot like a
+    /// `checked` one; the same outcome on a task that may hold work does not.
+    #[test]
+    fn a_check_only_proof_verdict_frees_the_slot() {
+        let holds = |check_only: bool, outcome: &str| {
+            let path = Path::new("/w/slot-1");
+            let out = Some(outcome);
+            holds_undelivered_with(
+                "waiting",
+                Some("/w/slot-1"),
+                check_only,
+                out,
+                "k",
+                path,
+                &|_, _| true,
+            )
+        };
+        for o in ["checked", "proof_failed", "proof_flaky", "not_proven"] {
+            assert!(!holds(true, o), "{o}");
+            assert!(holds(false, o), "{o}");
+        }
+        assert!(holds(true, "check_only_modified"));
+    }
+}

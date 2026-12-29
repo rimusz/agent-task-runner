@@ -504,14 +504,11 @@ pub fn backfill_lane_outcomes(shared: &Shared) -> Result<usize> {
         };
         let own = crate::handoff::last_assistant_text(&shared.db.events_for_run(run.id)?);
         let text = own.unwrap_or_else(|| t.result_text.clone());
-        if crate::lane_verdict::parse(&text).is_none()
-            && crate::review::parse_verdict(&text).is_ok()
-        {
+        if crate::lane_verdict::parse(&text).is_none() && crate::review::is_answer(&text) {
             continue;
         }
         let shown = crate::lane_verdict::lane_outcome(stored, &text);
-        if shown != stored {
-            shared.db.set_run_outcome(run.id, shown)?;
+        if shown != stored && shared.db.set_latest_run_outcome(run.id, shown)? {
             n += 1;
         }
     }

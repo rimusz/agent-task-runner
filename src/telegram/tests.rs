@@ -3476,6 +3476,19 @@ fn test_result_card_formats_pass_and_fail_verdicts_with_rerun_button() {
         }
     }
 
+    // A proof lane by its key alone keeps the ordinary card, without the ✅.
+    let db = &shared.db;
+    db.upsert_task("demo-1-ios", "/r", Some(1)).unwrap();
+    for (outcome, icon) in [("success", "✅"), ("proof_flaky", "⚠️")] {
+        let run = db.start_run("demo-1-ios", "claude", "m").unwrap();
+        db.finish_run(run, outcome, Some(0)).unwrap();
+        db.set_status("demo-1-ios", "waiting").unwrap();
+        let (card, _) = task_card::task_card(&shared.config, db, "demo-1-ios").unwrap();
+        let head = format!("{icon} <code>demo-1-ios</code>");
+        assert!(card.contains(&head), "{card}");
+        assert!(card.contains(outcome), "{card}");
+    }
+
     // A failed task without a verdict line is still a FAIL.
     shared.db.set_task_result(&key, "boom", "", None).unwrap();
     let mut failed = shared.db.get_task(&key).unwrap().unwrap();

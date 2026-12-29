@@ -856,6 +856,19 @@ impl Db {
         Ok(())
     }
 
+    /// [`Self::set_run_outcome`], only while the run is still its task's
+    /// newest: another process may have started one since it was read. `true`
+    /// when it was set.
+    pub fn set_latest_run_outcome(&self, run_id: i64, outcome: &str) -> Result<bool> {
+        let conn = self.lock();
+        let n = conn.execute(
+            "UPDATE runs SET outcome = ?1 WHERE id = ?2
+             AND id = (SELECT MAX(r.id) FROM runs r WHERE r.task_key = runs.task_key)",
+            params![outcome, run_id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn open_runs(&self) -> Result<Vec<RunRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
