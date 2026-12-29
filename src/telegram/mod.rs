@@ -145,60 +145,150 @@ pub(crate) fn item_origin_of_session(key: &str) -> Option<String> {
     chat_from_assistant_key(key).map(|c| watch::Target::Telegram(c).encode())
 }
 
-/// Send plain text to an item or automation origin (`tg:<chat>`,
-/// `sl:<channel>[/<thread>]`) on this thread (#402). Nothing for an origin
-/// that does not decode or a front end that is off.
-pub(crate) fn send_to_origin(shared: &Shared, cfg: &Config, origin: &str, text: &str) {
-    let Some(target) = watch::Target::decode(origin) else {
-        return;
+/// Where an automation is told and the config it is sent with (#673): the
+/// chat or thread it was set in while that chat still belongs to its bot
+/// (without a roster, always), else a chat of its own bot (as for items),
+/// and the config as that bot sees it, so a chat of a bot with its own
+/// Telegram token hears it through that token. None = nowhere (an origin
+/// that does not decode, or no chat of its bot).
+fn automation_route(
+    shared: &Shared,
+    cfg: &Config,
+    a: &crate::automations::Automation,
+) -> Option<(watch::Target, Config)> {
+    let target = items_cmds::notice_target_of(cfg, &a.origin, &a.bot, |t| {
+        items_cmds::deliverable(shared, cfg, t)
+    });
+    let Some(target) = target else {
+        if !a.origin.is_empty() && cfg.has_bots() {
+            tracing::warn!(automation = a.id, bot = %a.bot, "automations: no chat of its bot to tell");
+        }
+        return None;
     };
-    // #447 part 3: this worker's chat comes through the hub's bot.
-    if crate::hub_report::leave_chat_to_hub(shared, cfg, "", &target.encode(), text, None) {
-        return;
-    }
-    #[cfg(test)]
-    {
-        let _ = cfg;
-        SENT_TO_ORIGIN
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((target.encode(), text.to_string()));
-    }
-    #[cfg(not(test))]
-    items_cmds::send(cfg, &target, text.to_string(), None);
+    Some((target, cfg.for_bot(cfg.bot(&a.bot))))
 }
 
-/// [`send_to_origin`] on its own thread, for a caller on the scheduler's
-/// path (a task event): a slow Telegram or Slack never holds it.
-pub(crate) fn send_to_origin_async(shared: &Shared, cfg: &Config, origin: &str, text: &str) {
+/// #447 part 3: this worker's chat comes through the hub's bot. With a
+/// roster the hub is told the bot too and drops it if the chat has moved to
+/// another bot by then (#673).
+fn leave_automation_to_hub(
+    shared: &Shared,
+    cfg: &Config,
+    a: &crate::automations::Automation,
+    to: &watch::Target,
+    text: &str,
+) -> bool {
+    if cfg.has_bots() {
+        crate::hub_report::leave_bot_notice_to_hub(shared, cfg, &to.encode(), text, &a.bot)
+    } else {
+        crate::hub_report::leave_chat_to_hub(shared, cfg, "", &to.encode(), text, None)
+    }
+}
+
+/// Send an automation's plain text as its bot ([`automation_route`]), on
+/// this thread (#402). Nothing for an origin that does not decode or a
+/// front end that is off.
+pub(crate) fn send_automation(
+    shared: &Shared,
+    cfg: &Config,
+    a: &crate::automations::Automation,
+    text: &str,
+) {
+    let Some((target, as_bot)) = automation_route(shared, cfg, a) else {
+        return;
+    };
+    if leave_automation_to_hub(shared, cfg, a, &target, text) {
+        return;
+    }
     #[cfg(test)]
-    send_to_origin(shared, cfg, origin, text);
+    record_automation_send(&as_bot, &target, text);
+    #[cfg(not(test))]
+    items_cmds::send(&as_bot, &target, text.to_string(), None);
+}
+
+/// [`send_automation`] on its own thread, for a caller on the scheduler's
+/// path (a task event): a slow Telegram or Slack never holds it.
+pub(crate) fn send_automation_async(
+    shared: &Shared,
+    cfg: &Config,
+    a: &crate::automations::Automation,
+    text: &str,
+) {
+    #[cfg(test)]
+    send_automation(shared, cfg, a, text);
     #[cfg(not(test))]
     {
+        let Some((target, as_bot)) = automation_route(shared, cfg, a) else {
+            return;
+        };
         // Held for the hub's bot here (a db write), not on the thread.
-        if watch::Target::decode(origin).is_some_and(|t| {
-            crate::hub_report::leave_chat_to_hub(shared, cfg, "", &t.encode(), text, None)
-        }) {
+        if leave_automation_to_hub(shared, cfg, a, &target, text) {
             return;
         }
-        let (cfg, origin, text) = (cfg.clone(), origin.to_string(), text.to_string());
+        let text = text.to_string();
         let spawned = std::thread::Builder::new()
             .name("atr-automation-send".into())
-            .spawn(move || {
-                if let Some(target) = watch::Target::decode(&origin) {
-                    items_cmds::send(&cfg, &target, text, None);
-                }
-            });
+            .spawn(move || items_cmds::send(&as_bot, &target, text, None));
         if let Err(e) = spawned {
             tracing::warn!("automations: message not sent: {e}");
         }
     }
 }
 
-/// What [`send_to_origin`] would have sent, in a unit test.
+/// What [`send_automation`] would have sent, in a unit test (target, text).
 #[cfg(test)]
 pub(crate) static SENT_TO_ORIGIN: std::sync::Mutex<Vec<(String, String)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// One automation send in a unit test, with the bot it went out as (#673).
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct SentAsBot {
+    pub target: String,
+    pub text: String,
+    /// `active_bot` of the config it was sent with; empty = the default.
+    pub bot: String,
+    /// The persona name and file of that config.
+    pub persona: String,
+    pub persona_file: std::path::PathBuf,
+    /// The memory folder and provider of that config.
+    pub memory_dir: std::path::PathBuf,
+    pub provider: String,
+    /// The Telegram token it would have used (none for Slack).
+    pub token: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`send_automation`] sent on this thread, with its bot.
+    pub(crate) static SENT_AS_BOT: std::cell::RefCell<Vec<SentAsBot>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_automation_send(as_bot: &Config, target: &watch::Target, text: &str) {
+    SENT_TO_ORIGIN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((target.encode(), text.to_string()));
+    let token = match target {
+        watch::Target::Telegram(chat) => token_for_chat(&as_bot.telegram, *chat),
+        watch::Target::Slack { .. } => None,
+    };
+    let t = &as_bot.telegram;
+    SENT_AS_BOT.with_borrow_mut(|v| {
+        v.push(SentAsBot {
+            target: target.encode(),
+            text: text.to_string(),
+            bot: t.active_bot.clone(),
+            persona: t.agent.name.clone(),
+            persona_file: t.agent.persona_file.clone(),
+            memory_dir: t.agent.memory.dir.clone(),
+            provider: t.assistant.provider.clone(),
+            token,
+        })
+    });
+}
 
 /// Ask the owner about an item (#402), off the caller's thread.
 pub(crate) fn ask_owner_about_item(shared: &Shared, item: &crate::items::Item) {

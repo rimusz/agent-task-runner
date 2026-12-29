@@ -580,7 +580,13 @@ fn watch_cards_reminders_and_item_questions_come_through_the_hub() {
     assert!(m.hub.db.meta_get("watch.target").unwrap().is_none());
     // A reminder that m1 sends is held for the hub and sent by its bot.
     let wcfg = m.worker.config.snapshot();
-    crate::telegram::send_to_origin(&m.worker, &wcfg, "tg:42", "MARK-REMIND at noon");
+    let id = m
+        .worker
+        .db
+        .automation_create(crate::automations::Kind::Remind, "", "x", "tg:42", None)
+        .unwrap();
+    let a = m.worker.db.automation_get(id).unwrap().unwrap();
+    crate::telegram::send_automation(&m.worker, &wcfg, &a, "MARK-REMIND at noon");
     assert_eq!(held_replies(&m), 1);
     report_once(&m);
     let hcfg = m.hub.config.snapshot();

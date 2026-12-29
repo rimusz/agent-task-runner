@@ -146,6 +146,11 @@ itself. When automations
 are off, say they can be switched on with `[telegram.automations] enabled =
 true` in the file of the service that runs the chat bot.
 
+With an assistant roster (`[[telegram.bot]]`) each reminder, repeating one
+and wait belongs to the bot it was set with, and atr sends it as that bot in
+that bot's chat. You see and cancel only your own: `no automation #<n>` can
+mean it is another bot's, so say so and do not set a copy.
+
 ## Items (with `[telegram.items]` on)
 
 Items are the owner's list of what you took on: a title, what "done"

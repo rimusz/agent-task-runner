@@ -536,6 +536,12 @@ owner's env var, ok/warn/fail and days left without printing values.
   default assistant, as every item from before the roster does); ask in a chat
   of that bot. `items: no chat of the item's bot to tell` in `atr logs`: that
   bot is gone from the config or has no chat a question may go to.
+  `/automations` misses a reminder, or `/automation 3` says `no automation
+  #3`: it belongs to another bot (or to the default assistant); ask in a chat
+  of that bot. A reminder of a bot removed from the config is not sent until
+  a bot of that name is back. `automations: no chat of its bot to tell` in
+  `atr logs`: its chat moved to another bot and its own bot has no chat a
+  notice may go to.
 - A roster bot answers `⛔ Not done: <bot> may not …`: its `escalation` rule
   for that class is `deny`; do it yourself or change the rule. A bot with
   `start_task = "allow"` still shows a Confirm card: the chat is not an

@@ -174,12 +174,17 @@ fn with_owners_listed_only_an_owner_sets_reminders_and_the_assistant_only_in_the
         .contains("only an owner"));
     // The owner's chat (7) through an assistant line; a guest chat (43) not.
     let owner_key = assistant_task_key(7);
-    let o =
-        automations_cmds::handle_for_session(&shared, 7, &owner_key, "/remind in 2h owner-plan");
+    let o = automations_cmds::handle_for_session(
+        &shared,
+        7,
+        &owner_key,
+        "/remind in 2h owner-plan",
+        "",
+    );
     assert!(o.text.contains("Reminder #1"), "{}", o.text);
     assert_eq!(shared.db.automation_get(1).unwrap().unwrap().origin, "tg:7");
     let guest = assistant_task_key(43);
-    let o = automations_cmds::handle_for_session(&shared, 43, &guest, "/automations");
+    let o = automations_cmds::handle_for_session(&shared, 43, &guest, "/automations", "");
     assert!(o.text.contains("only an owner"), "{}", o.text);
 }
 
@@ -226,7 +231,7 @@ fn an_assistant_line_sees_only_its_own_chats_automations() {
         )
         .unwrap();
     let key = assistant_task_key(42);
-    let o = automations_cmds::handle_for_session(&shared, 42, &key, "/automations");
+    let o = automations_cmds::handle_for_session(&shared, 42, &key, "/automations", "");
     assert!(!o.text.contains("elsewhere"), "{}", o.text);
     assert!(o.text.contains("mine-later"), "{}", o.text);
     let o = automations_cmds::handle_for_session(
@@ -234,6 +239,7 @@ fn an_assistant_line_sees_only_its_own_chats_automations() {
         42,
         &key,
         &format!("/automation {other} cancel"),
+        "",
     );
     assert_eq!(o.text, format!("no automation #{other}"));
     assert_eq!(

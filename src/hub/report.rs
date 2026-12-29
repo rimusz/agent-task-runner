@@ -41,8 +41,8 @@ mod tests;
 pub(crate) use alerts::MAX_REPLY_BYTES;
 pub use alerts::{
     emit_task_alert, flush_chat_alerts, hub_sends_alerts, hub_sends_replies, hub_takes_alerts,
-    leave_alert_to_hub, leave_chat_to_hub, leave_item_question_to_hub, leave_reply_to_hub,
-    leave_watch_to_hub, requeue_worker_card, ChatAlert,
+    leave_alert_to_hub, leave_bot_notice_to_hub, leave_chat_to_hub, leave_item_question_to_hub,
+    leave_reply_to_hub, leave_watch_to_hub, requeue_worker_card, ChatAlert,
 };
 
 /// `hub_notes` kind of a task a chat `/drain <worker> --cancel` asked that

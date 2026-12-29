@@ -10,6 +10,7 @@ mod hub_bot;
 mod hub_forward;
 mod items;
 mod roster;
+mod roster_automations;
 mod roster_items;
 mod skills;
 mod suggestions;

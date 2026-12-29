@@ -650,6 +650,22 @@ from its origin, so an item can be made for another bot. A read of an items
 table from before the column treats its rows as the default assistant's and
 does not alter it.
 
+Automations (part 3) record their owner the same way, in `automations.bot`.
+`/remind`, `/every` and `/when` take the bot of the chat (typed) or the bot
+the run ran as (`ATR:` lines), and `/automations` / `/automation` read only
+that bot's (`Db::automations_list_of`, `automations_list_from`). The notify
+tick and the task-event hook read due rows only of the bots in the config
+(`automations::sending_bots`), so one of a removed bot waits, unsent, without
+holding up the others. Each is sent by `telegram::send_automation`: to its
+origin while that chat still belongs to its bot, else to a chat of that bot
+(`items_cmds::notice_target_of`), with the config as the bot sees it
+(`Config::for_bot`), so an own-token bot's chat hears it through that token.
+A worker whose chat comes through the hub leaves it to the hub with the bot
+(`hub_report::leave_bot_notice_to_hub`), and the hub drops it if the chat has
+moved. A fired automation is plain text: no turn, no budget, no escalation
+class, no item. With no roster every row is the default assistant's and the
+path is the one from before.
+
 Escalation rules (#676, [CONFIG.md](CONFIG.md#escalation-rules)): a bot's
 `escalation` table maps an action class (`start_task`, `open_pr`, `push`,
 `cancel`, `settings`) to `allow`, `approve` or `deny`. When the bot's reply
