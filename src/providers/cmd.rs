@@ -242,18 +242,10 @@ pub const CODEX_WEB_SEARCH_KEY: &str = "web_search";
 /// Codex `web_search` tool with HTTP 400.
 pub const CODEX_WEB_SEARCH_DISABLED: &str = "web_search=\"disabled\"";
 
-/// Extract `(key, value)` pairs from every `-c` / `--config` override across
+/// Extract raw `key=value` override strings from `-c` / `--config` across
 /// `args`, `extra_args`, and `config_overrides`, in CLI precedence order.
-fn codex_overrides<'a>(p: &'a Provider) -> Vec<(&'a str, &'a str)> {
+fn codex_override_strings<'a>(p: &'a Provider) -> Vec<&'a str> {
     let mut out = Vec::new();
-    let mut push_ov = |ov: &'a str| {
-        if let Some((k, v)) = ov.split_once('=') {
-            let k = k.trim();
-            if !k.is_empty() {
-                out.push((k, v.trim()));
-            }
-        }
-    };
     let cli: Vec<&'a str> = p
         .args
         .iter()
@@ -264,7 +256,7 @@ fn codex_overrides<'a>(p: &'a Provider) -> Vec<(&'a str, &'a str)> {
     while i < cli.len() {
         let a = cli[i];
         if (a == "-c" || a == "--config") && i + 1 < cli.len() {
-            push_ov(cli[i + 1]);
+            out.push(cli[i + 1]);
             i += 2;
             continue;
         }
@@ -272,14 +264,27 @@ fn codex_overrides<'a>(p: &'a Provider) -> Vec<(&'a str, &'a str)> {
             a.strip_prefix("-c")
                 .map(|r| r.strip_prefix('=').unwrap_or(r))
         }) {
-            push_ov(rest);
+            if rest.contains('=') {
+                out.push(rest);
+            }
         }
         i += 1;
     }
     for ov in &p.config_overrides {
-        push_ov(ov.as_str());
+        out.push(ov.as_str());
     }
     out
+}
+
+fn codex_override_has_key(p: &Provider, key: &str) -> bool {
+    codex_override_strings(p).into_iter().any(|ov| {
+        if let Ok(table) = toml::from_str::<toml::Table>(ov) {
+            if table.contains_key(key) {
+                return true;
+            }
+        }
+        ov.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+    })
 }
 
 fn unquote_toml_str(v: &str) -> &str {
@@ -301,49 +306,98 @@ fn model_provider_base_url_id(key: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
+enum CodexBaseUrlEntry {
+    Provider { id: String, url: String },
+    OpenAiAlias(String),
+    Bare(String),
+}
+
 /// Effective `base_url` configured on a Codex provider via `config_overrides`
 /// (or `-c`/`--config` in `args`/`extra_args`), if any.
-fn codex_base_url<'a>(p: &'a Provider) -> Option<&'a str> {
-    let overrides = codex_overrides(p);
-    let active_provider = overrides
-        .iter()
-        .rev()
-        .find_map(|(k, v)| (*k == "model_provider").then(|| unquote_toml_str(v)));
-    let non_empty = |v: &'a str| {
-        let u = unquote_toml_str(v);
-        (!u.is_empty()).then_some(u)
+///
+/// Parses each override as TOML first (handling escaped strings and inline
+/// tables such as `model_providers.local={base_url="..."}`), falling back to
+/// `key=value` splitting for unquoted Codex CLI shorthand.
+///
+/// When `model_provider` is explicitly selected, only URLs that apply to that
+/// provider are considered (`openai_base_url` applies only to the built-in
+/// `openai` provider).
+fn codex_base_url(p: &Provider) -> Option<String> {
+    let mut active_provider: Option<String> = None;
+    let mut entries: Vec<CodexBaseUrlEntry> = Vec::new();
+
+    for ov in codex_override_strings(p) {
+        if let Ok(table) = toml::from_str::<toml::Table>(ov) {
+            if let Some(s) = table.get("model_provider").and_then(|v| v.as_str()) {
+                active_provider = Some(s.to_string());
+            }
+            if let Some(s) = table.get("openai_base_url").and_then(|v| v.as_str()) {
+                entries.push(CodexBaseUrlEntry::OpenAiAlias(s.to_string()));
+            }
+            if let Some(s) = table.get("base_url").and_then(|v| v.as_str()) {
+                entries.push(CodexBaseUrlEntry::Bare(s.to_string()));
+            }
+            if let Some(providers) = table.get("model_providers").and_then(|v| v.as_table()) {
+                for (id, val) in providers {
+                    if let Some(url) = val
+                        .as_table()
+                        .and_then(|t| t.get("base_url"))
+                        .and_then(|v| v.as_str())
+                    {
+                        entries.push(CodexBaseUrlEntry::Provider {
+                            id: id.clone(),
+                            url: url.to_string(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = ov.split_once('=') {
+            let k = k.trim();
+            let v = unquote_toml_str(v);
+            if k == "model_provider" {
+                active_provider = Some(v.to_string());
+            } else if k == "openai_base_url" {
+                entries.push(CodexBaseUrlEntry::OpenAiAlias(v.to_string()));
+            } else if k == "base_url" {
+                entries.push(CodexBaseUrlEntry::Bare(v.to_string()));
+            } else if let Some(id) = model_provider_base_url_id(k) {
+                entries.push(CodexBaseUrlEntry::Provider {
+                    id: id.to_string(),
+                    url: v.to_string(),
+                });
+            }
+        }
+    }
+
+    let url = match active_provider.as_deref() {
+        Some("openai") => entries.iter().rev().find_map(|e| match e {
+            CodexBaseUrlEntry::Provider { id, url } if id == "openai" => Some(url.as_str()),
+            CodexBaseUrlEntry::OpenAiAlias(url) | CodexBaseUrlEntry::Bare(url) => {
+                Some(url.as_str())
+            }
+            _ => None,
+        }),
+        Some(active) => entries.iter().rev().find_map(|e| match e {
+            CodexBaseUrlEntry::Provider { id, url } if id == active => Some(url.as_str()),
+            CodexBaseUrlEntry::Bare(url) => Some(url.as_str()),
+            _ => None,
+        }),
+        None => entries.last().map(|e| match e {
+            CodexBaseUrlEntry::Provider { url, .. }
+            | CodexBaseUrlEntry::OpenAiAlias(url)
+            | CodexBaseUrlEntry::Bare(url) => url.as_str(),
+        }),
     };
-    if let Some(active) = active_provider {
-        if let Some(url) = overrides
-            .iter()
-            .rev()
-            .find(|(k, _)| model_provider_base_url_id(k) == Some(active))
-            .map(|(_, v)| non_empty(v))
-        {
-            return url;
-        }
-    }
-    if active_provider.is_none() || active_provider == Some("openai") {
-        if let Some(url) = overrides
-            .iter()
-            .rev()
-            .find(|(k, _)| *k == "openai_base_url" || *k == "base_url")
-            .map(|(_, v)| non_empty(v))
-        {
-            return url;
-        }
-    }
-    overrides
-        .iter()
-        .rev()
-        .find(|(k, _)| {
-            *k == "base_url" || *k == "openai_base_url" || model_provider_base_url_id(k).is_some()
-        })
-        .and_then(|(_, v)| non_empty(v))
+
+    url.map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
 }
 
 fn extract_url_host(raw: &str) -> Option<String> {
-    let s = unquote_toml_str(raw);
+    let s = raw.trim();
     if s.is_empty() {
         return None;
     }
@@ -386,16 +440,14 @@ fn codex_has_non_openai_base_url(p: &Provider) -> bool {
     let Some(url) = codex_base_url(p) else {
         return false;
     };
-    extract_url_host(url).is_some_and(|h| !is_openai_host(&h))
+    extract_url_host(&url).is_some_and(|h| !is_openai_host(&h))
 }
 
 /// True when the operator already chose `web_search`, through a
 /// `-c web_search=...` override or `--search` in `args` / `extra_args`.
 fn codex_web_search_chosen(p: &Provider) -> bool {
     let flag = p.args.iter().chain(&p.extra_args).any(|a| a == "--search");
-    flag || codex_overrides(p)
-        .iter()
-        .any(|(k, _)| *k == CODEX_WEB_SEARCH_KEY)
+    flag || codex_override_has_key(p, CODEX_WEB_SEARCH_KEY)
 }
 
 /// True when the operator already chose the approvals reviewer, through a
@@ -408,9 +460,7 @@ fn codex_reviewer_chosen(p: &Provider) -> bool {
             || a == "--approve-for-me"
             || a == "--dangerously-bypass-approvals-and-sandbox"
     });
-    flag || codex_overrides(p)
-        .iter()
-        .any(|(k, _)| *k == CODEX_APPROVALS_REVIEWER_KEY)
+    flag || codex_override_has_key(p, CODEX_APPROVALS_REVIEWER_KEY)
 }
 
 pub(super) fn build_codex(

@@ -918,6 +918,16 @@ signature in the result before retrying.
 
 - **Task failed with `model override X pins provider P: …`:** setting a model pins the task strictly to the named provider, so atr fails it rather than running elsewhere. Fix what the reason names (enable the provider, install its CLI, add the capability), then `atr retry KEY`. To allow other providers, re-add the task with `--provider` alone. A queued task with a model is waiting for that provider (busy, cooling, degraded or over quota).
 
+## Codex on a non-OpenAI endpoint returns HTTP 400 on `web_search`
+
+For `kind = "codex"` providers whose effective `base_url` points at a
+non-OpenAI host (not `openai.com`, `*.openai.com`, or `*.openai.azure.com`),
+atr automatically passes `-c web_search="disabled"` on headless runs (#689).
+If a custom endpoint is configured only in `~/.codex/config.toml` rather than
+in the provider's `config_overrides` (or if you need to force `web_search` on
+or off), set `web_search = "disabled"` (or `"live"` / `"cached"`) explicitly
+in `[[provider]] config_overrides` — an explicit override always wins.
+
 ## Compare tasks
 
 - **`atr add --compare` refuses with "needs verify commands":** compare picks the arm that passed verify, so the repo needs verify commands (`[verify] enabled = true` plus `commands`, or a `[[verify.repo]]` entry).

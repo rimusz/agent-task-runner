@@ -213,6 +213,10 @@ Shortcut: `atr providers add kimi` asks for `MOONSHOT_API_KEY` only (stored in
 | spark (local) | custom OpenCode URL `http://127.0.0.1:8091/v1` | `spark/deepseek-v4-flash-0731` | `atr providers add spark` |
 
 Older Spark-via-Codex: `atr providers add spark --kind codex --override 'model_provider="openai"'`.
+When a `kind = "codex"` provider configures a non-OpenAI `base_url` (not
+`openai.com`, `*.openai.com`, or `*.openai.azure.com`), atr defaults
+`-c web_search="disabled"` on headless runs; an explicit `web_search`
+override wins both ways (see [CONFIG.md](CONFIG.md#provider-capabilities)).
 
 `atr providers add ollama` / `atr providers add spark` write the custom
 provider into `~/.config/opencode/opencode.json`.

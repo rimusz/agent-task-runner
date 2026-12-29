@@ -1848,10 +1848,20 @@ fn codex_non_openai_base_url_defaults_web_search_disabled() {
             &["openai_base_url=\"https://api.openai.com@example.com/v1\""],
         ),
         ("override", &["openai_base_url=\"http://[::1]:8000/v1\""]),
+        (
+            "override",
+            &[
+                "model_provider=\"local\"",
+                "model_providers.local={name=\"local\",base_url=\"http://127.0.0.1:8091/v1\",wire_api=\"responses\"}",
+            ],
+        ),
         ("args", &["-c", "openai_base_url=\"http://host-a:8000/v1\""]),
         (
             "extra_args",
-            &["--config=model_providers.local.base_url=\"http://host-a:8000/v1\""],
+            &[
+                "--config=model_provider=\"local\"",
+                "--config=model_providers.local.base_url=\"http://host-a:8000/v1\"",
+            ],
         ),
     ];
     for (i, (slot, tokens)) in cases.iter().enumerate() {
@@ -1861,9 +1871,11 @@ fn codex_non_openai_base_url_defaults_web_search_disabled() {
                 p.config_overrides = tokens.iter().map(|s| (*s).to_string()).collect();
             }
             "args" => {
+                p.config_overrides.clear();
                 p.args = tokens.iter().map(|s| (*s).to_string()).collect();
             }
             _ => {
+                p.config_overrides.clear();
                 p.extra_args = tokens.iter().map(|s| (*s).to_string()).collect();
             }
         }
@@ -1916,6 +1928,8 @@ fn codex_openai_or_unset_base_url_leaves_web_search_unchanged() {
         &["openai_base_url=\"https://api.openai.com./v1\""],
         &["openai_base_url=\"https://us.api.openai.com/v1\""],
         &["openai_base_url=\"https://openai.com/v1\""],
+        // TOML unicode escape resolves to api.openai.com.
+        &["model_providers.openai.base_url=\"https://api\\u002eopenai.com/v1\""],
         // Azure OpenAI endpoints.
         &[
             "model_provider=\"azure\"",
@@ -1927,6 +1941,22 @@ fn codex_openai_or_unset_base_url_leaves_web_search_unchanged() {
             "model_provider=\"openai\"",
             "model_providers.spark.base_url=\"http://host-a:8000/v1\"",
             "model_providers.openai.base_url=\"https://api.openai.com/v1\"",
+        ],
+        // Active model_provider="openai" ignores an inactive provider's URL.
+        &[
+            "model_provider=\"openai\"",
+            "model_providers.local.base_url=\"http://127.0.0.1:8091/v1\"",
+        ],
+        // Active non-openai model_provider ignores openai_base_url.
+        &[
+            "model_provider=\"spark\"",
+            "openai_base_url=\"http://127.0.0.1:8091/v1\"",
+        ],
+        // Later dotted override overrides an earlier inline-table local URL.
+        &[
+            "model_provider=\"local\"",
+            "model_providers.local={name=\"local\",base_url=\"http://127.0.0.1:8091/v1\"}",
+            "model_providers.local.base_url=\"https://api.openai.com/v1\"",
         ],
     ];
     for (i, overrides) in cases.iter().enumerate() {

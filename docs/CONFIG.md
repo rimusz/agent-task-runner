@@ -834,8 +834,10 @@ The pin covers atr's headless runs only. A native `/cli` handoff starts Codex
 without it, so Codex's own default applies there.
 
 **Codex web search on non-OpenAI endpoints.** For `kind = "codex"` providers
-whose configured `base_url` (for example `model_providers.<name>.base_url` or
-`openai_base_url` in `config_overrides` or `-c`/`--config` args) points at a
+whose effective `base_url` (from `model_providers.<name>.base_url` or an
+inline `model_providers.<name> = { base_url = "…" }` table for the active
+`model_provider`, or `openai_base_url` when the built-in `openai` provider is
+active, in `config_overrides` or `-c`/`--config` args) points at a
 non-OpenAI host, atr defaults `-c web_search="disabled"` on headless runs
 (new and resumed), because OpenAI-compatible servers often reject Codex's
 built-in `web_search` tool with HTTP 400 (#689). Providers with no `base_url`
