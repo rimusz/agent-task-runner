@@ -449,14 +449,19 @@ fn activity(events: &[EventRow], kind: &str) -> Activity {
             return Activity::Ran;
         }
         let (names, tool) = tool_names(&v);
+        let mut shell = false;
         for name in &names {
             let name = name.to_ascii_lowercase().replace(['_', '-'], "");
-            if !is_shell_tool(&name) && !LOOKING_TOOLS.contains(&name.as_str()) {
+            // First: `BashOutput` and `KillShell` have a shell's name too.
+            if LOOKING_TOOLS.contains(&name.as_str()) {
+                continue;
+            }
+            if !is_shell_tool(&name) {
                 return Activity::Ran;
             }
+            shell = true;
         }
         // A tool step with no name, or a shell call with no command to read.
-        let shell = names.iter().any(|n| is_shell_tool(&n.to_ascii_lowercase()));
         unnamed |=
             tool && (names.is_empty() || shell) && crate::handoff::commands_in_value(&v).is_empty();
     }
@@ -878,6 +883,17 @@ mod tests {
             Activity::OnlyLooked
         );
         assert_eq!(activity(&[bash("maestro test x")], "claude"), Activity::Ran);
+        // Reading or stopping a background shell runs nothing.
+        for name in ["BashOutput", "KillShell", "KillBash"] {
+            let look = tool("Read", serde_json::json!({"file_path": "qa/full.log"}));
+            let shell = tool(name, serde_json::json!({"bash_id": "1"}));
+            assert_eq!(activity(&[shell, look], "claude"), Activity::OnlyLooked);
+        }
+        // A shell call with no command to read says nothing.
+        assert_eq!(
+            activity(&[tool("Bash", Value::Null)], "claude"),
+            Activity::Unseen
+        );
         // A device or subagent tool atr does not know may run the suite.
         assert_eq!(
             activity(&[tool("mcp__maestro__run_flow", Value::Null)], "claude"),
