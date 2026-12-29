@@ -223,6 +223,21 @@ pub fn done_label(status: &str, last_outcome: Option<&str>) -> String {
     }
 }
 
+/// The last outcome of a done `/status` row. A worker older than #685 (or a
+/// row it stored) says `success` for a proof lane whose `verdict` on the same
+/// row is not a PASS; it is shown by the verdict here too.
+pub fn row_outcome(t: &Value) -> String {
+    let outcome = json_text(t, "last_outcome");
+    let proof = t.get("proof").and_then(Value::as_bool).unwrap_or(false);
+    match t.get("verdict") {
+        Some(v) if proof => {
+            let line = format!("VERDICT: {}", v.as_str().unwrap_or_default());
+            crate::lane_verdict::lane_outcome(&outcome, &line).to_string()
+        }
+        _ => outcome,
+    }
+}
+
 pub fn is_live(
     status: &str,
     key: &str,
@@ -596,7 +611,7 @@ fn finished_text(t: &Value) -> String {
 }
 
 fn done_status_cell(t: &Value) -> String {
-    let outcome = json_text(t, "last_outcome");
+    let outcome = row_outcome(t);
     let status = json_text(t, "status");
     let mut label = done_label(
         &status,
@@ -1189,6 +1204,35 @@ mod tests {
             GroupFilter::from_name("waiting").unwrap(),
             GroupFilter::from_flags(false, false, true, false)
         );
+    }
+
+    /// #685: a row from an older worker still says `success` next to the
+    /// verdict; a coding row with a verdict (#528) is not a proof lane.
+    #[test]
+    fn a_done_row_from_an_older_worker_is_shown_by_its_verdict() {
+        let row = |proof: bool, verdict: Value| {
+            row_outcome(&json!({"last_outcome": "success", "proof": proof, "verdict": verdict}))
+        };
+        assert_eq!(row(true, json!("FLAKY")), "proof_flaky");
+        assert_eq!(row(true, json!("NOT PROVEN")), "not_proven");
+        assert_eq!(row(true, Value::Null), "not_proven");
+        assert_eq!(row(true, json!("PASS")), "success");
+        assert_eq!(row(false, json!("FAIL")), "success");
+        assert_eq!(row_outcome(&json!({"last_outcome": "success"})), "success");
+        assert_eq!(
+            row_outcome(&json!({"last_outcome": "not_proven", "proof": true, "verdict": null})),
+            "not_proven"
+        );
+        let groups = json!({"failing": [], "running": [], "waiting": [], "done": [
+            {"key": "a-1-ios", "status": "waiting", "last_outcome": "success",
+             "proof": true, "verdict": "FLAKY", "updated": "later"}
+        ]});
+        let cli = format_cli_task_sections(&groups, GroupFilter::all(), cli_caps(false, None));
+        let tg = format_telegram_task_sections(&groups, 3500);
+        for text in [&cli, &tg] {
+            assert!(text.contains("proof_flaky"), "{text}");
+            assert!(!text.contains("success"), "{text}");
+        }
     }
 
     #[test]

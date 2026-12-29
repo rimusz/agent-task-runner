@@ -3552,7 +3552,7 @@ async fn run_claimed_cap_retry_does_not_fail_with_false_tests_modified() {
         r#"#!/bin/sh
 cat >/dev/null
 echo '{"type":"system","subtype":"init","session_id":"sess-cap-1"}'
-echo '{"type":"result","subtype":"success","result":"finished retry","usage":{"input_tokens":10,"output_tokens":5}}'
+echo '{"type":"result","subtype":"success","result":"VERDICT: PASS finished retry","usage":{"input_tokens":10,"output_tokens":5}}'
 "#,
     );
 
@@ -5668,4 +5668,111 @@ cli = "{cli}"
         assert!(matches!(after, ReviewAfter::Skip), "{key}");
         assert_eq!(db.list_runs(Some(key)).unwrap().len(), runs, "{key}");
     }
+}
+
+/// #685: rows an older atr stored as `success` take the outcome of their
+/// verdict at the next start; everything else is left alone.
+#[test]
+fn old_proof_lane_rows_get_their_verdict_outcome_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = shared_for_reconcile(dir.path());
+    let add = |key: &str, status: &str, outcome: &str, text: &str| {
+        let db = &shared.db;
+        db.upsert_task(key, "/nonexistent", Some(7)).unwrap();
+        let run = db.start_run(key, "claude", "m").unwrap();
+        db.finish_run(run, outcome, Some(0)).unwrap();
+        db.set_task_result(key, text, "", None).unwrap();
+        db.set_status(key, status).unwrap();
+    };
+    let rows = [
+        (
+            "demo-1-ios",
+            "waiting",
+            "success",
+            "VERDICT: FLAKY 2/3",
+            "proof_flaky",
+        ),
+        (
+            "demo-2-ios",
+            "done",
+            "checked",
+            "VERDICT: FAIL",
+            "proof_failed",
+        ),
+        (
+            "demo-3-android",
+            "waiting",
+            "success",
+            "no line",
+            "not_proven",
+        ),
+        (
+            "demo-4-ios",
+            "waiting",
+            "success",
+            "VERDICT: PASS",
+            "success",
+        ),
+        (
+            "demo-5-ios",
+            "waiting",
+            "stalled",
+            "VERDICT: FAIL",
+            "stalled",
+        ),
+        (
+            "demo-6-ios",
+            "queued",
+            "success",
+            "VERDICT: FAIL",
+            "success",
+        ),
+        ("demo-7", "waiting", "success", "VERDICT: FAIL", "success"),
+        (
+            "demo-10-ios",
+            "waiting",
+            "success",
+            r#"{"result":"No simulator available"}"#,
+            "not_proven",
+        ),
+    ];
+    for (key, status, outcome, text, _) in rows {
+        add(key, status, outcome, text);
+    }
+    // An older atr's built-in review of a proof lane is not the proof.
+    let review = r#"{"verdict":"approve"}"#;
+    add("demo-8-ios", "waiting", "success", review);
+    add("demo-11-ios", "waiting", "success", "");
+    let run = shared.db.list_runs(Some("demo-11-ios")).unwrap()[0].id;
+    let raw = r#"{"structuredOutput":{"verdict":"approve"},"sessionId":"s"}"#;
+    shared.db.insert_event(run, "result", raw).unwrap();
+    // The run's own message wins over a result text of another run.
+    add("demo-9-ios", "waiting", "success", "VERDICT: FLAKY");
+    let run = shared.db.list_runs(Some("demo-9-ios")).unwrap()[0].id;
+    let own = serde_json::json!({"type": "result", "subtype": "success",
+        "result": "VERDICT: PASS"});
+    shared
+        .db
+        .insert_event(run, "result", &own.to_string())
+        .unwrap();
+
+    assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 4);
+    for key in ["demo-8-ios", "demo-9-ios", "demo-11-ios"] {
+        let got = shared.db.last_run_outcome(key).unwrap();
+        assert_eq!(got.as_deref(), Some("success"), "{key}");
+    }
+    for (key, .., want) in rows {
+        let got = shared.db.last_run_outcome(key).unwrap();
+        assert_eq!(got.as_deref(), Some(want), "{key}");
+    }
+    assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 0);
+
+    // A run another process started since is the newest: the older one, read
+    // before it, keeps its outcome.
+    let db = &shared.db;
+    let old = db.list_runs(Some("demo-4-ios")).unwrap()[0].id;
+    let newer = db.start_run("demo-4-ios", "claude", "m").unwrap();
+    assert!(!db.set_latest_run_outcome(old, "proof_flaky").unwrap());
+    assert_eq!(db.run_outcome(old).unwrap().as_deref(), Some("success"));
+    assert!(db.set_latest_run_outcome(newer, "proof_flaky").unwrap());
 }

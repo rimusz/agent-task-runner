@@ -33,6 +33,60 @@ impl Verdict {
     pub fn from_word(word: &str) -> Option<Self> {
         word_at_start(word).map(|(v, _)| v)
     }
+
+    /// The run outcome a proof lane's clean run is stored under (#685);
+    /// `None` for `PASS`, which keeps the run's own (`success`, `checked`).
+    /// None of these is a failed *run*: the hub reads such a lane by its
+    /// verdict, so they stay out of `hub::policy::FAIL_OUTCOMES`.
+    pub fn outcome(self) -> Option<&'static str> {
+        match self {
+            Verdict::Pass => None,
+            Verdict::Fail => Some("proof_failed"),
+            Verdict::Flaky => Some("proof_flaky"),
+            Verdict::NotProven => Some("not_proven"),
+        }
+    }
+
+    /// The inverse of [`Self::outcome`]: `None` for any other run outcome.
+    pub fn from_outcome(outcome: &str) -> Option<Self> {
+        [Verdict::Fail, Verdict::Flaky, Verdict::NotProven]
+            .into_iter()
+            .find(|v| v.outcome() == Some(outcome.trim()))
+    }
+}
+
+/// The outcome of a proof lane run that ended with `outcome` and said `text`
+/// (#685). Only a clean end (`success`, or `checked` for a check-only task)
+/// is judged: exit 0 means the agent answered, the verdict says what it
+/// proved. No verdict line is `not_proven`, as on the hub. Any other outcome
+/// is kept.
+pub fn lane_outcome<'a>(outcome: &'a str, text: &str) -> &'a str {
+    if !matches!(outcome, "success" | "checked") {
+        return outcome;
+    }
+    parse(text)
+        .map_or(Verdict::NotProven, |(v, _)| v)
+        .outcome()
+        .unwrap_or(outcome)
+}
+
+/// How a `finished` notification names a proof lane that did not pass:
+/// `outcome=proof_flaky`. [`noted_in`] reads it back.
+pub fn finish_note(outcome: Option<&str>) -> String {
+    outcome
+        .and_then(Verdict::from_outcome)
+        .and_then(Verdict::outcome)
+        .map(|o| format!(" outcome={o}"))
+        .unwrap_or_default()
+}
+
+/// The verdict a `finished` notification body names, if any.
+pub fn noted_in(body: &str) -> Option<Verdict> {
+    body.lines()
+        .next()?
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("outcome="))
+        .find_map(Verdict::from_outcome)
 }
 
 /// Longest verdict line kept for `/status` and the hub's reasons.
@@ -105,6 +159,38 @@ fn word_at_start(s: &str) -> Option<(Verdict, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clean_run_takes_its_outcome_from_the_verdict() {
+        for clean in ["success", "checked"] {
+            assert_eq!(lane_outcome(clean, "VERDICT: PASS 5/5"), clean);
+            assert_eq!(lane_outcome(clean, "VERDICT: FAIL"), "proof_failed");
+            assert_eq!(lane_outcome(clean, "VERDICT: FLAKY 2/3"), "proof_flaky");
+            assert_eq!(lane_outcome(clean, "VERDICT: NOT PROVEN"), "not_proven");
+            assert_eq!(lane_outcome(clean, "all good"), "not_proven");
+            assert_eq!(lane_outcome(clean, ""), "not_proven");
+        }
+        // A run that did not end cleanly keeps what stopped it.
+        for o in ["failed", "stalled", "verify_failed", "proof_hard_fail"] {
+            assert_eq!(lane_outcome(o, "VERDICT: PASS"), o);
+            assert_eq!(lane_outcome(o, "VERDICT: FLAKY"), o);
+        }
+    }
+
+    #[test]
+    fn verdict_outcomes_read_back_and_are_not_failed_runs() {
+        for v in [Verdict::Fail, Verdict::Flaky, Verdict::NotProven] {
+            let o = v.outcome().unwrap();
+            assert_eq!(Verdict::from_outcome(o), Some(v));
+            assert!(!crate::hub::is_fail_outcome(o), "{o}");
+            assert!(!crate::kill_switch::is_failure_outcome(o), "{o}");
+            let body = format!("finished k provider=p{}", finish_note(Some(o)));
+            assert_eq!(noted_in(&body), Some(v));
+        }
+        assert_eq!(Verdict::from_outcome("success"), None);
+        assert_eq!(finish_note(Some("success")), "");
+        assert_eq!(noted_in("finished k provider=p"), None);
+    }
 
     fn v(text: &str) -> Option<Verdict> {
         parse(text).map(|(v, _)| v)

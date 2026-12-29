@@ -249,8 +249,8 @@ fn remote_task_detail(
             }
         }
         status::Bucket::Done => {
-            let out = json_nonempty_str(item.get("last_outcome")).unwrap_or("done");
-            out.to_string()
+            let out = status::row_outcome(item);
+            nonempty(&out).unwrap_or("done").to_string()
         }
         status::Bucket::Other => return None,
     };

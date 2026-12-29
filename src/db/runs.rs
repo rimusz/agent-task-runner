@@ -856,6 +856,19 @@ impl Db {
         Ok(())
     }
 
+    /// [`Self::set_run_outcome`], only while the run is still its task's
+    /// newest: another process may have started one since it was read. `true`
+    /// when it was set.
+    pub fn set_latest_run_outcome(&self, run_id: i64, outcome: &str) -> Result<bool> {
+        let conn = self.lock();
+        let n = conn.execute(
+            "UPDATE runs SET outcome = ?1 WHERE id = ?2
+             AND id = (SELECT MAX(r.id) FROM runs r WHERE r.task_key = runs.task_key)",
+            params![outcome, run_id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn open_runs(&self) -> Result<Vec<RunRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
@@ -1018,14 +1031,16 @@ impl Db {
         Ok(n)
     }
 
-    /// Successful finished runs for this task+session. Used so a session's
+    /// Finished runs that ended cleanly for this task+session (a proof lane's
+    /// verdict outcome, #685, is a clean end too). Used so a session's
     /// cold first run (including after stalls) does not trip the low-cache warn.
     pub fn successful_session_runs(&self, key: &str, session: &str) -> Result<i64> {
         let conn = self.lock();
         let n: i64 = conn.query_row(
             r#"SELECT COUNT(*) FROM runs
                WHERE task_key = ?1 AND session_id = ?2
-                 AND ended IS NOT NULL AND outcome = 'success'"#,
+                 AND ended IS NOT NULL
+                 AND outcome IN ('success', 'proof_failed', 'proof_flaky', 'not_proven')"#,
             params![key, session],
             |r| r.get(0),
         )?;

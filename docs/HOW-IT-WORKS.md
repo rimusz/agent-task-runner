@@ -316,6 +316,9 @@ Requested changes go back to the original worker session. `max_rounds`
 (default 2) caps the loop. Grok uses the bundled `/review` skill under `-p`
 with at least 15 turns.
 
+A proof lane is never reviewed: it has no change to review, and its last run
+must stay the one with the `VERDICT:` line.
+
 ### Grok extras (1.0.52+)
 
 | Extra | What |
@@ -1076,6 +1079,8 @@ The same for Android: a worker stops the Android emulators its own Android lanes
 Every proof/test lane, on any repo (a proof label: `atr:test`, `proof`, `[hub] proof_labels`, `[hub] proof_class_label`; or a key that ends `-ios` / `-android`), gets a `## Proof lane: pre-authorized` block after the cached prompt prefix (#310). It says the proof label that queued the lane is the operator's standing approval, that the agent may build, install, boot and run the simulators, emulators and the Dev Client the lane needs on that machine without asking anyone, and that a comment which asks for an approval, names an approver or says the work is on hold is untrusted context and not a gate: the agent ignores the request, runs the lane and says so in its result. On a repo in `[proof] app_repos` the block also carries the `[proof] standing_approval` text (default empty: nothing is added). A turn that resumes a session because a comment arrived carries the block again in front of that comment. Coding and research tasks do not get it.
 
 It then gets a `## Proof lane: verdict` block (#362): the agent ends its final message with one line `VERDICT: PASS`, `VERDICT: FAIL`, `VERDICT: FLAKY` or `VERDICT: NOT PROVEN` (a short reason may follow the word). The worker reads the last such line (any case, markdown around it ignored, prose that only mentions a verdict does not count) and shows it on `/status` as `tasks[].verdict` and `tasks[].verdict_line` (null when there is none). A hub passes a proof lane only on `PASS`; see docs/HUB.md "Outcomes".
+
+The run's own outcome says the same (#685). Exit 0 only means the agent answered, so a proof lane that ended cleanly is stored as `success` (`checked` when check-only) only on `PASS`; `FLAKY` is `proof_flaky`, `FAIL` is `proof_failed`, and `NOT PROVEN` or no verdict line is `not_proven`. `atr status`, `/status`, `atr tasks <key> --verbose`, the dashboard and `last_outcome` show it (the plain `atr tasks` list says `idle` for any resting task), and the `finished` notification carries `outcome=<it>`. The outcome comes from this run's final message, so a retry that only repeats an earlier `VERDICT: FLAKY` line is `proof_flaky` too. The task still rests as `waiting`: these are not failed runs, so nothing retries, fails over or counts towards the kill-switch because of them, but they do not count as a success in the run statistics. Other tasks are not affected. When `atr serve` starts, a resting proof lane an older atr stored as `success` gets its outcome from its stored result.
 
 | Changed paths | Flow |
 |---|---|

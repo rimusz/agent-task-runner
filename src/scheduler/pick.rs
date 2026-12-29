@@ -451,7 +451,13 @@ fn task_retry_count(db: &Db, task: &crate::db::Task, tried: &[&str]) -> u32 {
         .list_runs(Some(&task.key))
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| r.ended.is_some() && r.outcome.as_deref() != Some("success"))
+        .filter(|r| r.ended.is_some())
+        // A proof verdict other than PASS (#685) is not a failed run.
+        .filter(|r| {
+            r.outcome.as_deref().is_none_or(|o| {
+                o != "success" && crate::lane_verdict::Verdict::from_outcome(o).is_none()
+            })
+        })
         .count() as u32;
     let counters =
         (task.retry_attempt.max(0) + task.stall_retries.max(0) + task.verify_retries.max(0)) as u32;
@@ -864,4 +870,28 @@ pub(crate) fn pick_driver_fallback(cfg: &Config, db: &Db) -> Option<Provider> {
     pick_provider(cfg, db, &empty, &dummy, &Clock::system())
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #685: a proof verdict is an answer, not a failed run the router
+    /// should count.
+    #[test]
+    fn a_proof_verdict_is_not_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        db.upsert_task("demo-1-ios", "/r", Some(1)).unwrap();
+        let retries = |outcome: &str| {
+            let run = db.start_run("demo-1-ios", "claude", "m").unwrap();
+            db.finish_run(run, outcome, Some(0)).unwrap();
+            let task = db.get_task("demo-1-ios").unwrap().unwrap();
+            task_retry_count(&db, &task, &[])
+        };
+        for o in ["success", "proof_failed", "proof_flaky", "not_proven"] {
+            assert_eq!(retries(o), 0, "{o}");
+        }
+        assert_eq!(retries("failed"), 1);
+    }
 }
