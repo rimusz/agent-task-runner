@@ -24,6 +24,10 @@ pub(super) async fn maybe_review(
         || task.shadow
         || task.role == "arm"
         || crate::plan::is_driver_role(&task.role)
+        // A proof lane has no change to review, and the review would become
+        // its last run: its JSON would replace the lane's `VERDICT:` answer
+        // and its `success` the lane's outcome (#685).
+        || crate::slots::is_proof_lane(cfg, task)
     {
         return Ok(ReviewAfter::Skip);
     }

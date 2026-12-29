@@ -482,7 +482,10 @@ pub(crate) fn backfill_inflight_pid_tokens(db: &Db, run_state: &RunState) -> usi
 /// or `checked` takes its outcome from its verdict (#685). Runs stored by an
 /// older atr did not, and neither did one cut off between the two writes.
 /// Every view reads the stored outcome, so this is the one place that needs
-/// to know old rows. Changes nothing on a second pass.
+/// to know old rows. The verdict is read from the run's own final message;
+/// the task's stored result stands in only once those events are pruned. An
+/// older atr could end a proof lane with a built-in review: that run is not
+/// the proof and is left alone. Changes nothing on a second pass.
 pub fn backfill_lane_outcomes(shared: &Shared) -> Result<usize> {
     let cfg = shared.config.snapshot();
     let last = shared.db.latest_runs_by_task()?;
@@ -499,7 +502,14 @@ pub fn backfill_lane_outcomes(shared: &Shared) -> Result<usize> {
         let Some(stored) = run.outcome.as_deref() else {
             continue;
         };
-        let shown = crate::lane_verdict::lane_outcome(stored, &t.result_text);
+        let own = crate::handoff::last_assistant_text(&shared.db.events_for_run(run.id)?);
+        let text = own.unwrap_or_else(|| t.result_text.clone());
+        if crate::lane_verdict::parse(&text).is_none()
+            && crate::review::parse_verdict(&text).is_ok()
+        {
+            continue;
+        }
+        let shown = crate::lane_verdict::lane_outcome(stored, &text);
         if shown != stored {
             shared.db.set_run_outcome(run.id, shown)?;
             n += 1;

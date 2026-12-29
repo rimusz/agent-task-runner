@@ -3460,10 +3460,20 @@ fn test_result_card_formats_pass_and_fail_verdicts_with_rerun_button() {
 
     // #685: FLAKY and NOT PROVEN are not a pass either.
     for word in ["FLAKY", "NOT PROVEN"] {
-        let text = format!("**VERDICT: {word}** 2/3");
-        let o = task_card::task_reply_outgoing(&shared.config, &shared.db, &task, &text).unwrap();
-        let head = format!("❌ <b>Proof {word}</b>");
-        assert!(o.text.contains(&head), "{}", o.text);
+        for text in [
+            format!("**VERDICT: {word}** 2/3"),
+            format!("VERDICT: _{word}_"),
+        ] {
+            let o =
+                task_card::task_reply_outgoing(&shared.config, &shared.db, &task, &text).unwrap();
+            let head = format!("❌ <b>Proof {word}</b>");
+            assert!(o.text.contains(&head), "{}", o.text);
+            assert!(
+                o.text.contains(&format!("<b>Verdict:</b> {word}")),
+                "{}",
+                o.text
+            );
+        }
     }
 
     // A failed task without a verdict line is still a FAIL.

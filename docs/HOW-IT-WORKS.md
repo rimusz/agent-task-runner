@@ -312,6 +312,9 @@ Requested changes go back to the original worker session. `max_rounds`
 (default 2) caps the loop. Grok uses the bundled `/review` skill under `-p`
 with at least 15 turns.
 
+A proof lane is never reviewed: it has no change to review, and its last run
+must stay the one with the `VERDICT:` line.
+
 ### Grok extras (1.0.52+)
 
 | Extra | What |

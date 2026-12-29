@@ -254,3 +254,21 @@ async fn a_retry_that_repeats_a_verdict_is_judged_by_it() {
     let all: Vec<_> = runs.iter().map(|r| r.outcome.as_deref().unwrap()).collect();
     assert_eq!(all, ["proof_flaky", "proof_flaky", "success"]);
 }
+
+/// #685: the built-in review adds a run to a task. On a proof lane that run
+/// would replace the lane's verdict and show its own `success`, so it is
+/// not started there; a coding task is still reviewed.
+#[tokio::test]
+async fn a_proof_lane_is_not_reviewed() {
+    let h = Harness::with_providers(&[("claude", true, "assistant")], "127.0.0.1:0").await;
+    h.patient(common::Stall::Never);
+    h.shared.config.write().review.enabled = true;
+    let key = run_lane(&h, 521, "VERDICT: FLAKY 2/3").await;
+    assert_eq!(shown_outcome(&h, &key), "proof_flaky");
+    assert_eq!(status_row(&h, &key)["verdict"], "FLAKY");
+    assert_eq!(h.shared.db.list_runs(Some(&key)).unwrap().len(), 1);
+
+    h.submit("demo-522", "answer a question");
+    settled(&h, "demo-522").await;
+    assert_eq!(h.shared.db.list_runs(Some("demo-522")).unwrap().len(), 2);
+}

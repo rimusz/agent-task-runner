@@ -5732,7 +5732,24 @@ fn old_proof_lane_rows_get_their_verdict_outcome_once() {
     for (key, status, outcome, text, _) in rows {
         add(key, status, outcome, text);
     }
+    // An older atr's built-in review of a proof lane is not the proof.
+    let review = r#"{"verdict":"approve"}"#;
+    add("demo-8-ios", "waiting", "success", review);
+    // The run's own message wins over a result text of another run.
+    add("demo-9-ios", "waiting", "success", "VERDICT: FLAKY");
+    let run = shared.db.list_runs(Some("demo-9-ios")).unwrap()[0].id;
+    let own = serde_json::json!({"type": "result", "subtype": "success",
+        "result": "VERDICT: PASS"});
+    shared
+        .db
+        .insert_event(run, "result", &own.to_string())
+        .unwrap();
+
     assert_eq!(backfill_lane_outcomes(&shared).unwrap(), 3);
+    for key in ["demo-8-ios", "demo-9-ios"] {
+        let got = shared.db.last_run_outcome(key).unwrap();
+        assert_eq!(got.as_deref(), Some("success"), "{key}");
+    }
     for (key, .., want) in rows {
         let got = shared.db.last_run_outcome(key).unwrap();
         assert_eq!(got.as_deref(), Some(want), "{key}");

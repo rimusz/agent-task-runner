@@ -328,6 +328,8 @@ pub(super) struct ProofVerdict {
     pub pass: bool,
     /// `PASS`, `FAIL`, or the agent's own verdict word (`needs_attention`).
     pub verdict: String,
+    /// The verdict line as parsed, for the headline (#685).
+    pub parsed: Option<crate::lane_verdict::Verdict>,
     pub summary: Option<String>,
 }
 
@@ -335,7 +337,7 @@ impl ProofVerdict {
     /// The card's headline word: `FLAKY` and `NOT PROVEN` by name (#685).
     fn head(&self) -> &'static str {
         use crate::lane_verdict::Verdict;
-        match Verdict::from_word(&self.verdict) {
+        match self.parsed {
             _ if self.pass => "PASS",
             Some(v @ (Verdict::Flaky | Verdict::NotProven)) => v.as_str(),
             _ => "FAIL",
@@ -384,10 +386,12 @@ pub(super) fn proof_verdict(
         let (v, line) = parsed.unwrap_or((Verdict::NotProven, "NOT PROVEN".into()));
         let said = line
             .split_once([':', '='])
-            .map_or(line.as_str(), |(_, rest)| rest.trim());
+            .map_or(line.as_str(), |(_, rest)| rest)
+            .trim_matches(['_', ' ']);
         return Some(ProofVerdict {
             pass: v == Verdict::Pass && !failed,
             verdict: truncate_chars(said, 80),
+            parsed: Some(v),
             summary,
         });
     }
@@ -406,6 +410,7 @@ pub(super) fn proof_verdict(
     Some(ProofVerdict {
         pass,
         verdict,
+        parsed: None,
         summary,
     })
 }
