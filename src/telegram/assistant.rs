@@ -912,7 +912,7 @@ fn assistant_reply_inner(shared: &Shared, key: &str, run_id: i64, outcome: &str)
     }
     for cmd in automation_cmds {
         outs.push(super::automations_cmds::handle_for_session(
-            shared, chat, key, &cmd,
+            shared, chat, key, &cmd, &ran_as,
         ));
     }
     outs

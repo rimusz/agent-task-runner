@@ -4,6 +4,10 @@
 //! With owners listed (`[[telegram.agent.owner]]`) only an owner may use
 //! them. They live in this process's state db and are sent by its notify
 //! tick, so the bot serves them where it runs (worker or hub service).
+//! With a roster (#673) each automation belongs to the bot of the chat it
+//! was set in: a chat sees, lists and cancels only its own bot's, and the
+//! tick sends each as its bot. A chat of no bot has the default
+//! assistant's, which are all of them without a roster.
 
 use super::*;
 use crate::app::ConfigHandle;
@@ -29,16 +33,18 @@ fn reply(chat: i64, text: impl Into<String>) -> Outgoing {
     }
 }
 
-/// Which automations a command may see: all of them for a typed command,
-/// one chat's for an `ATR:` line of the assistant.
+/// Which automations a command may see and whose new ones are: every one
+/// of the chat's bot for a typed command, that bot's from one chat for an
+/// `ATR:` line of the assistant (#673).
 #[derive(Clone, Copy)]
 struct Scope<'a> {
+    bot: &'a str,
     origin: Option<&'a str>,
 }
 
 impl Scope<'_> {
     fn sees(&self, a: &Automation) -> bool {
-        self.origin.is_none_or(|o| a.origin == o)
+        a.bot == self.bot && self.origin.is_none_or(|o| a.origin == o)
     }
 }
 
@@ -58,17 +64,24 @@ pub(super) fn handle(
         return reply(chat, OWNER_ONLY);
     }
     let origin = super::watch::Target::here(chat).encode();
-    run(db, &cfg, chat, name, rest, &origin, Scope { origin: None })
+    let bot = super::items_cmds::bot_here(&cfg, chat);
+    let scope = Scope {
+        bot: &bot,
+        origin: None,
+    };
+    run(db, &cfg, chat, name, rest, &origin, scope)
 }
 
 /// An `ATR:` line of the assistant's reply in chat session `session_key`:
-/// only that chat's automations, and with owners listed only in an owner's
-/// own chat (the rule of the items lines).
+/// only that chat's automations of `ran_as`, the bot the run ran as (#673;
+/// the chat may have moved to another bot since), and with owners listed
+/// only in an owner's own chat (the rule of the items lines).
 pub(super) fn handle_for_session(
     shared: &Shared,
     chat: i64,
     session_key: &str,
     cmd: &str,
+    ran_as: &str,
 ) -> Outgoing {
     let cfg = shared.config.snapshot();
     if !automations::enabled(&cfg) {
@@ -80,6 +93,12 @@ pub(super) fn handle_for_session(
     let Some(origin) = super::item_origin_of_session(session_key) else {
         return reply(chat, OWNER_ONLY);
     };
+    if ran_as != crate::config::DEFAULT_BOT && cfg.bot(ran_as).is_none() {
+        return reply(
+            chat,
+            format!("the assistant {ran_as:?} is no longer configured; nothing was changed"),
+        );
+    }
     let text = strip_bot_mention(cmd);
     let text = text.trim();
     let (name, rest) = match text.split_once(char::is_whitespace) {
@@ -95,6 +114,7 @@ pub(super) fn handle_for_session(
         rest,
         &origin,
         Scope {
+            bot: ran_as,
             origin: Some(&origin),
         },
     )
@@ -110,9 +130,9 @@ fn run(
     scope: Scope<'_>,
 ) -> Outgoing {
     let out = match name {
-        "remind" => remind(db, cfg, chat, rest, origin),
-        "when" => when(db, cfg, chat, rest, origin),
-        "every" => every(db, cfg, chat, rest, origin),
+        "remind" => remind(db, cfg, chat, rest, origin, scope.bot),
+        "when" => when(db, cfg, chat, rest, origin, scope.bot),
+        "every" => every(db, cfg, chat, rest, origin, scope.bot),
         "automations" => list(db, cfg, chat, rest, scope),
         "automation" => one(db, cfg, chat, rest, scope),
         _ => Ok(reply(chat, REMIND_USAGE)),
@@ -123,13 +143,21 @@ fn run(
     })
 }
 
-fn remind(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+fn remind(
+    db: &Db,
+    cfg: &Config,
+    chat: i64,
+    rest: &str,
+    origin: &str,
+    bot: &str,
+) -> Result<Outgoing> {
     let now = jiff::Timestamp::now();
     let (at, spec, text) = match automations::parse_when(rest, &cfg.display_timezone, now) {
         Ok(x) => x,
         Err(e) => return Ok(reply(chat, format!("{e}\n{REMIND_USAGE}"))),
     };
-    let id = db.automation_create(
+    let id = db.automation_create_for(
+        bot,
         automations::Kind::Remind,
         &spec,
         &text,
@@ -151,14 +179,22 @@ const EVERY_USAGE: &str = "usage: /every <day 09:00 | weekday 09:00 | monday 10:
 
 /// `/every <schedule> <text>`: send the text on a repeating schedule, in
 /// the display time zone, until it is cancelled.
-fn every(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+fn every(
+    db: &Db,
+    cfg: &Config,
+    chat: i64,
+    rest: &str,
+    origin: &str,
+    bot: &str,
+) -> Result<Outgoing> {
     let (schedule, text) = match automations::parse_every(rest) {
         Ok(x) => x,
         Err(e) => return Ok(reply(chat, format!("{e}\n{EVERY_USAGE}"))),
     };
     let now = jiff::Timestamp::now();
     let next = schedule.next_after(&cfg.display_timezone, now)?;
-    let id = db.automation_create(
+    let id = db.automation_create_for(
+        bot,
         automations::Kind::Every,
         &schedule.spec(),
         &text,
@@ -183,7 +219,7 @@ const WHEN_USAGE: &str =
 /// `/when task <key> [note]` and `/when pr <ref> [note]`: tell this chat
 /// once when the task ends or the pull request's checks are green (or it
 /// fails, is merged or closed).
-fn when(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Outgoing> {
+fn when(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str, bot: &str) -> Result<Outgoing> {
     let mut words = rest.split_whitespace();
     let what = words.next().unwrap_or("").to_ascii_lowercase();
     let target = words.next().unwrap_or("");
@@ -217,8 +253,14 @@ fn when(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Ou
             } else {
                 note.as_str()
             };
-            let id =
-                db.automation_create(automations::Kind::WhenTask, target, text, origin, None)?;
+            let id = db.automation_create_for(
+                bot,
+                automations::Kind::WhenTask,
+                target,
+                text,
+                origin,
+                None,
+            )?;
             Ok(reply(
                 chat,
                 format!("🔔 #{id}: I will tell you here when task {target} ends.\n/automation {id} cancel to drop it"),
@@ -234,7 +276,8 @@ fn when(db: &Db, cfg: &Config, chat: i64, rest: &str, origin: &str) -> Result<Ou
             } else {
                 note.as_str()
             };
-            let id = db.automation_create(
+            let id = db.automation_create_for(
+                bot,
                 automations::Kind::WhenPr,
                 &url,
                 text,
@@ -317,8 +360,8 @@ fn list(db: &Db, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -> Resul
         _ => return Ok(reply(chat, "usage: /automations [all]")),
     };
     let rows: Vec<Automation> = match scope.origin {
-        None => db.automations_list(all, LIST_MAX)?,
-        Some(o) => db.automations_list_from(o, all, LIST_MAX)?,
+        None => db.automations_list_of(scope.bot, all, LIST_MAX)?,
+        Some(o) => db.automations_list_from(scope.bot, o, all, LIST_MAX)?,
     };
     if rows.is_empty() {
         return Ok(reply(
@@ -372,6 +415,10 @@ fn one(db: &Db, cfg: &Config, chat: i64, rest: &str, scope: Scope<'_>) -> Result
         )),
         Some(["cancel"]) => {
             if db.automation_cancel(id)? {
+                // A kept end of a wait whose bot was away (#673) goes too.
+                if a.kind == automations::Kind::WhenTask {
+                    db.meta_delete(&automations::missed_key(id))?;
+                }
                 Ok(reply(
                     chat,
                     format!("✖ automation #{id} cancelled: {}", a.text),

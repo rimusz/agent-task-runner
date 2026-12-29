@@ -779,6 +779,59 @@ fn an_item_question_for_a_chat_of_another_bot_is_not_sent_by_the_hub() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// #673: a roster bot's reminder from a worker is held for the hub with its
+/// bot; the hub sends it only while the chat is that bot's in its config.
+#[test]
+fn a_roster_bots_reminder_is_held_with_its_bot_and_dropped_if_the_chat_moved() {
+    let m = mesh();
+    report_once(&m);
+    let alpha = crate::config::AssistantBot {
+        name: "alpha".into(),
+        telegram_chats: vec![42],
+        ..Default::default()
+    };
+    m.worker.config.write().telegram.bots.push(alpha.clone());
+    let remind = |text: &str| {
+        let id = m
+            .worker
+            .db
+            .automation_create_for(
+                "alpha",
+                crate::automations::Kind::Remind,
+                "",
+                "x",
+                "tg:42",
+                None,
+            )
+            .unwrap();
+        let a = m.worker.db.automation_get(id).unwrap().unwrap();
+        let wcfg = m.worker.config.snapshot();
+        crate::telegram::send_automation(&m.worker, &wcfg, &a, text);
+    };
+    // Chat 42 is the default assistant's on the hub: dropped there.
+    remind("MARK-AUTO-MOVED");
+    assert_eq!(held_replies(&m), 1);
+    report_once(&m);
+    let hcfg = m.hub.config.snapshot();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let sent = m.hub_tg.lock().unwrap().clone();
+    assert!(
+        !sent.iter().any(|b| b.contains("MARK-AUTO-MOVED")),
+        "{sent:?}"
+    );
+    // The hub has alpha on chat 42 too: sent.
+    m.hub.config.write().telegram.bots.push(alpha);
+    remind("MARK-AUTO-KEEP");
+    report_once(&m);
+    let hcfg = m.hub.config.snapshot();
+    crate::hub_report::flush_chat_alerts(&m.hub, &hcfg);
+    let sent = m.hub_tg.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|b| b.contains("MARK-AUTO-KEEP")),
+        "{sent:?}"
+    );
+}
+
 #[test]
 fn a_report_keeps_only_the_task_cards_own_buttons_for_that_task() {
     let m = mesh();

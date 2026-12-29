@@ -70,8 +70,8 @@ pub struct ChatAlert {
     /// one, never ends the next turn's. An older hub ignores it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answer: String,
-    /// #673: on an item question, the roster bot that owns the item (`""` =
-    /// the default assistant). The hub sends it only while `reply_to` still
+    /// #673: on an item question, reminder or wait, the roster bot that owns
+    /// it (`""` = the default assistant). The hub sends it only while `reply_to` still
     /// belongs to that bot in its own config, so a chat that moved to
     /// another bot meanwhile never gets it through that bot's token. An
     /// older hub ignores it.
@@ -275,6 +275,19 @@ pub fn leave_item_question_to_hub(
     bot: &str,
 ) -> bool {
     leave_watch_to_hub_keyed(shared, cfg, "", to, text, markup, "", Some(bot))
+}
+
+/// A reminder or wait of a roster bot for `to`, left to the hub's bot like
+/// [`leave_item_question_to_hub`]: the hub drops it if `to` has moved to
+/// another bot by then (#673).
+pub fn leave_bot_notice_to_hub(
+    shared: &Shared,
+    cfg: &Config,
+    to: &str,
+    text: &str,
+    bot: &str,
+) -> bool {
+    leave_watch_to_hub_keyed(shared, cfg, "", to, text, None, "", Some(bot))
 }
 
 /// A watch card for `to`, left to the hub's bot like [`leave_chat_to_hub`]
@@ -769,13 +782,14 @@ pub fn flush_chat_alerts(shared: &Shared, cfg: &Config) -> bool {
                     kept_any = true;
                     continue;
                 }
-                // #673: an item question whose chat has moved to another
-                // bot since the worker routed it is not sent there.
+                // #673: an item question, reminder or wait whose chat has
+                // moved to another bot since the worker routed it is not
+                // sent there.
                 let moved = a.bot.as_deref().is_some_and(|bot| {
                     !crate::telegram::target_is_bots(&shared.config.read(), &a.reply_to, bot)
                 });
                 if moved {
-                    tracing::warn!(worker = %worker, task = %a.task, "hub: item question dropped: its chat belongs to another bot now");
+                    tracing::warn!(worker = %worker, task = %a.task, "hub: bot notice dropped: its chat belongs to another bot now");
                     db.meta_set(&format!("{SENT}{id}"), &crate::db::now_rfc3339())
                         .or_log("db.meta_set");
                     db.meta_delete(&key).or_log("db.meta_delete");

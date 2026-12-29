@@ -68,7 +68,7 @@ pub(super) fn handle(
 
 /// The bot of the chat or Slack thread the current message came from
 /// (#673); empty = the default assistant.
-fn bot_here(cfg: &Config, chat: i64) -> String {
+pub(super) fn bot_here(cfg: &Config, chat: i64) -> String {
     cfg.bot_name_for_key(&super::watch::Target::here(chat).assistant_key_pub())
 }
 
@@ -613,15 +613,26 @@ fn notice_target(
     it: &Item,
     usable: impl Fn(&super::watch::Target) -> bool,
 ) -> Option<super::watch::Target> {
-    let origin = super::watch::Target::decode(&it.origin)?;
-    if cfg.bot_name_for_key(&origin.assistant_key_pub()) == it.bot {
-        return Some(origin);
-    }
-    let home = home_target(cfg, &it.bot, usable);
-    if home.is_none() {
+    let home = notice_target_of(cfg, &it.origin, &it.bot, usable);
+    if home.is_none() && !it.origin.is_empty() {
         tracing::warn!(item = it.id, bot = %it.bot, "items: no chat of the item's bot to tell");
     }
     home
+}
+
+/// [`notice_target`] for anything a bot sends unasked to the chat it was
+/// asked in (`origin`): an item question, or a reminder or wait (#673).
+pub(super) fn notice_target_of(
+    cfg: &Config,
+    origin: &str,
+    bot: &str,
+    usable: impl Fn(&super::watch::Target) -> bool,
+) -> Option<super::watch::Target> {
+    let origin = super::watch::Target::decode(origin)?;
+    if cfg.bot_name_for_key(&origin.assistant_key_pub()) == bot {
+        return Some(origin);
+    }
+    home_target(cfg, bot, usable)
 }
 
 /// True when chat `to` (`tg:<chat>`, `sl:<channel>[/<thread>]`) belongs to
@@ -677,7 +688,7 @@ fn home_target(
 
 /// True when a notice to `t` can be delivered: this process sends on its
 /// front end, or its hub sends replies there for it (#447).
-fn deliverable(shared: &Shared, cfg: &Config, t: &super::watch::Target) -> bool {
+pub(super) fn deliverable(shared: &Shared, cfg: &Config, t: &super::watch::Target) -> bool {
     let local = match t {
         super::watch::Target::Telegram(_) => cfg.telegram.enabled,
         super::watch::Target::Slack { .. } => cfg.slack.enabled,

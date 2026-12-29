@@ -1682,6 +1682,9 @@ pr_check_interval = "5m"       # how often a /when pr wait checks the pull reque
   there. `atr doctor` shows `automations on` with the number of active ones,
   and warns when automations are on but neither `[telegram]` nor `[slack]`
   is, or when the tick failed in the last 24 hours (a warning only).
+- With an [assistant roster](#assistant-roster) each automation belongs to
+  one bot and is sent as that bot; "the reminders of their own chat" above
+  are then those of the chat's bot (see there).
 
 "Tell me when …" waits, told once to the chat or thread that asked:
 
@@ -1883,8 +1886,34 @@ token_env = "ATR_TELEGRAM_TOKEN_BETA"       # its own Telegram bot; the token it
   from the config stay in the state db, unseen in chat, until a bot of that
   name is back. `atr doctor` and the dashboard's Items box still count and
   show the items of all bots together.
-- **Shared:** skills (`[telegram.skills]`), the shared brain, owners,
-  automations, and the items, watch and suggestions settings. Each bot has its own memory
+- **Automations belong to a bot** (with `[telegram.automations]` on). A
+  reminder, a repeating one (`/every`) or a "tell me when" wait set in a
+  bot's chat, typed or by an `ATR:` line of that bot's reply, is that bot's.
+  In a chat, `/automations` and `/automation <n> [cancel]` see and change only
+  that bot's; any other number answers `no automation #<n>`. Chats that match
+  no bot have the default assistant's, which include every automation from
+  before the roster and keep today's chat. When one is due it is sent as its
+  bot: to the chat it was set in, through that bot's own Telegram token when
+  it has one, with the config as that bot sees it (persona, memory folder,
+  provider). It is still plain text with no LLM turn, so it uses none of the
+  bot's daily budget, has no escalation class and touches no item. If its
+  chat has moved to another bot since, it goes to a chat of its own bot: its
+  first Telegram chat, else its first Slack entry (with owners listed, only
+  an owner's Telegram chat of that bot), as an item question does. When the
+  bot has no such chat it is not sent and counts as sent all the same (a
+  reminder or wait ends, a repeating one moves to its next time; adding a
+  chat later does not send it again; `automations: no chat of its bot to
+  tell` in the log). One of a bot removed from the config
+  stays active and unsent until a bot of that name is back; a `/when task`
+  wait whose task ended in the meantime is told then, once, with the first
+  end it missed. A command typed
+  in a chat acts for the chat's bot; an `ATR:` line acts for the bot the
+  reply's run ran as, so if the chat moved to another bot during that run,
+  the automation is the old bot's and the chat's typed `/automations` does
+  not list it. `atr doctor` still counts the automations of all bots
+  together.
+- **Shared:** skills (`[telegram.skills]`), the shared brain, owners, the
+  automations settings, and the items, watch and suggestions settings. Each bot has its own memory
   folder and its own workspace (`<worktree_root>/_src/assistant-bots/assistant-<name>`).
 - Tasks a bot starts go through the same create path as `/add`, `/code`,
   `/test`; the hub still picks the worker. Bots do not message each other.

@@ -104,6 +104,25 @@ pub struct Automation {
     pub fired_count: i64,
     pub created: String,
     pub updated: String,
+    /// The roster bot it belongs to (#673); empty = the default assistant.
+    pub bot: String,
+}
+
+/// The bots whose automations this process sends (#673): the default
+/// assistant and every `[[telegram.bot]]`. One of a bot that is gone from
+/// the config stays in the db, unsent, until a bot of that name is back.
+pub fn sending_bots(cfg: &Config) -> Vec<&str> {
+    std::iter::once(crate::config::DEFAULT_BOT)
+        .chain(cfg.telegram.bots.iter().map(|b| b.name.as_str()))
+        .collect()
+}
+
+/// Whether `bot` is configured in the live config right now (#673; always
+/// for the default assistant). Checked just before a due row is marked
+/// fired: a reload during a tick may have removed the bot, and its row must
+/// then stay unsent rather than be used up.
+fn bot_still_there(shared: &crate::app::Shared, bot: &str) -> bool {
+    bot == crate::config::DEFAULT_BOT || shared.config.read().bot(bot).is_some()
 }
 
 /// Text as it is stored: trimmed, token-shaped strings replaced, cut.
@@ -268,7 +287,8 @@ pub fn on_tick(shared: &crate::app::Shared) {
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         fire_due(shared, &cfg)?;
         fire_every(shared, &cfg)?;
-        check_prs(shared, &cfg)
+        check_prs(shared, &cfg)?;
+        catch_up_task_waits(shared, &cfg)
     }));
     let err = match run {
         Ok(Ok(())) => return,
@@ -287,14 +307,17 @@ pub fn on_tick(shared: &crate::app::Shared) {
 
 fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
     let now = Timestamp::now();
-    for a in shared
-        .db
-        .automations_due(Kind::Remind, &crate::rfc3339::millis(now), FIRE_PER_TICK)?
-    {
+    for a in shared.db.automations_due(
+        Kind::Remind,
+        &crate::rfc3339::millis(now),
+        FIRE_PER_TICK,
+        &sending_bots(cfg),
+    )? {
         // Marked first: a send never repeats, even when it fails.
-        if !shared
-            .db
-            .automation_fired(a.id, a.next_at.as_deref(), None)?
+        if !bot_still_there(shared, &a.bot)
+            || !shared
+                .db
+                .automation_fired(a.id, a.next_at.as_deref(), None)?
         {
             continue;
         }
@@ -309,7 +332,7 @@ fn fire_due(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
             })
             .unwrap_or_default();
         let text = format!("⏰ Reminder #{}: {}{late}", a.id, a.text);
-        crate::telegram::send_to_origin(shared, cfg, &a.origin, &text);
+        crate::telegram::send_automation(shared, cfg, &a, &text);
     }
     Ok(())
 }
@@ -497,23 +520,26 @@ pub fn looks_like_schedule(text: &str) -> bool {
 
 fn fire_every(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
     let now = Timestamp::now();
-    for a in shared
-        .db
-        .automations_due(Kind::Every, &crate::rfc3339::millis(now), FIRE_PER_TICK)?
-    {
+    for a in shared.db.automations_due(
+        Kind::Every,
+        &crate::rfc3339::millis(now),
+        FIRE_PER_TICK,
+        &sending_bots(cfg),
+    )? {
         // The next time counts from now: after downtime it is sent once,
         // never once for every time it missed.
         let next = Schedule::from_spec(&a.spec)
             .and_then(|s| s.next_after(&cfg.display_timezone, now).ok())
             .map(crate::rfc3339::millis);
-        if !shared
-            .db
-            .automation_fired(a.id, a.next_at.as_deref(), next.as_deref())?
+        if !bot_still_there(shared, &a.bot)
+            || !shared
+                .db
+                .automation_fired(a.id, a.next_at.as_deref(), next.as_deref())?
         {
             continue;
         }
         let text = format!("🔁 #{}: {}", a.id, a.text);
-        crate::telegram::send_to_origin(shared, cfg, &a.origin, &text);
+        crate::telegram::send_automation(shared, cfg, &a, &text);
     }
     Ok(())
 }
@@ -737,6 +763,7 @@ fn check_prs(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         Kind::WhenPr,
         &crate::rfc3339::millis(now),
         PR_CHECKS_PER_TICK,
+        &sending_bots(cfg),
     )? {
         let expired = crate::rfc3339::parse(&a.created)
             .is_some_and(|c| (now - c).as_secs() > PR_WAIT_DAYS * 86400);
@@ -751,11 +778,12 @@ fn check_prs(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
         };
         match msg {
             Some(text) => {
-                if shared
-                    .db
-                    .automation_fired(a.id, a.next_at.as_deref(), None)?
+                if bot_still_there(shared, &a.bot)
+                    && shared
+                        .db
+                        .automation_fired(a.id, a.next_at.as_deref(), None)?
                 {
-                    crate::telegram::send_to_origin(shared, cfg, &a.origin, &text);
+                    crate::telegram::send_automation(shared, cfg, &a, &text);
                 }
             }
             None => {
@@ -802,6 +830,44 @@ pub fn task_message(
     Some(format!("🔔 #{} {line}{note}\n/task {key}", a.id))
 }
 
+/// `meta` key of the text of a `/when task` wait whose end came while its
+/// bot was gone from the config (#673).
+pub fn missed_key(id: i64) -> String {
+    format!("automations.missed.{id}")
+}
+
+/// The roster bots' `/when task` waits whose end came while their bot was
+/// gone (#673). The event hook marked each (`next_at` = the time of the
+/// end, which a task wait never has otherwise) and kept the text it would
+/// have sent; once the bot is back the tick sends that text, once. Nothing
+/// else is read: a task parked in `waiting` that never sent an end event
+/// is not an end. Without a roster this reads nothing.
+fn catch_up_task_waits(shared: &crate::app::Shared, cfg: &Config) -> Result<()> {
+    if !cfg.has_bots() {
+        return Ok(());
+    }
+    let now = crate::rfc3339::millis(Timestamp::now());
+    for a in shared
+        .db
+        .automations_due(Kind::WhenTask, &now, FIRE_PER_TICK, &sending_bots(cfg))?
+    {
+        let key = missed_key(a.id);
+        let text = shared.db.meta_get(&key)?;
+        if !bot_still_there(shared, &a.bot)
+            || !shared
+                .db
+                .automation_fired(a.id, a.next_at.as_deref(), None)?
+        {
+            continue;
+        }
+        shared.db.meta_delete(&key).or_log("db.meta_delete");
+        let text =
+            text.unwrap_or_else(|| format!("🔔 #{} task {} ended\n/task {}", a.id, a.spec, a.spec));
+        crate::telegram::send_automation(shared, cfg, &a, &text);
+    }
+    Ok(())
+}
+
 /// Task events for `/when task` waits (called from `scheduler::notify_run`,
 /// after items). Off, this returns at once. On, it never fails or panics
 /// into the scheduler, and sends on its own thread.
@@ -815,16 +881,56 @@ pub fn on_task_event(
     if !enabled(cfg) || task.shadow {
         return;
     }
+    // #673: the bots and their chats as they are now, not as the task's
+    // config had them (a reload may have moved a chat to another bot).
+    // Its own statement: the read guard must be gone before `snapshot()`
+    // takes the same lock again.
+    let live_has_bots = shared.config.read().has_bots();
+    let live;
+    let route = if cfg.has_bots() || live_has_bots {
+        live = shared.config.snapshot();
+        &live
+    } else {
+        cfg
+    };
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-        for a in shared.db.automations_waiting(Kind::WhenTask, &task.key)? {
+        let sending = sending_bots(route);
+        for a in shared
+            .db
+            .automations_waiting(Kind::WhenTask, &task.key, None)?
+        {
             let Some(text) = task_message(&a, event, body, task) else {
                 continue;
             };
+            if !sending.contains(&a.bot.as_str()) {
+                // #673: its bot is gone from the config. Keep the first end
+                // and its text (as the first end would have used the wait
+                // up); the tick tells it once the bot is back.
+                if a.next_at.is_none() {
+                    let key = missed_key(a.id);
+                    shared.db.meta_set(&key, &text)?;
+                    // Cancelled meanwhile: keep nothing.
+                    if !shared
+                        .db
+                        .automation_reschedule(a.id, &crate::db::now_rfc3339())?
+                    {
+                        shared.db.meta_delete(&key)?;
+                    }
+                }
+                continue;
+            }
             if shared
                 .db
                 .automation_fired(a.id, a.next_at.as_deref(), None)?
             {
-                crate::telegram::send_to_origin_async(shared, cfg, &a.origin, &text);
+                if a.next_at.is_some() {
+                    // A kept end from before is replaced by this one.
+                    shared
+                        .db
+                        .meta_delete(&missed_key(a.id))
+                        .or_log("db.meta_delete");
+                }
+                crate::telegram::send_automation_async(shared, route, &a, &text);
             }
         }
         Ok(())
@@ -1054,6 +1160,7 @@ mod tests {
             fired_count: 0,
             created: String::new(),
             updated: String::new(),
+            bot: String::new(),
         }
     }
 
