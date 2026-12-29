@@ -636,6 +636,10 @@ pub(crate) fn may_run_a_suite(cmd: &str) -> bool {
         };
         let name = first.rsplit('/').next().unwrap_or(first);
         let has = |list: &[&str]| args.iter().any(|a| list.contains(&a.as_str()));
+        // `find … -exec cmd` runs cmd.
+        if name == "find" && has(&["-exec", "-execdir", "-ok", "-okdir"]) {
+            return true;
+        }
         if LOOKING.contains(&name) || (!args.is_empty() && only_asks_version(args)) {
             return false;
         }
@@ -681,7 +685,8 @@ fn is_assignment(word: &str) -> bool {
 
 /// The commands in `cmd`, each as its words: split at `;`, `|`, `&`, new
 /// lines and parentheses outside quotes. `$(…)` counts as commands of its
-/// own, a here-document's body and comments as nothing.
+/// own, comments as nothing, and so is a here-document's body, unless it
+/// is unquoted and has a `$(…)` or backtick in it (an unknown command).
 fn split_commands(cmd: &str) -> Vec<Vec<String>> {
     split_nested(cmd, 0)
 }
@@ -698,7 +703,8 @@ fn split_nested(cmd: &str, level: u32) -> Vec<Vec<String>> {
     let mut word = String::new();
     let mut in_word = false;
     let mut quote: Option<char> = None;
-    let mut heredoc: Option<String> = None;
+    // The delimiter, and whether the body expands (an unquoted delimiter).
+    let mut heredoc: Option<(String, bool)> = None;
     let c: Vec<char> = cmd.chars().collect();
     let mut i = 0;
     while i < c.len() {
@@ -716,6 +722,14 @@ fn split_nested(cmd: &str, level: u32) -> Vec<Vec<String>> {
                     (_, '\\') => i += 1,
                     (Some(q), ch) if ch == q => inner_quote = None,
                     (None, ch @ ('\'' | '"')) => inner_quote = Some(ch),
+                    // A comment: its quotes and parentheses are text.
+                    (None, '#')
+                        if i == from || c[i - 1].is_whitespace() || ";|&(".contains(c[i - 1]) =>
+                    {
+                        while i + 1 < c.len() && c[i + 1] != '\n' {
+                            i += 1;
+                        }
+                    }
                     (None, '(') => depth += 1,
                     (None, ')') => depth -= 1,
                     _ => {}
@@ -760,17 +774,20 @@ fn split_nested(cmd: &str, level: u32) -> Vec<Vec<String>> {
             }
             '<' if next == Some('<') && c.get(i + 2) != Some(&'<') => {
                 let mut end = String::new();
+                let mut expands = true;
                 i += 2;
                 while i < c.len() && (matches!(c[i], '-' | ' ') && end.is_empty()) {
                     i += 1;
                 }
                 while i < c.len() && !c[i].is_whitespace() && !";|&)<>".contains(c[i]) {
-                    if !matches!(c[i], '\'' | '"' | '\\') {
+                    if matches!(c[i], '\'' | '"' | '\\') {
+                        expands = false;
+                    } else {
                         end.push(c[i]);
                     }
                     i += 1;
                 }
-                heredoc = Some(end);
+                heredoc = Some((end, expands));
                 continue;
             }
             // `2>&1` and `&>file` are redirections, not separators.
@@ -784,14 +801,21 @@ fn split_nested(cmd: &str, level: u32) -> Vec<Vec<String>> {
                     out.push(std::mem::take(&mut words));
                 }
                 if ch == '\n' {
-                    if let Some(end) = heredoc.take() {
+                    if let Some((end, expands)) = heredoc.take() {
                         let rest: String = c[i + 1..].iter().collect();
                         let mut skip = 0;
+                        let mut runs = false;
                         for line in rest.split_inclusive('\n') {
                             skip += line.chars().count();
                             if line.trim() == end {
                                 break;
                             }
+                            runs |= expands && (line.contains("$(") || line.contains('`'));
+                        }
+                        // `$(…)` in an unquoted body runs: taken for an
+                        // unknown command.
+                        if runs {
+                            out.push(vec!["$(".into()]);
                         }
                         i += skip;
                     }
@@ -845,6 +869,9 @@ mod tests {
             "maestro --version # maestro test",
             "if [ -f a ]; then cat a; fi",
             "command -v maestro",
+            "echo \"$(echo hi # don't rerun\n)\"",
+            "find qa -name '*.log' -print",
+            "cat <<'EOF'\n$(./run-suite.sh)\nEOF",
         ] {
             assert!(!may_run_a_suite(cmd), "{cmd}");
         }
@@ -868,6 +895,10 @@ mod tests {
             "command python3 suite.py",
             "python3 -c 'import unittest; unittest.main(module=\"t\")'",
             "python3 -c 'import subprocess; subprocess.run([\"maestro\"])'",
+            "find . -name '*.yaml' -exec ./run-suite.sh {} \\;",
+            "find flows -execdir maestro test {} +",
+            "cat <<EOF\n$(./run-suite.sh)\nEOF",
+            "cat <<EOF\n`./run-suite.sh`\nEOF",
         ] {
             assert!(may_run_a_suite(cmd), "{cmd}");
         }

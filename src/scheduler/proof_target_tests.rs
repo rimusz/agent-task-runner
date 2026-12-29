@@ -1233,6 +1233,10 @@ async fn retried_proof_lane_starts_over_and_a_repeated_verdict_is_not_a_result()
         assert_eq!(crate::lane_verdict::parse(&t.result_text), None);
         assert_eq!(crate::lane_result::parse_proof(&t.result_text), None);
         assert!(!crate::lane_result::all(&fx.shared.db).contains_key(KEY));
+        // Nor is the report taken for one when it is delivered again.
+        let task = fx.shared.db.get_task(KEY).unwrap().unwrap();
+        crate::lane_result::note_proof(&fx.shared.config, &fx.shared.db, &task, "PASS 5/5");
+        assert!(!crate::lane_result::all(&fx.shared.db).contains_key(KEY));
 
         fx.agent(":", "maestro test flows/", FLAKY);
         let t = fx.retry().await;
