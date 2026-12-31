@@ -39,15 +39,17 @@ pub fn session_ready(check: &str) -> bool {
 
 fn probe(check: &str) -> bool {
     if !check.trim().is_empty() {
-        return Command::new("sh")
-            .arg("-c")
-            .arg(check)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        return crate::util::output_within(
+            Command::new("sh")
+                .arg("-c")
+                .arg(check)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false);
     }
     if cfg!(target_os = "macos") {
         macos_ready()
@@ -57,12 +59,14 @@ fn probe(check: &str) -> bool {
 }
 
 fn output(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = crate::util::output_within(
+        Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null()),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    )
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

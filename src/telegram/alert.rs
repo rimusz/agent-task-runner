@@ -46,15 +46,17 @@ pub struct AlertContext {
 pub fn short_hostname() -> String {
     static HOST: OnceLock<String> = OnceLock::new();
     HOST.get_or_init(|| {
-        std::process::Command::new("hostname")
-            .output()
-            .ok()
-            .and_then(|o| {
-                let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                let short = raw.split('.').next().unwrap_or("").trim().to_string();
-                (!short.is_empty()).then_some(short)
-            })
-            .unwrap_or_else(|| "host".into())
+        crate::util::output_within(
+            &mut std::process::Command::new("hostname"),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .ok()
+        .and_then(|o| {
+            let raw = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let short = raw.split('.').next().unwrap_or("").trim().to_string();
+            (!short.is_empty()).then_some(short)
+        })
+        .unwrap_or_else(|| "host".into())
     })
     .clone()
 }

@@ -243,13 +243,15 @@ fn power_source() -> Option<&'static str> {
                 return v;
             }
         }
-        let v = std::process::Command::new("pmset")
-            .args(["-g", "batt"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .and_then(|o| parse_pmset(&String::from_utf8_lossy(&o.stdout)));
+        let v = crate::util::output_within(
+            std::process::Command::new("pmset")
+                .args(["-g", "batt"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .ok()
+        .and_then(|o| parse_pmset(&String::from_utf8_lossy(&o.stdout)));
         *g = Some((Instant::now(), v));
         v
     }

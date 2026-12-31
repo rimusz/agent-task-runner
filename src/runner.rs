@@ -60,8 +60,37 @@ pub fn kill_group(pid: u32, sig: i32) {
 /// `root` may be any pid (a pid a host's runner lock names): only its tree
 /// and its own process group are taken. For a CLI atr started, use
 /// [`cli_tree_pids`].
+///
+/// Empty also when `ps` gave no answer. That is fine for choosing what to
+/// stop; to decide what to spare, or whether a run is alive, ask
+/// [`try_descendant_pids`].
 pub fn descendant_pids(root: u32) -> Vec<u32> {
+    listed_or_retry(|| try_descendant_pids(root))
+}
+
+/// `ps` failed or ran out of time (#692): nothing is known about the
+/// processes, which is not the same as there being none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoAnswer;
+
+/// What to stop: a listing with no answer gets a second try before it counts
+/// as empty, so a slow `ps` does not leave processes behind.
+fn listed_or_retry(list: impl Fn() -> Result<Vec<u32>, NoAnswer>) -> Vec<u32> {
+    list().or_else(|_| list()).unwrap_or_else(|_| {
+        tracing::warn!("ps gave no answer twice; children not seen before are not stopped");
+        Vec::new()
+    })
+}
+
+/// [`descendant_pids`] that tells "none" from "could not look".
+pub(crate) fn try_descendant_pids(root: u32) -> Result<Vec<u32>, NoAnswer> {
     descendant_pids_by(root, &|_| None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `ps` gives no answer to this thread.
+    pub(crate) static PS_SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The CLIs this process started and has not finished with: pid and the
@@ -139,7 +168,7 @@ pub fn cli_tree_pids(root: u32) -> Vec<u32> {
 /// record, get the tree and the process group only.
 pub(crate) fn cli_tree_pids_as(root: u32, token: Option<&str>) -> Vec<u32> {
     if token.is_some_and(|t| root_is_still(root, t)) {
-        descendant_pids_by(root, &session_of)
+        listed_or_retry(|| descendant_pids_by(root, &session_of))
     } else {
         descendant_pids(root)
     }
@@ -163,13 +192,20 @@ fn session_of(pid: u32) -> Option<u32> {
 
 /// The walk behind [`descendant_pids`] and [`cli_tree_pids`], with the
 /// session lookup given.
-fn descendant_pids_by(root: u32, session: &dyn Fn(u32) -> Option<u32>) -> Vec<u32> {
-    let output = match std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,pgid="])
-        .output()
-    {
+fn descendant_pids_by(
+    root: u32,
+    session: &dyn Fn(u32) -> Option<u32>,
+) -> Result<Vec<u32>, NoAnswer> {
+    #[cfg(test)]
+    if PS_SILENT.get() {
+        return Err(NoAnswer);
+    }
+    let output = match crate::util::output_within(
+        std::process::Command::new("ps").args(["-axo", "pid=,ppid=,pgid="]),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    ) {
         Ok(o) if o.status.success() => o.stdout,
-        _ => return Vec::new(),
+        _ => return Err(NoAnswer),
     };
     let text = String::from_utf8_lossy(&output);
     let mut rows = Vec::new();
@@ -213,7 +249,7 @@ fn descendant_pids_by(root: u32, session: &dyn Fn(u32) -> Option<u32>) -> Vec<u3
             break;
         }
     }
-    kids
+    Ok(kids)
 }
 
 /// CPU and IO counters for one process, used as a heartbeat liveness probe.
@@ -223,31 +259,36 @@ pub(crate) struct ProcActivity {
     pub io_bytes: u64,
 }
 
-/// Snapshot CPU/IO for `root` and every current descendant.
-pub(crate) fn sample_tree_activity(root: u32) -> HashMap<u32, ProcActivity> {
+/// Snapshot CPU/IO for `root` and every current descendant. Ends at the first
+/// `ps` with no answer: half a sample says as little as none.
+pub(crate) fn sample_tree_activity(root: u32) -> Result<HashMap<u32, ProcActivity>, NoAnswer> {
     let mut map = HashMap::new();
     if root == 0 {
-        return map;
+        return Ok(map);
     }
-    if let Some(s) = sample_pid_activity(root) {
+    if let Some(s) = sample_pid_activity(root)? {
         map.insert(root, s);
     }
     // Parent links and the CLI's group only, not the rest of its session
     // ([`cli_tree_pids`]): a server the CLI left running is stopped with the
     // run, but its CPU must not make a silent CLI look alive.
-    for pid in descendant_pids(root) {
-        if let Some(s) = sample_pid_activity(pid) {
+    for pid in try_descendant_pids(root)? {
+        if let Some(s) = sample_pid_activity(pid)? {
             map.insert(pid, s);
         }
     }
-    map
+    Ok(map)
 }
 
-pub(crate) fn sample_pid_activity(pid: u32) -> Option<ProcActivity> {
+/// `Ok(None)`: no such process.
+fn sample_pid_activity(pid: u32) -> Result<Option<ProcActivity>, NoAnswer> {
     if pid == 0 {
-        return None;
+        return Ok(None);
     }
-    sample_proc(pid).or_else(|| sample_ps(pid))
+    match sample_proc(pid) {
+        Some(s) => Ok(Some(s)),
+        None => sample_ps(pid),
+    }
 }
 
 fn sample_proc(pid: u32) -> Option<ProcActivity> {
@@ -272,23 +313,21 @@ fn sample_proc(pid: u32) -> Option<ProcActivity> {
     })
 }
 
-fn sample_ps(pid: u32) -> Option<ProcActivity> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "time=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+fn sample_ps(pid: u32) -> Result<Option<ProcActivity>, NoAnswer> {
+    let out = crate::util::output_within(
+        std::process::Command::new("ps").args(["-o", "time=", "-p", &pid.to_string()]),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    )
+    .map_err(|_| NoAnswer)?;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let time = text.lines().next()?.trim();
-    if time.is_empty() {
-        return None;
-    }
-    Some(ProcActivity {
-        cpu_ticks: parse_cputime(time)?,
+    let time = text.lines().next().unwrap_or("").trim();
+    Ok(parse_cputime(time).map(|cpu_ticks| ProcActivity {
+        cpu_ticks,
         io_bytes: 0,
-    })
+    }))
 }
 
 fn parse_cputime(s: &str) -> Option<u64> {
@@ -356,6 +395,22 @@ pub(crate) fn tree_activity_grew(
                 || now.io_bytes.saturating_sub(old.io_bytes) >= IO_LIVE_BYTES
         })
     })
+}
+
+/// The heartbeat's reading of two samples; `last` becomes the newer one.
+/// Without both there is nothing to compare, and a run is never stopped as
+/// stalled on that (#692).
+fn activity_since(
+    last: &mut Option<HashMap<u32, ProcActivity>>,
+    now: Option<HashMap<u32, ProcActivity>>,
+) -> bool {
+    let Some(now) = now else {
+        tracing::warn!("ps gave no answer; not judging this heartbeat");
+        return true;
+    };
+    let grew = last.as_ref().is_none_or(|l| tree_activity_grew(l, &now));
+    *last = Some(now);
+    grew
 }
 
 const LIVENESS_MAX_DEPTH: u32 = 8;
@@ -1111,7 +1166,7 @@ pub(crate) async fn run_cli_with_options(
     // after it, the prompt write included.
     let started = Instant::now();
     let mut seen_descendants: HashMap<u32, String> = HashMap::new();
-    let mut last_activity = HashMap::new();
+    let mut last_activity: Option<HashMap<u32, ProcActivity>> = None;
     let mut window_start = SystemTime::now();
     let _pid_guard = if pid > 0 {
         db.set_run_pid(run_id, pid)?;
@@ -1120,7 +1175,7 @@ pub(crate) async fn run_cli_with_options(
         let mut init_seen = HashMap::new();
         let act = crate::util::spawn_blocking_in_span(move || {
             note_descendants(pid, &mut init_seen);
-            let act = sample_tree_activity(pid);
+            let act = sample_tree_activity(pid).ok();
             (init_seen, act)
         })
         .await
@@ -1473,7 +1528,7 @@ pub(crate) async fn run_cli_with_options(
                 let (next_desc, now_act, worktree_files, extra_files) =
                     crate::util::spawn_blocking_in_span(move || {
                         note_descendants(pid, &mut desc);
-                        let now_act = sample_tree_activity(pid);
+                        let now_act = sample_tree_activity(pid).ok();
                         let worktree_files = worktree_touched_since(&wt, ws);
                         let extra_files = paths_touched_since(&extra_paths, ws);
                         (desc, now_act, worktree_files, extra_files)
@@ -1481,8 +1536,7 @@ pub(crate) async fn run_cli_with_options(
                     .await
                     .unwrap_or_default();
                 seen_descendants = next_desc;
-                let grew = tree_activity_grew(&last_activity, &now_act);
-                last_activity = now_act;
+                let grew = activity_since(&mut last_activity, now_act);
                 // The select wakes on the earlier of heartbeat and run cap.
                 // A cap that elapsed during the activity sample must stay
                 // `run_timeout`, not a stall.
@@ -1994,10 +2048,13 @@ fn find_newest(dir: &Path, suffix: &str, depth: u32) -> Option<PathBuf> {
     None
 }
 
+/// Longest the usage lookup after a grok run may take (#692).
+const GROK_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn read_grok_usage(cli: &Path, sid: &str) -> Option<UsageNumbers> {
-    let out = tokio::process::Command::new(cli)
-        .args(["usage", sid])
-        .output()
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.args(["usage", sid]);
+    let out = crate::util::output_retry_busy_timeout(&mut cmd, GROK_USAGE_TIMEOUT)
         .await
         .ok()?;
     if !out.status.success() {
@@ -2334,7 +2391,7 @@ async fn reap_leftovers_async(pids: &HashMap<u32, String>, grace: Duration) {
         let all_dead = crate::util::spawn_blocking_in_span(move || {
             check
                 .iter()
-                .all(|(p, tok)| *p == 0 || !crate::owner::owner_alive(i64::from(*p), tok))
+                .all(|(p, tok)| *p == 0 || !crate::owner::owner_holds(i64::from(*p), tok))
         })
         .await
         .unwrap_or(true);
@@ -2369,7 +2426,10 @@ pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) -> Vec<u32> {
     }
     let start = std::time::Instant::now();
     while start.elapsed() < grace {
-        if alive.iter().all(|(p, tok)| !same(*p, tok)) {
+        if alive
+            .iter()
+            .all(|(p, tok)| !crate::owner::owner_holds(i64::from(*p), tok))
+        {
             return signalled;
         }
         std::thread::sleep(Duration::from_millis(40));
@@ -2800,6 +2860,70 @@ os._exit(0)
             !silence_is_live(true, false, false, false),
             "true CLI hang still stalls"
         );
+    }
+
+    #[test]
+    fn a_listing_without_an_answer_is_tried_again() {
+        let tries = std::cell::Cell::new(0);
+        let got = listed_or_retry(|| {
+            tries.set(tries.get() + 1);
+            if tries.get() == 1 {
+                Err(NoAnswer)
+            } else {
+                Ok(vec![7])
+            }
+        });
+        assert_eq!(got, vec![7]);
+    }
+
+    /// A child seen earlier is stopped also while `ps` gives no answer: its
+    /// identity does not come from `ps`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn seen_children_are_stopped_while_ps_is_silent() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let token = crate::owner::process_start_token(i64::from(pid)).unwrap();
+        PS_SILENT.set(true);
+        let stopped = reap_leftovers_now(&[(pid, token)], Duration::from_millis(200));
+        PS_SILENT.set(false);
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        assert_eq!(stopped, vec![pid]);
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGTERM)
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_without_a_process_sample_is_not_a_stall() {
+        let idle = HashMap::from([(
+            1,
+            ProcActivity {
+                cpu_ticks: 10,
+                io_bytes: 0,
+            },
+        )]);
+        let mut last = Some(idle.clone());
+        assert!(!activity_since(&mut last, Some(idle.clone())), "a stall");
+        let grew = activity_since(&mut last, None);
+        assert!(silence_is_live(true, grew, false, false));
+        assert_eq!(last.as_ref(), Some(&idle), "the last sample is kept");
+        assert!(!activity_since(&mut last, Some(idle.clone())));
+        let mut none = None;
+        assert!(activity_since(&mut none, Some(idle.clone())));
+        assert_eq!(none, Some(idle));
+        PS_SILENT.set(true);
+        let sample = sample_tree_activity(std::process::id());
+        PS_SILENT.set(false);
+        assert_eq!(sample, Err(NoAnswer), "a sample without the tree is none");
+        assert!(sample_tree_activity(std::process::id()).is_ok());
     }
 
     #[test]
@@ -3264,7 +3388,9 @@ while not os.path.exists(sys.argv[1]):
             "the CLI's session does"
         );
         assert!(
-            !sample_tree_activity(root.id()).contains_key(&server),
+            !sample_tree_activity(root.id())
+                .unwrap()
+                .contains_key(&server),
             "a left server's activity is not the CLI's heartbeat"
         );
 

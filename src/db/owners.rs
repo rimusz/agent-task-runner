@@ -90,7 +90,7 @@ impl Db {
         // The process check runs `ps` on macOS: not under the db lock (#479).
         Ok(rows
             .iter()
-            .any(|(pid, started)| crate::owner::owner_alive(*pid, started)))
+            .any(|(pid, started)| crate::owner::owner_holds(*pid, started)))
     }
 
     /// Open runs whose owner process is still alive (any provider, or `provider`).
@@ -123,7 +123,7 @@ pub(super) fn task_open_run_live(conn: &Connection, task_key: &str) -> Result<bo
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
     for (owner_pid, owner_started, pid, pid_started) in rows {
-        if crate::owner::owner_alive(
+        if crate::owner::owner_holds(
             owner_pid.unwrap_or(0),
             owner_started.as_deref().unwrap_or(""),
         ) {
@@ -163,7 +163,7 @@ pub(super) fn count_live_provider_runs_locked(conn: &Connection, provider: &str)
         if crate::telegram::is_assistant_key(&key) {
             continue;
         }
-        if crate::owner::owner_alive(pid.unwrap_or(0), started.as_deref().unwrap_or("")) {
+        if crate::owner::owner_holds(pid.unwrap_or(0), started.as_deref().unwrap_or("")) {
             n += 1;
         }
     }

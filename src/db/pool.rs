@@ -1019,7 +1019,7 @@ impl OpenRunOwner {
     /// lock released where the caller can (#479).
     fn live(&self) -> bool {
         self.owner_pid.is_some()
-            && crate::owner::owner_alive(
+            && crate::owner::owner_holds(
                 self.owner_pid.unwrap_or(0),
                 self.owner_started.as_deref().unwrap_or(""),
             )

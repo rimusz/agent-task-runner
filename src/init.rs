@@ -891,6 +891,7 @@ fn github_auth_guide(config_path: &Path) -> String {
         shadow_token_env: "ATR_SHADOW_GH_TOKEN",
         probe_ssh: true,
         probe_scopes: false,
+        limit: crate::github_auth::probe_limit(),
     });
     crate::github_auth::format_init_guide(&snap)
 }

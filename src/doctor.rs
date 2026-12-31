@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::github_auth::Login;
 use crate::providers::check_version;
 use jiff::Timestamp;
 use serde::Serialize;
@@ -899,6 +900,12 @@ fn push(checks: &mut Vec<Check>, name: &str, status: Status, detail: String, hin
     });
 }
 
+/// Shorten the GitHub probe limit of this process. For tests.
+#[doc(hidden)]
+pub fn set_github_probe_limit(limit: std::time::Duration) {
+    crate::github_auth::set_probe_limit(limit);
+}
+
 /// How [`listen_check`] treats `cfg.listen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenCheck {
@@ -941,23 +948,41 @@ pub async fn run_with_listen(
     probe: Option<&crate::probe::ProbeOpts>,
     listen: ListenCheck,
 ) -> Report {
+    // Every group that reads files or runs a command goes to the blocking
+    // pool: `atr serve` awaits this next to its health endpoint, pollers and
+    // hub reports, and a check that blocks here blocks them all (#692).
     let mut checks = Vec::new();
-    config_checks(&mut checks, cfg, config_path);
+    off_runtime(&mut checks, "config", cfg, config_path, config_checks).await;
     github_checks(&mut checks, cfg, config_path).await;
-    local_checks(&mut checks, cfg, listen).await;
+    off_runtime(&mut checks, "local", cfg, config_path, move |c, cfg, _| {
+        local_checks(c, cfg, listen);
+    })
+    .await;
     chat_checks(&mut checks, cfg, config_path).await;
-    host_checks(&mut checks, cfg, config_path);
+    off_runtime(&mut checks, "host", cfg, config_path, host_checks).await;
     hub_checks(&mut checks, cfg, config_path).await;
-    system_prompt_check(&mut checks, cfg);
+    off_runtime(
+        &mut checks,
+        "system_prompt",
+        cfg,
+        config_path,
+        |c, cfg, _| {
+            system_prompt_check(c, cfg);
+        },
+    )
+    .await;
     for p in &cfg.providers {
         provider_cli_checks(&mut checks, p, config_path).await;
     }
     auth_probe_checks(&mut checks, cfg).await;
     legacy_version_check(&mut checks, cfg);
-    if cache {
-        cache_prefix_check(&mut checks, cfg);
-    }
-    cache_miss_checks(&mut checks, cfg);
+    off_runtime(&mut checks, "cache", cfg, config_path, move |c, cfg, _| {
+        if cache {
+            cache_prefix_check(c, cfg);
+        }
+        cache_miss_checks(c, cfg);
+    })
+    .await;
 
     if let Some(opts) = probe {
         for c in crate::probe::run(cfg, opts).await {
@@ -975,10 +1000,49 @@ async fn blocking_checks<F>(checks: &mut Vec<Check>, name: &str, f: F)
 where
     F: FnOnce() -> Vec<Check> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(f).await {
+    #[cfg(test)]
+    let f = with_test_overrides(f);
+    match crate::util::spawn_blocking_in_span(f).await {
         Ok(extra) => checks.extend(extra),
         Err(_) => push(checks, name, Status::Warn, "check task failed".into(), None),
     }
+}
+
+/// Tests set their detect and opencode overrides per thread: take those of
+/// the calling thread along to the blocking one, for the length of `f`.
+#[cfg(test)]
+fn with_test_overrides<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            crate::detect::set_test_env(None);
+            crate::detect::set_test_gemini_key(None);
+            crate::opencode_cfg::set_test_path(None);
+        }
+    }
+    let (env, key) = crate::detect::test_overrides();
+    let opencode = crate::opencode_cfg::test_path();
+    move || {
+        let _clear = Clear;
+        crate::detect::set_test_env(env);
+        crate::detect::set_test_gemini_key(key);
+        crate::opencode_cfg::set_test_path(opencode);
+        f()
+    }
+}
+
+/// [`blocking_checks`] for a group of checks that needs the config.
+async fn off_runtime<F>(checks: &mut Vec<Check>, name: &str, cfg: &Config, config_path: &Path, f: F)
+where
+    F: FnOnce(&mut Vec<Check>, &Config, &Path) + Send + 'static,
+{
+    let (cfg, path) = (cfg.clone(), config_path.to_path_buf());
+    blocking_checks(checks, name, move || {
+        let mut out = Vec::new();
+        f(&mut out, &cfg, &path);
+        out
+    })
+    .await;
 }
 
 /// The config file itself and what its keys say.
@@ -1002,26 +1066,22 @@ fn config_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
 
 /// GitHub intake, auth, tokens, repo paths and intake labels.
 async fn github_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
-    github_intake_check(checks, cfg);
-    github_auth_checks(checks, cfg, config_path);
-    github_token_api_check(checks, cfg, config_path).await;
-    repo_path_check(checks, cfg);
-    // `gh label list` per repo: off the async threads.
-    let c2 = cfg.clone();
-    let p2 = config_path.to_path_buf();
-    let found = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        intake_labels_check(&mut out, &c2, &|repo| real_repo_labels(&c2, &p2, repo));
-        out
+    off_runtime(checks, "github auth", cfg, config_path, |c, cfg, path| {
+        github_intake_check(c, cfg);
+        github_auth_checks(c, cfg, path);
     })
-    .await
-    .unwrap_or_default();
-    checks.extend(found);
+    .await;
+    github_token_api_check(checks, cfg, config_path).await;
+    off_runtime(checks, "github repos", cfg, config_path, |c, cfg, path| {
+        repo_path_check(c, cfg);
+        intake_labels_check(c, cfg, &|repo| real_repo_labels(cfg, path, repo));
+    })
+    .await;
 }
 
 /// This process's own settings and state: listen, providers, slots,
 /// outputs, proof, gc and skip_at.
-async fn local_checks(checks: &mut Vec<Check>, cfg: &Config, listen: ListenCheck) {
+fn local_checks(checks: &mut Vec<Check>, cfg: &Config, listen: ListenCheck) {
     shadow_overlap_check(checks, cfg);
     listen_check(checks, cfg, listen);
     reported_usage_check(checks, cfg);
@@ -1030,29 +1090,22 @@ async fn local_checks(checks: &mut Vec<Check>, cfg: &Config, listen: ListenCheck
     coding_output_check(checks, cfg);
     proof_app_check(checks, cfg);
     proof_repo_check(checks, cfg);
-    // Counts files under worktree_root at most once a day: off the
-    // async threads.
-    let c2 = cfg.clone();
-    let found = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        gc_checks(&mut out, &c2);
-        out
-    })
-    .await
-    .unwrap_or_default();
-    checks.extend(found);
+    gc_checks(checks, cfg);
     skip_at_check(checks, cfg);
 }
 
 /// Telegram, chat features, the telegram agent, Slack and Tincan.
 async fn chat_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
-    telegram_check(checks, cfg, config_path);
-    // #400: the optional chat features, on or off (off = atr as before).
-    checks.push(crate::telegram::features::doctor_check(cfg));
-    // telegram agent: one check only while the agent is on.
-    if let Some(c) = crate::tgagent::doctor_check(cfg) {
-        checks.push(c);
-    }
+    off_runtime(checks, "telegram", cfg, config_path, |c, cfg, path| {
+        telegram_check(c, cfg, path);
+        // #400: the optional chat features, on or off (off = atr as before).
+        c.push(crate::telegram::features::doctor_check(cfg));
+        // telegram agent: one check only while the agent is on.
+        if let Some(found) = crate::tgagent::doctor_check(cfg) {
+            c.push(found);
+        }
+    })
+    .await;
     if cfg.slack.enabled {
         let slack_cfg = cfg.clone();
         let slack_path = config_path.to_path_buf();
@@ -1141,7 +1194,10 @@ async fn hub_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
         .await;
     }
 
-    push_hub_report_checks(checks, cfg);
+    off_runtime(checks, "hub report", cfg, config_path, |c, cfg, _| {
+        push_hub_report_checks(c, cfg);
+    })
+    .await;
 }
 
 fn system_prompt_check(checks: &mut Vec<Check>, cfg: &Config) {
@@ -1211,18 +1267,22 @@ async fn provider_cli_checks(
             None,
         );
     }
-    if p.kind == "opencode" {
-        opencode_preset_probe(checks, p, config_path);
-    }
     if p.kind == "grok" && v.ok_path {
         grok_min_version_check(checks, p, &v);
     }
-    if p.kind == "gemini" {
-        gemini_auth_check(checks, p, config_path);
-    }
-    if p.kind == "agy" {
-        agy_auth_check(checks, p, config_path);
-    }
+    let (p, path) = (p.clone(), config_path.to_path_buf());
+    let name = format!("auth {}", p.name);
+    blocking_checks(checks, &name, move || {
+        let mut out = Vec::new();
+        match p.kind.as_str() {
+            "opencode" => opencode_preset_probe(&mut out, &p, &path),
+            "gemini" => gemini_auth_check(&mut out, &p, &path),
+            "agy" => agy_auth_check(&mut out, &p, &path),
+            _ => {}
+        }
+        out
+    })
+    .await;
 }
 
 /// The opt-in auth probe of every provider (`crate::auth_probe`).
@@ -1495,17 +1555,23 @@ fn agy_auth_check(checks: &mut Vec<Check>, p: &crate::config::Provider, config_p
 
 /// macOS only: is the `gemini` / `antigravity` login-keychain item there?
 /// Presence check only: no `-w` / `-g`, so the secret is never read or printed.
-fn agy_keyring_item_present() -> bool {
+/// `None`: `security` gave no answer in time.
+fn agy_keyring_item_present() -> Option<bool> {
     if !cfg!(target_os = "macos") {
-        return false;
+        return Some(false);
     }
-    std::process::Command::new("security")
-        .args(["find-generic-password", "-s", "gemini", "-a", "antigravity"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let out = crate::util::output_within(
+        std::process::Command::new("security")
+            .args(["find-generic-password", "-s", "gemini", "-a", "antigravity"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    );
+    match out {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => None,
+        other => Some(other.is_ok_and(|o| o.status.success())),
+    }
 }
 
 /// `keyring_present` is injected so tests never touch a real keyring.
@@ -1513,7 +1579,7 @@ fn agy_auth_check_with(
     checks: &mut Vec<Check>,
     p: &crate::config::Provider,
     config_path: &Path,
-    keyring_present: &dyn Fn() -> bool,
+    keyring_present: &dyn Fn() -> Option<bool>,
 ) {
     let shadow = crate::telegram_setup::shadow_env_path(config_path);
     let key_set = crate::detect::gemini_api_key_set()
@@ -1554,23 +1620,29 @@ fn agy_auth_check_with(
         );
         return;
     }
-    if keyring_present() {
-        push(
-            checks,
-            &format!("auth {}", p.name),
+    let (status, detail, hint) = agy_keyring_verdict(keyring_present());
+    push(checks, &format!("auth {}", p.name), status, detail, hint);
+}
+
+/// What the keyring lookup says about the Google sign-in.
+fn agy_keyring_verdict(present: Option<bool>) -> (Status, String, Option<String>) {
+    match present {
+        Some(true) => (
             Status::Ok,
             "Google sign-in keyring item present (secret not read)".into(),
             None,
-        );
-        return;
+        ),
+        Some(false) => (
+            Status::Warn,
+            "Google sign-in not verified (keyring is not read)".into(),
+            Some(crate::presets::auth_login_hint("agy").into()),
+        ),
+        None => (
+            Status::Warn,
+            "unknown: the login keychain gave no answer in time".into(),
+            Some("not a failed login: unlock the login keychain, then run atr doctor again".into()),
+        ),
     }
-    push(
-        checks,
-        &format!("auth {}", p.name),
-        Status::Warn,
-        "Google sign-in not verified (keyring is not read)".into(),
-        Some(crate::presets::auth_login_hint("agy").into()),
-    );
 }
 
 fn agy_flag_set(name: &str) -> bool {
@@ -1667,8 +1739,14 @@ fn opencode_preset_probe(checks: &mut Vec<Check>, p: &crate::config::Provider, c
     opencode_auth_probe(checks, p);
 }
 
+/// How long doctor waits for `opencode auth list`.
+const AUTH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 fn opencode_auth_probe(checks: &mut Vec<Check>, p: &crate::config::Provider) {
-    match Command::new(&p.cli).args(["auth", "list"]).output() {
+    let mut cmd = Command::new(&p.cli);
+    cmd.args(["auth", "list"])
+        .stdin(std::process::Stdio::null());
+    match crate::util::output_within(&mut cmd, AUTH_LIST_LIMIT) {
         Ok(out) if out.status.success() => {
             let text = format!(
                 "{}{}",
@@ -1705,6 +1783,13 @@ fn opencode_auth_probe(checks: &mut Vec<Check>, p: &crate::config::Provider) {
                 Some(crate::presets::auth_login_hint("opencode").into()),
             );
         }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => push(
+            checks,
+            &format!("auth {}", p.name),
+            Status::Warn,
+            format!("unknown: opencode auth list gave no answer within {AUTH_LIST_LIMIT:?}"),
+            Some("run `opencode auth list` by hand".into()),
+        ),
         Err(_) => {}
     }
 }
@@ -1960,8 +2045,16 @@ fn push_github_auth_checks(
         return;
     }
 
-    if snap.gh_ok {
+    if snap.gh == Login::Ok {
         push(checks, "gh auth", Status::Ok, snap.gh_detail.clone(), None);
+    } else if snap.gh == Login::Unknown {
+        push(
+            checks,
+            "gh auth",
+            Status::Warn,
+            snap.gh_detail.clone(),
+            snap.gh_hint.clone(),
+        );
     } else if snap.token == crate::github_auth::Presence::ShadowEnv
         && !crate::github_auth::token_in_process_env()
     {
@@ -1983,7 +2076,7 @@ fn push_github_auth_checks(
     }
 
     push_token_check(checks, snap);
-    if snap.ssh_ok {
+    if snap.ssh == Login::Ok {
         push(
             checks,
             "ssh github",
@@ -1997,10 +2090,13 @@ fn push_github_auth_checks(
             "ssh github",
             Status::Warn,
             snap.ssh_detail.clone(),
-            Some(
-                "only needed for SSH remotes: ssh-keygen; add the key; ssh -T git@github.com"
+            Some(match snap.ssh {
+                Login::Unknown => {
+                    "not a failed login: check the network, then run `ssh -T git@github.com` by hand; only needed for SSH remotes".into()
+                }
+                _ => "only needed for SSH remotes: ssh-keygen; add the key; ssh -T git@github.com"
                     .into(),
-            ),
+            }),
         );
     }
 
@@ -2017,7 +2113,15 @@ fn push_token_check(checks: &mut Vec<Check>, snap: &crate::github_auth::Snapshot
             snap.scopes_kind.as_deref().unwrap_or("unknown")
         ));
     }
-    if snap.token.is_set() {
+    if snap.scopes_unknown && (snap.token.is_set() || snap.gh == Login::Ok) {
+        push(
+            checks,
+            "gh token",
+            Status::Warn,
+            format!("unknown: {detail}; gh gave no answer about its scopes in time"),
+            Some("check the network, then run `gh api -i /user` by hand".into()),
+        );
+    } else if snap.token.is_set() {
         if snap.missing_perms.is_empty() {
             push(checks, "gh token", Status::Ok, detail, None);
         } else {
@@ -2032,7 +2136,7 @@ fn push_token_check(checks: &mut Vec<Check>, snap: &crate::github_auth::Snapshot
                 ),
             );
         }
-    } else if snap.gh_ok {
+    } else if snap.gh == Login::Ok {
         let extra = snap
             .scopes
             .as_deref()
@@ -2044,6 +2148,14 @@ fn push_token_check(checks: &mut Vec<Check>, snap: &crate::github_auth::Snapshot
             Status::Ok,
             format!("unset (using gh auth login){extra}"),
             None,
+        );
+    } else if snap.gh == Login::Unknown {
+        push(
+            checks,
+            "gh token",
+            Status::Warn,
+            format!("unknown: {detail} and the gh login could not be checked"),
+            snap.gh_hint.clone(),
         );
     } else {
         push(
@@ -5093,7 +5205,7 @@ cli = "/bin/true"
         let mut p = crate::config::Provider::test_stub("agy");
         p.kind = "agy".into();
         let mut checks = Vec::new();
-        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| true);
+        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| Some(true));
         let last = checks.last().unwrap();
         // An ambient AGY_ADC_AUTH / API-key mode answers first; only assert
         // the keyring branch when none applies.
@@ -5102,7 +5214,10 @@ cli = "/bin/true"
             assert!(last.detail.contains("secret not read"), "{}", last.detail);
         }
         let mut checks = Vec::new();
-        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| false);
+        let (status, detail, _) = super::agy_keyring_verdict(None);
+        assert_eq!(status, Status::Warn);
+        assert!(detail.starts_with("unknown: "), "{detail}");
+        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| Some(false));
         let last = checks.last().unwrap();
         assert!(
             !last.detail.contains("keyring item present"),
@@ -6406,6 +6521,40 @@ cli = "/bin/true"
             "{}",
             report.format()
         );
+    }
+
+    /// #692: no answer about the scopes is a warn, whichever login is used;
+    /// an answer without scopes stays ok.
+    #[test]
+    fn token_scopes_without_an_answer_are_unknown() {
+        use crate::github_auth::{Presence, Snapshot};
+        for (token, scopes_unknown, want) in [
+            (Presence::Env, true, Status::Warn),
+            (Presence::Unset, true, Status::Warn),
+            (Presence::Env, false, Status::Ok),
+            (Presence::Unset, false, Status::Ok),
+        ] {
+            let snap = Snapshot {
+                gh: Login::Ok,
+                gh_detail: String::new(),
+                gh_hint: None,
+                token_key: "GH_TOKEN".into(),
+                token,
+                scopes: None,
+                scopes_kind: None,
+                missing_perms: Vec::new(),
+                scopes_unknown,
+                ssh: Login::Ok,
+                ssh_detail: String::new(),
+                shadow: Presence::Unset,
+                shadow_key: String::new(),
+                shadow_env_mode: None,
+            };
+            let mut checks = Vec::new();
+            super::push_token_check(&mut checks, &snap);
+            assert_eq!(checks[0].status, want, "{checks:?}");
+            assert_eq!(checks[0].detail.starts_with("unknown: "), scopes_unknown);
+        }
     }
 
     #[tokio::test]

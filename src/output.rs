@@ -1914,20 +1914,9 @@ pub(crate) fn open_pr(
     }
     let mut cmd = std::process::Command::new(&gh);
     crate::gh_token::apply_std(&mut cmd, &cfg, Some(&config.path), gh_repo.as_deref());
-    let out = cmd
-        .args(&args)
-        .current_dir(wt)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .and_then(|mut c| {
-            use std::io::Write;
-            if let Some(mut w) = c.stdin.take() {
-                w.write_all(body.as_bytes())?;
-            }
-            c.wait_with_output()
-        });
+    cmd.args(&args).current_dir(wt);
+    let out =
+        crate::util::output_within_stdin(&mut cmd, body.into_bytes(), crate::util::GH_TIMEOUT);
     match out {
         Ok(o) if o.status.success() => {
             let url = String::from_utf8_lossy(&o.stdout)
