@@ -637,6 +637,9 @@ fn ssh_github(cli: &str, limit: Duration) -> (Login, String) {
                 (Login::Ok, "authenticated".into())
             } else if low.contains("permission denied") {
                 (Login::Failed, "not authenticated (publickey)".into())
+            } else if low.contains("not responding") {
+                // ServerAlive gave up on a connection that was open.
+                (Login::Unknown, no_answer("github.com over ssh", limit))
             } else if low.contains("timed out") || low.contains("connection refused") {
                 (Login::Failed, "unreachable".into())
             } else {
@@ -1142,6 +1145,13 @@ mod tests {
         );
         let (login, _) = ssh_github(refused.to_str().unwrap(), Duration::from_secs(120));
         assert_eq!(login, Login::Failed);
+        let dead = dir.path().join("ssh-dead");
+        crate::test_exec::write_exec(
+            &dead,
+            "#!/bin/sh\necho 'Timeout, server github.com not responding.' >&2\nexit 255\n",
+        );
+        let (login, detail) = ssh_github(dead.to_str().unwrap(), Duration::from_secs(120));
+        assert_eq!(login, Login::Unknown, "{detail}");
         let args = std::fs::read_to_string(args).unwrap();
         assert!(
             args.contains("-o ServerAliveInterval=5 -o ServerAliveCountMax=2"),

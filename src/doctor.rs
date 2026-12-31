@@ -1185,7 +1185,10 @@ async fn hub_checks(checks: &mut Vec<Check>, cfg: &Config, config_path: &Path) {
         .await;
     }
 
-    push_hub_report_checks(checks, cfg);
+    off_runtime(checks, "hub report", cfg, config_path, |c, cfg, _| {
+        push_hub_report_checks(c, cfg);
+    })
+    .await;
 }
 
 fn system_prompt_check(checks: &mut Vec<Check>, cfg: &Config) {

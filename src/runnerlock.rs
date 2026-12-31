@@ -22,6 +22,7 @@ use crate::app::ServeState;
 use crate::config::Config;
 use crate::db::Db;
 use crate::hostcaps::RunnerLock;
+use crate::runner::NoAnswer;
 use crate::util::ResultLogExt;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -252,7 +253,10 @@ fn release_locked_with(cfg: &Config, key: &str, db: Option<&Db>) {
         }
     }
     if let Some(db) = db {
-        let live = live_run_pids(db);
+        let Ok(live) = live_run_pids(db) else {
+            tracing::warn!(owner = %key, "runner lock: ps gave no answer; reaping later");
+            return;
+        };
         drop_live(&mut attr, &live, Some(key), key, "abandoned");
     }
     let reason = if db.is_some() {
@@ -518,7 +522,7 @@ fn adopt_live(db: &Db, path: &Path) {
     let Some(meta) = read_meta(path) else {
         return;
     };
-    let Some(hit) = live_hit(db, path) else {
+    let Ok(Some(hit)) = live_hit(db, path) else {
         return;
     };
     if meta.owner == hit.task {
@@ -589,38 +593,42 @@ fn assess(db: &Db, path: &Path) -> Verdict {
     }
     let mut blocked = None;
     if lock.stale {
-        if let Some(hit) = live_hit(db, path) {
-            lock.held = true;
-            lock.stale = false;
-            lock.foreign = false;
-            blocked = Some(hit);
+        match live_hit(db, path) {
+            Ok(None) => {}
+            // No answer: spared like a hit, and looked at again next time.
+            found => {
+                lock.held = true;
+                lock.stale = false;
+                lock.foreign = false;
+                blocked = found.ok().flatten();
+            }
         }
     }
     Verdict { lock, blocked }
 }
 
 /// The first lock pid that is a live run's CLI or one of its descendants.
-fn live_hit(db: &Db, path: &Path) -> Option<LiveHit> {
-    let meta = read_meta(path)?;
-    if meta.pids.is_empty() {
-        return None;
-    }
-    let live = live_run_pids(db);
-    meta.pids.iter().find_map(|pid| {
+fn live_hit(db: &Db, path: &Path) -> Result<Option<LiveHit>, NoAnswer> {
+    let Some(meta) = read_meta(path).filter(|m| !m.pids.is_empty()) else {
+        return Ok(None);
+    };
+    let live = live_run_pids(db)?;
+    Ok(meta.pids.iter().find_map(|pid| {
         live.get(pid).map(|task| LiveHit {
             pid: *pid,
             task: task.clone(),
             pids: meta.pids.clone(),
         })
-    })
+    }))
 }
 
 /// Pid -> task key for every open run whose CLI is alive (or alive and not
-/// verifiable), plus its descendants.
-fn live_run_pids(db: &Db) -> BTreeMap<u32, String> {
+/// verifiable), plus its descendants. An error when those could not be listed:
+/// then nothing may be stopped or cleared on the word of this list (#692).
+fn live_run_pids(db: &Db) -> Result<BTreeMap<u32, String>, NoAnswer> {
     let mut out = BTreeMap::new();
     let Ok(runs) = db.open_runs() else {
-        return out;
+        return Ok(out);
     };
     for run in runs {
         let Some(pid) = run.pid.and_then(|p| u32::try_from(p).ok()) else {
@@ -632,11 +640,11 @@ fn live_run_pids(db: &Db) -> BTreeMap<u32, String> {
             continue;
         }
         out.entry(pid).or_insert_with(|| run.task_key.clone());
-        for child in crate::runner::descendant_pids(pid) {
+        for child in crate::runner::try_descendant_pids(pid)? {
             out.entry(child).or_insert_with(|| run.task_key.clone());
         }
     }
-    out
+    Ok(out)
 }
 
 /// Remove pids owned by a live run (other than `own`) from a kill set.
@@ -779,7 +787,10 @@ fn clean_stale_locked(cfg: &Config, db: &Db) {
         }
         // Belt and braces: `assess` already spares a lock that lists a live
         // run's pid, but a listener or descendant can still land in a live run.
-        let live = live_run_pids(db);
+        let Ok(live) = live_run_pids(db) else {
+            tracing::warn!(owner = %owner, "runner lock: ps gave no answer; reaping later");
+            return;
+        };
         drop_live(&mut attr, &live, None, &owner, reason);
         stop_pids(&owner, reason, &attr, cfg.kill_grace);
     }
@@ -2205,7 +2216,11 @@ except Exception:
         let run_id = w.shared.db.start_run("other-task", "claude", "").unwrap();
         let cli = spawn_sleeper(&w.kills);
         w.shared.db.set_run_pid(run_id, cli).unwrap();
-        let live = live_run_pids(&w.shared.db);
+        crate::runner::PS_SILENT.set(true);
+        let unread = live_run_pids(&w.shared.db);
+        crate::runner::PS_SILENT.set(false);
+        assert_eq!(unread, Err(NoAnswer), "a run without its tree is no answer");
+        let live = live_run_pids(&w.shared.db).unwrap();
         assert_eq!(live.get(&cli).map(String::as_str), Some("other-task"));
         let mut attr = BTreeMap::new();
         attr.insert(cli, pid_identity(cli));

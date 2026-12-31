@@ -108,6 +108,7 @@ impl Capabilities {
 }
 
 const CAPS_TTL: Duration = Duration::from_secs(600);
+const CAPS_RETRY: Duration = Duration::from_secs(60);
 static CAPS: Mutex<Option<(Instant, Capabilities)>> = Mutex::new(None);
 
 /// Cached for ten minutes: the probe spawns `xcrun`.
@@ -118,36 +119,43 @@ pub fn capabilities() -> Capabilities {
             return c;
         }
     }
-    let c = probe_capabilities();
-    *g = Some((Instant::now(), c));
-    c
-}
-
-fn probe_capabilities() -> Capabilities {
-    Capabilities {
-        ios: ios_usable(),
+    let ios = ios_usable();
+    let c = Capabilities {
+        // No answer in time (#692): what was known before, and a new look
+        // after `CAPS_RETRY`.
+        ios: ios.unwrap_or_else(|| g.is_some_and(|(_, c)| c.ios)),
         android: android_probe().adb.is_some(),
-    }
+    };
+    let now = Instant::now();
+    let at = match ios {
+        Some(_) => now,
+        None => now.checked_sub(CAPS_TTL - CAPS_RETRY).unwrap_or(now),
+    };
+    *g = Some((at, c));
+    c
 }
 
 /// Generous: the first `xcrun` after an Xcode update can take many seconds.
 const XCRUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `xcrun simctl help` exits 0 when the Xcode command-line tools can run
-/// simctl. macOS only.
-fn ios_usable() -> bool {
+/// simctl. macOS only. `None`: it gave no answer in time.
+fn ios_usable() -> Option<bool> {
     if !cfg!(target_os = "macos") {
-        return false;
+        return Some(false);
     }
-    crate::util::output_within(
+    let out = crate::util::output_within(
         std::process::Command::new("xcrun")
             .args(["simctl", "help"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()),
         XCRUN_TIMEOUT,
-    )
-    .is_ok_and(|o| o.status.success())
+    );
+    match out {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => None,
+        other => Some(other.is_ok_and(|o| o.status.success())),
+    }
 }
 
 /// The variables that name an Android SDK, in the order they are read.
