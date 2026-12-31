@@ -9,7 +9,6 @@ case "$KIND" in
   cursor-agent) VER="${ATR_FAKE_CURSOR_VERSION:-2026.10.01-e373342}" ;;
   codex) VER="${ATR_FAKE_CODEX_VERSION:-0.162.1}" ;;
   opencode) VER="${ATR_FAKE_OPENCODE_VERSION:-1.0.132}" ;;
-  gemini) VER="${ATR_FAKE_GEMINI_VERSION:-0.22.0}" ;;
   agy) VER="${ATR_FAKE_AGY_VERSION:-1.5.17}" ;;
   *) VER="0.0.0" ;;
 esac
@@ -352,13 +351,6 @@ EOF
       echo '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":20,"output_tokens":20,"thinking_tokens":0,"cache_read_tokens":20,"total_tokens":40}}}'
       cat <<EOF
 {"event":"result","result":{"conversation_id":"${sid}","status":"SUCCESS","response":"done\n","num_turns":2,"usage":{"input_tokens":1080,"output_tokens":550,"thinking_tokens":0,"cache_read_tokens":520,"total_tokens":1630}}}
-EOF
-      ;;
-    gemini)
-      echo "{\"type\":\"init\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"session_id\":\"${sid}\",\"model\":\"gemini-2.5-pro\"}"
-      echo '{"type":"message","timestamp":"t","role":"assistant","content":"done","delta":true}'
-      cat <<EOF
-{"type":"result","timestamp":"t","status":"success","session_id":"${sid}","stats":{"total_tokens":150,"input_tokens":100,"output_tokens":50,"cached":20,"input":100,"duration_ms":10,"tool_calls":0,"models":{"gemini-2.5-pro":{"tokens":{"prompt":100,"candidates":50,"total":150,"cached":20,"thoughts":0,"tool":0}}}}}
 EOF
       ;;
     *)

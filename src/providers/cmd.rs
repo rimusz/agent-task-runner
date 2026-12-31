@@ -130,8 +130,7 @@ pub fn build_command_opts(
 /// Best-effort confinement for `--dir` workspaces. Codex already sandboxes
 /// with `-s`; Claude gets `--add-dir` so the folder is an explicit allowlist
 /// even if the CLI would otherwise walk up to a git root. Grok passes
-/// `--cwd`; OpenCode runs with the folder as its cwd. Gemini gets
-/// `--include-directories`. This is not a hard jail.
+/// `--cwd`; OpenCode runs with the folder as its cwd. This is not a hard jail.
 pub fn apply_dir_confinement(p: &Provider, spec: &mut CommandSpec, dir: &Path) {
     match p.kind.as_str() {
         "claude" if !spec.args.iter().any(|a| a == "--add-dir") => {
@@ -145,10 +144,6 @@ pub fn apply_dir_confinement(p: &Provider, spec: &mut CommandSpec, dir: &Path) {
             } else {
                 p.sandbox.clone()
             });
-        }
-        "gemini" if !spec.args.iter().any(|a| a == "--include-directories") => {
-            spec.args.push("--include-directories".into());
-            spec.args.push(dir.display().to_string());
         }
         // https://antigravity.google/docs/cli/reference/ (`--add-dir`, repeatable)
         "agy" if !spec.args.iter().any(|a| a == "--add-dir") => {

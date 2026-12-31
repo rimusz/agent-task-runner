@@ -274,7 +274,7 @@ pub fn run_turns(kind: &str, raw: &[serde_json::Value]) -> u64 {
     u64::from(!raw.is_empty())
 }
 
-/// The event that ends a run: a `type: result` (claude, cursor, gemini) or
+/// The event that ends a run: a `type: result` (claude, cursor) or
 /// agy's terminal `result`. A limit it crosses never kills the CLI: the run
 /// ends by itself, a delivered result is settled as usual, and the next
 /// start is refused.

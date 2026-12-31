@@ -56,7 +56,7 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "plan_usage",
-        "Read-only vendor plan meters (Claude, Cursor, Codex, Grok Build, Gemini, OpenCode and local presets). Allow-listed GET endpoints (plus Cursor OAuth token refresh). One provider failing does not fail the rest. No session token is returned.",
+        "Read-only vendor plan meters (Claude, Cursor, Codex, Grok Build, Antigravity, OpenCode and local presets). Allow-listed GET endpoints (plus Cursor OAuth token refresh). One provider failing does not fail the rest. No session token is returned.",
     ),
     ("doctor", "Run atr doctor (ok/warn/FAIL). Secrets redacted."),
     (

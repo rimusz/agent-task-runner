@@ -2,7 +2,7 @@
 
 atr is one program that runs on your machine (or several machines) and hands
 work to the AI coding tools you already pay for: Claude Code, Grok Build,
-Cursor, Codex, Antigravity CLI (`agy`), Gemini CLI (legacy) and OpenCode. Each
+Cursor, Codex, Antigravity CLI (`agy`), and OpenCode. Each
 of these is a **provider**. You give atr a **task** (a request in plain
 words, plus an optional folder or GitHub repo), it picks a provider, runs it,
 and gives you the result: an answer, a pull request, a comment, a branch.

@@ -301,7 +301,7 @@ pub fn default_cache_window(kind: &str) -> Duration {
 /// Kinds whose CLI loads `AGENTS.md` from its working directory by itself
 /// (#627): atr leaves the file out of their stable prefix so it is not sent
 /// twice. Claude Code reads `CLAUDE.md` (set `native_agents_md = true` when
-/// it includes `@AGENTS.md`); Gemini reads `GEMINI.md`.
+/// it includes `@AGENTS.md`).
 pub fn default_native_agents_md(kind: &str) -> bool {
     matches!(kind, "codex" | "opencode" | "cursor")
 }

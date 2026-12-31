@@ -7,7 +7,7 @@ description: Say what atr (agent task runner) can do, and set up and operate it 
 
 `atr` is a long-running service that drives official agent CLIs on existing subscription plans — never per-use API billing.
 
-Kinds: `claude`, `grok`, `cursor`, `codex`, `agy`, `gemini` (legacy), `opencode`. A `[[provider]]` block can be just `name` + `kind`. Nothing else is hardcoded — policy lives in `~/.config/atr/config.toml`.
+Kinds: `claude`, `grok`, `cursor`, `codex`, `agy`, `opencode`. A `[[provider]]` block can be just `name` + `kind`. Nothing else is hardcoded — policy lives in `~/.config/atr/config.toml`.
 
 OpenCode covers Ollama and the Chinese providers (Kimi, Qwen, GLM, MiniMax, DeepSeek, MiMo) plus local spark. **Any model OpenCode supports works with atr by its `provider/model` id.** Presets are shortcuts only.
 
@@ -35,7 +35,7 @@ When someone asks "what can atr do for me", start with this, in these plain word
 
 ## Terminal TUI
 
-A bare `atr` (or `atr tui`) is an interactive in-process chat TUI (transcript + composer + under-input status strip). It is the provider CLI with atr as the proxy (session reuse + prompt-cache): plain text is a provider turn; atr does not invent chat replies. Mouse is left to the terminal for copy/paste. `atr ask "prompt"` is the one-shot / CI entrypoint on the same engine (no alternate screen). Serve is not required and never auto-dispatches `cli-*` sessions. Sessions are tasks keyed `cli-<name>` (default `cli-default` — internal session id, not a model; title omits it), separate from Telegram. Slash: `/provider`, `/model`, `/effort`, `/context`, and `/repo` are atr-local pickers (overlay only — not transcript rows). `/model` lists real CLI ids, never `Available` / help prose; Claude seeds documented full ids only (`claude-…`, no `opus`/`sonnet` aliases or `[1m]` crumbs); Gemini seeds documented full ids only (`gemini-2.5-pro`, … — no `auto`/`pro`/`flash` aliases); Grok strip uses a real catalog id; Codex reads `~/.codex/models_cache.json` slugs (chat ids only, not `codex-auto-review`); sets that provider's session `--model` override; never sent as chat. `/repo` picks a config git root (`[[repo]]`; serve optional), `/repo .` the cwd git root, `/repo none` answer-only; bare `atr --repo .` / `atr tui --repo` / `--dir` set the launch workspace (config name or path is enough — full path not required). `/new` `/quit` `/status` `/help` `/cli` stay atr-local; `/cli` opens the vendor TUI. Other `/…` may be proxied. User turns are prefixed `>` with a local clock; replies have no `You` / `atr` chip. The strip and `/status` show the real workspace kind (`answer-only` / `dir …` / `git …`), never process cwd for answer-only. Tracing never paints on the TUI composer (see `[log] path`). First run: bare `atr` → init offer → service ask → TUI. Scripts: `atr init --yes` then `atr ask`. No TTY never auto-inits.
+A bare `atr` (or `atr tui`) is an interactive in-process chat TUI (transcript + composer + under-input status strip). It is the provider CLI with atr as the proxy (session reuse + prompt-cache): plain text is a provider turn; atr does not invent chat replies. Mouse is left to the terminal for copy/paste. `atr ask "prompt"` is the one-shot / CI entrypoint on the same engine (no alternate screen). Serve is not required and never auto-dispatches `cli-*` sessions. Sessions are tasks keyed `cli-<name>` (default `cli-default` — internal session id, not a model; title omits it), separate from Telegram. Slash: `/provider`, `/model`, `/effort`, `/context`, and `/repo` are atr-local pickers (overlay only — not transcript rows). `/model` lists real CLI ids, never `Available` / help prose; Claude seeds documented full ids only (`claude-…`, no `opus`/`sonnet` aliases or `[1m]` crumbs); Grok strip uses a real catalog id; Codex reads `~/.codex/models_cache.json` slugs (chat ids only, not `codex-auto-review`); sets that provider's session `--model` override; never sent as chat. `/repo` picks a config git root (`[[repo]]`; serve optional), `/repo .` the cwd git root, `/repo none` answer-only; bare `atr --repo .` / `atr tui --repo` / `--dir` set the launch workspace (config name or path is enough — full path not required). `/new` `/quit` `/status` `/help` `/cli` stay atr-local; `/cli` opens the vendor TUI. Other `/…` may be proxied. User turns are prefixed `>` with a local clock; replies have no `You` / `atr` chip. The strip and `/status` show the real workspace kind (`answer-only` / `dir …` / `git …`), never process cwd for answer-only. Tracing never paints on the TUI composer (see `[log] path`). First run: bare `atr` → init offer → service ask → TUI. Scripts: `atr init --yes` then `atr ask`. No TTY never auto-inits.
 
 ```bash
 atr ask "what is 2+2?"       # one-shot / CI
@@ -143,7 +143,7 @@ atr submit smoke --body "reply with the word ok and do not edit files" --repo ~/
 
 Vendor coding CLIs (Kimi Code, Qwen Code, ZCode, MiMo Code, …) are interactive only. atr has no kinds for them — use OpenCode.
 
-### Claude, Grok, Cursor, Codex, Gemini (own CLIs)
+### Claude, Grok, Cursor, Codex, Antigravity (own CLIs)
 
 | CLI | Add |
 |---|---|
@@ -152,15 +152,12 @@ Vendor coding CLIs (Kimi Code, Qwen Code, ZCode, MiMo Code, …) are interactive
 | Cursor CLI | `atr providers add cursor --kind cursor` |
 | Codex | `atr providers add codex --kind codex` |
 | Antigravity CLI | `atr providers add agy --kind agy` |
-| Gemini CLI (legacy) | `atr providers add gemini --kind gemini` |
 
 Codex gets atr's instructions as `-c model_instructions_file=<worktree>/.atr/system.md`, which replaces Codex's built-in base prompt (codex-cli 0.166 checked; the old `instructions_file` key is ignored by codex). An operator `--override 'model_instructions_file="…"'` wins. If Codex ignores atr's rules (commits or pushes itself, wrong answer format), check `codex --version` and the run's argv. atr also pins `-c approvals_reviewer="user"` on every headless Codex run, so codex-cli 0.180's automatic approval review default does not apply; to opt in, set `--override 'approvals_reviewer="auto_review"'` (atr then adds no pin). When a `kind = "codex"` provider sets a non-OpenAI `base_url` (not `*.openai.com` or `*.openai.azure.com`), atr defaults `-c web_search="disabled"` so OpenAI-compatible servers do not reject the tool with HTTP 400; providers with no `base_url` or an OpenAI `base_url` are unchanged, and an explicit `web_search` override wins both ways.
 
 Grok Build gets the same file as the `--rules` text. `grok 1.0.89 --help` says `--rules <RULES>` ("Extra rules to append to the system prompt"); `--rules-file` is not a flag. atr reads `<worktree>/.atr/system.md` and passes those bytes as one argument, with no shell. The task prompt stays `--prompt-file`. If Grok ignores atr's rules, check that the run's argv contains the rules text.
 
 Antigravity CLI (`agy`) runs headless with `--output-format stream-json --input-format stream-json --dangerously-skip-permissions`. The prompt is one stdin JSON line (`event: user`). Do not pass `-p` in that mode. Resume with `--conversation`. Sign in by running `agy` (over SSH it prints a URL and waits for a code). Doctor does not start sign-in. `/model` seeds documented slugs (`gemini-3.8-flash-medium`, …). When Gemini quota is exhausted, atr cools that model only and retries the same task on `fallback_models` (default `claude-sonnet-5-5-medium`, then `claude-opus-5-5-medium`; agy currently offers no OpenAI model) before cooling agy or failing over. A user `--model` pin does not switch. The active model is in `atr status`, `atr providers`, and the dashboard. Plan usage runs `agy usage --json` on the five-minute plan cache refresh (20s, read-only, no agent turn, no login, no keychain). The status line is Gemini and Claude/GPT 5h and weekly used percent (`gemini 5h 27% · 7d 10% · resets Dec 21 · claude/gpt 5h 3% · 7d 2% · resets Dec 18`), and the hub dashboard Usage box shows percent left and reset times. Routing and `skip_at` use these windows to fall back across model families or fail over before hitting a quota error. A missing, signed-out, or unparseable CLI stays `unknown` (logged once) and never fails a task.
-
-Gemini CLI (`kind = gemini`, legacy) runs headless with `--output-format stream-json --skip-trust --approval-mode yolo` and the prompt on stdin (do not pass boolean `-p`; `--prompt` takes a string). Sign in with `gemini` (Login with Google) or set `GEMINI_API_KEY`. Personal Google login stopped on 18 June 2026; use `agy` for those accounts. `/model` lists full ids (`gemini-2.5-pro`, …), not aliases (`auto`, `pro`, `flash`). There is no documented system-prompt file flag.
 
 ### Chinese providers (via OpenCode)
 
@@ -194,7 +191,7 @@ Rules for agents:
 - **Configure `[[verify.repo]]` commands first.** Verify is the model's only test loop (it gets `no_shell_extra_retries`, default 1, extra follow-ups).
 - **Use triage for labels and comments, and never auto-approve.** Show the suggestion (`atr triage show <id>`) and let the user approve.
 - **Read the PR notes.** "Dropped scratch files" and "Reverted unrequested edits" list what atr removed. A `NO-OP <key>`, `BLOCKED <key>` or `passed with nothing delivered: …` result means nothing was delivered; report it, don't retry in a loop.
-- **Guards that apply only to no-shell providers:** `[scratch]` cleanup (`scope = "no_shell"`), a main-checkout guard that withholds the result, and a fresh session on `atr retry`. Claude, Codex, Cursor, Grok and Gemini keep their files and docs edits, get only a warning for a main-checkout change, and resume their session on retry (except a planning run, which starts fresh). A worker that follows a planner always starts a fresh session; the original task reaches it through the handoff block.
+- **Guards that apply only to no-shell providers:** `[scratch]` cleanup (`scope = "no_shell"`), a main-checkout guard that withholds the result, and a fresh session on `atr retry`. Claude, Codex, Cursor, Grok and Antigravity keep their files and docs edits, get only a warning for a main-checkout change, and resume their session on retry (except a planning run, which starts fresh). A worker that follows a planner always starts a fresh session; the original task reaches it through the handoff block.
 - **Known limits:** run-to-run quality varies, triage label accuracy is weak, and docs revert only covers docs-style files.
 
 ### spark (local)
@@ -371,7 +368,6 @@ Installing, operating and recovering a hub and its workers: `skills/atr-hub-ops/
 | 401 on a run | Key missing in the **serve** environment. Desktop login does not help a LaunchAgent unless `auth.json` or `shadow.env` is sourced. |
 | Ollama / spark connection refused | Local server down. Doctor: URL missing from `opencode.json`. |
 | Cursor / Claude fail over SSH | Keychain locked. Run doctor and serve in the desktop session. |
-| Gemini `auth` warn / `GEMINI_API_KEY unset` | Legacy `kind = gemini`. Run `gemini` (Login with Google) or set `GEMINI_API_KEY` in the serve environment / `shadow.env`. Doctor reports set/unset only, never the value. |
 | Antigravity `auth` warn | Run `agy` and finish the Google URL prompt. Doctor does not read the keyring and does not print secrets. API-key mode needs `modelProvider: gemini` plus `GEMINI_API_KEY`. |
 | `atr submit` does nothing | `atr serve` (or the user service) not running. `/status`. |
 | `http://127.0.0.1:7420/` shows a small page with no queue, usage or logs | The host runs two services and that port is the worker (`ATR_ROLE=worker`). The dashboard is the hub's: `atr ui` opens it and prints which page it is (`http://127.0.0.1:7421/` by default). On a worker-only host `atr ui` opens that small page and prints the hub's address. `[dashboard] worker_page = true` in `config.toml` keeps this machine's full page at `/machine`, local only. |

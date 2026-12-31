@@ -61,8 +61,8 @@ pub use defaults::{
 pub use escalation::{ActionClass, Decision, Escalation};
 use provider::{fill_model_from_preset, fill_string};
 pub use provider::{
-    find_in_path, is_known_kind, kind_defaults, known_kinds_hint, resolve_cli, CapPolicy,
-    KindDefaults, Provider, ProviderHealth, QuotaUnit, QuotaWindow,
+    find_in_path, is_known_kind, kind_defaults, known_kinds_hint, removed_kind_reason, resolve_cli,
+    CapPolicy, KindDefaults, Provider, ProviderHealth, QuotaUnit, QuotaWindow,
 };
 use raw::{
     parse_host, parse_label_policy, parse_retry, parse_selfcheck, parse_selfheal,
@@ -1076,14 +1076,7 @@ fn build_presets(raw_presets: Vec<RawPreset>) -> Result<Vec<Preset>> {
         if !preset_names.insert(pr.name.clone()) {
             bail!("duplicate preset name {:?}", pr.name);
         }
-        if !is_known_kind(&pr.kind) {
-            bail!(
-                "preset {:?} has unknown kind {}; use {}",
-                pr.name,
-                pr.kind,
-                known_kinds_hint()
-            );
-        }
+        provider::validate_kind("preset", &pr.name, &pr.kind)?;
         presets.push(Preset {
             name: pr.name,
             kind: pr.kind,
@@ -1633,14 +1626,7 @@ impl Config {
             if !seen.insert(p.name.clone()) {
                 bail!("duplicate provider name {:?}", p.name);
             }
-            if !is_known_kind(&p.kind) {
-                bail!(
-                    "provider {:?} has unknown kind {}; use {}",
-                    p.name,
-                    p.kind,
-                    known_kinds_hint()
-                );
-            }
+            provider::validate_kind("provider", &p.name, &p.kind)?;
             let kd = kind_defaults(&p.kind);
             let kd_ref = kd.as_ref();
             let reported_raw = if p.reported_usage.trim().is_empty() {

@@ -558,7 +558,7 @@ pub static LAYOUT: &[Part] = &[
 # `atr providers add kimi` writes the key to shadow.env (never config),
 # fills ~/.config/opencode/opencode.json (base URL + {env:VAR}), and a
 # minimal block: name / kind=opencode / preset / optional model.
-# Claude, Codex, Cursor, Grok, and Gemini stay on their own CLIs.
+# Claude, Codex, Cursor, Grok, and Antigravity stay on their own CLIs.
 # Custom names can still use a [[preset]] (kind + model only; no keys).
 
 [[provider]]
@@ -599,14 +599,6 @@ pub static LAYOUT: &[Part] = &[
     Part::Line { table: "provider", key: "enabled", commented: true, value: "true", tail: "", doc: Some("") },
     Part::Line { table: "provider", key: "fallback_models", commented: true, value: r#"["claude-sonnet-5-5-medium", "claude-opus-5-5-medium"]"#, tail: "", doc: None },
     Part::Raw(r#"
-# [[provider]]
-"#),
-    Part::Line { table: "provider", key: "name", commented: true, value: r#""gemini""#, tail: "", doc: Some("") },
-    Part::Line { table: "provider", key: "kind", commented: true, value: r#""gemini""#, tail: "", doc: Some("") },
-    Part::Line { table: "provider", key: "enabled", commented: true, value: "true", tail: "", doc: Some("") },
-    Part::Raw(r#"# # Legacy Gemini CLI (`gemini`): Code Assist / paid key. Personal Google
-# # accounts should use kind = "agy". --output-format stream-json,
-# # --approval-mode yolo, --skip-trust, prompt on stdin.
 
 "#),
     Part::Line { table: "provider", key: "name", commented: true, value: r#""spark""#, tail: "", doc: Some("OpenCode spark (atr providers add spark):") },

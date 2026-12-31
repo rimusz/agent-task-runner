@@ -226,17 +226,6 @@ pub(super) fn looks_like_usage(value: &Value) -> bool {
         || type_is(value, "step_finish")
         || type_is(value, "usage")
         || value.pointer("/part/tokens").is_some()
-        || looks_like_gemini_stats(value)
-}
-
-pub(super) fn looks_like_gemini_stats(value: &Value) -> bool {
-    let Some(stats) = value.get("stats") else {
-        return false;
-    };
-    stats.get("models").is_some()
-        || stats.get("input_tokens").is_some()
-        || stats.get("tokens").is_some()
-        || stats.get("total_tokens").is_some()
 }
 
 /// Whether atr can resume a stored session for this provider (resume flag,

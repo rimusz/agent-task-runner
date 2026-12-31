@@ -951,8 +951,6 @@ enabled = true
         let why = unusable_model_reason("claude", "opus").unwrap();
         assert!(why.contains("`opus` is a Claude alias"), "{why}");
         assert!(why.contains("full model ids"), "{why}");
-        let why = unusable_model_reason("gemini", "flash").unwrap();
-        assert!(why.contains("Gemini alias"), "{why}");
         assert!(unusable_model_reason("claude", "sonnet-latest")
             .unwrap()
             .contains("not a full Claude model id"));

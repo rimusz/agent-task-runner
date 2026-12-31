@@ -20,9 +20,7 @@ use proptest::prelude::*;
 use serde_json::{json, Map, Value};
 
 /// Provider kinds atr parses output for.
-const KINDS: &[&str] = &[
-    "claude", "grok", "cursor", "codex", "gemini", "opencode", "agy", "",
-];
+const KINDS: &[&str] = &["claude", "grok", "cursor", "codex", "opencode", "agy", ""];
 
 /// Keys the provider parsers look at, so random JSON reaches the deep paths.
 const EVENT_KEYS: &[&str] = &[
@@ -528,10 +526,6 @@ const FIXTURES: &[(&str, &str)] = &[
     (
         "cursor",
         include_str!("../tests/fixtures/usage/cursor.json"),
-    ),
-    (
-        "gemini",
-        include_str!("../tests/fixtures/usage/gemini.json"),
     ),
     ("grok", include_str!("../tests/fixtures/usage/grok.json")),
 ];

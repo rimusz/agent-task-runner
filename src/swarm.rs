@@ -102,10 +102,6 @@ pub fn read_path_support(p: &Provider) -> ReadPathSupport {
             Some(_) => ReadPathSupport::Unsupported("agy output-format is not stream-json"),
         },
         "opencode" => ReadPathSupport::Supported,
-        "gemini" => match fmt.as_deref() {
-            None | Some("stream-json") => ReadPathSupport::Supported,
-            Some(_) => ReadPathSupport::Unsupported("gemini output-format is not stream-json"),
-        },
         "codex" => ReadPathSupport::Unsupported(
             "codex exec --json does not expose structured file-read tool events",
         ),
@@ -414,12 +410,6 @@ pub fn extract_read_paths(kind: &str, value: &Value, worktree: &Path) -> Vec<Str
                 } else {
                     extract_tool_obj(value, &mut raw_paths);
                 }
-            }
-        }
-        "gemini" => {
-            let ty = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if matches!(ty, "tool_use" | "tool_call") {
-                extract_tool_obj(value, &mut raw_paths);
             }
         }
         _ => return Vec::new(),
@@ -1210,10 +1200,6 @@ model = "m"
             read_path_support(&stub_provider("opencode")),
             ReadPathSupport::Supported
         );
-        assert_eq!(
-            read_path_support(&stub_provider("gemini")),
-            ReadPathSupport::Supported
-        );
         assert!(!read_path_support(&stub_provider("codex")).is_supported());
         assert!(!read_path_support(&stub_provider("cursor")).is_supported());
 
@@ -1227,7 +1213,7 @@ model = "m"
     }
 
     #[test]
-    fn extract_read_paths_claude_grok_agy_opencode_gemini_and_codex() {
+    fn extract_read_paths_claude_grok_agy_opencode_and_codex() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path();
         std::fs::create_dir_all(wt.join("src")).unwrap();
@@ -1288,16 +1274,6 @@ model = "m"
         });
         assert_eq!(
             extract_read_paths("opencode", &oc_ev, wt),
-            vec!["src/lib.rs"]
-        );
-
-        let gemini_ev = json!({
-            "type": "tool_use",
-            "tool_name": "read_many_files",
-            "parameters": {"paths": ["src/lib.rs", ".git/config", "../outside.txt"]}
-        });
-        assert_eq!(
-            extract_read_paths("gemini", &gemini_ev, wt),
             vec!["src/lib.rs"]
         );
 

@@ -1281,7 +1281,9 @@ pub(super) fn parse_provider_add<'a>(
     let second = parts.next().map(str::to_string).filter(|s| !s.is_empty());
     let third = parts.next().map(str::to_string).filter(|s| !s.is_empty());
     if let Some(bp) = crate::presets::builtin(name) {
-        if first.as_deref().is_some_and(crate::config::is_known_kind) {
+        if first.as_deref().is_some_and(|k| {
+            crate::config::is_known_kind(k) || crate::config::removed_kind_reason(k).is_some()
+        }) {
             return ParsedProviderAdd {
                 kind: first,
                 model: second,
@@ -1368,4 +1370,18 @@ pub(super) fn approve_task(db: &Db, run_state: &RunState, key: &str) -> Result<(
     crate::deps::release_dependents(db, key).or_log("deps.release_dependents");
     run_state.kick.notify_waiters();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_provider_add;
+
+    #[test]
+    fn parse_provider_add_treats_removed_kind_as_kind_not_key() {
+        let mut parts = ["gemini", "some-model", "sk-secret"].into_iter();
+        let parsed = parse_provider_add("kimi", &mut parts);
+        assert_eq!(parsed.kind.as_deref(), Some("gemini"));
+        assert_eq!(parsed.model.as_deref(), Some("some-model"));
+        assert_eq!(parsed.key.as_deref(), Some("sk-secret"));
+    }
 }

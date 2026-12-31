@@ -216,7 +216,7 @@ fn targets_from(providers: &[Provider]) -> Vec<Target> {
         .collect();
     // `agy` is not synthesized. The `/usage` probe runs only for a configured
     // provider (its `cli`), never a PATH lookup named `agy`.
-    for kind in ["claude", "grok", "cursor", "codex", "gemini", "opencode"] {
+    for kind in ["claude", "grok", "cursor", "codex", "opencode"] {
         if !out.iter().any(|t| t.kind == kind) {
             out.push(Target {
                 name: kind.to_string(),
@@ -515,14 +515,7 @@ fn read_http(home: &Path, targets: &[Target], read_at: &str) -> Vec<PlanRow> {
             rows.push(unknown(&t.name, "plan", reason, read_at));
             continue;
         }
-        if t.kind == "gemini" {
-            rows.push(unknown(
-                &t.name,
-                "plan",
-                "no proven GET plan meter (the Code Assist quota call that returns remaining fraction is a POST, which plan_usage will not send)",
-                read_at,
-            ));
-        } else if t.kind == "opencode" {
+        if t.kind == "opencode" {
             rows.push(unknown(
                 &t.name,
                 "plan",
@@ -2293,7 +2286,7 @@ mod tests {
     }
 
     #[test]
-    fn spark_and_gemini_are_unknown_without_http() {
+    fn spark_and_kimi_are_unknown_without_http() {
         let home = tempfile::tempdir().unwrap();
         let targets = vec![
             Target {
@@ -2302,13 +2295,6 @@ mod tests {
                 preset: "spark".into(),
                 model: "spark/deepseek-v4-flash-0731".into(),
                 cli: PathBuf::from("opencode"),
-            },
-            Target {
-                name: "gemini".into(),
-                kind: "gemini".into(),
-                preset: String::new(),
-                model: String::new(),
-                cli: PathBuf::from("gemini"),
             },
             Target {
                 name: "kimi".into(),
@@ -2324,12 +2310,6 @@ mod tests {
         assert!(
             spark.reason.as_deref().unwrap().contains("Spark"),
             "{spark:?}"
-        );
-        let gemini = rows.iter().find(|r| r.provider == "gemini").unwrap();
-        assert_eq!(gemini.status, "unknown");
-        assert!(
-            gemini.reason.as_deref().unwrap().contains("POST"),
-            "{gemini:?}"
         );
         let kimi = rows.iter().find(|r| r.provider == "kimi").unwrap();
         assert_eq!(kimi.status, "unknown");

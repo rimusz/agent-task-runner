@@ -632,7 +632,6 @@ timeout is 90 seconds by default.
 | codex | `GET https://chatgpt.com/backend-api/wham/usage` using `~/.codex/auth.json` (`tokens.access_token`, `tokens.account_id`). An API-key login has no ChatGPT plan meter. The dashboard usage cell is `API key; usage not supported`. |
 | grok | Local `grok agent stdio` JSON-RPC `_x.ai/billing` (the same probe as reported usage). Not an HTTP call. |
 | agy | `agy usage --json` on the same five-minute cache refresh (20s, read-only, no agent turn, no login, no keychain). The binary is the provider `cli` (same resolution as a task). Parses both the structured `command.data.groups` buckets and the tab-separated `response` table (as well as plain `agy usage` text), converting remaining share to used percent (`100 - remaining`) for `gemini_5h`, `gemini_7d`, `claude_gpt_5h`, and `claude_gpt_7d`. A reset at or before 1970-01-02 is omitted (the window has not started). The dashboard, `atr status`, and Telegram/Slack `/usage` show `gemini 5h 27% · 7d 10% · resets Dec 21 · claude/gpt 5h 3% · 7d 2% · resets Dec 18`; the hub dashboard Usage box shows percent left and reset time per window. Routing and `skip_at` use these windows to fall back across agy model families or fail over to another provider before hitting a quota error. A missing binary, non-zero exit, timeout, or output that says the CLI is not logged in is `unknown` (`agy not signed in in this session`) and logged once; unparseable output is `unknown` (`unrecognized agy usage output`) and never fails a task. |
-| gemini | `unknown`. The Code Assist quota call that returns a remaining fraction is a POST. plan_usage does not POST for Gemini. |
 | opencode | `unknown`. No proven GET plan meter for this CLI. |
 | spark, ollama | `unknown`. Local servers have no plan meter. The dashboard hides Spark usage even when the provider `kind` is `codex` and would otherwise repeat the Codex API-key line. |
 
@@ -899,15 +898,6 @@ fallback_models = ["claude-sonnet-5-5-medium", "claude-opus-5-5-medium"]
 only). ADC is `AGY_ADC_AUTH=true`. Docs:
 <https://antigravity.google/docs/cli/headless>,
 <https://antigravity.google/docs/cli/install/>.
-
-**Gemini CLI (legacy).** `kind = "gemini"` stays for Code Assist and paid API
-keys. atr runs `gemini --output-format stream-json --skip-trust --approval-mode yolo`
-with the prompt on stdin (non-TTY headless). `--prompt`/`-p` takes a string, so
-it is not used as Claude's boolean print mode. Empty `model` leaves Gemini's
-`auto`. Auth is Login with Google (`~/.gemini/oauth_creds.json`) or
-`GEMINI_API_KEY` (doctor reports set/unset only, never the value). Personal
-Google accounts stopped on 18 June 2026; use `kind = "agy"` for those. There is
-no documented system-prompt file flag; the prefix stays in the prompt.
 
 OpenCode providers only: `allow_shell` (default `false`). When false, atr
 denies the model's `shell`/`execute` tools (plus `subagent`, `question`,
@@ -2394,7 +2384,7 @@ Same queue, same owner-only MCP and CLI access as `steer_task`. Both tasks log
 the message. A key that is not running, or not on that repo, is refused.
 
 Providers whose stream has no file-read events (codex, cursor, and any other
-kind, or claude/grok/agy/opencode/gemini when `--output-format` is not a JSON
+kind, or claude/grok/agy/opencode when `--output-format` is not a JSON
 stream) are `unsupported`: atr records that on the run and does not track
 their reads. `atr doctor` prints one line (`disabled`, or `enabled` with which
 providers are supported). Cross-host hub delivery is not in this switch. This
@@ -4149,7 +4139,7 @@ default). There is no per-task model override; to run a task on another model,
 add a second `[[provider]]` with that model and send the task to it.
 
 ```toml
-driver = "claude"            # or "grok", "cursor", "codex", "gemini", or any [[provider]] name
+driver = "claude"            # or "grok", "cursor", "codex", "agy", or any [[provider]] name
 
 [[provider]]                 # order = worker preference
 name = "claude"

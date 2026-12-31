@@ -16,8 +16,12 @@ pub const SKILL_DIRS: &[&str] = &[
     ".codex/skills/atr",
     ".grok/skills/atr",
     ".config/opencode/skills/atr",
-    ".gemini/skills/atr",
 ];
+
+/// Cleanup-only skill folders from removed providers (`atr reset` removes them
+/// if present from an older install; `atr init` / `atr skills install` never
+/// creates them).
+pub const LEGACY_SKILL_DIRS: &[&str] = &[".gemini/skills/atr"];
 
 /// What `atr reset` will do, computed without touching anything.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -44,6 +48,7 @@ pub fn atr_roots(home: &Path, skill_home: &Path) -> Vec<PathBuf> {
         home.join("Library/Logs/atr.hub.boot.err.1"),
     ];
     v.extend(SKILL_DIRS.iter().map(|d| skill_home.join(d)));
+    v.extend(LEGACY_SKILL_DIRS.iter().map(|d| skill_home.join(d)));
     v
 }
 
@@ -318,5 +323,24 @@ mod tests {
         let p = plan(h, h, &h.join("x"), &h.join(".config/atr/config.toml"), None);
         let _ = render(&p);
         assert!(h.join(".config/atr/config.toml").exists());
+    }
+
+    #[test]
+    fn reset_cleans_legacy_gemini_skill_dir_only() {
+        let t = tempfile::tempdir().unwrap();
+        let h = t.path();
+        touch(&h.join(".gemini/skills/atr/SKILL.md"));
+        touch(&h.join(".gemini/antigravity-cli/settings.json"));
+        let p = plan(
+            h,
+            h,
+            &h.join("nope.service"),
+            &h.join(".config/atr/config.toml"),
+            None,
+        );
+        assert!(p.remove.contains(&h.join(".gemini/skills/atr")), "{p:?}");
+        execute(&p, || Ok("none".into())).unwrap();
+        assert!(!h.join(".gemini/skills/atr").exists());
+        assert!(h.join(".gemini/antigravity-cli/settings.json").exists());
     }
 }

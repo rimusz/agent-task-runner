@@ -68,7 +68,7 @@ pub(crate) fn stub(kind: &str) -> Provider {
         cwd_flag: String::new(),
         permission_mode: String::new(),
         permission_mode_flag: "--permission-mode".into(),
-        prompt_mode: if kind == "gemini" || kind == "agy" {
+        prompt_mode: if kind == "agy" {
             "stdin".into()
         } else {
             "arg".into()
@@ -78,14 +78,6 @@ pub(crate) fn stub(kind: &str) -> Provider {
         sandbox: "workspace-write".into(),
         args: if kind == "codex" {
             vec![]
-        } else if kind == "gemini" {
-            vec![
-                "--output-format".into(),
-                "stream-json".into(),
-                "--skip-trust".into(),
-                "--approval-mode".into(),
-                "yolo".into(),
-            ]
         } else if kind == "agy" {
             vec![
                 "--output-format".into(),
@@ -267,152 +259,6 @@ fn opencode_json_events() {
     }
     let ev: Value = serde_json::from_str(err).unwrap();
     assert_eq!(classify_error_value(&ev), Some(ErrorClass::Auth));
-}
-
-#[test]
-fn gemini_stream_json_and_json_blob() {
-    let init = r#"{"type":"init","timestamp":"2026-01-01T00:00:00.000Z","session_id":"ses-g1","model":"gemini-2.5-pro"}"#;
-    match parse_line("gemini", init).unwrap() {
-        ParsedEvent::Session(id) => assert_eq!(id, "ses-g1"),
-        other => panic!("{other:?}"),
-    }
-    let msg =
-        r#"{"type":"message","timestamp":"t","role":"assistant","content":"hi","delta":true}"#;
-    assert_eq!(parse_line("gemini", msg), Some(ParsedEvent::Heartbeat));
-    let result = r#"{"type":"result","timestamp":"t","status":"success","session_id":"ses-g1","stats":{"total_tokens":25113,"input_tokens":24939,"output_tokens":20,"cached":21263,"input":24939,"duration_ms":100,"tool_calls":0,"models":{"gemini-2.5-pro":{"tokens":{"prompt":24939,"candidates":20,"total":25113,"cached":21263,"thoughts":154,"tool":0}}}}}"#;
-    match parse_line("gemini", result).unwrap() {
-        ParsedEvent::Usage {
-            usage,
-            result_text,
-            is_error,
-            ..
-        } => {
-            assert_eq!(usage.input, 24939 - 21263);
-            assert_eq!(usage.output, 20);
-            assert_eq!(usage.cache_read, 21263);
-            assert!(usage.cost_usd.is_none());
-            assert!(!is_error);
-            assert!(result_text.is_none());
-        }
-        other => panic!("{other:?}"),
-    }
-    let blob = r#"{"response":"The capital of France is Paris.","stats":{"models":{"gemini-2.5-pro":{"tokens":{"prompt":100,"candidates":8,"total":108,"cached":40,"thoughts":0,"tool":0}}}}}"#;
-    let evs = parse_blob("gemini", blob);
-    let usage = evs
-        .iter()
-        .find_map(|e| match e {
-            ParsedEvent::Usage {
-                usage,
-                result_text,
-                is_error,
-                ..
-            } => {
-                assert_eq!(
-                    result_text.as_deref(),
-                    Some("The capital of France is Paris.")
-                );
-                assert!(!*is_error);
-                Some(usage.clone())
-            }
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(usage.input, 60);
-    assert_eq!(usage.output, 8);
-    assert_eq!(usage.cache_read, 40);
-
-    let fixture = include_str!("../../tests/fixtures/usage/gemini.json");
-    let fixture_evs = parse_blob("gemini", fixture);
-    let fixture_usage = fixture_evs
-        .iter()
-        .find_map(|e| match e {
-            ParsedEvent::Usage { usage, .. } => Some(usage.clone()),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(fixture_usage.input, 24939 - 21263);
-    assert_eq!(fixture_usage.output, 20);
-    assert_eq!(fixture_usage.cache_read, 21263);
-
-    let auth =
-        r#"{"response":"","error":{"type":"AuthError","message":"not authenticated","code":401}}"#;
-    match parse_blob("gemini", auth).into_iter().find(|e| {
-        matches!(
-            e,
-            ParsedEvent::Failed(_) | ParsedEvent::Usage { is_error: true, .. }
-        )
-    }) {
-        Some(ParsedEvent::Failed(m)) => assert!(m.contains("not authenticated"), "{m}"),
-        Some(ParsedEvent::Usage { is_error, raw, .. }) => {
-            assert!(is_error);
-            assert_eq!(classify_error_value(&raw), Some(ErrorClass::Auth));
-        }
-        other => panic!("{other:?}"),
-    }
-    let auth_ev: Value = serde_json::from_str(
-        r#"{"type":"error","error":{"type":"AuthError","message":"not authenticated","code":401}}"#,
-    )
-    .unwrap();
-    assert_eq!(classify_error_value(&auth_ev), Some(ErrorClass::Auth));
-    let turns: Value = serde_json::from_str(
-        r#"{"type":"error","severity":"error","message":"Maximum session turns exceeded"}"#,
-    )
-    .unwrap();
-    assert_eq!(classify_error_value(&turns), Some(ErrorClass::Limit));
-}
-
-#[test]
-fn gemini_command_uses_stdin_not_argv_prompt() {
-    let p = stub("gemini");
-    let spec = build_command(
-        &p,
-        Path::new("/wt"),
-        Path::new("/wt/.atr/prompt.md"),
-        "SECRET-PROMPT",
-        Some("ses-g1"),
-        false,
-    );
-    assert_eq!(spec.program, PathBuf::from("gemini"));
-    assert!(
-        spec.args
-            .windows(2)
-            .any(|w| w == ["--output-format", "stream-json"]),
-        "{:?}",
-        spec.args
-    );
-    assert!(
-        spec.args.iter().any(|a| a == "--skip-trust"),
-        "{:?}",
-        spec.args
-    );
-    assert!(
-        spec.args.windows(2).any(|w| w == ["--model", "m"]),
-        "{:?}",
-        spec.args
-    );
-    assert!(
-        spec.args.windows(2).any(|w| w == ["--resume", "ses-g1"]),
-        "{:?}",
-        spec.args
-    );
-    assert!(
-        spec.args
-            .windows(2)
-            .any(|w| w == ["--approval-mode", "yolo"]),
-        "{:?}",
-        spec.args
-    );
-    assert!(
-        !spec
-            .args
-            .iter()
-            .any(|a| a == "-p" || a == "--yolo" || a == "-y"),
-        "gemini --prompt is a string flag; do not pass boolean -p/--yolo: {:?}",
-        spec.args
-    );
-    assert!(!spec.args.iter().any(|a| a.contains("SECRET-PROMPT")));
-    assert_eq!(spec.stdin_text.as_deref(), Some("SECRET-PROMPT"));
-    assert_eq!(spec.cwd, PathBuf::from("/wt"));
 }
 
 /// Real `agy` 1.5.31 output (#524), ids and paths made neutral.
@@ -1638,24 +1484,6 @@ fn dir_confinement_adds_claude_add_dir_and_codex_sandbox() {
     apply_dir_confinement(&codex, &mut spec, Path::new("/notes"));
     assert!(
         spec.args.windows(2).any(|w| w == ["-s", "workspace-write"]),
-        "{:?}",
-        spec.args
-    );
-
-    let gemini = stub("gemini");
-    let mut spec = build_command(
-        &gemini,
-        Path::new("/notes"),
-        Path::new("/state/prompts/t/prompt.md"),
-        "hi",
-        None,
-        true,
-    );
-    apply_dir_confinement(&gemini, &mut spec, Path::new("/notes"));
-    assert!(
-        spec.args
-            .windows(2)
-            .any(|w| w == ["--include-directories", "/notes"]),
         "{:?}",
         spec.args
     );
