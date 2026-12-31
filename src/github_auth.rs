@@ -1067,12 +1067,13 @@ mod tests {
         assert!(!looks_like_secret(&guide), "{guide}");
     }
 
-    /// A script that writes its pid beside itself and never exits.
+    /// A script that never exits. It writes its own pid and that of a child
+    /// in its process group beside itself.
     fn hanging(dir: &Path, name: &str) -> std::path::PathBuf {
         let p = dir.join(name);
         crate::test_exec::write_exec(
             &p,
-            "#!/bin/sh\necho $$ > \"$0.pid.tmp\"\nmv \"$0.pid.tmp\" \"$0.pid\"\nexec sleep 600\n",
+            "#!/bin/sh\nsleep 600 &\necho $$ $! > \"$0.pid.tmp\"\nmv \"$0.pid.tmp\" \"$0.pid\"\nwait\n",
         );
         p
     }
@@ -1096,14 +1097,25 @@ mod tests {
                 probe_scopes: true,
                 limit,
             });
-            assert!(started.elapsed() < Duration::from_secs(300));
+            // Slack for a loaded host, far below a limit that is ignored.
+            assert!(started.elapsed() < limit + Duration::from_secs(30));
             assert_eq!(snap.gh, Login::Unknown);
             assert!(snap.gh_detail.starts_with("unknown: "), "{snap:?}");
             assert!(snap.scopes_unknown, "{snap:?}");
             let guide = format_init_guide(&snap);
             assert!(!guide.contains("not logged in"), "{guide}");
-            if let Ok(pid) = std::fs::read_to_string(dir.path().join("gh.pid")) {
-                assert!(!crate::db::pid_alive(pid.trim().parse().unwrap()));
+            if let Ok(pids) = std::fs::read_to_string(dir.path().join("gh.pid")) {
+                let pids: Vec<i64> = pids
+                    .split_whitespace()
+                    .map(|p| p.parse().unwrap())
+                    .collect();
+                assert!(!crate::db::pid_alive(pids[0]), "gh was not reaped");
+                // The child is reaped by init, a moment later.
+                let end = Instant::now() + Duration::from_secs(30);
+                while crate::owner::process_exited(pids[1]) != Some(true) {
+                    assert!(Instant::now() < end, "the child of gh was left running");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 return;
             }
             limit *= 2;

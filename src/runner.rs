@@ -2338,7 +2338,7 @@ async fn reap_leftovers_async(pids: &HashMap<u32, String>, grace: Duration) {
         let all_dead = crate::util::spawn_blocking_in_span(move || {
             check
                 .iter()
-                .all(|(p, tok)| *p == 0 || !crate::owner::owner_alive(i64::from(*p), tok))
+                .all(|(p, tok)| *p == 0 || !crate::owner::owner_holds(i64::from(*p), tok))
         })
         .await
         .unwrap_or(true);
@@ -2373,7 +2373,10 @@ pub fn reap_leftovers_now(pids: &[(u32, String)], grace: Duration) -> Vec<u32> {
     }
     let start = std::time::Instant::now();
     while start.elapsed() < grace {
-        if alive.iter().all(|(p, tok)| !same(*p, tok)) {
+        if alive
+            .iter()
+            .all(|(p, tok)| !crate::owner::owner_holds(i64::from(*p), tok))
+        {
             return signalled;
         }
         std::thread::sleep(Duration::from_millis(40));

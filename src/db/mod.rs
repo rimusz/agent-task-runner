@@ -363,8 +363,9 @@ impl RunPidState {
 }
 
 impl RunRow {
+    /// `owner::owner_holds`: an owner that cannot be checked keeps the run.
     pub fn owner_alive(&self) -> bool {
-        crate::owner::owner_alive(
+        crate::owner::owner_holds(
             self.owner_pid.unwrap_or(0),
             self.owner_started.as_deref().unwrap_or(""),
         )

@@ -485,7 +485,7 @@ fn cleanup_locks(
             continue;
         };
         let alive = match started {
-            Some(s) => crate::owner::owner_alive(pid, s),
+            Some(s) => crate::owner::owner_holds(pid, s),
             None => pid_alive(pid),
         };
         if alive || live_pids.contains(&pid) {

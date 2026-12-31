@@ -8,7 +8,7 @@ mod common;
 mod test_exec;
 
 use common::Harness;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The runtime has one thread, so a check that blocks it anywhere stops the
 /// health endpoint (and this test) for as long as it blocks.
@@ -60,10 +60,16 @@ async fn health_answers_while_ssh_hangs_and_the_check_is_unknown() {
         .await
         .unwrap();
         let hung = pid.as_deref().is_some_and(alive);
+        // Only ssh is timed, not the rest of doctor. The slack is for a
+        // loaded host, far below a limit that is ignored.
+        let end = Instant::now() + limit + Duration::from_secs(30);
+        while pid.as_deref().is_some_and(alive) {
+            assert!(Instant::now() < end, "ssh outlived the limit {limit:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let snap = check.await.unwrap().unwrap();
         if let (true, Ok(code)) = (hung, &code) {
             assert_eq!(*code, 200);
-            assert!(!alive(pid.as_deref().unwrap()), "ssh was left running");
             break snap;
         }
         limit *= 2;

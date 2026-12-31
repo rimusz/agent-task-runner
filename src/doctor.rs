@@ -2090,10 +2090,16 @@ fn push_token_check(checks: &mut Vec<Check>, snap: &crate::github_auth::Snapshot
             s,
             snap.scopes_kind.as_deref().unwrap_or("unknown")
         ));
-    } else if snap.scopes_unknown {
-        detail.push_str("; scopes unknown (gh gave no answer in time)");
     }
-    if snap.token.is_set() {
+    if snap.scopes_unknown && (snap.token.is_set() || snap.gh == Login::Ok) {
+        push(
+            checks,
+            "gh token",
+            Status::Warn,
+            format!("unknown: {detail}; gh gave no answer about its scopes in time"),
+            Some("check the network, then run `gh api -i /user` by hand".into()),
+        );
+    } else if snap.token.is_set() {
         if snap.missing_perms.is_empty() {
             push(checks, "gh token", Status::Ok, detail, None);
         } else {
@@ -6490,6 +6496,40 @@ cli = "/bin/true"
             "{}",
             report.format()
         );
+    }
+
+    /// #692: no answer about the scopes is a warn, whichever login is used;
+    /// an answer without scopes stays ok.
+    #[test]
+    fn token_scopes_without_an_answer_are_unknown() {
+        use crate::github_auth::{Presence, Snapshot};
+        for (token, scopes_unknown, want) in [
+            (Presence::Env, true, Status::Warn),
+            (Presence::Unset, true, Status::Warn),
+            (Presence::Env, false, Status::Ok),
+            (Presence::Unset, false, Status::Ok),
+        ] {
+            let snap = Snapshot {
+                gh: Login::Ok,
+                gh_detail: String::new(),
+                gh_hint: None,
+                token_key: "GH_TOKEN".into(),
+                token,
+                scopes: None,
+                scopes_kind: None,
+                missing_perms: Vec::new(),
+                scopes_unknown,
+                ssh: Login::Ok,
+                ssh_detail: String::new(),
+                shadow: Presence::Unset,
+                shadow_key: String::new(),
+                shadow_env_mode: None,
+            };
+            let mut checks = Vec::new();
+            super::push_token_check(&mut checks, &snap);
+            assert_eq!(checks[0].status, want, "{checks:?}");
+            assert_eq!(checks[0].detail.starts_with("unknown: "), scopes_unknown);
+        }
     }
 
     #[tokio::test]

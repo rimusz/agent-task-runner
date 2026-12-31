@@ -25,8 +25,9 @@ pub struct OwnerId {
 }
 
 impl OwnerId {
+    /// [`owner_holds`]: for deciding what to leave alone, not whom to signal.
     pub fn is_alive(&self) -> bool {
-        owner_alive(self.pid, &self.started)
+        owner_holds(self.pid, &self.started)
     }
 }
 
@@ -46,11 +47,35 @@ pub fn current() -> OwnerId {
 
 /// True when `pid` is alive and still has `started`. Empty/zero is never live
 /// (legacy rows and test fixtures for a dead previous serve).
+///
+/// Also false when the start token cannot be read (`ps` failed or ran out of
+/// time), so it is the check to make before a signal. Before taking a task,
+/// tree or lock away from its owner, ask [`owner_holds`].
 pub fn owner_alive(pid: i64, started: &str) -> bool {
     if pid <= 0 || started.is_empty() {
         return false;
     }
     pid_alive(pid) && process_start_token(pid).as_deref() == Some(started)
+}
+
+/// [`owner_alive`], or a process exists at `pid` and its identity cannot be
+/// read: that proves nothing, so the owner keeps what it holds. Never signal
+/// on this answer.
+pub fn owner_holds(pid: i64, started: &str) -> bool {
+    pid > 0
+        && !started.is_empty()
+        && pid_alive(pid)
+        && holds(started, process_start_token(pid).as_deref(), || {
+            process_exited(pid)
+        })
+}
+
+/// No token: a zombie (`exited`), or the read itself failed.
+fn holds(started: &str, token: Option<&str>, exited: impl FnOnce() -> Option<bool>) -> bool {
+    match token {
+        Some(t) => t == started,
+        None => exited() != Some(true),
+    }
 }
 
 pub fn process_start_token(pid: i64) -> Option<String> {
@@ -218,6 +243,19 @@ fn ps_lstart_token(pid: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #692: `ps` running out of time must not read as a dead owner.
+    #[test]
+    fn an_owner_whose_identity_cannot_be_read_keeps_what_it_holds() {
+        assert!(holds("1", Some("1"), || panic!("not asked")));
+        assert!(!holds("1", Some("2"), || panic!("not asked")));
+        assert!(holds("1", None, || None));
+        assert!(holds("1", None, || Some(false)));
+        assert!(!holds("1", None, || Some(true)), "a zombie holds nothing");
+        assert!(!owner_holds(0, "1"));
+        assert!(!owner_holds(current().pid, ""));
+        assert!(!owner_holds(1_999_999_999, "1"));
+    }
 
     /// #659 review: the token of a process that has exited and is not
     /// waited for yet is the one it had while it ran. The live-only reader
