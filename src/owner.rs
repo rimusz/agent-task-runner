@@ -240,13 +240,29 @@ pub fn epoch_from_lstart(lstart: &str) -> Option<String> {
     };
     let s = format!("{wday} {mon} {day} {time} {year}");
     let dt = jiff::civil::DateTime::strptime("%a %b %d %H:%M:%S %Y", &s).ok()?;
-    match TimeZone::system().to_ambiguous_timestamp(dt).offset() {
+    civil_epoch(dt, &TimeZone::system())
+}
+
+/// Epoch seconds of a local time. In the hour a clock change repeats this is
+/// always the first of the two.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn civil_epoch(dt: jiff::civil::DateTime, tz: &TimeZone) -> Option<String> {
+    match tz.to_ambiguous_timestamp(dt).offset() {
         AmbiguousOffset::Unambiguous { offset } | AmbiguousOffset::Fold { before: offset, .. } => {
             offset.to_timestamp(dt).ok()
         }
         AmbiguousOffset::Gap { .. } => None,
     }
     .map(|t| t.as_second().to_string())
+}
+
+/// The token [`ps_lstart_token`] gives for a start at `secs`. `ps` prints local
+/// time, so in the repeated hour of a clock change its token is not `secs`.
+/// Tokens on record (older versions, other owners) must keep matching.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn as_ps_token(secs: i64, tz: &TimeZone) -> Option<String> {
+    let at = jiff::Timestamp::from_second(secs).ok()?;
+    civil_epoch(tz.to_datetime(at), tz)
 }
 
 /// The start time `ps` prints as `lstart`, asked from the kernel: no child
@@ -275,7 +291,10 @@ fn kernel_start_token(pid: i64, zombie: bool) -> Option<String> {
     if !zombie && info.pbi_status == libc::SZOMB {
         return None;
     }
-    (info.pbi_start_tvsec > 0).then(|| info.pbi_start_tvsec.to_string())
+    let secs = i64::try_from(info.pbi_start_tvsec)
+        .ok()
+        .filter(|s| *s > 0)?;
+    as_ps_token(secs, &TimeZone::system())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -303,6 +322,20 @@ fn ps_lstart_token(pid: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-11-01 in New York: 01:30 happens at 05:30Z and again at 06:30Z.
+    /// `ps` prints both alike, so both get the token of the first.
+    #[test]
+    fn a_start_in_a_repeated_hour_keeps_the_token_ps_gives() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let first = "2026-11-01T05:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        let second = "2026-11-01T06:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        let want = Some(first.as_second().to_string());
+        assert_eq!(as_ps_token(first.as_second(), &tz), want);
+        assert_eq!(as_ps_token(second.as_second(), &tz), want);
+        let later = second.as_second() + 3600;
+        assert_eq!(as_ps_token(later, &tz), Some(later.to_string()));
+    }
 
     /// Tokens on record come from `ps`, so both sources must agree.
     #[cfg(target_os = "macos")]

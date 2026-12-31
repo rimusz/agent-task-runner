@@ -1555,19 +1555,23 @@ fn agy_auth_check(checks: &mut Vec<Check>, p: &crate::config::Provider, config_p
 
 /// macOS only: is the `gemini` / `antigravity` login-keychain item there?
 /// Presence check only: no `-w` / `-g`, so the secret is never read or printed.
-fn agy_keyring_item_present() -> bool {
+/// `None`: `security` gave no answer in time.
+fn agy_keyring_item_present() -> Option<bool> {
     if !cfg!(target_os = "macos") {
-        return false;
+        return Some(false);
     }
-    crate::util::output_within(
+    let out = crate::util::output_within(
         std::process::Command::new("security")
             .args(["find-generic-password", "-s", "gemini", "-a", "antigravity"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()),
         crate::util::LOCAL_CMD_TIMEOUT,
-    )
-    .is_ok_and(|o| o.status.success())
+    );
+    match out {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => None,
+        other => Some(other.is_ok_and(|o| o.status.success())),
+    }
 }
 
 /// `keyring_present` is injected so tests never touch a real keyring.
@@ -1575,7 +1579,7 @@ fn agy_auth_check_with(
     checks: &mut Vec<Check>,
     p: &crate::config::Provider,
     config_path: &Path,
-    keyring_present: &dyn Fn() -> bool,
+    keyring_present: &dyn Fn() -> Option<bool>,
 ) {
     let shadow = crate::telegram_setup::shadow_env_path(config_path);
     let key_set = crate::detect::gemini_api_key_set()
@@ -1616,7 +1620,18 @@ fn agy_auth_check_with(
         );
         return;
     }
-    if keyring_present() {
+    let present = keyring_present();
+    if present.is_none() {
+        push(
+            checks,
+            &format!("auth {}", p.name),
+            Status::Warn,
+            "unknown: the login keychain gave no answer in time".into(),
+            Some("not a failed login: unlock the login keychain, then run atr doctor again".into()),
+        );
+        return;
+    }
+    if present == Some(true) {
         push(
             checks,
             &format!("auth {}", p.name),
@@ -5195,7 +5210,7 @@ cli = "/bin/true"
         let mut p = crate::config::Provider::test_stub("agy");
         p.kind = "agy".into();
         let mut checks = Vec::new();
-        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| true);
+        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| Some(true));
         let last = checks.last().unwrap();
         // An ambient AGY_ADC_AUTH / API-key mode answers first; only assert
         // the keyring branch when none applies.
@@ -5204,7 +5219,11 @@ cli = "/bin/true"
             assert!(last.detail.contains("secret not read"), "{}", last.detail);
         }
         let mut checks = Vec::new();
-        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| false);
+        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| None);
+        let unread = checks.pop().unwrap();
+        assert_eq!(unread.status, Status::Warn);
+        assert!(unread.detail.starts_with("unknown: "), "{unread:?}");
+        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| Some(false));
         let last = checks.last().unwrap();
         assert!(
             !last.detail.contains("keyring item present"),
