@@ -1620,34 +1620,29 @@ fn agy_auth_check_with(
         );
         return;
     }
-    let present = keyring_present();
-    if present.is_none() {
-        push(
-            checks,
-            &format!("auth {}", p.name),
-            Status::Warn,
-            "unknown: the login keychain gave no answer in time".into(),
-            Some("not a failed login: unlock the login keychain, then run atr doctor again".into()),
-        );
-        return;
-    }
-    if present == Some(true) {
-        push(
-            checks,
-            &format!("auth {}", p.name),
+    let (status, detail, hint) = agy_keyring_verdict(keyring_present());
+    push(checks, &format!("auth {}", p.name), status, detail, hint);
+}
+
+/// What the keyring lookup says about the Google sign-in.
+fn agy_keyring_verdict(present: Option<bool>) -> (Status, String, Option<String>) {
+    match present {
+        Some(true) => (
             Status::Ok,
             "Google sign-in keyring item present (secret not read)".into(),
             None,
-        );
-        return;
+        ),
+        Some(false) => (
+            Status::Warn,
+            "Google sign-in not verified (keyring is not read)".into(),
+            Some(crate::presets::auth_login_hint("agy").into()),
+        ),
+        None => (
+            Status::Warn,
+            "unknown: the login keychain gave no answer in time".into(),
+            Some("not a failed login: unlock the login keychain, then run atr doctor again".into()),
+        ),
     }
-    push(
-        checks,
-        &format!("auth {}", p.name),
-        Status::Warn,
-        "Google sign-in not verified (keyring is not read)".into(),
-        Some(crate::presets::auth_login_hint("agy").into()),
-    );
 }
 
 fn agy_flag_set(name: &str) -> bool {
@@ -5219,10 +5214,9 @@ cli = "/bin/true"
             assert!(last.detail.contains("secret not read"), "{}", last.detail);
         }
         let mut checks = Vec::new();
-        agy_auth_check_with(&mut checks, &p, &cfg_path, &|| None);
-        let unread = checks.pop().unwrap();
-        assert_eq!(unread.status, Status::Warn);
-        assert!(unread.detail.starts_with("unknown: "), "{unread:?}");
+        let (status, detail, _) = super::agy_keyring_verdict(None);
+        assert_eq!(status, Status::Warn);
+        assert!(detail.starts_with("unknown: "), "{detail}");
         agy_auth_check_with(&mut checks, &p, &cfg_path, &|| Some(false));
         let last = checks.last().unwrap();
         assert!(
