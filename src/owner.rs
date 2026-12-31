@@ -25,32 +25,76 @@ pub struct OwnerId {
 }
 
 impl OwnerId {
+    /// False when this process could not read its own start token. A claim
+    /// stamped with an empty one protects nothing, so the caller leaves the
+    /// task for the next pass, which reads again (#692).
+    pub fn can_own(&self) -> bool {
+        let ok = !self.started.is_empty();
+        if !ok {
+            tracing::warn!("own start time not readable; not claiming a task now");
+        }
+        ok
+    }
+
+    /// [`owner_holds`]: for deciding what to leave alone, not whom to signal.
     pub fn is_alive(&self) -> bool {
-        owner_alive(self.pid, &self.started)
+        owner_holds(self.pid, &self.started)
     }
 }
 
 /// This process. Cached so a later `/proc` hiccup does not change our stamp.
 pub fn current() -> OwnerId {
     static CURRENT: OnceLock<OwnerId> = OnceLock::new();
-    CURRENT
-        .get_or_init(|| {
-            let pid = std::process::id() as i64;
-            OwnerId {
-                pid,
-                started: process_start_token(pid).unwrap_or_default(),
-            }
-        })
-        .clone()
+    current_in(&CURRENT, process_start_token)
+}
+
+/// A failed read is not cached: a row stamped with an empty token never
+/// counts as live, so the next call reads again (#692).
+fn current_in(cache: &OnceLock<OwnerId>, read: impl FnOnce(i64) -> Option<String>) -> OwnerId {
+    if let Some(me) = cache.get() {
+        return me.clone();
+    }
+    let pid = i64::from(std::process::id());
+    match read(pid) {
+        Some(started) => cache.get_or_init(|| OwnerId { pid, started }).clone(),
+        None => OwnerId {
+            pid,
+            started: String::new(),
+        },
+    }
 }
 
 /// True when `pid` is alive and still has `started`. Empty/zero is never live
 /// (legacy rows and test fixtures for a dead previous serve).
+///
+/// Also false when the start token cannot be read (`ps` failed or ran out of
+/// time), so it is the check to make before a signal. Before taking a task,
+/// tree or lock away from its owner, ask [`owner_holds`].
 pub fn owner_alive(pid: i64, started: &str) -> bool {
     if pid <= 0 || started.is_empty() {
         return false;
     }
     pid_alive(pid) && process_start_token(pid).as_deref() == Some(started)
+}
+
+/// [`owner_alive`], or a process exists at `pid` and its identity cannot be
+/// read: that proves nothing, so the owner keeps what it holds. Never signal
+/// on this answer.
+pub fn owner_holds(pid: i64, started: &str) -> bool {
+    pid > 0
+        && !started.is_empty()
+        && pid_alive(pid)
+        && holds(started, process_start_token(pid).as_deref(), || {
+            process_exited(pid)
+        })
+}
+
+/// No token: a zombie (`exited`), or the read itself failed.
+fn holds(started: &str, token: Option<&str>, exited: impl FnOnce() -> Option<bool>) -> bool {
+    match token {
+        Some(t) => t == started,
+        None => exited() != Some(true),
+    }
 }
 
 pub fn process_start_token(pid: i64) -> Option<String> {
@@ -64,6 +108,10 @@ pub fn process_start_token(pid: i64) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        #[cfg(target_os = "macos")]
+        if let Some(t) = kernel_start_token(pid, false) {
+            return Some(t);
+        }
         ps_lstart_token(pid)
     }
 }
@@ -84,13 +132,19 @@ pub fn start_token_any_state(pid: i64) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .output()
-            .ok()?;
+        #[cfg(target_os = "macos")]
+        if let Some(t) = kernel_start_token(pid, true) {
+            return Some(t);
+        }
+        let out = crate::util::output_within(
+            std::process::Command::new("ps")
+                .args(["-o", "lstart=", "-p", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .env("LC_ALL", "C")
+                .env("LANG", "C"),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -114,11 +168,13 @@ pub fn process_exited(pid: i64) -> Option<bool> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
+        let out = crate::util::output_within(
+            std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .stdin(std::process::Stdio::null()),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .ok()?;
         if !out.status.success() {
             return (!pid_alive(pid)).then_some(true);
         }
@@ -184,7 +240,14 @@ pub fn epoch_from_lstart(lstart: &str) -> Option<String> {
     };
     let s = format!("{wday} {mon} {day} {time} {year}");
     let dt = jiff::civil::DateTime::strptime("%a %b %d %H:%M:%S %Y", &s).ok()?;
-    match TimeZone::system().to_ambiguous_timestamp(dt).offset() {
+    civil_epoch(dt, &TimeZone::system())
+}
+
+/// Epoch seconds of a local time. In the hour a clock change repeats this is
+/// always the first of the two.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn civil_epoch(dt: jiff::civil::DateTime, tz: &TimeZone) -> Option<String> {
+    match tz.to_ambiguous_timestamp(dt).offset() {
         AmbiguousOffset::Unambiguous { offset } | AmbiguousOffset::Fold { before: offset, .. } => {
             offset.to_timestamp(dt).ok()
         }
@@ -193,15 +256,62 @@ pub fn epoch_from_lstart(lstart: &str) -> Option<String> {
     .map(|t| t.as_second().to_string())
 }
 
+/// The token [`ps_lstart_token`] gives for a start at `secs`. `ps` prints local
+/// time, so in the repeated hour of a clock change its token is not `secs`.
+/// Tokens on record (older versions, other owners) must keep matching.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn as_ps_token(secs: i64, tz: &TimeZone) -> Option<String> {
+    let at = jiff::Timestamp::from_second(secs).ok()?;
+    civil_epoch(tz.to_datetime(at), tz)
+}
+
+/// The start time `ps` prints as `lstart`, asked from the kernel: no child
+/// process that could hang (#692). `None` for another user's process, which
+/// only `ps` may read. A zombie answers only with `zombie`.
+#[cfg(target_os = "macos")]
+fn kernel_start_token(pid: i64, zombie: bool) -> Option<String> {
+    let pid = libc::c_int::try_from(pid).ok().filter(|p| *p > 0)?;
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // SAFETY: the kernel writes at most `size` bytes into `info`, which is
+    // plain data and valid when zeroed.
+    let info = unsafe {
+        let n = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            u64::from(zombie),
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        if n != size {
+            return None;
+        }
+        info.assume_init()
+    };
+    if !zombie && info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    let secs = i64::try_from(info.pbi_start_tvsec)
+        .ok()
+        .filter(|s| *s > 0)?;
+    as_ps_token(secs, &TimeZone::system())
+}
+
 #[cfg(not(target_os = "linux"))]
 fn ps_lstart_token(pid: i64) -> Option<String> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .output()
-        .ok()?;
+    #[cfg(test)]
+    if crate::runner::PS_SILENT.get() {
+        return None;
+    }
+    let out = crate::util::output_within(
+        std::process::Command::new("ps")
+            .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .env("LC_ALL", "C")
+            .env("LANG", "C"),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -212,6 +322,56 @@ fn ps_lstart_token(pid: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-11-01 in New York: 01:30 happens at 05:30Z and again at 06:30Z.
+    /// `ps` prints both alike, so both get the token of the first.
+    #[test]
+    fn a_start_in_a_repeated_hour_keeps_the_token_ps_gives() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let first = "2026-11-01T05:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        let second = "2026-11-01T06:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        let want = Some(first.as_second().to_string());
+        assert_eq!(as_ps_token(first.as_second(), &tz), want);
+        assert_eq!(as_ps_token(second.as_second(), &tz), want);
+        let later = second.as_second() + 3600;
+        assert_eq!(as_ps_token(later, &tz), Some(later.to_string()));
+    }
+
+    /// Tokens on record come from `ps`, so both sources must agree.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_and_ps_give_the_same_start_token() {
+        let me = i64::from(std::process::id());
+        let token = kernel_start_token(me, false);
+        assert!(token.is_some());
+        assert_eq!(token, ps_lstart_token(me));
+        assert_eq!(token, kernel_start_token(me, true));
+        assert_eq!(kernel_start_token(1_999_999_999, true), None);
+    }
+
+    #[test]
+    fn a_failed_read_of_our_own_identity_is_not_cached() {
+        let cache = OnceLock::new();
+        let unread = current_in(&cache, |_| None);
+        assert_eq!(unread.started, "");
+        assert!(!unread.can_own(), "no claim without an identity");
+        assert!(current().can_own());
+        assert_eq!(current_in(&cache, |_| Some("7".into())).started, "7");
+        assert_eq!(current_in(&cache, |_| panic!("cached")).started, "7");
+    }
+
+    /// #692: `ps` running out of time must not read as a dead owner.
+    #[test]
+    fn an_owner_whose_identity_cannot_be_read_keeps_what_it_holds() {
+        assert!(holds("1", Some("1"), || panic!("not asked")));
+        assert!(!holds("1", Some("2"), || panic!("not asked")));
+        assert!(holds("1", None, || None));
+        assert!(holds("1", None, || Some(false)));
+        assert!(!holds("1", None, || Some(true)), "a zombie holds nothing");
+        assert!(!owner_holds(0, "1"));
+        assert!(!owner_holds(current().pid, ""));
+        assert!(!owner_holds(1_999_999_999, "1"));
+    }
 
     /// #659 review: the token of a process that has exited and is not
     /// waited for yet is the one it had while it ran. The live-only reader

@@ -22,6 +22,7 @@ use crate::app::ServeState;
 use crate::config::Config;
 use crate::db::Db;
 use crate::hostcaps::RunnerLock;
+use crate::runner::NoAnswer;
 use crate::util::ResultLogExt;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -252,7 +253,10 @@ fn release_locked_with(cfg: &Config, key: &str, db: Option<&Db>) {
         }
     }
     if let Some(db) = db {
-        let live = live_run_pids(db);
+        let Ok(live) = live_run_pids(db) else {
+            tracing::warn!(owner = %key, "runner lock: live runs could not be listed; reaping later");
+            return;
+        };
         drop_live(&mut attr, &live, Some(key), key, "abandoned");
     }
     let reason = if db.is_some() {
@@ -356,19 +360,22 @@ fn reap_abandoned_locked(cfg: &Config, db: &Db) {
 }
 
 fn task_run_live(db: &Db, key: &str) -> bool {
-    let Ok(Some(task)) = db.get_task(key) else {
-        return false;
+    let task = match db.get_task(key) {
+        Ok(Some(task)) => task,
+        Ok(None) => return false,
+        // Not known to be over: nothing is reaped, asked again next time.
+        Err(_) => return true,
     };
     // An open run whose process still sits at its PID keeps its pids, even
     // with the task parked in `needs_attention` because that PID cannot be
     // verified (#556).
-    if let Ok(Some(id)) = db.open_run_for_task(key) {
-        if db
-            .list_runs(Some(key))
-            .is_ok_and(|rows| rows.iter().any(|r| r.id == id && r.pid_state().occupies()))
-        {
-            return true;
-        }
+    match db.open_run_for_task(key) {
+        Ok(Some(id)) => match db.list_runs(Some(key)) {
+            Ok(rows) if !rows.iter().any(|r| r.id == id && r.pid_state().occupies()) => {}
+            _ => return true,
+        },
+        Ok(None) => {}
+        Err(_) => return true,
     }
     if task.status != "running" && task.status != "queued" {
         return false;
@@ -421,6 +428,9 @@ struct Verdict {
     lock: RunnerLock,
     /// Set when the lock looked stale but a listed pid is in a live run.
     blocked: Option<LiveHit>,
+    /// The live runs could not be listed: the lock is left as it is, and so
+    /// is what was reported about it.
+    unread: bool,
 }
 
 fn classify(db: &Db, path: &Path) -> RunnerLock {
@@ -440,11 +450,12 @@ fn judge(cfg: &Config, db: &Db) -> Verdict {
         report_foreign(db, &verdict.lock);
     } else if let Some(hit) = &verdict.blocked {
         report_blocked(db, &verdict.lock, hit);
-    } else if db
-        .meta_get(BLOCKED_META)
-        .ok()
-        .flatten()
-        .is_some_and(|s| !s.is_empty())
+    } else if !verdict.unread
+        && db
+            .meta_get(BLOCKED_META)
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.is_empty())
     {
         db.meta_set(BLOCKED_META, "").or_log("db.meta_set");
     }
@@ -518,7 +529,7 @@ fn adopt_live(db: &Db, path: &Path) {
     let Some(meta) = read_meta(path) else {
         return;
     };
-    let Some(hit) = live_hit(db, path) else {
+    let Ok(Some(hit)) = live_hit(db, path) else {
         return;
     };
     if meta.owner == hit.task {
@@ -570,6 +581,7 @@ fn assess(db: &Db, path: &Path) -> Verdict {
         return Verdict {
             lock,
             blocked: None,
+            unread: false,
         };
     }
     match fate(db, lock.owner.as_deref()) {
@@ -588,40 +600,51 @@ fn assess(db: &Db, path: &Path) -> Verdict {
         Fate::Live | Fate::Unknown => {}
     }
     let mut blocked = None;
+    let mut unread = false;
     if lock.stale {
-        if let Some(hit) = live_hit(db, path) {
-            lock.held = true;
-            lock.stale = false;
-            lock.foreign = false;
-            blocked = Some(hit);
+        match live_hit(db, path) {
+            Ok(None) => {}
+            // No answer: spared like a hit, and looked at again next time.
+            found => {
+                lock.held = true;
+                lock.stale = false;
+                lock.foreign = false;
+                unread = found.is_err();
+                blocked = found.ok().flatten();
+            }
         }
     }
-    Verdict { lock, blocked }
+    Verdict {
+        lock,
+        blocked,
+        unread,
+    }
 }
 
 /// The first lock pid that is a live run's CLI or one of its descendants.
-fn live_hit(db: &Db, path: &Path) -> Option<LiveHit> {
-    let meta = read_meta(path)?;
-    if meta.pids.is_empty() {
-        return None;
-    }
-    let live = live_run_pids(db);
-    meta.pids.iter().find_map(|pid| {
+fn live_hit(db: &Db, path: &Path) -> Result<Option<LiveHit>, NoAnswer> {
+    let Some(meta) = read_meta(path).filter(|m| !m.pids.is_empty()) else {
+        return Ok(None);
+    };
+    let live = live_run_pids(db)?;
+    Ok(meta.pids.iter().find_map(|pid| {
         live.get(pid).map(|task| LiveHit {
             pid: *pid,
             task: task.clone(),
             pids: meta.pids.clone(),
         })
-    })
+    }))
 }
 
 /// Pid -> task key for every open run whose CLI is alive (or alive and not
-/// verifiable), plus its descendants.
-fn live_run_pids(db: &Db) -> BTreeMap<u32, String> {
+/// verifiable), plus its descendants. An error when the runs could not be read
+/// from the state db, or their processes could not be listed: then nothing may be stopped or cleared on the word of this list (#692).
+fn live_run_pids(db: &Db) -> Result<BTreeMap<u32, String>, NoAnswer> {
     let mut out = BTreeMap::new();
-    let Ok(runs) = db.open_runs() else {
-        return out;
-    };
+    let runs = db.open_runs().map_err(|e| {
+        tracing::warn!("runner lock: open runs: {e:#}");
+        NoAnswer
+    })?;
     for run in runs {
         let Some(pid) = run.pid.and_then(|p| u32::try_from(p).ok()) else {
             continue;
@@ -632,11 +655,11 @@ fn live_run_pids(db: &Db) -> BTreeMap<u32, String> {
             continue;
         }
         out.entry(pid).or_insert_with(|| run.task_key.clone());
-        for child in crate::runner::descendant_pids(pid) {
+        for child in crate::runner::try_descendant_pids(pid)? {
             out.entry(child).or_insert_with(|| run.task_key.clone());
         }
     }
-    out
+    Ok(out)
 }
 
 /// Remove pids owned by a live run (other than `own`) from a kill set.
@@ -779,7 +802,10 @@ fn clean_stale_locked(cfg: &Config, db: &Db) {
         }
         // Belt and braces: `assess` already spares a lock that lists a live
         // run's pid, but a listener or descendant can still land in a live run.
-        let live = live_run_pids(db);
+        let Ok(live) = live_run_pids(db) else {
+            tracing::warn!(owner = %owner, "runner lock: live runs could not be listed; reaping later");
+            return;
+        };
         drop_live(&mut attr, &live, None, &owner, reason);
         stop_pids(&owner, reason, &attr, cfg.kill_grace);
     }
@@ -806,7 +832,9 @@ fn stop_pids(
             if child <= 1 || protected.contains(&child) {
                 continue;
             }
-            if attr.get(&child).is_some_and(|id| !still_same(child, id)) {
+            // Listed just now under a verified parent, so a child with no
+            // stored token may go too; one with another token may not.
+            if matches!(attr.get(&child), Some(id @ Some(_)) if !still_same(child, id)) {
                 continue;
             }
             if crate::db::pid_alive(i64::from(child)) {
@@ -834,14 +862,15 @@ fn stop_pids(
     signalled
 }
 
+/// The live process at `pid` is the one `stored` was read from. With no stored
+/// token that cannot be told, and the pid may belong to someone else by now.
 fn still_same(pid: u32, stored: &Option<String>) -> bool {
     if pid <= 1 || !crate::db::pid_alive(i64::from(pid)) {
         return false;
     }
-    match stored {
-        None => true,
-        Some(expected) => pid_identity(pid).as_deref() == Some(expected.as_str()),
-    }
+    stored
+        .as_deref()
+        .is_some_and(|expected| pid_identity(pid).as_deref() == Some(expected))
 }
 
 struct LockMeta {
@@ -1593,6 +1622,12 @@ except Exception:
         let pid = spawn_sleeper(&kills);
         let mut attr = BTreeMap::new();
         attr.insert(pid, None);
+        assert!(
+            stop_pids("sp-1", "test", &attr, Duration::from_millis(200)).is_empty(),
+            "a pid without a stored token may be another process by now"
+        );
+        assert!(crate::db::pid_alive(i64::from(pid)));
+        attr.insert(pid, pid_identity(pid));
         attr.insert(1_999_999_997u32, None);
         assert_eq!(
             stop_pids("sp-1", "test", &attr, Duration::from_millis(500)),
@@ -2205,7 +2240,11 @@ except Exception:
         let run_id = w.shared.db.start_run("other-task", "claude", "").unwrap();
         let cli = spawn_sleeper(&w.kills);
         w.shared.db.set_run_pid(run_id, cli).unwrap();
-        let live = live_run_pids(&w.shared.db);
+        crate::runner::PS_SILENT.set(true);
+        let unread = live_run_pids(&w.shared.db);
+        crate::runner::PS_SILENT.set(false);
+        assert_eq!(unread, Err(NoAnswer), "a run without its tree is no answer");
+        let live = live_run_pids(&w.shared.db).unwrap();
         assert_eq!(live.get(&cli).map(String::as_str), Some("other-task"));
         let mut attr = BTreeMap::new();
         attr.insert(cli, pid_identity(cli));
@@ -2223,6 +2262,73 @@ except Exception:
             "task-end",
         );
         assert!(own.contains_key(&cli), "a task may still reap its own pids");
+    }
+
+    /// A state db that cannot be read is not "no live runs": the lock, its
+    /// pids and the reap file stay for the next sweep.
+    #[test]
+    fn sweep_reaps_nothing_when_the_runs_cannot_be_read() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "done").unwrap();
+        let pid = spawn_sleeper(&w.kills);
+        write_lock(&w.lock, &w.key, pid, &[pid]);
+        let mut seen = BTreeMap::new();
+        seen.insert(pid, pid_identity(pid));
+        write_persist(&w.cfg, &w.key, &seen, None);
+
+        for table in ["runs", "tasks"] {
+            let rename = |from: &str, to: &str| {
+                w.shared
+                    .db
+                    .execute_batch_for_test(&format!(
+                        "PRAGMA legacy_alter_table=ON; ALTER TABLE {from} RENAME TO {to};"
+                    ))
+                    .unwrap();
+            };
+            rename(table, "set_aside");
+            if table == "runs" {
+                assert_eq!(live_run_pids(&w.shared.db), Err(NoAnswer));
+            }
+            assert!(task_run_live(&w.shared.db, &w.key), "{table}");
+            maintain(&w.cfg, &w.shared.db);
+            rename("set_aside", table);
+            assert!(crate::db::pid_alive(i64::from(pid)), "{table}: signalled");
+            assert!(w.lock.is_dir(), "{table}: lock removed");
+            assert!(reap_path(&w.cfg, &w.key).exists(), "{table}: reap file");
+        }
+
+        maintain(&w.cfg, &w.shared.db);
+        wait_dead(pid);
+        assert!(!w.lock.exists());
+    }
+
+    #[test]
+    fn unread_live_runs_keep_what_was_reported_about_the_lock() {
+        let w = world("exit0", true, fast());
+        w.shared.db.set_status(&w.key, "done").unwrap();
+        w.shared
+            .db
+            .upsert_task("other-task", "not-a-configured-repo", None)
+            .unwrap();
+        let run_id = w.shared.db.start_run("other-task", "claude", "").unwrap();
+        let cli = spawn_sleeper(&w.kills);
+        w.shared.db.set_run_pid(run_id, cli).unwrap();
+        write_lock(&w.lock, &w.key, cli, &[]);
+        w.shared
+            .db
+            .meta_set(BLOCKED_META, "blocked|k|other-task")
+            .unwrap();
+        let reported = || w.shared.db.meta_get(BLOCKED_META).unwrap();
+
+        crate::runner::PS_SILENT.set(true);
+        let verdict = judge(&w.cfg, &w.shared.db);
+        crate::runner::PS_SILENT.set(false);
+        assert!(verdict.unread && verdict.lock.held && !verdict.lock.stale);
+        assert_eq!(reported().as_deref(), Some("blocked|k|other-task"));
+        assert!(w.lock.is_dir());
+
+        assert!(!judge(&w.cfg, &w.shared.db).unread);
+        assert_eq!(reported().as_deref(), Some(""), "a real answer clears it");
     }
 
     #[test]

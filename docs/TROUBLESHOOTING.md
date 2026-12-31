@@ -33,7 +33,7 @@ broken. Each non-ok line prints a `fix:` hint.
 | `gh auth` | `gh auth status` fails in this shell but a token is in `shadow.env` | no `gh` login and no token | Use a token (below). A failed `gh auth status` over SSH on macOS is usually just the locked keychain. |
 | `gh token` | token lacks Contents/Issues/PRs/Metadata | no token anywhere | Fine-grained PAT, see [GITHUB.md](GITHUB.md) |
 | `github token api [owner]` (one per token) | token expires within 14 days, or api.github.com unreachable | 401 (revoked/expired), or no access to a watched repo, or no token | Make a new PAT, set `ATR_GH_TOKEN` in `~/.config/atr/shadow.env`, `atr service restart` |
-| `ssh github` | no SSH key (fine for HTTPS remotes) | — | Only needed for SSH remotes |
+| `ssh github` | no SSH key (fine for HTTPS remotes), or `unknown:` (see below) | — | Only needed for SSH remotes |
 | `hub report` (a worker with `[hub_report]`) | the last report to the hub failed, or none got through in three heartbeat intervals | — | Check `[hub_report] hub_url` and `worker`, that the hub is up with `[hub] enabled`, and that it lists this host as a `[[worker]]`. The hub still follows this worker by polling `/status`. See [hub-and-workers.md](hub-and-workers.md#troubleshooting) |
 | `hub report transport` (a worker with `[hub_report]`) | `hub_url` is plain `http://` to another host (#555) | — | The worker ignores the hub's cancels, drain and upgrade slot from it. Use an `https://` hub_url (Tailscale Serve), or set `[hub_report] trust_plain_http = true` on a network that already encrypts between hosts. See [CONFIG.md](CONFIG.md#hub-mode-hub-and-worker) |
 | `hub worker <name> transport` (a hub) | that worker's `status_url` is plain `http://` to another host (#555) | — | Serve its `/status` over `https://` and use that URL; the hub still reads it meanwhile |
@@ -63,6 +63,13 @@ broken. Each non-ok line prints a `fix:` hint.
 | `atr on PATH` | `atr` not on PATH | — | re-run `install.sh` or add `~/.local/bin` to PATH |
 | `android`, `android (service)` | `android`: no `adb` on `PATH` or in the Android SDK, on a host that watches an `atr:<name>:android` label (`ok` with the same text on any other host; `ok` lines name the `adb` that was found and where from). `android (service)`: your terminal finds `adb` and the installed worker service, with its own `PATH` and variables, would not, so the worker reports `android: false` | — | Install the SDK's platform-tools (Android Studio puts the SDK at `~/Library/Android/sdk`, on Linux `~/Android/Sdk`, and atr finds it there with nothing set). For an SDK somewhere else put `ANDROID_HOME` into the service file's environment and run `atr service install`. See [CONFIG.md](CONFIG.md#android-sdk-android_home) |
 | `probe <name>` (`--probe` only) | replied, but the provider has no resume flag, so follow-ups start fresh | could not start, signed out / limit / error, timed out, no session id in the output, or the resumed turn did not recall the code word | Run the CLI by hand and sign in; a recall FAIL means follow-ups and retries lose context |
+
+**A check says `unknown: … gave no answer within 15s`.** The command behind the
+check (`gh auth status`, `ssh -T git@github.com`, `opencode auth list`) hung, for
+example because its connection went dead across a laptop sleep. atr stopped it
+and reports a `warn`, not a `FAIL`: nothing is known about the login. `atr serve`
+keeps answering meanwhile, and the next doctor run checks again. If it stays,
+check the network and run the command by hand.
 
 ### `cli cursor` version over SSH on macOS
 

@@ -706,6 +706,10 @@ pub async fn reflect(
     let existing = db.list_lessons(Some(&repo))?;
     let prompt = reflect_prompt(signal, key, runs.len(), &existing, &record);
 
+    // It runs without a claim, so it needs the same check as one.
+    if !crate::owner::current().can_own() {
+        return skip(report, "own start time not readable");
+    }
     // Hidden internal task so the run shows up in usage and quotas.
     let rkey = reflect_key(key);
     db.upsert_task_spec(

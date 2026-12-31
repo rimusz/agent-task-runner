@@ -956,9 +956,9 @@ pub fn fetch_pr_files(
     let mut cmd = std::process::Command::new(cli);
     crate::gh_token::apply_std(&mut cmd, cfg, Some(config_path), Some(slug));
     let api = format!("repos/{slug}/pulls/{pr}/files");
-    let out = cmd
-        .args(["api", &api, "--paginate", "--jq", ".[].filename"])
-        .output()
+    cmd.args(["api", &api, "--paginate", "--jq", ".[].filename"])
+        .stdin(std::process::Stdio::null());
+    let out = crate::util::output_within(&mut cmd, crate::util::GH_TIMEOUT)
         .map_err(|e| scrub(&e.to_string()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);

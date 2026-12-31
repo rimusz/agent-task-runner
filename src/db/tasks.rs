@@ -939,6 +939,9 @@ impl Db {
 
     pub fn claim_task(&self, key: &str) -> Result<bool> {
         let owner = crate::owner::current();
+        if !owner.can_own() {
+            return Ok(false);
+        }
         let conn = self.lock();
         let n = conn.execute(
             r#"UPDATE tasks SET status = 'running', updated = ?1, finished_at = '',
@@ -955,6 +958,9 @@ impl Db {
     /// old provider.
     pub fn claim_task_pinned(&self, key: &str, hint: &str, model: &str) -> Result<bool> {
         let owner = crate::owner::current();
+        if !owner.can_own() {
+            return Ok(false);
+        }
         let conn = self.lock();
         let n = conn.execute(
             r#"UPDATE tasks SET status = 'running', updated = ?1, finished_at = '',

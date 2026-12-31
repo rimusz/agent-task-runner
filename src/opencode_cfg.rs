@@ -18,6 +18,12 @@ pub fn set_test_path(path: Option<PathBuf>) {
     TEST_PATH.with(|c| *c.borrow_mut() = path);
 }
 
+/// This thread's [`set_test_path`].
+#[cfg(test)]
+pub fn test_path() -> Option<PathBuf> {
+    TEST_PATH.with(|c| c.borrow().clone())
+}
+
 pub fn config_path() -> PathBuf {
     #[cfg(test)]
     {
