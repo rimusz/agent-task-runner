@@ -256,4 +256,19 @@ mod tests {
         assert_eq!(r.model, "moonshotai/kimi-k2.6");
         assert!(resolve_named(None, "nope").is_none());
     }
+
+    #[test]
+    fn apply_rejects_removed_gemini_kind() {
+        let p = Preset {
+            name: "kimi".into(),
+            kind: "opencode".into(),
+            model: "moonshotai/kimi-k2.6".into(),
+            cli: String::new(),
+        };
+        for bad in ["gemini", "gemini "] {
+            let err = apply(&p, Some(bad), None, None).unwrap_err().to_string();
+            assert!(err.to_ascii_lowercase().contains("removed"), "{bad}: {err}");
+            assert!(err.contains("agy"), "{bad}: {err}");
+        }
+    }
 }

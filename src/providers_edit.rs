@@ -1064,4 +1064,25 @@ enabled = false
         assert_eq!(cfg.listen, "127.0.0.1:9999");
         assert!(cfg.provider("kimi").is_some());
     }
+
+    #[test]
+    fn add_rejects_removed_gemini_kind_before_creds() {
+        let (_dir, path) = seed();
+        let err = add_with(
+            &path,
+            "kimi",
+            AddOpts {
+                kind: Some("gemini"),
+                yes: true,
+                ..AddOpts::empty()
+            },
+            |_, _, _, _, _| panic!("must not prompt or write credentials for removed kind"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.to_ascii_lowercase().contains("removed"), "{err}");
+        assert!(err.contains("agy"), "{err}");
+        let cfg = crate::config::load_config(&path).unwrap();
+        assert!(cfg.provider("kimi").is_none());
+    }
 }

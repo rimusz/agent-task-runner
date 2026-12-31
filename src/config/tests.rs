@@ -1981,4 +1981,19 @@ kind = "claude"
         preset_err.contains("agy"),
         "expected agy hint, got: {preset_err}"
     );
+
+    let trimmed_err = parse_config_toml(
+        r#"
+repo_path = "/tmp/repo"
+[[provider]]
+name = "gemini-ws"
+kind = "gemini "
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        trimmed_err.to_ascii_lowercase().contains("removed"),
+        "expected removed-provider message for trimmed kind, got: {trimmed_err}"
+    );
 }

@@ -265,7 +265,7 @@ pub fn is_known_kind(kind: &str) -> bool {
 
 /// Reason a previously supported provider kind is no longer accepted.
 pub fn removed_kind_reason(kind: &str) -> Option<&'static str> {
-    if kind.eq_ignore_ascii_case("gemini") {
+    if kind.trim().eq_ignore_ascii_case("gemini") {
         Some("Gemini CLI support was removed from atr; use Antigravity (kind = \"agy\") instead")
     } else {
         None
