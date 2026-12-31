@@ -34,15 +34,23 @@ impl OwnerId {
 /// This process. Cached so a later `/proc` hiccup does not change our stamp.
 pub fn current() -> OwnerId {
     static CURRENT: OnceLock<OwnerId> = OnceLock::new();
-    CURRENT
-        .get_or_init(|| {
-            let pid = std::process::id() as i64;
-            OwnerId {
-                pid,
-                started: process_start_token(pid).unwrap_or_default(),
-            }
-        })
-        .clone()
+    current_in(&CURRENT, process_start_token)
+}
+
+/// A failed read is not cached: a row stamped with an empty token never
+/// counts as live, so the next call reads again (#692).
+fn current_in(cache: &OnceLock<OwnerId>, read: impl FnOnce(i64) -> Option<String>) -> OwnerId {
+    if let Some(me) = cache.get() {
+        return me.clone();
+    }
+    let pid = i64::from(std::process::id());
+    match read(pid) {
+        Some(started) => cache.get_or_init(|| OwnerId { pid, started }).clone(),
+        None => OwnerId {
+            pid,
+            started: String::new(),
+        },
+    }
 }
 
 /// True when `pid` is alive and still has `started`. Empty/zero is never live
@@ -243,6 +251,14 @@ fn ps_lstart_token(pid: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_read_of_our_own_identity_is_not_cached() {
+        let cache = OnceLock::new();
+        assert_eq!(current_in(&cache, |_| None).started, "");
+        assert_eq!(current_in(&cache, |_| Some("7".into())).started, "7");
+        assert_eq!(current_in(&cache, |_| panic!("cached")).started, "7");
+    }
 
     /// #692: `ps` running out of time must not read as a dead owner.
     #[test]

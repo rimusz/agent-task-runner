@@ -63,7 +63,13 @@ async fn health_answers_while_ssh_hangs_and_the_check_is_unknown() {
         // Only ssh is timed, not the rest of doctor. The slack is for a
         // loaded host, far below a limit that is ignored.
         let end = Instant::now() + limit + Duration::from_secs(30);
-        while pid.as_deref().is_some_and(alive) {
+        loop {
+            // Read first: doctor may not come back before ssh is gone.
+            let returned = check.is_finished();
+            if !pid.as_deref().is_some_and(alive) {
+                break;
+            }
+            assert!(!returned, "doctor came back and left ssh running");
             assert!(Instant::now() < end, "ssh outlived the limit {limit:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
