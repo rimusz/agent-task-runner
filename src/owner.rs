@@ -97,6 +97,10 @@ pub fn process_start_token(pid: i64) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        #[cfg(target_os = "macos")]
+        if let Some(t) = kernel_start_token(pid, false) {
+            return Some(t);
+        }
         ps_lstart_token(pid)
     }
 }
@@ -117,6 +121,10 @@ pub fn start_token_any_state(pid: i64) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        #[cfg(target_os = "macos")]
+        if let Some(t) = kernel_start_token(pid, true) {
+            return Some(t);
+        }
         let out = crate::util::output_within(
             std::process::Command::new("ps")
                 .args(["-o", "lstart=", "-p", &pid.to_string()])
@@ -230,8 +238,41 @@ pub fn epoch_from_lstart(lstart: &str) -> Option<String> {
     .map(|t| t.as_second().to_string())
 }
 
+/// The start time `ps` prints as `lstart`, asked from the kernel: no child
+/// process that could hang (#692). `None` for another user's process, which
+/// only `ps` may read. A zombie answers only with `zombie`.
+#[cfg(target_os = "macos")]
+fn kernel_start_token(pid: i64, zombie: bool) -> Option<String> {
+    let pid = libc::c_int::try_from(pid).ok().filter(|p| *p > 0)?;
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // SAFETY: the kernel writes at most `size` bytes into `info`, which is
+    // plain data and valid when zeroed.
+    let info = unsafe {
+        let n = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            u64::from(zombie),
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        if n != size {
+            return None;
+        }
+        info.assume_init()
+    };
+    if !zombie && info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    (info.pbi_start_tvsec > 0).then(|| info.pbi_start_tvsec.to_string())
+}
+
 #[cfg(not(target_os = "linux"))]
 fn ps_lstart_token(pid: i64) -> Option<String> {
+    #[cfg(test)]
+    if crate::runner::PS_SILENT.get() {
+        return None;
+    }
     let out = crate::util::output_within(
         std::process::Command::new("ps")
             .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
@@ -251,6 +292,18 @@ fn ps_lstart_token(pid: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tokens on record come from `ps`, so both sources must agree.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_and_ps_give_the_same_start_token() {
+        let me = i64::from(std::process::id());
+        let token = kernel_start_token(me, false);
+        assert!(token.is_some());
+        assert_eq!(token, ps_lstart_token(me));
+        assert_eq!(token, kernel_start_token(me, true));
+        assert_eq!(kernel_start_token(1_999_999_999, true), None);
+    }
 
     #[test]
     fn a_failed_read_of_our_own_identity_is_not_cached() {

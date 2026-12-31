@@ -961,7 +961,16 @@ pub async fn run_with_listen(
     chat_checks(&mut checks, cfg, config_path).await;
     off_runtime(&mut checks, "host", cfg, config_path, host_checks).await;
     hub_checks(&mut checks, cfg, config_path).await;
-    system_prompt_check(&mut checks, cfg);
+    off_runtime(
+        &mut checks,
+        "system_prompt",
+        cfg,
+        config_path,
+        |c, cfg, _| {
+            system_prompt_check(c, cfg);
+        },
+    )
+    .await;
     for p in &cfg.providers {
         provider_cli_checks(&mut checks, p, config_path).await;
     }

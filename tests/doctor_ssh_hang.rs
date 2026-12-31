@@ -49,10 +49,14 @@ async fn health_answers_while_ssh_hangs_and_the_check_is_unknown() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let pid = std::fs::read_to_string(&pid_file).ok();
+        // Only ssh is timed, from its start, not the rest of doctor. The slack
+        // is for a loaded host, far below a limit that is ignored.
+        let end = Instant::now() + limit + Duration::from_secs(30);
         let get = url.clone();
         let code = tokio::task::spawn_blocking(move || {
             ureq::get(&get)
-                .timeout(Duration::from_secs(60))
+                // Inside `end`, so the wait below sees an ssh that outlives it.
+                .timeout(Duration::from_secs(20))
                 .call()
                 .map(|r| r.status())
                 .map_err(|e| e.to_string())
@@ -60,9 +64,6 @@ async fn health_answers_while_ssh_hangs_and_the_check_is_unknown() {
         .await
         .unwrap();
         let hung = pid.as_deref().is_some_and(alive);
-        // Only ssh is timed, not the rest of doctor. The slack is for a
-        // loaded host, far below a limit that is ignored.
-        let end = Instant::now() + limit + Duration::from_secs(30);
         loop {
             // Read first: doctor may not come back before ssh is gone.
             let returned = check.is_finished();

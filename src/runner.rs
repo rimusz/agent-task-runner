@@ -65,13 +65,22 @@ pub fn kill_group(pid: u32, sig: i32) {
 /// stop; to decide what to spare, or whether a run is alive, ask
 /// [`try_descendant_pids`].
 pub fn descendant_pids(root: u32) -> Vec<u32> {
-    try_descendant_pids(root).unwrap_or_default()
+    listed_or_retry(|| try_descendant_pids(root))
 }
 
 /// `ps` failed or ran out of time (#692): nothing is known about the
 /// processes, which is not the same as there being none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoAnswer;
+
+/// What to stop: a listing with no answer gets a second try before it counts
+/// as empty, so a slow `ps` does not leave processes behind.
+fn listed_or_retry(list: impl Fn() -> Result<Vec<u32>, NoAnswer>) -> Vec<u32> {
+    list().or_else(|_| list()).unwrap_or_else(|_| {
+        tracing::warn!("ps gave no answer twice; children not seen before are not stopped");
+        Vec::new()
+    })
+}
 
 /// [`descendant_pids`] that tells "none" from "could not look".
 pub(crate) fn try_descendant_pids(root: u32) -> Result<Vec<u32>, NoAnswer> {
@@ -159,7 +168,7 @@ pub fn cli_tree_pids(root: u32) -> Vec<u32> {
 /// record, get the tree and the process group only.
 pub(crate) fn cli_tree_pids_as(root: u32, token: Option<&str>) -> Vec<u32> {
     if token.is_some_and(|t| root_is_still(root, t)) {
-        descendant_pids_by(root, &session_of).unwrap_or_default()
+        listed_or_retry(|| descendant_pids_by(root, &session_of))
     } else {
         descendant_pids(root)
     }
@@ -2850,6 +2859,45 @@ os._exit(0)
         assert!(
             !silence_is_live(true, false, false, false),
             "true CLI hang still stalls"
+        );
+    }
+
+    #[test]
+    fn a_listing_without_an_answer_is_tried_again() {
+        let tries = std::cell::Cell::new(0);
+        let got = listed_or_retry(|| {
+            tries.set(tries.get() + 1);
+            if tries.get() == 1 {
+                Err(NoAnswer)
+            } else {
+                Ok(vec![7])
+            }
+        });
+        assert_eq!(got, vec![7]);
+    }
+
+    /// A child seen earlier is stopped also while `ps` gives no answer: its
+    /// identity does not come from `ps`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn seen_children_are_stopped_while_ps_is_silent() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let token = crate::owner::process_start_token(i64::from(pid)).unwrap();
+        PS_SILENT.set(true);
+        let stopped = reap_leftovers_now(&[(pid, token)], Duration::from_millis(200));
+        PS_SILENT.set(false);
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        assert_eq!(stopped, vec![pid]);
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGTERM)
         );
     }
 
