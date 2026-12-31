@@ -72,15 +72,7 @@ impl Harness {
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-agent.sh");
-        for name in [
-            "claude",
-            "grok",
-            "cursor-agent",
-            "codex",
-            "opencode",
-            "gemini",
-            "agy",
-        ] {
+        for name in ["claude", "grok", "cursor-agent", "codex", "opencode", "agy"] {
             let dest = bin.join(name);
             crate::test_exec::copy_exec(&script, &dest);
         }
@@ -528,19 +520,6 @@ reported_usage = "none"
             "1.5.17",
             r#"args = ["--output-format", "stream-json", "--input-format", "stream-json", "--dangerously-skip-permissions"]
 resume_flag = "--conversation"
-model_flag = "--model"
-prompt_mode = "stdin"
-cwd_flag = ""
-config_overrides = []
-reported_usage = "none"
-"#,
-        ),
-        "gemini" => (
-            "gemini",
-            "gemini",
-            "0.22.0",
-            r#"args = ["--output-format", "stream-json", "--skip-trust", "--approval-mode", "yolo"]
-resume_flag = "--resume"
 model_flag = "--model"
 prompt_mode = "stdin"
 cwd_flag = ""

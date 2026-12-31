@@ -29,7 +29,7 @@ For "what can atr do for me", answer in plain words from the section
 setting, then offer details.
 
 - atr is one Rust binary that runs as a service (`atr serve`) and drives the
-  official agent CLIs (claude, grok, cursor, codex, gemini, agy, opencode) on
+  official agent CLIs (claude, grok, cursor, codex, agy, opencode) on
   subscription plans. Each `[[provider]]` is one CLI (plus model).
 - A **task** has a key, a prompt (messages), a workspace (a git worktree,
   a plain dir, or none) and an output (reply, pull request, comment, …).

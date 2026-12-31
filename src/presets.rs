@@ -2,11 +2,11 @@
 //!
 //! API keys never go in config. Built-ins that need a key store it in
 //! `shadow.env`; base URL + `{env:VAR}` go in `~/.config/opencode/opencode.json`.
-//! Claude, Codex, Cursor, Grok, and Gemini stay on their own CLIs.
+//! Claude, Codex, Cursor, Grok, and Antigravity stay on their own CLIs.
 
 #[cfg(test)]
 use crate::config::Config;
-use crate::config::{is_known_kind, known_kinds_hint, Preset};
+use crate::config::{is_known_kind, known_kinds_hint, removed_kind_reason, Preset};
 
 /// Built-in `atr providers add <name>` mapping (OpenCode + Chinese / local).
 #[derive(Debug, Clone, Copy)]
@@ -128,7 +128,6 @@ pub fn auth_login_hint(kind: &str) -> &'static str {
         "grok" => "grok",
         "cursor" => "sign in to the Cursor app",
         "codex" => "codex login",
-        "gemini" => "gemini",
         // Interactive `agy` over SSH prints a Google authorization URL.
         // https://antigravity.google/docs/cli/install/
         "agy" => "agy",
@@ -170,6 +169,9 @@ pub fn apply(
         .map(str::to_string)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| preset.kind.clone());
+    if let Some(reason) = removed_kind_reason(&kind) {
+        anyhow::bail!("kind {kind:?} was removed: {reason}");
+    }
     if !is_known_kind(&kind) {
         anyhow::bail!("unknown kind {kind}; use {}", known_kinds_hint());
     }
@@ -231,7 +233,7 @@ mod tests {
         assert_eq!(auth_login_hint("codex"), "codex login");
         assert_eq!(auth_login_hint("claude"), "claude");
         assert_eq!(auth_login_hint("cursor"), "sign in to the Cursor app");
-        assert_eq!(auth_login_hint("gemini"), "gemini");
+        assert_eq!(auth_login_hint("agy"), "agy");
     }
 
     #[test]

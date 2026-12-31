@@ -204,10 +204,6 @@ pub fn unusable_model_reason(kind: &str, model: &str) -> Option<String> {
             format!("`{model}` is a Claude alias and atr only passes full model ids (claude-…)")
         }
         "claude" => format!("`{model}` is not a full Claude model id (claude-…)"),
-        "gemini" if alias(proxy::GEMINI_ALIASES) => {
-            format!("`{model}` is a Gemini alias and atr only passes full model ids (gemini-…)")
-        }
-        "gemini" => format!("`{model}` is not a full Gemini model id (gemini-…)"),
         _ => format!("`{model}` is not a usable model id for kind {kind}"),
     })
 }

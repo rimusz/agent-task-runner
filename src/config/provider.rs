@@ -223,34 +223,6 @@ pub fn kind_defaults(kind: &str) -> Option<KindDefaults> {
             sandbox: "workspace-write",
             config_overrides: &["model_provider=\"openai\""],
         }),
-        // Gemini CLI (`gemini`): headless is a non-TTY stdin pipe (atr always
-        // pipes stdin) or `--prompt` / `-p`. `--prompt` takes a string, so it
-        // must not sit in `args` as a boolean `-p` the way Claude/Cursor do
-        // or `--output-format` would become the prompt. Workers auto-approve
-        // with `--approval-mode yolo` (not deprecated `--yolo`).
-        // Docs: https://google-gemini.github.io/gemini-cli/docs/cli/headless.html
-        // https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/cli-reference.md
-        "gemini" => Some(KindDefaults {
-            cli_names: &["gemini"],
-            model_flag: "--model",
-            args: &[
-                "--output-format",
-                "stream-json",
-                "--skip-trust",
-                "--approval-mode",
-                "yolo",
-            ],
-            resume_flag: "--resume",
-            session_id_flag: "",
-            cwd_flag: "",
-            permission_mode: "",
-            permission_mode_flag: "--permission-mode",
-            prompt_mode: "stdin",
-            prompt_file_prefix: "@",
-            reported_usage: "none",
-            sandbox: "",
-            config_overrides: &[],
-        }),
         // Antigravity CLI (`agy`). Headless prompt is one JSON line on stdin
         // (`--input-format stream-json`); `-p` is ignored in that mode.
         // https://antigravity.google/docs/cli/headless
@@ -281,14 +253,38 @@ pub fn kind_defaults(kind: &str) -> Option<KindDefaults> {
 }
 
 pub fn known_kinds_hint() -> &'static str {
-    "claude, grok, cursor, codex, opencode, gemini, or agy"
+    "claude, grok, cursor, codex, opencode, or agy"
 }
 
 pub fn is_known_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "claude" | "grok" | "cursor" | "codex" | "opencode" | "gemini" | "agy"
+        "claude" | "grok" | "cursor" | "codex" | "opencode" | "agy"
     )
+}
+
+/// Reason a previously supported provider kind is no longer accepted.
+pub fn removed_kind_reason(kind: &str) -> Option<&'static str> {
+    if kind.eq_ignore_ascii_case("gemini") {
+        Some("Gemini CLI support was removed from atr; use Antigravity (kind = \"agy\") instead")
+    } else {
+        None
+    }
+}
+
+/// Validate a configured provider or preset `kind`, reporting removed kinds
+/// explicitly instead of treating them as generic unknown values.
+pub(super) fn validate_kind(what: &str, name: &str, kind: &str) -> Result<()> {
+    if let Some(reason) = removed_kind_reason(kind) {
+        bail!("{what} {name:?} uses removed kind {kind:?}: {reason}");
+    }
+    if !is_known_kind(kind) {
+        bail!(
+            "{what} {name:?} has unknown kind {kind}; use {}",
+            known_kinds_hint()
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn fill_string(configured: String, kind_val: &str) -> String {

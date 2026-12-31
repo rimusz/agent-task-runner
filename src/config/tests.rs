@@ -94,7 +94,7 @@ fn no_shell_providers_get_one_more_verify_retry() {
     let s = parse_config_toml(P).unwrap().scratch;
     assert_eq!(s.scope, ScratchScope::NoShell);
     assert!(s.applies_to(Some(&Provider::test_stub("opencode"))));
-    for kind in ["claude", "grok", "cursor", "codex", "gemini"] {
+    for kind in ["claude", "grok", "cursor", "codex", "agy"] {
         assert!(!s.applies_to(Some(&Provider::test_stub(kind))), "{kind}");
     }
     let mut oc = Provider::test_stub("opencode");
@@ -821,32 +821,6 @@ kind = "codex"
     assert_eq!(c.reported_usage, "claude_stream");
     assert_eq!(c.permission_mode, "bypassPermissions");
     assert!(c.args.iter().any(|a| a == "-p"));
-    let g = parse_config_toml(
-        r#"
-repo_path = "/tmp/repo"
-[[provider]]
-name = "gemini"
-kind = "gemini"
-"#,
-    )
-    .unwrap();
-    let gem = g.provider("gemini").unwrap();
-    assert!(gem.permission_mode.is_empty());
-    assert_eq!(gem.resume_flag, "--resume");
-    assert_eq!(gem.prompt_mode, "stdin");
-    assert!(gem
-        .args
-        .windows(2)
-        .any(|w| w == ["--output-format", "stream-json"]));
-    assert!(gem.args.iter().any(|a| a == "--skip-trust"));
-    assert!(gem
-        .args
-        .windows(2)
-        .any(|w| w == ["--approval-mode", "yolo"]));
-    assert!(!gem
-        .args
-        .iter()
-        .any(|a| a == "-p" || a == "--yolo" || a == "-y"));
     let s = cfg.provider("spark").unwrap();
     assert_eq!(s.kind, "codex");
     assert!(s
@@ -1966,4 +1940,45 @@ fn hub_review_status_prefix_and_deny_branches_are_checked() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("protected_branches"), "{err}");
+}
+
+#[test]
+fn removed_gemini_provider_fails_at_load_with_clear_message() {
+    let err = parse_config_toml(
+        r#"
+repo_path = "/tmp/repo"
+[[provider]]
+name = "gemini"
+kind = "gemini"
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.to_ascii_lowercase().contains("removed"),
+        "expected removed-provider message, got: {err}"
+    );
+    assert!(err.contains("agy"), "expected agy hint, got: {err}");
+
+    let preset_err = parse_config_toml(
+        r#"
+repo_path = "/tmp/repo"
+[[preset]]
+name = "my-gemini"
+kind = "gemini"
+[[provider]]
+name = "claude"
+kind = "claude"
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        preset_err.to_ascii_lowercase().contains("removed"),
+        "expected removed-preset message, got: {preset_err}"
+    );
+    assert!(
+        preset_err.contains("agy"),
+        "expected agy hint, got: {preset_err}"
+    );
 }

@@ -2,7 +2,7 @@
 
 **Your AI subscriptions are idle 16 hours a day. atr turns them into a 24/7 dev team.**
 
-- Hand it a task (a prompt, plus a folder or repo if you like) and it runs it with Claude Code, Grok Build, Cursor, Codex, Antigravity CLI (`agy`), Gemini CLI (legacy) or OpenCode.
+- Hand it a task (a prompt, plus a folder or repo if you like) and it runs it with Claude Code, Grok Build, Cursor, Codex, Antigravity CLI (`agy`), or OpenCode.
 - When one provider hits its usage limit, it moves on to the next one in your list. A run wall-clock cap is not a usage limit: a pinned provider stays put unless you allow overflow.
 - Retries transient provider errors (overloaded, 429, 5xx) with backoff, waits on `after:` task dependencies, and keeps new work queued when the host CPU or memory is busy.
 - Takes work from the terminal, GitHub issues, other agents (MCP), Telegram, HTTP or a drop folder.
@@ -75,7 +75,6 @@ claude                 # Claude Code
 grok                   # Grok Build
 codex login            # Codex
 agy                    # Antigravity CLI (Google sign-in). Over SSH it prints a URL.
-gemini                 # Legacy Gemini CLI (Code Assist / paid API key), or GEMINI_API_KEY
 opencode auth login    # OpenCode
 # Cursor: sign in to the Cursor app (on a Mac, at the desktop, not over SSH)
 ```
@@ -120,7 +119,7 @@ gh issue edit 12 --add-label for:atr
 
 ## Interactive TUI
 
-A bare `atr` (same as `atr tui`) opens a chat in your terminal. It behaves like the provider CLI (Claude Code, Grok Build, Cursor, Codex, Gemini CLI or OpenCode) with atr in the middle as a proxy: atr keeps the session, [reuses the prompt cache](#prompt-caching-and-token-savings) and shows tokens and cache hit % under the input. atr never writes the replies itself.
+A bare `atr` (same as `atr tui`) opens a chat in your terminal. It behaves like the provider CLI (Claude Code, Grok Build, Cursor, Codex, Antigravity CLI or OpenCode) with atr in the middle as a proxy: atr keeps the session, [reuses the prompt cache](#prompt-caching-and-token-savings) and shows tokens and cache hit % under the input. atr never writes the replies itself.
 
 ```bash
 atr                      # chat with no workspace (answer-only)
@@ -181,7 +180,7 @@ With several machines, [hub mode](docs/hub-and-workers.md) gives one dashboard f
 
 ## Prompt caching and token savings
 
-atr stores the session for Claude, Grok, Cursor, Codex and OpenCode and resumes it on the next turn. A resume sends only the new text, so the CLI can reuse its prompt cache. On the first turn, standing instructions go in that CLI's system-prompt slot (Claude, Grok, Codex and OpenCode). Cursor, Gemini and Antigravity (`agy`) have no slot, so they are part of the prompt. A retry of a no-shell model, and a retry of a planning run, starts a fresh session.
+atr stores the session for Claude, Grok, Cursor, Codex and OpenCode and resumes it on the next turn. A resume sends only the new text, so the CLI can reuse its prompt cache. On the first turn, standing instructions go in that CLI's system-prompt slot (Claude, Grok, Codex and OpenCode). Cursor and Antigravity (`agy`) have no slot, so they are part of the prompt. A retry of a no-shell model, and a retry of a planning run, starts a fresh session.
 
 `atr usage` and `atr status` print cache hit %. The dashboard shows that hit % and tokens saved (tokens read back from the cache). The TUI status line shows the last turn's cache hit %.
 
@@ -203,7 +202,7 @@ Settings: [docs/CONFIG.md](docs/CONFIG.md#telegram). Provider choice: [docs/CONF
 - **Always-on Linux box or VM**: runs around the clock. [More](docs/USE-CASES.md#2-always-on-linux-server-or-cloud-vm)
 - **GitHub issue worker**: label an issue, get a pull request. [More](docs/USE-CASES.md#3-github-issue-worker)
 - **Mobile app proofs**: prove a PR head with Maestro on an iOS simulator, an Android emulator or a cabled phone. [More](docs/USE-CASES.md#9-mobile-app-proofs)
-- **Backend for other agents**: Claude, Codex, Cursor, Grok or Gemini hand work to atr over MCP. [More](docs/USE-CASES.md#4-backend-for-ai-agents-mcp)
+- **Backend for other agents**: Claude, Codex, Cursor, Grok or Antigravity hand work to atr over MCP. [More](docs/USE-CASES.md#4-backend-for-ai-agents-mcp)
 - **Grok Bot operator**: import the [atr Operator](https://x.ai/bot/8N21KO1uz_jDJt3eqELFA) bot template to queue work and watch atr from Grok Bot. A bot needs MCP over HTTP (Tailscale plus a token), not stdio.
 - **Inbox folder**: scripts drop a task file and atr runs it. [More](docs/USAGE.md#hand-work-to-atr)
 - **Telegram**: add tasks, check progress, or ask the [assistant](#telegram-assistant) in an allowed private chat. Optional `[telegram] events` filter. [More](docs/USE-CASES.md#7-control-from-your-phone)
@@ -212,9 +211,9 @@ Settings: [docs/CONFIG.md](docs/CONFIG.md#telegram). Provider choice: [docs/CONF
 
 ## Providers
 
-Claude Code, Grok Build, Cursor, Codex, Gemini CLI and OpenCode. OpenCode also opens the door to DeepSeek, Kimi, Qwen, local Ollama, self-hosted vLLM and more. See [docs/USAGE.md](docs/USAGE.md#providers-and-opencode).
+Claude Code, Grok Build, Cursor, Codex, Antigravity CLI and OpenCode. OpenCode also opens the door to DeepSeek, Kimi, Qwen, local Ollama, self-hosted vLLM and more. See [docs/USAGE.md](docs/USAGE.md#providers-and-opencode).
 
-Antigravity CLI (`agy`): `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once to sign in (over SSH it prints a URL). `kind = "gemini"` is legacy (Code Assist or a paid API key): `brew install gemini-cli` or `npm install -g @google/gemini-cli`. Details: [docs/INSTALL.md](docs/INSTALL.md#signing-in-to-the-coding-clis).
+Antigravity CLI (`agy`): `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once to sign in (over SSH it prints a URL). Details: [docs/INSTALL.md](docs/INSTALL.md#signing-in-to-the-coding-clis).
 
 Each CLI gets atr's instructions in its own system-prompt slot. For Codex that is `-c model_instructions_file`, which replaces Codex's built-in base prompt with atr's (details in [docs/CONFIG.md](docs/CONFIG.md#cache); see also [Prompt caching](#prompt-caching-and-token-savings)). For Grok Build, `--rules` is the rules text: atr reads `<worktree>/.atr/system.md` and passes those bytes as the argument (Grok 1.0.89 has no rules-file flag). A Grok provider with `plugin = true` starts new sessions over `grok agent stdio`, which has no `--rules`, so there the prefix goes at the top of the prompt instead.
 
@@ -233,7 +232,7 @@ atr doctor                                            # checks the CLI, the URL 
   - atr runs your `[verify]` commands, commits, pushes, opens the PR and posts comments itself.
   - Because the model can't run tests, it gets one extra verify follow-up (`[verify] no_shell_extra_retries`).
   - `allow_shell = true` on the provider gives the shell back, but only for a model you trust.
-- **Extra guards for no-shell models only.** These don't apply to Claude, Codex, Cursor, Grok or Gemini:
+- **Extra guards for no-shell models only.** These don't apply to Claude, Codex, Cursor, Grok or Antigravity:
   - new scratch files and unrequested README/docs edits are dropped (`[scratch]`);
   - an edit to the main checkout withholds the result;
   - `atr retry` starts a fresh session.
@@ -269,6 +268,6 @@ Setup, config and safety details: [docs/USAGE.md](docs/USAGE.md#providers-and-op
 
 ## Trademarks and license
 
-atr is not affiliated with or endorsed by Anthropic, xAI, Anysphere, OpenAI, Google or the OpenCode authors. Claude, Grok, Cursor, Codex, ChatGPT, Gemini and OpenCode are trademarks of their owners. Use atr with **your own** CLI accounts and follow each provider's terms. Do not resell access or share accounts.
+atr is not affiliated with or endorsed by Anthropic, xAI, Anysphere, OpenAI, Google or the OpenCode authors. Claude, Grok, Cursor, Codex, ChatGPT, Antigravity and OpenCode are trademarks of their owners. Use atr with **your own** CLI accounts and follow each provider's terms. Do not resell access or share accounts.
 
 Licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Dependency licenses: `THIRD_PARTY_LICENSES`.

@@ -35,9 +35,7 @@ pub fn verdict(text: &str) {
 /// Provider stdout: the first byte picks the provider kind, the rest is the
 /// stream.
 pub fn provider_stream(data: &[u8]) {
-    const KINDS: &[&str] = &[
-        "claude", "grok", "cursor", "codex", "gemini", "opencode", "agy",
-    ];
+    const KINDS: &[&str] = &["claude", "grok", "cursor", "codex", "opencode", "agy"];
     let Some((&k, rest)) = data.split_first() else {
         return;
     };

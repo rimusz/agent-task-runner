@@ -521,6 +521,9 @@ fn resolve_add(
 ) -> Result<AddPlan> {
     let kind_explicit = kind.filter(|s| !s.is_empty());
     if let Some(kind) = kind_explicit {
+        if let Some(reason) = crate::config::removed_kind_reason(kind) {
+            bail!("kind {kind:?} was removed: {reason}");
+        }
         if !is_known_kind(kind) {
             bail!(
                 "unknown kind {kind}; use {}",

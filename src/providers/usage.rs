@@ -1,51 +1,5 @@
 use super::*;
 
-/// Gemini CLI `--output-format json` / `stream-json` `result` stats.
-/// JSON: `stats.models[name].tokens.{prompt,candidates,cached}`.
-/// stream-json: `stats.{input_tokens,output_tokens,cached}` plus optional models.
-/// `prompt` includes cached tokens; store uncached input like Codex.
-/// https://google-gemini.github.io/gemini-cli/docs/cli/headless.html
-pub(super) fn extract_gemini_stats(value: &Value) -> Option<UsageNumbers> {
-    let stats = value.get("stats")?;
-    if let Some(models) = stats.get("models").and_then(|m| m.as_object()) {
-        if !models.is_empty() {
-            let mut input = 0u64;
-            let mut output = 0u64;
-            let mut cache_read = 0u64;
-            for m in models.values() {
-                let tokens = m.get("tokens").unwrap_or(m);
-                input += grab_u64(tokens, &["prompt", "input_tokens", "input"]);
-                output += grab_u64(tokens, &["candidates", "output_tokens", "output"]);
-                cache_read += grab_u64(tokens, &["cached", "cache_read", "cached_tokens"]);
-            }
-            return Some(UsageNumbers {
-                input: input.saturating_sub(cache_read),
-                output,
-                cache_read,
-                cache_write: 0,
-                cost_usd: None,
-            });
-        }
-    }
-    if stats.get("input_tokens").is_none()
-        && stats.get("output_tokens").is_none()
-        && stats.get("cached").is_none()
-        && stats.get("total_tokens").is_none()
-    {
-        return None;
-    }
-    let input = grab_u64(stats, &["input_tokens", "input"]);
-    let output = grab_u64(stats, &["output_tokens"]);
-    let cache_read = grab_u64(stats, &["cached"]);
-    Some(UsageNumbers {
-        input: input.saturating_sub(cache_read),
-        output,
-        cache_read,
-        cache_write: 0,
-        cost_usd: None,
-    })
-}
-
 /// xAI billing ticks per US dollar.
 pub const GROK_TICKS_PER_USD: f64 = 10_000_000_000.0;
 
@@ -135,9 +89,6 @@ pub fn extract_usage(kind: &str, value: &Value) -> UsageNumbers {
         if let Some(u) = value.get("usage").and_then(parse_grok_usage_cli) {
             return u;
         }
-    }
-    if let Some(u) = extract_gemini_stats(value) {
-        return u;
     }
     let part_tokens = value.pointer("/part/tokens").cloned();
     let usage = value
