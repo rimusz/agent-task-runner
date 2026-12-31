@@ -289,12 +289,13 @@ fn tailscale_serve_json() -> Option<String> {
         "tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ] {
-        let Ok(out) = std::process::Command::new(cli)
-            .args(["serve", "status", "--json"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
+        let Ok(out) = crate::util::output_within(
+            std::process::Command::new(cli)
+                .args(["serve", "status", "--json"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        ) else {
             continue;
         };
         if out.status.success() {

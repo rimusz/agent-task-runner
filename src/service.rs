@@ -617,14 +617,16 @@ pub fn auto_login_with(defaults: &Path) -> AutoLogin {
 
 fn read_auto_login(defaults: &Path) -> std::io::Result<AutoLogin> {
     let out = crate::util::retry_exec_busy(|| {
-        Command::new(defaults)
-            .args([
-                "read",
-                "/Library/Preferences/com.apple.loginwindow",
-                "autoLoginUser",
-            ])
-            .stdin(Stdio::null())
-            .output()
+        crate::util::output_within(
+            Command::new(defaults)
+                .args([
+                    "read",
+                    "/Library/Preferences/com.apple.loginwindow",
+                    "autoLoginUser",
+                ])
+                .stdin(Stdio::null()),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
     })?;
     Ok(auto_login_from(
         out.status.success(),
@@ -689,24 +691,27 @@ pub fn service_loaded(label: &str) -> bool {
     }
     if cfg!(target_os = "macos") {
         let uid = users_uid();
-        Command::new("launchctl")
-            .args(["print", &format!("gui/{uid}/{label}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        crate::util::output_within(
+            Command::new("launchctl")
+                .args(["print", &format!("gui/{uid}/{label}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
     } else {
         let unit = if label.is_empty() || label == LAUNCHD_LABEL {
             "atr"
         } else {
             label
         };
-        Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", unit])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        crate::util::output_within(
+            Command::new("systemctl").args(["--user", "is-active", "--quiet", unit]),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
     }
 }
 

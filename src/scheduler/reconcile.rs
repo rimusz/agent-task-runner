@@ -277,9 +277,10 @@ pub(super) fn pid_exited(pid: i64) -> bool {
     if !pid_alive(pid) {
         return true;
     }
-    let out = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output();
+    let out = crate::util::output_within(
+        std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    );
     match out {
         // No such process any more, or state Z.
         Ok(o) => !o.status.success() || String::from_utf8_lossy(&o.stdout).trim().starts_with('Z'),

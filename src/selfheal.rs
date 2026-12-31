@@ -957,7 +957,11 @@ pub(crate) fn hostname() -> String {
 
 /// The `hostname` command's answer; `None` when it cannot run or prints nothing.
 pub(crate) fn hostname_opt() -> Option<String> {
-    let o = std::process::Command::new("hostname").output().ok()?;
+    let o = crate::util::output_within(
+        &mut std::process::Command::new("hostname"),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    )
+    .ok()?;
     let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
     (!s.is_empty()).then_some(s)
 }

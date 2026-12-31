@@ -12,7 +12,6 @@ use crate::util::GitRun;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -491,38 +490,16 @@ pub(crate) fn run_gh_with_env(
     } else {
         cmd.env("GH_PROMPT_DISABLED", "1");
     }
-    cmd.args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // A test writes a fake `gh` and execs it at once. Linux and macOS can
-    // return ETXTBSY (os error 26) until that write finishes. Retry only that.
-    let mut child = None;
-    for attempt in 0..6 {
-        match cmd.spawn() {
-            Ok(spawned) => {
-                child = Some(spawned);
-                break;
-            }
-            Err(err) if err.raw_os_error() == Some(26) && attempt < 5 => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("spawn {}", gh.display()));
-            }
-        }
+    cmd.args(args);
+    let out = match stdin {
+        Some(text) => crate::util::output_within_stdin(
+            &mut cmd,
+            text.as_bytes().to_vec(),
+            crate::util::GH_TIMEOUT,
+        ),
+        None => crate::util::output_within(cmd.stdin(Stdio::null()), crate::util::GH_TIMEOUT),
     }
-    let mut child = child.with_context(|| format!("spawn {}", gh.display()))?;
-    if let Some(text) = stdin {
-        if let Some(mut w) = child.stdin.take() {
-            w.write_all(text.as_bytes())?;
-        }
-    }
-    let out = child.wait_with_output()?;
+    .with_context(|| format!("run {}", gh.display()))?;
     if !out.status.success() {
         bail!(
             "gh {} failed: {}",

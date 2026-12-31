@@ -289,6 +289,7 @@ logs a warning, and `needs:*` labels still apply. Rules: [USAGE.md](USAGE.md#per
 | `atr doctor` — `gh auth` FAIL | `gh auth login`, or put `GH_TOKEN` in `shadow.env`. macOS over SSH / LaunchAgent: keychain locked — use a token. |
 | `gh auth` warn + token in `shadow.env` | This shell has no `GH_TOKEN`; serve will after `atr service restart`. |
 | `gh token` missing permissions | Fine-grained: Contents RW, Issues RW, Pull requests RW, Metadata R. Classic: `repo`. |
+| `gh auth`, `gh token` or `ssh github` warn, detail starts with `unknown:` | The command gave no answer within 15 seconds and was stopped. This is not a failed login: check the network, then run the command from the line by hand. |
 | `ssh github` warn | Only needed for SSH remotes. `ssh-keygen`; add the key; `ssh -T git@github.com`. Or switch the remote to HTTPS. |
 | `git push` Permission denied (publickey) | SSH key not loaded / not a write deploy key. Or HTTPS remote and token lacks Contents write. |
 | Agent comments / `gh pr create` 401 | Token missing in the **serve** environment. Edit `shadow.env`, then restart. Do not paste the token into the terminal to “check” it. |

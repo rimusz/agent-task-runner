@@ -84,13 +84,15 @@ pub fn start_token_any_state(pid: i64) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .output()
-            .ok()?;
+        let out = crate::util::output_within(
+            std::process::Command::new("ps")
+                .args(["-o", "lstart=", "-p", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .env("LC_ALL", "C")
+                .env("LANG", "C"),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .ok()?;
         if !out.status.success() {
             return None;
         }
@@ -114,11 +116,13 @@ pub fn process_exited(pid: i64) -> Option<bool> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
+        let out = crate::util::output_within(
+            std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .stdin(std::process::Stdio::null()),
+            crate::util::LOCAL_CMD_TIMEOUT,
+        )
+        .ok()?;
         if !out.status.success() {
             return (!pid_alive(pid)).then_some(true);
         }
@@ -195,13 +199,15 @@ pub fn epoch_from_lstart(lstart: &str) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 fn ps_lstart_token(pid: i64) -> Option<String> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .output()
-        .ok()?;
+    let out = crate::util::output_within(
+        std::process::Command::new("ps")
+            .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .env("LC_ALL", "C")
+            .env("LANG", "C"),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }

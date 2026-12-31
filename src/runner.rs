@@ -164,10 +164,10 @@ fn session_of(pid: u32) -> Option<u32> {
 /// The walk behind [`descendant_pids`] and [`cli_tree_pids`], with the
 /// session lookup given.
 fn descendant_pids_by(root: u32, session: &dyn Fn(u32) -> Option<u32>) -> Vec<u32> {
-    let output = match std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,pgid="])
-        .output()
-    {
+    let output = match crate::util::output_within(
+        std::process::Command::new("ps").args(["-axo", "pid=,ppid=,pgid="]),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    ) {
         Ok(o) if o.status.success() => o.stdout,
         _ => return Vec::new(),
     };
@@ -273,10 +273,11 @@ fn sample_proc(pid: u32) -> Option<ProcActivity> {
 }
 
 fn sample_ps(pid: u32) -> Option<ProcActivity> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "time=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let out = crate::util::output_within(
+        std::process::Command::new("ps").args(["-o", "time=", "-p", &pid.to_string()]),
+        crate::util::LOCAL_CMD_TIMEOUT,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1994,10 +1995,13 @@ fn find_newest(dir: &Path, suffix: &str, depth: u32) -> Option<PathBuf> {
     None
 }
 
+/// Longest the usage lookup after a grok run may take (#692).
+const GROK_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn read_grok_usage(cli: &Path, sid: &str) -> Option<UsageNumbers> {
-    let out = tokio::process::Command::new(cli)
-        .args(["usage", sid])
-        .output()
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.args(["usage", sid]);
+    let out = crate::util::output_retry_busy_timeout(&mut cmd, GROK_USAGE_TIMEOUT)
         .await
         .ok()?;
     if !out.status.success() {

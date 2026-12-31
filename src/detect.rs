@@ -229,6 +229,15 @@ pub fn set_test_gemini_key(set: Option<bool>) {
     TEST_GEMINI_KEY.with(|c| *c.borrow_mut() = set);
 }
 
+/// This thread's [`set_test_env`] and [`set_test_gemini_key`].
+#[cfg(test)]
+pub fn test_overrides() -> (Option<DetectEnv>, Option<bool>) {
+    (
+        TEST_ENV.with(|c| c.borrow().clone()),
+        TEST_GEMINI_KEY.with(|c| *c.borrow()),
+    )
+}
+
 pub fn gemini_api_key_set() -> bool {
     env_flag_set("GEMINI_API_KEY")
 }

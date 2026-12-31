@@ -62,6 +62,61 @@ pub(crate) fn with_git_timeout<T>(timeout: Duration, f: impl FnOnce() -> T) -> T
     f()
 }
 
+/// Longest a small local command (`ps`, `hostname`, `pmset`, `loginctl`) may
+/// run on the serve path. They answer in milliseconds; the limit is for one
+/// that hangs (#692).
+pub const LOCAL_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest one `gh` call that reads or posts something may run (#692).
+pub const GH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `Command::output` with a time limit, for call sites that handle an
+/// `io::Result`: [`output_with_timeout`], a timeout as
+/// `io::ErrorKind::TimedOut`. Code `atr serve` runs must use this (or another
+/// bounded call), never a bare `output()` / `status()`: a child that hangs
+/// would hold its thread for good (#692).
+pub fn output_within(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    output_with_timeout(cmd, timeout).map_err(|e| match e.downcast::<std::io::Error>() {
+        Ok(io) => io,
+        Err(e) => match e.downcast_ref::<TimedOut>() {
+            Some(t) => std::io::Error::new(std::io::ErrorKind::TimedOut, t.to_string()),
+            None => std::io::Error::other(format!("{e:#}")),
+        },
+    })
+}
+
+/// [`output_within`], feeding `input` to the command's stdin.
+pub fn output_within_stdin(
+    cmd: &mut Command,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    with_stdin(cmd, input, |cmd| output_within(cmd, timeout))
+}
+
+/// Run `f` with `input` on the command's stdin, written from a thread, so a
+/// large input cannot block this one.
+fn with_stdin<T>(
+    cmd: &mut Command,
+    input: Vec<u8>,
+    f: impl FnOnce(&mut Command) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use std::io::Write;
+    let (reader, mut writer) = std::io::pipe()?;
+    cmd.stdin(reader);
+    // Not joined: whoever still holds the read end after the command is gone
+    // must not hold this call. The write ends with EPIPE once nobody does.
+    std::thread::spawn(move || {
+        let _ = writer.write_all(&input);
+    });
+    let out = f(cmd);
+    cmd.stdin(Stdio::null());
+    out
+}
+
 /// `output` and `status` for git commands with a time limit: past it the
 /// command's process group is killed (by its own pid) and the call fails with
 /// an `io::ErrorKind::TimedOut` error, so existing `io::Result` handling at
@@ -84,18 +139,7 @@ pub trait GitRun {
 
 impl GitRun for Command {
     fn git_output_stdin(&mut self, input: Vec<u8>) -> std::io::Result<std::process::Output> {
-        use std::io::Write;
-        let (reader, mut writer) = std::io::pipe()?;
-        self.stdin(reader);
-        let feeder = std::thread::spawn(move || {
-            let _ = writer.write_all(&input);
-        });
-        let out = self.git_output();
-        // The reader closes when `self` is dropped or the child exits; a
-        // feeder stuck on a killed child ends with EPIPE.
-        self.stdin(Stdio::null());
-        let _ = feeder.join();
-        out
+        with_stdin(self, input, |cmd| cmd.git_output())
     }
 
     fn git_output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output> {
@@ -104,13 +148,7 @@ impl GitRun for Command {
         // a killed holder leaves `index.lock` behind. Writers (reset,
         // checkout, commit) take their locks whatever this says.
         self.env("GIT_OPTIONAL_LOCKS", "0");
-        output_with_timeout(self, timeout).map_err(|e| match e.downcast::<std::io::Error>() {
-            Ok(io) => io,
-            Err(e) => match e.downcast_ref::<TimedOut>() {
-                Some(t) => std::io::Error::new(std::io::ErrorKind::TimedOut, t.to_string()),
-                None => std::io::Error::other(format!("{e:#}")),
-            },
-        })
+        output_within(self, timeout)
     }
 }
 

@@ -3,7 +3,9 @@
 
 use crate::telegram_setup;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const TOKEN_KEYS: &[&str] = &[
     "ATR_GH_TOKEN",
@@ -43,9 +45,51 @@ impl Presence {
     }
 }
 
+/// What a login check found. `Unknown`: the command gave no answer within the
+/// limit, which says nothing about the login itself (#692).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    Ok,
+    Failed,
+    Unknown,
+}
+
+impl Login {
+    fn from_ok(ok: bool) -> Self {
+        if ok {
+            Self::Ok
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// Longest the whole GitHub probe (`gh` and `ssh`) may take (#692).
+pub const PROBE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Test seam: a shorter [`PROBE_LIMIT`] for this process, in ms (0: none).
+static TEST_PROBE_LIMIT_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_probe_limit(limit: Duration) {
+    let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    TEST_PROBE_LIMIT_MS.store(ms, Ordering::Relaxed);
+}
+
+pub fn probe_limit() -> Duration {
+    match TEST_PROBE_LIMIT_MS.load(Ordering::Relaxed) {
+        0 => PROBE_LIMIT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+/// The text of a check that got no answer in time.
+fn no_answer(what: &str, limit: Duration) -> String {
+    format!("unknown: {what} gave no answer within {limit:?}")
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    pub gh_ok: bool,
+    pub gh: Login,
     pub gh_detail: String,
     pub gh_hint: Option<String>,
     pub token_key: String,
@@ -53,7 +97,9 @@ pub struct Snapshot {
     pub scopes: Option<String>,
     pub scopes_kind: Option<String>,
     pub missing_perms: Vec<String>,
-    pub ssh_ok: bool,
+    /// The scope lookup ran out of time, so `scopes` is not "none".
+    pub scopes_unknown: bool,
+    pub ssh: Login,
     pub ssh_detail: String,
     pub shadow: Presence,
     pub shadow_key: String,
@@ -66,6 +112,8 @@ pub struct ProbeOpts<'a> {
     pub shadow_token_env: &'a str,
     pub probe_ssh: bool,
     pub probe_scopes: bool,
+    /// Time limit for the whole probe; children still running then are killed.
+    pub limit: Duration,
 }
 
 /// File/env presence only — no `gh` or `ssh`. Used when GitHub is off.
@@ -88,7 +136,7 @@ pub fn probe_local(opts: ProbeOpts<'_>) -> Snapshot {
         opts.shadow_token_env
     };
     Snapshot {
-        gh_ok: false,
+        gh: Login::Failed,
         gh_detail: "skipped".into(),
         gh_hint: None,
         token_key,
@@ -96,7 +144,8 @@ pub fn probe_local(opts: ProbeOpts<'_>) -> Snapshot {
         scopes: None,
         scopes_kind: None,
         missing_perms: Vec::new(),
-        ssh_ok: false,
+        scopes_unknown: false,
+        ssh: Login::Failed,
         ssh_detail: "skipped".into(),
         shadow: presence(opts.config_path, shadow_key),
         shadow_key: shadow_key.to_string(),
@@ -104,14 +153,36 @@ pub fn probe_local(opts: ProbeOpts<'_>) -> Snapshot {
     }
 }
 
+/// The full check with `gh` and `ssh`, back within `opts.limit`. ssh runs
+/// beside `gh`, so one that hangs does not use up the time of the other.
+/// Blocks: call it off the async threads.
 pub fn probe(opts: ProbeOpts<'_>) -> Snapshot {
+    std::thread::scope(|s| {
+        let ssh = opts
+            .probe_ssh
+            .then(|| s.spawn(|| ssh_github("ssh", opts.limit)));
+        probe_gh(&opts, || match ssh {
+            Some(h) => h
+                .join()
+                .unwrap_or_else(|_| (Login::Unknown, "unknown: ssh check failed".into())),
+            None => (Login::Failed, "skipped".into()),
+        })
+    })
+}
+
+fn probe_gh(opts: &ProbeOpts<'_>, ssh: impl FnOnce() -> (Login, String)) -> Snapshot {
+    let deadline = Instant::now() + opts.limit;
     let cli = if opts.gh_cli.trim().is_empty() {
         "gh"
     } else {
         opts.gh_cli
     };
-    let (gh_ok, gh_raw) = gh_auth_status(cli, opts.config_path);
-    let gh_detail = summarize_gh_status(&gh_raw, gh_ok);
+    let (gh, gh_raw) = gh_auth_status(cli, opts.config_path, opts.limit);
+    let gh_ok = gh == Login::Ok;
+    let gh_detail = match gh {
+        Login::Unknown => gh_raw.clone(),
+        _ => summarize_gh_status(&gh_raw, gh_ok),
+    };
 
     let token_key = first_present_token_key(opts.config_path).unwrap_or("GH_TOKEN");
     let token = presence(opts.config_path, token_key);
@@ -136,12 +207,16 @@ pub fn probe(opts: ProbeOpts<'_>) -> Snapshot {
             "fine-grained".into()
         })
     };
+    let mut scopes_unknown = false;
     if opts.probe_scopes && (scopes.is_none() || gh_ok || token.is_set()) {
-        if let Some((kind, text)) = fetch_scopes(cli, opts.config_path) {
-            if scopes.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match fetch_scopes(cli, opts.config_path, left) {
+            Ok(Some((kind, text))) if scopes.is_none() => {
                 scopes = Some(text);
                 scopes_kind = Some(kind);
             }
+            Ok(_) => {}
+            Err(TimedOut) => scopes_unknown = scopes.is_none(),
         }
     }
     let missing_perms = match scopes_kind.as_deref() {
@@ -150,11 +225,7 @@ pub fn probe(opts: ProbeOpts<'_>) -> Snapshot {
         _ => Vec::new(),
     };
 
-    let (ssh_ok, ssh_detail) = if opts.probe_ssh {
-        ssh_github()
-    } else {
-        (false, "skipped".into())
-    };
+    let (ssh, ssh_detail) = ssh();
 
     let shadow_key = if opts.shadow_token_env.trim().is_empty() {
         "ATR_SHADOW_GH_TOKEN"
@@ -165,22 +236,25 @@ pub fn probe(opts: ProbeOpts<'_>) -> Snapshot {
     let shadow_env_mode = env_file_mode(&telegram_setup::shadow_env_path(opts.config_path));
 
     Snapshot {
-        gh_ok,
+        gh,
         gh_detail: redact_secrets(&gh_detail),
-        gh_hint: if gh_ok {
-            None
-        } else {
-            Some(
+        gh_hint: match gh {
+            Login::Ok => None,
+            Login::Failed => Some(
                 "gh auth login  (headless/LaunchAgent: GH_TOKEN in ~/.config/atr/shadow.env)"
                     .into(),
-            )
+            ),
+            Login::Unknown => Some(
+                "not a failed login: check the network, then run `gh auth status` by hand".into(),
+            ),
         },
         token_key,
         token,
         scopes: scopes.map(|s| redact_secrets(&s)),
         scopes_kind,
         missing_perms,
-        ssh_ok,
+        scopes_unknown,
+        ssh,
         ssh_detail: redact_secrets(&ssh_detail),
         shadow,
         shadow_key: shadow_key.to_string(),
@@ -192,10 +266,9 @@ pub fn format_init_guide(snap: &Snapshot) -> String {
     let mut out = String::from("GitHub authentication:\n");
     out.push_str(&format!(
         "  gh auth login : {}\n",
-        if snap.gh_ok {
-            snap.gh_detail.as_str()
-        } else {
-            "not logged in"
+        match snap.gh {
+            Login::Ok | Login::Unknown => snap.gh_detail.as_str(),
+            Login::Failed => "not logged in",
         }
     ));
     out.push_str(&format!(
@@ -212,7 +285,7 @@ pub fn format_init_guide(snap: &Snapshot) -> String {
     }
     out.push_str(&format!(
         "  SSH           : {}\n",
-        if snap.ssh_ok {
+        if snap.ssh == Login::Ok {
             snap.ssh_detail.as_str()
         } else if snap.ssh_detail == "skipped" {
             "not checked"
@@ -223,14 +296,14 @@ pub fn format_init_guide(snap: &Snapshot) -> String {
     out.push_str(
         "  atr needs GitHub to read issues/comments, push branches, open PRs, and post comments.\n",
     );
-    if snap.gh_ok || snap.token.is_set() {
+    if snap.gh == Login::Ok || snap.token.is_set() {
         if !snap.missing_perms.is_empty() {
             out.push_str(&format!(
                 "  missing permissions: {}. Fine-grained needs Contents RW, Issues RW, Pull requests RW, Metadata R.\n",
                 snap.missing_perms.join(", ")
             ));
         }
-        if !snap.ssh_ok {
+        if snap.ssh != Login::Ok {
             out.push_str(
                 "  SSH is optional unless remotes are git@github.com. Test with: ssh -T git@github.com\n",
             );
@@ -240,6 +313,10 @@ pub fn format_init_guide(snap: &Snapshot) -> String {
                 "  Token is in shadow.env — restart atr serve so atr-serve.sh sources it.\n",
             );
         }
+    } else if snap.gh == Login::Unknown {
+        out.push_str(
+            "  The gh login could not be checked. Check the network, then run: gh auth status\n",
+        );
     } else {
         out.push_str(
             "  Not set up yet. Desktop: gh auth login. Headless / LaunchAgent: put GH_TOKEN in ~/.config/atr/shadow.env (mode 0600).\n",
@@ -297,19 +374,40 @@ fn env_file_mode(path: &Path) -> Option<u32> {
     }
 }
 
-fn gh_auth_status(cli: &str, config_path: &Path) -> (bool, String) {
+/// A probe command that was killed at its limit.
+struct TimedOut;
+
+/// Run a probe command. `Ok(Err(_))`: it could not run at all.
+///
+/// stdin is closed: the command runs in its own process group, where reading
+/// the terminal would stop it.
+fn run_probe(
+    cmd: &mut Command,
+    limit: Duration,
+) -> Result<std::io::Result<std::process::Output>, TimedOut> {
+    if limit.is_zero() {
+        return Err(TimedOut);
+    }
+    match crate::util::output_within(cmd.stdin(Stdio::null()), limit) {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(TimedOut),
+        other => Ok(other),
+    }
+}
+
+fn gh_auth_status(cli: &str, config_path: &Path, limit: Duration) -> (Login, String) {
     let mut cmd = Command::new(cli);
     cmd.args(["auth", "status"]);
     if let Some((_, value)) = load_token_value(config_path) {
         cmd.env("GH_TOKEN", &value);
         cmd.env("GITHUB_TOKEN", &value);
     }
-    match cmd.output() {
-        Ok(out) => {
+    match run_probe(&mut cmd, limit) {
+        Ok(Ok(out)) => {
             let text = combined_output(&out);
-            (out.status.success(), text)
+            (Login::from_ok(out.status.success()), text)
         }
-        Err(e) => (false, format!("cannot run {cli}: {e}")),
+        Ok(Err(e)) => (Login::Failed, format!("cannot run {cli}: {e}")),
+        Err(TimedOut) => (Login::Unknown, no_answer("gh auth status", limit)),
     }
 }
 
@@ -350,7 +448,11 @@ fn strip_account_noise(line: &str) -> String {
     t.to_string()
 }
 
-fn fetch_scopes(cli: &str, config_path: &Path) -> Option<(String, String)> {
+fn fetch_scopes(
+    cli: &str,
+    config_path: &Path,
+    limit: Duration,
+) -> Result<Option<(String, String)>, TimedOut> {
     let tok = load_token_value(config_path);
     let mut cmd = Command::new(cli);
     cmd.args(["api", "-i", "/user"]);
@@ -358,16 +460,18 @@ fn fetch_scopes(cli: &str, config_path: &Path) -> Option<(String, String)> {
         cmd.env("GH_TOKEN", value);
         cmd.env("GITHUB_TOKEN", value);
     }
-    let out = cmd.output().ok()?;
+    let Ok(out) = run_probe(&mut cmd, limit)? else {
+        return Ok(None);
+    };
     let text = combined_output(&out);
     let headers = header_block(&text);
     if let Some(s) = parse_fine_grained_perms(headers) {
-        return Some(("fine-grained".into(), s));
+        return Ok(Some(("fine-grained".into(), s)));
     }
     if let Some(s) = parse_oauth_scopes(headers) {
-        return Some(("classic".into(), s));
+        return Ok(Some(("classic".into(), s)));
     }
-    None
+    Ok(None)
 }
 
 /// Read a token only to pass it to `gh`. Caller must not print the value.
@@ -505,40 +609,47 @@ pub fn missing_fine_grained(perms: &str) -> Vec<String> {
     missing
 }
 
-fn ssh_github() -> (bool, String) {
-    let mut cmd = Command::new("ssh");
+fn ssh_github(cli: &str, limit: Duration) -> (Login, String) {
+    let mut cmd = Command::new(cli);
     cmd.args([
         "-T",
         "-o",
         "BatchMode=yes",
         "-o",
         "ConnectTimeout=5",
+        // ConnectTimeout covers opening the connection only; these end one
+        // that goes dead later, for example across a sleep (#692).
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=2",
         "-o",
         "StrictHostKeyChecking=accept-new",
         "git@github.com",
     ]);
-    match cmd.output() {
-        Ok(out) => {
+    match run_probe(&mut cmd, limit) {
+        Ok(Ok(out)) => {
             let text = redact_secrets(&combined_output(&out));
             let low = text.to_ascii_lowercase();
             if low.contains("successfully authenticated")
                 || (low.contains("hi ") && low.contains("github"))
             {
-                (true, "authenticated".into())
+                (Login::Ok, "authenticated".into())
             } else if low.contains("permission denied") {
-                (false, "not authenticated (publickey)".into())
+                (Login::Failed, "not authenticated (publickey)".into())
             } else if low.contains("timed out") || low.contains("connection refused") {
-                (false, "unreachable".into())
+                (Login::Failed, "unreachable".into())
             } else {
                 let line = text
                     .lines()
                     .map(str::trim)
                     .find(|l| !l.is_empty())
                     .unwrap_or("ssh -T failed");
-                (false, line.to_string())
+                (Login::Failed, line.to_string())
             }
         }
-        Err(e) => (false, format!("cannot run ssh: {e}")),
+        Ok(Err(e)) => (Login::Failed, format!("cannot run ssh: {e}")),
+        Err(TimedOut) => (Login::Unknown, no_answer("ssh -T git@github.com", limit)),
     }
 }
 
@@ -800,6 +911,7 @@ pub fn probe_opts_from_config<'a>(
         shadow_token_env: cfg.shadow.gh_token_env.as_str(),
         probe_ssh: cfg.intake_allows(crate::task::SourceKind::Github),
         probe_scopes: cfg.intake_allows(crate::task::SourceKind::Github) || cfg.shadow.enabled,
+        limit: probe_limit(),
     }
 }
 
@@ -896,7 +1008,7 @@ mod tests {
     #[test]
     fn format_init_guide_never_contains_secret() {
         let snap = Snapshot {
-            gh_ok: false,
+            gh: Login::Failed,
             gh_detail: "gh auth status failed".into(),
             gh_hint: None,
             token_key: "GH_TOKEN".into(),
@@ -904,7 +1016,8 @@ mod tests {
             scopes: None,
             scopes_kind: None,
             missing_perms: Vec::new(),
-            ssh_ok: false,
+            scopes_unknown: false,
+            ssh: Login::Failed,
             ssh_detail: "not authenticated (publickey)".into(),
             shadow: Presence::Unset,
             shadow_key: "ATR_SHADOW_GH_TOKEN".into(),
@@ -932,7 +1045,7 @@ mod tests {
         assert_eq!(p, Presence::ShadowEnv);
         assert_eq!(p.detail(KEY), format!("{KEY} in shadow.env"));
         let snap = Snapshot {
-            gh_ok: false,
+            gh: Login::Failed,
             gh_detail: "gh auth status failed".into(),
             gh_hint: None,
             token_key: KEY.into(),
@@ -940,7 +1053,8 @@ mod tests {
             scopes: None,
             scopes_kind: None,
             missing_perms: Vec::new(),
-            ssh_ok: false,
+            scopes_unknown: false,
+            ssh: Login::Failed,
             ssh_detail: "not authenticated (publickey)".into(),
             shadow: Presence::Unset,
             shadow_key: "ATR_SHADOW_GH_TOKEN".into(),
@@ -951,5 +1065,75 @@ mod tests {
         assert!(!guide.contains("TESTSECRET"), "{guide}");
         assert!(guide.contains("shadow.env"), "{guide}");
         assert!(!looks_like_secret(&guide), "{guide}");
+    }
+
+    /// A script that writes its pid beside itself and never exits.
+    fn hanging(dir: &Path, name: &str) -> std::path::PathBuf {
+        let p = dir.join(name);
+        crate::test_exec::write_exec(
+            &p,
+            "#!/bin/sh\necho $$ > \"$0.pid.tmp\"\nmv \"$0.pid.tmp\" \"$0.pid\"\nexec sleep 600\n",
+        );
+        p
+    }
+
+    /// #692: a `gh` that never answers is killed and reaped at the limit, and
+    /// the login is unknown, not failed.
+    #[test]
+    fn a_hung_gh_is_killed_and_the_login_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = hanging(dir.path(), "gh");
+        // On a loaded host the script may not have started inside a short
+        // limit: such a run is repeated with a longer one.
+        let mut limit = Duration::from_millis(500);
+        loop {
+            let started = Instant::now();
+            let snap = probe(ProbeOpts {
+                config_path: &dir.path().join("config.toml"),
+                gh_cli: gh.to_str().unwrap(),
+                shadow_token_env: "",
+                probe_ssh: false,
+                probe_scopes: true,
+                limit,
+            });
+            assert!(started.elapsed() < Duration::from_secs(300));
+            assert_eq!(snap.gh, Login::Unknown);
+            assert!(snap.gh_detail.starts_with("unknown: "), "{snap:?}");
+            assert!(snap.scopes_unknown, "{snap:?}");
+            let guide = format_init_guide(&snap);
+            assert!(!guide.contains("not logged in"), "{guide}");
+            if let Ok(pid) = std::fs::read_to_string(dir.path().join("gh.pid")) {
+                assert!(!crate::db::pid_alive(pid.trim().parse().unwrap()));
+                return;
+            }
+            limit *= 2;
+            assert!(limit < Duration::from_secs(120), "gh never started");
+        }
+    }
+
+    #[test]
+    fn a_hung_ssh_is_unknown_and_a_refused_one_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = hanging(dir.path(), "ssh");
+        let (login, detail) = ssh_github(ssh.to_str().unwrap(), Duration::from_millis(300));
+        assert_eq!(login, Login::Unknown);
+        assert!(detail.starts_with("unknown: "), "{detail}");
+
+        let args = dir.path().join("args");
+        let refused = dir.path().join("ssh-refused");
+        crate::test_exec::write_exec(
+            &refused,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\necho 'Permission denied (publickey).' >&2\nexit 255\n",
+                args.display()
+            ),
+        );
+        let (login, _) = ssh_github(refused.to_str().unwrap(), Duration::from_secs(120));
+        assert_eq!(login, Login::Failed);
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(
+            args.contains("-o ServerAliveInterval=5 -o ServerAliveCountMax=2"),
+            "{args}"
+        );
     }
 }
