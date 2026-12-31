@@ -25,6 +25,17 @@ pub struct OwnerId {
 }
 
 impl OwnerId {
+    /// False when this process could not read its own start token. A claim
+    /// stamped with an empty one protects nothing, so the caller leaves the
+    /// task for the next pass, which reads again (#692).
+    pub fn can_own(&self) -> bool {
+        let ok = !self.started.is_empty();
+        if !ok {
+            tracing::warn!("own start time not readable; not claiming a task now");
+        }
+        ok
+    }
+
     /// [`owner_holds`]: for deciding what to leave alone, not whom to signal.
     pub fn is_alive(&self) -> bool {
         owner_holds(self.pid, &self.started)
@@ -308,7 +319,10 @@ mod tests {
     #[test]
     fn a_failed_read_of_our_own_identity_is_not_cached() {
         let cache = OnceLock::new();
-        assert_eq!(current_in(&cache, |_| None).started, "");
+        let unread = current_in(&cache, |_| None);
+        assert_eq!(unread.started, "");
+        assert!(!unread.can_own(), "no claim without an identity");
+        assert!(current().can_own());
         assert_eq!(current_in(&cache, |_| Some("7".into())).started, "7");
         assert_eq!(current_in(&cache, |_| panic!("cached")).started, "7");
     }
