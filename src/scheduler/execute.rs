@@ -112,9 +112,16 @@ async fn run_phases(
     };
     drop(t);
     let t = metrics.phase(Phase::Workspace);
-    let ws = crate::util::blocking_here(|| {
+    let mut ws = crate::util::blocking_here(|| {
         finalize_workspace_setup(&shared.db, &key, &mut prep, &resolved, acquired)
     })?;
+    // #701: a proof lane that already differs from the head under test must
+    // not start. The pin is what the post-run diff uses, so a commit the
+    // agent makes on top of that head still counts.
+    if let Err(why) = crate::util::blocking_here(|| pin_proof_tree(&prep, &resolved, &mut ws)) {
+        refuse_dirty_proof(&shared, &prep.cfg, &key, &prep.task, &why)?;
+        return Ok(());
+    }
     drop(t);
     let t = metrics.phase(Phase::Session);
     let Some(sess) = start_run_session(&shared.db, &key, &mut prep, &resolved)? else {
@@ -245,6 +252,10 @@ struct PreparedWorkspace {
     check_only_baseline: Option<crate::output::CheckOnlyBaseline>,
     hardened: bool,
     records_shadow: bool,
+    /// Commit a proof lane is diffed against (#701), pinned before the agent
+    /// runs so a commit it makes is still visible afterwards. `None` for any
+    /// other task.
+    proof_head: Option<String>,
 }
 
 struct StartedSession {
@@ -289,6 +300,9 @@ struct PostRunEval {
     noop: Option<String>,
     check_only_changes: crate::output::CheckOnlyChanges,
     verify: Option<crate::verify::VerifyRun>,
+    /// Set when a proof lane changed tracked source (#701). The verdict must
+    /// not be able to turn that run into a pass.
+    source_report: Option<String>,
     final_outcome: String,
     match_on: String,
 }
@@ -1175,6 +1189,7 @@ fn finalize_workspace_setup(
         check_only_baseline,
         hardened,
         records_shadow,
+        proof_head: None,
     })
 }
 
@@ -2525,6 +2540,29 @@ async fn evaluate_post_run_checks(
         };
     let git_changed = !check_only_changes.is_empty();
     let noop = escaped.or(no_deliver);
+    // #701: a proof lane's PASS cannot survive a tracked source edit. Test
+    // paths are left to protect_tests. Computed before the outcome is stored
+    // so the verdict rewrite below keeps `source_modified`.
+    let source_report = if result.outcome == "success"
+        && noop.is_none()
+        && !check_only_ok
+        && !assistant
+        && !task.shadow
+        && !cfg.dry_run
+        && ws_kind == crate::task::WorkspaceKind::Git
+        && crate::slots::is_proof_lane(cfg, task)
+        && crate::util::blocking_here(|| crate::worktree::is_git_repo(wt))
+    {
+        let globs = crate::verify::test_globs_for(cfg, repo, wt).to_vec();
+        let pinned = ws.proof_head.clone();
+        let (wt, key, base) = (wt.to_path_buf(), key.clone(), resolved.base_branch.clone());
+        crate::util::blocking_here(move || match pinned {
+            Some(head) => crate::proof_tree::source_edit_against(&wt, &key, &head, &globs),
+            None => crate::proof_tree::source_edit_report(&wt, &key, &base, &globs),
+        })
+    } else {
+        None
+    };
     if noop.is_some() && !check_only_ok {
         db.set_run_outcome(run_id, halt_outcome)?;
         db.finish_turn(turn_id, halt_outcome)?;
@@ -2576,7 +2614,11 @@ async fn evaluate_post_run_checks(
         final_outcome = halt_outcome.into();
     } else if result.outcome == "success" {
         let v = verify.as_ref().cloned().unwrap_or_default();
-        if v.reason.as_deref() == Some("tests_modified") {
+        if source_report.is_some() {
+            final_outcome = "source_modified".into();
+            db.set_run_outcome(run_id, "source_modified")?;
+            db.finish_turn(turn_id, "source_modified")?;
+        } else if v.reason.as_deref() == Some("tests_modified") {
             final_outcome = "tests_modified".into();
             db.set_run_outcome(run_id, "tests_modified")?;
             db.finish_turn(turn_id, "tests_modified")?;
@@ -2632,6 +2674,8 @@ async fn evaluate_post_run_checks(
         "check_only_modified"
     } else if check_only_ok {
         "checked"
+    } else if source_report.is_some() {
+        "source_modified"
     } else if noop.is_some() {
         "no_op"
     } else {
@@ -2642,9 +2686,57 @@ async fn evaluate_post_run_checks(
         noop,
         check_only_changes,
         verify,
+        source_report,
         final_outcome,
         match_on,
     })
+}
+
+/// A proof lane edited tracked source (#701). The run cannot pass, and a
+/// verdict already stored for this task is dropped.
+#[allow(clippy::too_many_arguments)]
+fn settle_source_modified(
+    shared: &Arc<Shared>,
+    cfg: &Config,
+    task: &crate::db::Task,
+    resolved: &ResolvedTarget,
+    key: &str,
+    run_id: i64,
+    turn_id: i64,
+    eval: &PostRunEval,
+) -> Result<()> {
+    shared.db.set_run_outcome(run_id, "source_modified")?;
+    shared.db.finish_turn(turn_id, "source_modified")?;
+    shared.db.set_stall_retries(key, 0)?;
+    shared.db.clear_retry(key)?;
+    shared.db.set_tried(key, None)?;
+    let report = eval
+        .source_report
+        .clone()
+        .unwrap_or_else(|| format!("needs_attention {key} (source_modified)"));
+    shared.db.set_task_result(key, &report, "", None)?;
+    shared.db.set_status(key, "needs_attention")?;
+    // An earlier PASS on this task must not stay on the commit status.
+    crate::lane_result::forget(&shared.db, key);
+    tracing::warn!("{report}");
+    notify_run(shared, cfg, notify::Event::NeedsAttention, &report, task);
+    let model_text = crate::output::last_text(&shared.db, key);
+    crate::output::maybe_post_code_pr_comment(
+        &shared.config,
+        &shared.db,
+        cfg,
+        key,
+        &crate::output::CodeEnding::NotDelivered {
+            branch: resolved
+                .target
+                .as_ref()
+                .map(|t| t.branch.clone())
+                .unwrap_or_default(),
+            reason: "proof lane edited tracked source files".into(),
+            model_text,
+        },
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2723,6 +2815,9 @@ async fn dispatch_outcome(
                 "{report}"
             );
             notify_run(shared, cfg, notify::Event::NeedsAttention, &report, task);
+        }
+        "source_modified" => {
+            settle_source_modified(shared, cfg, task, resolved, &key, run_id, turn_id, eval)?
         }
         "no_op" => {
             let report = noop.clone().unwrap_or_default();
@@ -3595,6 +3690,59 @@ fn preflight_failed(
     Ok(())
 }
 
+/// Pin the commit a proof lane is diffed against, and refuse a tree that
+/// already differs from it (#701). `Err` is the reason shown to the operator.
+/// `Ok(())` with `proof_head` left unset means this is not a proof lane.
+fn pin_proof_tree(
+    prep: &PreparedTask,
+    resolved: &ResolvedTarget,
+    ws: &mut PreparedWorkspace,
+) -> std::result::Result<(), String> {
+    let (cfg, task) = (&prep.cfg, &prep.task);
+    if prep.assistant || task.shadow || cfg.dry_run {
+        return Ok(());
+    }
+    if resolved.ws_kind != crate::task::WorkspaceKind::Git {
+        return Ok(());
+    }
+    if !crate::slots::is_proof_lane(cfg, task) || !worktree::is_git_repo(&ws.wt) {
+        return Ok(());
+    }
+    let globs = crate::verify::test_globs_for(cfg, &resolved.repo, &ws.wt);
+    if let Some(why) =
+        crate::proof_tree::dirty_start_reason(&ws.wt, &task.key, &resolved.base_branch, globs)
+    {
+        return Err(why);
+    }
+    // The same commit `dirty_start_reason` just compared. Pinned so a commit
+    // the agent makes on top is still visible after the run.
+    let head = crate::proof_tree::head_under_test(&ws.wt, &task.key, &resolved.base_branch)
+        .map_err(|e| {
+            format!("Not started: could not compare the worktree with the head under test: {e:#}")
+        })?;
+    ws.proof_head = Some(head);
+    Ok(())
+}
+
+fn refuse_dirty_proof(
+    shared: &Arc<Shared>,
+    cfg: &Config,
+    key: &str,
+    task: &crate::db::Task,
+    why: &str,
+) -> Result<()> {
+    tracing::warn!("proof lane refused: {why}");
+    shared.db.set_task_result(key, why, "", None)?;
+    shared.db.set_status(key, "needs_attention")?;
+    shared
+        .db
+        .release_pool_slots(key)
+        .or_log("db.release_pool_slots");
+    crate::runnerlock::release_for_task(cfg, key);
+    notify_run(shared, cfg, notify::Event::NeedsAttention, why, task);
+    Ok(())
+}
+
 fn refuse_finished_proof(
     shared: &Arc<Shared>,
     cfg: &Config,
@@ -4163,6 +4311,7 @@ mod tests {
             check_only_baseline: None,
             hardened: false,
             records_shadow: false,
+            proof_head: None,
         };
         let sess = StartedSession {
             attempt: None,

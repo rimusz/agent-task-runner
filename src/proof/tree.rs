@@ -1,0 +1,503 @@
+//! Whether a proof lane's worktree still matches the head under test (#701).
+//!
+//! A proof lane may build and boot devices. It may not change the product it
+//! is proving. After the run, and before it starts, atr diffs the worktree
+//! against that head: the commit named in the task key, else the pull request
+//! head recorded at start, else the commit the worktree is already on. A kept
+//! tree that was never reset is not compared with the base branch. The commit
+//! is pinned before the agent runs, so a commit the agent makes on top still
+//! counts.
+//!
+//! Tracked paths count when they are modified, deleted, added or staged,
+//! including commits made on top of the head. A new untracked file counts
+//! only under a source directory, and only when it is not build or tool
+//! output (the same artifact names as a check-only run, plus gitignored
+//! files, which `git ls-files --exclude-standard` omits). Logs and notes
+//! left next to the repo root are not source edits. Test paths stay with
+//! `protect_tests` (`tests_modified`); this check reports them so a start
+//! can refuse a dirty tree, and so a source edit is not mistaken for one.
+
+use crate::util::GitRun;
+use anyhow::{bail, Context, Result};
+use std::path::Path;
+
+/// Directory names (any path segment, case-insensitive) that hold product
+/// source. A new untracked file under one of these is a source edit unless
+/// it is a test file or a generated artifact.
+const SOURCE_DIRS: &[&str] = &[
+    "src", "app", "lib", "libs", "source", "sources", "crates", "packages", "pkg", "cmd",
+    "internal", "include",
+];
+
+/// How the worktree differs from the head under test.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProofTreeDiff {
+    /// Tracked non-test paths, plus new untracked files under a source dir.
+    pub source: Vec<String>,
+    /// Test paths (`[verify] test_globs`), tracked or untracked under a source dir.
+    pub tests: Vec<String>,
+}
+
+impl ProofTreeDiff {
+    pub fn is_clean(&self) -> bool {
+        self.source.is_empty() && self.tests.is_empty()
+    }
+
+    /// Every changed path, source first.
+    pub fn paths(&self) -> Vec<String> {
+        let mut out = self.source.clone();
+        out.extend(self.tests.iter().cloned());
+        out
+    }
+}
+
+/// Tracked and qualifying untracked paths that differ from `head`.
+///
+/// An error when git did not answer. That is never "the tree is clean".
+pub fn diff_against_head(wt: &Path, head: &str, test_globs: &[String]) -> Result<ProofTreeDiff> {
+    let head = head.trim();
+    if head.is_empty() {
+        bail!("no head to compare the worktree with");
+    }
+    let mut source = Vec::new();
+    let mut tests = Vec::new();
+    for path in changed_tracked(wt, head)? {
+        classify(&path, test_globs, &mut source, &mut tests);
+    }
+    for path in untracked(wt)? {
+        if crate::output::is_generated_artifact(&path) || !under_source_dir(&path) {
+            continue;
+        }
+        classify(&path, test_globs, &mut source, &mut tests);
+    }
+    source.sort();
+    source.dedup();
+    tests.sort();
+    tests.dedup();
+    // A path that is both (a test glob and a non-test status line) stays a test.
+    source.retain(|p| !tests.contains(p));
+    Ok(ProofTreeDiff { source, tests })
+}
+
+/// The commit a proof lane is proving, resolved before the agent runs.
+///
+/// The sha in the task key, else the pull request head recorded when the
+/// tree was reset, else `HEAD`. `base` is only a last resort when the
+/// worktree has no commit of its own. Callers pin the result: a commit the
+/// agent makes afterwards must still be diffed against this one.
+pub fn head_under_test(wt: &Path, key: &str, base: &str) -> Result<String> {
+    if let Some(sha) = recorded_head(wt, key) {
+        return Ok(sha);
+    }
+    if let Some(here) = crate::worktree::resolve_commit(wt, "HEAD") {
+        return Ok(here);
+    }
+    let base = base.trim();
+    if base.is_empty() {
+        bail!("the worktree has no commit to compare with");
+    }
+    crate::worktree::resolve_commit(wt, base)
+        .with_context(|| format!("the worktree has no commit to compare with ({base})"))
+}
+
+fn recorded_head(wt: &Path, key: &str) -> Option<String> {
+    crate::hub::proof_lane_sha_token(key)
+        .and_then(|token| crate::worktree::resolve_commit(wt, token))
+        .or_else(|| crate::worktree::proof_start(wt, key))
+}
+
+/// After a proof run. `Some` when a non-test path changed, or the comparison
+/// failed. Test-only edits are `None`: `protect_tests` still owns `tests_modified`.
+///
+/// `base` is only used when the worktree has no `HEAD` (see [`head_under_test`]).
+/// A commit made after this is called is invisible: pin the commit first and
+/// pass it to [`source_edit_against`].
+pub fn source_edit_report(
+    wt: &Path,
+    key: &str,
+    base: &str,
+    test_globs: &[String],
+) -> Option<String> {
+    match head_under_test(wt, key, base) {
+        Ok(head) => source_edit_against(wt, key, &head, test_globs),
+        Err(e) => Some(format!(
+            "needs_attention {key} (source_modified)\n\
+The worktree could not be compared with the head under test, so this run cannot pass.\n{e:#}"
+        )),
+    }
+}
+
+/// [`source_edit_report`] against a commit pinned before the agent ran.
+pub fn source_edit_against(
+    wt: &Path,
+    key: &str,
+    head: &str,
+    test_globs: &[String],
+) -> Option<String> {
+    match diff_against_head(wt, head, test_globs) {
+        Ok(diff) if diff.source.is_empty() => None,
+        Ok(diff) => Some(source_report(key, head, &diff)),
+        Err(e) => Some(format!(
+            "needs_attention {key} (source_modified)\n\
+The worktree could not be compared with the head under test ({}), so this run cannot pass.\n{e:#}",
+            short_head(head)
+        )),
+    }
+}
+
+/// Before a proof run. `Some` when any tracked path, or a qualifying untracked
+/// file, already differs from the head. The lane must not start.
+pub fn dirty_start_reason(
+    wt: &Path,
+    key: &str,
+    base: &str,
+    test_globs: &[String],
+) -> Option<String> {
+    match head_under_test(wt, key, base) {
+        Ok(head) => dirty_start_against(wt, &head, test_globs),
+        Err(e) => Some(format!(
+            "Not started: could not compare the worktree with the head under test: {e:#}"
+        )),
+    }
+}
+
+/// [`dirty_start_reason`] against a commit already resolved.
+pub fn dirty_start_against(wt: &Path, head: &str, test_globs: &[String]) -> Option<String> {
+    match diff_against_head(wt, head, test_globs) {
+        Ok(diff) if diff.is_clean() => None,
+        Ok(diff) => Some(start_report(head, &diff)),
+        Err(e) => Some(format!(
+            "Not started: could not compare the worktree with the head under test ({}): {e:#}",
+            short_head(head)
+        )),
+    }
+}
+
+fn source_report(key: &str, head: &str, diff: &ProofTreeDiff) -> String {
+    let mut out = format!(
+        "needs_attention {key} (source_modified)\n\
+The proof lane edited tracked files, so this run cannot pass.\n\
+head: {}\n\
+files:\n",
+        short_head(head)
+    );
+    list_paths(&mut out, &diff.paths());
+    out
+}
+
+fn start_report(head: &str, diff: &ProofTreeDiff) -> String {
+    let mut out = format!(
+        "Not started: the worktree already differs from the head under test ({}).\nfiles:\n",
+        short_head(head)
+    );
+    list_paths(&mut out, &diff.paths());
+    out
+}
+
+fn list_paths(out: &mut String, paths: &[String]) {
+    const SHOW: usize = 40;
+    for p in paths.iter().take(SHOW) {
+        out.push_str("- ");
+        out.push_str(p);
+        out.push('\n');
+    }
+    if paths.len() > SHOW {
+        out.push_str(&format!("- and {} more\n", paths.len() - SHOW));
+    }
+}
+
+fn short_head(head: &str) -> &str {
+    let t = head.trim();
+    if t.len() >= 12 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        &t[..12]
+    } else {
+        t
+    }
+}
+
+fn classify(path: &str, globs: &[String], source: &mut Vec<String>, tests: &mut Vec<String>) {
+    if globs.iter().any(|g| crate::verify::glob_match(g, path)) {
+        tests.push(path.to_string());
+    } else {
+        source.push(path.to_string());
+    }
+}
+
+/// `true` when any segment of `path` is a source directory name.
+fn under_source_dir(path: &str) -> bool {
+    path.trim_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| {
+            let lower = seg.to_ascii_lowercase();
+            SOURCE_DIRS.contains(&lower.as_str())
+        })
+}
+
+fn changed_tracked(wt: &Path, head: &str) -> Result<Vec<String>> {
+    let work = git_stdout(
+        wt,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            head,
+            "--",
+        ],
+    )
+    .context("git diff (worktree against the head under test)")?;
+    let index = git_stdout(
+        wt,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            "--cached",
+            "--no-renames",
+            head,
+            "--",
+        ],
+    )
+    .context("git diff (index against the head under test)")?;
+    let mut paths = parse_name_status(&work);
+    paths.extend(parse_name_status(&index));
+    Ok(paths)
+}
+
+fn untracked(wt: &Path) -> Result<Vec<String>> {
+    let out = git_stdout(
+        wt,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ],
+    )
+    .context("git ls-files (untracked files)")?;
+    Ok(out
+        .lines()
+        .map(|l| l.trim().replace('\\', "/"))
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+fn parse_name_status(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((status, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let status = status.trim();
+        if status.is_empty() {
+            continue;
+        }
+        let rest = rest.trim().replace('\\', "/");
+        if status.starts_with('R') || status.starts_with('C') {
+            if let Some((old, new_path)) = rest.split_once('\t') {
+                push_path(&mut out, old);
+                push_path(&mut out, new_path);
+                continue;
+            }
+        }
+        push_path(&mut out, &rest);
+    }
+    out
+}
+
+fn push_path(out: &mut Vec<String>, raw: &str) {
+    let path = raw.trim().trim_matches('"').replace('\\', "/");
+    if !path.is_empty() {
+        out.push(path);
+    }
+}
+
+fn git_stdout(wt: &Path, args: &[&str]) -> Result<String> {
+    let out = crate::util::git_capture()
+        .current_dir(wt)
+        .args(args)
+        .git_output()
+        .with_context(|| format!("git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed: {st}");
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        crate::worktree::init_sample_repo(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join("src/app.rs"), "fn app() {}\n").unwrap();
+        std::fs::write(dir.path().join("tests/check.sh"), "exit 0\n").unwrap();
+        git(dir.path(), &["add", "src/app.rs", "tests/check.sh"]);
+        git(dir.path(), &["commit", "-m", "source and tests"]);
+        dir
+    }
+
+    fn globs() -> Vec<String> {
+        crate::config::default_test_globs()
+    }
+
+    #[test]
+    fn a_clean_tree_matches_the_head() {
+        let dir = repo();
+        let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
+        assert!(diff.is_clean(), "{diff:?}");
+        assert!(dirty_start_reason(dir.path(), "app-1", "HEAD", &globs()).is_none());
+        assert!(source_edit_report(dir.path(), "app-1", "HEAD", &globs()).is_none());
+    }
+
+    #[test]
+    fn a_source_only_edit_is_source_modified() {
+        let dir = repo();
+        std::fs::write(dir.path().join("src/app.rs"), "fn app() { /* edited */ }\n").unwrap();
+        let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
+        assert_eq!(diff.source, vec!["src/app.rs".to_string()], "{diff:?}");
+        assert!(diff.tests.is_empty(), "{diff:?}");
+        let report = source_edit_report(dir.path(), "app-1-ios", "HEAD", &globs()).unwrap();
+        assert!(
+            report.starts_with("needs_attention app-1-ios (source_modified)\n"),
+            "{report}"
+        );
+        assert!(report.contains("src/app.rs"), "{report}");
+        assert!(report.contains("cannot pass"), "{report}");
+        assert_eq!(
+            crate::lane_verdict::lane_outcome("source_modified", "VERDICT: PASS\n"),
+            "source_modified"
+        );
+    }
+
+    #[test]
+    fn a_test_only_edit_is_not_source_modified() {
+        let dir = repo();
+        std::fs::write(dir.path().join("tests/check.sh"), "exit 1\n").unwrap();
+        let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
+        assert!(diff.source.is_empty(), "{diff:?}");
+        assert_eq!(diff.tests, vec!["tests/check.sh".to_string()], "{diff:?}");
+        assert!(
+            source_edit_report(dir.path(), "app-1", "HEAD", &globs()).is_none(),
+            "test edits stay on protect_tests"
+        );
+        // A new untracked test under src is still a test, not source.
+        std::fs::write(dir.path().join("src/app.test.rs"), "fn t() {}\n").unwrap();
+        let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
+        assert!(diff.source.is_empty(), "{diff:?}");
+        assert!(
+            diff.tests.iter().any(|p| p == "src/app.test.rs"),
+            "{diff:?}"
+        );
+    }
+
+    #[test]
+    fn a_pre_dirty_tree_is_refused() {
+        let dir = repo();
+        std::fs::write(dir.path().join("src/app.rs"), "fn app() { /* dirty */ }\n").unwrap();
+        std::fs::write(dir.path().join("tests/check.sh"), "exit 1\n").unwrap();
+        let why = dirty_start_reason(dir.path(), "app-1", "HEAD", &globs()).unwrap();
+        assert!(why.contains("already differs"), "{why}");
+        assert!(why.contains("src/app.rs"), "{why}");
+        assert!(why.contains("tests/check.sh"), "{why}");
+        assert!(why.starts_with("Not started:"), "{why}");
+    }
+
+    #[test]
+    fn staged_deleted_and_committed_tracked_files_count() {
+        let dir = repo();
+        let head = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
+        std::fs::write(dir.path().join("src/new.rs"), "fn new() {}\n").unwrap();
+        git(dir.path(), &["add", "src/new.rs"]);
+        // Staged, then the worktree copy is put back to "absent" only in the
+        // index sense: the file stays on disk, so both diffs see it.
+        std::fs::remove_file(dir.path().join("README.md")).unwrap();
+        git(dir.path(), &["add", "README.md"]);
+        let diff = diff_against_head(dir.path(), &head, &globs()).unwrap();
+        assert!(diff.source.iter().any(|p| p == "src/new.rs"), "{diff:?}");
+        assert!(diff.source.iter().any(|p| p == "README.md"), "{diff:?}");
+
+        git(dir.path(), &["commit", "-m", "agent edited source"]);
+        let diff = diff_against_head(dir.path(), &head, &globs()).unwrap();
+        assert!(diff.source.iter().any(|p| p == "src/new.rs"), "{diff:?}");
+        assert!(diff.source.iter().any(|p| p == "README.md"), "{diff:?}");
+    }
+
+    #[test]
+    fn untracked_files_count_only_under_a_source_dir() {
+        let dir = repo();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("target/app.rs"), "built\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "a log the lane left\n").unwrap();
+        std::fs::write(dir.path().join("src/extra.rs"), "fn extra() {}\n").unwrap();
+        let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
+        assert_eq!(diff.source, vec!["src/extra.rs".to_string()], "{diff:?}");
+        assert!(diff.tests.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn a_kept_tree_on_another_commit_is_not_refused() {
+        let dir = repo();
+        let start = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
+        git(dir.path(), &["checkout", "-b", "side"]);
+        std::fs::write(dir.path().join("tests/check.sh"), "SIDE\n").unwrap();
+        git(dir.path(), &["commit", "-am", "side tests"]);
+        git(dir.path(), &["checkout", "main"]);
+        let head = head_under_test(dir.path(), "app-1-android", "side").unwrap();
+        assert_eq!(head, start);
+        assert!(
+            dirty_start_reason(dir.path(), "app-1-android", "side", &globs()).is_none(),
+            "a kept tree is compared with its own commit, not a branch it was never reset to"
+        );
+        std::fs::write(dir.path().join("src/app.rs"), "fn app() { /* dirty */ }\n").unwrap();
+        let why = dirty_start_reason(dir.path(), "app-1-android", "side", &globs()).unwrap();
+        assert!(why.contains("src/app.rs"), "{why}");
+        git(dir.path(), &["add", "src/app.rs"]);
+        git(dir.path(), &["commit", "-m", "agent edited source"]);
+        let report = source_edit_against(dir.path(), "app-1-android", &start, &globs()).unwrap();
+        assert!(
+            report.starts_with("needs_attention app-1-android (source_modified)\n"),
+            "{report}"
+        );
+        assert!(report.contains("src/app.rs"), "{report}");
+    }
+
+    #[test]
+    fn a_commit_on_top_of_the_pinned_head_is_source_modified() {
+        let dir = repo();
+        let start = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
+        assert_eq!(head_under_test(dir.path(), "app-1", "main").unwrap(), start);
+        std::fs::write(
+            dir.path().join("src/app.rs"),
+            "fn app() { /* committed */ }\n",
+        )
+        .unwrap();
+        git(dir.path(), &["commit", "-am", "agent edited source"]);
+        let report = source_edit_against(dir.path(), "app-1", &start, &globs()).unwrap();
+        assert!(
+            report.starts_with("needs_attention app-1 (source_modified)\n"),
+            "{report}"
+        );
+        assert!(report.contains("src/app.rs"), "{report}");
+    }
+}

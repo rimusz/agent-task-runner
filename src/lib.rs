@@ -130,7 +130,7 @@ pub use lane::{result as lane_result, verdict as lane_verdict};
 pub use proof::target as proof_target;
 pub(crate) use proof::{
     attempt as proof_attempt, credit as proof_credit, evidence as proof_evidence,
-    preflight as proof_preflight, scope as proof_scope,
+    preflight as proof_preflight, scope as proof_scope, tree as proof_tree,
 };
 pub(crate) use telegram::health as telegram_health;
 pub use telegram::setup as telegram_setup;

@@ -617,9 +617,10 @@ async fn a_start_note_stuck_on_an_older_head_stops_the_run() {
     );
 }
 
-/// #659: a resumed lane whose tree is still at the pull request head keeps
-/// it exactly as it is: no reset, nothing cleaned, nothing saved away. That
-/// holds with commits of its own on top of the head too.
+/// #659: a resumed lane whose tree is still at the pull request head is not
+/// reset, cleaned or saved away, including when it has a commit of its own
+/// on top of the head. #701: that dirt means the lane is not started. The
+/// files stay where they are.
 #[tokio::test]
 async fn unchanged_kept_tree_is_resumed_without_a_reset() {
     for (pool, own_commit) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -643,12 +644,30 @@ async fn unchanged_kept_tree_is_resumed_without_a_reset() {
         let t = fx.run("one more round").await;
 
         let case = format!("pool={pool} own_commit={own_commit}");
+        assert_eq!(t.status, "needs_attention", "{case}: {t:?}");
+        assert!(
+            t.result_text.contains("already differs"),
+            "{case}: {}",
+            t.result_text
+        );
+        assert!(
+            t.result_text.contains("README.md"),
+            "{case}: {}",
+            t.result_text
+        );
+        if own_commit {
+            assert!(
+                t.result_text.contains("notes.txt"),
+                "{case}: {}",
+                t.result_text
+            );
+        }
         assert_eq!(
             t.worktree.as_deref().map(PathBuf::from),
             Some(wt.clone()),
             "{case}"
         );
-        assert_eq!(fx.claude_runs(), 2, "{case}");
+        assert_eq!(fx.claude_runs(), 1, "{case}: a dirty tree is not started");
         assert_eq!(rev(&wt, "HEAD"), head, "{case}: HEAD not moved");
         assert_eq!(worktree::current_branch(&wt), branch, "{case}");
         assert_eq!(

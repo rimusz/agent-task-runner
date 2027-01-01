@@ -275,6 +275,7 @@ fn is_cap_exhausted(ctx: &AlertContext) -> bool {
 fn sent_back_header(key: &str, owner: &str, ctx: &AlertContext) -> String {
     let what = match crate::notify::needs_attention_class(&ctx.raw_body) {
         "tests_modified" => "the agent changed existing tests",
+        "source_modified" => "the proof lane edited source files",
         "cap_exhausted" => "hit the run time cap",
         "verify_failed" => "checks failed",
         "review" => "review hit the round limit",
@@ -307,6 +308,10 @@ pub fn render_card(ctx: &AlertContext) -> AlertCard {
         Event::NeedsAttention if tests_mod => (
             "needs_attention:tests_modified".to_string(),
             format!("✋ {key}: Waiting for your OK: the agent changed existing tests"),
+        ),
+        Event::NeedsAttention if ctx.raw_body.contains("(source_modified)") => (
+            "needs_attention:source_modified".to_string(),
+            format!("✋ {key}: Needs your attention: the proof lane edited source files"),
         ),
         Event::NeedsAttention if cap_exhausted => (
             "needs_attention:cap_exhausted".to_string(),

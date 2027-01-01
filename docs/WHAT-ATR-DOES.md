@@ -96,6 +96,10 @@ changed with `atr config set <key> <value>`; the full list is in
 - **Protect tests.** With checks on, atr puts back test files the agent changed
   so it cannot pass by weakening tests (`protect_tests`), unless the task is
   labelled `atr:tests-ok`. On when `[verify]` is on.
+- **Keep a proof lane from editing source.** A proof run is testing only. After
+  it, a tracked change that is not a test file ends `needs_attention`
+  (`source_modified`) and cannot pass. The run does not start when the worktree
+  already differs from the head under test. On for every proof lane.
 - **Have a second model review the diff.** After the work is done, the
   **driver** (the provider atr uses for planning and review: Grok Build when it
   is enabled, else your first enabled provider) reviews the diff and asks for fixes (`[review]`). Off:

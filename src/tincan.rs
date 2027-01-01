@@ -1274,6 +1274,10 @@ owner = "web-bot"
             "tests_modified"
         );
         assert_eq!(
+            class("needs_attention k (source_modified)\n- src/app.rs"),
+            "source_modified"
+        );
+        assert_eq!(
             class("passed with nothing delivered: 1 unpushed commit\nThe run ended green"),
             "nothing_delivered"
         );

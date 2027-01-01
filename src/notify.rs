@@ -421,6 +421,9 @@ pub fn needs_attention_class(body: &str) -> &'static str {
             if reason == "tests_modified" {
                 return "tests_modified";
             }
+            if reason == "source_modified" {
+                return "source_modified";
+            }
             if reason == "verify failed" {
                 return "verify_failed";
             }
