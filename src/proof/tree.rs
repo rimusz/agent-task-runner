@@ -319,6 +319,7 @@ fn changed_tracked(wt: &Path, head: &str) -> Result<Vec<String>> {
             "-c",
             "core.quotepath=false",
             "diff",
+            "-z",
             "--name-status",
             "--no-renames",
             "--ignore-submodules=none",
@@ -333,6 +334,7 @@ fn changed_tracked(wt: &Path, head: &str) -> Result<Vec<String>> {
             "-c",
             "core.quotepath=false",
             "diff",
+            "-z",
             "--name-status",
             "--cached",
             "--no-renames",
@@ -369,33 +371,41 @@ fn untracked(wt: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// `git diff -z --name-status`: status, NUL, path, NUL. A rename or copy is
+/// status, NUL, old path, NUL, new path, NUL. Names are not quoted, and a
+/// space or backslash is part of the name, so nothing is trimmed or rewritten.
 fn parse_name_status(text: &str) -> Vec<String> {
+    let fields: Vec<&str> = text.split('\0').collect();
     let mut out = Vec::new();
-    for line in text.lines() {
-        let Some((status, rest)) = line.split_once('\t') else {
-            continue;
-        };
-        let status = status.trim();
+    let mut i = 0;
+    while i < fields.len() {
+        let status = fields[i];
         if status.is_empty() {
+            i += 1;
             continue;
         }
-        let rest = rest.trim().replace('\\', "/");
-        if status.starts_with('R') || status.starts_with('C') {
-            if let Some((old, new_path)) = rest.split_once('\t') {
-                push_path(&mut out, old);
-                push_path(&mut out, new_path);
-                continue;
+        let code = status.as_bytes()[0];
+        if code == b'R' || code == b'C' {
+            if i + 2 >= fields.len() {
+                break;
             }
+            push_raw(&mut out, fields[i + 1]);
+            push_raw(&mut out, fields[i + 2]);
+            i += 3;
+            continue;
         }
-        push_path(&mut out, &rest);
+        if i + 1 >= fields.len() {
+            break;
+        }
+        push_raw(&mut out, fields[i + 1]);
+        i += 2;
     }
     out
 }
 
-fn push_path(out: &mut Vec<String>, raw: &str) {
-    let path = raw.trim().trim_matches('"').replace('\\', "/");
+fn push_raw(out: &mut Vec<String>, path: &str) {
     if !path.is_empty() {
-        out.push(path);
+        out.push(path.to_string());
     }
 }
 
@@ -701,6 +711,47 @@ mod tests {
         assert_eq!(
             fresh, later,
             "with no note and no pin, the first start uses HEAD"
+        );
+    }
+
+    #[test]
+    fn a_tracked_name_keeps_spaces_and_a_backslash() {
+        let dir = repo();
+        let parent = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
+        let spaced = dir.path().join(" tests/product.rs");
+        std::fs::create_dir_all(spaced.parent().unwrap()).unwrap();
+        std::fs::write(&spaced, "fn t() {}\n").unwrap();
+        std::fs::write(dir.path().join(" "), "space\n").unwrap();
+        std::fs::write(dir.path().join("src/node_modules\\extra.rs"), "fn x() {}\n").unwrap();
+        git(
+            dir.path(),
+            &[
+                "add",
+                "--",
+                " tests/product.rs",
+                " ",
+                "src/node_modules\\extra.rs",
+            ],
+        );
+        git(dir.path(), &["commit", "-m", "odd names"]);
+        let diff = diff_against_head(dir.path(), &parent, &globs()).unwrap();
+        assert!(
+            diff.source.iter().any(|p| p == " tests/product.rs"),
+            "a leading space must not turn the path into a test: {diff:?}"
+        );
+        assert!(
+            diff.tests.iter().all(|p| p != "tests/product.rs"),
+            "{diff:?}"
+        );
+        assert!(
+            diff.source.iter().any(|p| p == " "),
+            "a name that is one space must still count: {diff:?}"
+        );
+        assert!(
+            diff.source
+                .iter()
+                .any(|p| p == "src/node_modules\\extra.rs"),
+            "a backslash in a tracked name must stay a backslash: {diff:?}"
         );
     }
 }
