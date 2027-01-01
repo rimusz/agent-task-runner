@@ -223,12 +223,17 @@ fn classify(path: &str, globs: &[String], source: &mut Vec<String>, tests: &mut 
     }
 }
 
-/// `true` when any segment of `path` is a source directory name.
+/// `true` when a parent directory of `path` is a source directory name.
+/// The filename itself does not count, so a root binary named `app` is not
+/// source.
 fn under_source_dir(path: &str) -> bool {
-    path.trim_matches('/')
+    let parts: Vec<&str> = path
+        .trim_matches('/')
         .split('/')
         .filter(|seg| !seg.is_empty())
-        .any(|seg| {
+        .collect();
+    parts.len() > 1
+        && parts[..parts.len() - 1].iter().any(|seg| {
             let lower = seg.to_ascii_lowercase();
             SOURCE_DIRS.contains(&lower.as_str())
         })
@@ -243,6 +248,7 @@ fn changed_tracked(wt: &Path, head: &str) -> Result<Vec<String>> {
             "diff",
             "--name-status",
             "--no-renames",
+            "--ignore-submodules=none",
             head,
             "--",
         ],
@@ -257,6 +263,7 @@ fn changed_tracked(wt: &Path, head: &str) -> Result<Vec<String>> {
             "--name-status",
             "--cached",
             "--no-renames",
+            "--ignore-submodules=none",
             head,
             "--",
         ],
@@ -274,14 +281,17 @@ fn untracked(wt: &Path) -> Result<Vec<String>> {
             "-c",
             "core.quotepath=false",
             "ls-files",
+            "-z",
             "--others",
             "--exclude-standard",
         ],
     )
     .context("git ls-files (untracked files)")?;
+    // `-z` does not quote names, so a quote or space in the path stays a
+    // path character.
     Ok(out
-        .lines()
-        .map(|l| l.trim().replace('\\', "/"))
+        .split('\0')
+        .map(|l| l.replace('\\', "/"))
         .filter(|l| !l.is_empty())
         .collect())
 }
@@ -449,6 +459,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("target")).unwrap();
         std::fs::write(dir.path().join("target/app.rs"), "built\n").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "a log the lane left\n").unwrap();
+        std::fs::write(dir.path().join("app"), "go build -o app\n").unwrap();
         std::fs::write(dir.path().join("src/extra.rs"), "fn extra() {}\n").unwrap();
         let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
         assert_eq!(diff.source, vec!["src/extra.rs".to_string()], "{diff:?}");

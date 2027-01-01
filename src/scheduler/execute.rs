@@ -2396,6 +2396,68 @@ async fn record_usage_and_cache(
     Ok(())
 }
 
+/// Diff a proof worktree against the commit pinned before the agent ran.
+fn proof_source_report(
+    cfg: &Config,
+    repo: &std::path::Path,
+    wt: &std::path::Path,
+    key: &str,
+    base: &str,
+    pinned: Option<String>,
+) -> Option<String> {
+    let globs = crate::verify::test_globs_for(cfg, repo, wt).to_vec();
+    let wt = wt.to_path_buf();
+    let key = key.to_string();
+    let base = base.to_string();
+    crate::util::blocking_here(move || match pinned {
+        Some(head) => crate::proof_tree::source_edit_against(&wt, &key, &head, &globs),
+        None => crate::proof_tree::source_edit_report(&wt, &key, &base, &globs),
+    })
+}
+
+/// Checks after a successful run. A verify error is a failed check, not a
+/// skipped one.
+#[allow(clippy::too_many_arguments)]
+async fn verify_after_success(
+    db: &Db,
+    cfg: &Config,
+    task: &crate::db::Task,
+    repo: &std::path::Path,
+    wt: &std::path::Path,
+    key: &str,
+    run_id: i64,
+    assistant: bool,
+    noop: bool,
+    outcome: &str,
+    pre_run_tests: Option<&crate::verify::PreRunTestSnapshot>,
+) -> Result<Option<crate::verify::VerifyRun>> {
+    if outcome != "success" || assistant || noop || task.check_only {
+        return Ok(None);
+    }
+    let task_now = db.get_task(key)?.unwrap_or_else(|| task.clone());
+    Ok(Some(
+        crate::verify::run_with_pre_run(cfg, db, key, repo, wt, run_id, &task_now, pre_run_tests)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("verify: {e:#}");
+                crate::verify::VerifyRun {
+                    skipped: false,
+                    passed: false,
+                    checks: vec![crate::db::VerifyCheck {
+                        command: "(verify)".into(),
+                        passed: false,
+                        exit_code: -1,
+                        duration_ms: 0,
+                        output: format!("{e:#}"),
+                        recorded: crate::db::now_rfc3339(),
+                    }],
+                    tests_modified: Vec::new(),
+                    reason: None,
+                }
+            }),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_post_run_checks(
     db: &Db,
@@ -2542,24 +2604,25 @@ async fn evaluate_post_run_checks(
     let noop = escaped.or(no_deliver);
     // #701: a proof lane's PASS cannot survive a tracked source edit. Test
     // paths are left to protect_tests. Computed before the outcome is stored
-    // so the verdict rewrite below keeps `source_modified`.
-    let source_report = if result.outcome == "success"
+    // so the verdict rewrite below keeps `source_modified`. A missing `.git`
+    // is not a skip: the comparison then fails closed.
+    let check_source = result.outcome == "success"
         && noop.is_none()
         && !check_only_ok
         && !assistant
         && !task.shadow
         && !cfg.dry_run
         && ws_kind == crate::task::WorkspaceKind::Git
-        && crate::slots::is_proof_lane(cfg, task)
-        && crate::util::blocking_here(|| crate::worktree::is_git_repo(wt))
-    {
-        let globs = crate::verify::test_globs_for(cfg, repo, wt).to_vec();
-        let pinned = ws.proof_head.clone();
-        let (wt, key, base) = (wt.to_path_buf(), key.clone(), resolved.base_branch.clone());
-        crate::util::blocking_here(move || match pinned {
-            Some(head) => crate::proof_tree::source_edit_against(&wt, &key, &head, &globs),
-            None => crate::proof_tree::source_edit_report(&wt, &key, &base, &globs),
-        })
+        && crate::slots::is_proof_lane(cfg, task);
+    let mut source_report = if check_source {
+        proof_source_report(
+            cfg,
+            repo,
+            wt,
+            &key,
+            &resolved.base_branch,
+            ws.proof_head.clone(),
+        )
     } else {
         None
     };
@@ -2568,42 +2631,32 @@ async fn evaluate_post_run_checks(
         db.finish_turn(turn_id, halt_outcome)?;
     }
 
-    let verify = if result.outcome == "success" && !assistant && noop.is_none() && !task.check_only
-    {
-        let task_now = db.get_task(&key)?.unwrap_or_else(|| task.clone());
-        Some(
-            crate::verify::run_with_pre_run(
-                cfg,
-                db,
-                &key,
-                repo,
-                wt,
-                run_id,
-                &task_now,
-                pre_run_tests.as_ref(),
-            )
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("verify: {e:#}");
-                crate::verify::VerifyRun {
-                    skipped: false,
-                    passed: false,
-                    checks: vec![crate::db::VerifyCheck {
-                        command: "(verify)".into(),
-                        passed: false,
-                        exit_code: -1,
-                        duration_ms: 0,
-                        output: format!("{e:#}"),
-                        recorded: crate::db::now_rfc3339(),
-                    }],
-                    tests_modified: Vec::new(),
-                    reason: None,
-                }
-            }),
-        )
-    } else {
-        None
-    };
+    let verify = verify_after_success(
+        db,
+        cfg,
+        task,
+        repo,
+        wt,
+        &key,
+        run_id,
+        assistant,
+        noop.is_some(),
+        &result.outcome,
+        pre_run_tests.as_ref(),
+    )
+    .await?;
+    // Verify runs in the worktree and can write source after the first look
+    // (a test script, including one kept by `--tests-ok`).
+    if check_source && source_report.is_none() {
+        source_report = proof_source_report(
+            cfg,
+            repo,
+            wt,
+            &key,
+            &resolved.base_branch,
+            ws.proof_head.clone(),
+        );
+    }
 
     let mut final_outcome = result.outcome.clone();
     if check_only_ok && git_changed {
@@ -2716,8 +2769,10 @@ fn settle_source_modified(
         .unwrap_or_else(|| format!("needs_attention {key} (source_modified)"));
     shared.db.set_task_result(key, &report, "", None)?;
     shared.db.set_status(key, "needs_attention")?;
-    // An earlier PASS on this task must not stay on the commit status.
+    // An earlier PASS on this task must not stay on the commit status, and
+    // flows this run noted as passed must not be credited on the next one.
     crate::lane_result::forget(&shared.db, key);
+    drop_tainted_proof_credit(shared, cfg, task, resolved, key);
     tracing::warn!("{report}");
     notify_run(shared, cfg, notify::Event::NeedsAttention, &report, task);
     let model_text = crate::output::last_text(&shared.db, key);
@@ -2737,6 +2792,31 @@ fn settle_source_modified(
         },
     );
     Ok(())
+}
+
+/// Credit recorded while a proof lane edited source cannot be reused (#701).
+fn drop_tainted_proof_credit(
+    shared: &Arc<Shared>,
+    cfg: &Config,
+    task: &crate::db::Task,
+    resolved: &ResolvedTarget,
+    key: &str,
+) {
+    let repo_str = resolved.repo.display().to_string();
+    let repo_id = crate::proof_scope::github_slug(cfg, &repo_str)
+        .unwrap_or_else(|| crate::proof_scope::repo_basename(&repo_str));
+    let lane = crate::proof_preflight::lane_for(task);
+    crate::proof_credit::drop_record(&shared.db, &crate::proof_credit::record_key(&repo_id, lane));
+    let Ok(Some(row)) = shared.db.get_task(key) else {
+        return;
+    };
+    let Some(wt) = row.worktree.as_deref().filter(|w| !w.is_empty()) else {
+        return;
+    };
+    let files =
+        crate::runner::runtime_files_dir(&cfg.state_db, key, std::path::Path::new(wt), false);
+    crate::proof_credit::forget_progress(&shared.db, key, &files)
+        .or_log("proof credit dropped after a source edit");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3491,6 +3571,7 @@ async fn finalize_after_outcome(
         && !not_passed
         && final_outcome != crate::config::PROOF_HARD_FAIL_OUTCOME
         && final_outcome != crate::config::PROOF_NOT_RERUN_OUTCOME
+        && final_outcome != "source_modified"
         && noop.is_none()
         && !task.check_only
         && !kill_stop

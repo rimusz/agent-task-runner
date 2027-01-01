@@ -99,7 +99,8 @@ changed with `atr config set <key> <value>`; the full list is in
 - **Keep a proof lane from editing source.** A proof run is testing only. After
   it, a tracked change that is not a test file ends `needs_attention`
   (`source_modified`) and cannot pass. The run does not start when the worktree
-  already differs from the head under test. On for every proof lane.
+  already differs from the head under test. On for every proof lane that
+  runs in a git worktree. A directory workspace is not diffed.
 - **Have a second model review the diff.** After the work is done, the
   **driver** (the provider atr uses for planning and review: Grok Build when it
   is enabled, else your first enabled provider) reviews the diff and asks for fixes (`[review]`). Off:

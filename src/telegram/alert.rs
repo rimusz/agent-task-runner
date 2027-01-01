@@ -260,6 +260,11 @@ pub fn build_task_alert(
 }
 
 fn is_tests_modified(ctx: &AlertContext) -> bool {
+    // A source edit wins over a test edit (#701): the card must not offer
+    // `/approve` for tests when the run cannot pass.
+    if crate::notify::needs_attention_class(&ctx.raw_body) == "source_modified" {
+        return false;
+    }
     ctx.event == Event::NeedsAttention
         && (ctx.raw_body.contains("tests_modified") || !ctx.tests_changed.is_empty())
 }

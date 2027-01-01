@@ -1430,3 +1430,36 @@ async fn follow_up_on_a_new_head_or_without_a_session_is_a_new_attempt() {
         assert_eq!(fx.outcome(), crate::config::PROOF_NOT_RERUN_OUTCOME);
     }
 }
+
+/// #701: a proof lane that edits a tracked non-test file and says PASS
+/// keeps the source report. Finalization must not replace it with the
+/// model's text, and that text must not be stored as the lane verdict.
+#[tokio::test]
+async fn a_source_edit_that_says_pass_keeps_the_report_and_no_lane_result() {
+    let fx = Fixture::new(false, "PR");
+    fx.github_says(OPEN_PR);
+    fx.agent(
+        "printf 'edited\\n' >> README.md",
+        "printf edited >> README.md",
+        "VERDICT: PASS proof done",
+    );
+    let t = fx.run("prove pull request 7").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .starts_with("needs_attention app-7-android (source_modified)"),
+        "{}",
+        t.result_text
+    );
+    assert!(t.result_text.contains("README.md"), "{}", t.result_text);
+    assert!(
+        !t.result_text.contains("VERDICT: PASS"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.outcome(), "source_modified");
+    assert!(
+        !crate::lane_result::all(&fx.shared.db).contains_key(KEY),
+        "a source edit must not leave a PASS lane verdict"
+    );
+}
