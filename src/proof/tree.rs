@@ -4,7 +4,8 @@
 //! is proving. After the run, and before it starts, atr diffs the worktree
 //! against that head: the commit named in the task key, else the pull request
 //! head the scheduler resolved, else the commit stored for this task when an
-//! earlier proof run started, else the commit the worktree is already on. A
+//! earlier proof run started, else the start note an older run left when
+//! nothing is stored yet, else the commit the worktree is already on. A
 //! kept tree that was never reset is not compared with the base branch. The
 //! chosen commit is stored before the agent runs and is not moved to a commit
 //! the agent makes afterwards.
@@ -116,8 +117,10 @@ pub fn pin_meta_key(key: &str) -> String {
 ///
 /// A sha in the task key wins, then the pull request head the scheduler
 /// resolved (not a git ref the agent can move). A pin already stored for
-/// this task wins over `HEAD`, so a commit the agent made cannot become the
-/// head under test. `HEAD`, then `base`, is only the first start.
+/// this task wins over everything after that, so a commit the agent made
+/// cannot become the head under test. When nothing is stored yet, the start
+/// note an earlier run left is used before `HEAD`: an upgrade must not treat
+/// that commit as a clean tree. `HEAD`, then `base`, is only the first start.
 pub fn head_to_pin(
     wt: &Path,
     key: &str,
@@ -140,6 +143,12 @@ pub fn head_to_pin(
     if let Some(stored) = stored.map(str::trim).filter(|s| !s.is_empty()) {
         return crate::worktree::resolve_commit(wt, stored)
             .with_context(|| "the stored head under test is not in this worktree".to_string());
+    }
+    // No pin yet. An older atr left the pull request head in this ref.
+    // Read it once, before `HEAD`, so a commit already on top stays dirt.
+    // A stored pin above is not replaced by this ref: the agent can move it.
+    if let Some(sha) = crate::worktree::proof_start(wt, key) {
+        return Ok(sha);
     }
     if let Some(here) = crate::worktree::resolve_commit(wt, "HEAD") {
         return Ok(here);
@@ -664,6 +673,34 @@ mod tests {
         assert_eq!(
             first, later,
             "the first start, with nothing stored, uses HEAD"
+        );
+    }
+
+    #[test]
+    fn a_start_note_is_used_until_a_pin_is_stored() {
+        let dir = repo();
+        let start = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
+        std::fs::write(
+            dir.path().join("src/app.rs"),
+            "fn app() { /* committed */ }\n",
+        )
+        .unwrap();
+        git(dir.path(), &["commit", "-am", "agent edited source"]);
+        let later = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
+        crate::worktree::record_proof_start(dir.path(), "app-1-android", &start).unwrap();
+        let migrated = head_to_pin(dir.path(), "app-1-android", "main", None, None).unwrap();
+        assert_eq!(
+            migrated, start,
+            "with no stored pin, the recorded start note wins over the agent's commit"
+        );
+        crate::worktree::record_proof_start(dir.path(), "app-1-android", &later).unwrap();
+        let kept = head_to_pin(dir.path(), "app-1-android", "main", None, Some(&start)).unwrap();
+        assert_eq!(kept, start, "a stored pin stays put when the note is moved");
+        crate::worktree::clear_proof_start(dir.path(), "app-1-android");
+        let fresh = head_to_pin(dir.path(), "app-1-android", "main", None, None).unwrap();
+        assert_eq!(
+            fresh, later,
+            "with no note and no pin, the first start uses HEAD"
         );
     }
 }
