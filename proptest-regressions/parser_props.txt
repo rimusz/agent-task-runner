@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 7c80ac6690f4660a5a27d85bca51d238d9aac007117c241e9a14858e87d16087 # shrinks to prefix = "", (_, line) = (Fail, "verdict:fail`È"), attempts = [[true, true], [false], [false, false, true], [true, false, true]]

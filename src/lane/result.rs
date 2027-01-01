@@ -70,10 +70,16 @@ pub fn all(db: &crate::db::Db) -> HashMap<String, Value> {
 ///
 /// The lane's own `VERDICT:` line (#362, [`crate::lane_verdict::parse`])
 /// comes first: `NOT PROVEN` there is `NOT PROVEN`, never a `PASS` an
-/// earlier line mentioned.
+/// earlier line mentioned, and a verdict atr enforced from the `FLOW:` lines
+/// (#703) is kept as it is.
 pub fn parse_proof(text: &str) -> Option<(String, Option<u32>, Option<u32>)> {
     if let Some((v, line)) = crate::lane_verdict::parse(text) {
         if v == crate::lane_verdict::Verdict::NotProven {
+            return Some((v.as_str().to_string(), None, None));
+        }
+        // atr overrode the written word from the lane's `FLOW:` lines
+        // (#703): its line is an explanation, not a loop count to re-read.
+        if crate::lane_verdict::parse_written(text).map(|(w, _)| w) != Some(v) {
             return Some((v.as_str().to_string(), None, None));
         }
         if let Some(found) = proof_line(&line) {

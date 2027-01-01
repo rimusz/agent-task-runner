@@ -275,19 +275,20 @@ async fn a_proof_lane_is_not_reviewed() {
 
 /// #703: a flow that failed and passed only on its clean rerun makes the
 /// lane FLAKY, whatever verdict the agent wrote; atr derives the lane from
-/// the `FLOW:` lines, says so in the verdict line, and the run outcome, the
-/// lane result and the hub follow it.
+/// the `FLOW:` lines, says so in the verdict line, and the run outcome and
+/// the hub follow it.
 #[tokio::test]
 async fn flow_attempts_decide_the_lane_verdict() {
     let h = Harness::with_providers(&[("claude", true, "assistant")], "127.0.0.1:0").await;
     h.patient(common::Stall::Never);
-    for (issue, text, verdict, outcome) in [
+    for (issue, text, verdict, outcome, overridden) in [
         // Fail, then pass on the rerun: FLAKY, not the PASS the agent wrote.
         (
             531,
             "FLOW: customer.smoke PASS\nFLOW: provider.smoke FAIL PASS\nVERDICT: PASS 2/2",
             "FLAKY",
             "proof_flaky",
+            true,
         ),
         // All pass: the PASS stands.
         (
@@ -295,6 +296,7 @@ async fn flow_attempts_decide_the_lane_verdict() {
             "FLOW: customer.smoke PASS\nFLOW: provider.smoke PASS\nVERDICT: PASS 2/2",
             "PASS",
             "success",
+            false,
         ),
         // Fail on every attempt: FAIL.
         (
@@ -302,6 +304,7 @@ async fn flow_attempts_decide_the_lane_verdict() {
             "FLOW: customer.smoke PASS\nFLOW: provider.smoke FAIL FAIL\nVERDICT: PASS",
             "FAIL",
             "proof_failed",
+            true,
         ),
         // Mixed: the worst flow decides.
         (
@@ -309,25 +312,28 @@ async fn flow_attempts_decide_the_lane_verdict() {
             "FLOW: a PASS\nFLOW: b FAIL PASS\nFLOW: c FAIL FAIL\nVERDICT: FLAKY",
             "FAIL",
             "proof_failed",
+            true,
+        ),
+        // A written FLAKY over a flaky flow stands as written.
+        (
+            535,
+            "FLOW: a PASS\nFLOW: b FAIL PASS\nVERDICT: FLAKY b",
+            "FLAKY",
+            "proof_flaky",
+            false,
         ),
     ] {
         let key = run_lane(&h, issue, text).await;
         let row = status_row(&h, &key);
         assert_eq!(row["verdict"], verdict, "{text}: {row}");
         assert_eq!(shown_outcome(&h, &key), outcome, "{text}");
-        let overridden = verdict != "PASS";
-        assert_eq!(
-            row["verdict_line"]
-                .as_str()
-                .unwrap()
-                .contains("atr override"),
-            overridden,
-            "{row}"
-        );
-        assert_eq!(
-            matches!(hub_outcome(&h, issue), LaneOutcome::Passed(_)),
-            !overridden,
-            "the hub agrees: {text}"
-        );
+        let line = row["verdict_line"].as_str().unwrap().to_string();
+        assert_eq!(line.contains("atr override"), overridden, "{row}");
+        let want = match verdict {
+            "PASS" => LaneOutcome::Passed(line),
+            "FAIL" => LaneOutcome::ProofFailed(line),
+            _ => LaneOutcome::NotProven(line),
+        };
+        assert_eq!(hub_outcome(&h, issue), want, "the hub agrees: {text}");
     }
 }

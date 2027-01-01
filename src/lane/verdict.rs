@@ -171,11 +171,15 @@ impl Flow {
 /// commas, slashes or arrows (`FAIL -> PASS`); `then`, `and`, `rerun` and
 /// `retry` between them are skipped, and the first other word ends the list. Markdown
 /// around the line is ignored, as for `VERDICT:`. A line with no attempt is
-/// not a flow. The same flow on several lines: the last line wins.
+/// not a flow. The same flow on several lines (names in any case): the last
+/// line wins.
 pub fn flows(text: &str) -> Vec<Flow> {
     let mut out: Vec<Flow> = Vec::new();
     for flow in text.lines().filter_map(parse_flow_line) {
-        match out.iter_mut().find(|f| f.name == flow.name) {
+        match out
+            .iter_mut()
+            .find(|f| f.name.eq_ignore_ascii_case(&flow.name))
+        {
             Some(f) => *f = flow,
             None => out.push(flow),
         }
@@ -228,7 +232,7 @@ fn override_line(v: Verdict, written: Verdict, flows: &[Flow]) -> String {
     let mut why = Vec::new();
     for (status, label) in [
         (FlowStatus::Fail, "failed every attempt"),
-        (FlowStatus::Flaky, "failed, then passed"),
+        (FlowStatus::Flaky, "failed and passed"),
     ] {
         let n = names(status);
         if !n.is_empty() {
@@ -266,7 +270,7 @@ fn parse_flow_line(raw: &str) -> Option<Flow> {
         .filter(|c| !matches!(c, '*' | '`' | '|'))
         .collect();
     let name = name.trim_matches(|c: char| matches!(c, '_' | ',' | ':' | ';'));
-    if name.is_empty() || attempt(name).is_some() {
+    if name.is_empty() {
         return None;
     }
     let mut attempts = Vec::new();
@@ -466,7 +470,7 @@ mod tests {
         assert_eq!(v, Verdict::Flaky);
         assert_eq!(
             line,
-            "VERDICT: FLAKY - atr override, the agent wrote pass: provider.smoke failed, then passed"
+            "VERDICT: FLAKY - atr override, the agent wrote pass: provider.smoke failed and passed"
         );
         assert_eq!(parse_written(text).unwrap().0, Verdict::Pass);
         // Every reader follows: the run outcome, and the hub's lane result.
@@ -514,6 +518,29 @@ mod tests {
     }
 
     #[test]
+    fn the_lane_result_keeps_the_enforced_word() {
+        // A flow name with a loop count or a verdict word in it does not
+        // change what the lane result records.
+        for (text, want) in [
+            ("FLOW: smoke.1/1 FAIL FAIL\nVERDICT: PASS 2/2", "FAIL"),
+            ("FLOW: FLAKY.check FAIL FAIL\nVERDICT: PASS", "FAIL"),
+            ("FLOW: FAIL.check FAIL PASS\nVERDICT: PASS 3/3", "FLAKY"),
+        ] {
+            assert_eq!(parse(text).unwrap().0.as_str(), want, "{text}");
+            assert_eq!(
+                crate::lane_result::parse_proof(text),
+                Some((want.to_string(), None, None)),
+                "{text}"
+            );
+        }
+        // A verdict that stands keeps its loop count.
+        assert_eq!(
+            crate::lane_result::parse_proof("FLOW: a PASS\nVERDICT: PASS 5/5"),
+            Some(("PASS".to_string(), Some(5), Some(5)))
+        );
+    }
+
+    #[test]
     fn a_mixed_lane_takes_its_worst_flow() {
         let text = "\
 | FLOW: a PASS |
@@ -536,7 +563,7 @@ VERDICT: PASS";
         assert_eq!(v, Verdict::Fail);
         assert_eq!(
             line,
-            "VERDICT: FAIL - atr override, the agent wrote pass: c failed every attempt; b failed, then passed"
+            "VERDICT: FAIL - atr override, the agent wrote pass: c failed every attempt; b failed and passed"
         );
         // Without the failed flow the lane is FLAKY.
         let text = "FLOW: a PASS\nFLOW: b FAIL PASS\nFLOW: d PASS\nVERDICT: PASS";
@@ -575,10 +602,15 @@ VERDICT: PASS";
         assert_eq!(one("Flow: the login screen failed"), None);
         assert_eq!(one("FLOW: x"), None);
         assert_eq!(one("FLOW: PASS"), None);
+        // A flow may be named like an attempt.
+        assert_eq!(
+            one("FLOW: fail FAIL FAIL").unwrap().attempts,
+            [false, false]
+        );
         assert_eq!(one("FLOWS: x PASS"), None);
         assert_eq!(one("The flow x PASS"), None);
         // The last line for a flow wins.
-        let fl = flows("FLOW: x FAIL\nFLOW: x FAIL PASS");
+        let fl = flows("FLOW: x FAIL\nFLOW: X FAIL PASS");
         assert_eq!(fl.len(), 1);
         assert_eq!(fl[0].status(), FlowStatus::Flaky);
     }
