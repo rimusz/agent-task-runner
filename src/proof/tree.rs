@@ -223,20 +223,32 @@ fn classify(path: &str, globs: &[String], source: &mut Vec<String>, tests: &mut 
     }
 }
 
-/// `true` when a parent directory of `path` is a source directory name.
+/// `true` when a directory of `path` is a source directory name.
+///
 /// The filename itself does not count, so a root binary named `app` is not
-/// source.
+/// source. A directory entry does: git reports an untracked nested
+/// repository as `app/`, and that name is a directory.
 fn under_source_dir(path: &str) -> bool {
+    let directory = path.ends_with('/');
     let parts: Vec<&str> = path
         .trim_matches('/')
         .split('/')
         .filter(|seg| !seg.is_empty())
         .collect();
-    parts.len() > 1
-        && parts[..parts.len() - 1].iter().any(|seg| {
-            let lower = seg.to_ascii_lowercase();
-            SOURCE_DIRS.contains(&lower.as_str())
-        })
+    if parts.is_empty() {
+        return false;
+    }
+    let dirs: &[&str] = if directory {
+        &parts
+    } else if parts.len() > 1 {
+        &parts[..parts.len() - 1]
+    } else {
+        &[]
+    };
+    dirs.iter().any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        SOURCE_DIRS.contains(&lower.as_str())
+    })
 }
 
 fn changed_tracked(wt: &Path, head: &str) -> Result<Vec<String>> {
@@ -463,6 +475,25 @@ mod tests {
         std::fs::write(dir.path().join("src/extra.rs"), "fn extra() {}\n").unwrap();
         let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
         assert_eq!(diff.source, vec!["src/extra.rs".to_string()], "{diff:?}");
+        assert!(diff.tests.is_empty(), "{diff:?}");
+    }
+
+    #[test]
+    fn an_untracked_nested_repository_counts_when_its_name_is_a_source_dir() {
+        let dir = repo();
+        // A root binary whose name is a source directory stays ignored.
+        std::fs::write(dir.path().join("app"), "go build -o app\n").unwrap();
+        // git lists an untracked nested repository as a directory entry.
+        let nested = dir.path().join("lib");
+        std::fs::create_dir_all(&nested).unwrap();
+        git(&nested, &["init"]);
+        std::fs::write(nested.join("main.rs"), "fn main() {}\n").unwrap();
+        let notes = dir.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        git(&notes, &["init"]);
+        std::fs::write(notes.join("log.txt"), "left beside the repo\n").unwrap();
+        let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
+        assert_eq!(diff.source, vec!["lib/".to_string()], "{diff:?}");
         assert!(diff.tests.is_empty(), "{diff:?}");
     }
 

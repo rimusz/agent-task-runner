@@ -138,9 +138,19 @@ fn host(androids: &[&str], builds: &[(&str, &str, &str)]) -> test_host::Host {
     }
 }
 
-/// One test: the fake host is process-wide.
-#[tokio::test]
+/// The fake host is process-wide, so the tests that set it take this lock.
+fn host_gate() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One test: the fake host is process-wide. `current_thread` so the gate
+/// can be held across `.await`. The guard is a std lock on purpose: the
+/// fake host is not async, and the other test must not replace it mid-run.
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
 async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
+    let _host = host_gate();
     // --- Preflight: the env file is missing, the lane never starts.
     let fx = Fixture::new(
         "[proof.repo.app]\npreflight = true\nenv_file = \"mobile/.env\"\nandroid_package = \"com.example.app\"\n",
@@ -265,5 +275,90 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         &crate::proof_credit::record_key("o/app", "android"),
     )
     .is_none());
+    test_host::set(None);
+}
+
+/// A source edit that the kill-switch stops still drops the credit this run
+/// recorded. `max_repeated_failures = 1` returns before the source_modified
+/// arm, so the drop has to happen first (#701).
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn a_source_edit_stopped_by_the_kill_switch_drops_its_credit() {
+    let _host = host_gate();
+    let fx = Fixture::new(
+        "[proof.repo.app]\ncarry_over = true\nandroid_package = \"com.example.app\"\n",
+    );
+    test_host::set(Some(host(
+        &["emulator-5554"],
+        &[("emulator-5554", "com.example.app", "android-1")],
+    )));
+    let root = fx.dir.path().display();
+    script(
+        &fx.dir.path().join("fake-claude"),
+        &format!(
+            r#"#!/bin/sh
+D='{root}'
+cat > "$D/prompt.txt"
+if [ -n "$ATR_PROOF_CREDIT_FILE" ]; then
+  printf 'PASS full customer.smoke\n' >> "$ATR_PROOF_CREDIT_FILE"
+fi
+printf 'edited\n' >> README.md
+echo '{{"type":"system","subtype":"init","session_id":"sess-proof-1"}}'
+echo '{{"type":"result","subtype":"success","result":"VERDICT: FLAKY 1/2","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+"#
+        ),
+    );
+    let key = "app-7-android";
+    let db = &fx.shared.db;
+    db.upsert_task(key, &fx.repo.display().to_string(), Some(7))
+        .unwrap();
+    db.set_loop_flows(key, "customer.smoke", crate::proof_scope::NOTE_EXPLICIT)
+        .unwrap();
+    db.set_task_kill_switch(
+        key,
+        &crate::kill_switch::Limits {
+            max_repeated_failures: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.enqueue_message(key, "prove pull request 7", "github")
+        .unwrap();
+    db.set_status(key, "running").unwrap();
+    crate::lane_result::record(
+        db,
+        key,
+        &crate::lane_result::LaneVerdict {
+            lane: "android".into(),
+            sha: "0123456789abcdef".into(),
+            verdict: "PASS".into(),
+            passes: None,
+            of: None,
+        },
+    );
+    let provider = fx.cfg.provider("claude").unwrap().clone();
+    run_claimed(fx.shared.clone(), key.into(), provider)
+        .await
+        .unwrap();
+    let t = db.get_task(key).unwrap().unwrap();
+    assert_eq!(t.status, "failed", "{t:?}");
+    assert!(
+        t.result_text.contains("loop_detected"),
+        "the kill-switch must stop the task before the source arm: {}",
+        t.result_text
+    );
+    assert!(
+        crate::proof_credit::load(db, &crate::proof_credit::record_key("o/app", "android"))
+            .is_none(),
+        "a source edit must not leave credit the kill-switch can skip"
+    );
+    assert!(
+        !crate::proof_credit::is_stale(db, key),
+        "the credit file was cleared, so the stale marker must not stay"
+    );
+    assert!(
+        !crate::lane_result::all(db).contains_key(key),
+        "an older PASS must not stay on a source edit the kill-switch stopped"
+    );
     test_host::set(None);
 }

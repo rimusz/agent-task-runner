@@ -2769,10 +2769,10 @@ fn settle_source_modified(
         .unwrap_or_else(|| format!("needs_attention {key} (source_modified)"));
     shared.db.set_task_result(key, &report, "", None)?;
     shared.db.set_status(key, "needs_attention")?;
-    // An earlier PASS on this task must not stay on the commit status, and
-    // flows this run noted as passed must not be credited on the next one.
+    // An earlier PASS on this task must not stay on the commit status.
+    // Credit was dropped before the kill-switch check: that check can stop
+    // the task and return without reaching this arm.
     crate::lane_result::forget(&shared.db, key);
-    drop_tainted_proof_credit(shared, cfg, task, resolved, key);
     tracing::warn!("{report}");
     notify_run(shared, cfg, notify::Event::NeedsAttention, &report, task);
     let model_text = crate::output::last_text(&shared.db, key);
@@ -2807,6 +2807,11 @@ fn drop_tainted_proof_credit(
         .unwrap_or_else(|| crate::proof_scope::repo_basename(&repo_str));
     let lane = crate::proof_preflight::lane_for(task);
     crate::proof_credit::drop_record(&shared.db, &crate::proof_credit::record_key(&repo_id, lane));
+    // Leave a stale marker until the credit file is empty. forget_progress
+    // clears the marker only after that write succeeds, and the next start
+    // refuses to run while the marker remains.
+    crate::proof_credit::mark_stale(&shared.db, key)
+        .or_log("proof credit marked stale after a source edit");
     let Ok(Some(row)) = shared.db.get_task(key) else {
         return;
     };
@@ -3130,6 +3135,14 @@ fn kill_switch_stopped(
     result: &runner::RunResult,
     eval: &PostRunEval,
 ) -> Result<bool> {
+    // A source edit must not leave reusable proof credit, including when
+    // this check stops the task before `settle_source_modified` (#701).
+    if eval.final_outcome == "source_modified" {
+        drop_tainted_proof_credit(shared, &prep.cfg, &prep.task, resolved, &prep.task.key);
+        // The stop below replaces the outcome, so the source arm's forget
+        // never runs. Drop an older PASS before that stop can quote it.
+        crate::lane_result::forget(&shared.db, &prep.task.key);
+    }
     if prep.assistant {
         return Ok(false);
     }
