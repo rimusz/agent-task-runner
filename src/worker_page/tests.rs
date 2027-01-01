@@ -158,12 +158,22 @@ fn says_who_it_is_how_it_is_and_what_it_runs_in_plain_words() {
 
 #[test]
 fn the_page_has_no_queue_no_task_names_no_raw_states_and_no_json() {
-    let page = render(&Case::new().view());
+    let view = Case::new().view();
+    let page = render(&view);
+    let frag = render_fragment(&view);
+    crate::dashboard::tests::assert_no_fast_meta_refresh(&page);
+    assert!(!page.contains("http-equiv=\"refresh\""), "{page}");
+    assert!(page.contains("visibilitychange"), "{page}");
+    assert!(page.contains("<noscript>"), "{page}");
+    assert!(!frag.contains("<script"), "{frag}");
+    assert!(!frag.contains("<!DOCTYPE"), "{frag}");
     for want in [
         "<title>atr worker mhost</title>",
         "<h1>mhost</h1>",
         "<span class=\"pill ok\">Up</span>",
-        "As of 11:05 UTC (15:05 Dubai). This page reloads every 10 seconds.",
+        "As of 11:05 UTC (15:05 Dubai).",
+        "Updates every 10 seconds while visible.",
+        "<a href=\"./\">Refresh</a>",
         "<dt>Slots</dt><dd>1 of 4 in use (coding 0 of 2, testing 1 of 1)</dd>",
         "<dt>Last heartbeat to the hub</dt><dd class=\"ok\">12 s ago, at 11:04 UTC (15:04 Dubai)</dd>",
         "<h2>Running now</h2>",
@@ -171,9 +181,19 @@ fn the_page_has_no_queue_no_task_names_no_raw_states_and_no_json() {
         "<div class=\"sub\">app #7 · iOS · for 12 min</div>",
         "<p class=\"note\">1 task is waiting to start; 1 task is on hold.</p>",
         "The queue, usage and logs are on the hub dashboard.",
-        "<meta http-equiv=\"refresh\" content=\"10\">",
     ] {
         assert!(page.contains(want), "missing {want:?} in\n{page}");
+    }
+    // The fragment carries all body content needed for in-place replacement.
+    for want in [
+        "data-title=\"atr worker mhost\"",
+        "<h1>mhost</h1>",
+        "<span class=\"pill ok\">Up</span>",
+        "<dt>Slots</dt><dd>1 of 4 in use (coding 0 of 2, testing 1 of 1)</dd>",
+        "Add the widget",
+        "<a href=\"./\">Refresh</a>",
+    ] {
+        assert!(frag.contains(want), "missing {want:?} in fragment\n{frag}");
     }
     // Nothing of the queue, of finished or failed work, or of how atr names
     // and stores things.
@@ -191,11 +211,11 @@ fn the_page_has_no_queue_no_task_names_no_raw_states_and_no_json() {
         "github_auth",
         "{\"",
         "\":",
-        "<script",
         "/machine",
         "/dashboard.json",
     ] {
         assert!(!page.contains(banned), "{banned:?} in\n{page}");
+        assert!(!frag.contains(banned), "{banned:?} in fragment\n{frag}");
     }
 }
 
@@ -460,8 +480,11 @@ fn every_value_is_escaped_and_the_full_page_link_shows_only_when_kept() {
     c.status["groups"]["running"][0]["issue_url"] =
         json!("https://example.com/?a=1&b=\"><img src=x>");
     c.link.as_mut().unwrap().worker = "<b>mhost</b>".into();
-    let page = render(&c.view());
-    assert!(!page.contains("<script") && !page.contains("<img") && !page.contains("<b>"));
+    let v = c.view();
+    let page = render(&v);
+    let frag = render_fragment(&v);
+    assert!(!frag.contains("<script") && !frag.contains("<img") && !frag.contains("<b>"));
+    assert!(!page.contains("<script>alert") && !page.contains("<img") && !page.contains("<b>"));
     assert!(page.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;more&quot;"));
     assert!(page.contains("href=\"https://example.com/?a=1&amp;b=&quot;&gt;&lt;img src=x&gt;\""));
     assert!(page.contains("<h1>&lt;b&gt;mhost&lt;/b&gt;</h1>"));
@@ -469,4 +492,87 @@ fn every_value_is_escaped_and_the_full_page_link_shows_only_when_kept() {
 
     c.full_page = true;
     assert!(render(&c.view()).contains("<a href=\"/machine\">This machine's full page</a>"));
+}
+
+#[test]
+fn in_place_refresh_updates_dom_and_pauses_while_hidden() {
+    let initial = Case::new().view();
+    let mut updated_case = Case::new();
+    updated_case.link.as_mut().unwrap().drain = Some(true);
+    updated_case.link.as_mut().unwrap().worker = "mhost-2".into();
+    let next_frag = render_fragment(&updated_case.view());
+    let page = render(&initial);
+    let probe = format!(
+        r#"
+(async () => {{
+  const nextHtml = {next_json};
+  let hidden = false;
+  Object.defineProperty(document, "hidden", {{ configurable: true, get: () => hidden }});
+  let calls = [];
+  let aborted = 0;
+  let releasePending = null;
+  window.fetch = (url, opts) => {{
+    calls.push(String(url));
+    if (calls.length === 1) {{
+      return new Promise((_, reject) => {{
+        if (opts && opts.signal) {{
+          opts.signal.addEventListener("abort", () => {{
+            aborted++;
+            const e = new Error("aborted");
+            e.name = "AbortError";
+            reject(e);
+          }});
+        }}
+        releasePending = () => reject(new Error("should have aborted"));
+      }});
+    }}
+    return Promise.resolve({{
+      ok: true,
+      headers: {{ get: k => k.toLowerCase() === "x-atr-fragment" ? "1" : null }},
+      text: async () => nextHtml,
+    }});
+  }};
+  // Trigger a fetch by toggling hidden -> visible; while that fetch is still
+  // pending, hide again and verify the request is aborted with no error banner.
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(r => setTimeout(r, 20));
+  const callsWhilePending = calls.length;
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(r => setTimeout(r, 20));
+  const errAfterAbort = document.getElementById("err").hidden;
+  // Becoming visible again fetches once and updates #content and title in place.
+  hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(r => setTimeout(r, 50));
+  report({{
+    calls,
+    callsWhilePending,
+    aborted,
+    errAfterAbort,
+    title: document.title,
+    pill: document.querySelector(".pill").textContent,
+    errHidden: document.getElementById("err").hidden,
+  }});
+}})();
+"#,
+        next_json = serde_json::to_string(&next_frag).unwrap()
+    );
+    let Some(r) = crate::hub::dash::tests::probe_page(&page, &probe, 680, 640) else {
+        return;
+    };
+    assert_eq!(r["callsWhilePending"], 1, "{r}");
+    assert_eq!(r["aborted"], 1, "{r}");
+    assert_eq!(r["errAfterAbort"], true, "{r}");
+    assert_eq!(r["calls"].as_array().unwrap().len(), 2, "{r}");
+    assert!(
+        r["calls"][1].as_str().unwrap().contains("fragment=1"),
+        "{r}"
+    );
+    assert_eq!(r["title"], "atr worker mhost-2", "{r}");
+    assert_eq!(r["pill"], "Draining", "{r}");
+    assert_eq!(r["errHidden"], true, "{r}");
 }

@@ -2118,8 +2118,11 @@ roster it is 404, there is no link, and the other pages are unchanged.
   stopped it.
 - **On a phone** it is one column with no sideways scroll. Open it in the
   phone's browser and use "Add to Home Screen"; it then opens like an app.
-  `/roster` reloads every 30 seconds. A thread page does not, so it keeps your
-  place; tap Refresh.
+  `/roster` updates in place every 30 seconds from `/roster?fragment=1` while
+  the tab is visible (pausing when hidden via `visibilitychange` and refreshing
+  once when visible again, with no full page reload); without JavaScript it
+  still renders in full with the Refresh link. A thread page does not
+  auto-update, so it keeps your place; tap Refresh.
 - **Who can read it:** whoever can read the dashboard. It has no login of its
   own, and it answers on the same listeners (`listen`, `[dashboard] bind`) with
   the same `Host` check. It shows chat ids and the full text the bots write to

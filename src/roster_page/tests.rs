@@ -300,16 +300,77 @@ fn text_is_escaped_and_secrets_are_blanked() {
         "<img src=x> s3cret-value",
         None,
     );
+    let page = f.html();
+    let frag = render_roster_fragment(&f.page());
     let thread = render_thread(&thread(&f.input(), q).unwrap().unwrap());
-    for html in [f.html(), thread] {
+    for html in [&page, &frag, &thread] {
         assert!(!html.contains("s3cret-value"), "{html}");
         assert!(html.contains("***"), "{html}");
         assert!(
-            !html.contains("<script") && !html.contains("<img"),
+            !html.contains("<script>alert") && !html.contains("<img"),
             "{html}"
         );
         assert!(!html.contains("<form") && !html.contains("<button"));
     }
+    assert!(!frag.contains("<script"), "{frag}");
+    assert!(!thread.contains("<script"), "{thread}");
+}
+
+#[test]
+fn roster_page_updates_in_place_without_fast_meta_refresh() {
+    let f = Fix::roster();
+    f.db.item_create_for("alpha", "First item", "", "tg:7")
+        .unwrap();
+    let page = f.html();
+    let frag = render_roster_fragment(&f.page());
+    crate::dashboard::tests::assert_no_fast_meta_refresh(&page);
+    assert!(!page.contains("http-equiv"), "{page}");
+    assert!(page.contains("visibilitychange"), "{page}");
+    assert!(page.contains("<noscript>"), "{page}");
+    assert!(page.contains("href=\"roster\""), "{page}");
+    assert!(page.contains("First item"), "no-JS page renders content");
+    assert!(frag.contains("First item"), "fragment carries content");
+    assert!(!frag.contains("<script") && !frag.contains("<!DOCTYPE"));
+
+    f.db.item_create_for("alpha", "Updated item", "", "tg:7")
+        .unwrap();
+    let next_frag = render_roster_fragment(&f.page());
+    let probe = format!(
+        r#"
+(async () => {{
+  const nextHtml = {next_json};
+  let hidden = false;
+  Object.defineProperty(document, "hidden", {{ configurable: true, get: () => hidden }});
+  let fetches = 0;
+  window.fetch = () => {{
+    fetches++;
+    return Promise.resolve({{
+      ok: true,
+      headers: {{ get: k => k.toLowerCase() === "x-atr-fragment" ? "1" : null }},
+      text: async () => nextHtml,
+    }});
+  }};
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  const whileHidden = fetches;
+  hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(r => setTimeout(r, 50));
+  report({{
+    whileHidden,
+    fetches,
+    hasUpdated: document.getElementById("content").textContent.includes("Updated item"),
+  }});
+}})();
+"#,
+        next_json = serde_json::to_string(&next_frag).unwrap()
+    );
+    let Some(r) = crate::hub::dash::tests::probe_page(&page, &probe, 360, 640) else {
+        return;
+    };
+    assert_eq!(r["whileHidden"], 0, "{r}");
+    assert_eq!(r["fetches"], 1, "{r}");
+    assert_eq!(r["hasUpdated"], true, "{r}");
 }
 
 #[test]

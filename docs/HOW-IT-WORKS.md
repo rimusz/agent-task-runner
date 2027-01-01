@@ -727,8 +727,11 @@ checked after every run of a bot's chat or task ends. A bot with no limit is
 never read, so a setup without budgets does exactly what it did before.
 `dashboard.json` `roster_budgets` shows each bot's usage against its budget.
 
-The roster page (part 5, [CONFIG.md](CONFIG.md#roster-page)) is HTML built on
-the server (`src/roster_page.rs`), with no script, no form and no JSON route.
+The roster page (part 5, [CONFIG.md](CONFIG.md#roster-page)) is server-rendered
+HTML (`src/roster_page.rs`) with no form and no JSON route: without JavaScript
+it renders in full with a Refresh link, and a small inline script fetches
+`/roster?fragment=1` every 30 seconds to update in place while the tab is
+visible (pausing on `visibilitychange`, with no full page reload).
 `GET /roster` reads each bot's rows from the state db (`Db::bot_task_rows`,
 `items_list_of`, `automations_list_of`, and the
 `roster_budgets` numbers) and the thread list; `GET /roster/thread/<n>` reads
