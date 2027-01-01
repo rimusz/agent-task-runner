@@ -462,7 +462,11 @@ pub fn e2e_dir_problem(raw: &str) -> Option<String> {
 /// Install the dependencies of the E2E package at `dir` when `node_modules`
 /// is missing or was installed from other lockfiles. `Ok(Some(command))`
 /// when it ran an install, `Ok(None)` when they were up to date.
-pub fn ensure_e2e_deps(inst: &impl Installer, dir: &Path) -> Result<Option<String>, Failure> {
+pub fn ensure_e2e_deps(
+    inst: &impl Installer,
+    wt: &Path,
+    dir: &Path,
+) -> Result<Option<String>, Failure> {
     let fail = |detail: String| Failure {
         check: "e2e deps",
         detail,
@@ -473,6 +477,22 @@ pub fn ensure_e2e_deps(inst: &impl Installer, dir: &Path) -> Result<Option<Strin
             dir.display()
         )));
     }
+    // A symlink in the checkout must not take the install out of the
+    // worktree (into a folder other lanes share, or the main checkout).
+    let inside = match (dir.canonicalize(), wt.canonicalize()) {
+        (Ok(d), Ok(w)) if d.starts_with(&w) => d,
+        (Ok(d), Ok(_)) => {
+            return Err(fail(format!(
+                "{} resolves to {}, outside the worktree",
+                dir.display(),
+                d.display()
+            )))
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            return Err(fail(format!("cannot resolve {}: {e}", dir.display())))
+        }
+    };
+    let dir = inside.as_path();
     // Every known lockfile that is there, and `package.json`, go into the
     // fingerprint: a change to any of them is a new install.
     let mut present = Vec::new();
@@ -562,6 +582,61 @@ pub struct HostInstaller {
     /// The task's in-flight kill cell: holds the install's pid while it
     /// runs, so a force-cancel or a stop of `atr serve` kills its tree.
     pub kill: Option<std::sync::Arc<std::sync::Mutex<Option<u32>>>>,
+    /// True once the install must not go on (`atr serve` is stopping);
+    /// checked when the install starts, after its pid is published.
+    pub stopped: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl HostInstaller {
+    /// Whether a force-cancel already went through this install's cell.
+    pub fn cancelled(&self) -> bool {
+        self.kill
+            .as_ref()
+            .is_some_and(|c| *crate::util::lock_or_recover(c) == crate::app::KILL_CANCELLED)
+    }
+}
+
+/// The environment variables an install keeps. Everything else of the
+/// `atr serve` process (GitHub and bot tokens among it) is left out:
+/// lifecycle scripts come from the pull request.
+fn install_env_kept(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "TERM",
+        "NPM_TOKEN",
+        "NODE_AUTH_TOKEN",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ];
+    const PREFIXES: &[&str] = &[
+        "LC_",
+        "NPM_CONFIG_",
+        "npm_config_",
+        "NODE_",
+        "NVM_",
+        "COREPACK_",
+        "PNPM_",
+        "YARN_",
+        "BUN_",
+        "VOLTA_",
+        "FNM_",
+        "ASDF_",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    ];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// Long enough for a cold `npm ci` of a large E2E package.
@@ -586,15 +661,26 @@ impl Installer for HostInstaller {
         cmd.args(args)
             .current_dir(dir)
             .stdin(std::process::Stdio::null())
+            .env_clear()
+            .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(install_env_kept)))
             .env("CI", "1");
-        let set = |pid: Option<u32>| {
-            if let Some(cell) = &self.kill {
-                *crate::util::lock_or_recover(cell) = pid;
+        let out = crate::util::output_with_timeout_on(&mut cmd, INSTALL_TIMEOUT, |pid| {
+            let Some(cell) = &self.kill else { return };
+            let mut cell = crate::util::lock_or_recover(cell);
+            // A cancel that came before the pid was published left its
+            // mark: kill the install now instead of letting it run.
+            if *cell == crate::app::KILL_CANCELLED || self.stopped.as_ref().is_some_and(|f| f()) {
+                crate::runner::terminate_tree_now(pid);
+            } else {
+                *cell = Some(pid);
             }
-        };
-        let out =
-            crate::util::output_with_timeout_on(&mut cmd, INSTALL_TIMEOUT, |pid| set(Some(pid)));
-        set(None);
+        });
+        if let Some(cell) = &self.kill {
+            let mut cell = crate::util::lock_or_recover(cell);
+            if cell.is_some_and(|p| p > 0) {
+                *cell = None;
+            }
+        }
         let out = out.map_err(|e| format!("{e:#}"))?;
         if out.status.success() {
             return Ok(());
@@ -607,6 +693,16 @@ impl Installer for HostInstaller {
         };
         Err(format!("exited {}: {}", out.status, tail(&text, 400)))
     }
+}
+
+/// Paths in `after` that are not in `before`: what an install added to the
+/// worktree's uncommitted changes.
+pub fn new_changes(before: &[String], after: &[String]) -> Vec<String> {
+    after
+        .iter()
+        .filter(|p| !before.contains(p))
+        .cloned()
+        .collect()
 }
 
 /// The last `max` bytes of `text` (on a char boundary), trimmed.
@@ -864,31 +960,49 @@ mod tests {
         std::fs::write(dir.join("package-lock.json"), "{\"v\":1}").unwrap();
         let inst = FakeInstaller::default();
         // No node_modules: installs and notes the lockfile.
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(
+            ensure_e2e_deps(&inst, &dir, &dir),
+            Ok(Some("npm ci".into()))
+        );
         assert_eq!(inst.calls.borrow().len(), 1);
-        assert_eq!(inst.calls.borrow()[0].0, dir);
+        assert_eq!(inst.calls.borrow()[0].0, dir.canonicalize().unwrap());
         assert!(dir.join("node_modules").join(DEPS_STAMP).is_file());
         // Same lockfile: nothing to do.
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(None));
+        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir), Ok(None));
         assert_eq!(inst.calls.borrow().len(), 1);
         // A new lockfile is out of sync: installs again.
         std::fs::write(dir.join("package-lock.json"), "{\"v\":2}").unwrap();
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(
+            ensure_e2e_deps(&inst, &dir, &dir),
+            Ok(Some("npm ci".into()))
+        );
         assert_eq!(inst.calls.borrow().len(), 2);
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(None));
+        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir), Ok(None));
         // A changed package.json alone is a new install too.
         std::fs::write(dir.join("package.json"), "{}").unwrap();
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(None));
+        assert_eq!(
+            ensure_e2e_deps(&inst, &dir, &dir),
+            Ok(Some("npm ci".into()))
+        );
+        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir), Ok(None));
         // A shrinkwrap wins over package-lock.json, and its change counts.
         std::fs::write(dir.join("npm-shrinkwrap.json"), "{\"s\":1}").unwrap();
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(
+            ensure_e2e_deps(&inst, &dir, &dir),
+            Ok(Some("npm ci".into()))
+        );
         std::fs::write(dir.join("npm-shrinkwrap.json"), "{\"s\":2}").unwrap();
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(
+            ensure_e2e_deps(&inst, &dir, &dir),
+            Ok(Some("npm ci".into()))
+        );
         assert_eq!(inst.calls.borrow().len(), 5);
         // node_modules from elsewhere (no note): installs once.
         std::fs::remove_file(dir.join("node_modules").join(DEPS_STAMP)).unwrap();
-        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(
+            ensure_e2e_deps(&inst, &dir, &dir),
+            Ok(Some("npm ci".into()))
+        );
         assert_eq!(inst.calls.borrow().len(), 6);
     }
 
@@ -898,18 +1012,18 @@ mod tests {
         let dir = tmp.path();
         std::fs::write(dir.join("pnpm-lock.yaml"), "a").unwrap();
         let ok = FakeInstaller::default();
-        assert!(ensure_e2e_deps(&ok, dir).unwrap().is_some());
+        assert!(ensure_e2e_deps(&ok, dir, dir).unwrap().is_some());
         // Lockfile B fails half way, then lockfile A comes back.
         std::fs::write(dir.join("pnpm-lock.yaml"), "b").unwrap();
         let bad = FakeInstaller {
             fail: Some("exited 1".into()),
             ..FakeInstaller::default()
         };
-        assert!(ensure_e2e_deps(&bad, dir).is_err());
+        assert!(ensure_e2e_deps(&bad, dir, dir).is_err());
         assert!(!dir.join("node_modules").join(DEPS_STAMP).exists());
         std::fs::write(dir.join("pnpm-lock.yaml"), "a").unwrap();
         assert_eq!(
-            ensure_e2e_deps(&ok, dir),
+            ensure_e2e_deps(&ok, dir, dir),
             Ok(Some("pnpm install --frozen-lockfile".into())),
             "lockfile A again must not skip the install"
         );
@@ -924,7 +1038,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ensure_e2e_deps(&FakeInstaller::default(), tmp.path()),
+            ensure_e2e_deps(&FakeInstaller::default(), tmp.path(), tmp.path()),
             Ok(Some("yarn install --immutable".into()))
         );
     }
@@ -942,7 +1056,7 @@ mod tests {
             std::fs::write(tmp.path().join(lock), "x").unwrap();
             let inst = FakeInstaller::default();
             assert_eq!(
-                ensure_e2e_deps(&inst, tmp.path()),
+                ensure_e2e_deps(&inst, tmp.path(), tmp.path()),
                 Ok(Some(command.to_string())),
                 "{lock}"
             );
@@ -954,7 +1068,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let inst = FakeInstaller::default();
         // No such directory.
-        let e = ensure_e2e_deps(&inst, &tmp.path().join("e2e")).unwrap_err();
+        let e =
+            ensure_e2e_deps(&inst, &tmp.path().join("e2e"), &tmp.path().join("e2e")).unwrap_err();
         assert_eq!(e.check, "e2e deps");
         assert!(
             e.detail.ends_with("e2e is missing in the worktree"),
@@ -962,7 +1077,7 @@ mod tests {
             e.detail
         );
         // No lockfile.
-        let e = ensure_e2e_deps(&inst, tmp.path()).unwrap_err();
+        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path()).unwrap_err();
         assert!(e.detail.contains("no lockfile in"), "{}", e.detail);
         assert!(inst.calls.borrow().is_empty());
         // The install fails.
@@ -971,7 +1086,7 @@ mod tests {
             fail: Some("exited 1: npm ERR! missing package".into()),
             ..FakeInstaller::default()
         };
-        let e = ensure_e2e_deps(&inst, tmp.path()).unwrap_err();
+        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path()).unwrap_err();
         assert!(
             e.detail
                 .ends_with("failed: exited 1: npm ERR! missing package"),
@@ -984,7 +1099,7 @@ mod tests {
             no_modules: true,
             ..FakeInstaller::default()
         };
-        let e = ensure_e2e_deps(&inst, tmp.path()).unwrap_err();
+        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path()).unwrap_err();
         assert!(e.detail.ends_with("left no node_modules"), "{}", e.detail);
     }
 
@@ -1005,6 +1120,63 @@ mod tests {
             assert!(e.detail.contains("inside the worktree"), "{}", e.detail);
         }
         assert_eq!(e2e_dir_problem("./qa/e2e"), None);
+    }
+
+    #[test]
+    fn a_symlink_out_of_the_worktree_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        let outside = tmp.path().join("shared");
+        std::fs::create_dir_all(wt.join("qa")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("package-lock.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, wt.join("qa/e2e")).unwrap();
+        let inst = FakeInstaller::default();
+        let e = ensure_e2e_deps(&inst, &wt, &wt.join("qa/e2e")).unwrap_err();
+        assert_eq!(e.check, "e2e deps");
+        assert!(e.detail.contains("outside the worktree"), "{}", e.detail);
+        assert!(inst.calls.borrow().is_empty());
+        assert!(!outside.join("node_modules").exists());
+        // A symlinked parent is caught the same way.
+        std::fs::remove_file(wt.join("qa/e2e")).unwrap();
+        std::fs::remove_dir(wt.join("qa")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), wt.join("qa")).unwrap();
+        let e = ensure_e2e_deps(&inst, &wt, &wt.join("qa/shared")).unwrap_err();
+        assert!(e.detail.contains("outside the worktree"), "{}", e.detail);
+    }
+
+    #[test]
+    fn the_install_keeps_no_tokens() {
+        for kept in [
+            "PATH",
+            "HOME",
+            "LC_ALL",
+            "npm_config_cache",
+            "NPM_TOKEN",
+            "HTTPS_PROXY",
+        ] {
+            assert!(install_env_kept(kept), "{kept}");
+        }
+        for dropped in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "ATR_GH_TOKEN",
+            "TELEGRAM_BOT_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(!install_env_kept(dropped), "{dropped}");
+        }
+    }
+
+    #[test]
+    fn new_changes_are_the_paths_the_install_added() {
+        let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            new_changes(&s(&["a.txt"]), &s(&["a.txt", "README.md"])),
+            s(&["README.md"])
+        );
+        assert!(new_changes(&s(&["a.txt"]), &s(&["a.txt"])).is_empty());
     }
 
     #[test]

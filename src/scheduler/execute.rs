@@ -3636,15 +3636,42 @@ fn ensure_e2e_deps(
             (kill, Some(own))
         }
     };
-    let installer = crate::proof_preflight::HostInstaller { kill: Some(kill) };
-    let checked = dir.and_then(|dir| crate::proof_preflight::ensure_e2e_deps(&installer, &dir));
-    // A task cancelled meanwhile stays as the cancel left it, and one that
-    // a stop of `atr serve` interrupted is queued again by the stop: neither
-    // starts its agent or is sent to needs_attention.
+    let stopper = shared.clone();
+    let installer = crate::proof_preflight::HostInstaller {
+        kill: Some(kill),
+        stopped: Some(Box::new(move || stopper.run.is_stopping())),
+    };
+    // What the worktree holds uncommitted before the install: the install
+    // must add nothing the check-only guard would count as the agent's.
+    let before = crate::output::check_only_uncommitted_paths_ignoring(wt, &[]).ok();
+    let mut checked =
+        dir.and_then(|dir| crate::proof_preflight::ensure_e2e_deps(&installer, wt, &dir));
+    // A task cancelled meanwhile stays as the cancel left it (the cancel
+    // marks the kill cell before it kills), and one that a stop of `atr
+    // serve` interrupted is queued again by the stop: neither starts its
+    // agent or is sent to needs_attention.
     let status = shared.db.get_task(key)?.map(|t| t.status);
-    if shared.run.is_stopping() || status.as_deref() != Some("running") {
+    if installer.cancelled() || shared.run.is_stopping() || status.as_deref() != Some("running") {
         tracing::info!(%key, ?status, "e2e deps: the task was cancelled or atr is stopping; not starting it");
         return Ok(false);
+    }
+    if let Ok(Some(command)) = &checked {
+        let after = crate::output::check_only_uncommitted_paths_ignoring(wt, &[]);
+        let added = match (&before, after) {
+            (Some(b), Ok(a)) => crate::proof_preflight::new_changes(b, &a),
+            _ => vec!["(git status could not be read)".to_string()],
+        };
+        if !added.is_empty() {
+            let shown: Vec<&str> = added.iter().take(5).map(String::as_str).collect();
+            checked = Err(crate::proof_preflight::Failure {
+                check: "e2e deps",
+                detail: format!(
+                    "`{command}` changed files in the worktree ({}{}); the agent would be blamed for them",
+                    shown.join(", "),
+                    if added.len() > 5 { ", ..." } else { "" }
+                ),
+            });
+        }
     }
     match checked {
         Ok(Some(command)) => {

@@ -2776,28 +2776,40 @@ font_scale 1.0`) and reads it back: a larger scale left by an earlier task
 pushes dialogs and menu items under the navigation bar. When the reset fails
 or does not read back as 1.0, the check is `font scale`.
 
-With `e2e_dir` set (the folder of the E2E package, for example `qa/e2e`; a
-path inside the task's worktree: an absolute path, `~` or `..` fails the
-check and `atr doctor` warns), preflight installs that package's
-dependencies once the worktree exists and before the agent starts, when
-`node_modules` is missing or was installed from other lockfiles. The first
-lockfile found, in this order, picks the install: `npm-shrinkwrap.json` or
-`package-lock.json` (`npm ci`), `pnpm-lock.yaml` (`pnpm install
---frozen-lockfile`), `yarn.lock` (`yarn install --frozen-lockfile`, or
-`--immutable` for a Yarn 2+ lockfile), `bun.lock` / `bun.lockb` (`bun
-install --frozen-lockfile`). The install runs the package's lifecycle
-scripts as the atr user with `CI=1`, with a 15 minute timeout. atr notes a
-hash of every lockfile there and `package.json` in
-`node_modules/.atr-lockfile-sha256` (removed before each install, written
-only after one works), so a later lane on the same tree and files skips the
-install. The install runs before the workspace baseline is taken, so files
-it writes are not counted as the agent's change. A missing folder, no
-lockfile, or a failed install sends the task to `needs_attention` with check
-`e2e deps`. The check needs a `node_modules` folder: a Yarn 2+ package must
-use `nodeLinker: node-modules`, not Plug'n'Play. `atr cancel --force` or a stop
-of `atr serve` during the install kills its process tree like an agent's,
-and the agent does not start (a stop queues the task again).
-`e2e_dir` does nothing without `preflight = true` (`atr doctor` warns).
+With `e2e_dir` set (the folder of the E2E package, for example `qa/e2e`),
+preflight installs that package's dependencies once the worktree exists and
+before the agent starts, when `node_modules` is missing or was installed
+from other lockfiles.
+
+- The folder must be inside the task's worktree: an absolute path, `~` or
+  `..` fails the check (and `atr doctor` warns), and so does a folder that
+  resolves outside the worktree through a symlink.
+- The first lockfile found, in this order, picks the install:
+  `npm-shrinkwrap.json` or `package-lock.json` (`npm ci`), `pnpm-lock.yaml`
+  (`pnpm install --frozen-lockfile`), `yarn.lock` (`yarn install
+  --frozen-lockfile`, or `--immutable` for a Yarn 2+ lockfile), `bun.lock` /
+  `bun.lockb` (`bun install --frozen-lockfile`).
+- The install runs the package's lifecycle scripts as the atr user, with a
+  15 minute timeout. Its environment is cut down to `PATH`, `HOME`, locale,
+  temp and proxy variables, the package manager's own (`npm_config_*`,
+  `NODE_*`, `COREPACK_*`, `PNPM_*`, `YARN_*`, `BUN_*`, node version
+  managers), `NPM_TOKEN` and `NODE_AUTH_TOKEN`, plus `CI=1`. GitHub and bot
+  tokens are not passed to those scripts.
+- atr notes a hash of every lockfile there and `package.json` in
+  `node_modules/.atr-lockfile-sha256` (removed before each install, written
+  only after one works), so a later lane on the same tree and files skips
+  the install.
+- An install that adds uncommitted changes to the worktree which the
+  check-only guard would count (an edited tracked file, or an untracked file
+  outside the usual build artifacts; an ignored `node_modules` is fine)
+  fails the check, so the agent is never blamed for them.
+- A missing folder, no lockfile, a failed install or no `node_modules`
+  afterwards sends the task to `needs_attention` with check `e2e deps`. A
+  Yarn 2+ package must use `nodeLinker: node-modules`, not Plug'n'Play.
+- `atr cancel --force` or a stop of `atr serve` during the install kills
+  its process tree like an agent's, and the agent does not start (a stop
+  queues the task again).
+- `e2e_dir` does nothing without `preflight = true` (`atr doctor` warns).
 
 ### Simulator idle shutdown (`[proof] simulator_idle_shutdown_minutes`)
 

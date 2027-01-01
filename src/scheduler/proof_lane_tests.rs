@@ -390,5 +390,39 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
     );
     assert!(!crate::util::lock_or_recover(&fx.shared.run.inflight).contains_key("app-14-android"));
 
+    // A cancel that came before the install's pid was published: the
+    // install kills itself as soon as it starts.
+    let cell = Arc::new(Mutex::new(crate::app::KILL_CANCELLED));
+    let inst = crate::proof_preflight::HostInstaller {
+        kill: Some(cell.clone()),
+        stopped: None,
+    };
+    let started = std::time::Instant::now();
+    let e = crate::proof_preflight::Installer::install(&inst, fx.dir.path(), &["npm", "ci"])
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(30), "{e}");
+    assert!(inst.cancelled());
+    assert_eq!(*cell.lock().unwrap(), crate::app::KILL_CANCELLED);
+
+    // An install that edits a tracked file: the agent would be blamed for
+    // it, so the lane does not start.
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "mkdir -p node_modules && echo changed >> ../../README.md".into(),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let t = fx.run("app-15-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .contains("changed files in the worktree (README.md)"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 1);
+
     test_host::set(None);
 }
