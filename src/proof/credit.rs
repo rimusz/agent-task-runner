@@ -495,10 +495,11 @@ pub fn finish(
     }
     let text = std::fs::read_to_string(&rc.file).unwrap_or_default();
     let progress = parse_progress(&text, &rc.suite);
-    // The record as it is now: a resumed turn's earlier runs merged into it.
+    // Only the record still stored for this head and build. The copy from
+    // `begin` is not written back: a source edit can drop the record after
+    // this run loaded it, and this finish must not put that copy back (#701).
     let current = load(db, &rc.record_key)
-        .filter(|c| check(Some(c), &rc.head, Some(&rc.build)) == Validity::Valid)
-        .or_else(|| rc.carried.clone());
+        .filter(|c| check(Some(c), &rc.head, Some(&rc.build)) == Validity::Valid);
     let merged = merge(
         current.as_ref(),
         &progress,
@@ -723,6 +724,43 @@ mod tests {
             }
         )
         .is_none());
+    }
+
+    /// #701: a source edit drops the shared record after another run has
+    /// already copied it. That run's finish must not write the copy back.
+    #[test]
+    fn a_dropped_record_is_not_restored_from_the_copy_a_run_carried() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("state.db")).unwrap();
+        let files = dir.path().join("files");
+        fn input<'a>(key: &'a str, files: &'a Path) -> BeginIn<'a> {
+            BeginIn {
+                task_key: key,
+                repo_id: "example/app-repo",
+                lane: "ios",
+                head: Some("abc"),
+                build: Some("ios-1"),
+                files_dir: files,
+                suite: suite(),
+                rule: rule(),
+                resume: false,
+            }
+        }
+        let rc = begin(&db, input("t1", &files)).unwrap();
+        std::fs::write(
+            &rc.file,
+            "PASS full customer.smoke\nPASS full provider.smoke\n",
+        )
+        .unwrap();
+        finish(&db, &rc, "t1", 41, Some("ios-1"), false);
+
+        let rc = begin(&db, input("t2", &files)).unwrap();
+        assert_eq!(rc.carried.as_ref().unwrap().passed.len(), 2);
+        drop_record(&db, &record_key("example/app-repo", "ios"));
+        std::fs::write(&rc.file, "PASS full customer.account\n").unwrap();
+        finish(&db, &rc, "t2", 52, Some("ios-1"), false);
+        let stored = load(&db, &record_key("example/app-repo", "ios")).unwrap();
+        assert_eq!(stored.passed, vec!["full:customer.account"]);
     }
 
     /// #659: the lane's next run starts at a new head, on a resumed
