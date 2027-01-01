@@ -3569,6 +3569,8 @@ worktree_root = "{wt}"
 repo_path = "{repo}"
 repo_default_branch = "main"
 system_prompt_file = "{pf}"
+[host]
+enabled = false
 [cache]
 worktree_pool = false
 [github]
