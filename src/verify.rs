@@ -392,6 +392,13 @@ pub struct ChildOpts {
 /// Then cap build/test parallelism if the host is still busy.
 async fn admit_verify(cfg: &Config, db: &Db) -> ChildOpts {
     let host = &cfg.host;
+    // The suite itself loads the host: a test with the gate on sits here
+    // until the real load average decays, up to `verify_wait` (#697).
+    #[cfg(test)]
+    assert!(
+        !host.enabled || host.verify_wait.is_zero(),
+        "a test that runs verify must set [host] enabled = false (or verify_wait = \"0s\")"
+    );
     let started = Instant::now();
     let mut snap = crate::host::sample();
     if host.enabled && !host.verify_wait.is_zero() {
