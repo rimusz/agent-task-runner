@@ -168,8 +168,8 @@ impl Flow {
 /// (#703), in the order first seen: `FLOW: customer.smoke FAIL PASS` is a
 /// flow that failed the suite and passed its clean rerun. An attempt is
 /// `PASS`/`PASSED` or `FAIL`/`FAILED`, any case, separated by spaces,
-/// commas, slashes or arrows (`FAIL -> PASS`); `then`, `and`, `rerun` and
-/// `retry` between them are skipped, and the first other word ends the list. Markdown
+/// commas, slashes or arrows (`FAIL -> PASS`); connectives and phase labels
+/// between them are skipped (`FAIL then PASS`, `full FAIL loop1 PASS`), and the first other word ends the list. Markdown
 /// around the line is ignored, as for `VERDICT:`. A line with no attempt is
 /// not a flow. The same flow on several lines (names in any case): the last
 /// line wins.
@@ -269,7 +269,8 @@ fn parse_flow_line(raw: &str) -> Option<Flow> {
         .chars()
         .filter(|c| !matches!(c, '*' | '`' | '|'))
         .collect();
-    let name = name.trim_matches(|c: char| matches!(c, '_' | ',' | ':' | ';'));
+    // Only punctuation after the name; `_` may be part of a flow id.
+    let name = name.trim_end_matches([',', ':', ';']);
     if name.is_empty() {
         return None;
     }
@@ -281,15 +282,26 @@ fn parse_flow_line(raw: &str) -> Option<Flow> {
     {
         match attempt(w) {
             Some(pass) => attempts.push(pass),
-            None if ["then", "and", "rerun", "retry"]
-                .iter()
-                .any(|s| w.eq_ignore_ascii_case(s)) => {}
+            None if is_filler(w) => {}
             None => break,
         }
     }
     (!attempts.is_empty()).then(|| Flow {
         name: name.to_string(),
         attempts,
+    })
+}
+
+/// A word between attempts that is skipped: a connective or a phase label
+/// (`then`, `and`, `full`, `rerun`, `retry`, `loop2`, `attempt3`, `run1`).
+fn is_filler(word: &str) -> bool {
+    let w = word.to_ascii_lowercase();
+    if ["then", "and", "full", "rerun", "retry"].contains(&w.as_str()) {
+        return true;
+    }
+    ["loop", "attempt", "run"].iter().any(|p| {
+        w.strip_prefix(p)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
     })
 }
 
@@ -602,6 +614,24 @@ VERDICT: PASS";
         assert_eq!(one("Flow: the login screen failed"), None);
         assert_eq!(one("FLOW: x"), None);
         assert_eq!(one("FLOW: PASS"), None);
+        // Phase labels between attempts are skipped.
+        assert_eq!(
+            one("FLOW: x full FAIL loop1 PASS loop2 PASS")
+                .unwrap()
+                .attempts,
+            [false, true, true]
+        );
+        assert_eq!(one("FLOW: x FAIL looping PASS").unwrap().attempts, [false]);
+        // `_` is part of a flow id: `smoke_` is not `smoke`.
+        let fl = flows("FLOW: smoke FAIL\nFLOW: smoke_ PASS\nVERDICT: PASS");
+        assert_eq!(fl.len(), 2);
+        assert_eq!(
+            parse("FLOW: smoke FAIL\nFLOW: smoke_ PASS\nVERDICT: PASS")
+                .unwrap()
+                .0,
+            Verdict::Fail
+        );
+        assert_eq!(one("FLOW: smoke_, FAIL").unwrap().name, "smoke_");
         // A flow may be named like an attempt.
         assert_eq!(
             one("FLOW: fail FAIL FAIL").unwrap().attempts,
