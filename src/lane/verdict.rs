@@ -263,7 +263,10 @@ fn parse_flow_line(raw: &str) -> Option<Flow> {
     }
     let rest = line[4..].trim_start_matches(MARK);
     let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
-    let mut words = rest.trim_start_matches(MARK).split_whitespace();
+    // Not `_`: it may start a flow id (`_smoke` is not `smoke`).
+    let mut words = rest
+        .trim_start_matches(['*', '`', ' ', '\t'])
+        .split_whitespace();
     let name: String = words
         .next()?
         .chars()
@@ -293,10 +296,14 @@ fn parse_flow_line(raw: &str) -> Option<Flow> {
 }
 
 /// A word between attempts that is skipped: a connective or a phase label
-/// (`then`, `and`, `full`, `rerun`, `retry`, `loop2`, `attempt3`, `run1`).
+/// (`then`, `and`, `on`, `full`, `rerun`, `re-run`, `retry`, `loop2`,
+/// `loop 2`, `attempt3`, `run1`).
 fn is_filler(word: &str) -> bool {
     let w = word.to_ascii_lowercase();
-    if ["then", "and", "full", "rerun", "retry"].contains(&w.as_str()) {
+    let words = [
+        "then", "and", "on", "full", "re", "rerun", "retry", "loop", "attempt", "run",
+    ];
+    if words.contains(&w.as_str()) || w.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
     ["loop", "attempt", "run"].iter().any(|p| {
@@ -545,6 +552,24 @@ mod tests {
                 "{text}"
             );
         }
+        // A loop count on the agent's line cannot make it less strict
+        // than its flows.
+        for (text, want) in [
+            ("FLOW: a FAIL PASS\nVERDICT: FLAKY 5/5", "FLAKY"),
+            ("FLOW: a FAIL FAIL\nVERDICT: FAIL 3/3", "FAIL"),
+            ("FLOW: a FAIL FAIL\nVERDICT: FAIL 1/3", "FAIL"),
+        ] {
+            assert_eq!(
+                crate::lane_result::parse_proof(text),
+                Some((want.to_string(), None, None)),
+                "{text}"
+            );
+        }
+        // A stricter count still decides.
+        assert_eq!(
+            crate::lane_result::parse_proof("FLOW: a PASS\nVERDICT: PASS 2/3"),
+            Some(("FLAKY".to_string(), Some(2), Some(3)))
+        );
         // A verdict that stands keeps its loop count.
         assert_eq!(
             crate::lane_result::parse_proof("FLOW: a PASS\nVERDICT: PASS 5/5"),
@@ -622,7 +647,18 @@ VERDICT: PASS";
             [false, true, true]
         );
         assert_eq!(one("FLOW: x FAIL looping PASS").unwrap().attempts, [false]);
-        // `_` is part of a flow id: `smoke_` is not `smoke`.
+        assert_eq!(
+            one("FLOW: x PASS on re-run FAIL").unwrap().attempts,
+            [true, false]
+        );
+        assert_eq!(
+            one("FLOW: x FAIL loop 1 PASS").unwrap().attempts,
+            [false, true]
+        );
+        // `_` is part of a flow id: `_smoke` and `smoke_` are not `smoke`.
+        let text = "FLOW: _smoke FAIL\nFLOW: smoke PASS\nVERDICT: PASS";
+        assert_eq!(flows(text).len(), 2);
+        assert_eq!(parse(text).unwrap().0, Verdict::Fail);
         let fl = flows("FLOW: smoke FAIL\nFLOW: smoke_ PASS\nVERDICT: PASS");
         assert_eq!(fl.len(), 2);
         assert_eq!(

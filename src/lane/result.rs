@@ -83,6 +83,16 @@ pub fn parse_proof(text: &str) -> Option<(String, Option<u32>, Option<u32>)> {
             return Some((v.as_str().to_string(), None, None));
         }
         if let Some(found) = proof_line(&line) {
+            // With `FLOW:` lines, a loop count never makes the lane less
+            // strict than its flows (#703).
+            let flows = crate::lane_verdict::flows(text);
+            let floor = crate::lane_verdict::flows_verdict(&flows);
+            let rank = |w: &str| ["PASS", "FLAKY", "FAIL"].iter().position(|x| *x == w);
+            if let Some(f) = floor {
+                if rank(&found.0) < rank(f.as_str()) {
+                    return Some((v.as_str().to_string(), None, None));
+                }
+            }
             return Some(found);
         }
         return Some((v.as_str().to_string(), None, None));
