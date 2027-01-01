@@ -166,6 +166,7 @@ fn the_page_has_no_queue_no_task_names_no_raw_states_and_no_json() {
     assert!(page.contains("visibilitychange"), "{page}");
     assert!(page.contains("<noscript>"), "{page}");
     assert!(!frag.contains("<script"), "{frag}");
+    assert!(!frag.contains("<noscript"), "{frag}");
     assert!(!frag.contains("<!DOCTYPE"), "{frag}");
     for want in [
         "<title>atr worker mhost</title>",

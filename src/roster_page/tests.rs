@@ -330,7 +330,9 @@ fn roster_page_updates_in_place_without_fast_meta_refresh() {
     assert!(page.contains("href=\"roster\""), "{page}");
     assert!(page.contains("First item"), "no-JS page renders content");
     assert!(frag.contains("First item"), "fragment carries content");
-    assert!(!frag.contains("<script") && !frag.contains("<!DOCTYPE"));
+    assert!(
+        !frag.contains("<script") && !frag.contains("<noscript") && !frag.contains("<!DOCTYPE")
+    );
 
     f.db.item_create_for("alpha", "Updated item", "", "tg:7")
         .unwrap();

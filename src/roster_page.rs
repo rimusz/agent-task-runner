@@ -700,7 +700,7 @@ fn thread_state(t: &ThreadRow) -> String {
 pub fn render_roster_fragment(p: &Page) -> String {
     let mut h = String::with_capacity(6144);
     h.push_str(&format!(
-        "<p class=\"when\">As of {}. <span class=\"auto-note\">Updates every {REFRESH_SECS} seconds while visible.</span><noscript>JavaScript is off; tap Refresh to update.</noscript></p>\n<div class=\"cards\">\n",
+        "<p class=\"when\">As of {}. <span class=\"auto-note\">Updates every {REFRESH_SECS} seconds while visible.</span></p>\n<div class=\"cards\">\n",
         esc(&p.as_of)
     ));
     for c in &p.cards {
@@ -754,7 +754,7 @@ pub fn render_roster(p: &Page) -> String {
         &[("roster", "Refresh"), ("./", "Dashboard")],
     );
     h.push_str(
-        "<p id=\"err\" class=\"when fail\" role=\"status\" hidden></p>\n<div id=\"content\">\n",
+        "<p id=\"err\" class=\"when fail\" role=\"status\" hidden></p>\n<noscript><p class=\"when\">JavaScript is off; tap Refresh to update.</p></noscript>\n<div id=\"content\">\n",
     );
     h.push_str(&render_roster_fragment(p));
     h.push_str("</div>\n</div>\n");

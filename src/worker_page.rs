@@ -399,8 +399,8 @@ h1{font-size:1.3rem;font-weight:650;margin:0}
 h2{font-size:1rem;font-weight:650;margin:24px 0 8px}
 .top{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 12px;margin:0 0 4px}
 .pill{font-weight:650;border-radius:999px;padding:2px 12px;border:1px solid currentColor}
-.ok{color:var(--good)}.info{color:var(--info)}.warn{color:var(--warning)}.fail{color:var(--critical)}.muted{color:var(--muted)}
 .note,.when,.foot{color:var(--ink-2)}
+.ok{color:var(--good)}.info{color:var(--info)}.warn{color:var(--warning)}.fail{color:var(--critical)}.muted{color:var(--muted)}
 .when,.foot{font-size:.9rem}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:6px 16px;margin:12px 0 0}
 dl{margin:0}
@@ -429,7 +429,7 @@ pub fn render_fragment(v: &View) -> String {
         esc(&v.note)
     ));
     h.push_str(&format!(
-        "<p class=\"when\">As of {}. <span class=\"auto-note\">Updates every {REFRESH_SECS} seconds while visible.</span><noscript>JavaScript is off; use Refresh to update.</noscript> <a href=\"./\">Refresh</a></p>\n",
+        "<p class=\"when\">As of {}. <span class=\"auto-note\">Updates every {REFRESH_SECS} seconds while visible.</span> <a href=\"./\">Refresh</a></p>\n",
         esc(&v.as_of)
     ));
 
@@ -530,7 +530,7 @@ pub fn render(v: &View) -> String {
     h.push_str(&format!("<title>atr worker {}</title>\n", esc(&v.name)));
     h.push_str(&format!("<style>\n{STYLE}\n</style>\n"));
     h.push_str("<noscript><style>.auto-note{display:none}</style></noscript>\n</head>\n<body>\n");
-    h.push_str("<div class=\"page\">\n<p id=\"err\" class=\"when fail\" role=\"status\" hidden></p>\n<div id=\"content\">\n");
+    h.push_str("<div class=\"page\">\n<p id=\"err\" class=\"when fail\" role=\"status\" hidden></p>\n<noscript><p class=\"when\">JavaScript is off; use <a href=\"./\">Refresh</a> to update.</p></noscript>\n<div id=\"content\">\n");
     h.push_str(&render_fragment(v));
     h.push_str("</div>\n</div>\n");
     h.push_str(&crate::dashboard::fragment_refresh_script(REFRESH_SECS));
