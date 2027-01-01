@@ -647,6 +647,72 @@ impl HostInstaller {
     }
 }
 
+/// The package manager files copied into an install's own `HOME`: registry
+/// settings a frozen install may need, nothing else of the operator's home.
+const HOME_RC_FILES: &[&str] = &[".npmrc", ".yarnrc", ".yarnrc.yml"];
+
+/// A fresh, private `HOME` (and `TMPDIR` inside it) for one install, so a
+/// lifecycle script does not find the operator's `~/.config` (gh login,
+/// atr's env files) under `$HOME`. Removed when dropped. Not a sandbox: the
+/// script runs as the same user.
+pub struct PrivateHome(PathBuf);
+
+impl PrivateHome {
+    pub fn new(real_home: Option<&Path>) -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path =
+            std::env::temp_dir().join(format!("atr-e2e-home-{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .and_then(|()| std::fs::create_dir(path.join("tmp")))
+            .map_err(|e| format!("cannot make a home for the install: {e}"))?;
+        let home = Self(path);
+        for name in HOME_RC_FILES {
+            let Some(from) = real_home.map(|h| h.join(name)) else {
+                continue;
+            };
+            if std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+                std::fs::copy(&from, home.0.join(name))
+                    .map_err(|e| format!("cannot copy ~/{name} for the install: {e}"))?;
+            }
+        }
+        Ok(home)
+    }
+
+    #[cfg(test)]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// `HOME`, `TMPDIR` and, when none is set, the npm cache in the real
+    /// home (packages only, no credentials) so installs stay warm.
+    pub fn env(&self, real_home: Option<&Path>) -> Vec<(String, std::ffi::OsString)> {
+        let mut env = vec![
+            ("HOME".to_string(), self.0.clone().into_os_string()),
+            ("TMPDIR".to_string(), self.0.join("tmp").into_os_string()),
+        ];
+        let cache_set = std::env::var_os("npm_config_cache").is_some()
+            || std::env::var_os("NPM_CONFIG_CACHE").is_some();
+        if let (false, Some(h)) = (cache_set, real_home) {
+            env.push((
+                "npm_config_cache".to_string(),
+                h.join(".npm").into_os_string(),
+            ));
+        }
+        env
+    }
+}
+
+impl Drop for PrivateHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The environment variables an install keeps. Everything else of the
 /// `atr serve` process (GitHub and bot tokens among it) is left out:
 /// lifecycle scripts come from the pull request.
@@ -708,12 +774,15 @@ impl Installer for HostInstaller {
             }
         };
         let (program, args) = argv.split_first().ok_or("empty install command")?;
+        let real_home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = PrivateHome::new(real_home.as_deref())?;
         let mut cmd = std::process::Command::new(program);
         cmd.args(args)
             .current_dir(dir)
             .stdin(std::process::Stdio::null())
             .env_clear()
             .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(install_env_kept)))
+            .envs(home.env(real_home.as_deref()))
             .env("CI", "1");
         let out = crate::util::output_with_timeout_on(&mut cmd, INSTALL_TIMEOUT, |pid| {
             let Some(cell) = &self.kill else { return };
@@ -749,7 +818,7 @@ impl Installer for HostInstaller {
         Err(format!(
             "exited {}: {}",
             out.status,
-            crate::public_text::scrub(&shown)
+            crate::public_text::scrub(&crate::github_auth::redact_secrets(&shown))
         ))
     }
 }
@@ -764,11 +833,25 @@ pub fn tree_state(wt: &Path) -> Result<TreeState, String> {
     Ok(paths
         .into_iter()
         .map(|p| {
-            let hash = std::fs::symlink_metadata(wt.join(&p))
-                .ok()
-                .filter(|m| m.is_file())
-                .and_then(|_| std::fs::read(wt.join(&p)).ok())
-                .map(|b| sha256_hex(&b));
+            let full = wt.join(&p);
+            // Content, mode and symlink target all count, the way git sees a
+            // change.
+            let hash = std::fs::symlink_metadata(&full).ok().and_then(|m| {
+                use std::os::unix::fs::PermissionsExt;
+                if m.file_type().is_symlink() {
+                    let target = std::fs::read_link(&full).ok()?;
+                    Some(sha256_hex(format!("link:{}", target.display()).as_bytes()))
+                } else if m.is_file() {
+                    let bytes = std::fs::read(&full).ok()?;
+                    Some(format!(
+                        "{:o}:{}",
+                        m.permissions().mode() & 0o111,
+                        sha256_hex(&bytes)
+                    ))
+                } else {
+                    None
+                }
+            });
             (p, hash)
         })
         .collect())
@@ -1311,6 +1394,34 @@ mod tests {
     }
 
     #[test]
+    fn the_install_gets_its_own_home_with_only_package_manager_rc_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-home");
+        std::fs::create_dir_all(real.join(".config/gh")).unwrap();
+        std::fs::write(real.join(".config/gh/hosts.yml"), "oauth_token: x\n").unwrap();
+        std::fs::write(real.join(".npmrc"), "registry=https://registry.example\n").unwrap();
+        let home = PrivateHome::new(Some(&real)).unwrap();
+        let p = home.path().to_path_buf();
+        assert_ne!(p, real);
+        let mut names: Vec<String> = std::fs::read_dir(&p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".npmrc", "tmp"]);
+        let env = home.env(Some(&real));
+        assert_eq!(env[0], ("HOME".into(), p.clone().into_os_string()));
+        assert_eq!(env[1], ("TMPDIR".into(), p.join("tmp").into_os_string()));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        drop(home);
+        assert!(!p.exists(), "removed when dropped");
+    }
+
+    #[test]
     fn the_install_keeps_no_tokens() {
         for kept in [
             "PATH",
@@ -1351,6 +1462,15 @@ mod tests {
         let mut changed = new_changes(&before, &tree_state(&wt).unwrap());
         changed.sort();
         assert_eq!(changed, ["README.md", "made.txt", "notes.txt"]);
+        // A mode-only change counts too.
+        let before_mode = tree_state(&wt).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(wt.join("made.txt"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(
+            new_changes(&before_mode, &tree_state(&wt).unwrap()),
+            ["made.txt"]
+        );
         assert!(restore_paths(&wt, &changed).is_empty());
         assert_eq!(
             std::fs::read_to_string(wt.join("README.md")).unwrap(),

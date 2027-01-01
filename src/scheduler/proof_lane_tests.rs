@@ -425,6 +425,32 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         "a killed install publishes no pid"
     );
 
+    // The install runs with its own HOME, not the operator's, and no GitHub
+    // token in its environment.
+    let seen = fx.dir.path().join("install-env.txt");
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "echo \"$HOME|${{GH_TOKEN:-none}}\" > '{}'; mkdir -p node_modules",
+                seen.display()
+            ),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let _ = fx.run("app-16-android").await;
+    let line = std::fs::read_to_string(&seen).unwrap();
+    let (home, token) = line.trim().split_once('|').unwrap();
+    assert_ne!(Some(home.to_string()), std::env::var("HOME").ok());
+    assert!(home.contains("atr-e2e-home-"), "{home}");
+    assert!(
+        !Path::new(home).exists(),
+        "the install's home is removed after it"
+    );
+    assert_eq!(token, "none");
+    assert_eq!(fx.runs(), 2, "that lane starts");
+
     // An install that edits a tracked file: the agent would be blamed for
     // it, so the lane does not start.
     test_host::set(Some(test_host::Host {
@@ -444,7 +470,7 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         "{}",
         t.result_text
     );
-    assert_eq!(fx.runs(), 1);
+    assert_eq!(fx.runs(), 2);
     let wt15 = PathBuf::from(t.worktree.clone().unwrap());
     assert_eq!(
         std::fs::read_to_string(wt15.join("README.md")).unwrap(),
@@ -465,7 +491,7 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         "{}",
         t.result_text
     );
-    assert_eq!(fx.runs(), 1, "the agent must not start on a retry either");
+    assert_eq!(fx.runs(), 2, "the agent must not start on a retry either");
 
     test_host::set(None);
 }

@@ -2794,7 +2794,12 @@ from other lockfiles.
   temp and proxy variables, the package manager's own (`npm_config_*`,
   `NODE_*`, `COREPACK_*`, `PNPM_*`, `YARN_*`, `BUN_*`, node version
   managers), `NPM_TOKEN` and `NODE_AUTH_TOKEN`, plus `CI=1`. GitHub and bot
-  tokens are not passed to those scripts.
+  tokens are not passed to those scripts. `HOME` is a fresh private folder
+  (removed afterwards) holding only copies of `~/.npmrc`, `~/.yarnrc` and
+  `~/.yarnrc.yml`, with `TMPDIR` inside it and the npm cache still in
+  `~/.npm`, so the operator's `~/.config` (gh login, atr's env files) is not
+  under `$HOME`. This is not a sandbox: the scripts run as the atr user.
+  Install output kept in the reason has tokens redacted.
 - atr notes a hash of every lockfile there and `package.json` in
   `node_modules/.atr-lockfile-sha256` (removed before each install, written
   only after one works), so a later lane on the same tree and files skips
