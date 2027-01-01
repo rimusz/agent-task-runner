@@ -3608,14 +3608,42 @@ fn ensure_e2e_deps(
     else {
         return Ok(true);
     };
-    let checked = dir.and_then(|dir| {
-        crate::proof_preflight::ensure_e2e_deps(&crate::proof_preflight::HostInstaller, &dir)
-    });
-    // An install can take minutes; a task cancelled meanwhile stays as the
-    // cancel left it, and its agent never starts.
+    // The install can take minutes: its pid goes on the task's in-flight
+    // kill cell, so a force-cancel or a stop of `atr serve` kills it like an
+    // agent. A run started without a dispatcher entry (tests call
+    // `run_claimed` directly) owns one until the install is over.
+    let (kill, _own_entry) = {
+        let mut map = crate::util::lock_or_recover(&shared.run.inflight);
+        if let Some(slot) = map.get(key) {
+            (slot.kill.clone(), None)
+        } else {
+            let kill = Arc::new(Mutex::new(None));
+            map.insert(
+                key.to_string(),
+                InFlight {
+                    provider: prep.provider.name.clone(),
+                    pid: 0,
+                    run_id: 0,
+                    kill: kill.clone(),
+                    shadow: prep.task.shadow,
+                },
+            );
+            let own = InflightSlot {
+                shared: shared.clone(),
+                key: key.to_string(),
+                kill: kill.clone(),
+            };
+            (kill, Some(own))
+        }
+    };
+    let installer = crate::proof_preflight::HostInstaller { kill: Some(kill) };
+    let checked = dir.and_then(|dir| crate::proof_preflight::ensure_e2e_deps(&installer, &dir));
+    // A task cancelled meanwhile stays as the cancel left it, and one that
+    // a stop of `atr serve` interrupted is queued again by the stop: neither
+    // starts its agent or is sent to needs_attention.
     let status = shared.db.get_task(key)?.map(|t| t.status);
-    if status.as_deref() != Some("running") {
-        tracing::info!(%key, ?status, "e2e deps: the task is no longer running; not starting it");
+    if shared.run.is_stopping() || status.as_deref() != Some("running") {
+        tracing::info!(%key, ?status, "e2e deps: the task was cancelled or atr is stopping; not starting it");
         return Ok(false);
     }
     match checked {
@@ -3627,8 +3655,13 @@ fn ensure_e2e_deps(
         Err(failure) => {
             let why = failure.reason(key, &crate::telegram::alert::short_hostname());
             preflight_failed(shared, &prep.cfg, key, &prep.task, &why)?;
-            // The worktree exists now: mark it released like a parked
-            // tree, so a pool slot handed on does not stay named here.
+            // The worktree exists now: record it for the task's next turn
+            // and mark it released like a parked tree, so a pool slot
+            // handed on does not stay named here.
+            shared
+                .db
+                .set_worktree(key, &wt.display().to_string())
+                .or_log("db.set_worktree");
             shared
                 .db
                 .release_parked_slot(key, wt)

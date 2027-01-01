@@ -470,6 +470,17 @@ const OUTPUT_TICK: Duration = Duration::from_millis(25);
 ///
 /// Unix only, like the runner: the pipes are read with `poll(2)`.
 pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output> {
+    output_with_timeout_on(cmd, timeout, |_| {})
+}
+
+/// [`output_with_timeout`], telling `spawned` the pid of the command (also
+/// its process group) as soon as it runs, so a caller can publish it for a
+/// cancel to kill.
+pub fn output_with_timeout_on(
+    cmd: &mut Command,
+    timeout: Duration,
+    spawned: impl FnOnce(u32),
+) -> Result<std::process::Output> {
     use std::os::unix::process::CommandExt;
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -477,6 +488,7 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::
     let name = command_name(cmd);
     let mut child = retry_exec_busy(|| cmd.spawn())?;
     let group = child.id();
+    spawned(group);
     let mut pipes = Capture::new(child.stdout.take(), child.stderr.take());
     let started = std::time::Instant::now();
     let mut exited = None;

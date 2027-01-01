@@ -2794,8 +2794,9 @@ install. The install runs before the workspace baseline is taken, so files
 it writes are not counted as the agent's change. A missing folder, no
 lockfile, or a failed install sends the task to `needs_attention` with check
 `e2e deps`. The check needs a `node_modules` folder: a Yarn 2+ package must
-use `nodeLinker: node-modules`, not Plug'n'Play. A task cancelled during the
-install does not start its agent (the install itself runs to its end).
+use `nodeLinker: node-modules`, not Plug'n'Play. `atr cancel --force` or a stop
+of `atr serve` during the install kills its process tree like an agent's,
+and the agent does not start (a stop queues the task again).
 `e2e_dir` does nothing without `preflight = true` (`atr doctor` warns).
 
 ### Simulator idle shutdown (`[proof] simulator_idle_shutdown_minutes`)

@@ -274,6 +274,9 @@ pub(crate) mod test_host {
         /// `node_modules` and counts the install.
         pub install_error: Option<String>,
         pub installs: usize,
+        /// A real command to run instead of the package manager, through
+        /// the real spawn (pid published for a cancel).
+        pub install_argv: Option<Vec<String>>,
     }
 
     pub static HOST: Mutex<Option<Host>> = Mutex::new(None);
@@ -295,6 +298,10 @@ pub(crate) mod test_host {
         }
         h.installs += 1;
         Some(std::fs::create_dir_all(dir.join("node_modules")).map_err(|e| e.to_string()))
+    }
+
+    pub fn install_argv() -> Option<Vec<String>> {
+        get().and_then(|h| h.install_argv)
     }
 
     pub fn installs() -> usize {
@@ -550,7 +557,12 @@ fn fingerprint(files: &[(&str, Vec<u8>)]) -> String {
 }
 
 /// Installs with the package manager on this host's `PATH`.
-pub struct HostInstaller;
+#[derive(Default)]
+pub struct HostInstaller {
+    /// The task's in-flight kill cell: holds the install's pid while it
+    /// runs, so a force-cancel or a stop of `atr serve` kills its tree.
+    pub kill: Option<std::sync::Arc<std::sync::Mutex<Option<u32>>>>,
+}
 
 /// Long enough for a cold `npm ci` of a large E2E package.
 const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -558,17 +570,32 @@ const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 *
 impl Installer for HostInstaller {
     fn install(&self, dir: &Path, argv: &[&str]) -> Result<(), String> {
         #[cfg(test)]
-        if let Some(done) = test_host::install(dir) {
-            return done;
-        }
+        let over = test_host::install_argv();
+        #[cfg(test)]
+        let argv: Vec<&str> = match &over {
+            Some(v) => v.iter().map(String::as_str).collect(),
+            None => {
+                if let Some(done) = test_host::install(dir) {
+                    return done;
+                }
+                argv.to_vec()
+            }
+        };
         let (program, args) = argv.split_first().ok_or("empty install command")?;
         let mut cmd = std::process::Command::new(program);
         cmd.args(args)
             .current_dir(dir)
             .stdin(std::process::Stdio::null())
             .env("CI", "1");
-        let out = crate::util::output_with_timeout(&mut cmd, INSTALL_TIMEOUT)
-            .map_err(|e| format!("{e:#}"))?;
+        let set = |pid: Option<u32>| {
+            if let Some(cell) = &self.kill {
+                *crate::util::lock_or_recover(cell) = pid;
+            }
+        };
+        let out =
+            crate::util::output_with_timeout_on(&mut cmd, INSTALL_TIMEOUT, |pid| set(Some(pid)));
+        set(None);
+        let out = out.map_err(|e| format!("{e:#}"))?;
         if out.status.success() {
             return Ok(());
         }

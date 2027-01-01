@@ -308,6 +308,12 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
     );
     assert_eq!(fx.runs(), 0, "the agent must not start");
     // The worktree exists by then: it is marked released like a parked one.
+    assert!(
+        t.worktree
+            .as_deref()
+            .is_some_and(|w| w.ends_with("app-11-android")),
+        "{t:?}"
+    );
     assert_eq!(
         fx.shared
             .db
@@ -336,6 +342,53 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         t.result_text
     );
     assert_eq!(fx.runs(), 1);
+
+    // A force-cancel during a long install kills the install's tree, and the
+    // agent never starts.
+    let pid_file = fx.dir.path().join("install.pid");
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo $$ > '{}'; exec sleep 60", pid_file.display()),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let canceller = {
+        let shared = fx.shared.clone();
+        let pid_file = pid_file.clone();
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    break pid;
+                }
+                assert!(std::time::Instant::now() < end, "the install never started");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            shared.cancel("app-14-android", true).unwrap();
+            pid
+        })
+    };
+    let started = std::time::Instant::now();
+    let t = fx.run("app-14-android").await;
+    let pid = canceller.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the install was not killed"
+    );
+    assert_eq!(t.status, "failed", "{t:?}");
+    assert_eq!(fx.runs(), 1, "the agent must not start");
+    // SAFETY: signal 0 only checks that the pid exists.
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "the install is still running"
+    );
+    assert!(!crate::util::lock_or_recover(&fx.shared.run.inflight).contains_key("app-14-android"));
 
     test_host::set(None);
 }
