@@ -120,7 +120,9 @@ cli = "{cli}"
             .unwrap();
         db.set_status(key, "running").unwrap();
         let provider = self.cfg.provider("claude").unwrap().clone();
-        run_claimed(self.shared.clone(), key.into(), provider)
+        // Boxed: the whole scheduler future on the test thread's stack
+        // overflows it.
+        Box::pin(run_claimed(self.shared.clone(), key.into(), provider))
             .await
             .unwrap();
         db.get_task(key).unwrap().unwrap()
@@ -135,7 +137,17 @@ fn host(androids: &[&str], builds: &[(&str, &str, &str)]) -> test_host::Host {
             .iter()
             .map(|(d, i, b)| (d.to_string(), i.to_string(), b.to_string()))
             .collect(),
+        ..test_host::Host::default()
     }
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let st = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?}");
 }
 
 /// The fake host is process-wide, so the tests that set it take this lock.
@@ -191,6 +203,24 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         "{}",
         t.result_text
     );
+
+    // A font_scale that stays at 1.3 after the reset (#697).
+    test_host::set(Some(test_host::Host {
+        font_scales: vec![("emulator-5554".into(), "1.3".into())],
+        ..host(
+            &["emulator-5554"],
+            &[("emulator-5554", "com.example.app", "android-1")],
+        )
+    }));
+    let t = fx.run("app-10-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .contains(": font scale: font_scale on emulator-5554 reads \"1.3\""),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 0);
 
     // The env file appears: the lane runs.
     std::fs::create_dir_all(fx.repo.join("mobile")).unwrap();
@@ -275,6 +305,285 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         &crate::proof_credit::record_key("o/app", "android"),
     )
     .is_none());
+    // --- E2E dependencies (#697): installed in the worktree before the run.
+    let fx = Fixture::new("[proof.repo.app]\npreflight = true\ne2e_dir = \"qa/e2e\"\n");
+    test_host::set(Some(host(&["emulator-5554"], &[])));
+    let t = fx.run("app-11-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains(": e2e deps: ")
+            && t.result_text.contains("qa/e2e is missing in the worktree"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 0, "the agent must not start");
+    // The worktree exists by then: it is marked released like a parked one.
+    assert!(
+        t.worktree
+            .as_deref()
+            .is_some_and(|w| w.ends_with("app-11-android")),
+        "{t:?}"
+    );
+    assert_eq!(
+        fx.shared
+            .db
+            .meta_get("slot_released:app-11-android")
+            .unwrap()
+            .as_deref(),
+        t.worktree.as_deref()
+    );
+    std::fs::create_dir_all(fx.repo.join("qa/e2e")).unwrap();
+    std::fs::write(fx.repo.join("qa/e2e/package-lock.json"), "{}\n").unwrap();
+    git(&fx.repo, &["add", "qa/e2e/package-lock.json"]);
+    git(&fx.repo, &["commit", "-qm", "e2e lockfile"]);
+    let _ = fx.run("app-12-android").await;
+    assert_eq!(fx.runs(), 1);
+    assert_eq!(test_host::installs(), 1);
+    // The install fails: the lane does not start.
+    test_host::set(Some(test_host::Host {
+        install_error: Some("exited 1: npm ERR! nope".into()),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let t = fx.run("app-13-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains("`npm ci` in ") && t.result_text.contains("npm ERR! nope"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 1);
+
+    // A force-cancel during a long install kills the install's tree, and the
+    // agent never starts.
+    let pid_file = fx.dir.path().join("install.pid");
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo $$ > '{}'; exec sleep 60", pid_file.display()),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let canceller = {
+        let shared = fx.shared.clone();
+        let pid_file = pid_file.clone();
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    break pid;
+                }
+                assert!(std::time::Instant::now() < end, "the install never started");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            shared.cancel("app-14-android", true).unwrap();
+            pid
+        })
+    };
+    let started = std::time::Instant::now();
+    let t = fx.run("app-14-android").await;
+    let pid = canceller.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the install was not killed"
+    );
+    assert_eq!(t.status, "failed", "{t:?}");
+    assert_eq!(fx.runs(), 1, "the agent must not start");
+    // SAFETY: signal 0 only checks that the pid exists.
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "the install is still running"
+    );
+    assert!(!crate::util::lock_or_recover(&fx.shared.run.inflight).contains_key("app-14-android"));
+
+    // A cancel that came before the install's pid was published: the
+    // install (a long sleep here) kills itself as soon as it starts.
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec!["sleep".into(), "60".into()]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let cell = Arc::new(Mutex::new(crate::app::KILL_CANCELLED));
+    let inst = crate::proof_preflight::HostInstaller {
+        kill: Some(cell.clone()),
+        stopped: None,
+    };
+    let started = std::time::Instant::now();
+    let e = crate::proof_preflight::Installer::install(&inst, fx.dir.path(), &["npm", "ci"])
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(30), "{e}");
+    assert!(inst.cancelled());
+    assert_eq!(*cell.lock().unwrap(), crate::app::KILL_CANCELLED);
+    // A task that is no longer running when the pid is published (its
+    // cancel dropped the entry before this step made a new cell): the
+    // install kills itself too.
+    let cell = Arc::new(Mutex::new(None));
+    let inst = crate::proof_preflight::HostInstaller {
+        kill: Some(cell.clone()),
+        stopped: Some(Box::new(|| true)),
+    };
+    let started = std::time::Instant::now();
+    let e = crate::proof_preflight::Installer::install(&inst, fx.dir.path(), &["npm", "ci"])
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(30), "{e}");
+    assert_eq!(
+        *cell.lock().unwrap(),
+        None,
+        "a killed install publishes no pid"
+    );
+
+    // The install runs with its own HOME, not the operator's, and no GitHub
+    // token in its environment.
+    let seen = fx.dir.path().join("install-env.txt");
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "echo \"$HOME|${{GH_TOKEN:-none}}|$NODE_ENV\" > '{}'; mkdir -p node_modules",
+                seen.display()
+            ),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let _ = fx.run("app-16-android").await;
+    let line = std::fs::read_to_string(&seen).unwrap();
+    let mut parts = line.trim().split('|');
+    let (home, token, node_env) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    assert_eq!(node_env, "development", "devDependencies stay in");
+    assert_ne!(Some(home.to_string()), std::env::var("HOME").ok());
+    assert!(home.contains("atr-e2e-home-"), "{home}");
+    assert!(
+        !Path::new(home).exists(),
+        "the install's home is removed after it"
+    );
+    assert_eq!(token, "none");
+    assert_eq!(fx.runs(), 2, "that lane starts");
+
+    // An install that edits a tracked file: the agent would be blamed for
+    // it, so the lane does not start.
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "mkdir -p node_modules && echo changed >> ../../README.md".into(),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let t = fx.run("app-15-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .contains("changed files in the worktree (README.md)")
+            && t.result_text.contains("They were put back."),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 2);
+    let wt15 = PathBuf::from(t.worktree.clone().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(wt15.join("README.md")).unwrap(),
+        "test repo\n"
+    );
+    assert!(!wt15
+        .join("qa/e2e/node_modules")
+        .join(crate::proof_preflight::DEPS_STAMP)
+        .exists());
+    // A retry of the same task on the same tree installs and checks again:
+    // the agent still does not start.
+    fx.shared.db.set_status("app-15-android", "queued").unwrap();
+    let t = fx.run("app-15-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .contains("changed files in the worktree (README.md)"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 2, "the agent must not start on a retry either");
+
+    // An install that edits a tracked file and then fails: checked and put
+    // back all the same, and a clean retry starts the lane.
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "echo broken >> ../../README.md; exit 1".into(),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let t = fx.run("app-17-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains("failed: exited")
+            && t.result_text
+                .contains("changed files in the worktree (README.md)")
+            && t.result_text.contains("They were put back."),
+        "{}",
+        t.result_text
+    );
+    let wt17 = PathBuf::from(t.worktree.clone().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(wt17.join("README.md")).unwrap(),
+        "test repo\n"
+    );
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "mkdir -p node_modules".into(),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    fx.shared.db.set_status("app-17-android", "queued").unwrap();
+    let _ = fx.run("app-17-android").await;
+    assert_eq!(fx.runs(), 3, "the clean retry starts the lane");
+
+    // git status cannot be read before the install: nothing is installed
+    // and the tree is left as it is.
+    let marker = fx.dir.path().join("installed-anyway");
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("touch '{}'; mkdir -p node_modules", marker.display()),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let t = fx.run("app-18-android").await;
+    assert_eq!(fx.runs(), 4, "a first lane on that tree runs");
+    std::fs::remove_file(&marker).unwrap();
+    let wt18 = PathBuf::from(t.worktree.clone().unwrap());
+    let index = std::process::Command::new("git")
+        .args(["rev-parse", "--git-path", "index"])
+        .current_dir(&wt18)
+        .output()
+        .unwrap();
+    let index = wt18.join(String::from_utf8_lossy(&index.stdout).trim());
+    std::fs::remove_dir_all(wt18.join("qa/e2e/node_modules")).unwrap();
+    std::fs::write(&index, "not an index").unwrap();
+    fx.shared.db.set_status("app-18-android", "queued").unwrap();
+    let t = fx.run("app-18-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .contains("cannot read git status before the install, so nothing was installed"),
+        "{}",
+        t.result_text
+    );
+    assert!(
+        !marker.exists(),
+        "nothing may be installed without a snapshot"
+    );
+    assert_eq!(fx.runs(), 4);
+
     test_host::set(None);
 }
 
@@ -361,4 +670,126 @@ echo '{{"type":"result","subtype":"success","result":"VERDICT: FLAKY 1/2","usage
         "an older PASS must not stay on a source edit the kill-switch stopped"
     );
     test_host::set(None);
+}
+
+/// GitHub is down, so this lane has no pull-request head and the fresh tree
+/// clears the start note. The agent commits and says PASS. The next start
+/// keeps the worktree: without a stored pin, `HEAD` is that commit, the tree
+/// looks clean, and the PASS would count (#701).
+#[tokio::test]
+async fn a_follow_up_after_an_agent_commit_cannot_pass() {
+    let fx = Fixture::new("");
+    let root = fx.dir.path().display();
+    script(
+        &fx.dir.path().join("fake-claude"),
+        &format!(
+            r#"#!/bin/sh
+set -e
+D='{root}'
+cat > "$D/prompt.txt"
+if [ ! -f "$D/runs" ]; then
+  printf 'edited\n' >> README.md
+  git add README.md
+  git -c user.email=atr@example.test -c user.name=atr commit -m 'agent edited source'
+fi
+echo run >> "$D/runs"
+echo '{{"type":"system","subtype":"init","session_id":"sess-proof-1"}}'
+echo '{{"type":"result","subtype":"success","result":"VERDICT: PASS proof done","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+"#
+        ),
+    );
+    let key = "app-21-android";
+    let db = &fx.shared.db;
+    db.upsert_task(key, &fx.repo.display().to_string(), Some(21))
+        .unwrap();
+    db.enqueue_message(key, "prove the issue", "github")
+        .unwrap();
+    db.set_status(key, "running").unwrap();
+    let provider = fx.cfg.provider("claude").unwrap().clone();
+    Box::pin(run_claimed(fx.shared.clone(), key.into(), provider.clone()))
+        .await
+        .unwrap();
+    let t = db.get_task(key).unwrap().unwrap();
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains("(source_modified)"),
+        "the commit must not pass: {}",
+        t.result_text
+    );
+    assert!(t.result_text.contains("README.md"), "{}", t.result_text);
+    assert!(
+        !t.result_text.contains("VERDICT: PASS"),
+        "the model's PASS must not replace the report: {}",
+        t.result_text
+    );
+    assert!(
+        !crate::lane_result::all(db).contains_key(key),
+        "the first run must not store a PASS"
+    );
+    assert_eq!(fx.runs(), 1, "the agent ran once");
+    let wt = PathBuf::from(t.worktree.clone().expect("the worktree is kept"));
+    let head = git_stdout(&wt, &["rev-parse", "HEAD"]);
+    let parent = git_stdout(&wt, &["rev-parse", "HEAD^"]);
+    let pin = db
+        .meta_get(&crate::proof_tree::pin_meta_key(key))
+        .unwrap()
+        .expect("the head under test is stored before the agent runs");
+    assert_eq!(
+        pin, parent,
+        "the pin stays on the commit from before the agent"
+    );
+    assert_ne!(pin, head);
+    assert!(
+        git_stdout(&wt, &["status", "--porcelain"]).is_empty(),
+        "the follow-up hole is a clean commit, not an uncommitted edit"
+    );
+
+    db.enqueue_message(key, "a later comment", "github")
+        .unwrap();
+    db.set_status(key, "running").unwrap();
+    Box::pin(run_claimed(fx.shared.clone(), key.into(), provider))
+        .await
+        .unwrap();
+    let t = db.get_task(key).unwrap().unwrap();
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.starts_with("Not started:"),
+        "the follow-up must not start: {}",
+        t.result_text
+    );
+    assert!(
+        t.result_text.contains("already differs"),
+        "{}",
+        t.result_text
+    );
+    assert!(t.result_text.contains("README.md"), "{}", t.result_text);
+    assert!(
+        !t.result_text.contains("VERDICT: PASS"),
+        "a follow-up must not store the model's PASS: {}",
+        t.result_text
+    );
+    assert!(
+        !crate::lane_result::all(db).contains_key(key),
+        "a follow-up must not store a PASS"
+    );
+    assert_eq!(fx.runs(), 1, "the agent must not run again");
+    let pin_again = db
+        .meta_get(&crate::proof_tree::pin_meta_key(key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pin_again, pin, "a refused start must not move the pin");
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

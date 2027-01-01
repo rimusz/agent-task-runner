@@ -90,6 +90,11 @@ pub struct InFlight {
     pub shadow: bool,
 }
 
+/// What a force-cancel leaves in a `kill` cell: `Some(0)`, never a real
+/// pid. A child published into the cell later (the E2E install, #697)
+/// sees it and kills itself, so a cancel that came first is not lost.
+pub const KILL_CANCELLED: Option<u32> = Some(0);
+
 /// Process-wide state of one atr: the config, the state db, and the
 /// in-process parts in [`state`] (#557).
 pub struct Shared {
@@ -852,13 +857,12 @@ impl Shared {
                 bail!("task {key} is running; re-run with --force to kill the live process group");
             }
             tracing::warn!(task = %key, "force-cancel live run");
-            let pid = info
-                .kill
-                .lock()
-                .ok()
-                .and_then(|g| *g)
-                .filter(|p| *p > 0)
-                .unwrap_or(info.pid);
+            let pid = {
+                let mut cell = crate::util::lock_or_recover(&info.kill);
+                let pid = cell.filter(|p| *p > 0).unwrap_or(info.pid);
+                *cell = KILL_CANCELLED;
+                pid
+            };
             if pid > 0 {
                 terminate_tree_now(pid);
             }

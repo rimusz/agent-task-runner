@@ -452,6 +452,7 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[proof.repo.<name>] env_file` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 - `[proof.repo.<name>] ios_bundle_id` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 - `[proof.repo.<name>] android_package` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] e2e_dir` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 
 **Also documented here** (in the section, not as an assignment in the example file)
 - `[labels.<name>] max_tokens` — [[labels.<name>]](#per-task-kill-switch)
@@ -2118,8 +2119,11 @@ roster it is 404, there is no link, and the other pages are unchanged.
   stopped it.
 - **On a phone** it is one column with no sideways scroll. Open it in the
   phone's browser and use "Add to Home Screen"; it then opens like an app.
-  `/roster` reloads every 30 seconds. A thread page does not, so it keeps your
-  place; tap Refresh.
+  `/roster` updates in place every 30 seconds from `/roster?fragment=1` while
+  the tab is visible (pausing when hidden via `visibilitychange` and refreshing
+  once when visible again, with no full page reload); without JavaScript it
+  still renders in full with the Refresh link. A thread page does not
+  auto-update, so it keeps your place; tap Refresh.
 - **Who can read it:** whoever can read the dashboard. It has no login of its
   own, and it answers on the same listeners (`listen`, `[dashboard] bind`) with
   the same `Host` check. It shows chat ids and the full text the bots write to
@@ -2689,6 +2693,7 @@ preflight = false            # check the host before a proof lane starts
 env_file = ""                # the env file the lane needs: absolute, or relative to the repo checkout
 ios_bundle_id = ""           # the Dev Client's iOS bundle id (preflight, carry_over)
 android_package = ""         # the Dev Client's Android package (preflight, carry_over)
+e2e_dir = ""                 # E2E package preflight installs from its lockfile; relative to the worktree
 ```
 
 ### Loop count by cost (`[proof] loop_count_*`)
@@ -2767,6 +2772,69 @@ app-repo-12-ios on host-a: simulator: no iOS simulator is booted. The lane
 was not started.` Fix the host and retry the task. `ATR_SIMCTL=off` /
 `ATR_ADB=off` make the device checks fail on that host. With preflight on,
 keep a simulator booted: the idle shutdown only stops the ones atr booted.
+
+On an Android lane, preflight also sets `font_scale` back to `1.0` on every
+Android emulator or device that is up, a plugged-in phone included, (`adb shell settings put system
+font_scale 1.0`) and reads it back: a larger scale left by an earlier task
+pushes dialogs and menu items under the navigation bar. When the reset fails
+or does not read back as 1.0, the check is `font scale`.
+
+With `e2e_dir` set (the folder of the E2E package, for example `qa/e2e`),
+preflight installs that package's dependencies once the worktree exists and
+before the agent starts, when `node_modules` is missing or was installed
+from other lockfiles.
+
+- The folder must be inside the task's worktree: an absolute path, `~` or
+  `..` fails the check (and `atr doctor` warns), and so does a folder that
+  resolves outside the worktree through a symlink.
+- The first lockfile found, in this order, picks the install:
+  `npm-shrinkwrap.json` or `package-lock.json` (`npm ci`), `pnpm-lock.yaml`
+  (`pnpm install --frozen-lockfile`), `yarn.lock` (`yarn install
+  --frozen-lockfile`, or `--immutable` for a Yarn 2+ lockfile), `bun.lock` /
+  `bun.lockb` (`bun install --frozen-lockfile`).
+- The install runs the package's lifecycle scripts as the atr user, with a
+  15 minute timeout. Its environment is cut down to `PATH`, `HOME`, locale,
+  temp and proxy variables, the package manager's own (`npm_config_*`,
+  `NODE_*`, `COREPACK_*`, `PNPM_*`, `YARN_*`, `BUN_*`, node version
+  managers), `NPM_TOKEN` and `NODE_AUTH_TOKEN`, plus `CI=1`. devDependencies
+  are always installed: `NODE_ENV=development`, `npm_config_include=dev` and
+  `YARN_PRODUCTION=false` are set, and `npm_config_production`, `_omit` and
+  `_only` of the atr process are dropped. GitHub and bot
+  tokens are not passed to those scripts. `HOME` is a fresh private folder
+  (removed afterwards) holding only copies of `~/.npmrc`, `~/.yarnrc` and
+  `~/.yarnrc.yml`, with `TMPDIR` inside it and the npm cache still in
+  `~/.npm`, so the operator's `~/.config` (gh login, atr's env files) is not
+  under `$HOME`. This is not a sandbox: the scripts run as the atr user.
+  Install output kept in the reason has tokens, URL credentials and npm
+  `_authToken` / `_auth` / `_password` values redacted.
+- atr notes a hash of every lockfile there and `package.json` in
+  `node_modules/.atr-lockfile-sha256` (removed before each install, written
+  only after one works), so a later lane on the same tree and files skips
+  the install.
+- An install that changes uncommitted paths the check-only guard would
+  count (an edited tracked file, a file that was already dirty edited again,
+  or an untracked file outside the usual build artifacts; an ignored
+  `node_modules` is fine) fails the check, so the agent is never blamed for
+  them. atr puts those paths back (a file git has at HEAD is checked out
+  from HEAD, any other is removed) and writes no note, so a retry installs
+  and checks again. This runs after every install attempt, one that failed,
+  timed out or was killed included. A path atr could not put back is
+  remembered in the git dir, and the next attempt fails until it is clean.
+  When `git status` cannot be read before the install, nothing is installed
+  and the check fails. Whatever sits at the note's path after an install is
+  removed; atr writes its own note only once every check passed. A workspace that is not a git tree skips this check.
+- A lockfile or `package.json` must be a regular file of at most 64 MB.
+  `node_modules` must be absent or a real folder, not a symlink, and the
+  note is read only as a small regular file (a symlink is removed, never
+  followed). A note the checkout itself carries (in HEAD or the index) is
+  never trusted: the install runs.
+- A missing folder, no lockfile, a failed install or no `node_modules`
+  afterwards sends the task to `needs_attention` with check `e2e deps`. A
+  Yarn 2+ package must use `nodeLinker: node-modules`, not Plug'n'Play.
+- `atr cancel --force` or a stop of `atr serve` during the install kills
+  its process tree like an agent's, and the agent does not start (a stop
+  queues the task again).
+- `e2e_dir` does nothing without `preflight = true` (`atr doctor` warns).
 
 ### Simulator idle shutdown (`[proof] simulator_idle_shutdown_minutes`)
 

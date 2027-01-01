@@ -6,12 +6,16 @@
 //! Off by default: with no `[[telegram.bot]]` both answer 404 and the other
 //! pages are served byte for byte as before ([`with_link`]).
 //!
-//! Read-only HTML built here, like [`crate::worker_page`]: no script, no form
-//! and no JSON route. `dashboard::roster` decides who may read it, by the
-//! same rule as `dashboard.json`. [`cards`] and [`thread`] read the state db
-//! and blank secret values, [`render_roster`] and [`render_thread`] only
-//! escape and lay out. The layout is one column on a phone, and long words
-//! wrap, so nothing scrolls sideways.
+//! Read-only server-rendered HTML built here, like [`crate::worker_page`]: no
+//! form and no JSON route. Without JavaScript `/roster` still renders in full
+//! with a manual Refresh link; with JavaScript a small inline script fetches
+//! `/roster?fragment=1` every 30 seconds while visible (pausing on
+//! `visibilitychange`) instead of reloading the whole page. A thread page
+//! never refreshes automatically. `dashboard::roster` decides who may read it,
+//! by the same rule as `dashboard.json`. [`cards`] and [`thread`] read the
+//! state db and blank secret values, [`render_roster`] and [`render_thread`]
+//! only escape and lay out. The layout is one column on a phone, and long
+//! words wrap, so nothing scrolls sideways.
 
 use crate::app::Shared;
 use crate::bot_mail::{BotMessage, BotThread, State};
@@ -34,9 +38,10 @@ const ALL: usize = i64::MAX as usize;
 const THREADS: usize = 30;
 /// Longest one-line text (a title, a reminder), in characters.
 const LINE_MAX: usize = 200;
-/// Seconds between reloads of the roster page. A thread page never reloads by
-/// itself: it is read from top to bottom.
-const RELOAD_SECS: u32 = 30;
+/// Seconds between in-place updates of the roster page while the tab is
+/// visible. A thread page never updates by itself: it is read from top to
+/// bottom.
+const REFRESH_SECS: u32 = 30;
 
 /// One line of a list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -571,6 +576,7 @@ a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:2px}
 .top nav{display:flex;flex-wrap:wrap;gap:0 14px;margin-left:auto}
 .top nav a{display:inline-flex;align-items:center;min-height:44px}
 .when{color:var(--ink-2);font-size:.88rem;margin:8px 0 12px}
+.fail{color:var(--critical)}
 h2{font-size:1.05rem;margin:26px 0 10px}
 h3{color:var(--muted);font-size:.8rem;text-transform:uppercase;letter-spacing:.04em;margin:14px 0 2px}
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:10px;align-items:start}
@@ -620,20 +626,21 @@ fn mark(level: &str) -> String {
 /// `<head>` and the top bar. `nav` are (href, words). The links are relative,
 /// so a path prefix of a proxy in front holds. An app saved to a home screen
 /// has no browser bar: the links are its way back and its reload.
-fn open(title: &str, reload: bool, nav: &[(&str, &str)]) -> String {
+fn open(title: &str, auto_update: bool, nav: &[(&str, &str)]) -> String {
     let mut h = String::with_capacity(8192);
     h.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n");
     h.push_str("<meta name=\"mobile-web-app-capable\" content=\"yes\">\n<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\n<meta name=\"apple-mobile-web-app-title\" content=\"atr roster\">\n");
     h.push_str("<meta name=\"theme-color\" content=\"#f9f9f7\" media=\"(prefers-color-scheme: light)\">\n<meta name=\"theme-color\" content=\"#0d0d0d\" media=\"(prefers-color-scheme: dark)\">\n");
-    if reload {
-        h.push_str(&format!(
-            "<meta http-equiv=\"refresh\" content=\"{RELOAD_SECS}\">\n"
-        ));
-    }
     let title = esc(title);
     h.push_str(&format!(
-        "<title>{title}</title>\n<style>\n{STYLE}\n</style>\n</head>\n<body>\n<div class=\"page\">\n<header class=\"top\">\n<h1>{title}</h1>\n<nav>"
+        "<title>{title}</title>\n<style>\n{STYLE}\n</style>\n"
+    ));
+    if auto_update {
+        h.push_str("<noscript><style>.auto-note{display:none}</style></noscript>\n");
+    }
+    h.push_str(&format!(
+        "</head>\n<body>\n<div class=\"page\">\n<header class=\"top\">\n<h1>{title}</h1>\n<nav>"
     ));
     for (href, words) in nav {
         h.push_str(&format!("<a href=\"{href}\">{words}</a>"));
@@ -688,15 +695,12 @@ fn thread_state(t: &ThreadRow) -> String {
     )
 }
 
-/// The roster page as HTML. Every value is escaped; there is no script.
-pub fn render_roster(p: &Page) -> String {
-    let mut h = open(
-        "Assistants",
-        true,
-        &[("roster", "Refresh"), ("./", "Dashboard")],
-    );
+/// The inner HTML fragment replaced in place by `GET /roster?fragment=1`, and
+/// also embedded into [`render_roster`] so the page renders in full without JS.
+pub fn render_roster_fragment(p: &Page) -> String {
+    let mut h = String::with_capacity(6144);
     h.push_str(&format!(
-        "<p class=\"when\">As of {}. This page reloads every {RELOAD_SECS} seconds.</p>\n<div class=\"cards\">\n",
+        "<p class=\"when\">As of {}. <span class=\"auto-note\">Updates every {REFRESH_SECS} seconds while visible.</span></p>\n<div class=\"cards\">\n",
         esc(&p.as_of)
     ));
     for c in &p.cards {
@@ -738,7 +742,24 @@ pub fn render_roster(p: &Page) -> String {
             h.push_str("</ul>\n");
         }
     }
-    h.push_str(CLOSE);
+    h
+}
+
+/// The roster page as HTML. Every value is escaped; a small inline script
+/// updates `#content` in place while visible instead of reloading the page.
+pub fn render_roster(p: &Page) -> String {
+    let mut h = open(
+        "Assistants",
+        true,
+        &[("roster", "Refresh"), ("./", "Dashboard")],
+    );
+    h.push_str(
+        "<p id=\"err\" class=\"when fail\" role=\"status\" hidden></p>\n<noscript><p class=\"when\">JavaScript is off; tap Refresh to update.</p></noscript>\n<div id=\"content\">\n",
+    );
+    h.push_str(&render_roster_fragment(p));
+    h.push_str("</div>\n</div>\n");
+    h.push_str(&crate::dashboard::fragment_refresh_script(REFRESH_SECS));
+    h.push_str("</body>\n</html>\n");
     h
 }
 
@@ -790,8 +811,9 @@ pub fn with_link<'a>(page: &'a str, marker: &str, roster: bool) -> Cow<'a, str> 
 
 const NO_ROSTER: &str = "no assistant roster: [[telegram.bot]] entries in the config add this page";
 
-/// The roster page, or thread `id` on its own. 404 without a roster.
-pub async fn response(shared: Arc<Shared>, id: Option<i64>) -> Response {
+/// The roster page (or its `?fragment=1` inner HTML), or thread `id` on its
+/// own. 404 without a roster.
+pub async fn response(shared: Arc<Shared>, id: Option<i64>, fragment: bool) -> Response {
     // State db and secret file reads are blocking work.
     let built =
         tokio::task::spawn_blocking(move || -> anyhow::Result<Result<String, &'static str>> {
@@ -808,6 +830,9 @@ pub async fn response(shared: Arc<Shared>, id: Option<i64>) -> Response {
                 secrets: &secrets,
             };
             Ok(match id {
+                None if fragment => cards(&input)
+                    .map(|p| render_roster_fragment(&p))
+                    .ok_or(NO_ROSTER),
                 None => cards(&input).map(|p| render_roster(&p)).ok_or(NO_ROSTER),
                 Some(id) => thread(&input, id)?
                     .map(|p| render_thread(&p))
@@ -818,7 +843,7 @@ pub async fn response(shared: Arc<Shared>, id: Option<i64>) -> Response {
         .map_err(anyhow::Error::from)
         .and_then(|r| r);
     match built {
-        Ok(Ok(page)) => (
+        Ok(Ok(page)) if id.is_none() && fragment => (
             StatusCode::OK,
             [
                 (header::CACHE_CONTROL, "no-store"),
@@ -827,12 +852,32 @@ pub async fn response(shared: Arc<Shared>, id: Option<i64>) -> Response {
                 (header::REFERRER_POLICY, "no-referrer"),
                 (
                     header::CONTENT_SECURITY_POLICY,
-                    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                    "default-src 'none'; frame-ancestors 'none'",
                 ),
+                (crate::dashboard::FRAGMENT_HEADER, "1"),
             ],
             Html(page),
         )
             .into_response(),
+        Ok(Ok(page)) => {
+            let csp = if id.is_none() {
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+            } else {
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+            };
+            (
+                StatusCode::OK,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                    (header::CONTENT_SECURITY_POLICY, csp),
+                ],
+                Html(page),
+            )
+                .into_response()
+        }
         Ok(Err(why)) => (StatusCode::NOT_FOUND, why).into_response(),
         Err(e) => {
             tracing::warn!("roster page: {e:#}");

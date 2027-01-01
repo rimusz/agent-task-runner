@@ -642,4 +642,5 @@ pub static LAYOUT: &[Part] = &[
     Part::Line { table: "proof.repo.<name>", key: "env_file", commented: true, value: r#""""#, tail: "                # absolute, or relative to the repo checkout", doc: None },
     Part::Line { table: "proof.repo.<name>", key: "ios_bundle_id", commented: true, value: r#""""#, tail: "", doc: None },
     Part::Line { table: "proof.repo.<name>", key: "android_package", commented: true, value: r#""""#, tail: "", doc: None },
+    Part::Line { table: "proof.repo.<name>", key: "e2e_dir", commented: true, value: r#""""#, tail: "                 # E2E package preflight installs from its lockfile; relative to the worktree", doc: None },
 ];

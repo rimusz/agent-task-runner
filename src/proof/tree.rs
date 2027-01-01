@@ -3,10 +3,11 @@
 //! A proof lane may build and boot devices. It may not change the product it
 //! is proving. After the run, and before it starts, atr diffs the worktree
 //! against that head: the commit named in the task key, else the pull request
-//! head recorded at start, else the commit the worktree is already on. A kept
-//! tree that was never reset is not compared with the base branch. The commit
-//! is pinned before the agent runs, so a commit the agent makes on top still
-//! counts.
+//! head the scheduler resolved, else the commit stored for this task when an
+//! earlier proof run started, else the commit the worktree is already on. A
+//! kept tree that was never reset is not compared with the base branch. The
+//! chosen commit is stored before the agent runs and is not moved to a commit
+//! the agent makes afterwards.
 //!
 //! Tracked paths count when they are modified, deleted, added or staged,
 //! including commits made on top of the head. A new untracked file counts
@@ -106,6 +107,51 @@ fn recorded_head(wt: &Path, key: &str) -> Option<String> {
         .or_else(|| crate::worktree::proof_start(wt, key))
 }
 
+/// State-db key of the commit pinned before a proof lane's agent ran (#701).
+pub fn pin_meta_key(key: &str) -> String {
+    format!("proof_pin:{key}")
+}
+
+/// The commit to pin for this start.
+///
+/// A sha in the task key wins, then the pull request head the scheduler
+/// resolved (not a git ref the agent can move). A pin already stored for
+/// this task wins over `HEAD`, so a commit the agent made cannot become the
+/// head under test. `HEAD`, then `base`, is only the first start.
+pub fn head_to_pin(
+    wt: &Path,
+    key: &str,
+    base: &str,
+    pr_head: Option<&str>,
+    stored: Option<&str>,
+) -> Result<String> {
+    if let Some(sha) = crate::hub::proof_lane_sha_token(key)
+        .and_then(|token| crate::worktree::resolve_commit(wt, token))
+    {
+        return Ok(sha);
+    }
+    if let Some(sha) = pr_head
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|pr| crate::worktree::resolve_commit(wt, pr))
+    {
+        return Ok(sha);
+    }
+    if let Some(stored) = stored.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::worktree::resolve_commit(wt, stored)
+            .with_context(|| "the stored head under test is not in this worktree".to_string());
+    }
+    if let Some(here) = crate::worktree::resolve_commit(wt, "HEAD") {
+        return Ok(here);
+    }
+    let base = base.trim();
+    if base.is_empty() {
+        bail!("the worktree has no commit to compare with");
+    }
+    crate::worktree::resolve_commit(wt, base)
+        .with_context(|| format!("the worktree has no commit to compare with ({base})"))
+}
+
 /// After a proof run. `Some` when a non-test path changed, or the comparison
 /// failed. Test-only edits are `None`: `protect_tests` still owns `tests_modified`.
 ///
@@ -147,6 +193,11 @@ The worktree could not be compared with the head under test ({}), so this run ca
 
 /// Before a proof run. `Some` when any tracked path, or a qualifying untracked
 /// file, already differs from the head. The lane must not start.
+///
+/// Production chooses the head first ([`head_to_pin`]) and calls
+/// [`dirty_start_against`]. This wrapper is what the unit tests use for a
+/// tree with no stored pin.
+#[cfg(test)]
 pub fn dirty_start_reason(
     wt: &Path,
     key: &str,
@@ -161,7 +212,8 @@ pub fn dirty_start_reason(
     }
 }
 
-/// [`dirty_start_reason`] against a commit already resolved.
+/// Before a proof run, against a commit already resolved. `Some` when the
+/// tree already differs from that commit. The lane must not start.
 pub fn dirty_start_against(wt: &Path, head: &str, test_globs: &[String]) -> Option<String> {
     match diff_against_head(wt, head, test_globs) {
         Ok(diff) if diff.is_clean() => None,
@@ -299,12 +351,12 @@ fn untracked(wt: &Path) -> Result<Vec<String>> {
         ],
     )
     .context("git ls-files (untracked files)")?;
-    // `-z` does not quote names, so a quote or space in the path stays a
-    // path character.
+    // `-z` does not quote names, so a quote, space or backslash stays a
+    // path character. Rewriting `\` to `/` would hide a real filename.
     Ok(out
         .split('\0')
-        .map(|l| l.replace('\\', "/"))
         .filter(|l| !l.is_empty())
+        .map(str::to_string)
         .collect())
 }
 
@@ -498,6 +550,21 @@ mod tests {
     }
 
     #[test]
+    fn a_backslash_in_an_untracked_name_stays_a_backslash() {
+        let dir = repo();
+        // Rewriting `\` to `/` would make this look like a file under
+        // `node_modules`, which is build output and would be ignored.
+        let name = "node_modules\\extra.rs";
+        std::fs::write(dir.path().join("src").join(name), "fn extra() {}\n").unwrap();
+        let diff = diff_against_head(dir.path(), "HEAD", &globs()).unwrap();
+        assert_eq!(
+            diff.source,
+            vec!["src/node_modules\\extra.rs".to_string()],
+            "{diff:?}"
+        );
+    }
+
+    #[test]
     fn a_kept_tree_on_another_commit_is_not_refused() {
         let dir = repo();
         let start = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
@@ -541,5 +608,62 @@ mod tests {
             "{report}"
         );
         assert!(report.contains("src/app.rs"), "{report}");
+    }
+
+    #[test]
+    fn a_stored_pin_wins_over_a_later_head() {
+        let dir = repo();
+        let start = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
+        std::fs::write(
+            dir.path().join("src/app.rs"),
+            "fn app() { /* committed */ }\n",
+        )
+        .unwrap();
+        git(dir.path(), &["commit", "-am", "agent edited source"]);
+        let later = crate::worktree::resolve_commit(dir.path(), "HEAD").unwrap();
+        assert_ne!(start, later);
+        let pinned = head_to_pin(dir.path(), "app-1-android", "main", None, Some(&start)).unwrap();
+        assert_eq!(
+            pinned, start,
+            "a stored pin stays ahead of the agent's commit"
+        );
+        let moved = head_to_pin(
+            dir.path(),
+            "app-1-android",
+            "main",
+            Some(later.as_str()),
+            Some(&start),
+        )
+        .unwrap();
+        assert_eq!(
+            moved, later,
+            "a resolved pull request head replaces the stored pin"
+        );
+        let key = format!("app-1-{}-android", &start[..12]);
+        let from_key = head_to_pin(
+            dir.path(),
+            &key,
+            "main",
+            Some(later.as_str()),
+            Some(later.as_str()),
+        )
+        .unwrap();
+        assert_eq!(from_key, start, "the sha in the task key wins");
+        let missing = head_to_pin(
+            dir.path(),
+            "app-1-android",
+            "main",
+            None,
+            Some("0123456789abcdef0123456789abcdef01234567"),
+        );
+        assert!(
+            missing.is_err(),
+            "a stored pin that is not in the worktree must not fall through to HEAD"
+        );
+        let first = head_to_pin(dir.path(), "app-1-android", "main", None, None).unwrap();
+        assert_eq!(
+            first, later,
+            "the first start, with nothing stored, uses HEAD"
+        );
     }
 }

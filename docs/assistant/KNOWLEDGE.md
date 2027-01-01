@@ -201,8 +201,11 @@ every message in both chats (`alpha → beta · question #1`).
 The owner can read all of this on the dashboard: `/roster` (the **Assistants**
 link, only with a roster) has a card per assistant with its chats, open items,
 automations and recent tasks, and each thread between assistants on a page of
-its own. It is read-only and fits a phone's home screen. Where it answers:
-`docs/CONFIG.md`, "Roster page".
+its own. It is read-only and fits a phone's home screen. All served status
+pages (`/`, `/machine`, `/roster`) update in place while the tab is visible
+and pause while hidden (no fast meta refresh; server-rendered worker and
+roster pages still render in full without JavaScript). Where `/roster`
+answers: `docs/CONFIG.md`, "Roster page".
 
 ## Actions (owner confirms)
 

@@ -277,7 +277,22 @@ fn worker_serves_status_only_and_the_hub_shows_every_machine_and_task() {
     assert!(page.contains("<title>atr worker "), "{page}");
     assert!(page.contains("<span class=\"pill ok\">Up</span>"), "{page}");
     assert!(page.contains("Nothing is running."), "{page}");
+    assert!(
+        !page.to_ascii_lowercase().contains("http-equiv=\"refresh\""),
+        "worker status page must not use meta refresh:\n{page}"
+    );
+    assert!(page.contains("visibilitychange"), "{page}");
+    assert!(page.contains("<a href=\"./\">Refresh</a>"), "{page}");
+    let frag_resp = ureq::get(&format!("{}/?fragment=1", worker.base))
+        .call()
+        .unwrap();
+    assert_eq!(frag_resp.header("x-atr-fragment"), Some("1"));
+    let frag = frag_resp.into_string().unwrap();
+    assert!(frag.contains("<span class=\"pill ok\">Up</span>"), "{frag}");
+    assert!(frag.contains("Nothing is running."), "{frag}");
+    assert!(!frag.contains("<script"), "{frag}");
     assert_eq!(proxied_code(&format!("{}/", worker.base)), 404);
+    assert_eq!(proxied_code(&format!("{}/?fragment=1", worker.base)), 404);
     let st = json(&format!("{}/status", worker.base));
     assert_eq!(st["version"], atr::VERSION);
     assert!(st["tasks"].is_array() && st["running"].is_array(), "{st}");
@@ -323,6 +338,11 @@ status_url = "http://127.0.0.1:{dead}/status"
         .into_string()
         .unwrap();
     assert!(page.contains("<title>atr hub</title>"), "{page}");
+    assert!(
+        !page.to_ascii_lowercase().contains("http-equiv=\"refresh\""),
+        "hub dashboard must not use meta refresh"
+    );
+    assert!(page.contains("visibilitychange"));
     // #365: the served page turns a headline line with rows behind it into a
     // button that opens their tab, and badges the stuck rows there.
     for want in ["data-goto=", "function startTab(", "class=\"tag stuck\""] {
@@ -370,16 +390,19 @@ status_url = "http://127.0.0.1:{dead}/status"
     assert!(r["details"].to_string().contains("app-7"), "{r}");
     assert_eq!(card(&v, "w1")["running"][0]["title"], "Add the widget");
     assert_eq!(card(&v, "w1")["note"], "working");
-    // The worker's own page says the same, in words, without the task name.
+    // The worker's own page and its fragment say the same, in words, without the task name.
     let page = small();
-    for want in [
-        "<span class=\"note\">working</span>",
-        "<a href=\"https://github.com/acme/app/issues/7\" rel=\"noreferrer noopener\">Add the widget</a>",
-        "<div class=\"sub\">app #7",
-    ] {
-        assert!(page.contains(want), "missing {want:?} in\n{page}");
+    let frag = text(&format!("{}/?fragment=1", worker.base));
+    for body in [&page, &frag] {
+        for want in [
+            "<span class=\"note\">working</span>",
+            "<a href=\"https://github.com/acme/app/issues/7\" rel=\"noreferrer noopener\">Add the widget</a>",
+            "<div class=\"sub\">app #7",
+        ] {
+            assert!(body.contains(want), "missing {want:?} in\n{body}");
+        }
+        assert!(!body.contains("app-7") && !body.contains("Nothing is running."));
     }
-    assert!(!page.contains("app-7") && !page.contains("Nothing is running."));
 
     // A second issue has nowhere to go while w1 is busy: it waits, with why.
     seed(&gh, 8, "Second thing");
@@ -562,8 +585,15 @@ status_url = "http://127.0.0.1:{wport}/status"
         "{stamp:?} in\n{page}"
     );
     assert!(
-        !page.contains("<script") && !page.contains("{\"") && !page.contains("/machine"),
+        !page.to_ascii_lowercase().contains("http-equiv=\"refresh\"")
+            && !page.contains("{\"")
+            && !page.contains("/machine"),
         "{page}"
+    );
+    let frag = text(&format!("{}/?fragment=1", worker.base));
+    assert!(
+        frag.contains("<span class=\"pill ok\">Up</span>") && !frag.contains("<script"),
+        "{frag}"
     );
 
     // Only this machine reads it: a request that came through Tailscale Serve

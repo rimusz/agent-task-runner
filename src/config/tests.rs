@@ -1895,7 +1895,8 @@ fn proof_loop_rule_and_repo_tables_default_off_and_load() {
     let text = format!(
         "{base}[proof]\napp_repos = [\"app-repo\"]\nloop_count_fast = 6\nloop_count_slow = 2\nloop_minutes_threshold = 15\n\
          [proof.repo.\"Example/App-Repo\"]\nconfig_only_globs = [\" mobile/App.js \", \"\"]\nconfig_only_loop_flows = [\"customer.smoke\"]\n\
-         carry_over = true\npreflight = true\nenv_file = \" mobile/.env \"\nios_bundle_id = \"com.example.app\"\nandroid_package = \"com.example.app.dev\"\n"
+         carry_over = true\npreflight = true\nenv_file = \" mobile/.env \"\nios_bundle_id = \"com.example.app\"\nandroid_package = \"com.example.app.dev\"\n\
+         e2e_dir = \" qa/e2e \"\n"
     );
     assert!(unknown_keys(&text).is_empty(), "{:?}", unknown_keys(&text));
     let cfg = parse_config_toml(&text).unwrap();
@@ -1913,6 +1914,7 @@ fn proof_loop_rule_and_repo_tables_default_off_and_load() {
     assert_eq!(r.config_only_loop_flows, ["customer.smoke"]);
     assert!(r.carry_over && r.preflight);
     assert_eq!(r.env_file, "mobile/.env");
+    assert_eq!(r.e2e_dir, "qa/e2e");
     assert_eq!(r.dev_client_for("ios"), Some("com.example.app"));
     assert_eq!(r.dev_client_for("android"), Some("com.example.app.dev"));
     assert!(cfg.proof_repo_for("/home/user/src/other").is_none());
