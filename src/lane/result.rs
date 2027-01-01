@@ -70,32 +70,30 @@ pub fn all(db: &crate::db::Db) -> HashMap<String, Value> {
 ///
 /// The lane's own `VERDICT:` line (#362, [`crate::lane_verdict::parse`])
 /// comes first: `NOT PROVEN` there is `NOT PROVEN`, never a `PASS` an
-/// earlier line mentioned, and a verdict atr enforced from the `FLOW:` lines
-/// (#703) is kept as it is.
+/// earlier line mentioned. With `FLOW:` lines (#703) the verdict atr
+/// enforces is a floor: a loop count never makes the result less strict.
 pub fn parse_proof(text: &str) -> Option<(String, Option<u32>, Option<u32>)> {
-    if let Some((v, line)) = crate::lane_verdict::parse(text) {
+    if let Some((v, _)) = crate::lane_verdict::parse(text) {
         if v == crate::lane_verdict::Verdict::NotProven {
             return Some((v.as_str().to_string(), None, None));
         }
-        // atr overrode the written word from the lane's `FLOW:` lines
-        // (#703): its line is an explanation, not a loop count to re-read.
-        if crate::lane_verdict::parse_written(text).map(|(w, _)| w) != Some(v) {
-            return Some((v.as_str().to_string(), None, None));
+        let enforced = (v.as_str().to_string(), None, None);
+        // The agent's own line: an override line is atr's explanation, and
+        // its flow names are not a loop count to read.
+        let Some((_, line)) = crate::lane_verdict::parse_written(text) else {
+            return Some(enforced);
+        };
+        let Some(found) = proof_line(&line) else {
+            return Some(enforced);
+        };
+        // With `FLOW:` lines the enforced verdict is a floor (#703): a loop
+        // count as strict or stricter (`0/3`) still decides, a looser one
+        // (`5/5` over a flaky flow) does not.
+        let rank = |w: &str| ["PASS", "FLAKY", "FAIL"].iter().position(|x| *x == w);
+        if !crate::lane_verdict::flows(text).is_empty() && rank(&found.0) < rank(v.as_str()) {
+            return Some(enforced);
         }
-        if let Some(found) = proof_line(&line) {
-            // With `FLOW:` lines, a loop count never makes the lane less
-            // strict than its flows (#703).
-            let flows = crate::lane_verdict::flows(text);
-            let floor = crate::lane_verdict::flows_verdict(&flows);
-            let rank = |w: &str| ["PASS", "FLAKY", "FAIL"].iter().position(|x| *x == w);
-            if let Some(f) = floor {
-                if rank(&found.0) < rank(f.as_str()) {
-                    return Some((v.as_str().to_string(), None, None));
-                }
-            }
-            return Some(found);
-        }
-        return Some((v.as_str().to_string(), None, None));
+        return Some(found);
     }
     text.lines().rev().find_map(proof_line)
 }

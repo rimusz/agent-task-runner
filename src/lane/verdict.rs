@@ -565,6 +565,16 @@ mod tests {
                 "{text}"
             );
         }
+        // An override keeps a stricter count on the agent's line.
+        assert_eq!(
+            crate::lane_result::parse_proof("FLOW: a FAIL PASS\nVERDICT: PASS 0/3"),
+            Some(("FAIL".to_string(), Some(0), Some(3)))
+        );
+        // A written FAIL over passing flows is not loosened by `3/3`.
+        assert_eq!(
+            crate::lane_result::parse_proof("FLOW: a PASS\nVERDICT: FAIL 3/3"),
+            Some(("FAIL".to_string(), None, None))
+        );
         // A stricter count still decides.
         assert_eq!(
             crate::lane_result::parse_proof("FLOW: a PASS\nVERDICT: PASS 2/3"),
