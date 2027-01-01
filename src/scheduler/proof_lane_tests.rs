@@ -307,6 +307,15 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         t.result_text
     );
     assert_eq!(fx.runs(), 0, "the agent must not start");
+    // The worktree exists by then: it is marked released like a parked one.
+    assert_eq!(
+        fx.shared
+            .db
+            .meta_get("slot_released:app-11-android")
+            .unwrap()
+            .as_deref(),
+        t.worktree.as_deref()
+    );
     std::fs::create_dir_all(fx.repo.join("qa/e2e")).unwrap();
     std::fs::write(fx.repo.join("qa/e2e/package-lock.json"), "{}\n").unwrap();
     git(&fx.repo, &["add", "qa/e2e/package-lock.json"]);

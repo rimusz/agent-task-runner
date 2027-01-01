@@ -1468,7 +1468,8 @@ pub struct ProofRepo {
     pub env_file: String,
     pub ios_bundle_id: String,
     pub android_package: String,
-    /// Trimmed; empty = no E2E dependency install (#697).
+    /// Trimmed and `~`-expanded (so `~/…` is absolute, not under the
+    /// worktree); empty = no E2E dependency install (#697).
     pub e2e_dir: String,
 }
 

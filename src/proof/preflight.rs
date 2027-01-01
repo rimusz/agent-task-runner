@@ -402,18 +402,23 @@ pub trait Installer {
 }
 
 /// The lockfiles atr knows, in the order it looks for them, with the
-/// install that keeps to each one.
+/// install that keeps to each one. `npm-shrinkwrap.json` comes before
+/// `package-lock.json`: npm uses it when both are there.
 const LOCKFILES: &[(&str, &[&str])] = &[
-    ("package-lock.json", &["npm", "ci"]),
     ("npm-shrinkwrap.json", &["npm", "ci"]),
+    ("package-lock.json", &["npm", "ci"]),
     ("pnpm-lock.yaml", &["pnpm", "install", "--frozen-lockfile"]),
     ("yarn.lock", &["yarn", "install", "--frozen-lockfile"]),
     ("bun.lock", &["bun", "install", "--frozen-lockfile"]),
     ("bun.lockb", &["bun", "install", "--frozen-lockfile"]),
 ];
 
-/// The file in `node_modules` that holds the hash of the lockfile it was
-/// installed from.
+/// Yarn 2+ refuses `--frozen-lockfile`; its lockfile starts with a
+/// `__metadata:` block.
+const YARN_BERRY: &[&str] = &["yarn", "install", "--immutable"];
+
+/// The file in `node_modules` that holds the fingerprint of the lockfiles
+/// and `package.json` it was installed from.
 pub const DEPS_STAMP: &str = ".atr-lockfile-sha256";
 
 /// `e2e_dir` of `settings` in the worktree `wt`: absolute as it is, else
@@ -423,7 +428,7 @@ pub fn e2e_dir(settings: &ProofRepo, wt: &Path) -> Option<PathBuf> {
 }
 
 /// Install the dependencies of the E2E package at `dir` when `node_modules`
-/// is missing or was installed from another lockfile. `Ok(Some(command))`
+/// is missing or was installed from other lockfiles. `Ok(Some(command))`
 /// when it ran an install, `Ok(None)` when they were up to date.
 pub fn ensure_e2e_deps(inst: &impl Installer, dir: &Path) -> Result<Option<String>, Failure> {
     let fail = |detail: String| Failure {
@@ -436,10 +441,24 @@ pub fn ensure_e2e_deps(inst: &impl Installer, dir: &Path) -> Result<Option<Strin
             dir.display()
         )));
     }
+    // Every known lockfile that is there, and `package.json`, go into the
+    // fingerprint: a change to any of them is a new install.
+    let mut present = Vec::new();
+    for name in LOCKFILES
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(std::iter::once("package.json"))
+    {
+        let path = dir.join(name);
+        if path.is_file() {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
+            present.push((name, bytes));
+        }
+    }
     let Some((lock, argv)) = LOCKFILES
         .iter()
-        .map(|(name, argv)| (dir.join(name), *argv))
-        .find(|(path, _)| path.is_file())
+        .find_map(|(name, argv)| present.iter().find(|(n, _)| n == name).map(|p| (p, *argv)))
     else {
         let names: Vec<&str> = LOCKFILES.iter().map(|(n, _)| *n).collect();
         return Err(fail(format!(
@@ -448,14 +467,24 @@ pub fn ensure_e2e_deps(inst: &impl Installer, dir: &Path) -> Result<Option<Strin
             names.join(", ")
         )));
     };
-    let hash = std::fs::read(&lock)
-        .map(|bytes| lockfile_hash(&bytes))
-        .map_err(|e| fail(format!("cannot read {}: {e}", lock.display())))?;
+    let argv = if lock.0 == "yarn.lock" && is_yarn_berry(&lock.1) {
+        YARN_BERRY
+    } else {
+        argv
+    };
+    let hash = fingerprint(&present);
     let modules = dir.join("node_modules");
     let stamp = modules.join(DEPS_STAMP);
     let noted = std::fs::read_to_string(&stamp).unwrap_or_default();
     if modules.is_dir() && noted.trim() == hash {
         return Ok(None);
+    }
+    // A failed install can leave changed packages behind: no note until one
+    // works, so a later lane never trusts a half-changed tree.
+    if let Err(e) = std::fs::remove_file(&stamp) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(fail(format!("cannot remove {}: {e}", stamp.display())));
+        }
     }
     let command = argv.join(" ");
     inst.install(dir, argv)
@@ -473,8 +502,22 @@ pub fn ensure_e2e_deps(inst: &impl Installer, dir: &Path) -> Result<Option<Strin
     Ok(Some(command))
 }
 
-fn lockfile_hash(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
+fn is_yarn_berry(lock: &[u8]) -> bool {
+    String::from_utf8_lossy(lock)
+        .lines()
+        .any(|l| l.starts_with("__metadata:"))
+}
+
+/// sha256 over each file's name and content, in `LOCKFILES` order.
+fn fingerprint(files: &[(&str, Vec<u8>)]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    for (name, bytes) in files {
+        ctx.update(name.as_bytes());
+        ctx.update(b"\0");
+        ctx.update(&(bytes.len() as u64).to_le_bytes());
+        ctx.update(bytes);
+    }
+    ctx.finish()
         .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -781,10 +824,57 @@ mod tests {
         assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
         assert_eq!(inst.calls.borrow().len(), 2);
         assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(None));
+        // A changed package.json alone is a new install too.
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(None));
+        // A shrinkwrap wins over package-lock.json, and its change counts.
+        std::fs::write(dir.join("npm-shrinkwrap.json"), "{\"s\":1}").unwrap();
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        std::fs::write(dir.join("npm-shrinkwrap.json"), "{\"s\":2}").unwrap();
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(inst.calls.borrow().len(), 5);
         // node_modules from elsewhere (no note): installs once.
         std::fs::remove_file(dir.join("node_modules").join(DEPS_STAMP)).unwrap();
         assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
-        assert_eq!(inst.calls.borrow().len(), 3);
+        assert_eq!(inst.calls.borrow().len(), 6);
+    }
+
+    #[test]
+    fn a_failed_install_drops_the_old_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("pnpm-lock.yaml"), "a").unwrap();
+        let ok = FakeInstaller::default();
+        assert!(ensure_e2e_deps(&ok, dir).unwrap().is_some());
+        // Lockfile B fails half way, then lockfile A comes back.
+        std::fs::write(dir.join("pnpm-lock.yaml"), "b").unwrap();
+        let bad = FakeInstaller {
+            fail: Some("exited 1".into()),
+            ..FakeInstaller::default()
+        };
+        assert!(ensure_e2e_deps(&bad, dir).is_err());
+        assert!(!dir.join("node_modules").join(DEPS_STAMP).exists());
+        std::fs::write(dir.join("pnpm-lock.yaml"), "a").unwrap();
+        assert_eq!(
+            ensure_e2e_deps(&ok, dir),
+            Ok(Some("pnpm install --frozen-lockfile".into())),
+            "lockfile A again must not skip the install"
+        );
+    }
+
+    #[test]
+    fn yarn_berry_installs_immutable() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("yarn.lock"),
+            "# This file is generated\n\n__metadata:\n  version: 8\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ensure_e2e_deps(&FakeInstaller::default(), tmp.path()),
+            Ok(Some("yarn install --immutable".into()))
+        );
     }
 
     #[test]
@@ -793,6 +883,7 @@ mod tests {
             ("pnpm-lock.yaml", "pnpm install --frozen-lockfile"),
             ("yarn.lock", "yarn install --frozen-lockfile"),
             ("bun.lock", "bun install --frozen-lockfile"),
+            ("bun.lockb", "bun install --frozen-lockfile"),
             ("npm-shrinkwrap.json", "npm ci"),
         ] {
             let tmp = tempfile::tempdir().unwrap();

@@ -3613,6 +3613,12 @@ fn ensure_e2e_deps(
         Err(failure) => {
             let why = failure.reason(key, &crate::telegram::alert::short_hostname());
             preflight_failed(shared, &prep.cfg, key, &prep.task, &why)?;
+            // The worktree exists now: mark it released like a parked
+            // tree, so a pool slot handed on does not stay named here.
+            shared
+                .db
+                .release_parked_slot(key, &ws.wt)
+                .or_log("db.release_parked_slot");
             Ok(false)
         }
     }
