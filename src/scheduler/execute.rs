@@ -112,6 +112,14 @@ async fn run_phases(
     };
     drop(t);
     let t = metrics.phase(Phase::Workspace);
+    // The E2E install (#697) runs once the worktree exists and before the
+    // workspace is finalized and the agent starts; an install that changes
+    // files the check-only guard counts is refused and put back.
+    if !crate::util::blocking_here(|| {
+        ensure_e2e_deps(&shared, &key, &prep, &resolved, &acquired.wt)
+    })? {
+        return Ok(());
+    }
     let ws = crate::util::blocking_here(|| {
         finalize_workspace_setup(&shared.db, &key, &mut prep, &resolved, acquired)
     })?;
@@ -229,6 +237,9 @@ struct ResolvedTarget {
     pr_head: Option<String>,
     proof_settings: Option<crate::config::ProofRepo>,
     preflight_build: Option<String>,
+    /// The host preflight ran for this lane (#504); the E2E dependency
+    /// install after the worktree (#697) runs only then.
+    preflight_ran: bool,
     target: Option<crate::target_branch::Target>,
     branch_tip: Option<String>,
 }
@@ -535,6 +546,7 @@ async fn resolve_target_and_preflight(
     // lacks its simulator or emulator, env file or Dev Client.
     let proof_settings = cfg.proof_repo_for(&repo.display().to_string());
     let mut preflight_build: Option<String> = None;
+    let mut preflight_ran = false;
     if let Some(settings) = proof_settings.as_ref().filter(|s| {
         s.preflight
             && !assistant
@@ -550,7 +562,10 @@ async fn resolve_target_and_preflight(
         .await
         .map_err(|e| anyhow::anyhow!("preflight task: {e}"))?;
         match checked {
-            Ok(build) => preflight_build = build,
+            Ok(build) => {
+                preflight_build = build;
+                preflight_ran = true;
+            }
             Err(failure) => {
                 let why = failure.reason(&key, &crate::telegram::alert::short_hostname());
                 preflight_failed(shared, cfg, &key, task, &why)?;
@@ -602,6 +617,7 @@ async fn resolve_target_and_preflight(
         pr_head,
         proof_settings,
         preflight_build,
+        preflight_ran,
         target,
         branch_tip,
     }))
@@ -3574,6 +3590,188 @@ fn refuse_pr_code_target(
     Ok(())
 }
 
+/// The last preflight step (#697), once the worktree exists: the E2E
+/// package of `[proof.repo.<name>] e2e_dir` gets its dependencies from its
+/// lockfile when they are missing or stale. `false` when that failed and
+/// the lane was sent back like a failed host preflight.
+fn ensure_e2e_deps(
+    shared: &Arc<Shared>,
+    key: &str,
+    prep: &PreparedTask,
+    resolved: &ResolvedTarget,
+    wt: &std::path::Path,
+) -> Result<bool> {
+    let Some(dir) = resolved
+        .proof_settings
+        .as_ref()
+        .filter(|_| resolved.preflight_ran)
+        .and_then(|s| crate::proof_preflight::e2e_dir(s, wt))
+    else {
+        return Ok(true);
+    };
+    // A cancel or a stop that came before this step: spawn nothing.
+    let running = |shared: &Shared| {
+        !shared.run.is_stopping()
+            && shared
+                .db
+                .get_task(key)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == "running")
+    };
+    if !running(shared) {
+        tracing::info!(%key, "e2e deps: the task was cancelled or atr is stopping; not installing");
+        return Ok(false);
+    }
+    // The install can take minutes: its pid goes on the task's in-flight
+    // kill cell, so a force-cancel or a stop of `atr serve` kills it like an
+    // agent. A run started without a dispatcher entry (tests call
+    // `run_claimed` directly) owns one until the install is over.
+    let (kill, _own_entry) = {
+        let mut map = crate::util::lock_or_recover(&shared.run.inflight);
+        if let Some(slot) = map.get(key) {
+            (slot.kill.clone(), None)
+        } else {
+            let kill = Arc::new(Mutex::new(None));
+            map.insert(
+                key.to_string(),
+                InFlight {
+                    provider: prep.provider.name.clone(),
+                    pid: 0,
+                    run_id: 0,
+                    kill: kill.clone(),
+                    shadow: prep.task.shadow,
+                },
+            );
+            let own = InflightSlot {
+                shared: shared.clone(),
+                key: key.to_string(),
+                kill: kill.clone(),
+            };
+            (kill, Some(own))
+        }
+    };
+    // Checked again when the install's pid is published: a cancel that
+    // came between the check above and the spawn kills it there.
+    let stopper = shared.clone();
+    let stop_key = key.to_string();
+    let installer = crate::proof_preflight::HostInstaller {
+        kill: Some(kill),
+        stopped: Some(Box::new(move || {
+            stopper.run.is_stopping()
+                || !stopper
+                    .db
+                    .get_task(&stop_key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.status == "running")
+        })),
+    };
+    // What the worktree holds uncommitted before the install: the install
+    // must change nothing the check-only guard would count as the agent's.
+    // The check runs before the note is written, and what the install
+    // changed is put back, so a retry installs and checks again on a clean
+    // tree. A workspace that is not a git tree has no such guard.
+    let before = crate::worktree::is_git_repo(wt).then(|| crate::proof_preflight::tree_state(wt));
+    // Paths an earlier install changed and could not put back: fail closed
+    // while any of them is still dirty.
+    let mut leftover = None;
+    // Without a snapshot from before, nothing could be compared or put
+    // back: install nothing and leave the tree as it is.
+    if let Some(Err(e)) = &before {
+        leftover = Some(crate::proof_preflight::Failure {
+            check: "e2e deps",
+            detail: format!(
+                "cannot read git status before the install, so nothing was installed: {e}"
+            ),
+        });
+    }
+    if let Some(Ok(state)) = &before {
+        let left = crate::proof_preflight::still_unrestored(wt, state);
+        if left.is_empty() {
+            crate::proof_preflight::note_unrestored(wt, &[]);
+        } else {
+            leftover = Some(crate::proof_preflight::Failure {
+                check: "e2e deps",
+                detail: format!(
+                    "an earlier install changed files atr could not put back ({}); clean them in the worktree",
+                    left.join(", ")
+                ),
+            });
+        }
+    }
+    let accept = |command: &str| -> Result<(), String> {
+        let Some(before) = &before else {
+            return Ok(());
+        };
+        let before = before
+            .as_ref()
+            .map_err(|e| format!("cannot read git status before `{command}`: {e}"))?;
+        let after = crate::proof_preflight::tree_state(wt)
+            .map_err(|e| format!("cannot read git status after `{command}`: {e}"))?;
+        let changed = crate::proof_preflight::new_changes(before, &after);
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let left = crate::proof_preflight::restore_paths(wt, &changed);
+        crate::proof_preflight::note_unrestored(wt, &left);
+        let list = |v: &[String]| {
+            let shown: Vec<&str> = v.iter().take(5).map(String::as_str).collect();
+            format!(
+                "{}{}",
+                shown.join(", "),
+                if v.len() > 5 { ", ..." } else { "" }
+            )
+        };
+        Err(format!(
+            "`{command}` changed files in the worktree ({}); the agent would be blamed for them. {}",
+            list(&changed),
+            if left.is_empty() {
+                "They were put back.".to_string()
+            } else {
+                format!("Could not put back: {}.", list(&left))
+            }
+        ))
+    };
+    let checked = match leftover {
+        Some(f) => Err(f),
+        None => dir
+            .and_then(|dir| crate::proof_preflight::ensure_e2e_deps(&installer, wt, &dir, accept)),
+    };
+    // A task cancelled meanwhile stays as the cancel left it (the cancel
+    // marks the kill cell before it kills), and one that a stop of `atr
+    // serve` interrupted is queued again by the stop: neither starts its
+    // agent or is sent to needs_attention.
+    let status = shared.db.get_task(key)?.map(|t| t.status);
+    if installer.cancelled() || shared.run.is_stopping() || status.as_deref() != Some("running") {
+        tracing::info!(%key, ?status, "e2e deps: the task was cancelled or atr is stopping; not starting it");
+        return Ok(false);
+    }
+    match checked {
+        Ok(Some(command)) => {
+            tracing::info!(%key, "e2e deps: installed with `{command}`");
+            Ok(true)
+        }
+        Ok(None) => Ok(true),
+        Err(failure) => {
+            let why = failure.reason(key, &crate::telegram::alert::short_hostname());
+            preflight_failed(shared, &prep.cfg, key, &prep.task, &why)?;
+            // The worktree exists now: record it for the task's next turn
+            // and mark it released like a parked tree, so a pool slot
+            // handed on does not stay named here.
+            shared
+                .db
+                .set_worktree(key, &wt.display().to_string())
+                .or_log("db.set_worktree");
+            shared
+                .db
+                .release_parked_slot(key, wt)
+                .or_log("db.release_parked_slot");
+            Ok(false)
+        }
+    }
+}
+
 /// A proof lane whose host preflight failed (#504): not started, back to
 /// the operator with the reason.
 fn preflight_failed(
@@ -4155,6 +4353,7 @@ mod tests {
             pr_head: None,
             proof_settings: None,
             preflight_build: None,
+            preflight_ran: false,
             target: None,
             branch_tip: None,
         };

@@ -609,3 +609,4 @@ enabled = true
 # env_file = ""                # absolute, or relative to the repo checkout
 # ios_bundle_id = ""
 # android_package = ""
+# e2e_dir = ""                 # E2E package preflight installs from its lockfile; relative to the worktree
