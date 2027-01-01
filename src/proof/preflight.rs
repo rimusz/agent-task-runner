@@ -424,6 +424,9 @@ const LOCKFILES: &[(&str, &[&str])] = &[
 /// `__metadata:` block.
 const YARN_BERRY: &[&str] = &["yarn", "install", "--immutable"];
 
+/// The largest lockfile or `package.json` atr reads.
+const MAX_LOCKFILE_BYTES: u64 = 64 << 20;
+
 /// The file in `node_modules` that holds the fingerprint of the lockfiles
 /// and `package.json` it was installed from.
 pub const DEPS_STAMP: &str = ".atr-lockfile-sha256";
@@ -462,10 +465,15 @@ pub fn e2e_dir_problem(raw: &str) -> Option<String> {
 /// Install the dependencies of the E2E package at `dir` when `node_modules`
 /// is missing or was installed from other lockfiles. `Ok(Some(command))`
 /// when it ran an install, `Ok(None)` when they were up to date.
+///
+/// `accept` runs after an install that worked and before the note is
+/// written: `Err(why)` fails the check and leaves no note, so the next lane
+/// installs (and asks) again.
 pub fn ensure_e2e_deps(
     inst: &impl Installer,
     wt: &Path,
     dir: &Path,
+    accept: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Option<String>, Failure> {
     let fail = |detail: String| Failure {
         check: "e2e deps",
@@ -502,11 +510,21 @@ pub fn ensure_e2e_deps(
         .chain(std::iter::once("package.json"))
     {
         let path = dir.join(name);
-        if path.is_file() {
-            let bytes = std::fs::read(&path)
-                .map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
-            present.push((name, bytes));
+        // A regular file of a sane size only: a symlink to a device or a
+        // huge file would hang the read outside the install's timeout.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_LOCKFILE_BYTES {
+            return Err(fail(format!(
+                "{} is not a regular file of at most {} MB",
+                path.display(),
+                MAX_LOCKFILE_BYTES >> 20
+            )));
         }
+        let bytes = std::fs::read(&path)
+            .map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
+        present.push((name, bytes));
     }
     let Some((lock, argv)) = LOCKFILES
         .iter()
@@ -547,6 +565,7 @@ pub fn ensure_e2e_deps(
             dir.display()
         )));
     }
+    accept(&command).map_err(fail)?;
     if let Err(e) = std::fs::write(&stamp, format!("{hash}\n")) {
         // The install worked; the next lane installs again.
         tracing::warn!(path = %stamp.display(), "e2e deps: cannot note the lockfile hash: {e}");
@@ -685,22 +704,89 @@ impl Installer for HostInstaller {
         if out.status.success() {
             return Ok(());
         }
-        let text = String::from_utf8_lossy(&out.stderr);
-        let text = if text.trim().is_empty() {
-            String::from_utf8_lossy(&out.stdout)
-        } else {
-            text
+        let (err, std) = (
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+        let shown = match (tail(&err, 400), tail(&std, 400)) {
+            ("", s) | (s, "") => s.to_string(),
+            (e, s) => format!("{e} | stdout: {s}"),
         };
-        Err(format!("exited {}: {}", out.status, tail(&text, 400)))
+        Err(format!("exited {}: {shown}", out.status))
     }
 }
 
-/// Paths in `after` that are not in `before`: what an install added to the
-/// worktree's uncommitted changes.
-pub fn new_changes(before: &[String], after: &[String]) -> Vec<String> {
-    after
+/// The worktree's uncommitted paths the check-only guard counts, each with
+/// a hash of its content (`None`: gone or not a file).
+pub type TreeState = Vec<(String, Option<String>)>;
+
+pub fn tree_state(wt: &Path) -> Result<TreeState, String> {
+    let paths = crate::output::check_only_uncommitted_paths_ignoring(wt, &[])
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(paths
+        .into_iter()
+        .map(|p| {
+            let hash = std::fs::symlink_metadata(wt.join(&p))
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|_| std::fs::read(wt.join(&p)).ok())
+                .map(|b| sha256_hex(&b));
+            (p, hash)
+        })
+        .collect())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
         .iter()
-        .filter(|p| !before.contains(p))
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What changed between two [`TreeState`]s: a path that is new, gone, or
+/// holds other content (an already-dirty file edited again counts).
+pub fn new_changes(before: &TreeState, after: &TreeState) -> Vec<String> {
+    let mut changed: Vec<String> = after
+        .iter()
+        .filter(|a| !before.contains(a))
+        .map(|(p, _)| p.clone())
+        .collect();
+    for (p, _) in before {
+        if !after.iter().any(|(q, _)| q == p) && !changed.contains(p) {
+            changed.push(p.clone());
+        }
+    }
+    changed
+}
+
+/// Put back `paths` an install changed: a path git has at HEAD is checked
+/// out from HEAD, any other is removed. What could not be put back is
+/// returned.
+pub fn restore_paths(wt: &Path, paths: &[String]) -> Vec<String> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(wt)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    paths
+        .iter()
+        .filter(|p| {
+            let at_head = git(&["cat-file", "-e", &format!("HEAD:{p}")]);
+            let put_back = if at_head {
+                git(&["checkout", "HEAD", "--", p])
+            } else {
+                let full = wt.join(p);
+                std::fs::remove_file(&full).is_ok() || !full.exists()
+            };
+            !put_back
+        })
         .cloned()
         .collect()
 }
@@ -928,6 +1014,10 @@ mod tests {
         }
     }
 
+    fn accept_all(_: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Runs nothing; records each call and, unless told to fail, makes
     /// `node_modules` the way a real install would.
     #[derive(Default)]
@@ -961,46 +1051,46 @@ mod tests {
         let inst = FakeInstaller::default();
         // No node_modules: installs and notes the lockfile.
         assert_eq!(
-            ensure_e2e_deps(&inst, &dir, &dir),
+            ensure_e2e_deps(&inst, &dir, &dir, accept_all),
             Ok(Some("npm ci".into()))
         );
         assert_eq!(inst.calls.borrow().len(), 1);
         assert_eq!(inst.calls.borrow()[0].0, dir.canonicalize().unwrap());
         assert!(dir.join("node_modules").join(DEPS_STAMP).is_file());
         // Same lockfile: nothing to do.
-        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir), Ok(None));
+        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir, accept_all), Ok(None));
         assert_eq!(inst.calls.borrow().len(), 1);
         // A new lockfile is out of sync: installs again.
         std::fs::write(dir.join("package-lock.json"), "{\"v\":2}").unwrap();
         assert_eq!(
-            ensure_e2e_deps(&inst, &dir, &dir),
+            ensure_e2e_deps(&inst, &dir, &dir, accept_all),
             Ok(Some("npm ci".into()))
         );
         assert_eq!(inst.calls.borrow().len(), 2);
-        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir), Ok(None));
+        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir, accept_all), Ok(None));
         // A changed package.json alone is a new install too.
         std::fs::write(dir.join("package.json"), "{}").unwrap();
         assert_eq!(
-            ensure_e2e_deps(&inst, &dir, &dir),
+            ensure_e2e_deps(&inst, &dir, &dir, accept_all),
             Ok(Some("npm ci".into()))
         );
-        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir), Ok(None));
+        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir, accept_all), Ok(None));
         // A shrinkwrap wins over package-lock.json, and its change counts.
         std::fs::write(dir.join("npm-shrinkwrap.json"), "{\"s\":1}").unwrap();
         assert_eq!(
-            ensure_e2e_deps(&inst, &dir, &dir),
+            ensure_e2e_deps(&inst, &dir, &dir, accept_all),
             Ok(Some("npm ci".into()))
         );
         std::fs::write(dir.join("npm-shrinkwrap.json"), "{\"s\":2}").unwrap();
         assert_eq!(
-            ensure_e2e_deps(&inst, &dir, &dir),
+            ensure_e2e_deps(&inst, &dir, &dir, accept_all),
             Ok(Some("npm ci".into()))
         );
         assert_eq!(inst.calls.borrow().len(), 5);
         // node_modules from elsewhere (no note): installs once.
         std::fs::remove_file(dir.join("node_modules").join(DEPS_STAMP)).unwrap();
         assert_eq!(
-            ensure_e2e_deps(&inst, &dir, &dir),
+            ensure_e2e_deps(&inst, &dir, &dir, accept_all),
             Ok(Some("npm ci".into()))
         );
         assert_eq!(inst.calls.borrow().len(), 6);
@@ -1012,18 +1102,20 @@ mod tests {
         let dir = tmp.path();
         std::fs::write(dir.join("pnpm-lock.yaml"), "a").unwrap();
         let ok = FakeInstaller::default();
-        assert!(ensure_e2e_deps(&ok, dir, dir).unwrap().is_some());
+        assert!(ensure_e2e_deps(&ok, dir, dir, accept_all)
+            .unwrap()
+            .is_some());
         // Lockfile B fails half way, then lockfile A comes back.
         std::fs::write(dir.join("pnpm-lock.yaml"), "b").unwrap();
         let bad = FakeInstaller {
             fail: Some("exited 1".into()),
             ..FakeInstaller::default()
         };
-        assert!(ensure_e2e_deps(&bad, dir, dir).is_err());
+        assert!(ensure_e2e_deps(&bad, dir, dir, accept_all).is_err());
         assert!(!dir.join("node_modules").join(DEPS_STAMP).exists());
         std::fs::write(dir.join("pnpm-lock.yaml"), "a").unwrap();
         assert_eq!(
-            ensure_e2e_deps(&ok, dir, dir),
+            ensure_e2e_deps(&ok, dir, dir, accept_all),
             Ok(Some("pnpm install --frozen-lockfile".into())),
             "lockfile A again must not skip the install"
         );
@@ -1038,7 +1130,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ensure_e2e_deps(&FakeInstaller::default(), tmp.path(), tmp.path()),
+            ensure_e2e_deps(
+                &FakeInstaller::default(),
+                tmp.path(),
+                tmp.path(),
+                accept_all
+            ),
             Ok(Some("yarn install --immutable".into()))
         );
     }
@@ -1056,7 +1153,7 @@ mod tests {
             std::fs::write(tmp.path().join(lock), "x").unwrap();
             let inst = FakeInstaller::default();
             assert_eq!(
-                ensure_e2e_deps(&inst, tmp.path(), tmp.path()),
+                ensure_e2e_deps(&inst, tmp.path(), tmp.path(), accept_all),
                 Ok(Some(command.to_string())),
                 "{lock}"
             );
@@ -1068,8 +1165,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let inst = FakeInstaller::default();
         // No such directory.
-        let e =
-            ensure_e2e_deps(&inst, &tmp.path().join("e2e"), &tmp.path().join("e2e")).unwrap_err();
+        let e = ensure_e2e_deps(
+            &inst,
+            &tmp.path().join("e2e"),
+            &tmp.path().join("e2e"),
+            accept_all,
+        )
+        .unwrap_err();
         assert_eq!(e.check, "e2e deps");
         assert!(
             e.detail.ends_with("e2e is missing in the worktree"),
@@ -1077,7 +1179,7 @@ mod tests {
             e.detail
         );
         // No lockfile.
-        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path()).unwrap_err();
+        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path(), accept_all).unwrap_err();
         assert!(e.detail.contains("no lockfile in"), "{}", e.detail);
         assert!(inst.calls.borrow().is_empty());
         // The install fails.
@@ -1086,7 +1188,7 @@ mod tests {
             fail: Some("exited 1: npm ERR! missing package".into()),
             ..FakeInstaller::default()
         };
-        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path()).unwrap_err();
+        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path(), accept_all).unwrap_err();
         assert!(
             e.detail
                 .ends_with("failed: exited 1: npm ERR! missing package"),
@@ -1099,7 +1201,7 @@ mod tests {
             no_modules: true,
             ..FakeInstaller::default()
         };
-        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path()).unwrap_err();
+        let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path(), accept_all).unwrap_err();
         assert!(e.detail.ends_with("left no node_modules"), "{}", e.detail);
     }
 
@@ -1132,7 +1234,7 @@ mod tests {
         std::fs::write(outside.join("package-lock.json"), "{}").unwrap();
         std::os::unix::fs::symlink(&outside, wt.join("qa/e2e")).unwrap();
         let inst = FakeInstaller::default();
-        let e = ensure_e2e_deps(&inst, &wt, &wt.join("qa/e2e")).unwrap_err();
+        let e = ensure_e2e_deps(&inst, &wt, &wt.join("qa/e2e"), accept_all).unwrap_err();
         assert_eq!(e.check, "e2e deps");
         assert!(e.detail.contains("outside the worktree"), "{}", e.detail);
         assert!(inst.calls.borrow().is_empty());
@@ -1141,7 +1243,7 @@ mod tests {
         std::fs::remove_file(wt.join("qa/e2e")).unwrap();
         std::fs::remove_dir(wt.join("qa")).unwrap();
         std::os::unix::fs::symlink(tmp.path(), wt.join("qa")).unwrap();
-        let e = ensure_e2e_deps(&inst, &wt, &wt.join("qa/shared")).unwrap_err();
+        let e = ensure_e2e_deps(&inst, &wt, &wt.join("qa/shared"), accept_all).unwrap_err();
         assert!(e.detail.contains("outside the worktree"), "{}", e.detail);
     }
 
@@ -1170,13 +1272,66 @@ mod tests {
     }
 
     #[test]
-    fn new_changes_are_the_paths_the_install_added() {
-        let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    fn an_install_that_changes_the_tree_is_found_and_put_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("repo");
+        crate::worktree::init_sample_repo(&wt).unwrap();
+        std::fs::write(wt.join("notes.txt"), "mine\n").unwrap();
+        let before = tree_state(&wt).unwrap();
+        assert_eq!(before.len(), 1, "{before:?}");
+        // Nothing changed.
+        assert!(new_changes(&before, &tree_state(&wt).unwrap()).is_empty());
+        // A tracked edit, a new file, and an already-dirty file edited again.
+        std::fs::write(wt.join("README.md"), "changed\n").unwrap();
+        std::fs::write(wt.join("made.txt"), "x\n").unwrap();
+        std::fs::write(wt.join("notes.txt"), "mine, edited\n").unwrap();
+        let mut changed = new_changes(&before, &tree_state(&wt).unwrap());
+        changed.sort();
+        assert_eq!(changed, ["README.md", "made.txt", "notes.txt"]);
+        assert!(restore_paths(&wt, &changed).is_empty());
         assert_eq!(
-            new_changes(&s(&["a.txt"]), &s(&["a.txt", "README.md"])),
-            s(&["README.md"])
+            std::fs::read_to_string(wt.join("README.md")).unwrap(),
+            "test repo\n"
         );
-        assert!(new_changes(&s(&["a.txt"]), &s(&["a.txt"])).is_empty());
+        assert!(!wt.join("made.txt").exists());
+        // An untracked file with no HEAD copy is removed, not kept half-edited.
+        assert!(!wt.join("notes.txt").exists());
+        assert!(tree_state(&wt).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refused_install_leaves_no_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        let inst = FakeInstaller::default();
+        let e =
+            ensure_e2e_deps(&inst, dir, dir, |cmd| Err(format!("`{cmd}` changed x"))).unwrap_err();
+        assert_eq!(
+            (e.check, e.detail.as_str()),
+            ("e2e deps", "`npm ci` changed x")
+        );
+        assert!(!dir.join("node_modules").join(DEPS_STAMP).exists());
+        // The next lane installs and asks again.
+        assert_eq!(
+            ensure_e2e_deps(&inst, dir, dir, accept_all),
+            Ok(Some("npm ci".into()))
+        );
+        assert_eq!(inst.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_lockfile_must_be_a_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/dev/zero", tmp.path().join("package-lock.json")).unwrap();
+        let e = ensure_e2e_deps(
+            &FakeInstaller::default(),
+            tmp.path(),
+            tmp.path(),
+            accept_all,
+        )
+        .unwrap_err();
+        assert!(e.detail.contains("is not a regular file"), "{}", e.detail);
     }
 
     #[test]

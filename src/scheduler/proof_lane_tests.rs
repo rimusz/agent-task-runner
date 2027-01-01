@@ -391,7 +391,11 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
     assert!(!crate::util::lock_or_recover(&fx.shared.run.inflight).contains_key("app-14-android"));
 
     // A cancel that came before the install's pid was published: the
-    // install kills itself as soon as it starts.
+    // install (a long sleep here) kills itself as soon as it starts.
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec!["sleep".into(), "60".into()]),
+        ..host(&["emulator-5554"], &[])
+    }));
     let cell = Arc::new(Mutex::new(crate::app::KILL_CANCELLED));
     let inst = crate::proof_preflight::HostInstaller {
         kill: Some(cell.clone()),
@@ -418,11 +422,33 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
     assert_eq!(t.status, "needs_attention", "{t:?}");
     assert!(
         t.result_text
-            .contains("changed files in the worktree (README.md)"),
+            .contains("changed files in the worktree (README.md)")
+            && t.result_text.contains("They were put back."),
         "{}",
         t.result_text
     );
     assert_eq!(fx.runs(), 1);
+    let wt15 = PathBuf::from(t.worktree.clone().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(wt15.join("README.md")).unwrap(),
+        "test repo\n"
+    );
+    assert!(!wt15
+        .join("qa/e2e/node_modules")
+        .join(crate::proof_preflight::DEPS_STAMP)
+        .exists());
+    // A retry of the same task on the same tree installs and checks again:
+    // the agent still does not start.
+    fx.shared.db.set_status("app-15-android", "queued").unwrap();
+    let t = fx.run("app-15-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .contains("changed files in the worktree (README.md)"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 1, "the agent must not start on a retry either");
 
     test_host::set(None);
 }

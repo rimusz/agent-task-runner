@@ -2799,10 +2799,14 @@ from other lockfiles.
   `node_modules/.atr-lockfile-sha256` (removed before each install, written
   only after one works), so a later lane on the same tree and files skips
   the install.
-- An install that adds uncommitted changes to the worktree which the
-  check-only guard would count (an edited tracked file, or an untracked file
-  outside the usual build artifacts; an ignored `node_modules` is fine)
-  fails the check, so the agent is never blamed for them.
+- An install that changes uncommitted paths the check-only guard would
+  count (an edited tracked file, a file that was already dirty edited again,
+  or an untracked file outside the usual build artifacts; an ignored
+  `node_modules` is fine) fails the check, so the agent is never blamed for
+  them. atr puts those paths back (a file git has at HEAD is checked out
+  from HEAD, any other is removed) and writes no note, so a retry installs
+  and checks again. A workspace that is not a git tree skips this check.
+- A lockfile or `package.json` must be a regular file of at most 64 MB.
 - A missing folder, no lockfile, a failed install or no `node_modules`
   afterwards sends the task to `needs_attention` with check `e2e deps`. A
   Yarn 2+ package must use `nodeLinker: node-modules`, not Plug'n'Play.
