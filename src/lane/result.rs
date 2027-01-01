@@ -70,16 +70,30 @@ pub fn all(db: &crate::db::Db) -> HashMap<String, Value> {
 ///
 /// The lane's own `VERDICT:` line (#362, [`crate::lane_verdict::parse`])
 /// comes first: `NOT PROVEN` there is `NOT PROVEN`, never a `PASS` an
-/// earlier line mentioned.
+/// earlier line mentioned. With `FLOW:` lines (#703) the verdict atr
+/// enforces is a floor: a loop count never makes the result less strict.
 pub fn parse_proof(text: &str) -> Option<(String, Option<u32>, Option<u32>)> {
-    if let Some((v, line)) = crate::lane_verdict::parse(text) {
+    if let Some((v, _)) = crate::lane_verdict::parse(text) {
         if v == crate::lane_verdict::Verdict::NotProven {
             return Some((v.as_str().to_string(), None, None));
         }
-        if let Some(found) = proof_line(&line) {
-            return Some(found);
+        let enforced = (v.as_str().to_string(), None, None);
+        // The agent's own line: an override line is atr's explanation, and
+        // its flow names are not a loop count to read.
+        let Some((_, line)) = crate::lane_verdict::parse_written(text) else {
+            return Some(enforced);
+        };
+        let Some(found) = proof_line(&line) else {
+            return Some(enforced);
+        };
+        // With `FLOW:` lines the enforced verdict is a floor (#703): a loop
+        // count as strict or stricter (`0/3`) still decides, a looser one
+        // (`5/5` over a flaky flow) does not.
+        let rank = |w: &str| ["PASS", "FLAKY", "FAIL"].iter().position(|x| *x == w);
+        if !crate::lane_verdict::flows(text).is_empty() && rank(&found.0) < rank(v.as_str()) {
+            return Some(enforced);
         }
-        return Some((v.as_str().to_string(), None, None));
+        return Some(found);
     }
     text.lines().rev().find_map(proof_line)
 }

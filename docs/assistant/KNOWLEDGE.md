@@ -43,6 +43,11 @@ setting, then offer details.
   (or `checked`) only when its agent ended with `VERDICT: PASS`; otherwise its
   clean run is `proof_flaky`, `proof_failed` or `not_proven` (`NOT PROVEN` or no
   verdict line). Those are answers about the change, not broken runs.
+  atr checks the written verdict against the lane's `FLOW: <name> <attempts>`
+  lines (#703): a flow that failed and passed only on its rerun makes the
+  lane FLAKY, never PASS; one that failed every attempt makes it FAIL. When
+  the agent wrote more, atr overrides it and the verdict line reads
+  `VERDICT: <word> - atr override, …`.
 - **Provider pick**: strict model pin, then the chat list (for this chat),
   then driver role / task provider / soft hint, then the task's class label
   list (`[labels."atr:code"] providers`, `strict`), then the global
