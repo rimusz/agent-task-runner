@@ -1617,6 +1617,67 @@ fn page_is_read_only() {
     assert!(PAGE.contains("width=device-width"));
     assert!(PAGE.contains("prefers-color-scheme: dark"));
     assert!(PAGE.contains("data-theme"));
+    crate::dashboard::tests::assert_no_fast_meta_refresh(PAGE);
+    assert!(PAGE.contains("visibilitychange"));
+    assert!(PAGE.contains("AbortController"));
+    assert!(PAGE.contains("<noscript>"));
+}
+
+#[test]
+fn hub_page_pauses_while_hidden_and_refreshes_on_visible() {
+    let v = Fix::new(
+        r#"
+[[worker]]
+name = "host-a"
+status_url = "http://127.0.0.1:3/status"
+"#,
+    )
+    .snap("host-a", up(status(vec![]), 4))
+    .build();
+    let probe = r#"
+(async () => {
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  await new Promise(r => setTimeout(r, 150));
+  const timerBefore = timer !== null;
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  const timerWhileHidden = timer;
+  let calls = 0;
+  const origTick = tick;
+  tick = async function() { calls++; return origTick.call(this); };
+  // Becoming visible refreshes once when not manually paused.
+  hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(r => setTimeout(r, 150));
+  const callsAfterShow = calls;
+  const timerAfterShow = timer !== null;
+  // When manually paused, becoming visible must not resume polling.
+  $("pause").click();
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(r => setTimeout(r, 100));
+  report({
+    timerBefore,
+    timerWhileHidden,
+    callsAfterShow,
+    timerAfterShow,
+    callsWhileManuallyPaused: calls - callsAfterShow,
+    timerWhileManuallyPaused: timer,
+  });
+})();
+"#;
+    let Some(r) = chrome_probe(&v, probe, 1024, 700) else {
+        return;
+    };
+    assert_eq!(r["timerBefore"], true, "{r}");
+    assert!(r["timerWhileHidden"].is_null(), "{r}");
+    assert_eq!(r["callsAfterShow"], 1, "{r}");
+    assert_eq!(r["timerAfterShow"], true, "{r}");
+    assert_eq!(r["callsWhileManuallyPaused"], 0, "{r}");
+    assert!(r["timerWhileManuallyPaused"].is_null(), "{r}");
 }
 
 #[test]
@@ -3008,7 +3069,7 @@ fn chrome() -> Option<std::path::PathBuf> {
 /// [`probe_page`] on the real hub page over `v` (the `/hub.json` it gets).
 fn chrome_probe(v: &Value, script: &str, width: u32, height: u32) -> Option<Value> {
     let page = PAGE.replacen(
-        "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
+        "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\", signal: c ? c.signal : undefined});",
         &format!("const r = {{ok: true, json: async () => ({v})}};"),
         1,
     );
@@ -3369,7 +3430,7 @@ impl CdpSession {
             return None;
         };
         let page = PAGE.replacen(
-            "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\"});",
+            "const r = await fetch(\"hub.json?\" + rangeQuery(range), {cache: \"no-store\", signal: c ? c.signal : undefined});",
             &format!("const r = {{ok: true, json: async () => ({v})}};"),
             1,
         );

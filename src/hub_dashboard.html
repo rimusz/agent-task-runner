@@ -427,6 +427,7 @@ footer { margin-top: 28px; color: var(--muted); font-size: .85rem; }
     </div>
   </div>
   <p id="live" class="sr-only" aria-live="polite"></p>
+  <noscript><p class="card">JavaScript is off. The hub dashboard updates in place from <a href="hub.json">hub.json</a>; enable JavaScript or open <a href="hub.json">hub.json</a> directly.</p></noscript>
   <section class="card hero" id="hero">
     <span class="mark muted" aria-hidden="true">…</span>
     <div><p class="headline">Loading…</p></div>
@@ -1630,24 +1631,49 @@ function lost(err) {
   document.title = "Down · atr hub";
   say("Down. " + msg);
 }
-let busy = false, again = false, every = 10, timer = null;
+let busy = false, again = false, every = 10, timer = null, ctrl = null, reqId = 0;
+function stopTimer() {
+  if (timer !== null) {
+    clearTimeout(timer);
+    timer = null;
+  }
+}
+function abortFetch() {
+  stopTimer();
+  again = false;
+  if (ctrl) {
+    ctrl.abort();
+    ctrl = null;
+  }
+  reqId++;
+  busy = false;
+}
 async function tick() {
+  if (document.hidden) return;
   if (busy) { again = true; return; }
-  clearTimeout(timer);
+  stopTimer();
   busy = true;
+  const id = ++reqId;
+  const c = typeof AbortController === "function" ? new AbortController() : null;
+  ctrl = c;
   try {
-    const r = await fetch("hub.json?" + rangeQuery(range), {cache: "no-store"});
+    const r = await fetch("hub.json?" + rangeQuery(range), {cache: "no-store", signal: c ? c.signal : undefined});
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
+    if (id !== reqId) return;
     every = Number(d.refresh_s) || 10;
     paint(d);
     lastGood = d.now;
   } catch (e) {
+    if (id !== reqId || (e && e.name === "AbortError")) return;
     lost(e && e.message ? e.message : e);
   } finally {
-    busy = false;
-    if (again) { again = false; if (!paused) tick(); }
-    else if (!paused) timer = setTimeout(tick, every * 1000);
+    if (id === reqId) {
+      ctrl = null;
+      busy = false;
+      if (again) { again = false; if (!paused && !document.hidden) tick(); }
+      else if (!paused && !document.hidden) timer = setTimeout(tick, every * 1000);
+    }
   }
 }
 let paused = false;
@@ -1655,8 +1681,12 @@ $("pause").addEventListener("click", () => {
   paused = !paused;
   $("pause").setAttribute("aria-pressed", String(paused));
   $("pause").textContent = paused ? "Resume refresh" : "Pause refresh";
-  if (paused) { clearTimeout(timer); timer = null; }
+  if (paused) stopTimer();
   else tick();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) abortFetch();
+  else if (!paused) tick();
 });
 
 // Theme: auto follows the device; the choice is kept on this device.
@@ -1675,7 +1705,7 @@ $("theme").addEventListener("click", () => {
   try { localStorage.setItem("atr-hub-theme", theme); } catch (e) {}
   applyTheme(theme);
 });
-tick();
+if (!document.hidden) tick();
 </script>
 </body>
 </html>

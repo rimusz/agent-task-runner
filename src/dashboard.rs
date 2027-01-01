@@ -164,14 +164,126 @@ fn surface_of(shared: &Shared) -> Surface {
 
 const OFF: &str = "dashboard disabled";
 
+/// Query flag asking a server-rendered status page for its inner HTML fragment
+/// (`?fragment=1`) so the inline updater can replace content in place.
+pub(crate) fn is_fragment_query(query: Option<&str>) -> bool {
+    query.is_some_and(|q| {
+        q.split('&')
+            .any(|pair| matches!(pair.split_once('='), Some(("fragment", "1" | "true"))))
+    })
+}
+
+/// Header marking a server-rendered HTML fragment response so the inline
+/// updater ignores unexpected full pages (for example, a proxy login page).
+pub(crate) const FRAGMENT_HEADER: header::HeaderName =
+    header::HeaderName::from_static("x-atr-fragment");
+
+/// Small inline script shared by server-rendered pages (`/`, `/roster`) to
+/// update `#content` in place instead of using a fast `<meta http-equiv="refresh">`.
+///
+/// Guarantees:
+/// - one chained `setTimeout` timer at a time (no overlapping intervals),
+/// - at most one in-flight fetch (skipped if one is running; aborted on hide),
+/// - pauses while `document.hidden` and refreshes once on becoming visible,
+/// - no per-update listeners (one `visibilitychange` listener on `document`),
+/// - skips DOM replacement when the fragment HTML did not change.
+pub(crate) fn fragment_refresh_script(secs: u32) -> String {
+    format!(
+        r#"<script>
+(() => {{
+  const every = {secs} * 1000;
+  const root = document.getElementById("content");
+  const err = document.getElementById("err");
+  if (!root) return;
+  let timer = null;
+  let ctrl = null;
+  let reqId = 0;
+  let lastHtml = root.innerHTML;
+  function url() {{
+    try {{
+      const u = new URL(location.href);
+      u.searchParams.set("fragment", "1");
+      return u.pathname + u.search;
+    }} catch (_) {{
+      return "?fragment=1";
+    }}
+  }}
+  function stop() {{
+    if (timer !== null) {{
+      clearTimeout(timer);
+      timer = null;
+    }}
+    if (ctrl) {{
+      ctrl.abort();
+      ctrl = null;
+    }}
+    reqId++;
+  }}
+  function schedule() {{
+    if (document.hidden || timer !== null || ctrl !== null) return;
+    timer = setTimeout(refresh, every);
+  }}
+  async function refresh() {{
+    if (document.hidden || ctrl !== null) return;
+    if (timer !== null) {{
+      clearTimeout(timer);
+      timer = null;
+    }}
+    const id = ++reqId;
+    const c = typeof AbortController === "function" ? new AbortController() : {{ abort() {{}}, signal: undefined }};
+    ctrl = c;
+    try {{
+      const r = await fetch(url(), {{ cache: "no-store", signal: c.signal }});
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      if (r.headers && r.headers.get && r.headers.get("x-atr-fragment") !== "1") {{
+        throw new Error("unexpected response");
+      }}
+      const html = await r.text();
+      if (id !== reqId) return;
+      if (html !== lastHtml) {{
+        root.innerHTML = html;
+        lastHtml = html;
+        const first = root.firstElementChild;
+        if (first && first.dataset && first.dataset.title) document.title = first.dataset.title;
+      }}
+      if (err) {{
+        err.hidden = true;
+        err.textContent = "";
+      }}
+    }} catch (e) {{
+      if (id !== reqId || (e && e.name === "AbortError")) return;
+      if (err) {{
+        err.textContent = "Could not update (" + (e && e.message ? e.message : e) + "). Showing the last update.";
+        err.hidden = false;
+      }}
+    }} finally {{
+      if (id === reqId) {{
+        ctrl = null;
+        schedule();
+      }}
+    }}
+  }}
+  document.addEventListener("visibilitychange", () => {{
+    if (document.hidden) stop();
+    else refresh();
+  }});
+  schedule();
+}})();
+</script>
+"#
+    )
+}
+
 /// `GET /`: the hub dashboard on a hub, a worker's own small page on a
 /// worker (local requests only), else this machine's page. `local` is
 /// [`is_local`] for the request.
-pub async fn page(shared: std::sync::Arc<Shared>, local: bool) -> Response {
+pub async fn page(shared: std::sync::Arc<Shared>, query: Option<&str>, local: bool) -> Response {
     match surface_of(&shared) {
         Surface::Hub => crate::hub::dash::page(shared.config.read().has_bots()),
         Surface::Machine => machine_page(&shared),
-        Surface::Worker { full } if local => crate::worker_page::response(shared, full).await,
+        Surface::Worker { full } if local => {
+            crate::worker_page::response(shared, full, is_fragment_query(query)).await
+        }
         Surface::Worker { .. } => not_here(WORKER_LOCAL_ONLY),
         Surface::Off => not_here(OFF),
     }
@@ -192,7 +304,12 @@ pub async fn machine(shared: &Shared, local: bool) -> Response {
 /// `GET /roster` and `GET /roster/thread/<id>` (#673): the assistant roster
 /// of this process, for whoever may read its `dashboard.json`. 404 without a
 /// roster.
-pub async fn roster(shared: std::sync::Arc<Shared>, thread: Option<i64>, local: bool) -> Response {
+pub async fn roster(
+    shared: std::sync::Arc<Shared>,
+    thread: Option<i64>,
+    query: Option<&str>,
+    local: bool,
+) -> Response {
     match surface_of(&shared) {
         Surface::Hub | Surface::Machine => {}
         Surface::Worker { full: true } if local => {}
@@ -200,7 +317,8 @@ pub async fn roster(shared: std::sync::Arc<Shared>, thread: Option<i64>, local: 
         Surface::Worker { full: false } => return not_here(NO_FULL_PAGE_WORKER),
         Surface::Off => return not_here(OFF),
     }
-    crate::roster_page::response(shared, thread).await
+    let fragment = thread.is_none() && is_fragment_query(query);
+    crate::roster_page::response(shared, thread, fragment).await
 }
 
 /// `GET /hub.json`: the hub dashboard's data. Hubs only.
@@ -1287,7 +1405,7 @@ fn redact(text: &str, secrets: &[&str]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app::Shared;
     use std::sync::Arc;
@@ -1885,7 +2003,7 @@ kind = "claude"
             return None;
         };
         let page = PAGE.replacen(
-            "const r = await fetch(\"dashboard.json?\" + query(), {cache: \"no-store\"});",
+            "const r = await fetch(\"dashboard.json?\" + query(), {cache: \"no-store\", signal: c ? c.signal : undefined});",
             &format!("const r = {{ok: true, json: async () => ({v})}};"),
             1,
         );
@@ -2022,6 +2140,109 @@ setTimeout(async () => {
         assert_eq!(r["afterTick"], true, "{r}");
     }
 
+    /// Fails if `html` contains any `<meta http-equiv="refresh" ...>` tag with a
+    /// delay under 5 minutes (300 s) or an unparseable delay.
+    pub(crate) fn assert_no_fast_meta_refresh(html: &str) {
+        let lower = html.to_ascii_lowercase();
+        let mut rest = lower.as_str();
+        while let Some(start) = rest.find("<meta") {
+            let after = &rest[start..];
+            let Some(end) = after.find('>') else { break };
+            let tag = &after[..=end];
+            if tag.contains("http-equiv") && tag.contains("refresh") {
+                let secs = tag.find("content=").and_then(|pos| {
+                    let v = tag[pos + "content=".len()..].trim_start();
+                    let inner = if let Some(q) = v.strip_prefix('"') {
+                        q.split('"').next()?
+                    } else if let Some(q) = v.strip_prefix('\'') {
+                        q.split('\'').next()?
+                    } else {
+                        v.split(|c: char| c.is_ascii_whitespace() || c == '>')
+                            .next()?
+                    };
+                    inner.split(';').next()?.trim().parse::<u64>().ok()
+                });
+                assert!(
+                    secs.is_some_and(|s| s >= 300),
+                    "found fast meta refresh (< 300s) in served HTML: {tag}"
+                );
+            }
+            rest = &after[end + 1..];
+        }
+    }
+
+    #[test]
+    fn fast_meta_refresh_checker_catches_short_delays_and_accepts_slow_or_none() {
+        assert_no_fast_meta_refresh("<html><head><title>ok</title></head></html>");
+        assert_no_fast_meta_refresh(
+            "<noscript><meta http-equiv=\"refresh\" content=\"300\"></noscript>",
+        );
+        for bad in [
+            "<meta http-equiv=\"refresh\" content=\"10\">",
+            "<META HTTP-EQUIV='Refresh' CONTENT='30'>",
+            "<meta http-equiv=\"refresh\" content=\"299;url=/\">",
+            "<meta http-equiv=\"refresh\" content=\"bad\">",
+        ] {
+            let hit = std::panic::catch_unwind(|| assert_no_fast_meta_refresh(bad));
+            assert!(hit.is_err(), "expected checker to reject {bad}");
+        }
+    }
+
+    #[test]
+    fn is_fragment_query_parses_fragment_flag() {
+        assert!(is_fragment_query(Some("fragment=1")));
+        assert!(is_fragment_query(Some("a=1&fragment=true&b=2")));
+        assert!(!is_fragment_query(None));
+        assert!(!is_fragment_query(Some("")));
+        assert!(!is_fragment_query(Some("fragment=0")));
+        assert!(!is_fragment_query(Some("xfragment=1")));
+    }
+
+    #[test]
+    fn machine_page_has_no_meta_refresh_and_pauses_when_hidden() {
+        assert_no_fast_meta_refresh(PAGE);
+        assert!(PAGE.contains("visibilitychange"));
+        assert!(PAGE.contains("AbortController"));
+        assert!(PAGE.contains("<noscript>"));
+        let snap = serde_json::json!({"now": "2026-12-03 10:00", "running": []});
+        let probe = r#"
+(async () => {
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  await new Promise(r => setTimeout(r, 150));
+  const liveBefore = liveTimer !== null;
+  const pollBefore = pollTimer !== null;
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  const afterHide = { live: liveTimer === null, poll: pollTimer === null };
+  let calls = 0;
+  const origTick = tick;
+  tick = async function(force) { calls++; return origTick.call(this, force); };
+  hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(r => setTimeout(r, 150));
+  report({
+    liveBefore,
+    pollBefore,
+    afterHide,
+    resumedCalls: calls,
+    liveAfter: liveTimer !== null,
+    pollAfter: pollTimer !== null,
+  });
+})();
+"#;
+        let Some(r) = machine_chrome(&snap, probe, "light") else {
+            return;
+        };
+        assert_eq!(r["liveBefore"], true, "{r}");
+        assert_eq!(r["pollBefore"], true, "{r}");
+        assert_eq!(r["afterHide"]["live"], true, "{r}");
+        assert_eq!(r["afterHide"]["poll"], true, "{r}");
+        assert_eq!(r["resumedCalls"], 1, "{r}");
+        assert_eq!(r["liveAfter"], true, "{r}");
+        assert_eq!(r["pollAfter"], true, "{r}");
+    }
+
     #[tokio::test]
     async fn disabled_returns_404() {
         // In every role, the worker's own small page included.
@@ -2031,7 +2252,7 @@ setTimeout(async () => {
             if let Some(role) = role {
                 shared.serve.role.set(role).unwrap();
             }
-            let resp = page(shared.clone(), true).await;
+            let resp = page(shared.clone(), None, true).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{role:?}");
             let resp = machine(&shared, true).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);

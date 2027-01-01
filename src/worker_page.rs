@@ -5,10 +5,14 @@
 //! load and memory, slot use, what it runs right now and when the hub last
 //! heard from it. The queue, usage and logs are the hub dashboard's.
 //!
-//! The page is HTML built here: no script, no JSON route. [`build`] is pure
-//! (this process's `/status`, the hub report state and a clock in, words out)
-//! and [`render`] only escapes and lays out, so the wording is tested without
-//! a network. `dashboard::page` serves it to local requests only.
+//! The page is server-rendered HTML with no JSON route: without JavaScript
+//! the full page still renders and provides a manual Refresh link. A small
+//! inline script fetches `/?fragment=1` every 10 seconds to update the content
+//! in place while the tab is visible (pausing on `visibilitychange`) instead
+//! of reloading the whole document. [`build`] is pure (this process's
+//! `/status`, the hub report state and a clock in, words out) and [`render`]
+//! only escapes and lays out, so the wording is tested without a network.
+//! `dashboard::page` serves it to local requests only.
 
 use crate::app::Shared;
 use crate::hub::dash::{clip, http_url, key_lane, span_text, When};
@@ -20,8 +24,8 @@ use jiff::Timestamp;
 use serde_json::Value;
 use std::sync::Arc;
 
-/// Seconds between reloads of the page (a `Refresh` meta tag).
-const RELOAD_SECS: u32 = 10;
+/// Seconds between in-place updates of the page while the tab is visible.
+const REFRESH_SECS: u32 = 10;
 /// Running tasks listed; the rest is a count.
 const RUNNING_CAP: usize = 5;
 
@@ -395,8 +399,8 @@ h1{font-size:1.3rem;font-weight:650;margin:0}
 h2{font-size:1rem;font-weight:650;margin:24px 0 8px}
 .top{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 12px;margin:0 0 4px}
 .pill{font-weight:650;border-radius:999px;padding:2px 12px;border:1px solid currentColor}
-.ok{color:var(--good)}.info{color:var(--info)}.warn{color:var(--warning)}.fail{color:var(--critical)}.muted{color:var(--muted)}
 .note,.when,.foot{color:var(--ink-2)}
+.ok{color:var(--good)}.info{color:var(--info)}.warn{color:var(--warning)}.fail{color:var(--critical)}.muted{color:var(--muted)}
 .when,.foot{font-size:.9rem}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:6px 16px;margin:12px 0 0}
 dl{margin:0}
@@ -409,17 +413,14 @@ li{padding:8px 0;border-top:1px solid var(--border)}
 li:first-child{border-top:0}
 .sub{color:var(--ink-2);font-size:.9rem}"#;
 
-/// The page as HTML. Every value is escaped; there is no script.
-pub fn render(v: &View) -> String {
-    let mut h = String::with_capacity(4096);
-    h.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+/// The inner HTML fragment replaced in place by `GET /?fragment=1`, and also
+/// embedded directly into [`render`] so the page renders in full without JS.
+pub fn render_fragment(v: &View) -> String {
+    let mut h = String::with_capacity(3072);
     h.push_str(&format!(
-        "<meta http-equiv=\"refresh\" content=\"{RELOAD_SECS}\">\n"
+        "<div data-title=\"atr worker {}\">\n<div class=\"top\">\n",
+        esc(&v.name)
     ));
-    h.push_str(&format!("<title>atr worker {}</title>\n", esc(&v.name)));
-    h.push_str(&format!("<style>\n{STYLE}\n</style>\n</head>\n<body>\n"));
-    h.push_str("<div class=\"page\">\n<div class=\"top\">\n");
     h.push_str(&format!("<h1>{}</h1>\n", esc(&v.name)));
     h.push_str(&format!(
         "<span class=\"pill {}\">{}</span>\n<span class=\"note\">{}</span>\n</div>\n",
@@ -428,7 +429,7 @@ pub fn render(v: &View) -> String {
         esc(&v.note)
     ));
     h.push_str(&format!(
-        "<p class=\"when\">As of {}. This page reloads every {RELOAD_SECS} seconds.</p>\n",
+        "<p class=\"when\">As of {}. <span class=\"auto-note\">Updates every {REFRESH_SECS} seconds while visible.</span> <a href=\"./\">Refresh</a></p>\n",
         esc(&v.as_of)
     ));
 
@@ -516,7 +517,24 @@ pub fn render(v: &View) -> String {
     if v.full_page {
         h.push_str(" <a href=\"/machine\">This machine's full page</a>");
     }
-    h.push_str("</p>\n</div>\n</body>\n</html>\n");
+    h.push_str("</p>\n</div>\n");
+    h
+}
+
+/// The full page as HTML. Every value is escaped; a small inline script
+/// updates `#content` in place while visible instead of reloading the page.
+pub fn render(v: &View) -> String {
+    let mut h = String::with_capacity(4096);
+    h.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    h.push_str(&format!("<title>atr worker {}</title>\n", esc(&v.name)));
+    h.push_str(&format!("<style>\n{STYLE}\n</style>\n"));
+    h.push_str("<noscript><style>.auto-note{display:none}</style></noscript>\n</head>\n<body>\n");
+    h.push_str("<div class=\"page\">\n<p id=\"err\" class=\"when fail\" role=\"status\" hidden></p>\n<noscript><p class=\"when\">JavaScript is off; use <a href=\"./\">Refresh</a> to update.</p></noscript>\n<div id=\"content\">\n");
+    h.push_str(&render_fragment(v));
+    h.push_str("</div>\n</div>\n");
+    h.push_str(&crate::dashboard::fragment_refresh_script(REFRESH_SECS));
+    h.push_str("</body>\n</html>\n");
     h
 }
 
@@ -525,15 +543,14 @@ fn hostname() -> &'static str {
     NAME.get_or_init(crate::selfheal::hostname)
 }
 
-/// The page for this process, as HTML.
-pub fn html(shared: &Shared, full_page: bool) -> String {
+fn view_for(shared: &Shared, full_page: bool) -> View {
     let cfg = shared.config.snapshot();
     // The same blanking `/status` gets, before anything is laid out.
     let secrets = crate::dashboard::collect_secrets_with_path(&cfg, Some(&shared.config.path));
     let raw = crate::dashboard::redact_secret_values(&shared.status_json().to_string(), &secrets);
     let status: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let link = crate::hub_report::delivery(&cfg, &shared.db);
-    render(&build(&Input {
+    build(&Input {
         now: Timestamp::now(),
         tz: &cfg.display_timezone,
         host: hostname(),
@@ -542,13 +559,47 @@ pub fn html(shared: &Shared, full_page: bool) -> String {
         interval_secs: cfg.hub_report.heartbeat_interval.as_secs(),
         started: crate::dashboard::started(),
         full_page,
-    }))
+    })
+}
+
+/// The page for this process, as HTML.
+pub fn html(shared: &Shared, full_page: bool) -> String {
+    render(&view_for(shared, full_page))
+}
+
+/// The inner fragment for this process (`GET /?fragment=1`).
+pub fn fragment_html(shared: &Shared, full_page: bool) -> String {
+    render_fragment(&view_for(shared, full_page))
 }
 
 /// `GET /` on a worker, for a request made on the machine itself.
-pub async fn response(shared: Arc<Shared>, full_page: bool) -> Response {
+pub async fn response(shared: Arc<Shared>, full_page: bool, fragment: bool) -> Response {
     // State db reads and host sampling are blocking work.
-    match tokio::task::spawn_blocking(move || html(&shared, full_page)).await {
+    match tokio::task::spawn_blocking(move || {
+        if fragment {
+            fragment_html(&shared, full_page)
+        } else {
+            html(&shared, full_page)
+        }
+    })
+    .await
+    {
+        Ok(page) if fragment => (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; frame-ancestors 'none'",
+                ),
+                (crate::dashboard::FRAGMENT_HEADER, "1"),
+            ],
+            Html(page),
+        )
+            .into_response(),
         Ok(page) => (
             StatusCode::OK,
             [
@@ -558,7 +609,7 @@ pub async fn response(shared: Arc<Shared>, full_page: bool) -> Response {
                 (header::REFERRER_POLICY, "no-referrer"),
                 (
                     header::CONTENT_SECURITY_POLICY,
-                    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
                 ),
             ],
             Html(page),

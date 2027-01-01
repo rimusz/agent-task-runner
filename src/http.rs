@@ -314,11 +314,12 @@ pub async fn serve_app(listener: tokio::net::TcpListener, app: Router) -> std::i
 
 async fn dashboard_page(
     State(shared): State<Arc<Shared>>,
+    uri: axum::http::Uri,
     peer: Peer,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let local = is_local(&headers, peer);
-    crate::dashboard::page(shared, local).await
+    crate::dashboard::page(shared, uri.query(), local).await
 }
 
 async fn machine_page(
@@ -331,10 +332,11 @@ async fn machine_page(
 
 async fn roster_page(
     State(shared): State<Arc<Shared>>,
+    uri: axum::http::Uri,
     peer: Peer,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    crate::dashboard::roster(shared, None, is_local(&headers, peer)).await
+    crate::dashboard::roster(shared, None, uri.query(), is_local(&headers, peer)).await
 }
 
 async fn roster_thread(
@@ -348,7 +350,7 @@ async fn roster_thread(
     let Ok(id) = id.parse::<i64>() else {
         return drain_not_found(req).await;
     };
-    crate::dashboard::roster(shared, Some(id), is_local(&headers, peer)).await
+    crate::dashboard::roster(shared, Some(id), None, is_local(&headers, peer)).await
 }
 
 async fn hub_json(State(shared): State<Arc<Shared>>, uri: axum::http::Uri) -> impl IntoResponse {
@@ -1926,7 +1928,10 @@ token_file = "{token}"
         assert_eq!(r.header("cache-control"), Some("no-store"));
         let csp = r.header("content-security-policy").unwrap().to_string();
         assert!(csp.starts_with("default-src 'none'"), "{csp}");
+        assert!(csp.contains("connect-src 'self'"), "{csp}");
         let page = r.into_string().unwrap();
+        crate::dashboard::tests::assert_no_fast_meta_refresh(&page);
+        assert!(!page.contains("http-equiv=\"refresh\""), "{page}");
         for want in [
             "<title>atr worker ",
             "<span class=\"pill ok\">Up</span>",
@@ -1943,20 +1948,38 @@ token_file = "{token}"
             "Nothing is running.",
             "1 task is waiting to start.",
             "The queue, usage and logs are on the hub dashboard.",
+            "<a href=\"./\">Refresh</a>",
+            "visibilitychange",
         ] {
             assert!(page.contains(want), "missing {want:?} in\n{page}");
         }
-        // No queue, no task names, no script, no JSON, no way to the full page.
-        for banned in [
-            "app-8",
-            "queued",
-            "<script",
-            "{\"",
-            "/machine",
-            "dashboard.json",
-        ] {
+        // No queue, no task names, no JSON, no way to the full page.
+        for banned in ["app-8", "queued", "{\"", "/machine", "dashboard.json"] {
             assert!(!page.contains(banned), "{banned:?} in\n{page}");
         }
+
+        // The in-place fragment endpoint returns only the body content, locally.
+        let fr = ureq::get(&format!("{base}/?fragment=1")).call().unwrap();
+        assert_eq!(fr.status(), 200);
+        assert!(fr.content_type().starts_with("text/html"));
+        assert_eq!(fr.header("cache-control"), Some("no-store"));
+        assert_eq!(fr.header("x-atr-fragment"), Some("1"));
+        assert_eq!(
+            fr.header("content-security-policy"),
+            Some("default-src 'none'; frame-ancestors 'none'")
+        );
+        let frag = fr.into_string().unwrap();
+        assert!(frag.contains("<span class=\"pill ok\">Up</span>"), "{frag}");
+        assert!(frag.contains("1 task is waiting to start."), "{frag}");
+        assert!(
+            !frag.contains("<script") && !frag.contains("<!DOCTYPE"),
+            "{frag}"
+        );
+        assert_eq!(proxied(&format!("{base}/?fragment=1")), 404);
+        let err = ureq::post(&format!("{base}/?fragment=1"))
+            .send_string("{}")
+            .unwrap_err();
+        assert_eq!(status(err), 405);
 
         // Through Tailscale Serve (or any proxy) there is no page at all.
         let (code, body) = status_body(
@@ -2029,7 +2052,7 @@ token_file = "{token}"
 
         // `[dashboard] enabled = false` turns the small page off as well.
         s.config.write().dashboard.enabled = false;
-        for path in ["", "machine", "dashboard.json"] {
+        for path in ["", "?fragment=1", "machine", "dashboard.json"] {
             let err = ureq::get(&format!("{base}/{path}")).call().unwrap_err();
             assert_eq!(status(err), 404, "{path}");
         }
@@ -2136,11 +2159,31 @@ token_file = "{token}"
                 let csp = r.header("content-security-policy").unwrap().to_string();
                 assert!(csp.starts_with("default-src 'none'"), "{csp}");
                 let page = r.into_string().unwrap();
+                crate::dashboard::tests::assert_no_fast_meta_refresh(&page);
+                assert!(!page.contains("http-equiv"), "{page}");
+                assert!(page.contains("visibilitychange"), "{page}");
                 assert!(page.contains("<h2>alpha</h2>") && page.contains("<h2>beta</h2>"));
                 assert!(page.contains("href=\"roster/thread/1\""), "{page}");
+                let fr = ureq::get(&format!("{b}/roster?fragment=1")).call().unwrap();
+                assert_eq!(fr.status(), 200);
+                assert_eq!(fr.header("cache-control"), Some("no-store"));
+                assert_eq!(fr.header("x-atr-fragment"), Some("1"));
+                assert_eq!(
+                    fr.header("content-security-policy"),
+                    Some("default-src 'none'; frame-ancestors 'none'")
+                );
+                let frag = fr.into_string().unwrap();
+                assert!(frag.contains("<h2>alpha</h2>") && frag.contains("<h2>beta</h2>"));
+                assert!(frag.contains("href=\"roster/thread/1\""), "{frag}");
+                assert!(
+                    !frag.contains("<script") && !frag.contains("<!DOCTYPE"),
+                    "{frag}"
+                );
                 let thread = get_text(&format!("{b}/roster/thread/1"));
                 assert!(thread.contains("Is it up?"), "{thread}");
+                assert!(!thread.contains("http-equiv"), "{thread}");
                 assert_eq!(proxied(&format!("{b}/roster")), 200);
+                assert_eq!(proxied(&format!("{b}/roster?fragment=1")), 200);
                 for path in ["roster/thread/2", "roster/thread/x"] {
                     let err = ureq::get(&format!("{b}/{path}")).call().unwrap_err();
                     assert_eq!(status(err), 404, "{path}");
@@ -2178,7 +2221,7 @@ token_file = "{token}"
         .unwrap();
         send_to_beta(&s, &format!("It is {value} here"));
         let base = listen(s).await;
-        for path in ["roster", "roster/thread/1"] {
+        for path in ["roster", "roster?fragment=1", "roster/thread/1"] {
             let page = get_text(&format!("{base}/{path}"));
             assert!(page.contains("It is *** here"), "{path}: {page}");
             assert!(!page.contains(value), "{path}");
@@ -2194,10 +2237,14 @@ token_file = "{token}"
         s.serve.role.set(crate::app::Role::Worker).unwrap();
         let base = listen(s.clone()).await;
         let url = format!("{base}/roster");
+        let frag_url = format!("{base}/roster?fragment=1");
         assert_eq!(status(ureq::get(&url).call().unwrap_err()), 404);
+        assert_eq!(status(ureq::get(&frag_url).call().unwrap_err()), 404);
         s.config.write().dashboard.worker_page = true;
         assert_eq!(ureq::get(&url).call().unwrap().status(), 200);
+        assert_eq!(ureq::get(&frag_url).call().unwrap().status(), 200);
         assert_eq!(proxied(&url), 404);
+        assert_eq!(proxied(&frag_url), 404);
     }
 
     #[tokio::test(flavor = "multi_thread")]

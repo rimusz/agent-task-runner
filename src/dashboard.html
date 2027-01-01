@@ -231,6 +231,7 @@ a { color: inherit; }
 <div id="ghauth" class="banner" hidden></div>
 <div id="tghealth" class="banner" hidden></div>
 <div id="sharedcfg" class="banner" hidden></div>
+<noscript><p class="card">JavaScript is off. This dashboard updates in place from <a href="dashboard.json">dashboard.json</a>; enable JavaScript or open <a href="dashboard.json">dashboard.json</a> directly.</p></noscript>
 <div class="kpis" id="kpis"></div>
 <div class="filters" role="group" aria-label="Filter tasks">
   <label>repo <select id="repoFilter" aria-label="Repo"><option value="">all</option></select></label>
@@ -813,31 +814,90 @@ function query() {
 }
 let inFlight = false;
 let rerunPending = false;
+let pollTimer = null;
+let liveTimer = null;
+let ctrl = null;
+let reqId = 0;
+function stopTimers() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (liveTimer !== null) {
+    clearInterval(liveTimer);
+    liveTimer = null;
+  }
+}
+function startLiveTimer() {
+  if (document.hidden || liveTimer !== null) return;
+  liveTimer = setInterval(
+    () => document.querySelectorAll(".live").forEach(el => el.textContent = elapsedSince(el.dataset.since)),
+    1000
+  );
+}
+function schedulePoll() {
+  if (document.hidden || pollTimer !== null || inFlight) return;
+  pollTimer = setTimeout(() => tick(false), 5000);
+}
+function abortPoll() {
+  stopTimers();
+  rerunPending = false;
+  if (ctrl) {
+    ctrl.abort();
+    ctrl = null;
+  }
+  reqId++;
+  inFlight = false;
+}
 async function tick(force) {
+  if (document.hidden) return;
   if (inFlight) {
     if (force) rerunPending = true;
     return;
   }
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
   inFlight = true;
+  const id = ++reqId;
   try {
     do {
       rerunPending = false;
-      const r = await fetch("dashboard.json?" + query(), {cache: "no-store"});
+      const c = typeof AbortController === "function" ? new AbortController() : null;
+      ctrl = c;
+      const r = await fetch("dashboard.json?" + query(), {cache: "no-store", signal: c ? c.signal : undefined});
       if (!r.ok) throw new Error(r.status);
-      paint(await r.json());
-    } while (rerunPending);
+      const data = await r.json();
+      if (id !== reqId) return;
+      paint(data);
+    } while (rerunPending && !document.hidden && id === reqId);
   } catch (e) {
+    if (id !== reqId || (e && e.name === "AbortError")) return;
     $("meta").textContent = "dashboard unavailable: " + e;
     setStatus("fail", "Unavailable");
   } finally {
-    inFlight = false;
+    if (id === reqId) {
+      ctrl = null;
+      inFlight = false;
+      schedulePoll();
+    }
   }
 }
 ["period","from","to","repoFilter"].forEach(id => $(id).addEventListener("change", () => tick(true)));
 ["statusFilter","providerFilter","windowFilter"].forEach(id => $(id).addEventListener("change", () => last && paint(last)));
-setInterval(() => document.querySelectorAll(".live").forEach(el => el.textContent = elapsedSince(el.dataset.since)), 1000);
-tick(true);
-setInterval(() => tick(false), 5000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    abortPoll();
+  } else {
+    startLiveTimer();
+    tick(true);
+  }
+});
+if (!document.hidden) {
+  startLiveTimer();
+  tick(true);
+}
 </script>
 </body>
 </html>
