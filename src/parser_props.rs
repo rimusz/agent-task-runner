@@ -224,7 +224,43 @@ proptest! {
     #[test]
     fn lane_verdict_last_line_wins(prefix in answer_text(), (v, line) in verdict_line()) {
         let text = format!("{prefix}\n{line}");
-        prop_assert_eq!(lane_verdict::parse(&text).map(|(v, _)| v), Some(v), "{:?}", text);
+        prop_assert_eq!(lane_verdict::parse_written(&text).map(|(v, _)| v), Some(v), "{:?}", text);
+    }
+
+    #[test]
+    fn lane_verdict_without_flow_lines_is_the_written_one(text in answer_text()) {
+        prop_assume!(lane_verdict::flows(&text).is_empty());
+        prop_assert_eq!(lane_verdict::parse(&text), lane_verdict::parse_written(&text));
+    }
+
+    #[test]
+    fn lane_verdict_is_never_less_strict_than_its_flows(
+        prefix in answer_text(),
+        (_, line) in verdict_line(),
+        attempts in prop::collection::vec(prop::collection::vec(any::<bool>(), 1..4), 1..5),
+    ) {
+        let mut text = format!("{prefix}\n");
+        for (i, a) in attempts.iter().enumerate() {
+            let words: Vec<&str> = a.iter().map(|p| if *p { "PASS" } else { "FAIL" }).collect();
+            text.push_str(&format!("FLOW: f{i} {}\n", words.join(" ")));
+        }
+        text.push_str(&line);
+        let (v, shown) = lane_verdict::parse(&text).unwrap();
+        prop_assert!(shown.chars().count() <= 200);
+        let written = lane_verdict::parse_written(&text).unwrap().0;
+        let worst = lane_verdict::flows_verdict(&lane_verdict::flows(&text)).unwrap();
+        use lane_verdict::Verdict::*;
+        match (written, worst) {
+            (NotProven, _) => prop_assert_eq!(v, NotProven),
+            (Fail, _) | (_, Fail) => prop_assert_eq!(v, Fail),
+            (Flaky, _) | (_, Flaky) => prop_assert_eq!(v, Flaky),
+            _ => prop_assert_eq!(v, Pass),
+        }
+        // A line atr wrote is read back to the same word.
+        if v != written {
+            prop_assert_eq!(lane_verdict::parse(&shown).map(|(v, _)| v), Some(v));
+            prop_assert_eq!(parse_proof(&shown).map(|(w, _, _)| w), Some(v.as_str().to_string()));
+        }
     }
 
     #[test]

@@ -2591,9 +2591,18 @@ async fn evaluate_post_run_checks(
     // before the task rests, so no reader sees `waiting` with `success`.
     // `match_on` stays: the run itself was green and is settled as such.
     if crate::slots::is_proof_lane(cfg, task) {
-        let shown =
-            crate::lane_verdict::lane_outcome(&final_outcome, &crate::output::last_text(db, &key))
-                .to_string();
+        let text = crate::output::last_text(db, &key);
+        // #703: the verdict follows the lane's `FLOW:` attempts, not only
+        // the word the agent wrote.
+        if let (Some((written, _)), Some((enforced, line))) = (
+            crate::lane_verdict::parse_written(&text),
+            crate::lane_verdict::parse(&text),
+        ) {
+            if written != enforced {
+                tracing::info!(task = %key, run = run_id, %line, "proof verdict overridden");
+            }
+        }
+        let shown = crate::lane_verdict::lane_outcome(&final_outcome, &text).to_string();
         if shown != final_outcome {
             db.set_run_outcome(run_id, &shown)?;
             db.finish_turn(turn_id, &shown)?;
