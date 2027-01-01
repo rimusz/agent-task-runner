@@ -664,6 +664,12 @@ fn proof_repo_check(checks: &mut Vec<Check>, cfg: &Config) {
                 r.name
             ));
         }
+        if !r.e2e_dir.is_empty() && !r.preflight {
+            problems.push(format!(
+                "[proof.repo.{}] e2e_dir works only with preflight = true",
+                r.name
+            ));
+        }
         if r.config_only_globs.is_empty() != r.config_only_loop_flows.is_empty() {
             problems.push(format!(
                 "[proof.repo.{}] config_only_globs and config_only_loop_flows work only together",
@@ -4004,7 +4010,7 @@ mod tests {
         super::proof_repo_check(&mut checks, &good);
         assert_eq!(checks[0].status, super::Status::Ok);
         let bad = crate::config::parse_config_toml(&format!(
-            "{base}[proof.repo.other]\ncarry_over = true\nconfig_only_globs = [\"a\"]\n"
+            "{base}[proof.repo.other]\ncarry_over = true\nconfig_only_globs = [\"a\"]\ne2e_dir = \"qa/e2e\"\n"
         ))
         .unwrap();
         let mut checks = Vec::new();
@@ -4014,6 +4020,10 @@ mod tests {
         assert!(d.contains("not in [proof] app_repos"), "{d}");
         assert!(d.contains("needs ios_bundle_id or android_package"), "{d}");
         assert!(d.contains("work only together"), "{d}");
+        assert!(
+            d.contains("e2e_dir works only with preflight = true"),
+            "{d}"
+        );
     }
 
     #[test]

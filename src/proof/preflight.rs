@@ -28,13 +28,17 @@ pub trait Probe {
     /// The build identity of `pkg` on device `serial`, `None` when it is not
     /// installed there.
     fn android_build(&self, serial: &str, pkg: &str) -> Option<String>;
+    /// Set `font_scale` to `1.0` on device `serial` and read it back
+    /// (#697). `Ok` is the value read back, `Err` when adb cannot do either.
+    fn reset_font_scale(&self, serial: &str) -> Result<String, String>;
     fn file_exists(&self, path: &Path) -> bool;
 }
 
 /// One failed check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
-    /// `simulator`, `emulator`, `env file` or `dev client`.
+    /// `simulator`, `emulator`, `font scale`, `env file`, `dev client` or
+    /// `e2e deps`.
     pub check: &'static str,
     pub detail: String,
 }
@@ -89,11 +93,16 @@ pub fn plan(settings: &ProofRepo, lane: &'static str, checkout: &Path) -> Plan {
     }
 }
 
-/// Run the checks in order (device, env file, Dev Client) and stop at the
-/// first that fails. `Ok` carries the Dev Client build identity when the
-/// plan names a Dev Client.
+/// Run the checks in order (device, Android font scale, env file, Dev
+/// Client) and stop at the first that fails. `Ok` carries the Dev Client
+/// build identity when the plan names a Dev Client.
 pub fn run(probe: &impl Probe, plan: &Plan) -> Result<Option<String>, Failure> {
     let devices = devices(probe, plan.lane)?;
+    if plan.lane == "android" {
+        for serial in &devices {
+            reset_font_scale(probe, serial)?;
+        }
+    }
     if let Some(path) = &plan.env_file {
         if !probe.file_exists(path) {
             return Err(Failure {
@@ -123,6 +132,37 @@ pub fn run(probe: &impl Probe, plan: &Plan) -> Result<Option<String>, Failure> {
 pub fn build(probe: &impl Probe, lane: &'static str, id: &str) -> Option<String> {
     let devices = devices(probe, lane).ok()?;
     first_build(probe, lane, &devices, id)
+}
+
+/// A `font_scale` left at 1.3 by an earlier task pushes dialogs and menu
+/// items under the navigation bar and fails flows that have nothing to do
+/// with the pull request (#697): put it back to 1.0 on every Android device
+/// that is up, and fail the preflight when it does not read back as 1.0.
+fn reset_font_scale(probe: &impl Probe, serial: &str) -> Result<(), Failure> {
+    let fail = |detail: String| Failure {
+        check: "font scale",
+        detail,
+    };
+    let read = probe.reset_font_scale(serial).map_err(|why| {
+        fail(format!(
+            "could not reset font_scale to 1.0 on {serial}: {why}"
+        ))
+    })?;
+    if is_default_font_scale(&read) {
+        Ok(())
+    } else {
+        Err(fail(format!(
+            "font_scale on {serial} reads {:?} after setting it to 1.0",
+            read.trim()
+        )))
+    }
+}
+
+/// `settings get system font_scale` output that means 1.0 (`1.0`, `1`).
+pub fn is_default_font_scale(read: &str) -> bool {
+    read.trim()
+        .parse::<f64>()
+        .is_ok_and(|v| (v - 1.0).abs() < 1e-6)
 }
 
 fn device_word(lane: &str) -> &'static str {
@@ -228,6 +268,12 @@ pub(crate) mod test_host {
         pub androids: Option<Vec<String>>,
         /// `(device, app id, build)`.
         pub builds: Vec<(String, String, String)>,
+        /// `(device, font_scale read back)`; a device not listed reads 1.0.
+        pub font_scales: Vec<(String, String)>,
+        /// `Some(why)`: the E2E dependency install fails; else it makes
+        /// `node_modules` and counts the install.
+        pub install_error: Option<String>,
+        pub installs: usize,
     }
 
     pub static HOST: Mutex<Option<Host>> = Mutex::new(None);
@@ -238,6 +284,21 @@ pub(crate) mod test_host {
 
     pub fn set(h: Option<Host>) {
         *HOST.lock().unwrap_or_else(|e| e.into_inner()) = h;
+    }
+
+    /// What [`super::HostInstaller`] does while a host is set.
+    pub fn install(dir: &std::path::Path) -> Option<Result<(), String>> {
+        let mut guard = HOST.lock().unwrap_or_else(|e| e.into_inner());
+        let h = guard.as_mut()?;
+        if let Some(why) = &h.install_error {
+            return Some(Err(why.clone()));
+        }
+        h.installs += 1;
+        Some(std::fs::create_dir_all(dir.join("node_modules")).map_err(|e| e.to_string()))
+    }
+
+    pub fn installs() -> usize {
+        get().map_or(0, |h| h.installs)
     }
 
     pub fn build(h: &Host, device: &str, id: &str) -> Option<String> {
@@ -308,9 +369,159 @@ impl Probe for HostProbe {
         Some(short_id("android", &[serial, &build]))
     }
 
+    fn reset_font_scale(&self, serial: &str) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(h) = test_host::get() {
+            return Ok(h
+                .font_scales
+                .iter()
+                .find(|(d, _)| d == serial)
+                .map_or_else(|| "1.0".to_string(), |(_, v)| v.clone()));
+        }
+        let adb = crate::emuidle::Adb::detect()
+            .ok_or_else(|| "adb is not available on this host".to_string())?;
+        adb.set_font_scale(serial, "1.0")
+            .map_err(|e| format!("{e:#}"))
+    }
+
     fn file_exists(&self, path: &Path) -> bool {
         path.is_file()
     }
+}
+
+/// E2E dependencies (#697): a lane whose `[proof.repo.<name>] e2e_dir` has
+/// no `node_modules`, or one installed from another lockfile, fails at its
+/// first `import` with an error about the host, not the pull request. After
+/// the worktree exists atr installs them from the lockfile and notes the
+/// lockfile's hash in `node_modules`, so the next lane on that tree skips
+/// the install while the lockfile is the same.
+pub trait Installer {
+    /// Run `argv` in `dir`. `Err` carries why it failed (exit code and the
+    /// tail of its output).
+    fn install(&self, dir: &Path, argv: &[&str]) -> Result<(), String>;
+}
+
+/// The lockfiles atr knows, in the order it looks for them, with the
+/// install that keeps to each one.
+const LOCKFILES: &[(&str, &[&str])] = &[
+    ("package-lock.json", &["npm", "ci"]),
+    ("npm-shrinkwrap.json", &["npm", "ci"]),
+    ("pnpm-lock.yaml", &["pnpm", "install", "--frozen-lockfile"]),
+    ("yarn.lock", &["yarn", "install", "--frozen-lockfile"]),
+    ("bun.lock", &["bun", "install", "--frozen-lockfile"]),
+    ("bun.lockb", &["bun", "install", "--frozen-lockfile"]),
+];
+
+/// The file in `node_modules` that holds the hash of the lockfile it was
+/// installed from.
+pub const DEPS_STAMP: &str = ".atr-lockfile-sha256";
+
+/// `e2e_dir` of `settings` in the worktree `wt`: absolute as it is, else
+/// under `wt`. `None` when unset.
+pub fn e2e_dir(settings: &ProofRepo, wt: &Path) -> Option<PathBuf> {
+    env_path(&settings.e2e_dir, wt)
+}
+
+/// Install the dependencies of the E2E package at `dir` when `node_modules`
+/// is missing or was installed from another lockfile. `Ok(Some(command))`
+/// when it ran an install, `Ok(None)` when they were up to date.
+pub fn ensure_e2e_deps(inst: &impl Installer, dir: &Path) -> Result<Option<String>, Failure> {
+    let fail = |detail: String| Failure {
+        check: "e2e deps",
+        detail,
+    };
+    if !dir.is_dir() {
+        return Err(fail(format!(
+            "{} is missing in the worktree",
+            dir.display()
+        )));
+    }
+    let Some((lock, argv)) = LOCKFILES
+        .iter()
+        .map(|(name, argv)| (dir.join(name), *argv))
+        .find(|(path, _)| path.is_file())
+    else {
+        let names: Vec<&str> = LOCKFILES.iter().map(|(n, _)| *n).collect();
+        return Err(fail(format!(
+            "no lockfile in {} (looked for {})",
+            dir.display(),
+            names.join(", ")
+        )));
+    };
+    let hash = std::fs::read(&lock)
+        .map(|bytes| lockfile_hash(&bytes))
+        .map_err(|e| fail(format!("cannot read {}: {e}", lock.display())))?;
+    let modules = dir.join("node_modules");
+    let stamp = modules.join(DEPS_STAMP);
+    let noted = std::fs::read_to_string(&stamp).unwrap_or_default();
+    if modules.is_dir() && noted.trim() == hash {
+        return Ok(None);
+    }
+    let command = argv.join(" ");
+    inst.install(dir, argv)
+        .map_err(|why| fail(format!("`{command}` in {} failed: {why}", dir.display())))?;
+    if !modules.is_dir() {
+        return Err(fail(format!(
+            "`{command}` in {} left no node_modules",
+            dir.display()
+        )));
+    }
+    if let Err(e) = std::fs::write(&stamp, format!("{hash}\n")) {
+        // The install worked; the next lane installs again.
+        tracing::warn!(path = %stamp.display(), "e2e deps: cannot note the lockfile hash: {e}");
+    }
+    Ok(Some(command))
+}
+
+fn lockfile_hash(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Installs with the package manager on this host's `PATH`.
+pub struct HostInstaller;
+
+/// Long enough for a cold `npm ci` of a large E2E package.
+const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+impl Installer for HostInstaller {
+    fn install(&self, dir: &Path, argv: &[&str]) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(done) = test_host::install(dir) {
+            return done;
+        }
+        let (program, args) = argv.split_first().ok_or("empty install command")?;
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .env("CI", "1");
+        let out = crate::util::output_with_timeout(&mut cmd, INSTALL_TIMEOUT)
+            .map_err(|e| format!("{e:#}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&out.stderr);
+        let text = if text.trim().is_empty() {
+            String::from_utf8_lossy(&out.stdout)
+        } else {
+            text
+        };
+        Err(format!("exited {}: {}", out.status, tail(&text, 400)))
+    }
+}
+
+/// The last `max` bytes of `text` (on a char boundary), trimmed.
+fn tail(text: &str, max: usize) -> &str {
+    let t = text.trim();
+    let mut start = t.len().saturating_sub(max);
+    while !t.is_char_boundary(start) {
+        start += 1;
+    }
+    t[start..].trim()
 }
 
 #[cfg(test)]
@@ -324,6 +535,9 @@ mod tests {
         androids: Option<Vec<String>>,
         apps: HashMap<(String, String), String>,
         files: Vec<PathBuf>,
+        /// Read back after a reset; a device not listed reads `1.0`.
+        font_scales: HashMap<String, Result<String, String>>,
+        resets: std::cell::RefCell<Vec<String>>,
     }
 
     impl Probe for Fake {
@@ -342,6 +556,13 @@ mod tests {
         }
         fn android_build(&self, serial: &str, pkg: &str) -> Option<String> {
             self.apps.get(&(serial.into(), pkg.into())).cloned()
+        }
+        fn reset_font_scale(&self, serial: &str) -> Result<String, String> {
+            self.resets.borrow_mut().push(serial.to_string());
+            self.font_scales
+                .get(serial)
+                .cloned()
+                .unwrap_or_else(|| Ok("1.0".into()))
         }
         fn file_exists(&self, path: &Path) -> bool {
             self.files.iter().any(|f| f == path)
@@ -435,6 +656,213 @@ mod tests {
             "android-1".into(),
         );
         assert_eq!(run(&f, &plan), Ok(Some("android-1".into())));
+    }
+
+    fn android_plan() -> Plan {
+        Plan {
+            lane: "android",
+            env_file: None,
+            dev_client: None,
+        }
+    }
+
+    #[test]
+    fn android_font_scale_is_reset_on_every_device() {
+        let f = Fake {
+            androids: Some(vec!["emulator-5554".into(), "emulator-5556".into()]),
+            ..Fake::default()
+        };
+        assert_eq!(run(&f, &android_plan()), Ok(None));
+        assert_eq!(*f.resets.borrow(), ["emulator-5554", "emulator-5556"]);
+        // An iOS lane never touches adb.
+        let f = Fake {
+            sims: Some(vec!["SIM-A".into()]),
+            androids: Some(vec!["emulator-5554".into()]),
+            ..Fake::default()
+        };
+        assert_eq!(run(&f, &ios_plan_without_checks()), Ok(None));
+        assert!(f.resets.borrow().is_empty());
+    }
+
+    fn ios_plan_without_checks() -> Plan {
+        Plan {
+            lane: "ios",
+            env_file: None,
+            dev_client: None,
+        }
+    }
+
+    #[test]
+    fn a_font_scale_that_does_not_reset_fails_the_preflight() {
+        let mut f = Fake {
+            androids: Some(vec!["emulator-5554".into()]),
+            ..Fake::default()
+        };
+        f.font_scales
+            .insert("emulator-5554".into(), Ok("1.3".into()));
+        let e = run(&f, &android_plan()).unwrap_err();
+        assert_eq!(e.check, "font scale");
+        assert_eq!(
+            e.detail,
+            "font_scale on emulator-5554 reads \"1.3\" after setting it to 1.0"
+        );
+        f.font_scales.insert(
+            "emulator-5554".into(),
+            Err("settings put exited 255: error: closed".into()),
+        );
+        let e = run(&f, &android_plan()).unwrap_err();
+        assert_eq!(e.check, "font scale");
+        assert_eq!(
+            e.detail,
+            "could not reset font_scale to 1.0 on emulator-5554: settings put exited 255: error: closed"
+        );
+        assert!(e
+            .reason("app-repo-12-android", "host-a")
+            .starts_with("PREFLIGHT FAILED app-repo-12-android on host-a: font scale: "));
+        // The font scale comes before the Dev Client check.
+        let plan = Plan {
+            dev_client: Some("com.example.app".into()),
+            ..android_plan()
+        };
+        assert_eq!(run(&f, &plan).unwrap_err().check, "font scale");
+    }
+
+    #[test]
+    fn font_scale_read_back() {
+        for ok in ["1.0", "1", " 1.0\n", "1.00"] {
+            assert!(is_default_font_scale(ok), "{ok:?}");
+        }
+        for bad in ["1.3", "0.85", "", "null"] {
+            assert!(!is_default_font_scale(bad), "{bad:?}");
+        }
+    }
+
+    /// Runs nothing; records each call and, unless told to fail, makes
+    /// `node_modules` the way a real install would.
+    #[derive(Default)]
+    struct FakeInstaller {
+        calls: std::cell::RefCell<Vec<(PathBuf, String)>>,
+        fail: Option<String>,
+        no_modules: bool,
+    }
+
+    impl Installer for FakeInstaller {
+        fn install(&self, dir: &Path, argv: &[&str]) -> Result<(), String> {
+            self.calls
+                .borrow_mut()
+                .push((dir.to_path_buf(), argv.join(" ")));
+            if let Some(why) = &self.fail {
+                return Err(why.clone());
+            }
+            if !self.no_modules {
+                std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn e2e_deps_install_when_missing_and_again_when_the_lockfile_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("qa/e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{\"v\":1}").unwrap();
+        let inst = FakeInstaller::default();
+        // No node_modules: installs and notes the lockfile.
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(inst.calls.borrow().len(), 1);
+        assert_eq!(inst.calls.borrow()[0].0, dir);
+        assert!(dir.join("node_modules").join(DEPS_STAMP).is_file());
+        // Same lockfile: nothing to do.
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(None));
+        assert_eq!(inst.calls.borrow().len(), 1);
+        // A new lockfile is out of sync: installs again.
+        std::fs::write(dir.join("package-lock.json"), "{\"v\":2}").unwrap();
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(inst.calls.borrow().len(), 2);
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(None));
+        // node_modules from elsewhere (no note): installs once.
+        std::fs::remove_file(dir.join("node_modules").join(DEPS_STAMP)).unwrap();
+        assert_eq!(ensure_e2e_deps(&inst, &dir), Ok(Some("npm ci".into())));
+        assert_eq!(inst.calls.borrow().len(), 3);
+    }
+
+    #[test]
+    fn e2e_deps_follow_the_lockfile_kind() {
+        for (lock, command) in [
+            ("pnpm-lock.yaml", "pnpm install --frozen-lockfile"),
+            ("yarn.lock", "yarn install --frozen-lockfile"),
+            ("bun.lock", "bun install --frozen-lockfile"),
+            ("npm-shrinkwrap.json", "npm ci"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join(lock), "x").unwrap();
+            let inst = FakeInstaller::default();
+            assert_eq!(
+                ensure_e2e_deps(&inst, tmp.path()),
+                Ok(Some(command.to_string())),
+                "{lock}"
+            );
+        }
+    }
+
+    #[test]
+    fn e2e_deps_failures_name_their_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst = FakeInstaller::default();
+        // No such directory.
+        let e = ensure_e2e_deps(&inst, &tmp.path().join("e2e")).unwrap_err();
+        assert_eq!(e.check, "e2e deps");
+        assert!(
+            e.detail.ends_with("e2e is missing in the worktree"),
+            "{}",
+            e.detail
+        );
+        // No lockfile.
+        let e = ensure_e2e_deps(&inst, tmp.path()).unwrap_err();
+        assert!(e.detail.contains("no lockfile in"), "{}", e.detail);
+        assert!(inst.calls.borrow().is_empty());
+        // The install fails.
+        std::fs::write(tmp.path().join("package-lock.json"), "{}").unwrap();
+        let inst = FakeInstaller {
+            fail: Some("exited 1: npm ERR! missing package".into()),
+            ..FakeInstaller::default()
+        };
+        let e = ensure_e2e_deps(&inst, tmp.path()).unwrap_err();
+        assert!(
+            e.detail
+                .ends_with("failed: exited 1: npm ERR! missing package"),
+            "{}",
+            e.detail
+        );
+        assert!(e.detail.starts_with("`npm ci` in "), "{}", e.detail);
+        // The install leaves no node_modules.
+        let inst = FakeInstaller {
+            no_modules: true,
+            ..FakeInstaller::default()
+        };
+        let e = ensure_e2e_deps(&inst, tmp.path()).unwrap_err();
+        assert!(e.detail.ends_with("left no node_modules"), "{}", e.detail);
+    }
+
+    #[test]
+    fn e2e_dir_is_under_the_worktree_and_off_when_unset() {
+        let wt = Path::new("/home/user/worktrees/app-repo-12");
+        let mut settings = ProofRepo::default();
+        assert_eq!(e2e_dir(&settings, wt), None);
+        settings.e2e_dir = "qa/e2e".into();
+        assert_eq!(
+            e2e_dir(&settings, wt),
+            Some(PathBuf::from("/home/user/worktrees/app-repo-12/qa/e2e"))
+        );
+    }
+
+    #[test]
+    fn tail_keeps_the_end_on_a_char_boundary() {
+        assert_eq!(tail("  short  ", 400), "short");
+        assert_eq!(tail("abcdef", 3), "def");
+        assert_eq!(tail("aé", 1), "");
+        assert_eq!(tail("aéb", 2), "b");
     }
 
     #[test]

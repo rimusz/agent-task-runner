@@ -452,6 +452,7 @@ the section that explains it. `atr doctor` warns on a key the schema ignores
 - `[proof.repo.<name>] env_file` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 - `[proof.repo.<name>] ios_bundle_id` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 - `[proof.repo.<name>] android_package` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
+- `[proof.repo.<name>] e2e_dir` — [[proof.repo.<name>]](#per-app-repo-proofreponame)
 
 **Also documented here** (in the section, not as an assignment in the example file)
 - `[labels.<name>] max_tokens` — [[labels.<name>]](#per-task-kill-switch)
@@ -2689,6 +2690,7 @@ preflight = false            # check the host before a proof lane starts
 env_file = ""                # the env file the lane needs: absolute, or relative to the repo checkout
 ios_bundle_id = ""           # the Dev Client's iOS bundle id (preflight, carry_over)
 android_package = ""         # the Dev Client's Android package (preflight, carry_over)
+e2e_dir = ""                 # E2E package preflight installs from its lockfile: absolute, or relative to the worktree
 ```
 
 ### Loop count by cost (`[proof] loop_count_*`)
@@ -2767,6 +2769,24 @@ app-repo-12-ios on host-a: simulator: no iOS simulator is booted. The lane
 was not started.` Fix the host and retry the task. `ATR_SIMCTL=off` /
 `ATR_ADB=off` make the device checks fail on that host. With preflight on,
 keep a simulator booted: the idle shutdown only stops the ones atr booted.
+
+On an Android lane, preflight also sets `font_scale` back to `1.0` on every
+Android emulator or device that is up (`adb shell settings put system
+font_scale 1.0`) and reads it back: a larger scale left by an earlier task
+pushes dialogs and menu items under the navigation bar. When the reset fails
+or does not read back as 1.0, the check is `font scale`.
+
+With `e2e_dir` set (the folder of the E2E package, for example `qa/e2e`;
+relative to the task's worktree), preflight installs that package's
+dependencies once the worktree exists and before the agent starts, when
+`node_modules` is missing or was installed from another lockfile:
+`npm ci` for `package-lock.json` or `npm-shrinkwrap.json`, `pnpm install
+--frozen-lockfile`, `yarn install --frozen-lockfile` or `bun install
+--frozen-lockfile` for their lockfiles. atr notes the lockfile's hash in
+`node_modules/.atr-lockfile-sha256`, so a later lane on the same tree and
+lockfile skips the install. A missing folder, no lockfile, or a failed
+install sends the task to `needs_attention` with check `e2e deps`. `e2e_dir`
+does nothing without `preflight = true` (`atr doctor` warns).
 
 ### Simulator idle shutdown (`[proof] simulator_idle_shutdown_minutes`)
 

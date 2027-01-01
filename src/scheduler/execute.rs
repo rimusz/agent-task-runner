@@ -115,6 +115,9 @@ async fn run_phases(
     let ws = crate::util::blocking_here(|| {
         finalize_workspace_setup(&shared.db, &key, &mut prep, &resolved, acquired)
     })?;
+    if !crate::util::blocking_here(|| ensure_e2e_deps(&shared, &key, &prep, &resolved, &ws))? {
+        return Ok(());
+    }
     drop(t);
     let t = metrics.phase(Phase::Session);
     let Some(sess) = start_run_session(&shared.db, &key, &mut prep, &resolved)? else {
@@ -229,6 +232,9 @@ struct ResolvedTarget {
     pr_head: Option<String>,
     proof_settings: Option<crate::config::ProofRepo>,
     preflight_build: Option<String>,
+    /// The host preflight ran for this lane (#504); the E2E dependency
+    /// install after the worktree (#697) runs only then.
+    preflight_ran: bool,
     target: Option<crate::target_branch::Target>,
     branch_tip: Option<String>,
 }
@@ -535,6 +541,7 @@ async fn resolve_target_and_preflight(
     // lacks its simulator or emulator, env file or Dev Client.
     let proof_settings = cfg.proof_repo_for(&repo.display().to_string());
     let mut preflight_build: Option<String> = None;
+    let mut preflight_ran = false;
     if let Some(settings) = proof_settings.as_ref().filter(|s| {
         s.preflight
             && !assistant
@@ -550,7 +557,10 @@ async fn resolve_target_and_preflight(
         .await
         .map_err(|e| anyhow::anyhow!("preflight task: {e}"))?;
         match checked {
-            Ok(build) => preflight_build = build,
+            Ok(build) => {
+                preflight_build = build;
+                preflight_ran = true;
+            }
             Err(failure) => {
                 let why = failure.reason(&key, &crate::telegram::alert::short_hostname());
                 preflight_failed(shared, cfg, &key, task, &why)?;
@@ -602,6 +612,7 @@ async fn resolve_target_and_preflight(
         pr_head,
         proof_settings,
         preflight_build,
+        preflight_ran,
         target,
         branch_tip,
     }))
@@ -3574,6 +3585,39 @@ fn refuse_pr_code_target(
     Ok(())
 }
 
+/// The last preflight step (#697), once the worktree exists: the E2E
+/// package of `[proof.repo.<name>] e2e_dir` gets its dependencies from its
+/// lockfile when they are missing or stale. `false` when that failed and
+/// the lane was sent back like a failed host preflight.
+fn ensure_e2e_deps(
+    shared: &Arc<Shared>,
+    key: &str,
+    prep: &PreparedTask,
+    resolved: &ResolvedTarget,
+    ws: &PreparedWorkspace,
+) -> Result<bool> {
+    let Some(dir) = resolved
+        .proof_settings
+        .as_ref()
+        .filter(|_| resolved.preflight_ran)
+        .and_then(|s| crate::proof_preflight::e2e_dir(s, &ws.wt))
+    else {
+        return Ok(true);
+    };
+    match crate::proof_preflight::ensure_e2e_deps(&crate::proof_preflight::HostInstaller, &dir) {
+        Ok(Some(command)) => {
+            tracing::info!(%key, "e2e deps: installed with `{command}`");
+            Ok(true)
+        }
+        Ok(None) => Ok(true),
+        Err(failure) => {
+            let why = failure.reason(key, &crate::telegram::alert::short_hostname());
+            preflight_failed(shared, &prep.cfg, key, &prep.task, &why)?;
+            Ok(false)
+        }
+    }
+}
+
 /// A proof lane whose host preflight failed (#504): not started, back to
 /// the operator with the reason.
 fn preflight_failed(
@@ -4155,6 +4199,7 @@ mod tests {
             pr_head: None,
             proof_settings: None,
             preflight_build: None,
+            preflight_ran: false,
             target: None,
             branch_tip: None,
         };

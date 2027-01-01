@@ -1468,6 +1468,8 @@ pub struct ProofRepo {
     pub env_file: String,
     pub ios_bundle_id: String,
     pub android_package: String,
+    /// Trimmed; empty = no E2E dependency install (#697).
+    pub e2e_dir: String,
 }
 
 impl ProofRepo {
@@ -1528,6 +1530,10 @@ fn proof_repos(raw: &BTreeMap<String, raw::RawProofRepo>) -> Vec<ProofRepo> {
                     .unwrap_or_default(),
                 ios_bundle_id: r.ios_bundle_id.trim().to_string(),
                 android_package: r.android_package.trim().to_string(),
+                e2e_dir: Some(r.e2e_dir.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| expand_path(s).display().to_string())
+                    .unwrap_or_default(),
             })
         })
         .collect()

@@ -120,7 +120,9 @@ cli = "{cli}"
             .unwrap();
         db.set_status(key, "running").unwrap();
         let provider = self.cfg.provider("claude").unwrap().clone();
-        run_claimed(self.shared.clone(), key.into(), provider)
+        // Boxed: the whole scheduler future on the test thread's stack
+        // overflows it.
+        Box::pin(run_claimed(self.shared.clone(), key.into(), provider))
             .await
             .unwrap();
         db.get_task(key).unwrap().unwrap()
@@ -135,7 +137,17 @@ fn host(androids: &[&str], builds: &[(&str, &str, &str)]) -> test_host::Host {
             .iter()
             .map(|(d, i, b)| (d.to_string(), i.to_string(), b.to_string()))
             .collect(),
+        ..test_host::Host::default()
     }
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let st = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?}");
 }
 
 /// One test: the fake host is process-wide.
@@ -181,6 +193,24 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         "{}",
         t.result_text
     );
+
+    // A font_scale that stays at 1.3 after the reset (#697).
+    test_host::set(Some(test_host::Host {
+        font_scales: vec![("emulator-5554".into(), "1.3".into())],
+        ..host(
+            &["emulator-5554"],
+            &[("emulator-5554", "com.example.app", "android-1")],
+        )
+    }));
+    let t = fx.run("app-10-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .contains(": font scale: font_scale on emulator-5554 reads \"1.3\""),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 0);
 
     // The env file appears: the lane runs.
     std::fs::create_dir_all(fx.repo.join("mobile")).unwrap();
@@ -265,5 +295,38 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
         &crate::proof_credit::record_key("o/app", "android"),
     )
     .is_none());
+    // --- E2E dependencies (#697): installed in the worktree before the run.
+    let fx = Fixture::new("[proof.repo.app]\npreflight = true\ne2e_dir = \"qa/e2e\"\n");
+    test_host::set(Some(host(&["emulator-5554"], &[])));
+    let t = fx.run("app-11-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains(": e2e deps: ")
+            && t.result_text.contains("qa/e2e is missing in the worktree"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 0, "the agent must not start");
+    std::fs::create_dir_all(fx.repo.join("qa/e2e")).unwrap();
+    std::fs::write(fx.repo.join("qa/e2e/package-lock.json"), "{}\n").unwrap();
+    git(&fx.repo, &["add", "qa/e2e/package-lock.json"]);
+    git(&fx.repo, &["commit", "-qm", "e2e lockfile"]);
+    let _ = fx.run("app-12-android").await;
+    assert_eq!(fx.runs(), 1);
+    assert_eq!(test_host::installs(), 1);
+    // The install fails: the lane does not start.
+    test_host::set(Some(test_host::Host {
+        install_error: Some("exited 1: npm ERR! nope".into()),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let t = fx.run("app-13-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains("`npm ci` in ") && t.result_text.contains("npm ERR! nope"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.runs(), 1);
+
     test_host::set(None);
 }

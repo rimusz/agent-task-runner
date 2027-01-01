@@ -163,6 +163,52 @@ impl Adb {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 
+    /// `adb -s <serial> shell settings put system font_scale <value>`, then
+    /// `settings get` to read it back (#697). `Ok` is the value the device
+    /// reports after the write.
+    pub fn set_font_scale(&self, serial: &str, value: &str) -> Result<String> {
+        let out = self.run(
+            &[
+                "-s",
+                serial,
+                "shell",
+                "settings",
+                "put",
+                "system",
+                "font_scale",
+                value,
+            ],
+            LIST_TIMEOUT,
+        )?;
+        if !out.status.success() {
+            bail!(
+                "settings put exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let out = self.run(
+            &[
+                "-s",
+                serial,
+                "shell",
+                "settings",
+                "get",
+                "system",
+                "font_scale",
+            ],
+            LIST_TIMEOUT,
+        )?;
+        if !out.status.success() {
+            bail!(
+                "settings get exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
     /// `adb -s <serial> emu kill`. Refuses a serial that is not an emulator.
     pub fn kill(&self, serial: &str) -> Result<()> {
         if !is_emulator_serial(serial) {
