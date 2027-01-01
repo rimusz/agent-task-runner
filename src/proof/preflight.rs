@@ -730,6 +730,44 @@ impl Drop for PrivateHome {
     }
 }
 
+/// Variables that make a package manager leave devDependencies out; the
+/// E2E tooling is usually one of them (#697 review).
+fn omits_dev(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "node_env",
+        "npm_config_production",
+        "npm_config_omit",
+        "npm_config_only",
+        "npm_config_include",
+        "yarn_production",
+    ];
+    NAMES.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// The install's environment from `vars` (the `atr serve` process's): the
+/// kept variables without the ones that drop devDependencies, then
+/// `CI=1` and settings that keep devDependencies in with npm, pnpm, yarn
+/// and bun whatever atr itself runs with.
+fn install_env(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env: Vec<_> = vars
+        .filter(|(k, _)| {
+            k.to_str()
+                .is_some_and(|k| install_env_kept(k) && !omits_dev(k))
+        })
+        .collect();
+    for (k, v) in [
+        ("CI", "1"),
+        ("NODE_ENV", "development"),
+        ("npm_config_include", "dev"),
+        ("YARN_PRODUCTION", "false"),
+    ] {
+        env.push((k.into(), v.into()));
+    }
+    env
+}
+
 /// The environment variables an install keeps. Everything else of the
 /// `atr serve` process (GitHub and bot tokens among it) is left out:
 /// lifecycle scripts come from the pull request.
@@ -798,9 +836,8 @@ impl Installer for HostInstaller {
             .current_dir(dir)
             .stdin(std::process::Stdio::null())
             .env_clear()
-            .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(install_env_kept)))
-            .envs(home.env(real_home.as_deref()))
-            .env("CI", "1");
+            .envs(install_env(std::env::vars_os()))
+            .envs(home.env(real_home.as_deref()));
         let out = crate::util::output_with_timeout_on(&mut cmd, INSTALL_TIMEOUT, |pid| {
             let Some(cell) = &self.kill else { return };
             let mut cell = crate::util::lock_or_recover(cell);
@@ -835,9 +872,9 @@ impl Installer for HostInstaller {
         Err(format!(
             "exited {}: {}",
             out.status,
-            crate::public_text::scrub(&crate::github_auth::redact_secrets(
+            crate::public_text::scrub(&crate::github_auth::redact_secrets(&redact_npm_auth(
                 &redact_url_credentials(&shown)
-            ))
+            )))
         ))
     }
 }
@@ -1011,6 +1048,27 @@ pub fn still_unrestored(wt: &Path, state: &TreeState) -> Vec<String> {
         .filter(|p| !p.is_empty() && state.iter().any(|(q, _)| q == p))
         .map(str::to_string)
         .collect()
+}
+
+/// npm registry credentials (`_authToken=`, `_auth=`, `_password=`, as in
+/// an `.npmrc` line an error repeats) with their values cut out.
+fn redact_npm_auth(text: &str) -> String {
+    let mut out = text.to_string();
+    for key in ["_authToken=", "_auth=", "_password="] {
+        let mut from = 0;
+        while let Some(i) = out[from..].find(key) {
+            let mut start = from + i + key.len();
+            if out[start..].starts_with(['"', '\'']) {
+                start += 1;
+            }
+            let end = out[start..]
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .map_or(out.len(), |n| start + n);
+            out.replace_range(start..end, "<redacted>");
+            from = start + "<redacted>".len();
+        }
+    }
+    out
 }
 
 /// `scheme://user:secret@host` with the credentials cut out.
@@ -1521,6 +1579,49 @@ mod tests {
         );
         drop(home);
         assert!(!p.exists(), "removed when dropped");
+    }
+
+    #[test]
+    fn the_install_keeps_dev_dependencies_and_no_tokens() {
+        let parent = [
+            ("PATH", "/usr/bin"),
+            ("NODE_ENV", "production"),
+            ("npm_config_production", "true"),
+            ("NPM_CONFIG_OMIT", "dev"),
+            ("YARN_PRODUCTION", "true"),
+            ("npm_config_cache", "/home/user/.npm"),
+            ("GH_TOKEN", "x"),
+            ("ATR_GH_TOKEN", "x"),
+        ];
+        let env = install_env(parent.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let get = |name: &str| {
+            let all: Vec<_> = env
+                .iter()
+                .filter(|(k, _)| k == name)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+                .collect();
+            assert!(all.len() <= 1, "{name} twice: {all:?}");
+            all.into_iter().next()
+        };
+        assert_eq!(get("NODE_ENV").as_deref(), Some("development"));
+        assert_eq!(get("npm_config_include").as_deref(), Some("dev"));
+        assert_eq!(get("YARN_PRODUCTION").as_deref(), Some("false"));
+        assert_eq!(get("CI").as_deref(), Some("1"));
+        assert_eq!(get("npm_config_production"), None);
+        assert_eq!(get("NPM_CONFIG_OMIT"), None);
+        assert_eq!(get("PATH").as_deref(), Some("/usr/bin"));
+        assert_eq!(get("npm_config_cache").as_deref(), Some("/home/user/.npm"));
+        assert_eq!(get("GH_TOKEN"), None);
+        assert_eq!(get("ATR_GH_TOKEN"), None);
+    }
+
+    #[test]
+    fn install_output_loses_npm_credentials() {
+        assert_eq!(
+            redact_npm_auth("//registry.example/:_authToken=abc123 failed; _auth=\"dXNlcg==\""),
+            "//registry.example/:_authToken=<redacted> failed; _auth=\"<redacted>\""
+        );
+        assert_eq!(redact_npm_auth("plain"), "plain");
     }
 
     #[test]

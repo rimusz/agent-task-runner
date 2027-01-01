@@ -433,7 +433,7 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
             "sh".into(),
             "-c".into(),
             format!(
-                "echo \"$HOME|${{GH_TOKEN:-none}}\" > '{}'; mkdir -p node_modules",
+                "echo \"$HOME|${{GH_TOKEN:-none}}|$NODE_ENV\" > '{}'; mkdir -p node_modules",
                 seen.display()
             ),
         ]),
@@ -441,7 +441,13 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
     }));
     let _ = fx.run("app-16-android").await;
     let line = std::fs::read_to_string(&seen).unwrap();
-    let (home, token) = line.trim().split_once('|').unwrap();
+    let mut parts = line.trim().split('|');
+    let (home, token, node_env) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    assert_eq!(node_env, "development", "devDependencies stay in");
     assert_ne!(Some(home.to_string()), std::env::var("HOME").ok());
     assert!(home.contains("atr-e2e-home-"), "{home}");
     assert!(
