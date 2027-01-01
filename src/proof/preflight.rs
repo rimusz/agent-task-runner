@@ -421,10 +421,35 @@ const YARN_BERRY: &[&str] = &["yarn", "install", "--immutable"];
 /// and `package.json` it was installed from.
 pub const DEPS_STAMP: &str = ".atr-lockfile-sha256";
 
-/// `e2e_dir` of `settings` in the worktree `wt`: absolute as it is, else
-/// under `wt`. `None` when unset.
-pub fn e2e_dir(settings: &ProofRepo, wt: &Path) -> Option<PathBuf> {
-    env_path(&settings.e2e_dir, wt)
+/// `e2e_dir` of `settings` under the worktree `wt`; `None` when unset. It
+/// must stay inside the worktree: an absolute path would be one folder that
+/// lanes running side by side install into at the same time.
+pub fn e2e_dir(settings: &ProofRepo, wt: &Path) -> Option<Result<PathBuf, Failure>> {
+    let raw = settings.e2e_dir.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(match e2e_dir_problem(raw) {
+        Some(why) => Err(Failure {
+            check: "e2e deps",
+            detail: why,
+        }),
+        None => Ok(wt.join(raw)),
+    })
+}
+
+/// Why `e2e_dir` cannot be used, `None` when it is a path inside the
+/// worktree.
+pub fn e2e_dir_problem(raw: &str) -> Option<String> {
+    let p = Path::new(raw.trim());
+    let outside = raw.trim().starts_with('~')
+        || p.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        });
+    outside.then(|| format!("e2e_dir {raw:?} must be a path inside the worktree (relative, no ..)"))
 }
 
 /// Install the dependencies of the E2E package at `dir` when `node_modules`
@@ -944,8 +969,15 @@ mod tests {
         settings.e2e_dir = "qa/e2e".into();
         assert_eq!(
             e2e_dir(&settings, wt),
-            Some(PathBuf::from("/home/user/worktrees/app-repo-12/qa/e2e"))
+            Some(Ok(PathBuf::from("/home/user/worktrees/app-repo-12/qa/e2e")))
         );
+        for bad in ["/srv/e2e", "~/e2e", "../e2e", "qa/../../e2e"] {
+            settings.e2e_dir = bad.into();
+            let e = e2e_dir(&settings, wt).unwrap().unwrap_err();
+            assert_eq!(e.check, "e2e deps");
+            assert!(e.detail.contains("inside the worktree"), "{}", e.detail);
+        }
+        assert_eq!(e2e_dir_problem("./qa/e2e"), None);
     }
 
     #[test]

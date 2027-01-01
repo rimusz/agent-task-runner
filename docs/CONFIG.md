@@ -2690,7 +2690,7 @@ preflight = false            # check the host before a proof lane starts
 env_file = ""                # the env file the lane needs: absolute, or relative to the repo checkout
 ios_bundle_id = ""           # the Dev Client's iOS bundle id (preflight, carry_over)
 android_package = ""         # the Dev Client's Android package (preflight, carry_over)
-e2e_dir = ""                 # E2E package preflight installs from its lockfile: absolute, or relative to the worktree
+e2e_dir = ""                 # E2E package preflight installs from its lockfile; relative to the worktree
 ```
 
 ### Loop count by cost (`[proof] loop_count_*`)
@@ -2776,8 +2776,9 @@ font_scale 1.0`) and reads it back: a larger scale left by an earlier task
 pushes dialogs and menu items under the navigation bar. When the reset fails
 or does not read back as 1.0, the check is `font scale`.
 
-With `e2e_dir` set (the folder of the E2E package, for example `qa/e2e`;
-relative to the task's worktree), preflight installs that package's
+With `e2e_dir` set (the folder of the E2E package, for example `qa/e2e`; a
+path inside the task's worktree: an absolute path, `~` or `..` fails the
+check and `atr doctor` warns), preflight installs that package's
 dependencies once the worktree exists and before the agent starts, when
 `node_modules` is missing or was installed from other lockfiles. The first
 lockfile found, in this order, picks the install: `npm-shrinkwrap.json` or
@@ -2789,10 +2790,13 @@ scripts as the atr user with `CI=1`, with a 15 minute timeout. atr notes a
 hash of every lockfile there and `package.json` in
 `node_modules/.atr-lockfile-sha256` (removed before each install, written
 only after one works), so a later lane on the same tree and files skips the
-install. A missing folder, no lockfile, or a failed install sends the task
-to `needs_attention` with check `e2e deps`. `e2e_dir` is `~`-expanded, so
-`~/…` is absolute rather than under the worktree. It does nothing without
-`preflight = true` (`atr doctor` warns).
+install. The install runs before the workspace baseline is taken, so files
+it writes are not counted as the agent's change. A missing folder, no
+lockfile, or a failed install sends the task to `needs_attention` with check
+`e2e deps`. The check needs a `node_modules` folder: a Yarn 2+ package must
+use `nodeLinker: node-modules`, not Plug'n'Play. A task cancelled during the
+install does not start its agent (the install itself runs to its end).
+`e2e_dir` does nothing without `preflight = true` (`atr doctor` warns).
 
 ### Simulator idle shutdown (`[proof] simulator_idle_shutdown_minutes`)
 

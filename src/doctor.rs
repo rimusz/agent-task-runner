@@ -664,6 +664,12 @@ fn proof_repo_check(checks: &mut Vec<Check>, cfg: &Config) {
                 r.name
             ));
         }
+        if let Some(why) = Some(r.e2e_dir.as_str())
+            .filter(|d| !d.is_empty())
+            .and_then(crate::proof_preflight::e2e_dir_problem)
+        {
+            problems.push(format!("[proof.repo.{}] {why}", r.name));
+        }
         if !r.e2e_dir.is_empty() && !r.preflight {
             problems.push(format!(
                 "[proof.repo.{}] e2e_dir works only with preflight = true",
@@ -4010,7 +4016,7 @@ mod tests {
         super::proof_repo_check(&mut checks, &good);
         assert_eq!(checks[0].status, super::Status::Ok);
         let bad = crate::config::parse_config_toml(&format!(
-            "{base}[proof.repo.other]\ncarry_over = true\nconfig_only_globs = [\"a\"]\ne2e_dir = \"qa/e2e\"\n"
+            "{base}[proof.repo.other]\ncarry_over = true\nconfig_only_globs = [\"a\"]\ne2e_dir = \"/srv/e2e\"\n"
         ))
         .unwrap();
         let mut checks = Vec::new();
@@ -4024,6 +4030,7 @@ mod tests {
             d.contains("e2e_dir works only with preflight = true"),
             "{d}"
         );
+        assert!(d.contains("must be a path inside the worktree"), "{d}");
     }
 
     #[test]

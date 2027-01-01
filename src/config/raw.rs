@@ -2081,7 +2081,7 @@ pub struct RawProofRepo {
     #[serde(default)]
     pub android_package: String,
     /// The E2E package whose dependencies preflight installs from its
-    /// lockfile: absolute, or relative to the worktree.
+    /// lockfile, relative to the worktree.
     #[serde(default)]
     pub e2e_dir: String,
 }

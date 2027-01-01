@@ -112,12 +112,16 @@ async fn run_phases(
     };
     drop(t);
     let t = metrics.phase(Phase::Workspace);
+    // Before the workspace is finalized: files a lifecycle script writes
+    // are part of the baseline, not the agent's change.
+    if !crate::util::blocking_here(|| {
+        ensure_e2e_deps(&shared, &key, &prep, &resolved, &acquired.wt)
+    })? {
+        return Ok(());
+    }
     let ws = crate::util::blocking_here(|| {
         finalize_workspace_setup(&shared.db, &key, &mut prep, &resolved, acquired)
     })?;
-    if !crate::util::blocking_here(|| ensure_e2e_deps(&shared, &key, &prep, &resolved, &ws))? {
-        return Ok(());
-    }
     drop(t);
     let t = metrics.phase(Phase::Session);
     let Some(sess) = start_run_session(&shared.db, &key, &mut prep, &resolved)? else {
@@ -3594,17 +3598,27 @@ fn ensure_e2e_deps(
     key: &str,
     prep: &PreparedTask,
     resolved: &ResolvedTarget,
-    ws: &PreparedWorkspace,
+    wt: &std::path::Path,
 ) -> Result<bool> {
     let Some(dir) = resolved
         .proof_settings
         .as_ref()
         .filter(|_| resolved.preflight_ran)
-        .and_then(|s| crate::proof_preflight::e2e_dir(s, &ws.wt))
+        .and_then(|s| crate::proof_preflight::e2e_dir(s, wt))
     else {
         return Ok(true);
     };
-    match crate::proof_preflight::ensure_e2e_deps(&crate::proof_preflight::HostInstaller, &dir) {
+    let checked = dir.and_then(|dir| {
+        crate::proof_preflight::ensure_e2e_deps(&crate::proof_preflight::HostInstaller, &dir)
+    });
+    // An install can take minutes; a task cancelled meanwhile stays as the
+    // cancel left it, and its agent never starts.
+    let status = shared.db.get_task(key)?.map(|t| t.status);
+    if status.as_deref() != Some("running") {
+        tracing::info!(%key, ?status, "e2e deps: the task is no longer running; not starting it");
+        return Ok(false);
+    }
+    match checked {
         Ok(Some(command)) => {
             tracing::info!(%key, "e2e deps: installed with `{command}`");
             Ok(true)
@@ -3617,7 +3631,7 @@ fn ensure_e2e_deps(
             // tree, so a pool slot handed on does not stay named here.
             shared
                 .db
-                .release_parked_slot(key, &ws.wt)
+                .release_parked_slot(key, wt)
                 .or_log("db.release_parked_slot");
             Ok(false)
         }
