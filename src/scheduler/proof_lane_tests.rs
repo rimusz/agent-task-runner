@@ -536,5 +536,43 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
     let _ = fx.run("app-17-android").await;
     assert_eq!(fx.runs(), 3, "the clean retry starts the lane");
 
+    // git status cannot be read before the install: nothing is installed
+    // and the tree is left as it is.
+    let marker = fx.dir.path().join("installed-anyway");
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("touch '{}'; mkdir -p node_modules", marker.display()),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let t = fx.run("app-18-android").await;
+    assert_eq!(fx.runs(), 4, "a first lane on that tree runs");
+    std::fs::remove_file(&marker).unwrap();
+    let wt18 = PathBuf::from(t.worktree.clone().unwrap());
+    let index = std::process::Command::new("git")
+        .args(["rev-parse", "--git-path", "index"])
+        .current_dir(&wt18)
+        .output()
+        .unwrap();
+    let index = wt18.join(String::from_utf8_lossy(&index.stdout).trim());
+    std::fs::remove_dir_all(wt18.join("qa/e2e/node_modules")).unwrap();
+    std::fs::write(&index, "not an index").unwrap();
+    fx.shared.db.set_status("app-18-android", "queued").unwrap();
+    let t = fx.run("app-18-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .contains("cannot read git status before the install, so nothing was installed"),
+        "{}",
+        t.result_text
+    );
+    assert!(
+        !marker.exists(),
+        "nothing may be installed without a snapshot"
+    );
+    assert_eq!(fx.runs(), 4);
+
     test_host::set(None);
 }

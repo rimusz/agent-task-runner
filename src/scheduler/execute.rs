@@ -3676,6 +3676,16 @@ fn ensure_e2e_deps(
     // Paths an earlier install changed and could not put back: fail closed
     // while any of them is still dirty.
     let mut leftover = None;
+    // Without a snapshot from before, nothing could be compared or put
+    // back: install nothing and leave the tree as it is.
+    if let Some(Err(e)) = &before {
+        leftover = Some(crate::proof_preflight::Failure {
+            check: "e2e deps",
+            detail: format!(
+                "cannot read git status before the install, so nothing was installed: {e}"
+            ),
+        });
+    }
     if let Some(Ok(state)) = &before {
         let left = crate::proof_preflight::still_unrestored(wt, state);
         if left.is_empty() {

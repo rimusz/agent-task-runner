@@ -572,6 +572,11 @@ pub fn ensure_e2e_deps(
     }
     let command = argv.join(" ");
     let ran = inst.install(dir, argv);
+    // A lifecycle script can write a note itself (the hash is of files the
+    // pull request controls): whatever is at that path now is not atr's,
+    // so it goes before anything is decided. Only atr writes the note, and
+    // only after every check below passed.
+    drop_note(&stamp);
     // Whatever the install did, failed or killed included: the tree check
     // (and its put-back) runs before anything else is decided.
     let guarded = accept(&command);
@@ -608,6 +613,17 @@ pub fn ensure_e2e_deps(
         tracing::warn!(path = %stamp.display(), "e2e deps: cannot note the lockfile hash: {e}");
     }
     Ok(Some(command))
+}
+
+/// Remove whatever is at the note's path, a symlink unlinked and never
+/// followed. A folder there stays: the note can then not be written or
+/// read, and the next lane installs again.
+fn drop_note(stamp: &Path) {
+    if std::fs::symlink_metadata(stamp).is_ok_and(|m| !m.is_dir()) {
+        if let Err(e) = std::fs::remove_file(stamp) {
+            tracing::warn!(path = %stamp.display(), "e2e deps: cannot remove the note: {e}");
+        }
+    }
 }
 
 /// The note at `stamp` when it is a regular file of a few bytes (a hash);
@@ -840,13 +856,23 @@ impl Installer for HostInstaller {
             .envs(home.env(real_home.as_deref()));
         let out = crate::util::output_with_timeout_on(&mut cmd, INSTALL_TIMEOUT, |pid| {
             let Some(cell) = &self.kill else { return };
-            let mut cell = crate::util::lock_or_recover(cell);
-            // A cancel that came before the pid was published left its
-            // mark: kill the install now instead of letting it run.
-            if *cell == crate::app::KILL_CANCELLED || self.stopped.as_ref().is_some_and(|f| f()) {
+            // Read before the lock (it asks the state db); the cancel mark
+            // is checked and the pid published under it, atomically with a
+            // cancel that takes the same lock.
+            let stop = self.stopped.as_ref().is_some_and(|f| f());
+            let kill_now = {
+                let mut cell = crate::util::lock_or_recover(cell);
+                // A cancel that came before the pid was published left its
+                // mark: kill the install now instead of letting it run.
+                if stop || *cell == crate::app::KILL_CANCELLED {
+                    true
+                } else {
+                    *cell = Some(pid);
+                    false
+                }
+            };
+            if kill_now {
                 crate::runner::terminate_tree_now(pid);
-            } else {
-                *cell = Some(pid);
             }
         });
         if let Some(cell) = &self.kill {
@@ -949,8 +975,11 @@ pub fn restore_paths(wt: &Path, paths: &[String]) -> Vec<String> {
             let put_back = if at_head {
                 git(&["checkout", "HEAD", "--", p])
             } else {
+                // Out of the index too (an install that staged a new file),
+                // then off the disk.
+                let unstaged = git(&["rm", "-q", "--cached", "--ignore-unmatch", "--", p]);
                 let full = wt.join(p);
-                std::fs::remove_file(&full).is_ok() || !full.exists()
+                unstaged && (std::fs::remove_file(&full).is_ok() || !full.exists())
             };
             !put_back
         })
@@ -1685,7 +1714,10 @@ mod tests {
             new_changes(&before_mode, &tree_state(&wt).unwrap()),
             ["made.txt"]
         );
+        // A new file the install also staged leaves the index too.
+        assert!(git_ok(&wt, &["add", "made.txt"]));
         assert!(restore_paths(&wt, &changed).is_empty());
+        assert_eq!(git_text(&wt, &["ls-files", "--", "made.txt"]).unwrap(), "");
         assert_eq!(
             std::fs::read_to_string(wt.join("README.md")).unwrap(),
             "test repo\n"
@@ -1739,6 +1771,46 @@ mod tests {
         assert!(still_unrestored(&wt, &tree_state(&wt).unwrap()).is_empty());
         note_unrestored(&wt, &[]);
         assert!(!unrestored_file(&wt).unwrap().exists());
+    }
+
+    /// Writes the note with the right hash itself, the way a lifecycle
+    /// script could, then makes `node_modules`.
+    struct NoteWriter(String);
+
+    impl Installer for NoteWriter {
+        fn install(&self, dir: &Path, _argv: &[&str]) -> Result<(), String> {
+            std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+            std::fs::write(dir.join("node_modules").join(DEPS_STAMP), &self.0).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_note_the_install_wrote_itself_is_dropped_when_it_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        // Learn the hash atr notes for this lockfile.
+        assert!(
+            ensure_e2e_deps(&FakeInstaller::default(), dir, dir, accept_all)
+                .unwrap()
+                .is_some()
+        );
+        let hash = read_note(&dir.join("node_modules").join(DEPS_STAMP)).unwrap();
+        std::fs::remove_dir_all(dir.join("node_modules")).unwrap();
+        // The install writes that note and the tree check refuses it.
+        let writer = NoteWriter(format!("{hash}\n"));
+        let e =
+            ensure_e2e_deps(&writer, dir, dir, |_| Err("changed README.md".into())).unwrap_err();
+        assert_eq!(e.detail, "changed README.md");
+        assert!(!dir.join("node_modules").join(DEPS_STAMP).exists());
+        // The next attempt installs (and checks) again.
+        let inst = FakeInstaller::default();
+        assert_eq!(
+            ensure_e2e_deps(&inst, dir, dir, accept_all),
+            Ok(Some("npm ci".into()))
+        );
+        assert_eq!(inst.calls.borrow().len(), 1);
     }
 
     #[test]
