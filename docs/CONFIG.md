@@ -2810,7 +2810,9 @@ from other lockfiles.
   `node_modules` is fine) fails the check, so the agent is never blamed for
   them. atr puts those paths back (a file git has at HEAD is checked out
   from HEAD, any other is removed) and writes no note, so a retry installs
-  and checks again. A workspace that is not a git tree skips this check.
+  and checks again. This runs after every install attempt, one that failed,
+  timed out or was killed included. A path atr could not put back is
+  remembered in the git dir, and the next attempt fails until it is clean. A workspace that is not a git tree skips this check.
 - A lockfile or `package.json` must be a regular file of at most 64 MB.
   `node_modules` must be absent or a real folder, not a symlink, and the
   note is read only as a small regular file (a symlink is removed, never

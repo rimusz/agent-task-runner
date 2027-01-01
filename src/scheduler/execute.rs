@@ -3673,6 +3673,23 @@ fn ensure_e2e_deps(
     // changed is put back, so a retry installs and checks again on a clean
     // tree. A workspace that is not a git tree has no such guard.
     let before = crate::worktree::is_git_repo(wt).then(|| crate::proof_preflight::tree_state(wt));
+    // Paths an earlier install changed and could not put back: fail closed
+    // while any of them is still dirty.
+    let mut leftover = None;
+    if let Some(Ok(state)) = &before {
+        let left = crate::proof_preflight::still_unrestored(wt, state);
+        if left.is_empty() {
+            crate::proof_preflight::note_unrestored(wt, &[]);
+        } else {
+            leftover = Some(crate::proof_preflight::Failure {
+                check: "e2e deps",
+                detail: format!(
+                    "an earlier install changed files atr could not put back ({}); clean them in the worktree",
+                    left.join(", ")
+                ),
+            });
+        }
+    }
     let accept = |command: &str| -> Result<(), String> {
         let Some(before) = &before else {
             return Ok(());
@@ -3687,6 +3704,7 @@ fn ensure_e2e_deps(
             return Ok(());
         }
         let left = crate::proof_preflight::restore_paths(wt, &changed);
+        crate::proof_preflight::note_unrestored(wt, &left);
         let list = |v: &[String]| {
             let shown: Vec<&str> = v.iter().take(5).map(String::as_str).collect();
             format!(
@@ -3705,8 +3723,11 @@ fn ensure_e2e_deps(
             }
         ))
     };
-    let checked =
-        dir.and_then(|dir| crate::proof_preflight::ensure_e2e_deps(&installer, wt, &dir, accept));
+    let checked = match leftover {
+        Some(f) => Err(f),
+        None => dir
+            .and_then(|dir| crate::proof_preflight::ensure_e2e_deps(&installer, wt, &dir, accept)),
+    };
     // A task cancelled meanwhile stays as the cancel left it (the cancel
     // marks the kill cell before it kills), and one that a stop of `atr
     // serve` interrupted is queued again by the stop: neither starts its

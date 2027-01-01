@@ -571,15 +571,32 @@ pub fn ensure_e2e_deps(
         Err(_) => {}
     }
     let command = argv.join(" ");
-    inst.install(dir, argv)
-        .map_err(|why| fail(format!("`{command}` in {} failed: {why}", dir.display())))?;
+    let ran = inst.install(dir, argv);
+    // Whatever the install did, failed or killed included: the tree check
+    // (and its put-back) runs before anything else is decided.
+    let guarded = accept(&command);
+    match (ran, guarded) {
+        (Err(why), Err(g)) => {
+            return Err(fail(format!(
+                "`{command}` in {} failed: {why}. {g}",
+                dir.display()
+            )))
+        }
+        (Err(why), Ok(())) => {
+            return Err(fail(format!(
+                "`{command}` in {} failed: {why}",
+                dir.display()
+            )))
+        }
+        (Ok(()), Err(g)) => return Err(fail(g)),
+        (Ok(()), Ok(())) => {}
+    }
     if real_dir(&modules) != Some(true) {
         return Err(fail(format!(
             "`{command}` in {} left no node_modules folder",
             dir.display()
         )));
     }
-    accept(&command).map_err(fail)?;
     // `create_new`: never through a link or over a file the install left.
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -818,7 +835,9 @@ impl Installer for HostInstaller {
         Err(format!(
             "exited {}: {}",
             out.status,
-            crate::public_text::scrub(&crate::github_auth::redact_secrets(&shown))
+            crate::public_text::scrub(&crate::github_auth::redact_secrets(
+                &redact_url_credentials(&shown)
+            ))
         ))
     }
 }
@@ -913,24 +932,107 @@ fn git_ok(wt: &Path, args: &[&str]) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// `git -C wt <args>` output when it succeeded, within a short timeout.
+fn git_text(wt: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(wt)
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
 /// Whether the git tree at `wt` carries `path` (at HEAD or in the index).
-/// `false` outside a git tree.
+/// `false` outside a git tree; `true` when git cannot answer (the note is
+/// then not trusted and the install runs).
 fn git_carries(wt: &Path, path: &Path) -> bool {
+    if !crate::worktree::is_git_repo(wt) {
+        return false;
+    }
     let (Ok(w), Some(parent), Some(name)) = (wt.canonicalize(), path.parent(), path.file_name())
     else {
-        return false;
+        return true;
     };
     let Ok(rel) = parent.canonicalize().map(|p| p.join(name)).and_then(|p| {
         p.strip_prefix(&w)
             .map(Path::to_path_buf)
             .map_err(std::io::Error::other)
     }) else {
-        return false;
+        return true;
     };
     let rel = rel.to_string_lossy();
-    crate::worktree::is_git_repo(wt)
-        && (git_ok(wt, &["cat-file", "-e", &format!("HEAD:{rel}")])
-            || git_ok(wt, &["ls-files", "--error-unmatch", "--", &rel]))
+    let indexed = git_text(wt, &["ls-files", "--", &rel]);
+    let at_head = git_text(wt, &["ls-tree", "--name-only", "HEAD", "--", &rel]);
+    match (indexed, at_head) {
+        (Some(i), Some(h)) => !i.trim().is_empty() || !h.trim().is_empty(),
+        _ => true,
+    }
+}
+
+/// Where a list of paths an install changed and atr could not put back is
+/// kept (inside the git dir, out of the tree): the next attempt fails
+/// while any of them is still dirty.
+fn unrestored_file(wt: &Path) -> Option<PathBuf> {
+    let p = git_text(wt, &["rev-parse", "--git-path", "atr-e2e-unrestored"])?;
+    let p = PathBuf::from(p.trim());
+    Some(if p.is_absolute() { p } else { wt.join(p) })
+}
+
+/// Note `paths` an install left changed (none: clear the note).
+pub fn note_unrestored(wt: &Path, paths: &[String]) {
+    let Some(file) = unrestored_file(wt) else {
+        return;
+    };
+    let done = if paths.is_empty() {
+        std::fs::remove_file(&file).or_else(|e| {
+            (e.kind() == std::io::ErrorKind::NotFound)
+                .then_some(())
+                .ok_or(e)
+        })
+    } else {
+        std::fs::write(&file, paths.join("\n") + "\n")
+    };
+    if let Err(e) = done {
+        tracing::warn!(path = %file.display(), "e2e deps: cannot note unrestored paths: {e}");
+    }
+}
+
+/// Paths an earlier install changed, could not put back, and that are
+/// still dirty in `state`.
+pub fn still_unrestored(wt: &Path, state: &TreeState) -> Vec<String> {
+    let Some(text) = unrestored_file(wt).and_then(|f| std::fs::read_to_string(f).ok()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && state.iter().any(|(q, _)| q == p))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `scheme://user:secret@host` with the credentials cut out.
+fn redact_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '/' || c == '"' || c == '\'')
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => {
+                out.push_str("<redacted>@");
+                rest = &tail[at + 1..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The last `max` bytes of `text` (on a char boundary), trimmed.
@@ -1422,6 +1524,17 @@ mod tests {
     }
 
     #[test]
+    fn install_output_loses_url_credentials() {
+        assert_eq!(
+            redact_url_credentials(
+                "GET https://user:s3cr3t@registry.example/pkg 401 and http://plain.example/x"
+            ),
+            "GET https://<redacted>@registry.example/pkg 401 and http://plain.example/x"
+        );
+        assert_eq!(redact_url_credentials("no urls"), "no urls");
+    }
+
+    #[test]
     fn the_install_keeps_no_tokens() {
         for kept in [
             "PATH",
@@ -1480,6 +1593,51 @@ mod tests {
         // An untracked file with no HEAD copy is removed, not kept half-edited.
         assert!(!wt.join("notes.txt").exists());
         assert!(tree_state(&wt).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_install_is_checked_and_put_back_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        let inst = FakeInstaller {
+            fail: Some("exited 1".into()),
+            ..FakeInstaller::default()
+        };
+        let asked = std::cell::Cell::new(false);
+        let e = ensure_e2e_deps(&inst, dir, dir, |_| {
+            asked.set(true);
+            Err("`npm ci` changed files in the worktree (README.md). They were put back.".into())
+        })
+        .unwrap_err();
+        assert!(asked.get(), "the tree check runs after a failed install");
+        assert!(
+            e.detail
+                .contains("failed: exited 1. `npm ci` changed files"),
+            "{}",
+            e.detail
+        );
+    }
+
+    #[test]
+    fn paths_left_changed_are_remembered_while_dirty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("repo");
+        crate::worktree::init_sample_repo(&wt).unwrap();
+        std::fs::write(wt.join("README.md"), "changed\n").unwrap();
+        note_unrestored(&wt, &["README.md".to_string()]);
+        assert_eq!(
+            still_unrestored(&wt, &tree_state(&wt).unwrap()),
+            ["README.md"]
+        );
+        assert!(
+            !wt.join("atr-e2e-unrestored").exists(),
+            "kept in the git dir"
+        );
+        assert!(restore_paths(&wt, &["README.md".to_string()]).is_empty());
+        assert!(still_unrestored(&wt, &tree_state(&wt).unwrap()).is_empty());
+        note_unrestored(&wt, &[]);
+        assert!(!unrestored_file(&wt).unwrap().exists());
     }
 
     #[test]

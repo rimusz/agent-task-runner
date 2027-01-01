@@ -493,5 +493,42 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
     );
     assert_eq!(fx.runs(), 2, "the agent must not start on a retry either");
 
+    // An install that edits a tracked file and then fails: checked and put
+    // back all the same, and a clean retry starts the lane.
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "echo broken >> ../../README.md; exit 1".into(),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    let t = fx.run("app-17-android").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains("failed: exited")
+            && t.result_text
+                .contains("changed files in the worktree (README.md)")
+            && t.result_text.contains("They were put back."),
+        "{}",
+        t.result_text
+    );
+    let wt17 = PathBuf::from(t.worktree.clone().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(wt17.join("README.md")).unwrap(),
+        "test repo\n"
+    );
+    test_host::set(Some(test_host::Host {
+        install_argv: Some(vec![
+            "sh".into(),
+            "-c".into(),
+            "mkdir -p node_modules".into(),
+        ]),
+        ..host(&["emulator-5554"], &[])
+    }));
+    fx.shared.db.set_status("app-17-android", "queued").unwrap();
+    let _ = fx.run("app-17-android").await;
+    assert_eq!(fx.runs(), 3, "the clean retry starts the lane");
+
     test_host::set(None);
 }
