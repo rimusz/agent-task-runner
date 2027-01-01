@@ -1139,6 +1139,18 @@ fn item_for_says_why_a_proof_lane_cannot_be_looked_up() {
 const FLAKY: &str = "The Android proof is complete, all flows done.\\nVERDICT: FLAKY 4/5";
 
 impl Fixture {
+    /// `[scratch] scope = "all"`, which would otherwise clean a shell
+    /// provider such as claude before the proof-tree diff.
+    fn enable_scratch_all(&mut self) {
+        let path = self.dir.path().join("c.toml");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("\n[scratch]\nscope = \"all\"\n");
+        std::fs::write(&path, &text).unwrap();
+        self.cfg = crate::config::load_config(&path).unwrap();
+        assert_eq!(self.cfg.scratch.scope, crate::config::ScratchScope::All);
+        self.shared = Shared::from_config(path, self.cfg.clone()).unwrap();
+    }
+
     /// The next runs of the fake agent: it keeps its arguments and prompt,
     /// runs `sh` in the worktree, says it called `command` and ends with
     /// `answer` (JSON-escaped).
@@ -1461,5 +1473,34 @@ async fn a_source_edit_that_says_pass_keeps_the_report_and_no_lane_result() {
     assert!(
         !crate::lane_result::all(&fx.shared.db).contains_key(KEY),
         "a source edit must not leave a PASS lane verdict"
+    );
+}
+
+/// #701: scratch cleanup must not delete a new source file before the
+/// proof-tree diff. With `[scratch] scope = "all"`, `src/debug.py` matches
+/// a scratch name and sits under a source directory. The run stays
+/// `source_modified` and the file is still there to list.
+#[tokio::test]
+async fn scratch_cleanup_cannot_hide_a_proof_source_file() {
+    let mut fx = Fixture::new(false, "PR");
+    fx.enable_scratch_all();
+    fx.github_says(OPEN_PR);
+    fx.agent(
+        "mkdir -p src && printf 'fn x() {}\\n' > src/debug.py",
+        "mkdir -p src && printf x > src/debug.py",
+        "VERDICT: PASS proof done",
+    );
+    let t = fx.run("prove pull request 7").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains("(source_modified)"),
+        "{}",
+        t.result_text
+    );
+    assert!(t.result_text.contains("src/debug.py"), "{}", t.result_text);
+    let wt = PathBuf::from(t.worktree.expect("worktree"));
+    assert!(
+        wt.join("src/debug.py").is_file(),
+        "scratch cleanup must not erase the source file before the diff"
     );
 }

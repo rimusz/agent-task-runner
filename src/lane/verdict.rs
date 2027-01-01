@@ -103,8 +103,227 @@ const MAX_LINE: usize = 200;
 /// Anything may follow the word (`VERDICT: PASS 48/48`). A verdict line
 /// with another word is ignored, and so is prose that only mentions one
 /// ("the lane is still NOT PROVEN"). Several lines: the last one wins.
+///
+/// The verdict is then checked against the lane's `FLOW:` lines (#703, see
+/// [`flows`]): a flow that failed and passed on another attempt makes the
+/// lane at least `FLAKY`, a flow that failed every attempt makes it `FAIL`.
+/// When the written word claims more than that, atr's verdict replaces it
+/// and the line says so ([`enforce`]). [`parse_written`] is the word as the
+/// agent wrote it.
 pub fn parse(text: &str) -> Option<(Verdict, String)> {
+    let (written, line) = parse_written(text)?;
+    let flows = flows(text);
+    match enforce(written, &flows) {
+        Some(v) => Some((v, override_line(v, written, &flows))),
+        None => Some((written, line)),
+    }
+}
+
+/// The last verdict line of `text` as the agent wrote it, before atr checks
+/// it against the `FLOW:` lines ([`parse`]).
+pub fn parse_written(text: &str) -> Option<(Verdict, String)> {
     text.lines().rev().find_map(parse_line)
+}
+
+/// What one flow's recorded attempts add up to (#703).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FlowStatus {
+    /// Passed every attempt (a flow that passed its first try is not rerun).
+    Pass,
+    /// Failed one attempt and passed another: the clean rerun does not make
+    /// it a pass.
+    Flaky,
+    /// Failed every attempt.
+    Fail,
+}
+
+impl FlowStatus {
+    /// `attempts`, in order, `true` for a pass. `None` when there are none.
+    pub fn of(attempts: &[bool]) -> Option<Self> {
+        let passes = attempts.iter().filter(|p| **p).count();
+        match (passes, attempts.len()) {
+            (_, 0) => None,
+            (p, n) if p == n => Some(FlowStatus::Pass),
+            (0, _) => Some(FlowStatus::Fail),
+            _ => Some(FlowStatus::Flaky),
+        }
+    }
+}
+
+/// One flow of a proof lane and its attempts, as its `FLOW:` line says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flow {
+    pub name: String,
+    /// In order, `true` for a pass.
+    pub attempts: Vec<bool>,
+}
+
+impl Flow {
+    pub fn status(&self) -> FlowStatus {
+        FlowStatus::of(&self.attempts).unwrap_or(FlowStatus::Fail)
+    }
+}
+
+/// The flows a proof lane reported, one `FLOW: <name> <attempts>` line each
+/// (#703), in the order first seen: `FLOW: customer.smoke FAIL PASS` is a
+/// flow that failed the suite and passed its clean rerun. An attempt is
+/// `PASS`/`PASSED` or `FAIL`/`FAILED`, any case, separated by spaces,
+/// commas, slashes or arrows (`FAIL -> PASS`); connectives and phase labels
+/// between them are skipped (`FAIL then PASS`, `full FAIL loop1 PASS`), and the first other word ends the list. Markdown
+/// around the line is ignored, as for `VERDICT:`. A line with no attempt is
+/// not a flow. The same flow on several lines (names in any case): the last
+/// line wins.
+pub fn flows(text: &str) -> Vec<Flow> {
+    let mut out: Vec<Flow> = Vec::new();
+    for flow in text.lines().filter_map(parse_flow_line) {
+        match out
+            .iter_mut()
+            .find(|f| f.name.eq_ignore_ascii_case(&flow.name))
+        {
+            Some(f) => *f = flow,
+            None => out.push(flow),
+        }
+    }
+    out
+}
+
+/// The lane verdict `flows` add up to: any `FAIL` flow is `FAIL`, else any
+/// `FLAKY` flow is `FLAKY`, else `PASS`. `None` without flows.
+pub fn flows_verdict(flows: &[Flow]) -> Option<Verdict> {
+    let worst = flows.iter().map(Flow::status).max()?;
+    Some(match worst {
+        FlowStatus::Pass => Verdict::Pass,
+        FlowStatus::Flaky => Verdict::Flaky,
+        FlowStatus::Fail => Verdict::Fail,
+    })
+}
+
+/// The verdict atr puts in place of the agent's `written` one, or `None`
+/// when it stands (#703). atr only ever makes a verdict stricter: a written
+/// `PASS` over a flaky flow is `FLAKY`, a written `PASS` or `FLAKY` over a
+/// flow that failed every attempt is `FAIL`. A written `FAIL` stays, even
+/// when every flow passed (the agent may have seen the change not work), and
+/// so does `NOT PROVEN` (the flows could not show the change).
+pub fn enforce(written: Verdict, flows: &[Flow]) -> Option<Verdict> {
+    fn rank(v: Verdict) -> Option<u8> {
+        match v {
+            Verdict::Pass => Some(0),
+            Verdict::Flaky => Some(1),
+            Verdict::Fail => Some(2),
+            Verdict::NotProven => None,
+        }
+    }
+    let derived = flows_verdict(flows)?;
+    (rank(derived)? > rank(written)?).then_some(derived)
+}
+
+/// The verdict line of an overridden verdict: the enforced word first (so
+/// every reader takes it), then which flows made it and what the agent
+/// wrote, in lower case so no reader takes that word for the verdict.
+fn override_line(v: Verdict, written: Verdict, flows: &[Flow]) -> String {
+    let names = |status: FlowStatus| -> String {
+        flows
+            .iter()
+            .filter(|f| f.status() == status)
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut why = Vec::new();
+    for (status, label) in [
+        (FlowStatus::Fail, "failed every attempt"),
+        (FlowStatus::Flaky, "failed and passed"),
+    ] {
+        let n = names(status);
+        if !n.is_empty() {
+            why.push(format!("{n} {label}"));
+        }
+    }
+    let line = format!(
+        "VERDICT: {} - atr override, the agent wrote {}: {}",
+        v.as_str(),
+        written.as_str().to_ascii_lowercase(),
+        why.join("; ")
+    );
+    line.chars()
+        .take(MAX_LINE)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// One `FLOW:` line, or `None`.
+fn parse_flow_line(raw: &str) -> Option<Flow> {
+    const LEAD: &[char] = &['#', '>', '-', '*', '+', '_', '`', '|', ' ', '\t'];
+    const MARK: &[char] = &['*', '_', '`', ' ', '\t'];
+    let line = raw.trim().trim_start_matches(LEAD);
+    let head = line.get(..4)?;
+    if !head.eq_ignore_ascii_case("flow") {
+        return None;
+    }
+    let rest = line[4..].trim_start_matches(MARK);
+    let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
+    // Not `_`: it may start a flow id (`_smoke` is not `smoke`).
+    let mut words = rest
+        .trim_start_matches(['*', '`', ' ', '\t'])
+        .split_whitespace();
+    let name: String = words
+        .next()?
+        .chars()
+        .filter(|c| !matches!(c, '*' | '`' | '|'))
+        .collect();
+    // Only punctuation after the name; `_` may be part of a flow id.
+    let name = name.trim_end_matches([',', ':', ';']);
+    if name.is_empty() {
+        return None;
+    }
+    let mut attempts = Vec::new();
+    let tail = words.collect::<Vec<_>>().join(" ");
+    for w in tail
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        match attempt(w) {
+            Some(pass) => attempts.push(pass),
+            None if is_filler(w) => {}
+            None => break,
+        }
+    }
+    (!attempts.is_empty()).then(|| Flow {
+        name: name.to_string(),
+        attempts,
+    })
+}
+
+/// A word between attempts that is skipped: a connective or a phase label
+/// (`then`, `and`, `on`, `full`, `rerun`, `re-run`, `retry`, `loop2`,
+/// `loop 2`, `attempt3`, `run1`).
+fn is_filler(word: &str) -> bool {
+    let w = word.to_ascii_lowercase();
+    let words = [
+        "then", "and", "on", "full", "re", "rerun", "retry", "loop", "attempt", "run",
+    ];
+    if words.contains(&w.as_str()) || w.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    ["loop", "attempt", "run"].iter().any(|p| {
+        w.strip_prefix(p)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+/// `Some(true)` for a pass, `Some(false)` for a fail.
+fn attempt(word: &str) -> Option<bool> {
+    ["pass", "passed"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
+        .then_some(true)
+        .or_else(|| {
+            ["fail", "failed"]
+                .iter()
+                .any(|w| word.eq_ignore_ascii_case(w))
+                .then_some(false)
+        })
 }
 
 fn parse_line(raw: &str) -> Option<(Verdict, String)> {
@@ -260,6 +479,225 @@ mod tests {
             v("VERDICT: NOT PROVEN\nVERDICT: maybe"),
             Some(Verdict::NotProven)
         );
+    }
+
+    #[test]
+    fn a_flow_that_passes_only_on_its_rerun_makes_the_lane_flaky() {
+        // #703: the agent wrote PASS, atr says FLAKY.
+        let text = "FLOW: customer.smoke PASS\nFLOW: provider.smoke FAIL PASS\nVERDICT: PASS 2/2";
+        let (v, line) = parse(text).unwrap();
+        assert_eq!(v, Verdict::Flaky);
+        assert_eq!(
+            line,
+            "VERDICT: FLAKY - atr override, the agent wrote pass: provider.smoke failed and passed"
+        );
+        assert_eq!(parse_written(text).unwrap().0, Verdict::Pass);
+        // Every reader follows: the run outcome, and the hub's lane result.
+        assert_eq!(lane_outcome("success", text), "proof_flaky");
+        assert_eq!(lane_outcome("checked", text), "proof_flaky");
+        assert_eq!(
+            crate::lane_result::parse_proof(text),
+            Some(("FLAKY".to_string(), None, None))
+        );
+        // A FLAKY written verdict stands as written.
+        let text = "FLOW: provider.smoke FAIL -> PASS\nVERDICT: FLAKY provider.smoke";
+        assert_eq!(
+            parse(text),
+            Some((Verdict::Flaky, "VERDICT: FLAKY provider.smoke".into()))
+        );
+    }
+
+    #[test]
+    fn flows_that_all_pass_keep_the_written_verdict() {
+        let text = "FLOW: a PASS\nFLOW: b passed\nVERDICT: PASS 2/2";
+        assert_eq!(
+            parse(text),
+            Some((Verdict::Pass, "VERDICT: PASS 2/2".into()))
+        );
+        assert_eq!(lane_outcome("success", text), "success");
+        // atr never makes a verdict less strict.
+        let text = "FLOW: a PASS\nVERDICT: FAIL the screen is still wrong";
+        assert_eq!(parse(text).unwrap().0, Verdict::Fail);
+        let text = "FLOW: a PASS\nVERDICT: FLAKY";
+        assert_eq!(parse(text).unwrap().0, Verdict::Flaky);
+    }
+
+    #[test]
+    fn a_flow_that_fails_every_attempt_makes_the_lane_fail() {
+        let text = "FLOW: a PASS\nFLOW: b FAIL FAIL\nVERDICT: PASS";
+        let (v, line) = parse(text).unwrap();
+        assert_eq!(v, Verdict::Fail);
+        assert_eq!(
+            line,
+            "VERDICT: FAIL - atr override, the agent wrote pass: b failed every attempt"
+        );
+        assert_eq!(lane_outcome("success", text), "proof_failed");
+        let text = "FLOW: b FAIL, FAIL\nVERDICT: FLAKY";
+        assert_eq!(parse(text).unwrap().0, Verdict::Fail);
+    }
+
+    #[test]
+    fn the_lane_result_keeps_the_enforced_word() {
+        // A flow name with a loop count or a verdict word in it does not
+        // change what the lane result records.
+        for (text, want) in [
+            ("FLOW: smoke.1/1 FAIL FAIL\nVERDICT: PASS 2/2", "FAIL"),
+            ("FLOW: FLAKY.check FAIL FAIL\nVERDICT: PASS", "FAIL"),
+            ("FLOW: FAIL.check FAIL PASS\nVERDICT: PASS 3/3", "FLAKY"),
+        ] {
+            assert_eq!(parse(text).unwrap().0.as_str(), want, "{text}");
+            assert_eq!(
+                crate::lane_result::parse_proof(text),
+                Some((want.to_string(), None, None)),
+                "{text}"
+            );
+        }
+        // A loop count on the agent's line cannot make it less strict
+        // than its flows.
+        for (text, want) in [
+            ("FLOW: a FAIL PASS\nVERDICT: FLAKY 5/5", "FLAKY"),
+            ("FLOW: a FAIL FAIL\nVERDICT: FAIL 3/3", "FAIL"),
+            ("FLOW: a FAIL FAIL\nVERDICT: FAIL 1/3", "FAIL"),
+        ] {
+            assert_eq!(
+                crate::lane_result::parse_proof(text),
+                Some((want.to_string(), None, None)),
+                "{text}"
+            );
+        }
+        // An override keeps a stricter count on the agent's line.
+        assert_eq!(
+            crate::lane_result::parse_proof("FLOW: a FAIL PASS\nVERDICT: PASS 0/3"),
+            Some(("FAIL".to_string(), Some(0), Some(3)))
+        );
+        // A written FAIL over passing flows is not loosened by `3/3`.
+        assert_eq!(
+            crate::lane_result::parse_proof("FLOW: a PASS\nVERDICT: FAIL 3/3"),
+            Some(("FAIL".to_string(), None, None))
+        );
+        // A stricter count still decides.
+        assert_eq!(
+            crate::lane_result::parse_proof("FLOW: a PASS\nVERDICT: PASS 2/3"),
+            Some(("FLAKY".to_string(), Some(2), Some(3)))
+        );
+        // A verdict that stands keeps its loop count.
+        assert_eq!(
+            crate::lane_result::parse_proof("FLOW: a PASS\nVERDICT: PASS 5/5"),
+            Some(("PASS".to_string(), Some(5), Some(5)))
+        );
+    }
+
+    #[test]
+    fn a_mixed_lane_takes_its_worst_flow() {
+        let text = "\
+| FLOW: a PASS |
+- FLOW: `b` FAIL then PASS
+**FLOW:** c FAIL rerun FAIL
+FLOW: d pass
+VERDICT: PASS";
+        let fl = flows(text);
+        let got: Vec<_> = fl.iter().map(|f| (f.name.as_str(), f.status())).collect();
+        assert_eq!(
+            got,
+            [
+                ("a", FlowStatus::Pass),
+                ("b", FlowStatus::Flaky),
+                ("c", FlowStatus::Fail),
+                ("d", FlowStatus::Pass),
+            ]
+        );
+        let (v, line) = parse(text).unwrap();
+        assert_eq!(v, Verdict::Fail);
+        assert_eq!(
+            line,
+            "VERDICT: FAIL - atr override, the agent wrote pass: c failed every attempt; b failed and passed"
+        );
+        // Without the failed flow the lane is FLAKY.
+        let text = "FLOW: a PASS\nFLOW: b FAIL PASS\nFLOW: d PASS\nVERDICT: PASS";
+        assert_eq!(parse(text).unwrap().0, Verdict::Flaky);
+    }
+
+    #[test]
+    fn not_proven_and_no_verdict_stay_as_they_are() {
+        let text = "FLOW: a FAIL\nVERDICT: NOT PROVEN - device lost";
+        assert_eq!(parse(text).unwrap().0, Verdict::NotProven);
+        // Flow lines alone are not a verdict.
+        assert_eq!(parse("FLOW: a PASS"), None);
+        assert_eq!(lane_outcome("success", "FLOW: a PASS"), "not_proven");
+    }
+
+    #[test]
+    fn flow_lines_read_their_attempts() {
+        let one = |l: &str| flows(l).into_iter().next();
+        assert_eq!(
+            one("FLOW: customer.smoke FAIL PASS"),
+            Some(Flow {
+                name: "customer.smoke".into(),
+                attempts: vec![false, true],
+            })
+        );
+        assert_eq!(
+            one("flow = x failed/passed").unwrap().attempts,
+            [false, true]
+        );
+        assert_eq!(
+            one("FLOW: x PASS (first try, no FAIL)").unwrap().attempts,
+            [true]
+        );
+        assert_eq!(one("FLOW: x FAIL → PASS").unwrap().attempts, [false, true]);
+        // Not flows: prose, no attempt, no name, another word.
+        assert_eq!(one("Flow: the login screen failed"), None);
+        assert_eq!(one("FLOW: x"), None);
+        assert_eq!(one("FLOW: PASS"), None);
+        // Phase labels between attempts are skipped.
+        assert_eq!(
+            one("FLOW: x full FAIL loop1 PASS loop2 PASS")
+                .unwrap()
+                .attempts,
+            [false, true, true]
+        );
+        assert_eq!(one("FLOW: x FAIL looping PASS").unwrap().attempts, [false]);
+        assert_eq!(
+            one("FLOW: x PASS on re-run FAIL").unwrap().attempts,
+            [true, false]
+        );
+        assert_eq!(
+            one("FLOW: x FAIL loop 1 PASS").unwrap().attempts,
+            [false, true]
+        );
+        // `_` is part of a flow id: `_smoke` and `smoke_` are not `smoke`.
+        let text = "FLOW: _smoke FAIL\nFLOW: smoke PASS\nVERDICT: PASS";
+        assert_eq!(flows(text).len(), 2);
+        assert_eq!(parse(text).unwrap().0, Verdict::Fail);
+        let fl = flows("FLOW: smoke FAIL\nFLOW: smoke_ PASS\nVERDICT: PASS");
+        assert_eq!(fl.len(), 2);
+        assert_eq!(
+            parse("FLOW: smoke FAIL\nFLOW: smoke_ PASS\nVERDICT: PASS")
+                .unwrap()
+                .0,
+            Verdict::Fail
+        );
+        assert_eq!(one("FLOW: smoke_, FAIL").unwrap().name, "smoke_");
+        // A flow may be named like an attempt.
+        assert_eq!(
+            one("FLOW: fail FAIL FAIL").unwrap().attempts,
+            [false, false]
+        );
+        assert_eq!(one("FLOWS: x PASS"), None);
+        assert_eq!(one("The flow x PASS"), None);
+        // The last line for a flow wins.
+        let fl = flows("FLOW: x FAIL\nFLOW: X FAIL PASS");
+        assert_eq!(fl.len(), 1);
+        assert_eq!(fl[0].status(), FlowStatus::Flaky);
+    }
+
+    #[test]
+    fn flow_status_by_attempts() {
+        assert_eq!(FlowStatus::of(&[true]), Some(FlowStatus::Pass));
+        assert_eq!(FlowStatus::of(&[false, true]), Some(FlowStatus::Flaky));
+        assert_eq!(FlowStatus::of(&[true, false]), Some(FlowStatus::Flaky));
+        assert_eq!(FlowStatus::of(&[false, false]), Some(FlowStatus::Fail));
+        assert_eq!(FlowStatus::of(&[]), None);
     }
 
     #[test]

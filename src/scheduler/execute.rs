@@ -2508,12 +2508,16 @@ async fn evaluate_post_run_checks(
     // Only after a successful run: a stalled or failed run's files are what
     // the next provider's handoff describes. Shadow runs only measure.
     // Scoped by `[scratch] scope` (default: no-shell providers only).
+    // A proof lane is testing only (#701). Cleanup would delete a new
+    // `src/debug.py` or restore an unasked README before the source diff,
+    // and the run could pass.
     if cfg.scratch.applies_to(Some(provider))
         && result.outcome == "success"
         && ws_kind == crate::task::WorkspaceKind::Git
         && !assistant
         && !task.shadow
         && !task.check_only
+        && !crate::slots::is_proof_lane(cfg, task)
         && repo != wt
         && crate::util::blocking_here(|| crate::worktree::is_git_repo(wt))
     {
@@ -2704,9 +2708,18 @@ async fn evaluate_post_run_checks(
     // before the task rests, so no reader sees `waiting` with `success`.
     // `match_on` stays: the run itself was green and is settled as such.
     if crate::slots::is_proof_lane(cfg, task) {
-        let shown =
-            crate::lane_verdict::lane_outcome(&final_outcome, &crate::output::last_text(db, &key))
-                .to_string();
+        let text = crate::output::last_text(db, &key);
+        // #703: the verdict follows the lane's `FLOW:` attempts, not only
+        // the word the agent wrote.
+        if let (Some((written, _)), Some((enforced, line))) = (
+            crate::lane_verdict::parse_written(&text),
+            crate::lane_verdict::parse(&text),
+        ) {
+            if written != enforced {
+                tracing::info!(task = %key, run = run_id, %line, "proof verdict overridden");
+            }
+        }
+        let shown = crate::lane_verdict::lane_outcome(&final_outcome, &text).to_string();
         if shown != final_outcome {
             db.set_run_outcome(run_id, &shown)?;
             db.finish_turn(turn_id, &shown)?;

@@ -303,7 +303,14 @@ the change works. FAIL when it ran and the change does not work. FLAKY when the 
 gave different results. NOT PROVEN when the lane could not run or could not show it \
 (setup, fixtures, device, build or time). You may add a short reason after the word \
 (`VERDICT: NOT PROVEN - the Preview fixtures were not reset`). atr reads the last such \
-line; anything but PASS, and a message with no verdict line, is not a pass.";
+line; anything but PASS, and a message with no verdict line, is not a pass.\n\
+\n\
+Before the verdict line, write one line per flow you ran, with the result of each attempt \
+in order: `FLOW: customer.smoke PASS` for a flow that passed its first try, \
+`FLOW: provider.smoke FAIL PASS` for one that failed and passed on its rerun, \
+`FLOW: login FAIL FAIL` for one that failed every attempt. atr reads these lines and \
+enforces the verdict: a flow that failed and then passed is FLAKY, never PASS, and a flow \
+that failed every attempt is FAIL.";
 
 /// The pre-authorization block of a proof/test lane (`slots::is_proof_lane`),
 /// the testing-only rule (#701), then the verdict rule (#362).
@@ -804,6 +811,18 @@ plugin = true
                 assert!(block.contains(example), "{example}");
                 let got = crate::lane_verdict::parse(example.trim_matches(['(', ')']));
                 assert_eq!(got.map(|(v, _)| v.as_str()), Some(want), "{example}");
+            }
+            // Every flow example reads back to its status (#703).
+            use crate::lane_verdict::{flows, FlowStatus};
+            for (example, want) in [
+                ("`FLOW: customer.smoke PASS`", FlowStatus::Pass),
+                ("`FLOW: provider.smoke FAIL PASS`", FlowStatus::Flaky),
+                ("`FLOW: login FAIL FAIL`", FlowStatus::Fail),
+            ] {
+                assert!(block.contains(example), "{example}");
+                let got = flows(example.trim_matches('`'));
+                assert_eq!(got.len(), 1, "{example}");
+                assert_eq!(got[0].status(), want, "{example}");
             }
         }
     }
