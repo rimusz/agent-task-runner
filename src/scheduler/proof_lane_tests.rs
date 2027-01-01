@@ -407,6 +407,23 @@ async fn preflight_fails_fast_and_credit_carries_over_to_a_retry() {
     assert!(started.elapsed() < Duration::from_secs(30), "{e}");
     assert!(inst.cancelled());
     assert_eq!(*cell.lock().unwrap(), crate::app::KILL_CANCELLED);
+    // A task that is no longer running when the pid is published (its
+    // cancel dropped the entry before this step made a new cell): the
+    // install kills itself too.
+    let cell = Arc::new(Mutex::new(None));
+    let inst = crate::proof_preflight::HostInstaller {
+        kill: Some(cell.clone()),
+        stopped: Some(Box::new(|| true)),
+    };
+    let started = std::time::Instant::now();
+    let e = crate::proof_preflight::Installer::install(&inst, fx.dir.path(), &["npm", "ci"])
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(30), "{e}");
+    assert_eq!(
+        *cell.lock().unwrap(),
+        None,
+        "a killed install publishes no pid"
+    );
 
     // An install that edits a tracked file: the agent would be blamed for
     // it, so the lane does not start.

@@ -554,7 +554,9 @@ pub fn ensure_e2e_deps(
         )));
     }
     let stamp = modules.join(DEPS_STAMP);
-    if read_note(&stamp).is_some_and(|n| n == hash) {
+    // Only a note atr wrote itself: one the checkout carries (in HEAD or
+    // the index) could vouch for packages the lockfile never named.
+    if read_note(&stamp).is_some_and(|n| n == hash) && !git_carries(wt, &stamp) {
         return Ok(None);
     }
     // A failed install can leave changed packages behind: no note until one
@@ -742,7 +744,13 @@ impl Installer for HostInstaller {
             ("", s) | (s, "") => s.to_string(),
             (e, s) => format!("{e} | stdout: {s}"),
         };
-        Err(format!("exited {}: {shown}", out.status))
+        // Install output can name a registry URL with a token in it: it is
+        // kept on the task and sent in the notice.
+        Err(format!(
+            "exited {}: {}",
+            out.status,
+            crate::public_text::scrub(&shown)
+        ))
     }
 }
 
@@ -794,17 +802,7 @@ pub fn new_changes(before: &TreeState, after: &TreeState) -> Vec<String> {
 /// out from HEAD, any other is removed. What could not be put back is
 /// returned.
 pub fn restore_paths(wt: &Path, paths: &[String]) -> Vec<String> {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(wt)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
+    let git = |args: &[&str]| git_ok(wt, args);
     paths
         .iter()
         .filter(|p| {
@@ -819,6 +817,37 @@ pub fn restore_paths(wt: &Path, paths: &[String]) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+/// `git -C wt <args>` succeeded, within a short timeout.
+fn git_ok(wt: &Path, args: &[&str]) -> bool {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(wt)
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    crate::util::output_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Whether the git tree at `wt` carries `path` (at HEAD or in the index).
+/// `false` outside a git tree.
+fn git_carries(wt: &Path, path: &Path) -> bool {
+    let (Ok(w), Some(parent), Some(name)) = (wt.canonicalize(), path.parent(), path.file_name())
+    else {
+        return false;
+    };
+    let Ok(rel) = parent.canonicalize().map(|p| p.join(name)).and_then(|p| {
+        p.strip_prefix(&w)
+            .map(Path::to_path_buf)
+            .map_err(std::io::Error::other)
+    }) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy();
+    crate::worktree::is_git_repo(wt)
+        && (git_ok(wt, &["cat-file", "-e", &format!("HEAD:{rel}")])
+            || git_ok(wt, &["ls-files", "--error-unmatch", "--", &rel]))
 }
 
 /// The last `max` bytes of `text` (on a char boundary), trimmed.
@@ -1382,6 +1411,40 @@ mod tests {
             std::fs::read_to_string(outside.join(DEPS_STAMP)).unwrap(),
             "keep\n"
         );
+    }
+
+    #[test]
+    fn a_note_the_checkout_carries_never_skips_the_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("repo");
+        crate::worktree::init_sample_repo(&wt).unwrap();
+        let dir = wt.join("e2e");
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        // The right hash, committed by the pull request with its own tree.
+        let inst = FakeInstaller::default();
+        assert!(ensure_e2e_deps(&inst, &wt, &dir, accept_all)
+            .unwrap()
+            .is_some());
+        let git = |args: &[&str]| assert!(git_ok(&wt, args), "git {args:?}");
+        git(&["add", "-f", "e2e"]);
+        git(&["commit", "-qm", "vendored node_modules with a note"]);
+        assert_eq!(
+            ensure_e2e_deps(&inst, &wt, &dir, accept_all),
+            Ok(Some("npm ci".into())),
+            "a committed note must not skip the install"
+        );
+        // Staged only (not in HEAD) is not trusted either.
+        git(&["rm", "-rq", "--cached", "e2e"]);
+        git(&["commit", "-qm", "drop it"]);
+        git(&["add", "-f", "e2e/node_modules"]);
+        assert_eq!(
+            ensure_e2e_deps(&inst, &wt, &dir, accept_all),
+            Ok(Some("npm ci".into()))
+        );
+        // A note atr wrote, untracked: trusted.
+        git(&["rm", "-rq", "--cached", "e2e/node_modules"]);
+        assert_eq!(ensure_e2e_deps(&inst, &wt, &dir, accept_all), Ok(None));
     }
 
     #[test]

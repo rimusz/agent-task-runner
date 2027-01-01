@@ -3609,6 +3609,20 @@ fn ensure_e2e_deps(
     else {
         return Ok(true);
     };
+    // A cancel or a stop that came before this step: spawn nothing.
+    let running = |shared: &Shared| {
+        !shared.run.is_stopping()
+            && shared
+                .db
+                .get_task(key)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.status == "running")
+    };
+    if !running(shared) {
+        tracing::info!(%key, "e2e deps: the task was cancelled or atr is stopping; not installing");
+        return Ok(false);
+    }
     // The install can take minutes: its pid goes on the task's in-flight
     // kill cell, so a force-cancel or a stop of `atr serve` kills it like an
     // agent. A run started without a dispatcher entry (tests call
@@ -3637,10 +3651,21 @@ fn ensure_e2e_deps(
             (kill, Some(own))
         }
     };
+    // Checked again when the install's pid is published: a cancel that
+    // came between the check above and the spawn kills it there.
     let stopper = shared.clone();
+    let stop_key = key.to_string();
     let installer = crate::proof_preflight::HostInstaller {
         kill: Some(kill),
-        stopped: Some(Box::new(move || stopper.run.is_stopping())),
+        stopped: Some(Box::new(move || {
+            stopper.run.is_stopping()
+                || !stopper
+                    .db
+                    .get_task(&stop_key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.status == "running")
+        })),
     };
     // What the worktree holds uncommitted before the install: the install
     // must change nothing the check-only guard would count as the agent's.
