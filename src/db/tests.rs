@@ -1030,8 +1030,32 @@ fn delete_task_removes_children_refuses_running() {
     })
     .unwrap();
 
+    db.meta_set(&crate::proof_tree::pin_meta_key("gone"), "aaaaaaaaaaaa")
+        .unwrap();
+    db.meta_set(&crate::proof_tree::pin_meta_key("keep"), "bbbbbbbbbbbb")
+        .unwrap();
+
     db.delete_task("gone").unwrap();
     assert!(db.get_task("gone").unwrap().is_none());
+    assert_eq!(
+        db.meta_get(&crate::proof_tree::pin_meta_key("gone"))
+            .unwrap(),
+        None,
+        "removing a task clears its stored head under test"
+    );
+    assert_eq!(
+        db.meta_get(&crate::proof_tree::pin_meta_key("keep"))
+            .unwrap()
+            .as_deref(),
+        Some("bbbbbbbbbbbb")
+    );
+    db.upsert_task("gone", "/repo-a", None).unwrap();
+    assert_eq!(
+        db.meta_get(&crate::proof_tree::pin_meta_key("gone"))
+            .unwrap(),
+        None,
+        "a new task with the same key does not inherit the old head"
+    );
     assert!(db.get_task("keep").unwrap().is_some());
     assert!(db.list_runs(Some("gone")).unwrap().is_empty());
     assert!(db.events_for_task("gone").unwrap().is_empty());

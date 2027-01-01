@@ -10,3 +10,4 @@ pub(crate) mod evidence;
 pub(crate) mod preflight;
 pub(crate) mod scope;
 pub mod target;
+pub(crate) mod tree;

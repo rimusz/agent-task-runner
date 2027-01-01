@@ -617,9 +617,10 @@ async fn a_start_note_stuck_on_an_older_head_stops_the_run() {
     );
 }
 
-/// #659: a resumed lane whose tree is still at the pull request head keeps
-/// it exactly as it is: no reset, nothing cleaned, nothing saved away. That
-/// holds with commits of its own on top of the head too.
+/// #659: a resumed lane whose tree is still at the pull request head is not
+/// reset, cleaned or saved away, including when it has a commit of its own
+/// on top of the head. #701: that dirt means the lane is not started. The
+/// files stay where they are.
 #[tokio::test]
 async fn unchanged_kept_tree_is_resumed_without_a_reset() {
     for (pool, own_commit) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -643,12 +644,30 @@ async fn unchanged_kept_tree_is_resumed_without_a_reset() {
         let t = fx.run("one more round").await;
 
         let case = format!("pool={pool} own_commit={own_commit}");
+        assert_eq!(t.status, "needs_attention", "{case}: {t:?}");
+        assert!(
+            t.result_text.contains("already differs"),
+            "{case}: {}",
+            t.result_text
+        );
+        assert!(
+            t.result_text.contains("README.md"),
+            "{case}: {}",
+            t.result_text
+        );
+        if own_commit {
+            assert!(
+                t.result_text.contains("notes.txt"),
+                "{case}: {}",
+                t.result_text
+            );
+        }
         assert_eq!(
             t.worktree.as_deref().map(PathBuf::from),
             Some(wt.clone()),
             "{case}"
         );
-        assert_eq!(fx.claude_runs(), 2, "{case}");
+        assert_eq!(fx.claude_runs(), 1, "{case}: a dirty tree is not started");
         assert_eq!(rev(&wt, "HEAD"), head, "{case}: HEAD not moved");
         assert_eq!(worktree::current_branch(&wt), branch, "{case}");
         assert_eq!(
@@ -1120,6 +1139,18 @@ fn item_for_says_why_a_proof_lane_cannot_be_looked_up() {
 const FLAKY: &str = "The Android proof is complete, all flows done.\\nVERDICT: FLAKY 4/5";
 
 impl Fixture {
+    /// `[scratch] scope = "all"`, which would otherwise clean a shell
+    /// provider such as claude before the proof-tree diff.
+    fn enable_scratch_all(&mut self) {
+        let path = self.dir.path().join("c.toml");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("\n[scratch]\nscope = \"all\"\n");
+        std::fs::write(&path, &text).unwrap();
+        self.cfg = crate::config::load_config(&path).unwrap();
+        assert_eq!(self.cfg.scratch.scope, crate::config::ScratchScope::All);
+        self.shared = Shared::from_config(path, self.cfg.clone()).unwrap();
+    }
+
     /// The next runs of the fake agent: it keeps its arguments and prompt,
     /// runs `sh` in the worktree, says it called `command` and ends with
     /// `answer` (JSON-escaped).
@@ -1410,4 +1441,66 @@ async fn follow_up_on_a_new_head_or_without_a_session_is_a_new_attempt() {
         assert_eq!(t.status, "failed", "moved={moved}: {t:?}");
         assert_eq!(fx.outcome(), crate::config::PROOF_NOT_RERUN_OUTCOME);
     }
+}
+
+/// #701: a proof lane that edits a tracked non-test file and says PASS
+/// keeps the source report. Finalization must not replace it with the
+/// model's text, and that text must not be stored as the lane verdict.
+#[tokio::test]
+async fn a_source_edit_that_says_pass_keeps_the_report_and_no_lane_result() {
+    let fx = Fixture::new(false, "PR");
+    fx.github_says(OPEN_PR);
+    fx.agent(
+        "printf 'edited\\n' >> README.md",
+        "printf edited >> README.md",
+        "VERDICT: PASS proof done",
+    );
+    let t = fx.run("prove pull request 7").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text
+            .starts_with("needs_attention app-7-android (source_modified)"),
+        "{}",
+        t.result_text
+    );
+    assert!(t.result_text.contains("README.md"), "{}", t.result_text);
+    assert!(
+        !t.result_text.contains("VERDICT: PASS"),
+        "{}",
+        t.result_text
+    );
+    assert_eq!(fx.outcome(), "source_modified");
+    assert!(
+        !crate::lane_result::all(&fx.shared.db).contains_key(KEY),
+        "a source edit must not leave a PASS lane verdict"
+    );
+}
+
+/// #701: scratch cleanup must not delete a new source file before the
+/// proof-tree diff. With `[scratch] scope = "all"`, `src/debug.py` matches
+/// a scratch name and sits under a source directory. The run stays
+/// `source_modified` and the file is still there to list.
+#[tokio::test]
+async fn scratch_cleanup_cannot_hide_a_proof_source_file() {
+    let mut fx = Fixture::new(false, "PR");
+    fx.enable_scratch_all();
+    fx.github_says(OPEN_PR);
+    fx.agent(
+        "mkdir -p src && printf 'fn x() {}\\n' > src/debug.py",
+        "mkdir -p src && printf x > src/debug.py",
+        "VERDICT: PASS proof done",
+    );
+    let t = fx.run("prove pull request 7").await;
+    assert_eq!(t.status, "needs_attention", "{t:?}");
+    assert!(
+        t.result_text.contains("(source_modified)"),
+        "{}",
+        t.result_text
+    );
+    assert!(t.result_text.contains("src/debug.py"), "{}", t.result_text);
+    let wt = PathBuf::from(t.worktree.expect("worktree"));
+    assert!(
+        wt.join("src/debug.py").is_file(),
+        "scratch cleanup must not erase the source file before the diff"
+    );
 }

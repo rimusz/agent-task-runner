@@ -370,6 +370,12 @@ fn is_check_only_artifact_dir(seg_lower: &str, depth: usize) -> bool {
         || seg_lower.ends_with(".xcuserdatad")
 }
 
+/// Build and tool output a check-only run, and a proof lane, may leave
+/// behind without it counting as an edit of the product.
+pub(crate) fn is_generated_artifact(path: &str) -> bool {
+    is_check_only_artifact(path)
+}
+
 fn is_check_only_artifact(path: &str) -> bool {
     let is_dir = path.ends_with('/');
     let trimmed = path.trim_end_matches('/');

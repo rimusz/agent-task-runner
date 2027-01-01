@@ -138,11 +138,20 @@ pub fn note_proof(config: &ConfigHandle, db: &Db, task: &Task, text: &str) {
     let Some(lane) = proof_lane_of(&task.key) else {
         return;
     };
-    // A run refused as not rerun (#686) has no verdict; its report names the
-    // task key, which may hold a verdict word.
-    if db.last_run_outcome(&task.key).ok().flatten().as_deref()
-        == Some(crate::config::PROOF_NOT_RERUN_OUTCOME)
-    {
+    // A run refused as not rerun (#686), or one that edited source (#701),
+    // has no verdict. Its report names the task key, which may hold a
+    // verdict word, and the model text may still say PASS. A kill-switch
+    // stop replaces that outcome and quotes the same text, so it has no
+    // verdict either.
+    if matches!(
+        db.last_run_outcome(&task.key).ok().flatten().as_deref(),
+        Some(
+            crate::config::PROOF_NOT_RERUN_OUTCOME
+                | "source_modified"
+                | crate::kill_switch::BUDGET_OUTCOME
+                | crate::kill_switch::LOOP_OUTCOME
+        )
+    ) {
         return;
     }
     let Some(wt) = task.worktree.as_deref().filter(|w| !w.is_empty()) else {

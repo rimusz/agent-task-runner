@@ -333,7 +333,7 @@ pub fn arm_report(cfg: &Config, db: &Db, arm: &Task) -> ArmReport {
         rep.verify = match outcome.as_str() {
             "success" if checks.is_empty() => "skipped".into(),
             "success" if checks.iter().all(|c| c.passed) => "passed".into(),
-            "success" | "verify_failed" | "tests_modified" => "failed".into(),
+            "success" | "verify_failed" | "tests_modified" | "source_modified" => "failed".into(),
             _ => "none".into(),
         };
         if let Some(c) = checks.iter().rev().find(|c| !c.passed) {
