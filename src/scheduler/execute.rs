@@ -112,8 +112,9 @@ async fn run_phases(
     };
     drop(t);
     let t = metrics.phase(Phase::Workspace);
-    // Before the workspace is finalized: files a lifecycle script writes
-    // are part of the baseline, not the agent's change.
+    // The E2E install (#697) runs once the worktree exists and before the
+    // workspace is finalized and the agent starts; an install that changes
+    // files the check-only guard counts is refused and put back.
     if !crate::util::blocking_here(|| {
         ensure_e2e_deps(&shared, &key, &prep, &resolved, &acquired.wt)
     })? {

@@ -544,33 +544,63 @@ pub fn ensure_e2e_deps(
     };
     let hash = fingerprint(&present);
     let modules = dir.join("node_modules");
+    // `node_modules` comes from the checkout too: a symlink there could
+    // take the note (and the install) out of the worktree.
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| m.is_dir());
+    if real_dir(&modules) == Some(false) {
+        return Err(fail(format!(
+            "{} is not a real folder (a symlink or a file)",
+            modules.display()
+        )));
+    }
     let stamp = modules.join(DEPS_STAMP);
-    let noted = std::fs::read_to_string(&stamp).unwrap_or_default();
-    if modules.is_dir() && noted.trim() == hash {
+    if read_note(&stamp).is_some_and(|n| n == hash) {
         return Ok(None);
     }
     // A failed install can leave changed packages behind: no note until one
-    // works, so a later lane never trusts a half-changed tree.
-    if let Err(e) = std::fs::remove_file(&stamp) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(fail(format!("cannot remove {}: {e}", stamp.display())));
+    // works, so a later lane never trusts a half-changed tree. A symlink is
+    // unlinked, never followed.
+    match std::fs::symlink_metadata(&stamp) {
+        Ok(m) if m.is_dir() => {
+            return Err(fail(format!("{} is a folder", stamp.display())));
         }
+        Ok(_) => std::fs::remove_file(&stamp)
+            .map_err(|e| fail(format!("cannot remove {}: {e}", stamp.display())))?,
+        Err(_) => {}
     }
     let command = argv.join(" ");
     inst.install(dir, argv)
         .map_err(|why| fail(format!("`{command}` in {} failed: {why}", dir.display())))?;
-    if !modules.is_dir() {
+    if real_dir(&modules) != Some(true) {
         return Err(fail(format!(
-            "`{command}` in {} left no node_modules",
+            "`{command}` in {} left no node_modules folder",
             dir.display()
         )));
     }
     accept(&command).map_err(fail)?;
-    if let Err(e) = std::fs::write(&stamp, format!("{hash}\n")) {
+    // `create_new`: never through a link or over a file the install left.
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stamp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{hash}\n").as_bytes()));
+    if let Err(e) = written {
         // The install worked; the next lane installs again.
         tracing::warn!(path = %stamp.display(), "e2e deps: cannot note the lockfile hash: {e}");
     }
     Ok(Some(command))
+}
+
+/// The note at `stamp` when it is a regular file of a few bytes (a hash);
+/// `None` for anything else, a symlink included (never followed).
+fn read_note(stamp: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(stamp).ok()?;
+    if !meta.is_file() || meta.len() > 1024 {
+        return None;
+    }
+    std::fs::read_to_string(stamp)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 fn is_yarn_berry(lock: &[u8]) -> bool {
@@ -1202,7 +1232,11 @@ mod tests {
             ..FakeInstaller::default()
         };
         let e = ensure_e2e_deps(&inst, tmp.path(), tmp.path(), accept_all).unwrap_err();
-        assert!(e.detail.ends_with("left no node_modules"), "{}", e.detail);
+        assert!(
+            e.detail.ends_with("left no node_modules folder"),
+            "{}",
+            e.detail
+        );
     }
 
     #[test]
@@ -1318,6 +1352,36 @@ mod tests {
             Ok(Some("npm ci".into()))
         );
         assert_eq!(inst.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn the_note_and_node_modules_are_never_followed_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("e2e");
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        // A note that is a link to a device: not read, unlinked, reinstalled.
+        std::os::unix::fs::symlink("/dev/zero", dir.join("node_modules").join(DEPS_STAMP)).unwrap();
+        let inst = FakeInstaller::default();
+        assert_eq!(
+            ensure_e2e_deps(&inst, &dir, &dir, accept_all),
+            Ok(Some("npm ci".into()))
+        );
+        let note = dir.join("node_modules").join(DEPS_STAMP);
+        assert!(std::fs::symlink_metadata(&note).unwrap().is_file());
+        assert_eq!(ensure_e2e_deps(&inst, &dir, &dir, accept_all), Ok(None));
+        // node_modules as a link out of the tree: refused, nothing written there.
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(DEPS_STAMP), "keep\n").unwrap();
+        std::fs::remove_dir_all(dir.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("node_modules")).unwrap();
+        let e = ensure_e2e_deps(&inst, &dir, &dir, accept_all).unwrap_err();
+        assert!(e.detail.contains("is not a real folder"), "{}", e.detail);
+        assert_eq!(
+            std::fs::read_to_string(outside.join(DEPS_STAMP)).unwrap(),
+            "keep\n"
+        );
     }
 
     #[test]

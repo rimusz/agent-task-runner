@@ -2807,6 +2807,9 @@ from other lockfiles.
   from HEAD, any other is removed) and writes no note, so a retry installs
   and checks again. A workspace that is not a git tree skips this check.
 - A lockfile or `package.json` must be a regular file of at most 64 MB.
+  `node_modules` must be absent or a real folder, not a symlink, and the
+  note is read only as a small regular file (a symlink is removed, never
+  followed).
 - A missing folder, no lockfile, a failed install or no `node_modules`
   afterwards sends the task to `needs_attention` with check `e2e deps`. A
   Yarn 2+ package must use `nodeLinker: node-modules`, not Plug'n'Play.
