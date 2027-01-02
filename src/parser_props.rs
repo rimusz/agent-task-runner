@@ -264,19 +264,62 @@ proptest! {
     }
 
     #[test]
-    fn flow_status_matches_attempt_rules(attempts in prop::collection::vec(any::<bool>(), 0..8)) {
-        use lane_verdict::FlowStatus;
-        let got = FlowStatus::of(&attempts);
-        let want = if attempts.is_empty() {
-            None
-        } else if attempts.iter().all(|&p| p) {
-            Some(FlowStatus::Pass)
-        } else if attempts[1..].iter().any(|&p| p) {
-            Some(FlowStatus::Flaky)
+    fn flow_status_with_phase_labels_follows_loop_rules(
+        pre in prop::collection::vec(
+            (prop::sample::select(vec!["full", "rerun", "re-run", "retry"]), any::<bool>()),
+            0..3,
+        ),
+        loops in prop::collection::vec(any::<bool>(), 1..6),
+        post in prop::collection::vec(
+            (prop::sample::select(vec!["rerun", "re-run", "retry"]), any::<bool>()),
+            0..2,
+        ),
+        use_plural in any::<bool>(),
+    ) {
+        use lane_verdict::{FlowStatus, Verdict};
+        let word = |p: bool| if p { "PASS" } else { "FAIL" };
+        let mut parts: Vec<String> = Vec::new();
+        for (lbl, p) in &pre {
+            parts.push(format!("{lbl} {}", word(*p)));
+        }
+        if use_plural {
+            parts.push("loops".into());
+            for p in &loops {
+                parts.push(word(*p).into());
+            }
         } else {
-            Some(FlowStatus::Fail)
+            for (i, p) in loops.iter().enumerate() {
+                parts.push(format!("loop{} {}", i + 1, word(*p)));
+            }
+        }
+        for (lbl, p) in &post {
+            parts.push(format!("{lbl} {}", word(*p)));
+        }
+        let line = format!("FLOW: checkout {}", parts.join(" "));
+        let parsed = lane_verdict::flows(&line);
+        prop_assert_eq!(parsed.len(), 1, "{}", line);
+        let all_pass = pre.iter().all(|(_, p)| *p)
+            && loops.iter().all(|&p| p)
+            && post.iter().all(|(_, p)| *p);
+        let any_loop_pass = loops.iter().any(|&p| p);
+        let want = if all_pass {
+            FlowStatus::Pass
+        } else if !any_loop_pass {
+            FlowStatus::Fail
+        } else {
+            FlowStatus::Flaky
         };
-        prop_assert_eq!(got, want, "{:?}", attempts);
+        prop_assert_eq!(parsed[0].status(), want, "{}", line);
+        prop_assert_eq!(&parsed[0].loops, &loops, "{}", line);
+        let text = format!("{line}\nVERDICT: PASS");
+        let (v, shown) = lane_verdict::parse(&text).unwrap();
+        let want_v = match want {
+            FlowStatus::Pass => Verdict::Pass,
+            FlowStatus::Flaky => Verdict::Flaky,
+            FlowStatus::Fail => Verdict::Fail,
+        };
+        prop_assert_eq!(v, want_v, "{}", text);
+        prop_assert_eq!(parse_proof(&shown).map(|(w, _, _)| w), Some(want_v.as_str().into()));
     }
 
     #[test]

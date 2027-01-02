@@ -252,6 +252,11 @@ pub fn enforce(written: Verdict, flows: &[Flow]) -> Option<Verdict> {
 /// every reader takes it), then which flows made it and what the agent
 /// wrote, in lower case so no reader takes that word for the verdict.
 fn override_line(v: Verdict, written: Verdict, flows: &[Flow]) -> String {
+    let failed_loops_only = |f: &Flow| {
+        f.status() == FlowStatus::Fail
+            && (f.attempts.iter().any(|&p| p)
+                || (!f.loops.is_empty() && f.loops.len() == f.attempts.len()))
+    };
     let join = |pred: &dyn Fn(&Flow) -> bool| -> String {
         flows
             .iter()
@@ -264,12 +269,9 @@ fn override_line(v: Verdict, written: Verdict, flows: &[Flow]) -> String {
     for (label, list) in [
         (
             "failed every attempt",
-            join(&|f| f.status() == FlowStatus::Fail && f.attempts.iter().all(|&p| !p)),
+            join(&|f| f.status() == FlowStatus::Fail && !failed_loops_only(f)),
         ),
-        (
-            "failed every repeat loop",
-            join(&|f| f.status() == FlowStatus::Fail && f.attempts.iter().any(|&p| p)),
-        ),
+        ("failed every repeat loop", join(&failed_loops_only)),
         (
             "failed and passed",
             join(&|f| f.status() == FlowStatus::Flaky),
@@ -335,7 +337,7 @@ fn parse_flow_line(raw: &str) -> Option<Flow> {
             None if is_filler(w) => {
                 if is_loop_label(w) {
                     in_loops = true;
-                } else if w.eq_ignore_ascii_case("full") {
+                } else if exits_loop_label(w) {
                     in_loops = false;
                 }
             }
@@ -355,6 +357,15 @@ fn is_loop_label(word: &str) -> bool {
     matches!(w.as_str(), "loop" | "loops")
         || w.strip_prefix("loop")
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether `word` switches out of repeat-loop mode (`full`, `rerun`, `re` from
+/// `re-run`, `retry`), so a rerun/retry after loops is not counted as a loop.
+fn exits_loop_label(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "full" | "re" | "rerun" | "retry"
+    )
 }
 
 /// A word between attempts that is skipped: a connective or a phase label
@@ -866,6 +877,22 @@ VERDICT: PASS";
                 FlowStatus::Fail,
             ),
             (
+                "FLOW: checkout loops FAIL FAIL FAIL rerun PASS",
+                FlowStatus::Fail,
+            ),
+            (
+                "FLOW: checkout loops FAIL FAIL FAIL re-run PASS",
+                FlowStatus::Fail,
+            ),
+            (
+                "FLOW: checkout loops FAIL FAIL FAIL retry PASS",
+                FlowStatus::Fail,
+            ),
+            (
+                "FLOW: checkout loop1 FAIL loop2 FAIL rerun PASS",
+                FlowStatus::Fail,
+            ),
+            (
                 "FLOW: checkout full PASS loop1 PASS loop2 FAIL loop3 FAIL",
                 FlowStatus::Flaky,
             ),
@@ -885,6 +912,32 @@ VERDICT: PASS";
             let fl = flows(line);
             assert_eq!(fl.len(), 1, "{line}");
             assert_eq!(fl[0].status(), want, "{line}");
+        }
+
+        // A rerun/retry after failing loops does not become a passing loop,
+        // and loop-only all-fail lines report "failed every repeat loop".
+        for (flow_line, want_reason) in [
+            (
+                "FLOW: checkout loops FAIL FAIL FAIL rerun PASS",
+                "checkout failed every repeat loop",
+            ),
+            (
+                "FLOW: checkout loop1 FAIL loop2 FAIL",
+                "checkout failed every repeat loop",
+            ),
+            (
+                "FLOW: checkout full FAIL loop1 FAIL loop2 FAIL",
+                "checkout failed every attempt",
+            ),
+        ] {
+            let text = format!("{flow_line}\nVERDICT: FLAKY");
+            let (v, shown) = parse(&text).unwrap();
+            assert_eq!(v, Verdict::Fail, "{flow_line}");
+            assert_eq!(
+                shown,
+                format!("VERDICT: FAIL - atr override, the agent wrote flaky: {want_reason}"),
+                "{flow_line}"
+            );
         }
 
         // Mixed lane names never-passed, failed-every-repeat-loop, and flaky flows.
