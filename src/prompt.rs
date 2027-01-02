@@ -311,10 +311,13 @@ flow that passed its first try (or `PASS PASS PASS PASS` when all repeat loops p
 `FLOW: provider.smoke FAIL PASS` for one that failed and passed on a later attempt (rerun \
 or some repeat loops), `FLOW: checkout PASS FAIL FAIL FAIL` for one that passed its first \
 run and then failed every repeat loop, `FLOW: login FAIL FAIL` for one that never passed. \
+When a rerun precedes repeat loops, label the phases so atr checks the loops on their own \
+(`FLOW: checkout full FAIL rerun PASS loop1 FAIL loop2 FAIL loop3 FAIL`). \
 atr reads these lines and enforces the verdict: a flow that passed every attempt is PASS; \
 a flow with failures and a later pass (rerun or some loops) is FLAKY, never PASS; a flow \
 that never passed, or passed its first run and failed every repeat loop (0 of N loops), \
-is FAIL. Any FAIL flow makes the lane FAIL, else any FLAKY flow makes it FLAKY, else PASS.";
+is FAIL (labeled repeat loops take precedence over an earlier pass). Any FAIL flow makes \
+the lane FAIL, else any FLAKY flow makes it FLAKY, else PASS.";
 
 /// The pre-authorization block of a proof/test lane (`slots::is_proof_lane`),
 /// the testing-only rule (#701), then the verdict rule (#362).
@@ -822,6 +825,10 @@ plugin = true
                 ("`FLOW: customer.smoke PASS`", FlowStatus::Pass),
                 ("`FLOW: provider.smoke FAIL PASS`", FlowStatus::Flaky),
                 ("`FLOW: checkout PASS FAIL FAIL FAIL`", FlowStatus::Fail),
+                (
+                    "`FLOW: checkout full FAIL rerun PASS loop1 FAIL loop2 FAIL loop3 FAIL`",
+                    FlowStatus::Fail,
+                ),
                 ("`FLOW: login FAIL FAIL`", FlowStatus::Fail),
             ] {
                 assert!(block.contains(example), "{example}");
