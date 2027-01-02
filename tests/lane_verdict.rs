@@ -322,6 +322,47 @@ async fn flow_attempts_decide_the_lane_verdict() {
             "proof_flaky",
             false,
         ),
+        // #707: first run passes, then 0 of 3 repeat loops pass -> FAIL,
+        // overriding FLAKY.
+        (
+            536,
+            "FLOW: a PASS\nFLOW: b PASS FAIL FAIL FAIL\nVERDICT: FLAKY",
+            "FAIL",
+            "proof_failed",
+            true,
+        ),
+        // #707: first run passes, then 0 of 3 loops pass, written FAIL stands.
+        (
+            537,
+            "FLOW: a PASS\nFLOW: b PASS FAIL FAIL FAIL\nVERDICT: FAIL 0/3",
+            "FAIL",
+            "proof_failed",
+            false,
+        ),
+        // #707: first run passes, then some loops pass -> FLAKY, overriding PASS.
+        (
+            538,
+            "FLOW: a PASS\nFLOW: b PASS FAIL PASS FAIL\nVERDICT: PASS",
+            "FLAKY",
+            "proof_flaky",
+            true,
+        ),
+        // #707: first run passes, then some loops pass, written FLAKY stands.
+        (
+            539,
+            "FLOW: a PASS\nFLOW: b PASS PASS FAIL FAIL\nVERDICT: FLAKY 1/3",
+            "FLAKY",
+            "proof_flaky",
+            false,
+        ),
+        // #707: earlier rerun passed, then 0 of 3 marked loops pass -> FAIL.
+        (
+            540,
+            "FLOW: a PASS\nFLOW: b full FAIL rerun PASS loop1 FAIL loop2 FAIL loop3 FAIL\nVERDICT: FLAKY",
+            "FAIL",
+            "proof_failed",
+            true,
+        ),
     ] {
         let key = run_lane(&h, issue, text).await;
         let row = status_row(&h, &key);
