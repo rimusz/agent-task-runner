@@ -104,12 +104,13 @@ const MAX_LINE: usize = 200;
 /// with another word is ignored, and so is prose that only mentions one
 /// ("the lane is still NOT PROVEN"). Several lines: the last one wins.
 ///
-/// The verdict is then checked against the lane's `FLOW:` lines (#703, see
-/// [`flows`]): a flow that failed and passed on another attempt makes the
-/// lane at least `FLAKY`, a flow that failed every attempt makes it `FAIL`.
-/// When the written word claims more than that, atr's verdict replaces it
-/// and the line says so ([`enforce`]). [`parse_written`] is the word as the
-/// agent wrote it.
+/// The verdict is then checked against the lane's `FLOW:` lines (#703, #707,
+/// see [`flows`]): a flow that passed every attempt is `PASS`, a flow with
+/// failures and a later pass (rerun or some repeat loops) is `FLAKY`, and a
+/// flow that never passed — or passed its first run and then failed every
+/// repeat loop — is `FAIL`. When the written word claims more than that,
+/// atr's verdict replaces it and the line says so ([`enforce`]).
+/// [`parse_written`] is the word as the agent wrote it.
 pub fn parse(text: &str) -> Option<(Verdict, String)> {
     let (written, line) = parse_written(text)?;
     let flows = flows(text);
@@ -125,27 +126,36 @@ pub fn parse_written(text: &str) -> Option<(Verdict, String)> {
     text.lines().rev().find_map(parse_line)
 }
 
-/// What one flow's recorded attempts add up to (#703).
+/// What one flow's recorded attempts add up to (#703, #707).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FlowStatus {
-    /// Passed every attempt (a flow that passed its first try is not rerun).
+    /// Passed every attempt (first-try pass, plus all repeat loops when looped).
     Pass,
-    /// Failed one attempt and passed another: the clean rerun does not make
-    /// it a pass.
+    /// Had failures and passed a later attempt (a clean rerun or some repeat
+    /// loops): the later pass does not make it a pass.
     Flaky,
-    /// Failed every attempt.
+    /// Never passed, or passed its first run and then failed every repeat loop.
     Fail,
 }
 
 impl FlowStatus {
     /// `attempts`, in order, `true` for a pass. `None` when there are none.
+    ///
+    /// First-try pass with all repeat attempts passing is `Pass`. Failures
+    /// with at least one later pass (rerun or some loops) is `Flaky`. No pass
+    /// after the first attempt — either never passed, or passed its first run
+    /// and failed every repeat loop (#707) — is `Fail`.
     pub fn of(attempts: &[bool]) -> Option<Self> {
-        let passes = attempts.iter().filter(|p| **p).count();
-        match (passes, attempts.len()) {
-            (_, 0) => None,
-            (p, n) if p == n => Some(FlowStatus::Pass),
-            (0, _) => Some(FlowStatus::Fail),
-            _ => Some(FlowStatus::Flaky),
+        if attempts.is_empty() {
+            return None;
+        }
+        if attempts.iter().all(|&p| p) {
+            return Some(FlowStatus::Pass);
+        }
+        if attempts[1..].iter().any(|&p| p) {
+            Some(FlowStatus::Flaky)
+        } else {
+            Some(FlowStatus::Fail)
         }
     }
 }
@@ -156,10 +166,30 @@ pub struct Flow {
     pub name: String,
     /// In order, `true` for a pass.
     pub attempts: Vec<bool>,
+    /// Attempts explicitly marked as repeat loops (`loop` / `loopN` / `loops`)
+    /// on the line, if any (#707). Empty when the line did not mark phases.
+    pub loops: Vec<bool>,
 }
 
 impl Flow {
     pub fn status(&self) -> FlowStatus {
+        if self.attempts.is_empty() {
+            return FlowStatus::Fail;
+        }
+        if self.attempts.iter().all(|&p| p) {
+            return FlowStatus::Pass;
+        }
+        // When the line explicitly marked repeat loops (`loop1`, `loop 2`,
+        // `loops`), all-failing loops make the flow FAIL even when an earlier
+        // run (`full` or its `rerun`) passed, and a passing loop makes a mixed
+        // flow FLAKY (#707).
+        if !self.loops.is_empty() {
+            return if self.loops.iter().any(|&p| p) {
+                FlowStatus::Flaky
+            } else {
+                FlowStatus::Fail
+            };
+        }
         FlowStatus::of(&self.attempts).unwrap_or(FlowStatus::Fail)
     }
 }
@@ -199,11 +229,12 @@ pub fn flows_verdict(flows: &[Flow]) -> Option<Verdict> {
 }
 
 /// The verdict atr puts in place of the agent's `written` one, or `None`
-/// when it stands (#703). atr only ever makes a verdict stricter: a written
-/// `PASS` over a flaky flow is `FLAKY`, a written `PASS` or `FLAKY` over a
-/// flow that failed every attempt is `FAIL`. A written `FAIL` stays, even
-/// when every flow passed (the agent may have seen the change not work), and
-/// so does `NOT PROVEN` (the flows could not show the change).
+/// when it stands (#703, #707). atr only ever makes a verdict stricter: a
+/// written `PASS` over a flaky flow is `FLAKY`, a written `PASS` or `FLAKY`
+/// over a failing flow (never passed, or passed its first run and failed every
+/// repeat loop) is `FAIL`. A written `FAIL` stays, even when every flow passed
+/// (the agent may have seen the change not work), and so does `NOT PROVEN`
+/// (the flows could not show the change).
 pub fn enforce(written: Verdict, flows: &[Flow]) -> Option<Verdict> {
     fn rank(v: Verdict) -> Option<u8> {
         match v {
@@ -221,22 +252,31 @@ pub fn enforce(written: Verdict, flows: &[Flow]) -> Option<Verdict> {
 /// every reader takes it), then which flows made it and what the agent
 /// wrote, in lower case so no reader takes that word for the verdict.
 fn override_line(v: Verdict, written: Verdict, flows: &[Flow]) -> String {
-    let names = |status: FlowStatus| -> String {
+    let join = |pred: &dyn Fn(&Flow) -> bool| -> String {
         flows
             .iter()
-            .filter(|f| f.status() == status)
+            .filter(|f| pred(f))
             .map(|f| f.name.as_str())
             .collect::<Vec<_>>()
             .join(", ")
     };
     let mut why = Vec::new();
-    for (status, label) in [
-        (FlowStatus::Fail, "failed every attempt"),
-        (FlowStatus::Flaky, "failed and passed"),
+    for (label, list) in [
+        (
+            "failed every attempt",
+            join(&|f| f.status() == FlowStatus::Fail && f.attempts.iter().all(|&p| !p)),
+        ),
+        (
+            "failed every repeat loop",
+            join(&|f| f.status() == FlowStatus::Fail && f.attempts.iter().any(|&p| p)),
+        ),
+        (
+            "failed and passed",
+            join(&|f| f.status() == FlowStatus::Flaky),
+        ),
     ] {
-        let n = names(status);
-        if !n.is_empty() {
-            why.push(format!("{n} {label}"));
+        if !list.is_empty() {
+            why.push(format!("{list} {label}"));
         }
     }
     let line = format!(
@@ -278,30 +318,52 @@ fn parse_flow_line(raw: &str) -> Option<Flow> {
         return None;
     }
     let mut attempts = Vec::new();
+    let mut loops = Vec::new();
+    let mut in_loops = false;
     let tail = words.collect::<Vec<_>>().join(" ");
     for w in tail
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
     {
         match attempt(w) {
-            Some(pass) => attempts.push(pass),
-            None if is_filler(w) => {}
+            Some(pass) => {
+                attempts.push(pass);
+                if in_loops {
+                    loops.push(pass);
+                }
+            }
+            None if is_filler(w) => {
+                if is_loop_label(w) {
+                    in_loops = true;
+                } else if w.eq_ignore_ascii_case("full") {
+                    in_loops = false;
+                }
+            }
             None => break,
         }
     }
     (!attempts.is_empty()).then(|| Flow {
         name: name.to_string(),
         attempts,
+        loops,
     })
+}
+
+/// Whether `word` marks repeat-loop attempts (`loop`, `loops`, `loop1`, …).
+fn is_loop_label(word: &str) -> bool {
+    let w = word.to_ascii_lowercase();
+    matches!(w.as_str(), "loop" | "loops")
+        || w.strip_prefix("loop")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// A word between attempts that is skipped: a connective or a phase label
 /// (`then`, `and`, `on`, `full`, `rerun`, `re-run`, `retry`, `loop2`,
-/// `loop 2`, `attempt3`, `run1`).
+/// `loop 2`, `loops`, `attempt3`, `run1`).
 fn is_filler(word: &str) -> bool {
     let w = word.to_ascii_lowercase();
     let words = [
-        "then", "and", "on", "full", "re", "rerun", "retry", "loop", "attempt", "run",
+        "then", "and", "on", "full", "re", "rerun", "retry", "loop", "loops", "attempt", "run",
     ];
     if words.contains(&w.as_str()) || w.chars().all(|c| c.is_ascii_digit()) {
         return true;
@@ -634,6 +696,7 @@ VERDICT: PASS";
             Some(Flow {
                 name: "customer.smoke".into(),
                 attempts: vec![false, true],
+                loops: vec![],
             })
         );
         assert_eq!(
@@ -694,10 +757,149 @@ VERDICT: PASS";
     #[test]
     fn flow_status_by_attempts() {
         assert_eq!(FlowStatus::of(&[true]), Some(FlowStatus::Pass));
+        assert_eq!(FlowStatus::of(&[true, true, true]), Some(FlowStatus::Pass));
         assert_eq!(FlowStatus::of(&[false, true]), Some(FlowStatus::Flaky));
-        assert_eq!(FlowStatus::of(&[true, false]), Some(FlowStatus::Flaky));
+        assert_eq!(
+            FlowStatus::of(&[true, true, false]),
+            Some(FlowStatus::Flaky)
+        );
+        assert_eq!(
+            FlowStatus::of(&[true, false, true]),
+            Some(FlowStatus::Flaky)
+        );
+        // #707: first run passes, then 0 of N repeat loops pass -> FAIL.
+        assert_eq!(FlowStatus::of(&[true, false]), Some(FlowStatus::Fail));
+        assert_eq!(
+            FlowStatus::of(&[true, false, false, false]),
+            Some(FlowStatus::Fail)
+        );
+        assert_eq!(
+            FlowStatus::of(&[true, false, false, false, false, false]),
+            Some(FlowStatus::Fail)
+        );
+        assert_eq!(FlowStatus::of(&[false]), Some(FlowStatus::Fail));
         assert_eq!(FlowStatus::of(&[false, false]), Some(FlowStatus::Fail));
         assert_eq!(FlowStatus::of(&[]), None);
+    }
+
+    #[test]
+    fn first_run_pass_then_all_repeat_loops_fail_is_fail() {
+        // #707: first run passed, then 0 of 3 repeat loops passed -> FAIL,
+        // even when the agent wrote FLAKY or PASS.
+        for (written_line, written_word) in [
+            ("VERDICT: FLAKY 0/3", "flaky"),
+            ("VERDICT: FLAKY", "flaky"),
+            ("VERDICT: PASS", "pass"),
+        ] {
+            let text = format!(
+                "FLOW: customer.smoke PASS\nFLOW: checkout PASS FAIL FAIL FAIL\n{written_line}"
+            );
+            let (v, line) = parse(&text).unwrap();
+            assert_eq!(v, Verdict::Fail, "{text}");
+            assert_eq!(
+                line,
+                format!(
+                    "VERDICT: FAIL - atr override, the agent wrote {written_word}: checkout failed every repeat loop"
+                ),
+                "{text}"
+            );
+            assert_eq!(lane_outcome("success", &text), "proof_failed");
+            assert_eq!(
+                crate::lane_result::parse_proof(&text).map(|(w, _, _)| w),
+                Some("FAIL".to_string())
+            );
+        }
+
+        // A written FAIL 0/3 stands without an override and keeps its count.
+        let text = "FLOW: checkout PASS FAIL FAIL FAIL\nVERDICT: FAIL 0/3";
+        assert_eq!(
+            parse(text),
+            Some((Verdict::Fail, "VERDICT: FAIL 0/3".into()))
+        );
+        assert_eq!(
+            crate::lane_result::parse_proof(text),
+            Some(("FAIL".to_string(), Some(0), Some(3)))
+        );
+
+        // First run passes, then 0 of 5 loops pass -> FAIL.
+        let text = "FLOW: checkout PASS FAIL FAIL FAIL FAIL FAIL\nVERDICT: FLAKY";
+        assert_eq!(parse(text).unwrap().0, Verdict::Fail);
+
+        // First run passes, then some repeat loops pass -> FLAKY (not FAIL).
+        for line in [
+            "FLOW: checkout PASS PASS FAIL FAIL",
+            "FLOW: checkout PASS FAIL PASS FAIL",
+            "FLOW: checkout PASS FAIL FAIL PASS",
+        ] {
+            let text = format!("{line}\nVERDICT: PASS");
+            let (v, shown) = parse(&text).unwrap();
+            assert_eq!(v, Verdict::Flaky, "{line}");
+            assert_eq!(
+                shown,
+                "VERDICT: FLAKY - atr override, the agent wrote pass: checkout failed and passed"
+            );
+            assert_eq!(lane_outcome("success", &text), "proof_flaky");
+            let text = format!("{line}\nVERDICT: FLAKY 1/3");
+            assert_eq!(
+                parse(&text),
+                Some((Verdict::Flaky, "VERDICT: FLAKY 1/3".into()))
+            );
+        }
+
+        // Phase-labelled lines: all loops failing is FAIL even when an earlier
+        // run (`full` or its `rerun`) passed; any loop passing is FLAKY.
+        for (line, want) in [
+            (
+                "FLOW: checkout full PASS loop1 FAIL loop2 FAIL loop3 FAIL",
+                FlowStatus::Fail,
+            ),
+            (
+                "FLOW: checkout full PASS loops FAIL FAIL FAIL",
+                FlowStatus::Fail,
+            ),
+            (
+                "FLOW: checkout full FAIL rerun PASS loop1 FAIL loop2 FAIL loop3 FAIL",
+                FlowStatus::Fail,
+            ),
+            (
+                "FLOW: checkout loop1 FAIL loop2 FAIL loop3 FAIL",
+                FlowStatus::Fail,
+            ),
+            (
+                "FLOW: checkout full PASS loop1 PASS loop2 FAIL loop3 FAIL",
+                FlowStatus::Flaky,
+            ),
+            (
+                "FLOW: checkout full PASS loop1 FAIL loop2 PASS loop3 FAIL",
+                FlowStatus::Flaky,
+            ),
+            (
+                "FLOW: checkout loop1 PASS loop2 FAIL loop3 FAIL",
+                FlowStatus::Flaky,
+            ),
+            (
+                "FLOW: checkout full PASS loop1 PASS loop2 PASS loop3 PASS",
+                FlowStatus::Pass,
+            ),
+        ] {
+            let fl = flows(line);
+            assert_eq!(fl.len(), 1, "{line}");
+            assert_eq!(fl[0].status(), want, "{line}");
+        }
+
+        // Mixed lane names never-passed, failed-every-repeat-loop, and flaky flows.
+        let text = "\
+FLOW: a PASS
+FLOW: b FAIL FAIL
+FLOW: c PASS FAIL FAIL FAIL
+FLOW: d FAIL PASS
+VERDICT: PASS";
+        let (v, shown) = parse(text).unwrap();
+        assert_eq!(v, Verdict::Fail);
+        assert_eq!(
+            shown,
+            "VERDICT: FAIL - atr override, the agent wrote pass: b failed every attempt; c failed every repeat loop; d failed and passed"
+        );
     }
 
     #[test]

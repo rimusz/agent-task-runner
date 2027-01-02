@@ -264,6 +264,22 @@ proptest! {
     }
 
     #[test]
+    fn flow_status_matches_attempt_rules(attempts in prop::collection::vec(any::<bool>(), 0..8)) {
+        use lane_verdict::FlowStatus;
+        let got = FlowStatus::of(&attempts);
+        let want = if attempts.is_empty() {
+            None
+        } else if attempts.iter().all(|&p| p) {
+            Some(FlowStatus::Pass)
+        } else if attempts[1..].iter().any(|&p| p) {
+            Some(FlowStatus::Flaky)
+        } else {
+            Some(FlowStatus::Fail)
+        };
+        prop_assert_eq!(got, want, "{:?}", attempts);
+    }
+
+    #[test]
     fn lane_verdict_needs_the_word_verdict(text in answer_text()) {
         prop_assume!(!text.to_ascii_lowercase().contains("verdict"));
         prop_assert_eq!(lane_verdict::parse(&text), None);

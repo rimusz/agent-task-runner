@@ -306,11 +306,15 @@ gave different results. NOT PROVEN when the lane could not run or could not show
 line; anything but PASS, and a message with no verdict line, is not a pass.\n\
 \n\
 Before the verdict line, write one line per flow you ran, with the result of each attempt \
-in order: `FLOW: customer.smoke PASS` for a flow that passed its first try, \
-`FLOW: provider.smoke FAIL PASS` for one that failed and passed on its rerun, \
-`FLOW: login FAIL FAIL` for one that failed every attempt. atr reads these lines and \
-enforces the verdict: a flow that failed and then passed is FLAKY, never PASS, and a flow \
-that failed every attempt is FAIL.";
+in order (first run, then any rerun or repeat loops): `FLOW: customer.smoke PASS` for a \
+flow that passed its first try (or `PASS PASS PASS PASS` when all repeat loops passed), \
+`FLOW: provider.smoke FAIL PASS` for one that failed and passed on a later attempt (rerun \
+or some repeat loops), `FLOW: checkout PASS FAIL FAIL FAIL` for one that passed its first \
+run and then failed every repeat loop, `FLOW: login FAIL FAIL` for one that never passed. \
+atr reads these lines and enforces the verdict: a flow that passed every attempt is PASS; \
+a flow with failures and a later pass (rerun or some loops) is FLAKY, never PASS; a flow \
+that never passed, or passed its first run and failed every repeat loop (0 of N loops), \
+is FAIL. Any FAIL flow makes the lane FAIL, else any FLAKY flow makes it FLAKY, else PASS.";
 
 /// The pre-authorization block of a proof/test lane (`slots::is_proof_lane`),
 /// the testing-only rule (#701), then the verdict rule (#362).
@@ -812,11 +816,12 @@ plugin = true
                 let got = crate::lane_verdict::parse(example.trim_matches(['(', ')']));
                 assert_eq!(got.map(|(v, _)| v.as_str()), Some(want), "{example}");
             }
-            // Every flow example reads back to its status (#703).
+            // Every flow example reads back to its status (#703, #707).
             use crate::lane_verdict::{flows, FlowStatus};
             for (example, want) in [
                 ("`FLOW: customer.smoke PASS`", FlowStatus::Pass),
                 ("`FLOW: provider.smoke FAIL PASS`", FlowStatus::Flaky),
+                ("`FLOW: checkout PASS FAIL FAIL FAIL`", FlowStatus::Fail),
                 ("`FLOW: login FAIL FAIL`", FlowStatus::Fail),
             ] {
                 assert!(block.contains(example), "{example}");
